@@ -3,7 +3,7 @@
   postgres,
   sandboxTestPostgres,
 }:
-pkgs.runCommand "ci-test-postgres"
+pkgs.runCommand "garimpo-test-postgres"
   {
     nativeBuildInputs = [
       postgres.postgresql
