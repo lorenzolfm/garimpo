@@ -619,9 +619,8 @@ async fn an_admin_s_live_passkeys_are_removed_on_a_host_at_once_and_another_s_ar
     add(&setup, first, "Laptop", &credential()).await.unwrap();
     add(&setup, first, "Phone", &credential()).await.unwrap();
     add(&setup, other, "Laptop", &credential()).await.unwrap();
-    let host =
-        database::queries::admin_users::Host::try_from("garimpo-7d9f8b6c4-x2k8q".to_owned())
-            .unwrap();
+    let host = database::queries::admin_users::Host::try_from("garimpo-7d9f8b6c4-x2k8q".to_owned())
+        .unwrap();
     let removed_by = async |host: database::queries::admin_users::Host| {
         let removed = setup.database.write(async move |connection| {
             database::queries::admin_user_passkeys::remove_on_host(connection, first, &host).await

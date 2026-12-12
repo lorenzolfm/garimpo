@@ -81,7 +81,7 @@ CREATE DOMAIN admin_email_lower_blind_index AS blind_index
 
 CREATE DOMAIN admin_method AS TEXT
   CONSTRAINT admin_method_of_the_admin_service CHECK (
-    VALUE ~ '^/ci\.admin\.v1\.AdminService/[A-Z][A-Za-z0-9]{0,63}$'
+    VALUE ~ '^/garimpo\.admin\.v1\.AdminService/[A-Z][A-Za-z0-9]{0,63}$'
   );
 
 CREATE DOMAIN non_empty_text AS TEXT

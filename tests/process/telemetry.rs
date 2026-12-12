@@ -318,8 +318,9 @@ async fn an_unknown_path_or_method_is_a_constant() {
     let mut client = tonic::client::Grpc::new(booted.channel().await);
     client.ready().await.unwrap();
     let codec = tonic_prost::ProstCodec::<(), ()>::default();
-    let path =
-        tonic::codegen::http::uri::PathAndQuery::from_static("/garimpo.v1.GarimpoService/ProbeMethodSent");
+    let path = tonic::codegen::http::uri::PathAndQuery::from_static(
+        "/garimpo.v1.GarimpoService/ProbeMethodSent",
+    );
     let status = client.unary(tonic::Request::new(()), path, codec).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::Unimplemented, "{status:?}");
     booted.terminate().await.well();

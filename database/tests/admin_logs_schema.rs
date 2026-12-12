@@ -123,14 +123,22 @@ async fn a_log_holds_a_method_of_the_admin_service_a_sealed_body_a_commit_and_a_
     let trace_bytes = "trace_id_of_16_bytes";
     let trace_zero = "trace_id_not_all_zero";
     let refusals = vec![
-        check("a method of another service", log_with("method", "'/garimpo.v1.GarimpoService/Ping'"), method),
+        check(
+            "a method of another service",
+            log_with("method", "'/garimpo.v1.GarimpoService/Ping'"),
+            method,
+        ),
         check("a method of no service", log_with("method", "'/WhoAmI'"), method),
         check(
             "a method whose name starts lowercase",
             log_with("method", "'/garimpo.admin.v1.AdminService/whoAmI'"),
             method,
         ),
-        check("a method of no name", log_with("method", "'/garimpo.admin.v1.AdminService/'"), method),
+        check(
+            "a method of no name",
+            log_with("method", "'/garimpo.admin.v1.AdminService/'"),
+            method,
+        ),
         check(
             "a method whose name holds a dot",
             log_with("method", "'/garimpo.admin.v1.AdminService/Who.Am'"),
@@ -198,7 +206,10 @@ async fn a_log_holds_a_method_of_the_admin_service_a_sealed_body_a_commit_and_a_
         ("a log of no commit", log_with("commit", "NULL")),
         ("a log of no trace", log_with("trace_id", "NULL")),
         ("a log of no body", log_with("body", "NULL")),
-        ("a method of a name of one capital", log_with("method", "'/garimpo.admin.v1.AdminService/A'")),
+        (
+            "a method of a name of one capital",
+            log_with("method", "'/garimpo.admin.v1.AdminService/A'"),
+        ),
         ("a method of a name of 64 bytes", log_with("method", &name_of(64))),
         (
             "a method whose name holds digits",

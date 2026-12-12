@@ -240,8 +240,7 @@ struct Ping;
 impl garimpo::outbox::Message for Ping {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("ping");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(4);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
 impl garimpo::outbox::Outside for Ping {
@@ -367,8 +366,7 @@ struct Applied {
 impl garimpo::outbox::Message for Applied {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("applied");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(1);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
 impl garimpo::outbox::InDatabase for Applied {
@@ -396,8 +394,7 @@ struct Touched {
 impl garimpo::outbox::Message for Touched {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("touched");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(4);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
 struct Touching(garimpo::outbox::MessageId);
@@ -485,8 +482,7 @@ struct Refused;
 impl garimpo::outbox::Message for Refused {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("refused");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(4);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
 impl garimpo::outbox::Outside for Refused {
@@ -502,8 +498,7 @@ impl garimpo::outbox::Outside for Refused {
     }
 }
 
-static REFUSING: [garimpo::outbox::Handler; 1] =
-    [garimpo::outbox::Handler::outside::<Refused>()];
+static REFUSING: [garimpo::outbox::Handler; 1] = [garimpo::outbox::Handler::outside::<Refused>()];
 
 async fn available_at(client: &tokio_postgres::Client) -> i64 {
     let select = "SELECT (EXTRACT(EPOCH FROM available_at) * 1000000)::bigint FROM outbox";
@@ -592,8 +587,7 @@ impl garimpo::outbox::Message for Once {
         garimpo::outbox::Policy::DEFAULT.pause_first(),
         garimpo::outbox::Policy::DEFAULT.pause_max(),
     );
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(4);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
 impl garimpo::outbox::Outside for Once {
@@ -660,8 +654,7 @@ impl garimpo::outbox::Message for Stale {
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Expiring(
         garimpo::outbox::TimeToLive::new(std::time::Duration::from_secs(4)),
     );
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(4);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
 impl garimpo::outbox::Outside for Stale {
@@ -812,8 +805,7 @@ struct Hangs;
 impl garimpo::outbox::Message for Hangs {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("hangs");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(4);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
 impl garimpo::outbox::Outside for Hangs {
@@ -897,8 +889,7 @@ struct Held;
 impl garimpo::outbox::Message for Held {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("held");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(4);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
 impl garimpo::outbox::Outside for Held {
@@ -963,8 +954,7 @@ struct Large {
 impl garimpo::outbox::Message for Large {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("large");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(4);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
 impl garimpo::outbox::Outside for Large {
@@ -1008,8 +998,7 @@ enum Fault {
 impl garimpo::outbox::Message for Faulty {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("faulty");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(4);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
 impl garimpo::outbox::Outside for Faulty {
@@ -1063,8 +1052,7 @@ impl garimpo::outbox::Message for OverBudget {
         garimpo::outbox::Policy::DEFAULT.pause_first(),
         garimpo::outbox::Policy::DEFAULT.pause_max(),
     );
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(1);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
 impl garimpo::outbox::Outside for OverBudget {
@@ -1180,8 +1168,7 @@ struct Slow;
 impl garimpo::outbox::Message for Slow {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("slow");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(1);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
 impl garimpo::outbox::InDatabase for Slow {
@@ -1230,8 +1217,7 @@ struct Quick;
 impl garimpo::outbox::Message for Quick {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("quick");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(4);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
 impl garimpo::outbox::Outside for Quick {
@@ -1254,8 +1240,7 @@ struct Stuck;
 impl garimpo::outbox::Message for Stuck {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("stuck");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(1);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
 impl garimpo::outbox::InDatabase for Stuck {
@@ -1353,8 +1338,7 @@ struct Gated {
 impl garimpo::outbox::Message for Gated {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("gated");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(2);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(2);
 }
 
 impl garimpo::outbox::Outside for Gated {
@@ -1413,8 +1397,7 @@ async fn a_handler_held_to_its_deadline_holds_up_none_of_its_address_s_other_mes
 }
 
 static PACED_RUNNING: Running = Running::new();
-static PACED: std::sync::Mutex<Vec<garimpo::outbox::MessageId>> =
-    std::sync::Mutex::new(Vec::new());
+static PACED: std::sync::Mutex<Vec<garimpo::outbox::MessageId>> = std::sync::Mutex::new(Vec::new());
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Paced;
@@ -1422,8 +1405,7 @@ struct Paced;
 impl garimpo::outbox::Message for Paced {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("paced");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(2);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(2);
 }
 
 impl garimpo::outbox::Outside for Paced {
@@ -1477,10 +1459,8 @@ async fn an_address_that_runs_two_at_once_never_runs_more_under_a_backlog() {
     assert_eq!(handled, sent);
 }
 
-static GATED_AND_PACED: [garimpo::outbox::Handler; 2] = [
-    garimpo::outbox::Handler::outside::<Gated>(),
-    garimpo::outbox::Handler::outside::<Paced>(),
-];
+static GATED_AND_PACED: [garimpo::outbox::Handler; 2] =
+    [garimpo::outbox::Handler::outside::<Gated>(), garimpo::outbox::Handler::outside::<Paced>()];
 
 #[tokio::test]
 async fn an_address_held_at_its_limit_holds_up_none_of_another_address_s_messages() {
@@ -1577,8 +1557,7 @@ struct Burst;
 impl garimpo::outbox::Message for Burst {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("burst");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(4);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
 impl garimpo::outbox::Outside for Burst {
@@ -1644,8 +1623,7 @@ struct FullOnError {
 impl garimpo::outbox::Message for FullOnError {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("full-on-error");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(1);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
 impl garimpo::outbox::Outside for FullOnError {
@@ -1674,8 +1652,7 @@ struct PeerOnError;
 impl garimpo::outbox::Message for PeerOnError {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("peer-on-error");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(1);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
 impl garimpo::outbox::Outside for PeerOnError {
@@ -1750,8 +1727,7 @@ struct SlowOne;
 impl garimpo::outbox::Message for SlowOne {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("slow-one");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(1);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
 impl garimpo::outbox::InDatabase for SlowOne {
@@ -1791,8 +1767,7 @@ struct SlowThree;
 impl garimpo::outbox::Message for SlowThree {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("slow-three");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(1);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
 impl garimpo::outbox::InDatabase for SlowThree {
@@ -1849,8 +1824,7 @@ struct HoldTurn;
 impl garimpo::outbox::Message for HoldTurn {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("hold-turn");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(1);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
 impl garimpo::outbox::InDatabase for HoldTurn {
@@ -1870,8 +1844,7 @@ struct AfterStop;
 impl garimpo::outbox::Message for AfterStop {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("after-stop");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(1);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
 impl garimpo::outbox::Outside for AfterStop {
@@ -1925,8 +1898,7 @@ struct Lapsed;
 impl garimpo::outbox::Message for Lapsed {
     const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("lapsed");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency =
-        garimpo::outbox::Concurrency::concurrent(1);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
 impl garimpo::outbox::Outside for Lapsed {
@@ -1942,10 +1914,8 @@ impl garimpo::outbox::Outside for Lapsed {
     }
 }
 
-static LAPSED_AND_PING: [garimpo::outbox::Handler; 2] = [
-    garimpo::outbox::Handler::outside::<Lapsed>(),
-    garimpo::outbox::Handler::outside::<Ping>(),
-];
+static LAPSED_AND_PING: [garimpo::outbox::Handler; 2] =
+    [garimpo::outbox::Handler::outside::<Lapsed>(), garimpo::outbox::Handler::outside::<Ping>()];
 
 #[tokio::test]
 async fn a_backlog_of_lapsed_claims_is_released_whole_before_the_next_poll() {

@@ -211,8 +211,7 @@ pub async fn rest(
     headers: &[(&str, &str)],
     body: &str,
 ) -> String {
-    let mut request =
-        format!("{method} {path} HTTP/1.1\r\nHost: garimpo\r\nConnection: close\r\n");
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: garimpo\r\nConnection: close\r\n");
     for (name, value) in headers {
         request.extend([name, ": ", value, "\r\n"]);
     }

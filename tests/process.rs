@@ -108,11 +108,17 @@ async fn serves_on_each_socket_until_sigterm() {
     services.sort_unstable();
     assert_eq!(
         services,
-        ["garimpo.v1.GarimpoService", "grpc.health.v1.Health", "grpc.reflection.v1.ServerReflection",],
+        [
+            "garimpo.v1.GarimpoService",
+            "grpc.health.v1.Health",
+            "grpc.reflection.v1.ServerReflection",
+        ],
     );
 
     let health = tonic_health::pb::health_client::HealthClient::new(channel)
-        .check(tonic_health::pb::HealthCheckRequest { service: "garimpo.v1.GarimpoService".to_owned() })
+        .check(tonic_health::pb::HealthCheckRequest {
+            service: "garimpo.v1.GarimpoService".to_owned(),
+        })
         .await
         .unwrap()
         .into_inner();

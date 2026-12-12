@@ -56,8 +56,7 @@ impl Served {
         let cipher = std::sync::Arc::new(seal::testing::cipher());
         let watches = garimpo::watch::Builder::bounded(STREAMS_MAX, IDLE_MAX).build();
         let indexes = std::sync::Arc::new(blind_index::testing::indexes());
-        let schedule =
-            std::sync::Arc::new(garimpo::cron::Schedule::new(garimpo::crons::CRONS)?);
+        let schedule = std::sync::Arc::new(garimpo::cron::Schedule::new(garimpo::crons::CRONS)?);
         let admin = handlers::grpc::admin::AdminState {
             database: pool.clone(),
             cipher: std::sync::Arc::clone(&cipher),

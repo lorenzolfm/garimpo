@@ -31,9 +31,8 @@ async fn admin_of(served: &crate::testing::Served, email: &str) -> String {
         panic!("the email is taken");
     };
     let password = prepared.password().expose().to_owned();
-    let host =
-        database::queries::admin_users::Host::try_from("garimpo-7d9f8b6c4-x2k8q".to_owned())
-            .unwrap();
+    let host = database::queries::admin_users::Host::try_from("garimpo-7d9f8b6c4-x2k8q".to_owned())
+        .unwrap();
     let created = features::admins::create(&pool, prepared, &host).await.unwrap();
     assert!(matches!(created, features::admins::CreateOutcome::Created(_)));
     password

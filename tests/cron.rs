@@ -97,10 +97,7 @@ struct Scheduler {
 }
 
 impl Scheduler {
-    fn start(
-        crons: &'static [garimpo::cron::Cron],
-        database: database_runtime::Database,
-    ) -> Self {
+    fn start(crons: &'static [garimpo::cron::Cron], database: database_runtime::Database) -> Self {
         let schedule = std::sync::Arc::new(garimpo::cron::Schedule::new(crons).unwrap());
         let mut tasks = stop::Tasks::new();
         let (draining, drain) = stop::Draining::within(&tasks);
@@ -851,10 +848,7 @@ async fn at_the_stop_a_write_that_still_waits_is_dropped_in_time() {
     let took = stopped.elapsed();
 
     assert!(took >= garimpo::cron::WRITE_AFTER_STOP, "{took:?}");
-    assert!(
-        took < garimpo::cron::WRITE_AFTER_STOP + std::time::Duration::from_secs(1),
-        "{took:?}"
-    );
+    assert!(took < garimpo::cron::WRITE_AFTER_STOP + std::time::Duration::from_secs(1), "{took:?}");
     drop(waiting);
 }
 

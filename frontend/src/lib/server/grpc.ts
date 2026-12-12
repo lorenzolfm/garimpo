@@ -1,6 +1,6 @@
 import { env } from "$env/dynamic/private";
 import { AdminServiceClient } from "$lib/proto/garimpo/admin/v1/admin.grpc-client";
-import { GarimpoServiceClient } from "$lib/proto/garimpo/v1/ci.grpc-client";
+import { GarimpoServiceClient } from "$lib/proto/garimpo/v1/garimpo.grpc-client";
 import {
   type CallOptions,
   type ClientUnaryCall,

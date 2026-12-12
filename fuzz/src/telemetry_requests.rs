@@ -1,7 +1,8 @@
 use opentelemetry::trace::TracerProvider as _;
 use tracing_subscriber::layer::SubscriberExt as _;
 
-const METHODS: [&str; 2] = ["garimpo.v1.GarimpoService/Ping", "garimpo.admin.v1.AdminService/SignIn"];
+const METHODS: [&str; 2] =
+    ["garimpo.v1.GarimpoService/Ping", "garimpo.admin.v1.AdminService/SignIn"];
 const HEADERS_MAX: usize = 32;
 const FRAMES_MAX: usize = 2;
 

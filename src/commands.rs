@@ -354,7 +354,10 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("\ncreated on: garimpo-7d9f8b6c4-x2k8q\n"), "{out}");
-        assert!(out.ends_with("\ngranted: /garimpo.admin.v1.AdminService/GrantPermission\n"), "{out}");
+        assert!(
+            out.ends_with("\ngranted: /garimpo.admin.v1.AdminService/GrantPermission\n"),
+            "{out}"
+        );
         assert_eq!(admins(&client).await, 1);
     }
 
