@@ -111,7 +111,7 @@ pkgs.writeShellApplication {
 
     usage() {
       paint "$1"
-      printf '%s%s%s\n\n' "$bold" 'dev: ci build recipes (pinned nix tooling)' "$reset"
+      printf '%s%s%s\n\n' "$bold" 'dev: garimpo build recipes (pinned nix tooling)' "$reset"
       ${helpLines}
     }
 
@@ -124,7 +124,7 @@ pkgs.writeShellApplication {
       root="$(${lib.getExe pkgs.git} rev-parse --show-toplevel 2>/dev/null)" || root=""
       if ! ${lib.getExe pkgs.gnugrep} --quiet --line-regexp 'name = "garimpo"' \
         "$root/Cargo.toml" 2>/dev/null; then
-        error "run this inside the ci checkout"
+        error "run this inside the garimpo checkout"
         exit 2
       fi
       cd "$root"

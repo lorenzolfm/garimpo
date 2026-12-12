@@ -166,7 +166,7 @@
               doCheck = false;
 
               meta = {
-                description = "Standalone black-box worker agent for the ci compute platform";
+                description = "Standalone black-box worker agent for the garimpo compute platform";
                 homepage = "https://github.com/lorenzolfm/ci";
                 mainProgram = "garimpo-worker";
                 platforms = systems;
@@ -862,7 +862,7 @@
               runHook postInstall
             '';
             meta = {
-              description = "Web control plane for ci";
+              description = "Web control plane for garimpo";
               homepage = "https://github.com/lorenzolfm/ci";
               platforms = systems;
             };
