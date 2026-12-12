@@ -1,5 +1,5 @@
 [package]
-name = "ci-worker"
+name = "garimpo-worker"
 version = "0.1.0"
 edition = "2024"
 description = "Standalone black-box worker agent for the ci compute platform"

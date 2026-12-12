@@ -54,10 +54,10 @@ impl Served {
         let (sessions, _close_sessions) =
             database_runtime::Sessions::new(test_database.database_url());
         let cipher = std::sync::Arc::new(seal::testing::cipher());
-        let watches = ci_server::watch::Builder::bounded(STREAMS_MAX, IDLE_MAX).build();
+        let watches = garimpo::watch::Builder::bounded(STREAMS_MAX, IDLE_MAX).build();
         let indexes = std::sync::Arc::new(blind_index::testing::indexes());
         let schedule =
-            std::sync::Arc::new(ci_server::cron::Schedule::new(ci_server::crons::CRONS)?);
+            std::sync::Arc::new(garimpo::cron::Schedule::new(garimpo::crons::CRONS)?);
         let admin = handlers::grpc::admin::AdminState {
             database: pool.clone(),
             cipher: std::sync::Arc::clone(&cipher),
@@ -73,7 +73,7 @@ impl Served {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address: std::net::SocketAddr = listener.local_addr()?;
         let mut tasks = stop::Tasks::new();
-        tasks.spawn("watch", |stop| ci_server::watch::run(watches, database, sessions, stop));
+        tasks.spawn("watch", |stop| garimpo::watch::run(watches, database, sessions, stop));
         let (draining, drain) = stop::Draining::within(&tasks);
         let serve =
             crate::serve::grpc(listener, state.clone(), draining.clone(), std::future::pending());

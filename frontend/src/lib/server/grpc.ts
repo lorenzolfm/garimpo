@@ -1,6 +1,6 @@
 import { env } from "$env/dynamic/private";
-import { AdminServiceClient } from "$lib/proto/ci/admin/v1/admin.grpc-client";
-import { CiServiceClient } from "$lib/proto/ci/v1/ci.grpc-client";
+import { AdminServiceClient } from "$lib/proto/garimpo/admin/v1/admin.grpc-client";
+import { GarimpoServiceClient } from "$lib/proto/garimpo/v1/ci.grpc-client";
 import {
   type CallOptions,
   type ClientUnaryCall,
@@ -20,7 +20,7 @@ const TIMEOUT_MS_MAX = 30_000;
 const DEV_CI_GRPC_TARGET = "127.0.0.1:50051";
 const DEV_CI_ADMIN_GRPC_TARGET = "127.0.0.1:50052";
 
-let ciClient: CiServiceClient | undefined;
+let ciClient: GarimpoServiceClient | undefined;
 let adminClient: AdminServiceClient | undefined;
 
 function parseEndpoint(name: string, raw: string | undefined, devDefault: string): string {
@@ -43,9 +43,9 @@ function parseEndpoint(name: string, raw: string | undefined, devDefault: string
   return trimmed;
 }
 
-export function ci(): CiServiceClient {
+export function ci(): GarimpoServiceClient {
   if (!ciClient) {
-    ciClient = new CiServiceClient(
+    ciClient = new GarimpoServiceClient(
       parseEndpoint("CI_GRPC_URL", env.CI_GRPC_URL, DEV_CI_GRPC_TARGET),
       credentials.createInsecure(),
       CHANNEL_OPTIONS,

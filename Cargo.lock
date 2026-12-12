@@ -258,58 +258,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ci-server"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "axum",
- "base64",
- "blind_index",
- "database",
- "database_runtime",
- "deadpool",
- "diesel",
- "features",
- "flate2",
- "handlers",
- "opentelemetry",
- "opentelemetry-proto",
- "opentelemetry_sdk",
- "password",
- "proptest",
- "prost",
- "prost-types",
- "seal",
- "serde",
- "serde_json",
- "sha2",
- "stop",
- "telemetry",
- "time",
- "tokio",
- "tokio-postgres",
- "tokio-stream",
- "tokio-util",
- "tonic",
- "tonic-health",
- "tonic-prost",
- "tonic-prost-build",
- "tonic-reflection",
- "totp",
- "tower",
- "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
- "uuid",
- "webauthn",
- "zeroize",
-]
-
-[[package]]
-name = "ci-worker"
-version = "0.1.0"
-
-[[package]]
 name = "ciborium"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -972,6 +920,58 @@ dependencies = [
  "uuid",
  "webauthn",
 ]
+
+[[package]]
+name = "garimpo"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "axum",
+ "base64",
+ "blind_index",
+ "database",
+ "database_runtime",
+ "deadpool",
+ "diesel",
+ "features",
+ "flate2",
+ "handlers",
+ "opentelemetry",
+ "opentelemetry-proto",
+ "opentelemetry_sdk",
+ "password",
+ "proptest",
+ "prost",
+ "prost-types",
+ "seal",
+ "serde",
+ "serde_json",
+ "sha2",
+ "stop",
+ "telemetry",
+ "time",
+ "tokio",
+ "tokio-postgres",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "tonic-health",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tonic-reflection",
+ "totp",
+ "tower",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+ "uuid",
+ "webauthn",
+ "zeroize",
+]
+
+[[package]]
+name = "garimpo-worker"
+version = "0.1.0"
 
 [[package]]
 name = "getrandom"

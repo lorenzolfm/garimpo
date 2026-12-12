@@ -86,7 +86,7 @@ let
     {
       directory,
       reach ? loopback,
-      database ? "ci",
+      database ? "garimpo",
       settings ? { },
     }:
     let

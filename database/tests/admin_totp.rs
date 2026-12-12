@@ -75,7 +75,7 @@ impl Setup {
         let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
         let hash = hasher.slot()?.hash(&password::Password::generate()?)?;
         let host =
-            database::queries::admin_users::Host::try_from("ci-server-7d9f8b6c4-x2k8q".to_owned())?;
+            database::queries::admin_users::Host::try_from("garimpo-7d9f8b6c4-x2k8q".to_owned())?;
         let created = self.database.write(async move |connection| {
             database::queries::admin_users::create(connection, &sealed, &hash, &host).await
         });

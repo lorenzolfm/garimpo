@@ -45,7 +45,7 @@ async fn create(
     let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
     let hash = hasher.slot()?.hash(&password::Password::generate()?)?;
     let host =
-        database::queries::admin_users::Host::try_from("ci-server-7d9f8b6c4-x2k8q".to_owned())?;
+        database::queries::admin_users::Host::try_from("garimpo-7d9f8b6c4-x2k8q".to_owned())?;
     let created = database.write(async move |connection| {
         database::queries::admin_users::create(connection, &sealed, &hash, &host).await
     });
@@ -108,7 +108,7 @@ async fn a_host_is_taken_exactly_where_the_table_takes_it() {
     let longest = "a".repeat(database::queries::admin_users::HOST_SIZE_MAX);
     let longer = "a".repeat(database::queries::admin_users::HOST_SIZE_MAX + 1);
     let hosts: [(&str, Result<(), database::queries::admin_users::HostError>); 16] = [
-        ("ci-server-7d9f8b6c4-x2k8q", Ok(())),
+        ("garimpo-7d9f8b6c4-x2k8q", Ok(())),
         ("localhost", Ok(())),
         ("Lorenzo-PC", Ok(())),
         ("0", Ok(())),

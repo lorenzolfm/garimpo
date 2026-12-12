@@ -202,7 +202,7 @@ mod tests {
 
         let commit = crate::admin_logs::COMMIT
             .map_or_else(|| "no-commit".to_owned(), |commit| commit.as_str().to_owned());
-        let path = "/ci.admin.v1.AdminService/WhoAmI";
+        let path = "/garimpo.admin.v1.AdminService/WhoAmI";
         let trace = "07".repeat(16);
         assert_eq!(
             logs(&setup).await,

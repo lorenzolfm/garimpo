@@ -15,39 +15,39 @@ reason = "use connection.now(), the transaction's one time"
 
 [[disallowed-types]]
 path = "database_runtime::Closer"
-reason = "only ci-server closes a pool or session handle"
+reason = "only garimpo closes a pool or session handle"
 
 [[disallowed-types]]
 path = "database_runtime::Database"
-reason = "only ci-server builds or holds Database"
+reason = "only garimpo builds or holds Database"
 
 [[disallowed-types]]
 path = "database_runtime::PoolName"
-reason = "only ci-server configures database pools"
+reason = "only garimpo configures database pools"
 
 [[disallowed-types]]
 path = "database_runtime::PoolOptions"
-reason = "only ci-server configures database pools"
+reason = "only garimpo configures database pools"
 
 [[disallowed-types]]
 path = "database_runtime::Sessions"
-reason = "only ci-server holds unpooled database sessions"
+reason = "only garimpo holds unpooled database sessions"
 
 [[disallowed-types]]
 path = "database_runtime::Url"
-reason = "only ci-server parses a database URL"
+reason = "only garimpo parses a database URL"
 
 [[disallowed-types]]
 path = "database_runtime::listen::Listener"
-reason = "only ci-server holds a LISTEN session"
+reason = "only garimpo holds a LISTEN session"
 
 [[disallowed-types]]
 path = "database_runtime::lock::Held"
-reason = "only ci-server holds an advisory lock"
+reason = "only garimpo holds an advisory lock"
 
 [[disallowed-types]]
 path = "database_runtime::lock::Lock"
-reason = "only ci-server acquires an advisory lock"
+reason = "only garimpo acquires an advisory lock"
 
 [[disallowed-types]]
 path = "std::fs::File"

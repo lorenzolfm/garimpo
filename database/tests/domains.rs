@@ -675,7 +675,7 @@ const BROKEN_ROW: &str = "
       public_id, created_at, email, email_blind_index, created_on_host
     ) VALUES (
       '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b', '2026-11-08 12:00:00+00',
-      '\\x01', '\\x01', 'ci-server-7d9f8b6c4-x2k8q'
+      '\\x01', '\\x01', 'garimpo-7d9f8b6c4-x2k8q'
     );
     INSERT INTO key_checks (
       id, created_at, sensitive, regular, totp, admin_log, blind_index
@@ -878,8 +878,8 @@ fn a_method_is_one_of_the_admin_service_exactly_when_the_domain_takes_its_path()
 fn a_method_of_another_service_is_refused() {
     let method_in = |service: &str| database::queries::admin_logs::Method::new(service, "WhoAmI");
 
-    assert_eq!(method_in("ci.admin.v1.AdminService").unwrap().name(), "WhoAmI");
-    for service in ["ci.v1.CiService", "", "ci.admin.v1.AdminServic"] {
+    assert_eq!(method_in("garimpo.admin.v1.AdminService").unwrap().name(), "WhoAmI");
+    for service in ["garimpo.v1.GarimpoService", "", "garimpo.admin.v1.AdminServic"] {
         assert_eq!(
             method_in(service),
             Err(database::queries::admin_logs::NotAMethod::OtherService)

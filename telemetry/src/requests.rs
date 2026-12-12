@@ -695,7 +695,7 @@ mod tests {
 
     #[test]
     fn a_grpc_request_is_recorded_by_its_method_and_the_status_that_ends_it() {
-        const METHOD: &str = "ci.v1.SamplesService/GetSample";
+        const METHOD: &str = "garimpo.v1.SamplesService/GetSample";
         let known = format!("/{METHOD}");
         let known = known.as_str();
         let cases = [
@@ -711,7 +711,7 @@ mod tests {
             (known, http::HeaderMap::new(), Some(grpc_status("42")), "UNKNOWN", Some("UNKNOWN")),
             (known, grpc_status("ok"), None, "UNKNOWN", Some("UNKNOWN")),
             (
-                "/ci.v1.SamplesService/Nope",
+                "/garimpo.v1.SamplesService/Nope",
                 grpc_status("12"),
                 None,
                 "UNIMPLEMENTED",
@@ -845,10 +845,10 @@ mod tests {
                     grpc_status("0"),
                 ))))
             };
-            let methods = ["ci.v1.CiService/Ping".to_owned()];
+            let methods = ["garimpo.v1.GarimpoService/Ping".to_owned()];
             let traced =
                 crate::requests::Requests::grpc(meter, methods).layer(tower::service_fn(answer));
-            let request = http::Request::post("/ci.v1.CiService/Ping").body(()).unwrap();
+            let request = http::Request::post("/garimpo.v1.GarimpoService/Ping").body(()).unwrap();
             drop(traced.oneshot(request).await.unwrap());
         });
 
@@ -857,7 +857,7 @@ mod tests {
         assert!(lines[0].contains(": HTTP request method=\"GET\" trace_id="), "{lines:?}");
         assert!(!lines[0].contains("status="), "{lines:?}");
         assert!(
-            lines[1].contains("gRPC request method=ci.v1.CiService/Ping trace_id"),
+            lines[1].contains("gRPC request method=garimpo.v1.GarimpoService/Ping trace_id"),
             "{lines:?}"
         );
         assert!(!lines[1].contains("status="), "{lines:?}");
@@ -873,7 +873,7 @@ mod tests {
         points.sort();
         let mut expected = vec![
             (texts(&["http.request.method=GET", "url.scheme=http"]), 1),
-            (texts(&["rpc.method=ci.v1.CiService/Ping", "rpc.system.name=grpc"]), 1),
+            (texts(&["rpc.method=garimpo.v1.GarimpoService/Ping", "rpc.system.name=grpc"]), 1),
         ];
         expected.sort();
         assert_eq!(points, expected);

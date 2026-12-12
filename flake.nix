@@ -1,5 +1,5 @@
 {
-  description = "ci: self-hosted Rust + Nix CI, fuzzing, and binary cache platform";
+  description = "garimpo: self-hosted Rust + Nix CI, fuzzing, and binary cache platform";
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
@@ -103,7 +103,7 @@
           '';
 
           common = {
-            pname = "ci-server";
+            pname = "garimpo";
             inherit version src;
             strictDeps = true;
             cargoExtraArgs = "--locked --workspace";
@@ -144,13 +144,13 @@
             common
             // {
               cargoArtifacts = tested;
-              cargoExtraArgs = "--locked --package ci-server --bin ci-server";
+              cargoExtraArgs = "--locked --package garimpo --bin garimpo";
               doCheck = false;
 
               meta = {
                 description = "Self-hosted Rust + Nix CI, fuzzing, and binary cache platform";
                 homepage = "https://github.com/lorenzolfm/ci";
-                mainProgram = "ci-server";
+                mainProgram = "garimpo";
                 platforms = systems;
               };
             }
@@ -160,15 +160,15 @@
           ciWorker = craneLib.buildPackage (
             common
             // {
-              pname = "ci-worker";
+              pname = "garimpo-worker";
               cargoArtifacts = tested;
-              cargoExtraArgs = "--locked --package ci-worker --bin ci-worker";
+              cargoExtraArgs = "--locked --package garimpo-worker --bin garimpo-worker";
               doCheck = false;
 
               meta = {
                 description = "Standalone black-box worker agent for the ci compute platform";
                 homepage = "https://github.com/lorenzolfm/ci";
-                mainProgram = "ci-worker";
+                mainProgram = "garimpo-worker";
                 platforms = systems;
               };
             }
@@ -225,10 +225,10 @@
             };
           };
 
-          image = checkImage "ci-server-image.tar.gz" uncheckedImage binary;
+          image = checkImage "garimpo-image.tar.gz" uncheckedImage binary;
 
           uncheckedWorkerImage = pkgs.dockerTools.buildLayeredImage {
-            name = "ci-worker";
+            name = "garimpo-worker";
             tag = "local";
             config = {
               Entrypoint = [ workerBinary ];
@@ -244,7 +244,7 @@
             };
           };
 
-          workerImage = checkImage "ci-worker-image.tar.gz" uncheckedWorkerImage workerBinary;
+          workerImage = checkImage "garimpo-worker-image.tar.gz" uncheckedWorkerImage workerBinary;
 
           clippyRun = "--all-targets --workspace";
 
@@ -252,7 +252,7 @@
 
           isolatedCrates = [
             "blind_index"
-            "ci-worker"
+            "garimpo-worker"
             "database"
             "features"
             "fuzz"
@@ -325,7 +325,7 @@
           };
 
           fmtNix =
-            pkgs.runCommand "ci-fmt-nix"
+            pkgs.runCommand "garimpo-fmt-nix"
               {
                 nativeBuildInputs = [ pkgs.nixfmt ];
                 src = pkgs.lib.fileset.toSource {
@@ -341,7 +341,7 @@
               '';
 
           fmtProto =
-            pkgs.runCommand "ci-fmt-proto"
+            pkgs.runCommand "garimpo-fmt-proto"
               {
                 nativeBuildInputs = [ pkgs.buf ];
                 src = pkgs.lib.fileset.toSource {
@@ -845,7 +845,7 @@
           webDepsHash = "sha256-xstsoMWeVu8D9zxZV3bhdq0w6yr7fPUqfv+3YsqnfAY=";
 
           web = pkgs.buildNpmPackage {
-            pname = "ci-web";
+            pname = "garimpo-web";
             inherit version;
             src = webSrc;
             nodejs = pkgs.nodejs_24;
@@ -869,7 +869,7 @@
           };
 
           webCheck = pkgs.buildNpmPackage {
-            pname = "ci-web-check";
+            pname = "garimpo-web-check";
             inherit version;
             src = webSrc;
             nodejs = pkgs.nodejs_24;
@@ -888,7 +888,7 @@
           };
 
           webImage = pkgs.dockerTools.buildLayeredImage {
-            name = "ci-web";
+            name = "garimpo-web";
             tag = "local";
             config = {
               Entrypoint = [
@@ -935,8 +935,8 @@
         {
           packages = {
             inherit dev web;
-            ci-server = ciServer;
-            ci-worker = ciWorker;
+            garimpo = ciServer;
+            garimpo-worker = ciWorker;
             default = ciServer;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
@@ -963,7 +963,7 @@
             };
 
           formatter = pkgs.writeShellApplication {
-            name = "ci-fmt";
+            name = "garimpo-fmt";
             text = ''
               args=()
               for arg in "$@"; do
@@ -993,7 +993,7 @@
 
             shellHook = ''
               rust="$(rustc --version | cut -d' ' -f2)"
-              echo "ci: rust $rust; run 'dev help' for the command set" >&2
+              echo "garimpo: rust $rust; run 'dev help' for the command set" >&2
             '';
           };
         };

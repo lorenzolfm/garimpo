@@ -517,14 +517,14 @@ mod tests {
     #[test]
     fn a_secret_is_20_bytes_and_its_uri_names_it_in_base32_with_the_rfc_s_defaults() {
         let uri = secret().uri(
-            crate::Issuer::new_or_panic("ci-server"),
+            crate::Issuer::new_or_panic("garimpo"),
             crate::Account::new_or_panic("admin@example.com"),
         );
 
         assert_eq!(
             uri.as_str(),
-            "otpauth://totp/ci-server:admin@example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ\
-             &issuer=ci-server&algorithm=SHA1&digits=6&period=30"
+            "otpauth://totp/garimpo:admin@example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ\
+             &issuer=garimpo&algorithm=SHA1&digits=6&period=30"
         );
         let odd = secret().uri(
             crate::Issuer::new_or_panic("a b"),
@@ -568,7 +568,7 @@ mod tests {
     fn a_uri_s_secret_reads_back_and_its_codes_are_the_secret_s() {
         let secret = crate::Secret::generate().unwrap();
         let uri = secret.uri(
-            crate::Issuer::new_or_panic("ci-server"),
+            crate::Issuer::new_or_panic("garimpo"),
             crate::Account::new_or_panic("admin@example.com"),
         );
 

@@ -461,7 +461,7 @@ mod tests {
     #[test]
     fn the_tracked_file_and_a_database_url_are_every_setting() {
         let files = files(include_str!("../.env"));
-        let process = process(&[("DATABASE_URL", "postgres://localhost/ci")]);
+        let process = process(&[("DATABASE_URL", "postgres://localhost/garimpo")]);
 
         let settings = crate::environment::Settings::from_sources(crate::environment::Sources {
             files,
@@ -469,7 +469,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(format!("{:?}", settings.database_url), "Secret(..)");
-        assert_eq!(settings.telemetry.service_name, "ci-server");
+        assert_eq!(settings.telemetry.service_name, "garimpo");
         assert_eq!(settings.telemetry.endpoints, telemetry::Endpoints::default());
         assert_eq!(settings.trusted_proxies, features::forwarded::TrustedProxies::none());
         assert_eq!(settings.relying_party.id(), "localhost");
@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn an_invalid_database_url_is_refused_in_settings_without_printing_it() {
-        let bad_url = "postgres://postgres:hunter2@127.0.0.1:not-a-port/ci";
+        let bad_url = "postgres://postgres:hunter2@127.0.0.1:not-a-port/garimpo";
         let error = crate::environment::Settings::from_sources(crate::environment::Sources {
             files: files(include_str!("../.env")),
             process: process(&[("DATABASE_URL", bad_url)]),
@@ -570,7 +570,7 @@ mod tests {
             "OTEL_EXPORTER_OTLP_HEADERS=\n",
             "OTEL_EXPORTER_OTLP_HEADERS=authorization=Basic%20hunter2\n",
         );
-        let process = process(&[("DATABASE_URL", "postgres://ci:hunter2@localhost/ci")]);
+        let process = process(&[("DATABASE_URL", "postgres://garimpo:hunter2@localhost/garimpo")]);
         let settings = crate::environment::Settings::from_sources(crate::environment::Sources {
             files: files(&text),
             process,
@@ -583,7 +583,7 @@ mod tests {
 
     #[test]
     fn a_signals_own_headers_are_refused() {
-        let database = ("DATABASE_URL", "postgres://localhost/ci");
+        let database = ("DATABASE_URL", "postgres://localhost/garimpo");
         for key in crate::environment::SIGNAL_HEADERS {
             let pairs = [database, (key, "authorization=Basic%20hunter2")];
             let environment = process(&pairs);

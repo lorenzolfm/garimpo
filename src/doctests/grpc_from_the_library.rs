@@ -1,1 +1,1 @@
-drop(ci_server::grpc::serve);
+drop(garimpo::grpc::serve);

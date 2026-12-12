@@ -1,7 +1,7 @@
 use std::io::BufRead as _;
 
-const USAGE: &str = "usage: ci-server, to serve, or ci-server admin create, ci-server admin \
-                     deactivate or ci-server admin remove-passkeys, with the email on stdin";
+const USAGE: &str = "usage: garimpo, to serve, or garimpo admin create, garimpo admin \
+                     deactivate or garimpo admin remove-passkeys, with the email on stdin";
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Command {
@@ -322,7 +322,7 @@ mod tests {
         let email = features::admins::Email::try_from("admin@example.com".to_owned()).unwrap();
         let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
         let host =
-            database::queries::admin_users::Host::try_from("ci-server-7d9f8b6c4-x2k8q".to_owned())
+            database::queries::admin_users::Host::try_from("garimpo-7d9f8b6c4-x2k8q".to_owned())
                 .unwrap();
         crate::commands::create(database, sessions, &hasher, &cipher, &indexes, &email, &host, out)
             .await
@@ -353,8 +353,8 @@ mod tests {
             ["password", "public id", "created at", "created on", "granted"],
             "{out}"
         );
-        assert!(out.contains("\ncreated on: ci-server-7d9f8b6c4-x2k8q\n"), "{out}");
-        assert!(out.ends_with("\ngranted: /ci.admin.v1.AdminService/GrantPermission\n"), "{out}");
+        assert!(out.contains("\ncreated on: garimpo-7d9f8b6c4-x2k8q\n"), "{out}");
+        assert!(out.ends_with("\ngranted: /garimpo.admin.v1.AdminService/GrantPermission\n"), "{out}");
         assert_eq!(admins(&client).await, 1);
     }
 
@@ -408,7 +408,7 @@ mod tests {
         let indexes = blind_index::testing::indexes();
         let email = features::admins::Email::try_from("admin@example.com".to_owned()).unwrap();
         let host =
-            database::queries::admin_users::Host::try_from("ci-server-7d9f8b6c4-x2k8q".to_owned())
+            database::queries::admin_users::Host::try_from("garimpo-7d9f8b6c4-x2k8q".to_owned())
                 .unwrap();
         let live = "SELECT count(*) FROM admin_user_passkeys WHERE removed_at IS NULL";
         let latest = "DELETE FROM __diesel_schema_migrations
@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(client.query_one(live, &[]).await.unwrap().get::<_, i64>(0), 0);
         let select = "SELECT removed_on_host::text FROM admin_user_passkeys";
         let on: String = client.query_one(select, &[]).await.unwrap().get(0);
-        assert_eq!(on, "ci-server-7d9f8b6c4-x2k8q");
+        assert_eq!(on, "garimpo-7d9f8b6c4-x2k8q");
     }
 
     #[test]

@@ -1071,7 +1071,7 @@ pub async fn gauge(
     stop: stop::Stop,
 ) {
     let gauge = opentelemetry::global::meter(env!("CARGO_PKG_NAME"))
-        .u64_gauge("ci-server.outbox")
+        .u64_gauge("garimpo.outbox")
         .with_unit("{message}")
         .with_description(
             "The messages that the outbox holds, by state and address, from the leader alone",

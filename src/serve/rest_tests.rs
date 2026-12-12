@@ -8,7 +8,7 @@ async fn answers_a_real_client_over_loopback() {
     let served = crate::testing::Served::start().await.unwrap();
 
     let mut client =
-        crate::proto::ci_service_client::CiServiceClient::connect(served.grpc_url.clone())
+        crate::proto::garimpo_service_client::GarimpoServiceClient::connect(served.grpc_url.clone())
             .await
             .unwrap();
     let response = client.ping(crate::proto::PingRequest {}).await.unwrap().into_inner();
@@ -82,7 +82,7 @@ async fn a_connection_waits_on_its_client_and_not_on_the_service() {
 
     let started = tokio::time::Instant::now();
     let mut slow = tokio::net::TcpStream::connect(address).await.unwrap();
-    slow.write_all(b"GET /slow HTTP/1.1\r\nHost: ci-server\r\n\r\n").await.unwrap();
+    slow.write_all(b"GET /slow HTTP/1.1\r\nHost: garimpo\r\n\r\n").await.unwrap();
     let mut response = Vec::new();
     tokio::time::timeout(WAIT_MAX, slow.read_to_end(&mut response)).await.unwrap().unwrap();
     let response = String::from_utf8(response).unwrap();
@@ -91,7 +91,7 @@ async fn a_connection_waits_on_its_client_and_not_on_the_service() {
     assert!(started.elapsed() >= CLIENT_WAIT * 4, "{:?}", started.elapsed());
 
     let mut stalled = tokio::net::TcpStream::connect(address).await.unwrap();
-    let head = b"POST /slow HTTP/1.1\r\nHost: ci-server\r\nContent-Length: 1\r\n\r\n";
+    let head = b"POST /slow HTTP/1.1\r\nHost: garimpo\r\nContent-Length: 1\r\n\r\n";
     stalled.write_all(head).await.unwrap();
     let mut response = Vec::new();
     drop(tokio::time::timeout(WAIT_MAX, stalled.read_to_end(&mut response)).await.unwrap());

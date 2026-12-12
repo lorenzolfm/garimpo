@@ -3,7 +3,7 @@ const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 pub(crate) async fn lead(
     outbox_database: database_runtime::Database,
     sessions: database_runtime::Sessions,
-    outbox_addresses: Vec<ci_server::outbox::Address>,
+    outbox_addresses: Vec<garimpo::outbox::Address>,
     draining: stop::Draining,
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
@@ -35,7 +35,7 @@ pub(crate) async fn lead(
 
     let mut tasks = stop::Tasks::new();
     tasks.spawn("outbox gauge", |stop| async move {
-        ci_server::outbox::gauge(outbox_database, outbox_addresses, stop).await;
+        garimpo::outbox::gauge(outbox_database, outbox_addresses, stop).await;
         Ok(())
     });
     let cut_short = tokio::select! {

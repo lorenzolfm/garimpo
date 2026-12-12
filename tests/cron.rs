@@ -98,19 +98,19 @@ struct Scheduler {
 
 impl Scheduler {
     fn start(
-        crons: &'static [ci_server::cron::Cron],
+        crons: &'static [garimpo::cron::Cron],
         database: database_runtime::Database,
     ) -> Self {
-        let schedule = std::sync::Arc::new(ci_server::cron::Schedule::new(crons).unwrap());
+        let schedule = std::sync::Arc::new(garimpo::cron::Schedule::new(crons).unwrap());
         let mut tasks = stop::Tasks::new();
         let (draining, drain) = stop::Draining::within(&tasks);
         tasks.spawn("crons", |stop| {
-            ci_server::cron::run(schedule, ci_server::cron::Context { database }, draining, stop)
+            garimpo::cron::run(schedule, garimpo::cron::Context { database }, draining, stop)
         });
         Self { drain: Some(drain), tasks }
     }
 
-    fn on(crons: &'static [ci_server::cron::Cron], url: &str) -> Self {
+    fn on(crons: &'static [garimpo::cron::Cron], url: &str) -> Self {
         Self::start(crons, database_ahead(url, time::Duration::ZERO))
     }
 
@@ -305,7 +305,7 @@ fn successes(runs: &[Row], pods: usize) -> usize {
 }
 
 static ONCE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static ONCE: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
+static ONCE: [garimpo::cron::Cron; 1] = [garimpo::cron::Cron::new(
     "once-a-slot",
     EVERY,
     std::time::Duration::from_secs(5),
@@ -313,7 +313,7 @@ static ONCE: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
     |_, _| {
         Box::pin(async {
             ONCE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(ci_server::cron::JobEnd::Finished)
+            Ok(garimpo::cron::JobEnd::Finished)
         })
     },
 )];
@@ -334,7 +334,7 @@ async fn a_cron_runs_once_a_slot_with_a_row_for_each() {
 }
 
 static TWO_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static TWO: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
+static TWO: [garimpo::cron::Cron; 1] = [garimpo::cron::Cron::new(
     "two-pods",
     EVERY,
     std::time::Duration::from_secs(5),
@@ -342,7 +342,7 @@ static TWO: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
     |_, _| {
         Box::pin(async {
             TWO_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(ci_server::cron::JobEnd::Finished)
+            Ok(garimpo::cron::JobEnd::Finished)
         })
     },
 )];
@@ -369,7 +369,7 @@ static LONG_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 
 const LONG_TAKES: std::time::Duration = std::time::Duration::from_millis(500);
 
-static LONG: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
+static LONG: [garimpo::cron::Cron; 1] = [garimpo::cron::Cron::new(
     "outlasts-its-interval",
     EVERY,
     std::time::Duration::from_secs(5),
@@ -381,7 +381,7 @@ static LONG: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
             LONG_MOST.fetch_max(running, std::sync::atomic::Ordering::SeqCst);
             tokio::time::sleep(LONG_TAKES).await;
             LONG_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(ci_server::cron::JobEnd::Finished)
+            Ok(garimpo::cron::JobEnd::Finished)
         })
     },
 )];
@@ -405,7 +405,7 @@ async fn a_run_that_outlasts_its_interval_skips_the_next_slots_and_never_overlap
 }
 
 static FAILING_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static FAILING: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
+static FAILING: [garimpo::cron::Cron; 1] = [garimpo::cron::Cron::new(
     "fails-then-panics",
     EVERY,
     std::time::Duration::from_secs(5),
@@ -415,7 +415,7 @@ static FAILING: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
             match FAILING_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
                 0 => Err("the partner refused".into()),
                 1 => panic!("a bug in the job"),
-                _ => Ok(ci_server::cron::JobEnd::Finished),
+                _ => Ok(garimpo::cron::JobEnd::Finished),
             }
         })
     },
@@ -445,7 +445,7 @@ async fn a_job_that_returns_an_error_or_panics_is_a_failure_and_the_next_slot_ru
 static OVER_BUDGET_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static OVER_BUDGET_FIRST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static OVER_BUDGET_SECOND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static OVER_BUDGET: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
+static OVER_BUDGET: [garimpo::cron::Cron; 1] = [garimpo::cron::Cron::new(
     "past-its-budget",
     EVERY,
     std::time::Duration::from_secs(5),
@@ -469,7 +469,7 @@ static OVER_BUDGET: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
                     })
                     .await?;
             }
-            Ok(ci_server::cron::JobEnd::Finished)
+            Ok(garimpo::cron::JobEnd::Finished)
         })
     },
 )];
@@ -517,22 +517,22 @@ impl Drop for PanicsAsDropped {
 const BESIDE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 
 static BESIDE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static BESIDE: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
+static BESIDE: [garimpo::cron::Cron; 1] = [garimpo::cron::Cron::new(
     "panics-beside-its-poll",
     EVERY,
     BESIDE_TIMEOUT,
     database::Budget::of(0),
     |_, _| {
-        let job: ci_server::cron::JobFuture =
+        let job: garimpo::cron::JobFuture =
             match BESIDE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
                 0 => panic!("a bug in the job's call"),
                 1 => Box::pin(async { Err(Box::new(PanicsInWords).into()) }),
                 2 => Box::pin(async {
                     let _dropped = PanicsAsDropped;
                     std::future::pending::<()>().await;
-                    Ok(ci_server::cron::JobEnd::Finished)
+                    Ok(garimpo::cron::JobEnd::Finished)
                 }),
-                _ => Box::pin(async { Ok(ci_server::cron::JobEnd::Finished) }),
+                _ => Box::pin(async { Ok(garimpo::cron::JobEnd::Finished) }),
             };
         job
     },
@@ -571,7 +571,7 @@ impl Drop for Dropped {
 
 const HUNG_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 
-static HUNG: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
+static HUNG: [garimpo::cron::Cron; 1] = [garimpo::cron::Cron::new(
     "hangs-past-its-timeout",
     std::time::Duration::from_millis(500),
     HUNG_TIMEOUT,
@@ -580,7 +580,7 @@ static HUNG: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
         Box::pin(async {
             let _dropped = Dropped;
             std::future::pending::<()>().await;
-            Ok(ci_server::cron::JobEnd::Finished)
+            Ok(garimpo::cron::JobEnd::Finished)
         })
     },
 )];
@@ -593,16 +593,16 @@ impl Drop for PanicsPastTheCatch {
     }
 }
 
-static PAST_THE_CATCH: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
+static PAST_THE_CATCH: [garimpo::cron::Cron; 1] = [garimpo::cron::Cron::new(
     "panics-past-the-catch",
     EVERY,
     std::time::Duration::from_secs(5),
     database::Budget::of(0),
     |_, _| {
-        let job: ci_server::cron::JobFuture = Box::pin(async {
+        let job: garimpo::cron::JobFuture = Box::pin(async {
             std::panic::panic_any(PanicsPastTheCatch);
             #[expect(unreachable_code, reason = "the job's type, after the panic")]
-            Ok(ci_server::cron::JobEnd::Finished)
+            Ok(garimpo::cron::JobEnd::Finished)
         });
         job
     },
@@ -623,14 +623,14 @@ static LATE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 
 const LATE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
 
-static LATE: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
+static LATE: [garimpo::cron::Cron; 1] = [garimpo::cron::Cron::new(
     "claimed-past-its-timeout",
     std::time::Duration::from_hours(1),
     LATE_TIMEOUT,
     database::Budget::of(0),
     |_, _| {
         LATE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async { Ok(ci_server::cron::JobEnd::Finished) })
+        Box::pin(async { Ok(garimpo::cron::JobEnd::Finished) })
     },
 )];
 
@@ -688,8 +688,8 @@ async fn a_job_past_its_timeout_is_dropped_and_its_run_is_a_failure() {
 static STOPPING_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static STOPPING_IGNORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-static STOPPING: [ci_server::cron::Cron; 3] = [
-    ci_server::cron::Cron::new(
+static STOPPING: [garimpo::cron::Cron; 3] = [
+    garimpo::cron::Cron::new(
         "sees-the-stop",
         std::time::Duration::from_hours(1),
         std::time::Duration::from_secs(60),
@@ -698,11 +698,11 @@ static STOPPING: [ci_server::cron::Cron; 3] = [
             Box::pin(async move {
                 stop.closed().await;
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                Ok(ci_server::cron::JobEnd::Interrupted)
+                Ok(garimpo::cron::JobEnd::Interrupted)
             })
         },
     ),
-    ci_server::cron::Cron::new(
+    garimpo::cron::Cron::new(
         "ignores-the-stop",
         std::time::Duration::from_hours(1),
         std::time::Duration::from_secs(60),
@@ -711,11 +711,11 @@ static STOPPING: [ci_server::cron::Cron; 3] = [
             Box::pin(async {
                 STOPPING_IGNORED.store(true, std::sync::atomic::Ordering::SeqCst);
                 std::future::pending::<()>().await;
-                Ok(ci_server::cron::JobEnd::Finished)
+                Ok(garimpo::cron::JobEnd::Finished)
             })
         },
     ),
-    ci_server::cron::Cron::new(
+    garimpo::cron::Cron::new(
         "would-start",
         std::time::Duration::from_millis(100),
         std::time::Duration::from_secs(5),
@@ -723,7 +723,7 @@ static STOPPING: [ci_server::cron::Cron; 3] = [
         |_, _| {
             Box::pin(async {
                 STOPPING_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(ci_server::cron::JobEnd::Finished)
+                Ok(garimpo::cron::JobEnd::Finished)
             })
         },
     ),
@@ -749,8 +749,8 @@ async fn at_the_stop_no_run_starts_and_a_job_cut_short_is_interrupted() {
     scheduler.stop().await;
     let took = stopped.elapsed();
 
-    assert!(took >= ci_server::cron::STOP_WAIT, "{took:?}");
-    assert!(took < ci_server::cron::FINISHED_WITHIN, "{took:?}");
+    assert!(took >= garimpo::cron::STOP_WAIT, "{took:?}");
+    assert!(took < garimpo::cron::FINISHED_WITHIN, "{took:?}");
     assert_eq!(STOPPING_CALLS.load(std::sync::atomic::Ordering::SeqCst), calls);
     for key in ["sees-the-stop", "ignores-the-stop"] {
         let runs = runs(&client, key).await;
@@ -766,8 +766,8 @@ async fn at_the_stop_no_run_starts_and_a_job_cut_short_is_interrupted() {
 
 static DRAINING_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-static DRAINING: [ci_server::cron::Cron; 2] = [
-    ci_server::cron::Cron::new(
+static DRAINING: [garimpo::cron::Cron; 2] = [
+    garimpo::cron::Cron::new(
         "runs-through-the-drain",
         std::time::Duration::from_hours(1),
         std::time::Duration::from_secs(60),
@@ -775,11 +775,11 @@ static DRAINING: [ci_server::cron::Cron; 2] = [
         |_, stop| {
             Box::pin(async move {
                 stop.closed().await;
-                Ok(ci_server::cron::JobEnd::Interrupted)
+                Ok(garimpo::cron::JobEnd::Interrupted)
             })
         },
     ),
-    ci_server::cron::Cron::new(
+    garimpo::cron::Cron::new(
         "would-claim",
         std::time::Duration::from_millis(100),
         std::time::Duration::from_secs(5),
@@ -787,7 +787,7 @@ static DRAINING: [ci_server::cron::Cron; 2] = [
         |_, _| {
             Box::pin(async {
                 DRAINING_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(ci_server::cron::JobEnd::Finished)
+                Ok(garimpo::cron::JobEnd::Finished)
             })
         },
     ),
@@ -823,12 +823,12 @@ async fn in_the_drain_no_run_starts_and_a_job_that_runs_runs_on() {
     assert!(other.iter().all(|run| run.outcome.as_deref() == Some("interrupted")), "{claimed:?}");
 }
 
-static QUEUED: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
+static QUEUED: [garimpo::cron::Cron; 1] = [garimpo::cron::Cron::new(
     "queued-behind-the-prune",
     EVERY,
     std::time::Duration::from_secs(5),
     database::Budget::of(0),
-    |_, _| Box::pin(async { Ok(ci_server::cron::JobEnd::Finished) }),
+    |_, _| Box::pin(async { Ok(garimpo::cron::JobEnd::Finished) }),
 )];
 
 #[tokio::test]
@@ -850,9 +850,9 @@ async fn at_the_stop_a_write_that_still_waits_is_dropped_in_time() {
     scheduler.stop().await;
     let took = stopped.elapsed();
 
-    assert!(took >= ci_server::cron::WRITE_AFTER_STOP, "{took:?}");
+    assert!(took >= garimpo::cron::WRITE_AFTER_STOP, "{took:?}");
     assert!(
-        took < ci_server::cron::WRITE_AFTER_STOP + std::time::Duration::from_secs(1),
+        took < garimpo::cron::WRITE_AFTER_STOP + std::time::Duration::from_secs(1),
         "{took:?}"
     );
     drop(waiting);
@@ -862,7 +862,7 @@ const HANGS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const HANGS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
-static HANGS: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
+static HANGS: [garimpo::cron::Cron; 1] = [garimpo::cron::Cron::new(
     "killed-mid-run",
     HANGS_EVERY,
     HANGS_TIMEOUT,
@@ -870,13 +870,13 @@ static HANGS: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
     |_, _| {
         Box::pin(async {
             std::future::pending::<()>().await;
-            Ok(ci_server::cron::JobEnd::Finished)
+            Ok(garimpo::cron::JobEnd::Finished)
         })
     },
 )];
 
 static AFTER_KILL_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static AFTER_KILL: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
+static AFTER_KILL: [garimpo::cron::Cron; 1] = [garimpo::cron::Cron::new(
     "killed-mid-run",
     HANGS_EVERY,
     HANGS_TIMEOUT,
@@ -884,7 +884,7 @@ static AFTER_KILL: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
     |_, _| {
         Box::pin(async {
             AFTER_KILL_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(ci_server::cron::JobEnd::Finished)
+            Ok(garimpo::cron::JobEnd::Finished)
         })
     },
 )];
@@ -929,7 +929,7 @@ async fn a_pod_killed_mid_run_leaves_its_run_open_until_another_closes_it_once_o
     let now = time::OffsetDateTime::now_utc();
     let started =
         time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(open.started_at) * 1_000);
-    let to_overdue = started.unwrap() + HANGS_TIMEOUT + ci_server::cron::OVERDUE_AFTER - now;
+    let to_overdue = started.unwrap() + HANGS_TIMEOUT + garimpo::cron::OVERDUE_AFTER - now;
     let almost = to_overdue - time::Duration::seconds(1);
     let almost_overdue = Scheduler::start(&AFTER_KILL, database_ahead(test_database.url(), almost));
     slots
@@ -957,14 +957,14 @@ async fn a_pod_killed_mid_run_leaves_its_run_open_until_another_closes_it_once_o
 
 const RETRIES_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
-const _: () = assert!(ci_server::cron::RETRY_AFTER.as_millis() < RETRIES_EVERY.as_millis());
+const _: () = assert!(garimpo::cron::RETRY_AFTER.as_millis() < RETRIES_EVERY.as_millis());
 
-static RETRIES: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
+static RETRIES: [garimpo::cron::Cron; 1] = [garimpo::cron::Cron::new(
     "retries",
     RETRIES_EVERY,
     std::time::Duration::from_secs(5),
     database::Budget::of(0),
-    |_, _| Box::pin(async { Ok(ci_server::cron::JobEnd::Finished) }),
+    |_, _| Box::pin(async { Ok(garimpo::cron::JobEnd::Finished) }),
 )];
 
 #[tokio::test]
@@ -1004,27 +1004,27 @@ async fn a_claim_that_fails_is_tried_again_after_a_pause() {
     assert!(success(&runs[1]), "{runs:?}");
     let after = runs[1].started_at - claim_began;
     assert!(
-        (microseconds(database_runtime::LOCK_TIMEOUT + ci_server::cron::RETRY_AFTER)
+        (microseconds(database_runtime::LOCK_TIMEOUT + garimpo::cron::RETRY_AFTER)
             ..microseconds(WAIT_MAX))
             .contains(&after),
         "{after}us"
     );
 }
 
-static OLD: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
+static OLD: [garimpo::cron::Cron; 1] = [garimpo::cron::Cron::new(
     "long-ago",
     EVERY,
     std::time::Duration::from_secs(5),
     database::Budget::of(0),
-    |_, _| Box::pin(async { Ok(ci_server::cron::JobEnd::Finished) }),
+    |_, _| Box::pin(async { Ok(garimpo::cron::JobEnd::Finished) }),
 )];
 
-static RECENT: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
+static RECENT: [garimpo::cron::Cron; 1] = [garimpo::cron::Cron::new(
     "not-so-long-ago",
     EVERY,
     std::time::Duration::from_secs(5),
     database::Budget::of(0),
-    |_, _| Box::pin(async { Ok(ci_server::cron::JobEnd::Finished) }),
+    |_, _| Box::pin(async { Ok(garimpo::cron::JobEnd::Finished) }),
 )];
 
 #[tokio::test]
@@ -1084,8 +1084,8 @@ async fn prune_cron_runs_closes_the_overdue_run_of_a_key_that_no_cron_claims() {
 }
 
 static SWITCHED_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static SWITCHED: [ci_server::cron::Cron; 2] = [
-    ci_server::cron::Cron::new(
+static SWITCHED: [garimpo::cron::Cron; 2] = [
+    garimpo::cron::Cron::new(
         "switched-off",
         EVERY,
         std::time::Duration::from_secs(5),
@@ -1093,16 +1093,16 @@ static SWITCHED: [ci_server::cron::Cron; 2] = [
         |_, _| {
             Box::pin(async {
                 SWITCHED_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(ci_server::cron::JobEnd::Finished)
+                Ok(garimpo::cron::JobEnd::Finished)
             })
         },
     ),
-    ci_server::cron::Cron::new(
+    garimpo::cron::Cron::new(
         "left-on",
         EVERY,
         std::time::Duration::from_secs(5),
         database::Budget::of(0),
-        |_, _| Box::pin(async { Ok(ci_server::cron::JobEnd::Finished) }),
+        |_, _| Box::pin(async { Ok(garimpo::cron::JobEnd::Finished) }),
     ),
 ];
 
@@ -1126,7 +1126,7 @@ async fn a_cron_switched_off_claims_no_slot_and_runs_again_once_switched_on() {
 static IN_FLIGHT_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static IN_FLIGHT_RELEASED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-static IN_FLIGHT: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
+static IN_FLIGHT: [garimpo::cron::Cron; 1] = [garimpo::cron::Cron::new(
     "in-flight",
     EVERY,
     std::time::Duration::from_secs(5),
@@ -1137,7 +1137,7 @@ static IN_FLIGHT: [ci_server::cron::Cron; 1] = [ci_server::cron::Cron::new(
             while !IN_FLIGHT_RELEASED.load(std::sync::atomic::Ordering::SeqCst) {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            Ok(ci_server::cron::JobEnd::Finished)
+            Ok(garimpo::cron::JobEnd::Finished)
         })
     },
 )];
@@ -1166,8 +1166,8 @@ async fn a_run_in_flight_as_its_cron_is_switched_off_finishes_and_no_slot_after_
 }
 
 static UNSWITCHED_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static UNSWITCHED: [ci_server::cron::Cron; 2] = [
-    ci_server::cron::Cron::new(
+static UNSWITCHED: [garimpo::cron::Cron; 2] = [
+    garimpo::cron::Cron::new(
         "never-switched",
         EVERY,
         std::time::Duration::from_secs(5),
@@ -1175,16 +1175,16 @@ static UNSWITCHED: [ci_server::cron::Cron; 2] = [
         |_, _| {
             Box::pin(async {
                 UNSWITCHED_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(ci_server::cron::JobEnd::Finished)
+                Ok(garimpo::cron::JobEnd::Finished)
             })
         },
     ),
-    ci_server::cron::Cron::new(
+    garimpo::cron::Cron::new(
         "beside-the-unswitched",
         EVERY,
         std::time::Duration::from_secs(5),
         database::Budget::of(0),
-        |_, _| Box::pin(async { Ok(ci_server::cron::JobEnd::Finished) }),
+        |_, _| Box::pin(async { Ok(garimpo::cron::JobEnd::Finished) }),
     ),
 ];
 

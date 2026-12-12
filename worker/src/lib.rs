@@ -1,11 +1,11 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "\
-usage: ci-worker <command>
+usage: garimpo-worker <command>
 
 commands:
   info       show detected machine capabilities and nix system
-  --version  print ci-worker version
+  --version  print garimpo-worker version
   --help     show this help message";
 
 const _: () = assert!(matches!(VERSION.as_bytes(), [_, ..]));
@@ -247,7 +247,7 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
             writeln!(out, "cpu_cores: {}", host.cpu_cores()).map_err(RunError::Write)?;
         },
         Command::Version => {
-            writeln!(out, "ci-worker {VERSION}").map_err(RunError::Write)?;
+            writeln!(out, "garimpo-worker {VERSION}").map_err(RunError::Write)?;
         },
         Command::Help => {
             writeln!(out, "{USAGE}").map_err(RunError::Write)?;
@@ -332,7 +332,7 @@ mod tests {
     fn writes_expected_command_output() {
         let mut buf = Vec::new();
         assert!(crate::run(&crate::Command::Version, &mut buf).is_ok());
-        assert_eq!(String::from_utf8_lossy(&buf), format!("ci-worker {}\n", crate::VERSION));
+        assert_eq!(String::from_utf8_lossy(&buf), format!("garimpo-worker {}\n", crate::VERSION));
 
         buf.clear();
         assert!(crate::run(&crate::Command::Info, &mut buf).is_ok());

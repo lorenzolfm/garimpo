@@ -18,7 +18,7 @@ const SESSION: &str = "
     ) VALUES (
       '01a1bb07-9a00-7e5f-8a6b-000000000001', '2026-11-08 12:00:00+00',
       decode(rpad('0001', 66, '0'), 'hex'), decode('0003' || repeat('01', 32), 'hex'),
-      'ci-server-7d9f8b6c4-x2k8q'
+      'garimpo-7d9f8b6c4-x2k8q'
     );
     INSERT INTO admin_user_passwords (admin_user_id, source, password_hash, set_at)
     SELECT id, 'issued',
@@ -154,12 +154,12 @@ async fn a_log_holds_what_it_was_given_and_its_body_sealed_or_none_where_empty()
             (
                 *first,
                 Some(*session),
-                "/ci.admin.v1.AdminService/WhoAmI".to_owned(),
+                "/garimpo.admin.v1.AdminService/WhoAmI".to_owned(),
                 Some(b"a body".to_vec()),
                 Some(COMMIT.to_owned()),
                 Some(vec![0xab; 16]),
             ),
-            (*second, None, "/ci.admin.v1.AdminService/SignIn".to_owned(), None, None, None,),
+            (*second, None, "/garimpo.admin.v1.AdminService/SignIn".to_owned(), None, None, None,),
         ]
     );
 }
@@ -216,7 +216,7 @@ fn a_method_s_name_is_at_most_64_bytes() {
 fn each_refusal_says_what_a_value_has_to_be() {
     assert_eq!(
         database::queries::admin_logs::NotAMethod::OtherService.to_string(),
-        "a method of a service other than ci.admin.v1.AdminService"
+        "a method of a service other than garimpo.admin.v1.AdminService"
     );
     assert_eq!(
         database::queries::admin_logs::NotAMethod::Name.to_string(),

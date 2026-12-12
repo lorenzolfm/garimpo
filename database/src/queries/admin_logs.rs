@@ -3,7 +3,7 @@ use diesel::expression_methods::ExpressionMethods as _;
 
 pub type BodyClass = seal::AdminLog;
 
-pub const SERVICE: &str = "ci.admin.v1.AdminService";
+pub const SERVICE: &str = "garimpo.admin.v1.AdminService";
 
 pub const METHOD_NAME_BYTES_MAX: usize = 64;
 
