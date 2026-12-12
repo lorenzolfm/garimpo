@@ -57,7 +57,11 @@ export function ci(): GarimpoServiceClient {
 export function admin(): AdminServiceClient {
   if (!adminClient) {
     adminClient = new AdminServiceClient(
-      parseEndpoint("GARIMPO_ADMIN_GRPC_URL", env.GARIMPO_ADMIN_GRPC_URL, DEV_GARIMPO_ADMIN_GRPC_TARGET),
+      parseEndpoint(
+        "GARIMPO_ADMIN_GRPC_URL",
+        env.GARIMPO_ADMIN_GRPC_URL,
+        DEV_GARIMPO_ADMIN_GRPC_TARGET,
+      ),
       credentials.createInsecure(),
       CHANNEL_OPTIONS,
     );

@@ -1,10 +1,11 @@
-pub const COMMIT: Option<database::queries::admin_logs::Commit> = match option_env!("GARIMPO_COMMIT") {
-    None => None,
-    Some(text) => match database::queries::admin_logs::Commit::new(text) {
-        Ok(commit) => Some(commit),
-        Err(_) => panic!("GARIMPO_COMMIT is a commit's 40 lowercase hex digits"),
-    },
-};
+pub const COMMIT: Option<database::queries::admin_logs::Commit> =
+    match option_env!("GARIMPO_COMMIT") {
+        None => None,
+        Some(text) => match database::queries::admin_logs::Commit::new(text) {
+            Ok(commit) => Some(commit),
+            Err(_) => panic!("GARIMPO_COMMIT is a commit's 40 lowercase hex digits"),
+        },
+    };
 
 pub const BODY_BYTES_MAX: usize = 64 * 1024;
 
