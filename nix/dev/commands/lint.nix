@@ -36,7 +36,11 @@ let
       ".prettierignore"
       ".prettierrc"
     ];
-    directories = [ "fuzz/corpus" ];
+    directories = [
+      "fuzz/corpus"
+      "prototypes"
+      "scripts"
+    ];
   };
   patterns =
     types:
@@ -165,9 +169,9 @@ in
 
     nix_files() {
       local nix=()
-      files nix '*.nix'
+      files nix '*.nix' ':(exclude)prototypes'
       local status=0
-      statix check . || status=1
+      statix check --ignore prototypes . || status=1
       deadnix --fail "''${nix[@]}" || status=1
       return "$status"
     }

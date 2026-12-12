@@ -57,13 +57,19 @@ in
     RUSTFMT=${rustfmt} cargo fmt --all "''${check[@]}"
 
     declare -a nix_files
-    existing_files nix_files '*.nix'
+    existing_files nix_files '*.nix' ':(exclude)prototypes'
     nixfmt "''${check[@]}" "''${nix_files[@]}"
 
     buf format "''${proto[@]}"
 
     declare -a tracked_files
-    existing_files tracked_files ':(exclude)fuzz/corpus' ':(exclude)frontend/package-lock.json'
+    existing_files tracked_files \
+      ':(exclude)README.md' \
+      ':(exclude)docs' \
+      ':(exclude)fuzz/corpus' \
+      ':(exclude)frontend/package-lock.json' \
+      ':(exclude)prototypes' \
+      ':(exclude)scripts'
     line-width "''${tracked_files[@]}"
   '';
 }

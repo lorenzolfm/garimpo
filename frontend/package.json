@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "proto": "sh scripts/proto.sh",
-    "dev": "vite dev",
+    "dev": "npm run proto && vite dev",
     "build": "npm run proto && vite build",
     "preview": "vite preview",
     "check": "npm run proto && svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",

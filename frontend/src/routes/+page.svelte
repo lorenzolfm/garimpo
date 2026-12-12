@@ -22,7 +22,7 @@
         <span class="text-emerald-300">gRPC: {data.backend.message}</span>
       {:else}
         <span class="h-2 w-2 rounded-full bg-rose-400"></span>
-        <span class="text-rose-300" title={data.backend.detail}>gRPC unreachable</span>
+        <span class="text-rose-300">gRPC unreachable</span>
       {/if}
     </div>
   </div>

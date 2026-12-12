@@ -15,13 +15,38 @@ const CHANNEL_OPTIONS = {
   "grpc.keepalive_permit_without_calls": 1,
 };
 
+const TIMEOUT_MS_DEFAULT = 5_000;
+const TIMEOUT_MS_MAX = 30_000;
+const DEV_CI_GRPC_TARGET = "127.0.0.1:50051";
+const DEV_CI_ADMIN_GRPC_TARGET = "127.0.0.1:50052";
+
 let ciClient: CiServiceClient | undefined;
 let adminClient: AdminServiceClient | undefined;
+
+function parseEndpoint(name: string, raw: string | undefined, devDefault: string): string {
+  if (raw === undefined) {
+    if (env.NODE_ENV === "production") {
+      throw new Error(`${name} is required when NODE_ENV=production`);
+    }
+    return devDefault;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new Error(`${name} must not be empty`);
+  }
+  if (/\s/.test(trimmed)) {
+    throw new Error(`${name} must not contain whitespace`);
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    throw new Error(`${name} must be a gRPC target (host:port), not an HTTP URL`);
+  }
+  return trimmed;
+}
 
 export function ci(): CiServiceClient {
   if (!ciClient) {
     ciClient = new CiServiceClient(
-      env.CI_GRPC_URL || "127.0.0.1:50051",
+      parseEndpoint("CI_GRPC_URL", env.CI_GRPC_URL, DEV_CI_GRPC_TARGET),
       credentials.createInsecure(),
       CHANNEL_OPTIONS,
     );
@@ -32,7 +57,7 @@ export function ci(): CiServiceClient {
 export function admin(): AdminServiceClient {
   if (!adminClient) {
     adminClient = new AdminServiceClient(
-      env.CI_ADMIN_GRPC_URL || "127.0.0.1:50052",
+      parseEndpoint("CI_ADMIN_GRPC_URL", env.CI_ADMIN_GRPC_URL, DEV_CI_ADMIN_GRPC_TARGET),
       credentials.createInsecure(),
       CHANNEL_OPTIONS,
     );
@@ -54,7 +79,12 @@ export function unary<Client, Req, Res>(
   options: { metadata?: Metadata; timeoutMs?: number } = {},
 ): Promise<Res> {
   const metadata = options.metadata ?? new Metadata();
-  const timeoutMs = options.timeoutMs ?? 5_000;
+  const timeoutMs = options.timeoutMs ?? TIMEOUT_MS_DEFAULT;
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > TIMEOUT_MS_MAX) {
+    return Promise.reject(
+      new RangeError(`gRPC timeoutMs must be an integer in 1..${TIMEOUT_MS_MAX}, got ${timeoutMs}`),
+    );
+  }
   const callOptions: CallOptions = { deadline: Date.now() + timeoutMs };
   return new Promise((resolve, reject) => {
     method.call(client, request, metadata, callOptions, (err, res) => {
@@ -72,5 +102,8 @@ export function unary<Client, Req, Res>(
 export async function ping(): Promise<string> {
   const client = ci();
   const response = await unary(client, client.ping, {});
+  if (response.message.length === 0) {
+    throw new Error("gRPC Ping returned an empty message");
+  }
   return response.message;
 }

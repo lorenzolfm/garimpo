@@ -8,9 +8,9 @@ export const load: PageServerLoad = async () => {
       backend: { ok: true as const, message },
     };
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
+    console.error("gRPC ping failed:", error);
     return {
-      backend: { ok: false as const, detail },
+      backend: { ok: false as const },
     };
   }
 };
