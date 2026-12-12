@@ -1,0 +1,48 @@
+# Example caller workflow for `lorenzolfm/serialmint` (Public service repo)
+# Replaces 315 lines of duplicated YAML with ~45 lines.
+name: ci
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    uses: lorenzolfm/nix-ci/.github/workflows/rust-nix-ci.yml@<PINNED_COMMIT_SHA>
+    with:
+      nix_ci_flake: github:lorenzolfm/nix-ci/<PINNED_COMMIT_SHA>
+      self_hosted_runner: ${{ vars.SELF_HOSTED_RUNNER }}
+      attic_cache: ${{ vars.ATTIC_CACHE }}
+      extra_outputs: packages.x86_64-linux.default packages.x86_64-linux.image
+      run_dev_deny: true
+      run_dev_lint: true
+      check_migrations_grow: true
+      migrations_exclude_globs: >-
+        migrations/2026-11-08-130256-0000_samples/
+        migrations/2026-11-11-120000-0000_cron_runs/
+        migrations/2026-11-11-190000-0000_cron_runs_deadline_and_delete/
+      image_smoke_output: packages.x86_64-linux.image
+      image_smoke_script: scripts/ci/smoke-image.sh
+    secrets:
+      ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+
+  publish:
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: [ci]
+    permissions:
+      contents: read
+      packages: write
+    uses: lorenzolfm/nix-ci/.github/workflows/rust-nix-publish.yml@<PINNED_COMMIT_SHA>
+    with:
+      nix_ci_flake: github:lorenzolfm/nix-ci/<PINNED_COMMIT_SHA>
+      self_hosted_runner: ${{ vars.SELF_HOSTED_RUNNER }}
+      images_json: '[{"attr":"packages.x86_64-linux.image","suffix":""}]'

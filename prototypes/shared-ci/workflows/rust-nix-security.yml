@@ -1,0 +1,341 @@
+# Reusable weekly security scan + nixpkgs auto-PR workflow
+# (candidate for public `lorenzolfm/nix-ci`).
+#
+# Required caller job permissions (GitHub Actions validates all nested jobs
+# statically even when `update_nixpkgs` is false):
+#   permissions:
+#     contents: write
+#     pull-requests: write
+
+name: rust-nix-security
+
+on:
+  workflow_call:
+    inputs:
+      trusted_actor:
+        description: GitHub login permitted to use self-hosted runners on workflow_dispatch
+        type: string
+        default: lorenzolfm
+      self_hosted_runner:
+        description: Optional JSON array of self-hosted runner labels, or empty for ubuntu-latest
+        type: string
+        default: ""
+      run_vulnix:
+        description: Run `dev vulnix` against `.#default` runtime closure
+        type: boolean
+        default: true
+      run_proptest_sweep:
+        description: Run randomized `PROPTEST_CASES` sweep via `dev test --profile sweep`
+        type: boolean
+        default: false
+      proptest_cases:
+        description: Number of proptest cases for randomized sweep (>= 1)
+        type: number
+        default: 2048
+      update_nixpkgs:
+        description: Open/update a `nixpkgs-update` PR when nixos-unstable advances
+        type: boolean
+        default: true
+
+jobs:
+  scan:
+    runs-on: >-
+      ${{
+        (inputs.self_hosted_runner != ''
+         && inputs.trusted_actor != ''
+         && (github.event_name == 'schedule'
+             || (github.event_name == 'workflow_dispatch'
+                 && github.actor == inputs.trusted_actor)))
+        && fromJSON(inputs.self_hosted_runner)
+        || 'ubuntu-latest'
+      }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Validate workflow inputs
+        id: validate
+        env:
+          SELF_HOSTED_RUNNER: ${{ inputs.self_hosted_runner }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$SELF_HOSTED_RUNNER" ]]; then
+            if ! jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and length > 0)' >/dev/null 2>&1 <<< "$SELF_HOSTED_RUNNER"; then
+              echo "self_hosted_runner must be empty or a non-empty JSON array of non-empty strings" >&2
+              exit 1
+            fi
+          fi
+
+      - id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check for pre-installed Nix
+        id: nix-check
+        run: |
+          set -euo pipefail
+          if command -v nix >/dev/null 2>&1; then
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - id: nix-install
+        if: ${{ steps.nix-check.outputs.installed != 'true' }}
+        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            connect-timeout = 5
+            fallback = true
+
+      - name: Cargo deny
+        id: deny
+        run: nix run --no-update-lock-file .#dev -- deny
+
+      - name: Build default closure
+        id: build
+        if: >-
+          ${{ !cancelled()
+          && steps.validate.outcome == 'success'
+          && steps.checkout.outcome == 'success'
+          && (steps.nix-check.outputs.installed == 'true' || steps.nix-install.outcome == 'success')
+          && inputs.run_vulnix }}
+        run: nix build --no-update-lock-file --no-link .#default
+
+      - name: Vulnix closure scan
+        if: ${{ !cancelled() && inputs.run_vulnix && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          attempts=3
+          for attempt in $(seq "$attempts"); do
+            status=0
+            nix run --no-update-lock-file .#dev -- vulnix || status=$?
+            case "$status" in
+              0 | 2) exit "$status" ;;
+            esac
+            echo "vulnix failed with $status (attempt $attempt/$attempts)" >&2
+            if [[ "$attempt" -lt "$attempts" ]]; then
+              sleep 60
+            fi
+          done
+          exit "$status"
+
+  properties:
+    if: ${{ inputs.run_proptest_sweep }}
+    runs-on: >-
+      ${{
+        (inputs.self_hosted_runner != ''
+         && inputs.trusted_actor != ''
+         && (github.event_name == 'schedule'
+             || (github.event_name == 'workflow_dispatch'
+                 && github.actor == inputs.trusted_actor)))
+        && fromJSON(inputs.self_hosted_runner)
+        || 'ubuntu-latest'
+      }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: Validate workflow inputs
+        env:
+          SELF_HOSTED_RUNNER: ${{ inputs.self_hosted_runner }}
+          PROPTEST_CASES: ${{ inputs.proptest_cases }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$SELF_HOSTED_RUNNER" ]]; then
+            if ! jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and length > 0)' >/dev/null 2>&1 <<< "$SELF_HOSTED_RUNNER"; then
+              echo "self_hosted_runner must be empty or a non-empty JSON array of non-empty strings" >&2
+              exit 1
+            fi
+          fi
+          if [[ ! "$PROPTEST_CASES" =~ ^[1-9][0-9]*$ ]]; then
+            echo "proptest_cases must be a positive integer, got: $PROPTEST_CASES" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check for pre-installed Nix
+        id: nix-check
+        run: |
+          set -euo pipefail
+          if command -v nix >/dev/null 2>&1; then
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: ${{ steps.nix-check.outputs.installed != 'true' }}
+        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            connect-timeout = 5
+            fallback = true
+
+      - name: Property tests on a random seed
+        env:
+          PROPTEST_CASES: ${{ inputs.proptest_cases }}
+        run: |
+          set -euo pipefail
+          seed=$(od --address-radix=n --read-bytes=8 --format=u8 /dev/urandom | tr --delete '[:space:]')
+          export PROPTEST_RNG_SEED="$seed"
+          reproduce="PROPTEST_RNG_SEED=$seed PROPTEST_CASES=$PROPTEST_CASES dev test --profile sweep"
+          echo "On seed $seed: $reproduce"
+          status=0
+          nix run --no-update-lock-file .#dev -- test --profile sweep || status=$?
+          if [[ "$status" -ne 0 ]]; then
+            echo "::error title=Property tests failed on seed $seed::$reproduce"
+          fi
+          exit "$status"
+
+  update:
+    if: ${{ inputs.update_nixpkgs }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.update.outputs.changed }}
+      base: ${{ steps.update.outputs.base }}
+      from: ${{ steps.update.outputs.from }}
+      to: ${{ steps.update.outputs.to }}
+      date: ${{ steps.update.outputs.date }}
+      default-branch: ${{ steps.default-branch.outputs.branch }}
+    steps:
+      - name: Default branch
+        id: default-branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          branch=$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)
+          test -n "$branch"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.default-branch.outputs.branch }}
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            connect-timeout = 5
+            fallback = true
+
+      - name: Update nixpkgs
+        id: update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          nixpkgs_node() {
+            jq --exit-status --raw-output '
+              .nodes[.root].inputs.nixpkgs as $ref
+              | if ($ref | type) == "string" then $ref else error("root nixpkgs input is not a direct lock node") end
+            ' flake.lock
+          }
+          nixpkgs_rev() {
+            local node
+            node="$(nixpkgs_node)"
+            jq --exit-status --raw-output --arg node "$node" '.nodes[$node].locked.rev' flake.lock
+          }
+          from=$(nixpkgs_rev)
+          nix flake update nixpkgs
+          if git diff --quiet -- flake.lock; then
+            echo changed=false >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          to=$(nixpkgs_rev)
+          status=$(gh api "repos/NixOS/nixpkgs/compare/$from...$to" --jq .status)
+          if [[ "$status" == "behind" ]]; then
+            echo changed=false >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          test "$status" = ahead
+          node="$(nixpkgs_node)"
+          last_modified="$(jq --exit-status --arg node "$node" '.nodes[$node].locked.lastModified' flake.lock)"
+          date=$(date --utc --date "@$last_modified" +%F)
+          {
+            echo changed=true
+            echo "base=$(git rev-parse HEAD)"
+            echo "from=$from"
+            echo "to=$to"
+            echo "date=$date"
+          } >> "$GITHUB_OUTPUT"
+
+      - if: ${{ steps.update.outputs.changed == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: flake-lock
+          path: flake.lock
+          if-no-files-found: error
+          retention-days: 1
+
+  open-pr:
+    needs: update
+    if: ${{ needs.update.outputs.changed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      BRANCH: nixpkgs-update
+      BASE: ${{ needs.update.outputs.base }}
+      FROM: ${{ needs.update.outputs.from }}
+      TO: ${{ needs.update.outputs.to }}
+      DATE: ${{ needs.update.outputs.date }}
+      DEFAULT_BRANCH: ${{ needs.update.outputs.default-branch }}
+      GH_TOKEN: ${{ github.token }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.update.outputs.base }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: flake-lock
+          path: ${{ runner.temp }}/update
+
+      - name: Open or update the pull request
+        run: |
+          set -euo pipefail
+          lock="$RUNNER_TEMP/update/flake.lock"
+          bot='41898282+github-actions[bot]@users.noreply.github.com'
+          pr=$(gh pr list --head "$BRANCH" --base "$DEFAULT_BRANCH" --state open \
+            --json number,isCrossRepository,author \
+            --jq '[.[] | select(.isCrossRepository | not)
+              | select(.author.login == "app/github-actions")] | .[0].number // empty')
+          seen=$(git ls-remote origin "refs/heads/$BRANCH")
+          seen=${seen%%[[:space:]]*}
+          if [[ -n "$seen" ]]; then
+            git fetch --depth 2 origin "$seen"
+            wrote=$(git log -1 --format='%ae %ce' "$seen")
+            files=$(git diff-tree --no-commit-id --name-only -r "$seen")
+            if [[ "$wrote" != "$bot $bot" || "$files" != "flake.lock" ]]; then
+              echo "$BRANCH is at $seen, which this job didn't write" >&2
+              exit 1
+            fi
+            if [[ -n "$pr" ]] && git show "$seen:flake.lock" | cmp --silent - "$lock"; then
+              exit 0
+            fi
+          fi
+          title="chore: nixpkgs to $DATE (${TO:0:7})"
+          nixpkgs=https://github.com/NixOS/nixpkgs
+          body="Moves \`nixpkgs\` from [\`${FROM:0:7}\`]($nixpkgs/commit/$FROM) to [\`${TO:0:7}\`]($nixpkgs/commit/$TO), of $DATE: [what changed]($nixpkgs/compare/$FROM...$TO). Opened by [the \`security\` workflow]($RUN_URL), on $BASE."
+          cp "$lock" flake.lock
+          git -c user.name='github-actions[bot]' -c user.email="$bot" commit --quiet --message "$title" -- flake.lock
+          git push --force-with-lease="refs/heads/$BRANCH:$seen" origin "HEAD:refs/heads/$BRANCH"
+          if [[ -z "$pr" ]]; then
+            gh pr create --base "$DEFAULT_BRANCH" --head "$BRANCH" --title "$title" --body "$body"
+          else
+            gh pr edit "$pr" --title "$title" --body "$body"
+          fi
