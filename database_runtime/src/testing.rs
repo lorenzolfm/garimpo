@@ -530,7 +530,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = format!("postgres://postgres@127.0.0.1:{port}");
 
-        let dev = format!("{server}/ci?connect_timeout=1");
+        let dev = format!("{server}/garimpo?connect_timeout=1");
         let dev = crate::testing::clone_template(&dev, crate::testing::Source::Migrated).await;
         let tcp = format!("{server}/{}?connect_timeout=1", template_name());
         let tcp = crate::testing::clone_template(&tcp, crate::testing::Source::Empty).await;
