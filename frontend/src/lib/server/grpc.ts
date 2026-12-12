@@ -17,8 +17,8 @@ const CHANNEL_OPTIONS = {
 
 const TIMEOUT_MS_DEFAULT = 5_000;
 const TIMEOUT_MS_MAX = 30_000;
-const DEV_CI_GRPC_TARGET = "127.0.0.1:50051";
-const DEV_CI_ADMIN_GRPC_TARGET = "127.0.0.1:50052";
+const DEV_GARIMPO_GRPC_TARGET = "127.0.0.1:50051";
+const DEV_GARIMPO_ADMIN_GRPC_TARGET = "127.0.0.1:50052";
 
 let ciClient: GarimpoServiceClient | undefined;
 let adminClient: AdminServiceClient | undefined;
@@ -46,7 +46,7 @@ function parseEndpoint(name: string, raw: string | undefined, devDefault: string
 export function ci(): GarimpoServiceClient {
   if (!ciClient) {
     ciClient = new GarimpoServiceClient(
-      parseEndpoint("CI_GRPC_URL", env.CI_GRPC_URL, DEV_CI_GRPC_TARGET),
+      parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
       credentials.createInsecure(),
       CHANNEL_OPTIONS,
     );
@@ -57,7 +57,7 @@ export function ci(): GarimpoServiceClient {
 export function admin(): AdminServiceClient {
   if (!adminClient) {
     adminClient = new AdminServiceClient(
-      parseEndpoint("CI_ADMIN_GRPC_URL", env.CI_ADMIN_GRPC_URL, DEV_CI_ADMIN_GRPC_TARGET),
+      parseEndpoint("GARIMPO_ADMIN_GRPC_URL", env.GARIMPO_ADMIN_GRPC_URL, DEV_GARIMPO_ADMIN_GRPC_TARGET),
       credentials.createInsecure(),
       CHANNEL_OPTIONS,
     );

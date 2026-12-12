@@ -154,7 +154,7 @@
                 platforms = systems;
               };
             }
-            // pkgs.lib.optionalAttrs (self ? rev) { CI_COMMIT = self.rev; }
+            // pkgs.lib.optionalAttrs (self ? rev) { GARIMPO_COMMIT = self.rev; }
           );
 
           ciWorker = craneLib.buildPackage (
