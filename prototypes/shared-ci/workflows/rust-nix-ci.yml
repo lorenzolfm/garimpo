@@ -1,0 +1,301 @@
+# Reusable Rust + Nix PR/push CI workflow (candidate for public `lorenzolfm/nix-ci`).
+#
+# Design constraints:
+# - ZERO private homelab hostnames, Tailscale OAuth IDs, or secrets hardcoded.
+# - Fork PRs and PRs not authored by `inputs.trusted_actor` ALWAYS fall back to
+#   GitHub-hosted `ubuntu-latest` (never routed to self-hosted runners).
+# - All Nix checks + optional extra outputs run in ONE consolidated job via
+#   `nix-fast-build`, eliminating 8-14x VM fragmentation and sharing one warm
+#   /nix/store + cargoArtifacts.
+
+name: rust-nix-ci
+
+on:
+  workflow_call:
+    inputs:
+      trusted_actor:
+        description: GitHub login permitted to use self-hosted runners on non-fork events
+        type: string
+        default: lorenzolfm
+      self_hosted_runner:
+        description: >-
+          JSON array of self-hosted runner labels for trusted runs (e.g.
+          '["self-hosted","linux","x64","nix"]'), or empty to use ubuntu-latest.
+        type: string
+        default: ""
+      nix_ci_flake:
+        description: Pinned flake reference providing `nix-ci-run`
+        type: string
+        required: true
+      extra_outputs:
+        description: >-
+          Space-separated extra flake output attrs beyond checks.x86_64-linux
+          (e.g. "packages.x86_64-linux.default packages.x86_64-linux.image").
+        type: string
+        default: ""
+      eval_workers:
+        description: Parallel nix-eval-jobs worker count
+        type: number
+        default: 4
+      attic_cache:
+        description: Optional Attic cache name for nix-fast-build --attic-cache (trusted runs only)
+        type: string
+        default: ""
+      attic_endpoint:
+        description: Optional Attic server URL (leave empty if runner nix.conf handles Attic)
+        type: string
+        default: ""
+      skip_cached:
+        description: Skip derivations already present in configured binary caches
+        type: boolean
+        default: false
+      run_dev_deny:
+        description: Run `nix run --no-update-lock-file .#dev -- deny` (online RustSec advisories)
+        type: boolean
+        default: false
+      run_dev_lint:
+        description: Run `nix run --no-update-lock-file .#dev -- lint --against HEAD^1`
+        type: boolean
+        default: false
+      check_migrations_grow:
+        description: Enforce append-only Diesel migrations against HEAD^1
+        type: boolean
+        default: false
+      migrations_exclude_globs:
+        description: Optional space-separated git pathspec excludes for legacy migrations
+        type: string
+        default: ""
+      rebuild_outputs:
+        description: Optional space-separated flake attrs to verify with `nix build --rebuild`
+        type: string
+        default: ""
+      image_smoke_output:
+        description: Optional flake attr for OCI image to load and smoke-test
+        type: string
+        default: ""
+      image_smoke_script:
+        description: Optional repo-relative script path to smoke-test loaded OCI image
+        type: string
+        default: ""
+      publish_images_json:
+        description: >-
+          Optional JSON array of {attr, suffix} objects to push to GHCR on main
+          (e.g. '[{"attr":"packages.x86_64-linux.image","suffix":""}]').
+        type: string
+        default: "[]"
+      timeout_minutes:
+        description: Timeout for the main Nix CI job
+        type: number
+        default: 30
+    secrets:
+      ATTIC_TOKEN:
+        description: Optional Attic push token (only needed if runner does not have local auth)
+        required: false
+
+jobs:
+  # Evaluates trust once on a lightweight GitHub-hosted runner (or inline via outputs)
+  # so every downstream job uses identical, tamper-evident routing decisions.
+  # Defense in depth: the self-hosted runner dispatcher MUST also verify
+  # sender == trusted_actor and non-fork before spawning a runner.
+  nix:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: >-
+      ${{
+        (inputs.self_hosted_runner != ''
+         && github.actor == inputs.trusted_actor
+         && (github.event_name != 'pull_request'
+             || github.event.pull_request.head.repo.full_name == github.repository))
+        && fromJSON(inputs.self_hosted_runner)
+        || 'ubuntu-latest'
+      }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+    env:
+      TRUSTED_SELF_HOSTED: >-
+        ${{
+          inputs.self_hosted_runner != ''
+          && github.actor == inputs.trusted_actor
+          && (github.event_name != 'pull_request'
+              || github.event.pull_request.head.repo.full_name == github.repository)
+        }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ (inputs.check_migrations_grow || inputs.run_dev_lint) && 2 || 1 }}
+
+      - name: Migrations only grow
+        if: ${{ inputs.check_migrations_grow && github.event_name == 'pull_request' }}
+        env:
+          EXCLUDES: ${{ inputs.migrations_exclude_globs }}
+        run: |
+          set -euo pipefail
+          excludes=()
+          for glob in $EXCLUDES; do
+            excludes+=(":(exclude)$glob")
+          done
+          changed="$(git diff --no-renames --name-only --diff-filter=a HEAD^1 HEAD -- migrations/ "${excludes[@]}")"
+          if [ -n "$changed" ]; then
+            printf '%s\n' "$changed" >&2
+            echo "a database that ran these never sees the change: add a new migration" >&2
+            exit 1
+          fi
+          newest="$(git ls-tree --name-only HEAD^1 migrations/ | sort | tail -n 1)"
+          git diff --name-only --diff-filter=A HEAD^1 HEAD -- migrations/ |
+            cut -d / -f 1,2 | sort -u |
+            while read -r added; do
+              if [[ -n "$added" && ! "$added" > "$newest" ]]; then
+                echo "$added has to sort after $newest, which main holds: rename it" >&2
+                exit 1
+              fi
+            done
+
+      # Only install Nix on ephemeral GitHub-hosted fallback runners;
+      # self-hosted homelab-2 runners already have Nix + warm /nix/store.
+      - name: Check for pre-installed Nix
+        id: nix-check
+        run: |
+          if command -v nix >/dev/null 2>&1; then
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Nix (GitHub-hosted fallback)
+        if: ${{ steps.nix-check.outputs.installed != 'true' }}
+        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            keep-outputs = true
+            connect-timeout = 5
+            fallback = true
+
+      # Dependency-only Nix store cache for GitHub-hosted fallback runs.
+      # Intentionally EXCLUDES '**/*.rs' so source edits never bust the key.
+      - name: Cache Nix store (GitHub-hosted fallback)
+        if: ${{ env.TRUSTED_SELF_HOSTED != 'true' }}
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: >-
+            nix-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
+            'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml') }}
+          restore-prefixes-first-match: nix-ci-${{ runner.os }}-${{ runner.arch }}-
+          save: ${{ github.ref == 'refs/heads/main' }}
+          gc-max-store-size: 4G
+
+      - name: Authenticate Attic (optional)
+        if: >-
+          ${{ env.TRUSTED_SELF_HOSTED == 'true'
+          && inputs.attic_cache != ''
+          && inputs.attic_endpoint != '' }}
+        env:
+          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+          ATTIC_ENDPOINT: ${{ inputs.attic_endpoint }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$ATTIC_TOKEN" ]]; then
+            echo "No ATTIC_TOKEN provided; assuming runner-local Attic auth."
+            exit 0
+          fi
+          attic login ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
+
+      - name: Run Nix checks and extra outputs
+        env:
+          NIX_CI_FLAKE: ${{ inputs.nix_ci_flake }}
+          EXTRA_OUTPUTS: ${{ inputs.extra_outputs }}
+          EVAL_WORKERS: ${{ inputs.eval_workers }}
+          ATTIC_CACHE: ${{ env.TRUSTED_SELF_HOSTED == 'true' && inputs.attic_cache || '' }}
+          SKIP_CACHED: ${{ inputs.skip_cached }}
+        run: |
+          set -euo pipefail
+          args=(
+            --flake .
+            --eval-workers "$EVAL_WORKERS"
+          )
+          for out in $EXTRA_OUTPUTS; do
+            args+=(--extra-output "$out")
+          done
+          if [[ -n "$ATTIC_CACHE" ]]; then
+            args+=(--attic-cache "$ATTIC_CACHE")
+          fi
+          if [[ "$SKIP_CACHED" == "true" ]]; then
+            args+=(--skip-cached)
+          fi
+          nix run --no-update-lock-file "$NIX_CI_FLAKE#nix-ci-run" -- "${args[@]}"
+
+      - name: Verify reproducible outputs (--rebuild)
+        if: ${{ !cancelled() && inputs.rebuild_outputs != '' }}
+        env:
+          REBUILD_OUTPUTS: ${{ inputs.rebuild_outputs }}
+        run: |
+          set -euo pipefail
+          targets=()
+          for attr in $REBUILD_OUTPUTS; do
+            targets+=(".#$attr")
+          done
+          nix build -L --no-update-lock-file --no-link --rebuild "${targets[@]}"
+
+      - name: Online advisories (dev deny)
+        if: ${{ !cancelled() && inputs.run_dev_deny }}
+        run: nix run --no-update-lock-file .#dev -- deny
+
+      - name: Git-aware repo lints (dev lint)
+        if: ${{ !cancelled() && inputs.run_dev_lint }}
+        run: nix run --no-update-lock-file .#dev -- lint --against HEAD^1
+
+      - name: Smoke-test OCI image
+        if: ${{ !cancelled() && inputs.image_smoke_output != '' && inputs.image_smoke_script != '' }}
+        env:
+          IMAGE_ATTR: ${{ inputs.image_smoke_output }}
+          SMOKE_SCRIPT: ${{ inputs.image_smoke_script }}
+        run: |
+          set -euo pipefail
+          nix build -L --no-update-lock-file --out-link result-image ".#$IMAGE_ATTR"
+          bash "$SMOKE_SCRIPT" result-image
+
+  publish:
+    if: ${{ github.ref == 'refs/heads/main' && inputs.publish_images_json != '[]' }}
+    needs: [nix]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: publish-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            fallback = true
+
+      - name: Build and push OCI images to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGES_JSON: ${{ inputs.publish_images_json }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          tip="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+
+          jq -r '.[] | [.attr, (.suffix // "")] | @tsv' <<< "$IMAGES_JSON" |
+            while IFS=$'\t' read -r attr suffix; do
+              nix build -L --no-update-lock-file --out-link result-publish ".#$attr"
+              image="$(docker load --input result-publish | sed -n 's/^Loaded image: //p')"
+              target="ghcr.io/${GITHUB_REPOSITORY,,}${suffix}"
+              docker tag "$image" "$target:sha-$GITHUB_SHA"
+              docker push "$target:sha-$GITHUB_SHA"
+              if [[ "$tip" == "$GITHUB_SHA" ]]; then
+                docker tag "$image" "$target:main"
+                docker push "$target:main"
+              fi
+              rm -f result-publish
+            done

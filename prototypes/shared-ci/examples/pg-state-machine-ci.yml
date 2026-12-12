@@ -1,0 +1,26 @@
+# Example caller workflow for `lorenzolfm/pg-state-machine` (Private library repo)
+# Replaces 180 lines of duplicated YAML with 22 lines.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    uses: lorenzolfm/nix-ci/.github/workflows/rust-nix-ci.yml@<PINNED_COMMIT_SHA>
+    with:
+      nix_ci_flake: github:lorenzolfm/nix-ci/<PINNED_COMMIT_SHA>
+      self_hosted_runner: ${{ vars.SELF_HOSTED_RUNNER }}
+      attic_cache: ${{ vars.ATTIC_CACHE }}
+      run_dev_deny: true
+    secrets:
+      ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}

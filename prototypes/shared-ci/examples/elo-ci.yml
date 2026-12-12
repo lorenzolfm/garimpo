@@ -1,0 +1,36 @@
+# Example caller workflow for `lorenzolfm/elo` (Public flake-parts repo)
+# Replaces 243 lines and 14 VMs per PR with 1 consolidated Nix job.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    permissions:
+      contents: read
+      packages: write
+    uses: lorenzolfm/nix-ci/.github/workflows/rust-nix-ci.yml@<PINNED_COMMIT_SHA>
+    with:
+      nix_ci_flake: github:lorenzolfm/nix-ci/<PINNED_COMMIT_SHA>
+      self_hosted_runner: ${{ vars.SELF_HOSTED_RUNNER }}
+      attic_cache: ${{ vars.ATTIC_CACHE }}
+      extra_outputs: packages.x86_64-linux.elo-image packages.x86_64-linux.elo-fuzz-image
+      rebuild_outputs: elo elo.cargoArtifacts
+      image_smoke_output: packages.x86_64-linux.elo-image
+      image_smoke_script: scripts/ci/smoke-elo.sh
+      publish_images_json: >-
+        [{"attr":"packages.x86_64-linux.elo-image","suffix":""},
+         {"attr":"packages.x86_64-linux.elo-fuzz-image","suffix":"-fuzz"}]
+    secrets:
+      ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
