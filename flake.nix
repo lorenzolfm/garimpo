@@ -466,7 +466,7 @@
           lineWidth = import ./nix/line-width.nix { inherit pkgs width; };
 
           lineWidthCheck =
-            pkgs.runCommand "ci-line-width"
+            pkgs.runCommand "garimpo-line-width"
               {
                 nativeBuildInputs = [
                   lineWidth
@@ -521,7 +521,7 @@
               + "and nothing else: "
               + toString (builtins.attrNames wrong)
             );
-            pkgs.runCommand "ci-vulnix-whitelist" { } ''
+            pkgs.runCommand "garimpo-vulnix-whitelist" { } ''
               latest=$(date --utc --date 'today + 6 months' +%F)
               check_until() {
                 if [ "$(date --utc --date "$2" +%F 2>/dev/null)" != "$2" ]; then
@@ -542,7 +542,7 @@
             '';
 
           selectExpressionsAreOneValue =
-            pkgs.runCommand "ci-select-expressions"
+            pkgs.runCommand "garimpo-select-expressions"
               {
                 nativeBuildInputs = [ pkgs.gnugrep ];
                 src = pkgs.lib.fileset.toSource {
@@ -580,7 +580,7 @@
             names;
 
           migrations =
-            pkgs.runCommand "ci-migrations"
+            pkgs.runCommand "garimpo-migrations"
               {
                 nativeBuildInputs = [
                   (postgres.cluster { directory = ''"$NIX_BUILD_TOP/postgres"''; })
