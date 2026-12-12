@@ -110,7 +110,7 @@ The baseline routing rule is:
 In production workflows, tighten this into an **explicit event allowlist** plus a **PR author check**:
 
 1. **Allowlist `github.event_name`** (`push`, `workflow_dispatch`, `schedule`, `pull_request`) instead of `!= 'pull_request'` — prevents accidental self-hosted routing if `pull_request_target`, `issue_comment`, or `workflow_run` is ever added.
-2. **Require `github.event.pull_request.user.login == 'lorenzolfm'`** in addition to `github.actor == 'lorenzolfm'` — prevents a maintainer clicking "Re-run jobs" on someone else's PR from elevating `github.actor` to `lorenzolfm`.
+2. **Require `github.triggering_actor == 'lorenzolfm'` and `github.event.pull_request.user.login == 'lorenzolfm'`** in addition to `github.actor == 'lorenzolfm'` — prevents a maintainer clicking "Re-run jobs" on someone else's PR (or another collaborator re-running a `lorenzolfm` run) from routing untrusted or re-triggered runs onto `homelab-2`.
 3. **Compare `head.repo.full_name == github.repository`** (fail-closed) rather than `head.repo.fork != true` (which fails open if `head.repo` is `null` after fork deletion).
 
 #### Option A: Inline `runs-on` (Single-Job or Small Workflows)
@@ -136,7 +136,8 @@ jobs:
     timeout-minutes: 30
     runs-on: >-
       ${{
-        github.actor == 'lorenzolfm' && (
+        github.actor == 'lorenzolfm' &&
+        github.triggering_actor == 'lorenzolfm' && (
           github.event_name == 'push' ||
           github.event_name == 'workflow_dispatch' ||
           github.event_name == 'schedule' ||
@@ -171,6 +172,7 @@ jobs:
         shell: bash
         env:
           ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           EVENT_NAME: ${{ github.event_name }}
           REPO: ${{ github.repository }}
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
@@ -178,7 +180,7 @@ jobs:
         run: |
           set -euo pipefail
           trusted=false
-          if [[ "${ACTOR}" == "lorenzolfm" ]]; then
+          if [[ "${ACTOR}" == "lorenzolfm" && "${TRIGGERING_ACTOR}" == "lorenzolfm" ]]; then
             case "${EVENT_NAME}" in
               push|workflow_dispatch|schedule)
                 trusted=true
@@ -216,6 +218,7 @@ Use this `if:` guard on jobs that **must not** run on `ubuntu-latest` and must b
     timeout-minutes: 15
     if: >-
       github.actor == 'lorenzolfm' &&
+      github.triggering_actor == 'lorenzolfm' &&
       github.event_name == 'push' &&
       github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, x64, homelab-2]
@@ -225,7 +228,8 @@ If a self-hosted-only job must also run on trusted same-repo PRs (never pushing 
 
 ```yaml
     if: >-
-      github.actor == 'lorenzolfm' && (
+      github.actor == 'lorenzolfm' &&
+      github.triggering_actor == 'lorenzolfm' && (
         github.event_name == 'push' ||
         github.event_name == 'workflow_dispatch' ||
         github.event_name == 'schedule' ||
@@ -297,11 +301,13 @@ Every incoming webhook request must pass **all** checks below in order; any fail
    - Reject if no matching same-repo `lorenzolfm` PR exists.
 
 6. **Mitigate the `generate-jitconfig` queued-job race condition:**
-   - GitHub's `POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig` creates a single-use runner scoped to `{owner}/{repo}` + `labels`, **not** bound to a specific `workflow_job.id`. If an untrusted fork PR job requesting `homelab-2` were simultaneously `queued` on the same repository, a newly spawned JIT runner could race and pick up the untrusted job.
-   - **Mandatory mitigation:** Before calling `generate-jitconfig`, query `GET /repos/{owner}/{repo}/actions/runs?status=queued` (and `status=waiting` / `status=in_progress` if checking pending jobs). If **any** queued run on `{owner}/{repo}` fails the Step 4/5 trust assertions (and requests a self-hosted label):
+   - GitHub's `POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig` creates a single-use runner scoped to `{owner}/{repo}` + its effective labels (`{"self-hosted", "linux", "x64", "homelab-2"}`), **not** bound to a specific `workflow_job.id`. Any queued job on `{owner}/{repo}` whose requested `labels` are a subset of the JIT runner's effective labels (for example `runs-on: self-hosted` or `runs-on: [self-hosted, homelab-2]`) can race and steal the runner.
+   - **Critical subtlety — why checking only `status=queued` is NOT sufficient:** A multi-job `workflow_run` transitions to `status: "in_progress"` as soon as its first job (e.g., an `ubuntu-latest` job) starts, while a second job requesting `self-hosted` / `homelab-2` sits `queued` waiting for a runner. Checking only `status=queued` misses that queued job completely.
+   - **Mandatory mitigation:** Before calling `generate-jitconfig`, query **all non-completed workflow runs** on `{owner}/{repo}` (`status` in `{"queued", "in_progress", "waiting", "requested", "pending"}`). For every run that fails the Step 4/5 trust assertions, fetch its jobs (`GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs?filter=latest`). If **any** non-completed job has missing/empty labels or labels that could match our JIT runner's effective labels (failing closed on any API error):
      1. Emit a high-severity audit log / alert,
      2. Optionally cancel the untrusted run via `POST /repos/{owner}/{repo}/actions/runs/{run_id}/cancel` (if the App holds `actions: write`), and
-     3. **Refuse to spawn** any JIT runner for `{owner}/{repo}` until zero untrusted queued runs remain.
+     3. **Refuse to spawn** any JIT runner for `{owner}/{repo}` until zero matching untrusted jobs remain.
+   - **Residual TOCTOU window:** Because an untrusted job could theoretically enter `queued` between this API check and JIT runner pickup, Layer 3 **never replaces Layer 1** (`all_external_contributors`), which blocks untrusted fork PR runs from queuing in the first place.
 
 7. **Anti-DoS rate & concurrency caps:**
    - Enforce a hard global pod cap on `homelab-2` (e.g., max `2`–`4` concurrent runner pods across all repos) and per-repo concurrency cap (e.g., max `2`).
@@ -309,14 +315,18 @@ Every incoming webhook request must pass **all** checks below in order; any fail
 
 8. **Single-use JIT spawn (zero long-lived credentials in the job pod):**
    - Dispatcher calls `POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig` with `runner_group_id: 1`, unique `name`, and `labels: ["homelab-2"]`.
-   - Dispatcher creates an ephemeral Kubernetes `Job` (`backoffLimit: 0`, `ttlSecondsAfterFinished: 300`) passing **only** the single-use `encoded_jit_config` via a per-job ephemeral Secret (deleted on job completion). The runner executes `./run.sh --jitconfig "${ENCODED_JIT_CONFIG}"` and exits after one job.
+   - Dispatcher creates an ephemeral Kubernetes `Job` (`backoffLimit: 0`, `ttlSecondsAfterFinished: 300`) passing **only** the single-use `encoded_jit_config` via a per-job ephemeral Secret (with `ownerReferences` pointing to the `Job` so Kubernetes GC guarantees cleanup even if the dispatcher restarts). The runner reads `ACTIONS_RUNNER_INPUT_JITCONFIG` directly from its environment (`./run.sh` — **never** `--jitconfig` on argv, which leaks credentials into `/proc/1/cmdline`) and exits after one job.
    - The GitHub App private key and installation token **stay inside the dispatcher pod** and are never accessible to the runner pod.
 
 #### Reference Pseudocode (Dispatcher Gate)
 
 ```python
+import re
+
 TRUSTED_USER = "lorenzolfm"
 ALLOWED_EVENTS = frozenset({"push", "pull_request", "workflow_dispatch", "schedule"})
+ACTIVE_RUN_STATUSES = ("queued", "in_progress", "waiting", "requested", "pending")
+HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 ALLOWED_REPOS = frozenset({
     "lorenzolfm/elo",
     "lorenzolfm/serialmint",
@@ -329,9 +339,37 @@ ALLOWED_REPOS = frozenset({
     "lorenzolfm/pg-state-machine",
 })
 REQUIRED_LABEL = "homelab-2"
+# GitHub automatically attaches default labels ("self-hosted", "linux", "x64")
+# alongside custom labels when registering a Linux x64 JIT runner.
+RUNNER_EFFECTIVE_LABELS = frozenset({"self-hosted", "linux", "x64", REQUIRED_LABEL.lower()})
+
+
+def is_valid_sha(value: object) -> bool:
+    return isinstance(value, str) and bool(HEX_SHA_RE.match(value))
+
+
+def job_could_match_runner(job_labels: object) -> bool:
+    # Fail closed if labels are missing, malformed, or empty.
+    if not isinstance(job_labels, list) or not job_labels:
+        return True
+    normalized = {lbl.lower() for lbl in job_labels if isinstance(lbl, str)}
+    if len(normalized) != len(job_labels):
+        return True
+    # A job can claim our JIT runner if its required labels are a subset of the
+    # runner's effective labels, or if it explicitly targets self-hosted / our label.
+    return (
+        normalized.issubset(RUNNER_EFFECTIVE_LABELS)
+        or "self-hosted" in normalized
+        or REQUIRED_LABEL.lower() in normalized
+    )
 
 
 def is_trusted_run(run: dict, repo_id: int, expected_sha: str, gh_client) -> tuple[bool, str]:
+    if not isinstance(repo_id, int) or repo_id <= 0:
+        return False, "invalid repo_id"
+    if not is_valid_sha(expected_sha):
+        return False, "invalid expected_sha"
+
     repo = run.get("repository") or {}
     head_repo = run.get("head_repository")
     actor = (run.get("actor") or {}).get("login")
@@ -355,12 +393,14 @@ def is_trusted_run(run: dict, repo_id: int, expected_sha: str, gh_client) -> tup
         prs = gh_client.get_prs_for_commit(repo["full_name"], expected_sha)
         matching = [
             pr for pr in prs
-            if (pr.get("user") or {}).get("login") == TRUSTED_USER
+            if pr.get("state") == "open"
+            and (pr.get("user") or {}).get("login") == TRUSTED_USER
+            and ((pr.get("base") or {}).get("repo") or {}).get("id") == repo_id
             and ((pr.get("head") or {}).get("repo") or {}).get("id") == repo_id
             and (pr.get("head") or {}).get("sha") == expected_sha
         ]
         if not matching:
-            return False, "no matching same-repo lorenzolfm PR for head_sha"
+            return False, "no matching open same-repo lorenzolfm PR for head_sha"
 
     return True, "ok"
 
@@ -377,29 +417,39 @@ def handle_workflow_job_webhook(headers: dict, raw_body: bytes, payload: dict, g
     repo = payload.get("repository") or {}
     job = payload.get("workflow_job") or {}
     sender = (payload.get("sender") or {}).get("login")
+    repo_id = repo.get("id")
+    repo_full_name = repo.get("full_name")
+    job_head_sha = job.get("head_sha")
 
-    if repo.get("full_name") not in ALLOWED_REPOS:
+    if repo_full_name not in ALLOWED_REPOS:
         return "denied: repo not allowlisted"
     if REQUIRED_LABEL not in (job.get("labels") or []):
         return "ignored: label not matched"
     if sender != TRUSTED_USER:
         return f"denied: untrusted sender {sender}"
+    if not isinstance(repo_id, int) or repo_id <= 0 or not is_valid_sha(job_head_sha):
+        return "denied: invalid repository id or head_sha"
 
-    run = gh_client.get_workflow_run(repo["full_name"], job["run_id"])
-    ok, reason = is_trusted_run(run, repo["id"], job["head_sha"], gh_client)
+    run = gh_client.get_workflow_run(repo_full_name, job["run_id"])
+    ok, reason = is_trusted_run(run, repo_id, job_head_sha, gh_client)
     if not ok:
         return f"denied: {reason}"
 
-    # Race-condition check: ensure no untrusted queued runs exist on this repo
-    for queued in gh_client.list_queued_runs(repo["full_name"]):
-        q_ok, q_reason = is_trusted_run(queued, repo["id"], queued.get("head_sha", ""), gh_client)
-        if not q_ok:
-            log_security_alert(repo["full_name"], queued["id"], q_reason)
-            return f"denied: untrusted queued run {queued['id']} present ({q_reason})"
+    # Race-condition check: inspect ALL non-completed runs (not just status=queued,
+    # since a multi-job run transitions to in_progress as soon as its first job starts).
+    for active_run in gh_client.list_runs_by_statuses(repo_full_name, ACTIVE_RUN_STATUSES):
+        r_sha = active_run.get("head_sha")
+        r_ok, r_reason = is_trusted_run(active_run, repo_id, r_sha, gh_client)
+        if r_ok:
+            continue
+        for active_job in gh_client.list_run_jobs(repo_full_name, active_run["id"]):
+            if active_job.get("status") != "completed" and job_could_match_runner(active_job.get("labels")):
+                log_security_alert(repo_full_name, active_run["id"], active_job.get("id"), r_reason)
+                return f"denied: untrusted active job {active_job.get('id')} in run {active_run['id']} ({r_reason})"
 
-    enforce_concurrency_and_rate_limits(repo["full_name"])
-    jit_config = gh_client.generate_jitconfig(repo["full_name"], labels=[REQUIRED_LABEL])
-    spawn_ephemeral_k8s_job(repo["full_name"], job["id"], jit_config)
+    enforce_concurrency_and_rate_limits(repo_full_name)
+    jit_config = gh_client.generate_jitconfig(repo_full_name, labels=[REQUIRED_LABEL])
+    spawn_ephemeral_k8s_job(repo_full_name, job["id"], jit_config)
     return "spawned"
 ```
 
@@ -490,17 +540,14 @@ spec:
             - name: ACTIONS_RUNNER_INPUT_JITCONFIG
               valueFrom:
                 secretKeyRef:
-                  name: runner-jit-<job-id> # Single-use JIT config, deleted after job
+                  name: runner-jit-<job-id> # Single-use JIT config with ownerReferences -> Job
                   key: jitconfig
             - name: ATTIC_ENDPOINT
               value: http://attic.default.svc.cluster.local:8080
-          command: ["/bin/bash", "-c"]
-          args:
-            - |
-              set -euo pipefail
-              jit="${ACTIONS_RUNNER_INPUT_JITCONFIG}"
-              unset ACTIONS_RUNNER_INPUT_JITCONFIG
-              exec ./run.sh --jitconfig "${jit}"
+          # actions/runner reads ACTIONS_RUNNER_INPUT_JITCONFIG directly from env and strips
+          # ACTIONS_RUNNER_INPUT_* before spawning job steps. Never pass --jitconfig on argv,
+          # as command-line arguments are readable by child steps via /proc/1/cmdline.
+          command: ["./run.sh"]
           resources:
             requests:
               cpu: "1"
@@ -515,7 +562,11 @@ spec:
               mountPath: /home/runner/_work
             - name: tmp
               mountPath: /tmp
-            # Optional warm Nix store volume (see Nix store security note below)
+            # Optional warm Nix store: for >=2 concurrent pods, connect to a dedicated
+            # multi-user nix-daemon Unix socket (runner UID NOT in trusted-users) instead of
+            # directly mounting one writable /nix PVC across pods (concurrent single-user
+            # writes corrupt /nix/var/nix/db/db.sqlite). A direct PVC mount is safe ONLY with
+            # a per-slot PVC or single-job concurrency.
             - name: nix-store
               mountPath: /nix
       volumes:
@@ -527,10 +578,10 @@ spec:
             sizeLimit: 4Gi
         - name: nix-store
           persistentVolumeClaim:
-            claimName: github-runner-nix-store
+            claimName: github-runner-nix-store-<slot> # Or mount nix-daemon socket for concurrent pods
 ```
 
-> **Note on `unset ACTIONS_RUNNER_INPUT_JITCONFIG`:** Even though the JIT config is single-use and consumed immediately on startup, unsetting it before `exec ./run.sh` keeps it out of child step environments.
+> **Note on `ACTIONS_RUNNER_INPUT_JITCONFIG`:** Pass the JIT config via `ACTIONS_RUNNER_INPUT_JITCONFIG` and execute `./run.sh` directly — **do not** pass `--jitconfig "${jit}"` on the command line, which exposes the credential payload in `/proc/1/cmdline` (`ps`) to every job step. `actions/runner` consumes `ACTIONS_RUNNER_INPUT_JITCONFIG` at startup and strips `ACTIONS_RUNNER_INPUT_*` before spawning job steps. Set `ownerReferences` on the per-job `Secret` pointing to the `Job` so Kubernetes garbage collection removes it automatically with `ttlSecondsAfterFinished`.
 
 ### Hardened Calico `NetworkPolicy` Manifests
 
@@ -630,6 +681,7 @@ Standard Kubernetes `NetworkPolicy` (and Calico OSS) filters by IP/CIDR, not DNS
 
 A shared persistent `/nix/store` on `homelab-2` (Issue #5) is the key performance lever for 1–3 min Nix/Rust builds, and introduces specific security requirements:
 - **Valid ONLY under the strict `lorenzolfm`-only invariant.** A shared writable `/nix/store` must **never** be attached to untrusted/third-party builds (where a malicious build could fill the PVC or leave bogus GC roots).
+- **Never share a direct writable `/nix` PVC across concurrent single-user runner pods:** Concurrent direct writers corrupt `/nix/var/nix/db/db.sqlite`. For concurrent runner pods (`2–4` pods), connect to a dedicated multi-user `nix-daemon` Unix socket (with runner UID **excluded** from `trusted-users`); otherwise use one isolated PVC per runner slot or serialize to 1 pod per PVC.
 - **Never grant Nix `trusted-users` to the runner UID** if connecting to a multi-user `nix-daemon` socket (`trusted-users` allows passing arbitrary `substituters`, `post-build-hook`, or disabling sandboxing, which is equivalent to root on the Nix daemon host).
 - **Keep `sandbox = true`** (or isolated single-user PVC per runner pool with regular `nix-collect-garbage --delete-older-than` and PVC quota caps) and schedule periodic GC so `/mnt/data` NVMe cannot be exhausted.
 - **No cross-job workspace state:** `_work` and `/tmp` must always be fresh per-job `emptyDir` mounts, never persistent volumes.
