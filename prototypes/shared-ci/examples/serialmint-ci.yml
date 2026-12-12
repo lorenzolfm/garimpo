@@ -1,5 +1,5 @@
 # Example caller workflow for `lorenzolfm/serialmint` (Public service repo)
-# Replaces 315 lines of duplicated YAML with 30 lines.
+# Replaces 315 lines of duplicated YAML with ~45 lines.
 name: ci
 
 on:
@@ -17,9 +17,6 @@ concurrency:
 
 jobs:
   ci:
-    permissions:
-      contents: read
-      packages: write
     uses: lorenzolfm/nix-ci/.github/workflows/rust-nix-ci.yml@<PINNED_COMMIT_SHA>
     with:
       nix_ci_flake: github:lorenzolfm/nix-ci/<PINNED_COMMIT_SHA>
@@ -35,6 +32,17 @@ jobs:
         migrations/2026-11-11-190000-0000_cron_runs_deadline_and_delete/
       image_smoke_output: packages.x86_64-linux.image
       image_smoke_script: scripts/ci/smoke-image.sh
-      publish_images_json: '[{"attr":"packages.x86_64-linux.image","suffix":""}]'
     secrets:
       ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+
+  publish:
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: [ci]
+    permissions:
+      contents: read
+      packages: write
+    uses: lorenzolfm/nix-ci/.github/workflows/rust-nix-publish.yml@<PINNED_COMMIT_SHA>
+    with:
+      nix_ci_flake: github:lorenzolfm/nix-ci/<PINNED_COMMIT_SHA>
+      self_hosted_runner: ${{ vars.SELF_HOSTED_RUNNER }}
+      images_json: '[{"attr":"packages.x86_64-linux.image","suffix":""}]'

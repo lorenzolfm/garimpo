@@ -150,7 +150,7 @@ All reusable workflow references and third-party actions are **pinned by full 40
 | Layer | Enforcement | Threat Mitigated |
 |---|---|---|
 | **1. GitHub Repo Settings** (Issue #4) | Enable *"Require approval for all outside collaborators"* on every public repo (`elo`, `serialmint`, `garimpo`, `lune`, `wt`). | Blocks automatic workflow execution on external PRs before any job queues. |
-| **2. Reusable Workflow Routing** (`lorenzolfm/nix-ci`) | `runs-on` routes to `fromJSON(inputs.self_hosted_runner)` **only when** `inputs.self_hosted_runner != '' && github.actor == inputs.trusted_actor && (github.event_name != 'pull_request' \|\| github.event.pull_request.head.repo.full_name == github.repository)`; otherwise routes to `ubuntu-latest`. | Ensures approved fork PRs and external contributors automatically run on free, ephemeral GitHub-hosted VMs with zero homelab access. |
+| **2. Reusable Workflow Routing** (`lorenzolfm/nix-ci`) | `runs-on` routes to `fromJSON(inputs.self_hosted_runner)` **only on an explicit event allowlist**: `inputs.self_hosted_runner != '' && inputs.trusted_actor != '' && github.actor == inputs.trusted_actor && (github.event_name == 'push' \|\| github.event_name == 'workflow_dispatch' \|\| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == inputs.trusted_actor))`; otherwise routes to `ubuntu-latest`. `rust-nix-security.yml` similarly allowlists only `schedule` or `workflow_dispatch` by `trusted_actor`. | Ensures approved fork PRs, `pull_request_target`, bot/external PRs, and untrusted events automatically run on free, ephemeral GitHub-hosted VMs with zero homelab access. |
 | **3. Dispatcher & Runtime Isolation** (Issues #4 & #5) | Issue #5's `workflow_job` JIT webhook spawner independently verifies `sender.login == "lorenzolfm"` and non-fork before calling `generate-jitconfig` (or org runner group restricts to trusted workflows); runner pods run non-root with Calico `NetworkPolicy` (GitHub + LAN Attic only, zero cluster/host secrets). | Prevents a malicious PR that edits `.github/workflows/ci.yml` from hijacking a self-hosted runner even if a maintainer clicks "Approve and run". |
 
 ---
@@ -158,8 +158,8 @@ All reusable workflow references and third-party actions are **pinned by full 40
 ## 6. Prototype & Empirical Benchmark Validation
 
 A working prototype of Option 1 lives under [`prototypes/shared-ci/`](../prototypes/shared-ci/README.md):
-- [`prototypes/shared-ci/flake.nix`](../prototypes/shared-ci/flake.nix) — provides `packages.<system>.nix-ci-run` (wrapping `nix-fast-build 2.1.0` with JSON report merging, Markdown summary generation for `$GITHUB_STEP_SUMMARY`, and `::error::` annotations) plus reusable Nix check builders (`mkFmtNix`, `mkVulnixWhitelistCheck`, `mkCheckedImage`). Verified with `nix flake check` (`shellcheck` + `nixfmt --check` + `--help` smoke test).
-- [`prototypes/shared-ci/workflows/rust-nix-ci.yml`](../prototypes/shared-ci/workflows/rust-nix-ci.yml) & [`rust-nix-security.yml`](../prototypes/shared-ci/workflows/rust-nix-security.yml) — reusable workflows validated with `actionlint` (0 errors, 0 warnings).
+- [`prototypes/shared-ci/flake.nix`](../prototypes/shared-ci/flake.nix) — provides `packages.<system>.nix-ci-run` (wrapping `nix-fast-build 2.1.0` with JSON report merging, Markdown summary generation for `$GITHUB_STEP_SUMMARY`, and `::error::` annotations), `packages.<system>.nix-ci-publish` (daemonless OCI publishing via `skopeo`, compatible with rootless PSS `restricted` Kubernetes pods), plus reusable Nix check builders (`mkFmtNix`, `mkVulnixWhitelistCheck`, `mkCheckedImage`). Verified with `nix flake check` (`shellcheck`, CLI boundary tests, `mkCheckedImage`/`mkVulnixWhitelistCheck` tests, `actionlint`, and `nixfmt --check`).
+- [`prototypes/shared-ci/workflows/rust-nix-ci.yml`](../prototypes/shared-ci/workflows/rust-nix-ci.yml) (read-only `contents: read`), [`rust-nix-publish.yml`](../prototypes/shared-ci/workflows/rust-nix-publish.yml) (`packages: write` on `main` pushes only, so non-publishing repos like `pg-state-machine` and `wt` never grant `packages: write`), & [`rust-nix-security.yml`](../prototypes/shared-ci/workflows/rust-nix-security.yml) — reusable workflows validated with `actionlint` (0 errors, 0 warnings).
 - [`prototypes/shared-ci/examples/`](../prototypes/shared-ci/examples/) — concrete caller workflows for `serialmint` (public), `pg-state-machine` (private), and `elo` (public `flake-parts`).
 
 ### 6.1 Empirical Benchmarks (1 Public Repo, 1 Private Repo)
@@ -179,7 +179,7 @@ Executed locally on 2026-12-12 using `GITHUB_ACTIONS=true nix run path:./prototy
 | `packages.x86_64-linux.default` (incremental relink) | ~15m (`package`) | **45.69s** |
 | `packages.x86_64-linux.image` (build + non-root/binary audit) | included in 15m `package` | **5.70s** |
 | **Total wall time** | **~15–24m** (up to 90.8m with `mutants`) | **72.66s** |
-| Workflow YAML in repo (`ci.yml`) | 315 lines | **30 lines (-90%)** |
+| Workflow YAML in repo (`ci.yml`) | 315 lines | **~45 lines (-86%)** |
 
 #### Benchmark 2: `lorenzolfm/pg-state-machine` (Private — Family B Library)
 - **Targets evaluated & built in 1 job:** 5 total (`clippy`, `fmtNix`, `fmtRust`, `lineWidth`, `test` running 59 nextest tests on ephemeral PostgreSQL 18 clusters + doctests).
@@ -194,7 +194,7 @@ Executed locally on 2026-12-12 using `GITHUB_ACTIONS=true nix run path:./prototy
 | `checks.x86_64-linux.clippy` | separate VM + Nix install | 130.49s *(parallel)* | 0.16s |
 | `checks.x86_64-linux.test` (59 PG 18 tests + doctest) | separate VM + Nix install | 136.66s *(parallel)* | 0.17s |
 | **Total wall time** | **Blocked (billing)** / ~10–15m when unblocked | **145.74s** (all 5 shared 1 `deps` build) | **7.96s** |
-| Workflow YAML in repo (`ci.yml`) | 180 lines | **22 lines (-88%)** | **22 lines (-88%)** |
+| Workflow YAML in repo (`ci.yml`) | 180 lines | **~24 lines (-87%)** | **~24 lines (-87%)** |
 
 ### 6.2 DX, Failure Logs, and Real Issues Caught by Prototyping
 
@@ -232,7 +232,8 @@ Running the prototype for real surfaced **five concrete DX & correctness finding
 
 ### Phase 3: Migrate Remaining `scaffold` Family (`scaffold`, `garimpo`)
 1. Extract image smoke-test script (`scripts/ci/smoke-image.sh`) in `scaffold` and `garimpo` (same pattern as `serialmint`).
-2. Replace `ci.yml` + `security.yml` in both repos with ~25–30 line callers pointing at pinned `lorenzolfm/nix-ci` SHA (`garimpo` passes `extra_outputs: packages.x86_64-linux.default packages.x86_64-linux.image packages.x86_64-linux.webImage` and 2 GHCR targets in `publish_images_json`).
+2. Replace `ci.yml` + `security.yml` in both repos with ~45-line `ci.yml` (calling `rust-nix-ci.yml` + `rust-nix-publish.yml`) + ~18-line `security.yml` callers pointing at pinned `lorenzolfm/nix-ci` SHA (`garimpo` passes `extra_outputs: packages.x86_64-linux.default packages.x86_64-linux.image packages.x86_64-linux.webImage` and 2 GHCR targets in `images_json`).
+   - *Note on Docker smoke tests vs. PSS `restricted`:* GHCR publishing uses `skopeo` (`nix-ci-publish`) and requires **no Docker daemon**, so it runs directly on rootless `homelab-2` pods with a warm `/nix/store`. If a repo's `image_smoke_script` invokes `docker run`, either run the smoke test with rootless runtime support or omit `image_smoke_*` on PSS `restricted` pods and run the smoke test in a lightweight `ubuntu-latest` job (tracked alongside runner image design in Issue #5).
 3. Retire `fuzz.yml` in `scaffold` and `garimpo` once Issue #3 (`garimpo` nightly scheduler) is live.
 4. *(Optional Nix deduplication)* Gradually import `nix-ci.lib.${system}.{mkFmtNix, mkVulnixWhitelistCheck, mkCheckedImage, ...}` into `scaffold`, `serialmint`, `garimpo`, and `pg-state-machine` to shrink their 450–964 line `flake.nix` files and expose `checks.<system>.test` directly.
 
@@ -240,7 +241,7 @@ Running the prototype for real surfaced **five concrete DX & correctness finding
 1. **`wt`:** Replace 35-line 4-VM matrix `ci.yaml` with a ~18-line caller running all 4 checks in 1 warm-store job.
 2. **`elo`:**
    - Extract `bitcoind -regtest` + fuzz image Docker smoke tests into `scripts/ci/smoke-elo.sh`.
-   - Replace 243-line, 14-VM `ci.yaml` with ~30-line caller (`examples/elo-ci.yml`) using `rebuild_outputs: elo elo.cargoArtifacts` and `publish_images_json` for `elo` + `elo-fuzz` (after Issue #3 offloads 6-shard `mutants` to `garimpo`).
+   - Replace 243-line, 14-VM `ci.yaml` with ~45-line caller (`examples/elo-ci.yml`) using `rebuild_outputs: elo elo.cargoArtifacts` and `rust-nix-publish.yml` (`images_json`) for `elo` + `elo-fuzz` (after Issue #3 offloads 6-shard `mutants` to `garimpo`).
    - Retire Tailscale-from-GHA WAN Attic pushing on `elo` (eliminating stale `github-runnervm*` Tailscale nodes and 141s WAN uploads).
 
 ### Phase 5: Partial Adoption on `lune`

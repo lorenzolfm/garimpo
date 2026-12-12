@@ -1,19 +1,21 @@
 # Shared Rust + Nix CI Prototype (`prototypes/shared-ci/`)
 
-This prototype validates **Option 1** from [ADR-001](../../docs/adr-001-shared-rust-nix-ci.md): a public sibling repository (`lorenzolfm/nix-ci`) combining a shared Nix CI flake (`nix-ci-run` + reusable check builders) with parameterized reusable GitHub Workflows.
+This prototype validates **Option 1** from [ADR-001](../../docs/adr-001-shared-rust-nix-ci.md): a public sibling repository (`lorenzolfm/nix-ci`) combining a shared Nix CI flake (`nix-ci-run`, `nix-ci-publish`, and reusable check builders) with parameterized reusable GitHub Workflows.
 
 ## Contents
 
 - `flake.nix` — Provides:
   - `packages.<system>.nix-ci-run`: `writeShellApplication` wrapper around `nix-fast-build` that evaluates & builds `checks.<system>` (plus optional `--extra-output` targets) in parallel, writes a Markdown summary table to `$GITHUB_STEP_SUMMARY`, and emits `::error::` annotations on failed derivations.
-  - `lib.<system>.{mkFmtNix, mkVulnixWhitelistCheck, mkCheckedImage}`: reusable Nix check builders extracted from the `scaffold` family.
-- `workflows/rust-nix-ci.yml` — Reusable GitHub Workflow (moves to `.github/workflows/` when promoted to `lorenzolfm/nix-ci`) with fork-safe runner routing and zero hardcoded homelab details.
+  - `packages.<system>.nix-ci-publish`: `writeShellApplication` wrapper around `skopeo` that validates `images_json`, builds OCI image archives, and pushes them to GHCR with **zero Docker daemon** (works in rootless Kubernetes pods and on `ubuntu-latest`).
+  - `lib.<system>.{mkFmtNix, mkVulnixWhitelistCheck, mkCheckedImage}`: reusable Nix check builders.
+- `workflows/rust-nix-ci.yml` — Read-only (`contents: read`) reusable GitHub Workflow (moves to `.github/workflows/` when promoted to `lorenzolfm/nix-ci`) with allowlisted fork-safe runner routing and zero hardcoded homelab details.
+- `workflows/rust-nix-publish.yml` — Dedicated GHCR publishing reusable workflow (`packages: write`, `push` to `main` only) so non-publishing repos never need to grant `packages: write`.
 - `workflows/rust-nix-security.yml` — Reusable weekly security scan (`dev deny` + `dev vulnix` + optional randomized `proptest` sweep + `nixpkgs` auto-PR).
-- `examples/` — Concrete ~20–30 line caller workflows for `serialmint` (public), `pg-state-machine` (private), and `elo` (public `flake-parts`).
+- `examples/` — Concrete caller workflows for `serialmint` (public), `pg-state-machine` (private), and `elo` (public `flake-parts`).
 
 ## Running Locally
 
-Validate the prototype flake itself (`shellcheck`, `--help` smoke test, `nixfmt --check`):
+Validate the prototype flake itself (`shellcheck`, CLI boundary tests, `mkCheckedImage`, `mkVulnixWhitelistCheck`, `actionlint`, `nixfmt --check`):
 
 ```sh
 nix flake check path:./prototypes/shared-ci

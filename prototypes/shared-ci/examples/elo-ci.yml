@@ -7,19 +7,17 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   ci:
-    permissions:
-      contents: read
-      packages: write
     uses: lorenzolfm/nix-ci/.github/workflows/rust-nix-ci.yml@<PINNED_COMMIT_SHA>
     with:
       nix_ci_flake: github:lorenzolfm/nix-ci/<PINNED_COMMIT_SHA>
@@ -29,8 +27,19 @@ jobs:
       rebuild_outputs: elo elo.cargoArtifacts
       image_smoke_output: packages.x86_64-linux.elo-image
       image_smoke_script: scripts/ci/smoke-elo.sh
-      publish_images_json: >-
-        [{"attr":"packages.x86_64-linux.elo-image","suffix":""},
-         {"attr":"packages.x86_64-linux.elo-fuzz-image","suffix":"-fuzz"}]
     secrets:
       ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+
+  publish:
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: [ci]
+    permissions:
+      contents: read
+      packages: write
+    uses: lorenzolfm/nix-ci/.github/workflows/rust-nix-publish.yml@<PINNED_COMMIT_SHA>
+    with:
+      nix_ci_flake: github:lorenzolfm/nix-ci/<PINNED_COMMIT_SHA>
+      self_hosted_runner: ${{ vars.SELF_HOSTED_RUNNER }}
+      images_json: >-
+        [{"attr":"packages.x86_64-linux.elo-image","suffix":""},
+         {"attr":"packages.x86_64-linux.elo-fuzz-image","suffix":"-fuzz"}]

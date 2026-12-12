@@ -1,9 +1,10 @@
 # Example caller workflow for `lorenzolfm/pg-state-machine` (Private library repo)
-# Replaces 180 lines of duplicated YAML with 22 lines.
+# Replaces 180 lines of duplicated YAML with ~24 lines (read-only permissions).
 name: ci
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
