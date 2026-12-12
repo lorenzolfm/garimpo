@@ -78,7 +78,7 @@ const SWITCHER_ADMINS: &str = "
     INSERT INTO admin_users (public_id, created_at, email, email_blind_index, created_on_host)
     SELECT ('01a1bb07-9a00-7e5f-8a6b-00000000c00' || n)::uuid, '2026-11-08 12:00:00+00',
       decode(rpad('0001', 66, '0'), 'hex'), decode('0003' || repeat('c' || n, 32), 'hex'),
-      'ci-server-7d9f8b6c4-x2k8q'
+      'garimpo-7d9f8b6c4-x2k8q'
     FROM generate_series(1, 2) AS n ORDER BY n;
     INSERT INTO admin_user_passwords (admin_user_id, source, password_hash, set_at)
     SELECT id, 'issued',
@@ -87,7 +87,7 @@ const SWITCHER_ADMINS: &str = "
       created_at
     FROM admin_users WHERE public_id::text LIKE '01a1bb07-9a00-7e5f-8a6b-00000000c00_';
     INSERT INTO admin_user_permissions (admin_user_id, method, granted_at)
-    SELECT id, '/ci.admin.v1.AdminService/GrantPermission', created_at
+    SELECT id, '/garimpo.admin.v1.AdminService/GrantPermission', created_at
     FROM admin_users WHERE public_id = '01a1bb07-9a00-7e5f-8a6b-00000000c001';
     BEGIN;
     INSERT INTO admin_user_auth_attempts (admin_user_id, kind, method, outcome, client_address, at)
@@ -97,7 +97,7 @@ const SWITCHER_ADMINS: &str = "
     INSERT INTO admin_user_permissions (
       admin_user_id, method, granted_at, granted_by_admin_user_id
     )
-    SELECT switcher.id, '/ci.admin.v1.AdminService/SetCronEnabled',
+    SELECT switcher.id, '/garimpo.admin.v1.AdminService/SetCronEnabled',
       '2026-11-08 12:01:00+00', root.id
     FROM admin_users AS switcher, admin_users AS root
     WHERE switcher.public_id = '01a1bb07-9a00-7e5f-8a6b-00000000c002'
@@ -410,8 +410,8 @@ mod tests {
 
     #[test]
     fn refuses_what_names_another_database() {
-        let dev = "postgres://postgres:secret@127.0.0.1:17527/ci?connect_timeout=10";
-        assert_eq!(name_refused(dev).as_deref(), Some("ci"));
+        let dev = "postgres://postgres:secret@127.0.0.1:17527/garimpo?connect_timeout=10";
+        assert_eq!(name_refused(dev).as_deref(), Some("garimpo"));
         assert_eq!(name_refused("postgres://u@h/postgres").as_deref(), Some("postgres"));
 
         assert_eq!(name_refused("postgres://u@h/test_clone_7").as_deref(), Some("test_clone_7"));
@@ -442,10 +442,10 @@ mod tests {
     fn refuses_a_url_that_says_the_name_some_other_way() {
         let name = template_name();
 
-        let url = format!("postgres://u@h/ci?dbname={name}");
+        let url = format!("postgres://u@h/garimpo?dbname={name}");
         assert_eq!(clone_url_refused(&url), name);
-        let url = format!("postgres://u@h/{name}?dbname=ci");
-        assert_eq!(name_refused(&url).as_deref(), Some("ci"));
+        let url = format!("postgres://u@h/{name}?dbname=garimpo");
+        assert_eq!(name_refused(&url).as_deref(), Some("garimpo"));
 
         let url = format!("postgres://u@h/{name}?dbname={name}");
         assert_eq!(clone_url_refused(&url), name);
@@ -501,16 +501,16 @@ mod tests {
         assert_eq!(name_refused("postgres://u@h"), None);
         assert_eq!(name_refused("postgres://u@h/?connect_timeout=10"), None);
         assert_eq!(name_refused("not a url"), None);
-        assert_eq!(name_refused("postgres://secret@h:not-a-port/ci"), None);
+        assert_eq!(name_refused("postgres://secret@h:not-a-port/garimpo"), None);
     }
 
     #[test]
     fn a_refusal_prints_no_password() {
         let name = template_name();
         let urls = [
-            "postgres://postgres:secret@127.0.0.1:17527/ci?connect_timeout=10".to_owned(),
-            "postgres://postgres:secret@127.0.0.1:not-a-port/ci".to_owned(),
-            format!("postgres://postgres:secret@h/ci?dbname={name}"),
+            "postgres://postgres:secret@127.0.0.1:17527/garimpo?connect_timeout=10".to_owned(),
+            "postgres://postgres:secret@127.0.0.1:not-a-port/garimpo".to_owned(),
+            format!("postgres://postgres:secret@h/garimpo?dbname={name}"),
             format!("postgres://postgres:secret@127.0.0.1:17527/{name}"),
         ];
         for url in urls {
@@ -530,7 +530,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = format!("postgres://postgres@127.0.0.1:{port}");
 
-        let dev = format!("{server}/ci?connect_timeout=1");
+        let dev = format!("{server}/garimpo?connect_timeout=1");
         let dev = crate::testing::clone_template(&dev, crate::testing::Source::Migrated).await;
         let tcp = format!("{server}/{}?connect_timeout=1", template_name());
         let tcp = crate::testing::clone_template(&tcp, crate::testing::Source::Empty).await;

@@ -7,13 +7,13 @@
 use prost::Message as _;
 use std::fmt::Write as _;
 
-const ADMIN_PACKAGE: &str = "ci.admin.v1";
+const ADMIN_PACKAGE: &str = "garimpo.admin.v1";
 
 const ADMIN_SERVICE: &str = "AdminService";
 
 const PROTO_ROOT: &str = "../proto";
 
-const ADMIN_PROTO: &str = "../proto/ci/admin/v1/admin.proto";
+const ADMIN_PROTO: &str = "../proto/garimpo/admin/v1/admin.proto";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-changed={ADMIN_PROTO}");

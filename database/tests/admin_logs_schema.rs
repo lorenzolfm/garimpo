@@ -4,7 +4,7 @@ const ADMIN: &str = "
     ) VALUES (
       '01a1bb07-9a00-7e5f-8a6b-000000000001', '2026-11-08 12:00:00+00',
       decode(rpad('0001', 66, '0'), 'hex'), decode('0003' || repeat('01', 32), 'hex'),
-      'ci-server-7d9f8b6c4-x2k8q'
+      'garimpo-7d9f8b6c4-x2k8q'
     );
     INSERT INTO admin_user_passwords (admin_user_id, source, password_hash, set_at)
     SELECT id, 'issued',
@@ -23,7 +23,7 @@ const ADMIN: &str = "
       (SELECT max(id) FROM admin_user_auth_attempts)
     FROM admin_users";
 
-const METHOD: &str = "'/ci.admin.v1.AdminService/WhoAmI'";
+const METHOD: &str = "'/garimpo.admin.v1.AdminService/WhoAmI'";
 
 const BODY: &str = "decode(rpad('0004', 62, '0'), 'hex')";
 
@@ -112,7 +112,7 @@ async fn wrong_of_lets(
 }
 
 fn name_of(bytes: usize) -> String {
-    format!("'/ci.admin.v1.AdminService/A{}'", "b".repeat(bytes - 1))
+    format!("'/garimpo.admin.v1.AdminService/A{}'", "b".repeat(bytes - 1))
 }
 
 #[tokio::test]
@@ -123,22 +123,30 @@ async fn a_log_holds_a_method_of_the_admin_service_a_sealed_body_a_commit_and_a_
     let trace_bytes = "trace_id_of_16_bytes";
     let trace_zero = "trace_id_not_all_zero";
     let refusals = vec![
-        check("a method of another service", log_with("method", "'/ci.v1.CiService/Ping'"), method),
+        check(
+            "a method of another service",
+            log_with("method", "'/garimpo.v1.GarimpoService/Ping'"),
+            method,
+        ),
         check("a method of no service", log_with("method", "'/WhoAmI'"), method),
         check(
             "a method whose name starts lowercase",
-            log_with("method", "'/ci.admin.v1.AdminService/whoAmI'"),
+            log_with("method", "'/garimpo.admin.v1.AdminService/whoAmI'"),
             method,
         ),
-        check("a method of no name", log_with("method", "'/ci.admin.v1.AdminService/'"), method),
+        check(
+            "a method of no name",
+            log_with("method", "'/garimpo.admin.v1.AdminService/'"),
+            method,
+        ),
         check(
             "a method whose name holds a dot",
-            log_with("method", "'/ci.admin.v1.AdminService/Who.Am'"),
+            log_with("method", "'/garimpo.admin.v1.AdminService/Who.Am'"),
             method,
         ),
         check(
             "a method followed by a line",
-            log_with("method", "E'/ci.admin.v1.AdminService/WhoAmI\\n'"),
+            log_with("method", "E'/garimpo.admin.v1.AdminService/WhoAmI\\n'"),
             method,
         ),
         check("a method of a name of 65 bytes", log_with("method", &name_of(65)), method),
@@ -198,11 +206,14 @@ async fn a_log_holds_a_method_of_the_admin_service_a_sealed_body_a_commit_and_a_
         ("a log of no commit", log_with("commit", "NULL")),
         ("a log of no trace", log_with("trace_id", "NULL")),
         ("a log of no body", log_with("body", "NULL")),
-        ("a method of a name of one capital", log_with("method", "'/ci.admin.v1.AdminService/A'")),
+        (
+            "a method of a name of one capital",
+            log_with("method", "'/garimpo.admin.v1.AdminService/A'"),
+        ),
         ("a method of a name of 64 bytes", log_with("method", &name_of(64))),
         (
             "a method whose name holds digits",
-            log_with("method", "'/ci.admin.v1.AdminService/V2Of3'"),
+            log_with("method", "'/garimpo.admin.v1.AdminService/V2Of3'"),
         ),
         (
             "a trace id with one byte not zero",

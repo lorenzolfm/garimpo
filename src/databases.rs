@@ -148,11 +148,11 @@ const _: () = assert!(all_names_distinct(&ALL));
 
 const _: () = assert!(all_checkouts_under(&ALL, crate::shutdown::WAIT_MIN));
 
-const _: () = assert!(ci_server::outbox::SLOTS_MAX * 2 <= OUTBOX.connections_max().get());
+const _: () = assert!(garimpo::outbox::SLOTS_MAX * 2 <= OUTBOX.connections_max().get());
 
 #[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
 const _: () = assert!(
-    ci_server::crons::CRONS.len() + ci_server::cron::CONNECTIONS_EXTRA
+    garimpo::crons::CRONS.len() + garimpo::cron::CONNECTIONS_EXTRA
         <= CRONS.connections_max().get() as usize
 );
 
@@ -312,7 +312,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let url: database_runtime::Url =
-            format!("postgres://postgres@127.0.0.1:{port}/ci").parse().unwrap();
+            format!("postgres://postgres@127.0.0.1:{port}/garimpo").parse().unwrap();
         let (sessions, closer) = database_runtime::Sessions::new(&url);
         let began = tokio::time::Instant::now();
 
@@ -380,7 +380,7 @@ mod tests {
         )
         .await;
         let outbox_took = began.elapsed();
-        let cron = &ci_server::crons::CRONS[0];
+        let cron = &garimpo::crons::CRONS[0];
         let (key, interval, timeout) = (cron.key(), cron.interval(), cron.timeout());
         let began = tokio::time::Instant::now();
         let slot = database::within(

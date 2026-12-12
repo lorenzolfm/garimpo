@@ -280,7 +280,7 @@ async fn the_migrations_run_only_under_their_lock() {
 
 #[tokio::test]
 async fn a_lock_on_no_server_fails_to_connect() {
-    let (database, _close) = locks("postgres://ci@127.0.0.1:1/ci").unwrap();
+    let (database, _close) = locks("postgres://garimpo@127.0.0.1:1/garimpo").unwrap();
     let failed = database.acquire(database_runtime::lock::Lock::Leader).await;
     let Err(error) = failed else { panic!("a lock on no server") };
     assert!(matches!(error, database_runtime::lock::Error::Connect(_)), "{error:?}");

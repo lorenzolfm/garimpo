@@ -53,7 +53,7 @@ pub(crate) async fn grpc(
 
 pub(crate) async fn admin_grpc(
     listener: tokio::net::TcpListener,
-    state: handlers::grpc::admin::AdminState<ci_server::cron::Schedule>,
+    state: handlers::grpc::admin::AdminState<garimpo::cron::Schedule>,
     draining: stop::Draining,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {

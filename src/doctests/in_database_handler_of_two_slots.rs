@@ -1,21 +1,21 @@
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Sample;
 
-impl ci_server::outbox::Message for Sample {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("sample");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(2);
+impl garimpo::outbox::Message for Sample {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("sample");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency =
+        garimpo::outbox::Concurrency::concurrent(2);
 }
 
-impl ci_server::outbox::InDatabase for Sample {
+impl garimpo::outbox::InDatabase for Sample {
     fn handle(
         _: &mut database::WriteConnection<'_>,
-        _: ci_server::outbox::MessageId,
+        _: garimpo::outbox::MessageId,
         _: &Self,
     ) -> impl Future<Output = Result<(), database::Error>> {
         std::future::ready(Ok(()))
     }
 }
 
-const _: ci_server::outbox::Handler = ci_server::outbox::Handler::in_database::<Sample>();
+const _: garimpo::outbox::Handler = garimpo::outbox::Handler::in_database::<Sample>();

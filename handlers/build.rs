@@ -9,11 +9,11 @@ use heck::ToUpperCamelCase as _;
 use prost::Message as _;
 use std::fmt::Write as _;
 
-const ADMIN_PACKAGE: &str = "ci.admin.v1";
+const ADMIN_PACKAGE: &str = "garimpo.admin.v1";
 
 const ADMIN_SERVICE: &str = "AdminService";
 
-const ADMIN_STEP_UP_PROOF: &str = ".ci.admin.v1.StepUpProof";
+const ADMIN_STEP_UP_PROOF: &str = ".garimpo.admin.v1.StepUpProof";
 
 const PROTO_ROOT: &str = "../proto";
 
@@ -29,15 +29,15 @@ struct Package {
 
 const PACKAGES: [Package; 2] = [
     Package {
-        name: "ci.v1",
-        file: "../proto/ci/v1/ci.proto",
+        name: "garimpo.v1",
+        file: "../proto/garimpo/v1/garimpo.proto",
         proto: "crate::proto",
         module: "public",
         debug: true,
     },
     Package {
         name: ADMIN_PACKAGE,
-        file: "../proto/ci/admin/v1/admin.proto",
+        file: "../proto/garimpo/admin/v1/admin.proto",
         proto: "crate::proto::admin",
         module: "admin",
         debug: false,

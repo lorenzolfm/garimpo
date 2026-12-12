@@ -1,5 +1,5 @@
 [package]
-name = "ci-server"
+name = "garimpo"
 version = "0.1.0"
 edition = "2024"
 description = "Self-hosted Rust + Nix CI, fuzzing, and binary cache platform"

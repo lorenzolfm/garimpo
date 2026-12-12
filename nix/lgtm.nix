@@ -113,7 +113,7 @@ pkgs.writeShellApplication {
     pkgs.tempo
   ];
   text = ''
-    dir="$(mktemp -d "''${TMPDIR:-/tmp}/ci-lgtm.XXXXXX")"
+    dir="$(mktemp -d "''${TMPDIR:-/tmp}/garimpo-lgtm.XXXXXX")"
     pids=()
     stop() {
       if [ "''${#pids[@]}" -gt 0 ]; then

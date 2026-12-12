@@ -4,7 +4,7 @@ mod whole;
 struct Ci;
 
 #[tonic::async_trait]
-impl crate::grpc::whole::public::CiService for Ci {
+impl crate::grpc::whole::public::GarimpoService for Ci {
     const PING_TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn ping(

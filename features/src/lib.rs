@@ -1,4 +1,4 @@
-pub const SERVICE_NAME: &str = "ci-server";
+pub const SERVICE_NAME: &str = "garimpo";
 
 pub mod admin_logs;
 pub mod admin_passkey_sign_in;

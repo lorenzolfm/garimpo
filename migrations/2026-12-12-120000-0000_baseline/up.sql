@@ -81,7 +81,7 @@ CREATE DOMAIN admin_email_lower_blind_index AS blind_index
 
 CREATE DOMAIN admin_method AS TEXT
   CONSTRAINT admin_method_of_the_admin_service CHECK (
-    VALUE ~ '^/ci\.admin\.v1\.AdminService/[A-Z][A-Za-z0-9]{0,63}$'
+    VALUE ~ '^/garimpo\.admin\.v1\.AdminService/[A-Z][A-Za-z0-9]{0,63}$'
   );
 
 CREATE DOMAIN non_empty_text AS TEXT
@@ -93,11 +93,11 @@ CREATE DOMAIN admin_passkey_name AS non_empty_text
 CREATE DOMAIN admin_permission_method AS admin_method
   CONSTRAINT admin_permission_method_of_a_permissioned_rpc CHECK (
     VALUE IN (
-      '/ci.admin.v1.AdminService/GrantPermission',
-      '/ci.admin.v1.AdminService/RevokePermission',
-      '/ci.admin.v1.AdminService/ListPermissions',
-      '/ci.admin.v1.AdminService/SetCronEnabled',
-      '/ci.admin.v1.AdminService/ListCrons'
+      '/garimpo.admin.v1.AdminService/GrantPermission',
+      '/garimpo.admin.v1.AdminService/RevokePermission',
+      '/garimpo.admin.v1.AdminService/ListPermissions',
+      '/garimpo.admin.v1.AdminService/SetCronEnabled',
+      '/garimpo.admin.v1.AdminService/ListCrons'
     )
   );
 
@@ -490,7 +490,7 @@ CREATE TABLE admin_user_permissions (
   ),
   CONSTRAINT admin_user_permissions_granted_by_an_admin_or_at_creation CHECK (
     granted_by_admin_user_id IS NOT NULL
-    OR method = '/ci.admin.v1.AdminService/GrantPermission'
+    OR method = '/garimpo.admin.v1.AdminService/GrantPermission'
   ),
   CONSTRAINT admin_user_permissions_not_granted_to_oneself CHECK (
     granted_by_admin_user_id <> admin_user_id

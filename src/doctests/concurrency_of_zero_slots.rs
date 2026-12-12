@@ -1,1 +1,1 @@
-const ZERO: ci_server::outbox::Concurrency = ci_server::outbox::Concurrency::concurrent(0);
+const ZERO: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(0);

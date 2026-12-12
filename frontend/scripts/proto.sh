@@ -6,5 +6,5 @@ exec protoc \
   --ts_out src/lib/proto \
   --ts_opt client_grpc1,long_type_bigint \
   --proto_path ../proto \
-  ../proto/ci/v1/ci.proto \
-  ../proto/ci/admin/v1/admin.proto
+  ../proto/garimpo/v1/garimpo.proto \
+  ../proto/garimpo/admin/v1/admin.proto

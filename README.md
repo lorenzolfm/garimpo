@@ -1,6 +1,6 @@
-# ci
+# garimpo
 
-Central tracking repo for fixing, consolidating, and self-hosting CI across `lorenzolfm`'s public and private Rust + Nix repositories.
+Self-hosted Rust + Nix CI, continuous fuzzing and mutation testing for `lorenzolfm`'s repositories: `garimpo` (server), `garimpo-worker` and `garimpo-web`. This repo was called `ci`; it takes over the earlier standalone `garimpo` project (#29).
 
 ## Goals
 
@@ -8,7 +8,7 @@ Central tracking repo for fixing, consolidating, and self-hosting CI across `lor
 2. **Homelab-first self-hosted execution:** Reuse existing homelab hardware (`homelab-2` + LAN Attic binary cache + Tailscale/VPS networking) without interfering with the `nixos` workstation during work hours.
 3. **Nightly batch jobs on `garimpo`:** Move heavy `libFuzzer` and full `cargo-mutants` sweeps off GitHub Actions into `garimpo`'s nightly scheduler.
 4. **Zero DoS / untrusted-code exposure on self-hosted machines:** Never execute fork PRs or PRs not authored by `lorenzolfm` on self-hosted runners.
-5. **Single source of truth for Rust + Nix CI:** Eliminate duplicating workflow fixes across `elo`, `serialmint`, `garimpo`, `scaffold`, `lune`, `pg-state-machine`, `wt`, etc.
+5. **Single source of truth for Rust + Nix CI:** Eliminate duplicating workflow fixes across `elo`, `serialmint`, `scaffold`, `lune`, `pg-state-machine`, `wt`, etc.
 
 ## Documents
 

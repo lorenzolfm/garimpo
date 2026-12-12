@@ -1,2 +1,2 @@
-const PAST: ci_server::outbox::Concurrency =
-    ci_server::outbox::Concurrency::concurrent(ci_server::outbox::SLOTS_MAX + 1);
+const PAST: garimpo::outbox::Concurrency =
+    garimpo::outbox::Concurrency::concurrent(garimpo::outbox::SLOTS_MAX + 1);

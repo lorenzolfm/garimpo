@@ -22,7 +22,7 @@ let
   localTestPostgres = testPostgres {
     directory = ''"${
       if pkgs.stdenv.hostPlatform.isDarwin then "/tmp" else "/dev/shm"
-    }/ci-test-$(id -u)-$(printf '%s' "$PWD" | cksum | cut --delimiter=' ' --fields=1)"'';
+    }/garimpo-test-$(id -u)-$(printf '%s' "$PWD" | cksum | cut --delimiter=' ' --fields=1)"'';
   };
 
   records = map (
@@ -93,7 +93,7 @@ let
 in
 pkgs.writeShellApplication {
   name = "dev";
-  meta.description = "ci build recipes on the flake-pinned toolchain";
+  meta.description = "garimpo build recipes on the flake-pinned toolchain";
   text = ''
     paint() {
       if [ -t "$1" ] && [ -z "''${NO_COLOR:-}" ]; then
@@ -111,7 +111,7 @@ pkgs.writeShellApplication {
 
     usage() {
       paint "$1"
-      printf '%s%s%s\n\n' "$bold" 'dev: ci build recipes (pinned nix tooling)' "$reset"
+      printf '%s%s%s\n\n' "$bold" 'dev: garimpo build recipes (pinned nix tooling)' "$reset"
       ${helpLines}
     }
 
@@ -122,9 +122,9 @@ pkgs.writeShellApplication {
 
     enter_checkout() {
       root="$(${lib.getExe pkgs.git} rev-parse --show-toplevel 2>/dev/null)" || root=""
-      if ! ${lib.getExe pkgs.gnugrep} --quiet --line-regexp 'name = "ci-server"' \
+      if ! ${lib.getExe pkgs.gnugrep} --quiet --line-regexp 'name = "garimpo"' \
         "$root/Cargo.toml" 2>/dev/null; then
-        error "run this inside the ci checkout"
+        error "run this inside the garimpo checkout"
         exit 2
       fi
       cd "$root"

@@ -122,18 +122,18 @@ struct Worker {
 
 impl Worker {
     fn start(
-        handlers: &'static [ci_server::outbox::Handler],
+        handlers: &'static [garimpo::outbox::Handler],
         url: &str,
         database: database_runtime::Database,
         poll_every: std::time::Duration,
     ) -> Self {
-        let outbox = ci_server::outbox::Outbox::new(handlers).unwrap().polling_every(poll_every);
+        let outbox = garimpo::outbox::Outbox::new(handlers).unwrap().polling_every(poll_every);
         let url: database_runtime::Url = url.parse().unwrap();
         let (sessions, _close) = database_runtime::Sessions::new(&url);
         let (stop, guard) = stop::new();
-        let running = tokio::spawn(ci_server::outbox::run(
+        let running = tokio::spawn(garimpo::outbox::run(
             outbox,
-            ci_server::outbox::Context { database },
+            garimpo::outbox::Context { database },
             sessions,
             stop,
         ));
@@ -147,14 +147,14 @@ impl Worker {
     }
 }
 
-async fn send<M: ci_server::outbox::Message>(
+async fn send<M: garimpo::outbox::Message>(
     database: &database_runtime::Database,
     message: &M,
-) -> ci_server::outbox::MessageId {
-    let outgoing = ci_server::outbox::Outgoing::new(message).unwrap();
+) -> garimpo::outbox::MessageId {
+    let outgoing = garimpo::outbox::Outgoing::new(message).unwrap();
     database::within(
         database::Budget::of(1),
-        database.write(async |connection| ci_server::outbox::send(connection, &outgoing).await),
+        database.write(async |connection| garimpo::outbox::send(connection, &outgoing).await),
     )
     .await
     .unwrap()
@@ -227,37 +227,36 @@ async fn until_listening(client: &tokio_postgres::Client, count: i64) {
     until("the workers listening", listening).await;
 }
 
-static PINGED: std::sync::Mutex<Vec<ci_server::outbox::MessageId>> =
+static PINGED: std::sync::Mutex<Vec<garimpo::outbox::MessageId>> =
     std::sync::Mutex::new(Vec::new());
 
-fn pinged() -> Vec<ci_server::outbox::MessageId> {
+fn pinged() -> Vec<garimpo::outbox::MessageId> {
     PINGED.lock().unwrap().clone()
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Ping;
 
-impl ci_server::outbox::Message for Ping {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("ping");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(4);
+impl garimpo::outbox::Message for Ping {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("ping");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
-impl ci_server::outbox::Outside for Ping {
+impl garimpo::outbox::Outside for Ping {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     fn handle(
-        _: ci_server::outbox::Context,
-        id: ci_server::outbox::MessageId,
+        _: garimpo::outbox::Context,
+        id: garimpo::outbox::MessageId,
         _: Self,
-    ) -> impl Future<Output = Result<(), ci_server::outbox::Error>> {
+    ) -> impl Future<Output = Result<(), garimpo::outbox::Error>> {
         PINGED.lock().unwrap().push(id);
         std::future::ready(Ok(()))
     }
 }
 
-static PINGS: [ci_server::outbox::Handler; 1] = [ci_server::outbox::Handler::outside::<Ping>()];
+static PINGS: [garimpo::outbox::Handler; 1] = [garimpo::outbox::Handler::outside::<Ping>()];
 
 #[tokio::test]
 async fn a_committed_message_is_handled_within_a_second_of_its_notification() {
@@ -320,12 +319,12 @@ async fn a_rolled_back_send_is_never_handled_and_a_retried_one_once() {
     let database = database_on(test_database.url());
     let worker = Worker::start(&PINGS, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
-    let outgoing = ci_server::outbox::Outgoing::new(&Ping).unwrap();
+    let outgoing = garimpo::outbox::Outgoing::new(&Ping).unwrap();
 
     let rolled_back = database::within(
         database::Budget::of(1),
         database.write(async |connection| {
-            ci_server::outbox::send(connection, &outgoing).await?;
+            garimpo::outbox::send(connection, &outgoing).await?;
             Err::<(), _>(database::Error::RowCount {
                 expected: 1..=1,
                 found: database::Found::Exactly(0),
@@ -338,7 +337,7 @@ async fn a_rolled_back_send_is_never_handled_and_a_retried_one_once() {
     let retried = database::within(
         database::Budget::of(1),
         database.write(async |connection| {
-            let id = ci_server::outbox::send(connection, &outgoing).await?;
+            let id = garimpo::outbox::send(connection, &outgoing).await?;
             if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 diesel::select(fail_with("40001")).load_one::<i32>(connection).await?;
             }
@@ -364,17 +363,16 @@ struct Applied {
     index: u32,
 }
 
-impl ci_server::outbox::Message for Applied {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("applied");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(1);
+impl garimpo::outbox::Message for Applied {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("applied");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
-impl ci_server::outbox::InDatabase for Applied {
+impl garimpo::outbox::InDatabase for Applied {
     async fn handle(
         connection: &mut database::WriteConnection<'_>,
-        id: ci_server::outbox::MessageId,
+        id: garimpo::outbox::MessageId,
         _: &Self,
     ) -> Result<(), database::Error> {
         let insert = diesel::insert_into(applied::table).values(applied::message.eq(*id));
@@ -382,10 +380,10 @@ impl ci_server::outbox::InDatabase for Applied {
     }
 }
 
-static TOUCHING: std::sync::Mutex<std::collections::BTreeSet<ci_server::outbox::MessageId>> =
+static TOUCHING: std::sync::Mutex<std::collections::BTreeSet<garimpo::outbox::MessageId>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 static OVERLAPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static TOUCHED: std::sync::Mutex<Vec<ci_server::outbox::MessageId>> =
+static TOUCHED: std::sync::Mutex<Vec<garimpo::outbox::MessageId>> =
     std::sync::Mutex::new(Vec::new());
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -393,14 +391,13 @@ struct Touched {
     index: u32,
 }
 
-impl ci_server::outbox::Message for Touched {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("touched");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(4);
+impl garimpo::outbox::Message for Touched {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("touched");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
-struct Touching(ci_server::outbox::MessageId);
+struct Touching(garimpo::outbox::MessageId);
 
 impl Drop for Touching {
     fn drop(&mut self) {
@@ -408,14 +405,14 @@ impl Drop for Touching {
     }
 }
 
-impl ci_server::outbox::Outside for Touched {
+impl garimpo::outbox::Outside for Touched {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: ci_server::outbox::Context,
-        id: ci_server::outbox::MessageId,
+        _: garimpo::outbox::Context,
+        id: garimpo::outbox::MessageId,
         _: Self,
-    ) -> Result<(), ci_server::outbox::Error> {
+    ) -> Result<(), garimpo::outbox::Error> {
         if !TOUCHING.lock().unwrap().insert(id) {
             OVERLAPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
@@ -426,9 +423,9 @@ impl ci_server::outbox::Outside for Touched {
     }
 }
 
-static BOTH: [ci_server::outbox::Handler; 2] = [
-    ci_server::outbox::Handler::in_database::<Applied>(),
-    ci_server::outbox::Handler::outside::<Touched>(),
+static BOTH: [garimpo::outbox::Handler; 2] = [
+    garimpo::outbox::Handler::in_database::<Applied>(),
+    garimpo::outbox::Handler::outside::<Touched>(),
 ];
 
 #[tokio::test]
@@ -443,18 +440,18 @@ async fn two_workers_apply_each_message_once_and_never_claim_one_both() {
     until_listening(&client, 2).await;
 
     let applied: Vec<_> = (0..MESSAGES)
-        .map(|index| ci_server::outbox::Outgoing::new(&Applied { index }).unwrap())
+        .map(|index| garimpo::outbox::Outgoing::new(&Applied { index }).unwrap())
         .collect();
     let touched: Vec<_> = (0..MESSAGES)
-        .map(|index| ci_server::outbox::Outgoing::new(&Touched { index }).unwrap())
+        .map(|index| garimpo::outbox::Outgoing::new(&Touched { index }).unwrap())
         .collect();
     let sent = database::within(
         database::Budget::of(1),
         database.write(async |connection| {
             let (mut applied_ids, mut touched_ids) = (Vec::new(), Vec::new());
             for (applied, touched) in applied.iter().zip(&touched) {
-                applied_ids.push(ci_server::outbox::send(connection, applied).await?);
-                touched_ids.push(ci_server::outbox::send(connection, touched).await?);
+                applied_ids.push(garimpo::outbox::send(connection, applied).await?);
+                touched_ids.push(garimpo::outbox::send(connection, touched).await?);
             }
             Ok((applied_ids, touched_ids))
         }),
@@ -482,28 +479,26 @@ static REFUSALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Refused;
 
-impl ci_server::outbox::Message for Refused {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("refused");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(4);
+impl garimpo::outbox::Message for Refused {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("refused");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
-impl ci_server::outbox::Outside for Refused {
+impl garimpo::outbox::Outside for Refused {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     fn handle(
-        _: ci_server::outbox::Context,
-        _: ci_server::outbox::MessageId,
+        _: garimpo::outbox::Context,
+        _: garimpo::outbox::MessageId,
         _: Self,
-    ) -> impl Future<Output = Result<(), ci_server::outbox::Error>> {
+    ) -> impl Future<Output = Result<(), garimpo::outbox::Error>> {
         let call = REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         std::future::ready(Err(format!("refused, call {call}").into()))
     }
 }
 
-static REFUSING: [ci_server::outbox::Handler; 1] =
-    [ci_server::outbox::Handler::outside::<Refused>()];
+static REFUSING: [garimpo::outbox::Handler; 1] = [garimpo::outbox::Handler::outside::<Refused>()];
 
 async fn available_at(client: &tokio_postgres::Client) -> i64 {
     let select = "SELECT (EXTRACT(EPOCH FROM available_at) * 1000000)::bigint FROM outbox";
@@ -578,32 +573,31 @@ async fn a_failing_handler_is_tried_after_each_pause_and_after_the_last_its_mess
     assert_eq!(rows(&client).await, [row]);
 }
 
-static ONCE_CALLS: std::sync::Mutex<Vec<ci_server::outbox::MessageId>> =
+static ONCE_CALLS: std::sync::Mutex<Vec<garimpo::outbox::MessageId>> =
     std::sync::Mutex::new(Vec::new());
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Once;
 
-impl ci_server::outbox::Message for Once {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("once");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const RETRY: ci_server::outbox::Policy = ci_server::outbox::Policy::new_or_panic(
+impl garimpo::outbox::Message for Once {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("once");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const RETRY: garimpo::outbox::Policy = garimpo::outbox::Policy::new_or_panic(
         1,
-        ci_server::outbox::Policy::DEFAULT.pause_first(),
-        ci_server::outbox::Policy::DEFAULT.pause_max(),
+        garimpo::outbox::Policy::DEFAULT.pause_first(),
+        garimpo::outbox::Policy::DEFAULT.pause_max(),
     );
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(4);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
-impl ci_server::outbox::Outside for Once {
+impl garimpo::outbox::Outside for Once {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     fn handle(
-        _: ci_server::outbox::Context,
-        id: ci_server::outbox::MessageId,
+        _: garimpo::outbox::Context,
+        id: garimpo::outbox::MessageId,
         _: Self,
-    ) -> impl Future<Output = Result<(), ci_server::outbox::Error>> {
+    ) -> impl Future<Output = Result<(), garimpo::outbox::Error>> {
         let mut calls = ONCE_CALLS.lock().unwrap();
         calls.push(id);
         let handled = if calls.len() == 1 { Err("refused, the first call".into()) } else { Ok(()) };
@@ -611,7 +605,7 @@ impl ci_server::outbox::Outside for Once {
     }
 }
 
-static ONCES: [ci_server::outbox::Handler; 1] = [ci_server::outbox::Handler::outside::<Once>()];
+static ONCES: [garimpo::outbox::Handler; 1] = [garimpo::outbox::Handler::outside::<Once>()];
 
 #[tokio::test]
 async fn a_message_of_one_try_dies_at_its_first_failure_and_revived_is_handled_under_its_id() {
@@ -637,7 +631,7 @@ async fn a_message_of_one_try_dies_at_its_first_failure_and_revived_is_handled_u
             database::queries::outbox::revive(
                 connection,
                 id,
-                &[<Once as ci_server::outbox::Message>::ADDRESS],
+                &[<Once as garimpo::outbox::Message>::ADDRESS],
             )
             .await
         }),
@@ -655,29 +649,28 @@ static STALE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Stale;
 
-impl ci_server::outbox::Message for Stale {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("stale");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Expiring(
-        ci_server::outbox::TimeToLive::new(std::time::Duration::from_secs(4)),
+impl garimpo::outbox::Message for Stale {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("stale");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Expiring(
+        garimpo::outbox::TimeToLive::new(std::time::Duration::from_secs(4)),
     );
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(4);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
-impl ci_server::outbox::Outside for Stale {
+impl garimpo::outbox::Outside for Stale {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     fn handle(
-        _: ci_server::outbox::Context,
-        _: ci_server::outbox::MessageId,
+        _: garimpo::outbox::Context,
+        _: garimpo::outbox::MessageId,
         _: Self,
-    ) -> impl Future<Output = Result<(), ci_server::outbox::Error>> {
+    ) -> impl Future<Output = Result<(), garimpo::outbox::Error>> {
         let call = STALE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         std::future::ready(Err(format!("refused, call {call}").into()))
     }
 }
 
-static STALES: [ci_server::outbox::Handler; 1] = [ci_server::outbox::Handler::outside::<Stale>()];
+static STALES: [garimpo::outbox::Handler; 1] = [garimpo::outbox::Handler::outside::<Stale>()];
 
 fn set_clock() -> (std::sync::Arc<std::sync::atomic::AtomicI64>, std::sync::Arc<database::Clock>) {
     let microseconds =
@@ -809,21 +802,20 @@ static HANG_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Hangs;
 
-impl ci_server::outbox::Message for Hangs {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("hangs");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(4);
+impl garimpo::outbox::Message for Hangs {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("hangs");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
-impl ci_server::outbox::Outside for Hangs {
+impl garimpo::outbox::Outside for Hangs {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: ci_server::outbox::Context,
-        _: ci_server::outbox::MessageId,
+        _: garimpo::outbox::Context,
+        _: garimpo::outbox::MessageId,
         _: Self,
-    ) -> Result<(), ci_server::outbox::Error> {
+    ) -> Result<(), garimpo::outbox::Error> {
         HANG_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         #[expect(clippy::disallowed_methods, reason = "whether this runs as the child")]
         if std::env::var_os(CHILD_DATABASE_URL).is_some() {
@@ -833,7 +825,7 @@ impl ci_server::outbox::Outside for Hangs {
     }
 }
 
-static HANGING: [ci_server::outbox::Handler; 1] = [ci_server::outbox::Handler::outside::<Hangs>()];
+static HANGING: [garimpo::outbox::Handler; 1] = [garimpo::outbox::Handler::outside::<Hangs>()];
 
 #[tokio::test]
 #[ignore = "the child process of a test, which runs it with its database"]
@@ -894,28 +886,27 @@ static HELD_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Held;
 
-impl ci_server::outbox::Message for Held {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("held");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(4);
+impl garimpo::outbox::Message for Held {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("held");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
-impl ci_server::outbox::Outside for Held {
+impl garimpo::outbox::Outside for Held {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: ci_server::outbox::Context,
-        _: ci_server::outbox::MessageId,
+        _: garimpo::outbox::Context,
+        _: garimpo::outbox::MessageId,
         _: Self,
-    ) -> Result<(), ci_server::outbox::Error> {
+    ) -> Result<(), garimpo::outbox::Error> {
         HELD_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         GATE.acquire().await?.forget();
         Ok(())
     }
 }
 
-static HOLDING: [ci_server::outbox::Handler; 1] = [ci_server::outbox::Handler::outside::<Held>()];
+static HOLDING: [garimpo::outbox::Handler; 1] = [garimpo::outbox::Handler::outside::<Held>()];
 
 #[tokio::test]
 async fn at_the_stop_the_worker_takes_no_new_message_and_finishes_what_every_slot_holds() {
@@ -960,27 +951,26 @@ struct Large {
     text: String,
 }
 
-impl ci_server::outbox::Message for Large {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("large");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(4);
+impl garimpo::outbox::Message for Large {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("large");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
-impl ci_server::outbox::Outside for Large {
+impl garimpo::outbox::Outside for Large {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     fn handle(
-        _: ci_server::outbox::Context,
-        _: ci_server::outbox::MessageId,
+        _: garimpo::outbox::Context,
+        _: garimpo::outbox::MessageId,
         large: Self,
-    ) -> impl Future<Output = Result<(), ci_server::outbox::Error>> {
+    ) -> impl Future<Output = Result<(), garimpo::outbox::Error>> {
         LARGE_SIZE.store(large.text.len(), std::sync::atomic::Ordering::SeqCst);
         std::future::ready(Ok(()))
     }
 }
 
-static LARGES: [ci_server::outbox::Handler; 1] = [ci_server::outbox::Handler::outside::<Large>()];
+static LARGES: [garimpo::outbox::Handler; 1] = [garimpo::outbox::Handler::outside::<Large>()];
 
 #[tokio::test]
 async fn a_payload_past_what_a_notification_holds_is_handled() {
@@ -1005,21 +995,20 @@ enum Fault {
     Hangs,
 }
 
-impl ci_server::outbox::Message for Faulty {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("faulty");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(4);
+impl garimpo::outbox::Message for Faulty {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("faulty");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
-impl ci_server::outbox::Outside for Faulty {
+impl garimpo::outbox::Outside for Faulty {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: ci_server::outbox::Context,
-        _: ci_server::outbox::MessageId,
+        _: garimpo::outbox::Context,
+        _: garimpo::outbox::MessageId,
         faulty: Self,
-    ) -> Result<(), ci_server::outbox::Error> {
+    ) -> Result<(), garimpo::outbox::Error> {
         match faulty.fault {
             Fault::Panics => panic!("a handler's bug"),
             Fault::Hangs => std::future::pending().await,
@@ -1027,7 +1016,7 @@ impl ci_server::outbox::Outside for Faulty {
     }
 }
 
-static FAULTY: [ci_server::outbox::Handler; 1] = [ci_server::outbox::Handler::outside::<Faulty>()];
+static FAULTY: [garimpo::outbox::Handler; 1] = [garimpo::outbox::Handler::outside::<Faulty>()];
 
 async fn first_failure(client: &tokio_postgres::Client) -> String {
     let put_back = async || {
@@ -1055,26 +1044,25 @@ static OVER_BUDGET_SECOND: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 #[derive(serde::Serialize, serde::Deserialize)]
 struct OverBudget;
 
-impl ci_server::outbox::Message for OverBudget {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("over-budget");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const RETRY: ci_server::outbox::Policy = ci_server::outbox::Policy::new_or_panic(
+impl garimpo::outbox::Message for OverBudget {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("over-budget");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const RETRY: garimpo::outbox::Policy = garimpo::outbox::Policy::new_or_panic(
         1,
-        ci_server::outbox::Policy::DEFAULT.pause_first(),
-        ci_server::outbox::Policy::DEFAULT.pause_max(),
+        garimpo::outbox::Policy::DEFAULT.pause_first(),
+        garimpo::outbox::Policy::DEFAULT.pause_max(),
     );
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(1);
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
-impl ci_server::outbox::Outside for OverBudget {
+impl garimpo::outbox::Outside for OverBudget {
     const TRANSACTIONS: database::Budget = database::Budget::of(1);
 
     async fn handle(
-        context: ci_server::outbox::Context,
-        _: ci_server::outbox::MessageId,
+        context: garimpo::outbox::Context,
+        _: garimpo::outbox::MessageId,
         _: Self,
-    ) -> Result<(), ci_server::outbox::Error> {
+    ) -> Result<(), garimpo::outbox::Error> {
         context
             .database
             .read(async |_| {
@@ -1093,8 +1081,8 @@ impl ci_server::outbox::Outside for OverBudget {
     }
 }
 
-static OVER_BUDGETS: [ci_server::outbox::Handler; 1] =
-    [ci_server::outbox::Handler::outside::<OverBudget>()];
+static OVER_BUDGETS: [garimpo::outbox::Handler; 1] =
+    [garimpo::outbox::Handler::outside::<OverBudget>()];
 
 #[tokio::test]
 async fn a_handler_past_its_transaction_budget_dies_without_running_the_extra_transaction() {
@@ -1177,17 +1165,16 @@ static SLOW_STARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Slow;
 
-impl ci_server::outbox::Message for Slow {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("slow");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(1);
+impl garimpo::outbox::Message for Slow {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("slow");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
-impl ci_server::outbox::InDatabase for Slow {
+impl garimpo::outbox::InDatabase for Slow {
     async fn handle(
         connection: &mut database::WriteConnection<'_>,
-        _: ci_server::outbox::MessageId,
+        _: garimpo::outbox::MessageId,
         _: &Self,
     ) -> Result<(), database::Error> {
         SLOW_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1195,7 +1182,7 @@ impl ci_server::outbox::InDatabase for Slow {
     }
 }
 
-static SLOWS: [ci_server::outbox::Handler; 1] = [ci_server::outbox::Handler::in_database::<Slow>()];
+static SLOWS: [garimpo::outbox::Handler; 1] = [garimpo::outbox::Handler::in_database::<Slow>()];
 
 #[tokio::test]
 async fn in_database_messages_are_claimed_one_at_a_time_so_none_runs_out_another_s_deadline() {
@@ -1204,12 +1191,12 @@ async fn in_database_messages_are_claimed_one_at_a_time_so_none_runs_out_another
     let database = database_on(test_database.url());
     let worker = Worker::start(&SLOWS, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
-    let slows: Vec<_> = (0..3).map(|_| ci_server::outbox::Outgoing::new(&Slow).unwrap()).collect();
+    let slows: Vec<_> = (0..3).map(|_| garimpo::outbox::Outgoing::new(&Slow).unwrap()).collect();
     database::within(
         database::Budget::of(1),
         database.write(async |connection| {
             for slow in &slows {
-                ci_server::outbox::send(connection, slow).await?;
+                garimpo::outbox::send(connection, slow).await?;
             }
             Ok(())
         }),
@@ -1227,21 +1214,20 @@ static QUICK_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Quick;
 
-impl ci_server::outbox::Message for Quick {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("quick");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(4);
+impl garimpo::outbox::Message for Quick {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("quick");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
-impl ci_server::outbox::Outside for Quick {
+impl garimpo::outbox::Outside for Quick {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: ci_server::outbox::Context,
-        _: ci_server::outbox::MessageId,
+        _: garimpo::outbox::Context,
+        _: garimpo::outbox::MessageId,
         _: Self,
-    ) -> Result<(), ci_server::outbox::Error> {
+    ) -> Result<(), garimpo::outbox::Error> {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         QUICK_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
@@ -1251,17 +1237,16 @@ impl ci_server::outbox::Outside for Quick {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Stuck;
 
-impl ci_server::outbox::Message for Stuck {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("stuck");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(1);
+impl garimpo::outbox::Message for Stuck {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("stuck");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
-impl ci_server::outbox::InDatabase for Stuck {
+impl garimpo::outbox::InDatabase for Stuck {
     async fn handle(
         connection: &mut database::WriteConnection<'_>,
-        _: ci_server::outbox::MessageId,
+        _: garimpo::outbox::MessageId,
         _: &Self,
     ) -> Result<(), database::Error> {
         for _ in 0..3 {
@@ -1271,9 +1256,9 @@ impl ci_server::outbox::InDatabase for Stuck {
     }
 }
 
-static QUICK_AND_STUCK: [ci_server::outbox::Handler; 2] = [
-    ci_server::outbox::Handler::outside::<Quick>(),
-    ci_server::outbox::Handler::in_database::<Stuck>(),
+static QUICK_AND_STUCK: [garimpo::outbox::Handler; 2] = [
+    garimpo::outbox::Handler::outside::<Quick>(),
+    garimpo::outbox::Handler::in_database::<Stuck>(),
 ];
 
 #[tokio::test]
@@ -1284,15 +1269,15 @@ async fn an_outside_message_s_delete_waits_past_its_deadline_and_it_is_not_put_b
     let worker = Worker::start(&QUICK_AND_STUCK, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
     let (quick, stuck) = (
-        ci_server::outbox::Outgoing::new(&Quick).unwrap(),
-        ci_server::outbox::Outgoing::new(&Stuck).unwrap(),
+        garimpo::outbox::Outgoing::new(&Quick).unwrap(),
+        garimpo::outbox::Outgoing::new(&Stuck).unwrap(),
     );
     let sent = tokio::time::Instant::now();
     let quick = database::within(
         database::Budget::of(1),
         database.write(async |connection| {
-            let stuck = ci_server::outbox::send(connection, &stuck).await?;
-            let quick = ci_server::outbox::send(connection, &quick).await?;
+            let stuck = garimpo::outbox::send(connection, &stuck).await?;
+            let quick = garimpo::outbox::send(connection, &quick).await?;
             Ok((quick, stuck))
         }),
     )
@@ -1342,7 +1327,7 @@ impl Drop for RunningOne {
 
 static GATED_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
 static GATED_STARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static UNGATED: std::sync::Mutex<Vec<ci_server::outbox::MessageId>> =
+static UNGATED: std::sync::Mutex<Vec<garimpo::outbox::MessageId>> =
     std::sync::Mutex::new(Vec::new());
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1350,21 +1335,20 @@ struct Gated {
     gated: bool,
 }
 
-impl ci_server::outbox::Message for Gated {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("gated");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(2);
+impl garimpo::outbox::Message for Gated {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("gated");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(2);
 }
 
-impl ci_server::outbox::Outside for Gated {
+impl garimpo::outbox::Outside for Gated {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: ci_server::outbox::Context,
-        id: ci_server::outbox::MessageId,
+        _: garimpo::outbox::Context,
+        id: garimpo::outbox::MessageId,
         message: Self,
-    ) -> Result<(), ci_server::outbox::Error> {
+    ) -> Result<(), garimpo::outbox::Error> {
         if message.gated {
             GATED_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             GATED_GATE.acquire().await?.forget();
@@ -1375,7 +1359,7 @@ impl ci_server::outbox::Outside for Gated {
     }
 }
 
-static GATING: [ci_server::outbox::Handler; 1] = [ci_server::outbox::Handler::outside::<Gated>()];
+static GATING: [garimpo::outbox::Handler; 1] = [garimpo::outbox::Handler::outside::<Gated>()];
 
 async fn until_gated(count: usize) {
     until("the gated handlers", async || {
@@ -1413,27 +1397,25 @@ async fn a_handler_held_to_its_deadline_holds_up_none_of_its_address_s_other_mes
 }
 
 static PACED_RUNNING: Running = Running::new();
-static PACED: std::sync::Mutex<Vec<ci_server::outbox::MessageId>> =
-    std::sync::Mutex::new(Vec::new());
+static PACED: std::sync::Mutex<Vec<garimpo::outbox::MessageId>> = std::sync::Mutex::new(Vec::new());
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Paced;
 
-impl ci_server::outbox::Message for Paced {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("paced");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(2);
+impl garimpo::outbox::Message for Paced {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("paced");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(2);
 }
 
-impl ci_server::outbox::Outside for Paced {
+impl garimpo::outbox::Outside for Paced {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: ci_server::outbox::Context,
-        id: ci_server::outbox::MessageId,
+        _: garimpo::outbox::Context,
+        id: garimpo::outbox::MessageId,
         _: Self,
-    ) -> Result<(), ci_server::outbox::Error> {
+    ) -> Result<(), garimpo::outbox::Error> {
         let _running = PACED_RUNNING.start();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         PACED.lock().unwrap().push(id);
@@ -1441,20 +1423,20 @@ impl ci_server::outbox::Outside for Paced {
     }
 }
 
-static PACING: [ci_server::outbox::Handler; 1] = [ci_server::outbox::Handler::outside::<Paced>()];
+static PACING: [garimpo::outbox::Handler; 1] = [garimpo::outbox::Handler::outside::<Paced>()];
 
-async fn send_all<M: ci_server::outbox::Message>(
+async fn send_all<M: garimpo::outbox::Message>(
     database: &database_runtime::Database,
     messages: Vec<M>,
-) -> Vec<ci_server::outbox::MessageId> {
+) -> Vec<garimpo::outbox::MessageId> {
     let outgoing: Vec<_> =
-        messages.iter().map(|message| ci_server::outbox::Outgoing::new(message).unwrap()).collect();
+        messages.iter().map(|message| garimpo::outbox::Outgoing::new(message).unwrap()).collect();
     let sent = database::within(
         database::Budget::of(1),
         database.write(async |connection| {
             let mut ids = Vec::with_capacity(outgoing.len());
             for outgoing in &outgoing {
-                ids.push(ci_server::outbox::send(connection, outgoing).await?);
+                ids.push(garimpo::outbox::send(connection, outgoing).await?);
             }
             Ok(ids)
         }),
@@ -1477,10 +1459,8 @@ async fn an_address_that_runs_two_at_once_never_runs_more_under_a_backlog() {
     assert_eq!(handled, sent);
 }
 
-static GATED_AND_PACED: [ci_server::outbox::Handler; 2] = [
-    ci_server::outbox::Handler::outside::<Gated>(),
-    ci_server::outbox::Handler::outside::<Paced>(),
-];
+static GATED_AND_PACED: [garimpo::outbox::Handler; 2] =
+    [garimpo::outbox::Handler::outside::<Gated>(), garimpo::outbox::Handler::outside::<Paced>()];
 
 #[tokio::test]
 async fn an_address_held_at_its_limit_holds_up_none_of_another_address_s_messages() {
@@ -1517,26 +1497,26 @@ async fn an_address_held_at_its_limit_holds_up_none_of_another_address_s_message
 }
 
 static SINGLE_RUNNING: Running = Running::new();
-static SINGLES: std::sync::Mutex<Vec<ci_server::outbox::MessageId>> =
+static SINGLES: std::sync::Mutex<Vec<garimpo::outbox::MessageId>> =
     std::sync::Mutex::new(Vec::new());
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Single;
 
-impl ci_server::outbox::Message for Single {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("single");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency = ci_server::outbox::Concurrency::Serial;
+impl garimpo::outbox::Message for Single {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("single");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::Serial;
 }
 
-impl ci_server::outbox::Outside for Single {
+impl garimpo::outbox::Outside for Single {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: ci_server::outbox::Context,
-        id: ci_server::outbox::MessageId,
+        _: garimpo::outbox::Context,
+        id: garimpo::outbox::MessageId,
         _: Self,
-    ) -> Result<(), ci_server::outbox::Error> {
+    ) -> Result<(), garimpo::outbox::Error> {
         let _running = SINGLE_RUNNING.start();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         SINGLES.lock().unwrap().push(id);
@@ -1544,7 +1524,7 @@ impl ci_server::outbox::Outside for Single {
     }
 }
 
-static SINGLE: [ci_server::outbox::Handler; 1] = [ci_server::outbox::Handler::outside::<Single>()];
+static SINGLE: [garimpo::outbox::Handler; 1] = [garimpo::outbox::Handler::outside::<Single>()];
 
 #[tokio::test]
 async fn a_serial_address_never_runs_two_at_once_across_two_workers_over_one_table() {
@@ -1574,27 +1554,26 @@ static BURST_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Burst;
 
-impl ci_server::outbox::Message for Burst {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("burst");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(4);
+impl garimpo::outbox::Message for Burst {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("burst");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
 }
 
-impl ci_server::outbox::Outside for Burst {
+impl garimpo::outbox::Outside for Burst {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     fn handle(
-        _: ci_server::outbox::Context,
-        _: ci_server::outbox::MessageId,
+        _: garimpo::outbox::Context,
+        _: garimpo::outbox::MessageId,
         _: Self,
-    ) -> impl Future<Output = Result<(), ci_server::outbox::Error>> {
+    ) -> impl Future<Output = Result<(), garimpo::outbox::Error>> {
         BURST_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         std::future::ready(Ok(()))
     }
 }
 
-static BURSTS: [ci_server::outbox::Handler; 1] = [ci_server::outbox::Handler::outside::<Burst>()];
+static BURSTS: [garimpo::outbox::Handler; 1] = [garimpo::outbox::Handler::outside::<Burst>()];
 
 #[tokio::test]
 async fn under_a_backlog_claims_come_a_gap_apart_and_each_takes_what_has_freed() {
@@ -1624,7 +1603,7 @@ async fn under_a_backlog_claims_come_a_gap_apart_and_each_takes_what_has_freed()
 
     let row = client.query_one("SELECT count(DISTINCT claim) FROM claims", &[]).await.unwrap();
     let claims = usize::try_from(row.get::<_, i64>(0)).unwrap();
-    let gaps = took.as_micros() / ci_server::outbox::CLAIMS_APART_MIN.as_micros();
+    let gaps = took.as_micros() / garimpo::outbox::CLAIMS_APART_MIN.as_micros();
     let most = usize::try_from(gaps).unwrap() + 1;
     assert!(claims <= most, "{claims} claims in {took:?}, past {most}");
     assert!(claims < MESSAGES, "{claims} claims of {MESSAGES} messages");
@@ -1633,7 +1612,7 @@ async fn under_a_backlog_claims_come_a_gap_apart_and_each_takes_what_has_freed()
 
 static FAILED_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
 static FAILED_STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static FAILED_DONE: std::sync::Mutex<Vec<ci_server::outbox::MessageId>> =
+static FAILED_DONE: std::sync::Mutex<Vec<garimpo::outbox::MessageId>> =
     std::sync::Mutex::new(Vec::new());
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1641,21 +1620,20 @@ struct FullOnError {
     gated: bool,
 }
 
-impl ci_server::outbox::Message for FullOnError {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("full-on-error");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(1);
+impl garimpo::outbox::Message for FullOnError {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("full-on-error");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
-impl ci_server::outbox::Outside for FullOnError {
+impl garimpo::outbox::Outside for FullOnError {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: ci_server::outbox::Context,
-        id: ci_server::outbox::MessageId,
+        _: garimpo::outbox::Context,
+        id: garimpo::outbox::MessageId,
         message: Self,
-    ) -> Result<(), ci_server::outbox::Error> {
+    ) -> Result<(), garimpo::outbox::Error> {
         if message.gated {
             FAILED_STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             FAILED_GATE.acquire().await?.forget();
@@ -1665,35 +1643,34 @@ impl ci_server::outbox::Outside for FullOnError {
     }
 }
 
-static PEER_DONE: std::sync::Mutex<Vec<ci_server::outbox::MessageId>> =
+static PEER_DONE: std::sync::Mutex<Vec<garimpo::outbox::MessageId>> =
     std::sync::Mutex::new(Vec::new());
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PeerOnError;
 
-impl ci_server::outbox::Message for PeerOnError {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("peer-on-error");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(1);
+impl garimpo::outbox::Message for PeerOnError {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("peer-on-error");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
-impl ci_server::outbox::Outside for PeerOnError {
+impl garimpo::outbox::Outside for PeerOnError {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     fn handle(
-        _: ci_server::outbox::Context,
-        id: ci_server::outbox::MessageId,
+        _: garimpo::outbox::Context,
+        id: garimpo::outbox::MessageId,
         _: Self,
-    ) -> impl Future<Output = Result<(), ci_server::outbox::Error>> {
+    ) -> impl Future<Output = Result<(), garimpo::outbox::Error>> {
         PEER_DONE.lock().unwrap().push(id);
         std::future::ready(Ok(()))
     }
 }
 
-static FULL_AND_PEER: [ci_server::outbox::Handler; 2] = [
-    ci_server::outbox::Handler::outside::<FullOnError>(),
-    ci_server::outbox::Handler::outside::<PeerOnError>(),
+static FULL_AND_PEER: [garimpo::outbox::Handler; 2] = [
+    garimpo::outbox::Handler::outside::<FullOnError>(),
+    garimpo::outbox::Handler::outside::<PeerOnError>(),
 ];
 
 #[tokio::test]
@@ -1747,17 +1724,16 @@ static MULTI_DB_STARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SlowOne;
 
-impl ci_server::outbox::Message for SlowOne {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("slow-one");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(1);
+impl garimpo::outbox::Message for SlowOne {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("slow-one");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
-impl ci_server::outbox::InDatabase for SlowOne {
+impl garimpo::outbox::InDatabase for SlowOne {
     async fn handle(
         connection: &mut database::WriteConnection<'_>,
-        _: ci_server::outbox::MessageId,
+        _: garimpo::outbox::MessageId,
         _: &Self,
     ) -> Result<(), database::Error> {
         MULTI_DB_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1768,16 +1744,16 @@ impl ci_server::outbox::InDatabase for SlowOne {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SlowTwo;
 
-impl ci_server::outbox::Message for SlowTwo {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("slow-two");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency = ci_server::outbox::Concurrency::Serial;
+impl garimpo::outbox::Message for SlowTwo {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("slow-two");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::Serial;
 }
 
-impl ci_server::outbox::InDatabase for SlowTwo {
+impl garimpo::outbox::InDatabase for SlowTwo {
     async fn handle(
         connection: &mut database::WriteConnection<'_>,
-        _: ci_server::outbox::MessageId,
+        _: garimpo::outbox::MessageId,
         _: &Self,
     ) -> Result<(), database::Error> {
         MULTI_DB_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1788,17 +1764,16 @@ impl ci_server::outbox::InDatabase for SlowTwo {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SlowThree;
 
-impl ci_server::outbox::Message for SlowThree {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("slow-three");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(1);
+impl garimpo::outbox::Message for SlowThree {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("slow-three");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
-impl ci_server::outbox::InDatabase for SlowThree {
+impl garimpo::outbox::InDatabase for SlowThree {
     async fn handle(
         connection: &mut database::WriteConnection<'_>,
-        _: ci_server::outbox::MessageId,
+        _: garimpo::outbox::MessageId,
         _: &Self,
     ) -> Result<(), database::Error> {
         MULTI_DB_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1806,10 +1781,10 @@ impl ci_server::outbox::InDatabase for SlowThree {
     }
 }
 
-static MULTI_SLOW_IN_DATABASE: [ci_server::outbox::Handler; 3] = [
-    ci_server::outbox::Handler::in_database::<SlowOne>(),
-    ci_server::outbox::Handler::in_database::<SlowTwo>(),
-    ci_server::outbox::Handler::in_database::<SlowThree>(),
+static MULTI_SLOW_IN_DATABASE: [garimpo::outbox::Handler; 3] = [
+    garimpo::outbox::Handler::in_database::<SlowOne>(),
+    garimpo::outbox::Handler::in_database::<SlowTwo>(),
+    garimpo::outbox::Handler::in_database::<SlowThree>(),
 ];
 
 #[tokio::test]
@@ -1820,15 +1795,15 @@ async fn in_database_handlers_of_different_addresses_run_one_at_a_time_and_none_
     let worker =
         Worker::start(&MULTI_SLOW_IN_DATABASE, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
-    let one = ci_server::outbox::Outgoing::new(&SlowOne).unwrap();
-    let two = ci_server::outbox::Outgoing::new(&SlowTwo).unwrap();
-    let three = ci_server::outbox::Outgoing::new(&SlowThree).unwrap();
+    let one = garimpo::outbox::Outgoing::new(&SlowOne).unwrap();
+    let two = garimpo::outbox::Outgoing::new(&SlowTwo).unwrap();
+    let three = garimpo::outbox::Outgoing::new(&SlowThree).unwrap();
     database::within(
         database::Budget::of(1),
         database.write(async |connection| {
-            ci_server::outbox::send(connection, &one).await?;
-            ci_server::outbox::send(connection, &two).await?;
-            ci_server::outbox::send(connection, &three).await?;
+            garimpo::outbox::send(connection, &one).await?;
+            garimpo::outbox::send(connection, &two).await?;
+            garimpo::outbox::send(connection, &three).await?;
             Ok(())
         }),
     )
@@ -1846,17 +1821,16 @@ static AFTER_STOP_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 #[derive(serde::Serialize, serde::Deserialize)]
 struct HoldTurn;
 
-impl ci_server::outbox::Message for HoldTurn {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("hold-turn");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(1);
+impl garimpo::outbox::Message for HoldTurn {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("hold-turn");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
-impl ci_server::outbox::InDatabase for HoldTurn {
+impl garimpo::outbox::InDatabase for HoldTurn {
     async fn handle(
         connection: &mut database::WriteConnection<'_>,
-        _: ci_server::outbox::MessageId,
+        _: garimpo::outbox::MessageId,
         _: &Self,
     ) -> Result<(), database::Error> {
         HOLD_TURN_STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1867,29 +1841,28 @@ impl ci_server::outbox::InDatabase for HoldTurn {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct AfterStop;
 
-impl ci_server::outbox::Message for AfterStop {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("after-stop");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(1);
+impl garimpo::outbox::Message for AfterStop {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("after-stop");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
-impl ci_server::outbox::Outside for AfterStop {
+impl garimpo::outbox::Outside for AfterStop {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     fn handle(
-        _: ci_server::outbox::Context,
-        _: ci_server::outbox::MessageId,
+        _: garimpo::outbox::Context,
+        _: garimpo::outbox::MessageId,
         _: Self,
-    ) -> impl Future<Output = Result<(), ci_server::outbox::Error>> {
+    ) -> impl Future<Output = Result<(), garimpo::outbox::Error>> {
         AFTER_STOP_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         std::future::ready(Ok(()))
     }
 }
 
-static HOLD_AND_AFTER_STOP: [ci_server::outbox::Handler; 2] = [
-    ci_server::outbox::Handler::in_database::<HoldTurn>(),
-    ci_server::outbox::Handler::outside::<AfterStop>(),
+static HOLD_AND_AFTER_STOP: [garimpo::outbox::Handler; 2] = [
+    garimpo::outbox::Handler::in_database::<HoldTurn>(),
+    garimpo::outbox::Handler::outside::<AfterStop>(),
 ];
 
 #[tokio::test]
@@ -1922,30 +1895,27 @@ static LAPSED_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Lapsed;
 
-impl ci_server::outbox::Message for Lapsed {
-    const ADDRESS: ci_server::outbox::Address = ci_server::outbox::Address::new("lapsed");
-    const KIND: ci_server::outbox::Kind = ci_server::outbox::Kind::Lasting;
-    const CONCURRENCY: ci_server::outbox::Concurrency =
-        ci_server::outbox::Concurrency::concurrent(1);
+impl garimpo::outbox::Message for Lapsed {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("lapsed");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
-impl ci_server::outbox::Outside for Lapsed {
+impl garimpo::outbox::Outside for Lapsed {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: ci_server::outbox::Context,
-        _: ci_server::outbox::MessageId,
+        _: garimpo::outbox::Context,
+        _: garimpo::outbox::MessageId,
         _: Self,
-    ) -> Result<(), ci_server::outbox::Error> {
+    ) -> Result<(), garimpo::outbox::Error> {
         LAPSED_GATE.acquire().await?.forget();
         Ok(())
     }
 }
 
-static LAPSED_AND_PING: [ci_server::outbox::Handler; 2] = [
-    ci_server::outbox::Handler::outside::<Lapsed>(),
-    ci_server::outbox::Handler::outside::<Ping>(),
-];
+static LAPSED_AND_PING: [garimpo::outbox::Handler; 2] =
+    [garimpo::outbox::Handler::outside::<Lapsed>(), garimpo::outbox::Handler::outside::<Ping>()];
 
 #[tokio::test]
 async fn a_backlog_of_lapsed_claims_is_released_whole_before_the_next_poll() {

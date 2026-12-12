@@ -338,7 +338,7 @@ mod tests {
     async fn readyz_is_200_until_the_signal_and_503_from_then() {
         let wait = database::WaitTimeout::new(WAIT_MAX).unwrap();
         let database = database::testing::pool(
-            "postgres://ci@127.0.0.1:1/ci",
+            "postgres://garimpo@127.0.0.1:1/garimpo",
             std::num::NonZeroU16::MIN,
             wait,
         );

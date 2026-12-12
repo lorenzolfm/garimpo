@@ -12,10 +12,10 @@ mod migrate;
     reason = "it is generated, and the tests call the clients"
 )]
 mod proto {
-    tonic::include_proto!("ci.v1");
+    tonic::include_proto!("garimpo.v1");
 
     pub(crate) mod admin {
-        tonic::include_proto!("ci.admin.v1");
+        tonic::include_proto!("garimpo.admin.v1");
     }
 }
 mod serve;
@@ -24,10 +24,10 @@ mod shutdown;
 mod testing;
 
 const _: () =
-    assert!(ci_server::cron::FINISHED_WITHIN.as_secs() < crate::shutdown::WAIT_MIN.as_secs());
+    assert!(garimpo::cron::FINISHED_WITHIN.as_secs() < crate::shutdown::WAIT_MIN.as_secs());
 
 const _: () =
-    assert!(ci_server::outbox::FINISHED_WITHIN.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
+    assert!(garimpo::outbox::FINISHED_WITHIN.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
 
 const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < crate::shutdown::FLUSH_MAX.as_nanos());
 
@@ -71,17 +71,17 @@ async fn serve(
         telemetry,
     } = settings;
     let (cipher, indexes) = (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes));
-    let schedule = ci_server::cron::Schedule::new(ci_server::crons::CRONS)
+    let schedule = garimpo::cron::Schedule::new(garimpo::crons::CRONS)
         .map_err(|error| format!("crons: {error}"))?;
     let schedule = std::sync::Arc::new(schedule);
-    let outbox = ci_server::outbox::Outbox::new(ci_server::messages::HANDLERS)
+    let outbox = garimpo::outbox::Outbox::new(garimpo::messages::HANDLERS)
         .map_err(|error| format!("outbox: {error}"))?;
 
     let databases = crate::databases::Databases::build(database_url.expose());
     drop(database_url);
 
     let telemetry = telemetry::init(telemetry)?;
-    let watches = ci_server::watch::Builder::new().build();
+    let watches = garimpo::watch::Builder::new().build();
     let admin = handlers::grpc::admin::AdminState {
         database: databases.admin.pool(),
         cipher: std::sync::Arc::clone(&cipher),
@@ -180,20 +180,20 @@ async fn serve(
         let (leader_outbox, leader_sessions, leader_draining) =
             (databases.outbox.clone(), databases.sessions.clone(), draining.clone());
         let (cron_context, crons_draining) =
-            (ci_server::cron::Context { database: databases.crons.clone() }, draining.clone());
+            (garimpo::cron::Context { database: databases.crons.clone() }, draining.clone());
         tasks.spawn("crons", |stop| {
-            ci_server::cron::run(schedule, cron_context, crons_draining, stop)
+            garimpo::cron::run(schedule, cron_context, crons_draining, stop)
         });
-        let outbox_context = ci_server::outbox::Context { database: databases.outbox.clone() };
+        let outbox_context = garimpo::outbox::Context { database: databases.outbox.clone() };
         let outbox_sessions = databases.sessions.clone();
         let outbox_addresses = outbox.addresses();
         tasks.spawn("outbox", |stop| {
-            ci_server::outbox::run(outbox, outbox_context, outbox_sessions, stop)
+            garimpo::outbox::run(outbox, outbox_context, outbox_sessions, stop)
         });
         let (watch_database, watch_sessions) =
             (databases.public.clone(), databases.sessions.clone());
         tasks.spawn("watch", |stop| {
-            ci_server::watch::run(watches, watch_database, watch_sessions, stop)
+            garimpo::watch::run(watches, watch_database, watch_sessions, stop)
         });
         tasks.spawn("REST", |stop| serve::rest(rest, state, draining, stop.closed()));
         tasks.spawn("leader", |stop| {

@@ -995,7 +995,7 @@ pub(crate) mod tests {
         let password =
             password::Password::try_from(prepared.password().expose().to_owned()).unwrap();
         let host =
-            database::queries::admin_users::Host::try_from("ci-server-7d9f8b6c4-x2k8q".to_owned())
+            database::queries::admin_users::Host::try_from("garimpo-7d9f8b6c4-x2k8q".to_owned())
                 .unwrap();
         let created = crate::admins::create(&database, prepared, &host).await.unwrap();
         assert!(matches!(created, crate::admins::CreateOutcome::Created(_)));
@@ -1529,8 +1529,7 @@ pub(crate) mod tests {
         let crate::admins::PrepareOutcome::Prepared(prepared) = prepared.await.unwrap() else {
             panic!("the email is taken");
         };
-        let host =
-            database::queries::admin_users::Host::try_from("ci-server-0".to_owned()).unwrap();
+        let host = database::queries::admin_users::Host::try_from("garimpo-0".to_owned()).unwrap();
         let created = crate::admins::create(&setup.database, prepared, &host).await.unwrap();
         assert!(matches!(created, crate::admins::CreateOutcome::Created(_)));
         let connections = std::num::NonZeroU16::new(4).unwrap();

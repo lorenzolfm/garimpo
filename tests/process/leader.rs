@@ -364,7 +364,7 @@ async fn the_gauges_come_from_the_leader_alone() {
         points.sort();
         points
     };
-    let outbox = last_points("ci-server.outbox", &["message.state", "message.address"]);
+    let outbox = last_points("garimpo.outbox", &["message.state", "message.address"]);
     let each = [("unhandled", "a-removed-message", 1)]
         .map(|(state, address, count)| (vec![state.to_owned(), address.to_owned()], count));
     assert_eq!(outbox, each);

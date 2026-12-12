@@ -1,10 +1,11 @@
-pub const COMMIT: Option<database::queries::admin_logs::Commit> = match option_env!("CI_COMMIT") {
-    None => None,
-    Some(text) => match database::queries::admin_logs::Commit::new(text) {
-        Ok(commit) => Some(commit),
-        Err(_) => panic!("CI_COMMIT is a commit's 40 lowercase hex digits"),
-    },
-};
+pub const COMMIT: Option<database::queries::admin_logs::Commit> =
+    match option_env!("GARIMPO_COMMIT") {
+        None => None,
+        Some(text) => match database::queries::admin_logs::Commit::new(text) {
+            Ok(commit) => Some(commit),
+            Err(_) => panic!("GARIMPO_COMMIT is a commit's 40 lowercase hex digits"),
+        },
+    };
 
 pub const BODY_BYTES_MAX: usize = 64 * 1024;
 
@@ -202,7 +203,7 @@ mod tests {
 
         let commit = crate::admin_logs::COMMIT
             .map_or_else(|| "no-commit".to_owned(), |commit| commit.as_str().to_owned());
-        let path = "/ci.admin.v1.AdminService/WhoAmI";
+        let path = "/garimpo.admin.v1.AdminService/WhoAmI";
         let trace = "07".repeat(16);
         assert_eq!(
             logs(&setup).await,

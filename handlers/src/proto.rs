@@ -6,12 +6,12 @@
     reason = "it is generated, so there is nothing here to change"
 )]
 
-tonic::include_proto!("ci.v1");
+tonic::include_proto!("garimpo.v1");
 
-pub const FILE_DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("ci.v1");
+pub const FILE_DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("garimpo.v1");
 
 pub mod admin {
-    tonic::include_proto!("ci.admin.v1");
+    tonic::include_proto!("garimpo.admin.v1");
 
-    pub const FILE_DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("ci.admin.v1");
+    pub const FILE_DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("garimpo.admin.v1");
 }

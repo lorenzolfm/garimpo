@@ -1017,8 +1017,8 @@ pub(crate) mod tests {
 
         let (uri, first) = enrolled(&setup, &token).await;
 
-        assert!(uri.starts_with("otpauth://totp/ci-server:admin@example.com?secret="), "{uri}");
-        assert!(uri.ends_with("&issuer=ci-server&algorithm=SHA1&digits=6&period=30"), "{uri}");
+        assert!(uri.starts_with("otpauth://totp/garimpo:admin@example.com?secret="), "{uri}");
+        assert!(uri.ends_with("&issuer=garimpo&algorithm=SHA1&digits=6&period=30"), "{uri}");
         let (_, second) = enrolled(&setup, &token).await;
         assert_ne!(first.expose(), second.expose());
         let refused = confirm(
