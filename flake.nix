@@ -842,7 +842,7 @@
             ];
           };
 
-          webDepsHash = "sha256-xstsoMWeVu8D9zxZV3bhdq0w6yr7fPUqfv+3YsqnfAY=";
+          webDepsHash = "sha256-pvO9QUE705iJ71QfPXsLQ7FBuqgA3K3FTXpswpOMU58=";
 
           web = pkgs.buildNpmPackage {
             pname = "garimpo-web";
