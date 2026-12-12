@@ -1,0 +1,10 @@
+[package]
+name = "ci-worker"
+version = "0.1.0"
+edition = "2024"
+description = "Standalone black-box worker agent for the ci compute platform"
+repository = "https://github.com/lorenzolfm/ci"
+publish = false
+
+[lints]
+workspace = true

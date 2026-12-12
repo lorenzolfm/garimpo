@@ -1,0 +1,12 @@
+syntax = "proto3";
+package ci.v1;
+
+service CiService {
+  rpc Ping(PingRequest) returns (PingResponse);
+}
+
+message PingRequest {}
+
+message PingResponse {
+  string message = 1;
+}
