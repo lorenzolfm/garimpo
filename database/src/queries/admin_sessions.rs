@@ -6,16 +6,34 @@ use diesel::query_dsl::QueryDsl as _;
 use sha2::Digest as _;
 use std::io::Write as _;
 
-mod join {
-    use crate::schema::admin_sessions;
-    use crate::schema::admin_user_passwords;
-    use crate::schema::admin_users;
+impl diesel::query_source::TableNotEqual<crate::schema::admin_sessions::table>
+    for crate::schema::admin_users::table
+{
+}
 
-    diesel::allow_tables_to_appear_in_same_query!(
-        admin_sessions,
-        admin_users,
-        admin_user_passwords,
-    );
+impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
+    for crate::schema::admin_sessions::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_sessions::table>
+    for crate::schema::admin_user_passwords::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_user_passwords::table>
+    for crate::schema::admin_sessions::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
+    for crate::schema::admin_user_passwords::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_user_passwords::table>
+    for crate::schema::admin_users::table
+{
 }
 
 pub const IDLE_MAX: std::time::Duration = std::time::Duration::from_mins(30);
