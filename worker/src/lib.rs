@@ -1,3 +1,4 @@
+pub mod batch;
 pub mod config;
 pub mod logs;
 pub mod nix;
@@ -25,6 +26,7 @@ commands:
   validate-config [path]      parse and validate a ci.toml file
   eval-nix <repo> [options]   stream ReportEvalJobs JSON for a flake repository
   run-local <repo> [options]  execute Nix checks and ci.toml steps locally
+  run-batch [options]         execute a batch RunSpec via k8s, podman (--network=none), or local
   --version                   print garimpo-worker version
   --help                      show this help message
 
@@ -72,6 +74,11 @@ pub enum Command {
     ValidateConfig { path: std::path::PathBuf },
     EvalNix(EvalNixArgs),
     RunLocal(RunLocalArgs),
+    RunBatch {
+        backend: crate::batch::BatchBackend,
+        spec_path: std::path::PathBuf,
+        data_dir: std::path::PathBuf,
+    },
     Version,
     Help,
 }
@@ -84,6 +91,7 @@ pub enum UsageError {
     UnexpectedArgument(String),
     MissingOptionValue(&'static str),
     InvalidOptionValue { option: &'static str, value: String },
+    InvalidOption(String),
 }
 
 impl std::fmt::Display for UsageError {
@@ -101,6 +109,7 @@ impl std::fmt::Display for UsageError {
             Self::InvalidOptionValue { option, value } => {
                 write!(f, "invalid value {value:?} for {option}\n\n{USAGE}")
             },
+            Self::InvalidOption(message) => write!(f, "{message}\n\n{USAGE}"),
         }
     }
 }
@@ -136,6 +145,7 @@ impl Command {
             "validate-config" => parse_validate_config(iter),
             "eval-nix" => parse_eval_nix(iter),
             "run-local" => parse_run_local(iter),
+            "run-batch" => parse_run_batch(iter),
             other => Err(UsageError::UnknownCommand(other.to_owned())),
         }
     }
@@ -357,6 +367,61 @@ fn parse_nonzero_u32_opt(
         .map_err(|_| UsageError::InvalidOptionValue { option, value: raw.to_owned() })
 }
 
+fn parse_run_batch<I, S>(mut iter: I) -> Result<Command, UsageError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut backend_kind: Option<String> = None;
+    let mut spec_path: Option<std::path::PathBuf> = None;
+    let mut data_dir: Option<std::path::PathBuf> = None;
+    let mut podman_bin = std::path::PathBuf::from(runner::podman::DEFAULT_PODMAN_BINARY);
+    let mut namespace = runner::k8s_manifest::DEFAULT_NAMESPACE.to_owned();
+    let mut node_name = runner::k8s_manifest::DEFAULT_NODE_NAME.to_owned();
+    let mut pvc_name = runner::k8s_manifest::DEFAULT_PVC_NAME.to_owned();
+
+    while let Some(arg) = iter.next() {
+        let Some(flag) = arg.as_ref().to_str() else {
+            return Err(UsageError::NonUtf8Argument);
+        };
+        match flag {
+            "--backend" => backend_kind = Some(next_utf8(&mut iter, "--backend")?),
+            "--spec" => {
+                spec_path = Some(std::path::PathBuf::from(next_utf8(&mut iter, "--spec")?));
+            },
+            "--data-dir" => {
+                data_dir = Some(std::path::PathBuf::from(next_utf8(&mut iter, "--data-dir")?));
+            },
+            "--podman-bin" => {
+                podman_bin = std::path::PathBuf::from(next_utf8(&mut iter, "--podman-bin")?);
+            },
+            "--namespace" => namespace = next_utf8(&mut iter, "--namespace")?,
+            "--node-name" => node_name = next_utf8(&mut iter, "--node-name")?,
+            "--pvc-name" => pvc_name = next_utf8(&mut iter, "--pvc-name")?,
+            other => return Err(UsageError::UnexpectedArgument(other.to_owned())),
+        }
+    }
+
+    let backend = match backend_kind.as_deref() {
+        Some("k8s") => crate::batch::BatchBackend::Kubernetes { namespace, node_name, pvc_name },
+        Some("podman") => crate::batch::BatchBackend::Podman { binary: podman_bin },
+        Some("local") => crate::batch::BatchBackend::Local,
+        Some(other) => {
+            return Err(UsageError::InvalidOption(format!(
+                "unknown --backend '{other}' (expected k8s, podman, or local)"
+            )));
+        },
+        None => return Err(UsageError::InvalidOption("run-batch requires --backend".to_owned())),
+    };
+    let Some(spec_path) = spec_path else {
+        return Err(UsageError::InvalidOption("run-batch requires --spec".to_owned()));
+    };
+    let Some(data_dir) = data_dir else {
+        return Err(UsageError::InvalidOption("run-batch requires --data-dir".to_owned()));
+    };
+    Ok(Command::RunBatch { backend, spec_path, data_dir })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NixSystem {
     X86_64Linux,
@@ -512,6 +577,8 @@ impl HostInfo {
 #[derive(Debug)]
 pub enum RunError {
     Detect(DetectError),
+    Batch(crate::batch::BatchError),
+    Serialize(serde_json::Error),
     Write(std::io::Error),
     Config(crate::config::ConfigError),
     Nix(crate::nix::NixError),
@@ -524,6 +591,8 @@ impl std::fmt::Display for RunError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Detect(error) => std::fmt::Display::fmt(error, f),
+            Self::Batch(error) => std::fmt::Display::fmt(error, f),
+            Self::Serialize(error) => write!(f, "failed to serialize batch report: {error}"),
             Self::Write(error) => std::fmt::Display::fmt(error, f),
             Self::Config(error) => std::fmt::Display::fmt(error, f),
             Self::Nix(error) => std::fmt::Display::fmt(error, f),
@@ -538,6 +607,8 @@ impl std::error::Error for RunError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Detect(error) => Some(error),
+            Self::Batch(error) => Some(error),
+            Self::Serialize(error) => Some(error),
             Self::Write(error) | Self::Runtime(error) => Some(error),
             Self::Config(error) => Some(error),
             Self::Nix(error) => Some(error),
@@ -668,6 +739,17 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
             if !outcome.succeeded() {
                 return Err(RunError::PipelineFailed);
             }
+        },
+        Command::RunBatch { backend, spec_path, data_dir } => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(RunError::Runtime)?;
+            let report = runtime
+                .block_on(crate::batch::run_batch_command(backend, spec_path, data_dir))
+                .map_err(RunError::Batch)?;
+            let encoded = serde_json::to_string_pretty(&report).map_err(RunError::Serialize)?;
+            writeln!(out, "{encoded}").map_err(RunError::Write)?;
         },
         Command::Version => {
             writeln!(out, "garimpo-worker {VERSION}").map_err(RunError::Write)?;

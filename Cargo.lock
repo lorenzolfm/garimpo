@@ -992,9 +992,11 @@ name = "garimpo-worker"
 version = "0.1.0"
 dependencies = [
  "aho-corasick",
+ "artifacts",
  "base64",
  "prost",
  "prost-types",
+ "runner",
  "serde",
  "serde_json",
  "tokio",
@@ -1002,6 +1004,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "uuid",
  "zeroize",
 ]
 
