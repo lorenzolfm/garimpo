@@ -6,8 +6,17 @@
   let { children } = $props();
 
   // The matched route, not the raw pathname: the router has already parsed the URL, and an
-  // unknown path (route id null) can never be mistaken for the overview.
-  const isOverview = $derived(page.route.id === "/");
+  // unknown path (route id null) can never be mistaken for any section.
+  const sections = [
+    { href: "/", label: "Overview", owns: (id: string) => id === "/" },
+    { href: "/projects", label: "Projects", owns: (id: string) => id === "/projects" },
+    {
+      href: "/runs",
+      label: "Runs",
+      owns: (id: string) => id === "/runs" || id.startsWith("/runs/"),
+    },
+  ];
+  const routeId = $derived(page.route.id);
   const resolvedTitle = $derived(
     page.error ? formatErrorPageTitle(page.status) : formatPageTitle(page.data.pageTitle),
   );
@@ -49,18 +58,20 @@
         </span>
       </div>
       <nav aria-label="Primary" class="flex items-center gap-6 text-sm font-medium">
-        <a
-          href="/"
-          aria-current={isOverview ? "page" : undefined}
-          class="relative -mx-3 inline-flex h-16 items-center rounded-sm px-3 text-fg-secondary
-                 transition-colors hover:text-fg-primary focus-visible:-outline-offset-2
-                 aria-[current=page]:text-fg-primary aria-[current=page]:after:absolute
-                 aria-[current=page]:after:inset-x-2 aria-[current=page]:after:bottom-0
-                 aria-[current=page]:after:h-0.5 aria-[current=page]:after:rounded-full
-                 aria-[current=page]:after:bg-accent"
-        >
-          Overview
-        </a>
+        {#each sections as section (section.href)}
+          <a
+            href={section.href}
+            aria-current={routeId !== null && section.owns(routeId) ? "page" : undefined}
+            class="relative -mx-3 inline-flex h-16 items-center rounded-sm px-3 text-fg-secondary
+                   transition-colors hover:text-fg-primary focus-visible:-outline-offset-2
+                   aria-[current=page]:text-fg-primary aria-[current=page]:after:absolute
+                   aria-[current=page]:after:inset-x-2 aria-[current=page]:after:bottom-0
+                   aria-[current=page]:after:h-0.5 aria-[current=page]:after:rounded-full
+                   aria-[current=page]:after:bg-accent"
+          >
+            {section.label}
+          </a>
+        {/each}
       </nav>
     </div>
   </header>

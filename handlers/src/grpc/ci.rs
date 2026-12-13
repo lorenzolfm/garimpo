@@ -786,8 +786,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         .await
         .map_err(|error| secret_feature_status(&error))?;
         let assignment = match outcome {
-            features::ci_runs::LeaseAssignmentOutcome::Assigned { leased, secrets } => {
+            features::ci_runs::LeaseAssignmentOutcome::Assigned { leased, project, secrets } => {
                 Some(crate::proto::LeasedJobAssignment {
+                    project: Some(proto_project(&project)),
                     job: Some(proto_job(&leased.job)),
                     run: Some(proto_run(&leased.run)),
                     lease_id: leased.lease_id.get(),

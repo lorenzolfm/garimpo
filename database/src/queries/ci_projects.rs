@@ -216,6 +216,18 @@ pub async fn list_projects(
     rows.into_iter().map(Project::from_row).collect()
 }
 
+pub async fn get_project(
+    connection: &mut crate::ReadConnection<'_>,
+    id: crate::types::ProjectId,
+) -> Result<Project, crate::Error> {
+    let row: ProjectRow = crate::schema::projects::table
+        .filter(crate::schema::projects::id.eq(id))
+        .select(ProjectRow::as_select())
+        .load_one(connection)
+        .await?;
+    Project::from_row(row)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectSecretMeta {
     pub id: crate::types::ProjectSecretId,

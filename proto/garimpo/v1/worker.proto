@@ -58,6 +58,7 @@ message LeasedJobAssignment {
   int64 lease_id = 3;
   google.protobuf.Timestamp lease_expires_at = 4;
   repeated ResolvedSecret secrets = 5;
+  Project project = 6;
 }
 
 message LeaseJobResponse {
