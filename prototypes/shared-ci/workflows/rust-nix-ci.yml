@@ -9,6 +9,8 @@
 #   all forks and untrusted events fall back to GitHub-hosted `ubuntu-latest`.
 # - Draft PRs are skipped (`!github.event.pull_request.draft`); callers MUST include
 #   `ready_for_review` in `on.pull_request.types` so un-drafting triggers CI.
+# - Attic authentication and cache pushes are gated to trusted pushes to
+#   `refs/heads/main`, keeping pull requests read-only against Attic.
 # - All Nix checks + optional extra outputs run in ONE consolidated job via
 #   `nix-fast-build`, eliminating 8-14x VM fragmentation and sharing one warm
 #   /nix/store + cargoArtifacts.
