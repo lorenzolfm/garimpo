@@ -341,15 +341,13 @@
                 <td class="px-4 py-3 text-xs text-zinc-400">
                   {#if perm.granter.kind === "at_creation"}
                     Granted at creation (no expiry)
-                  {:else if perm.granter.kind === "admin"}
+                  {:else}
                     <span title={perm.granter.by}>By {shortId(perm.granter.by)}</span>
                     {#if perm.granter.expiresAt}
                       &middot; expires {formatTimestamp(perm.granter.expiresAt)}
                     {:else}
                       &middot; no expiry
                     {/if}
-                  {:else}
-                    —
                   {/if}
                 </td>
               </tr>

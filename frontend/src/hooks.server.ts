@@ -7,38 +7,39 @@ import {
 import { describeGrpcError } from "$lib/server/grpc";
 import { error, json, redirect, type Handle } from "@sveltejs/kit";
 
-function isPublicPath(pathname: string): boolean {
+// Every check below reads the route that SvelteKit's router matched, not the raw pathname.
+// The router decodes the pathname before it matches, so "/admin/passkeys/%62egin" runs the
+// "/admin/passkeys/begin" handler while its pathname matches no string here. A route id is
+// null when no route matched.
+type RouteId = string | null;
+
+function isPublicRoute(routeId: RouteId): boolean {
   return (
-    pathname === "/healthz" ||
-    pathname === "/login" ||
-    pathname.startsWith("/login/") ||
-    pathname === "/logout" ||
-    pathname.startsWith("/logout/")
+    routeId === "/healthz" ||
+    routeId === "/login" ||
+    routeId === "/login/passkey/begin" ||
+    routeId === "/login/passkey/finish" ||
+    routeId === "/logout"
   );
 }
 
-function isAllowedDuringPasswordChange(pathname: string): boolean {
+function isAllowedDuringPasswordChange(routeId: RouteId): boolean {
+  return routeId === "/healthz" || routeId === "/admin/password" || routeId === "/logout";
+}
+
+function isAdminApiRoute(routeId: RouteId): boolean {
   return (
-    pathname === "/healthz" ||
-    pathname === "/admin/password" ||
-    pathname === "/logout" ||
-    pathname.startsWith("/logout/")
+    routeId === "/admin/passkeys/begin" ||
+    routeId === "/admin/passkeys/finish" ||
+    routeId === "/admin/passkeys/step-up"
   );
 }
 
-function isAdminApiPath(pathname: string): boolean {
+function isPasskeyApiRoute(routeId: RouteId): boolean {
   return (
-    pathname === "/admin/passkeys/begin" ||
-    pathname === "/admin/passkeys/finish" ||
-    pathname === "/admin/passkeys/step-up"
-  );
-}
-
-function isPasskeyApiPath(pathname: string): boolean {
-  return (
-    isAdminApiPath(pathname) ||
-    pathname === "/login/passkey/begin" ||
-    pathname === "/login/passkey/finish"
+    isAdminApiRoute(routeId) ||
+    routeId === "/login/passkey/begin" ||
+    routeId === "/login/passkey/finish"
   );
 }
 
@@ -60,22 +61,22 @@ function isCrossSiteRequest(request: Request, url: URL): boolean {
 }
 
 export const handle: Handle = async ({ event, resolve }) => {
-  const { pathname } = event.url;
+  const routeId = event.route.id;
   event.locals.session = null;
 
-  if (pathname === "/healthz") {
+  if (routeId === "/healthz") {
     return resolve(event);
   }
 
   if (
     event.request.method === "POST" &&
-    isPasskeyApiPath(pathname) &&
+    isPasskeyApiRoute(routeId) &&
     isCrossSiteRequest(event.request, event.url)
   ) {
     return withNoStore(json({ error: "Cross-site requests are forbidden." }, { status: 403 }));
   }
 
-  if (pathname === "/logout" && event.request.method === "POST") {
+  if (routeId === "/logout" && event.request.method === "POST") {
     return withNoStore(await resolve(event));
   }
 
@@ -105,21 +106,21 @@ export const handle: Handle = async ({ event, resolve }) => {
       const message = info.isUnavailable
         ? "Admin service is currently unreachable."
         : "Failed to verify admin session.";
-      if (isAdminApiPath(pathname)) {
+      if (isAdminApiRoute(routeId)) {
         return withNoStore(json({ error: message }, { status }));
       }
-      if (!isPublicPath(pathname)) {
+      if (!isPublicRoute(routeId)) {
         error(status, message);
       }
     }
   }
 
   if (!event.locals.session) {
-    if (isAdminApiPath(pathname)) {
+    if (isAdminApiRoute(routeId)) {
       return withNoStore(json({ error: "Authentication required." }, { status: 401 }));
     }
-    if (!isPublicPath(pathname)) {
-      const target = pathname + event.url.search;
+    if (!isPublicRoute(routeId)) {
+      const target = event.url.pathname + event.url.search;
       const loginUrl =
         target && target !== "/" ? `/login?next=${encodeURIComponent(target)}` : "/login";
       redirect(303, loginUrl);
@@ -128,16 +129,16 @@ export const handle: Handle = async ({ event, resolve }) => {
   }
 
   if (event.locals.session.status === "must_change_password") {
-    if (isAdminApiPath(pathname)) {
+    if (isAdminApiRoute(routeId)) {
       return withNoStore(json({ error: "Password change required." }, { status: 403 }));
     }
-    if (!isAllowedDuringPasswordChange(pathname)) {
+    if (!isAllowedDuringPasswordChange(routeId)) {
       redirect(303, "/admin/password");
     }
     return withNoStore(await resolve(event));
   }
 
-  if (pathname === "/login") {
+  if (routeId === "/login") {
     const next = safeRedirectTarget(event.url.searchParams.get("next"), "/admin");
     redirect(303, next);
   }

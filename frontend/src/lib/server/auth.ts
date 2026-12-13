@@ -73,10 +73,7 @@ export type PermissionStatus =
 export interface PermissionSummary {
   method: string;
   grantedAt: string | null;
-  granter:
-    | { kind: "at_creation" }
-    | { kind: "admin"; by: string; expiresAt: string | null }
-    | { kind: "unknown" };
+  granter: { kind: "at_creation" } | { kind: "admin"; by: string; expiresAt: string | null };
   status: PermissionStatus;
 }
 
@@ -213,6 +210,12 @@ export function safeRedirectTarget(next: unknown, fallback = "/admin"): string {
   if (parsed.origin !== REDIRECT_BASE_ORIGIN) {
     return fallback;
   }
+  // Parsing removes dot segments, so "/.//evil.com" comes back as "//evil.com": a
+  // protocol-relative URL that the browser sends to another host. Check the parsed path,
+  // the one the redirect uses, and not only the raw input.
+  if (parsed.pathname.startsWith("//")) {
+    return fallback;
+  }
   if (
     parsed.pathname === "/login" ||
     parsed.pathname.startsWith("/login/") ||
@@ -221,7 +224,12 @@ export function safeRedirectTarget(next: unknown, fallback = "/admin"): string {
   ) {
     return fallback;
   }
-  return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  const target = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  invariant(
+    target.startsWith("/") && !target.startsWith("//"),
+    "a redirect target is a path on this origin",
+  );
+  return target;
 }
 
 export function parseSecondFactorFields(
@@ -672,20 +680,28 @@ export async function beginPasskeyStepUp(token: string): Promise<BeginPasskeySte
 }
 
 function summarizePermission(permission: Permission, nowMs: number): PermissionSummary {
-  let granter: PermissionSummary["granter"] = { kind: "unknown" };
+  // The backend sets every oneof below. An absent one is a broken response: fail the
+  // section loudly rather than show it as a default that the backend did not send.
+  let granter: PermissionSummary["granter"];
   let expired = false;
   if (permission.granter.oneofKind === "atCreation") {
     granter = { kind: "at_creation" };
   } else if (permission.granter.oneofKind === "grantedBy") {
     const grantedBy = permission.granter.grantedBy;
-    const expiresAt =
-      grantedBy.expiry.oneofKind === "expiresAt"
-        ? timestampToIso(grantedBy.expiry.expiresAt)
-        : null;
-    if (expiresAt && Date.parse(expiresAt) <= nowMs) {
-      expired = true;
+    let expiresAt: string | null;
+    if (grantedBy.expiry.oneofKind === "expiresAt") {
+      expiresAt = timestampToIso(grantedBy.expiry.expiresAt);
+      invariant(expiresAt !== null, "ListPermissions returned an expiry that is not a time");
+      if (Date.parse(expiresAt) <= nowMs) {
+        expired = true;
+      }
+    } else {
+      invariant(grantedBy.expiry.oneofKind === "never", "ListPermissions omitted a grant's expiry");
+      expiresAt = null;
     }
     granter = { kind: "admin", by: grantedBy.by, expiresAt };
+  } else {
+    invariant(false, "ListPermissions omitted a permission's granter");
   }
 
   let status: PermissionStatus;
@@ -752,15 +768,19 @@ export async function listPermissions(
 }
 
 function summarizeCron(cron: Cron): CronSummary {
-  const state: CronSwitchState =
-    cron.switch.oneofKind === "changed"
-      ? {
-          kind: "changed",
-          enabled: cron.switch.changed.enabled,
-          at: timestampToIso(cron.switch.changed.at),
-          by: cron.switch.changed.by,
-        }
-      : { kind: "never_changed" };
+  let state: CronSwitchState;
+  if (cron.switch.oneofKind === "changed") {
+    state = {
+      kind: "changed",
+      enabled: cron.switch.changed.enabled,
+      at: timestampToIso(cron.switch.changed.at),
+      by: cron.switch.changed.by,
+    };
+  } else {
+    // An absent switch is a broken response, not a cron that was never changed.
+    invariant(cron.switch.oneofKind === "neverChanged", "ListCrons omitted a cron's switch");
+    state = { kind: "never_changed" };
+  }
 
   return {
     key: cron.key,
