@@ -5,6 +5,13 @@
 </script>
 
 <div class="min-h-screen bg-zinc-950 text-zinc-100">
+  <a
+    href="#main-content"
+    class="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50 focus:inline-flex focus:items-center focus:rounded-md focus:bg-amber-400 focus:px-3.5 focus:py-2 focus:font-mono focus:text-xs focus:font-semibold focus:text-zinc-950 focus:shadow-lg focus:ring-2 focus:ring-zinc-100 focus:ring-offset-2 focus:ring-offset-zinc-950 focus:outline-none"
+  >
+    Skip to main content
+  </a>
+
   <header class="border-b border-zinc-800 bg-zinc-900/60 backdrop-blur">
     <div class="mx-auto flex max-w-6xl items-center justify-between px-6 py-4">
       <div class="flex items-center gap-3">
@@ -20,7 +27,7 @@
     </div>
   </header>
 
-  <main class="mx-auto max-w-6xl px-6 py-8">
+  <main id="main-content" tabindex="-1" class="mx-auto max-w-6xl px-6 py-8">
     {@render children()}
   </main>
 </div>
