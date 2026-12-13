@@ -482,3 +482,147 @@ async fn watch_run_releases_permits_on_client_drop_and_non_follow_logs_skip_watc
         before_drop.elapsed(),
     );
 }
+
+#[tokio::test]
+async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_its_ttl() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker_client = WorkerClient::new(channel);
+
+    let issued = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: Vec::new(),
+            ttl: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: issued.token,
+            name: "homelab-2".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8_192,
+                disk_free_mib: 1_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: false,
+                podman: false,
+                docker: false,
+                attic: false,
+            }),
+            labels: Vec::new(),
+            max_concurrency: 1,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "tiny".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "tiny".to_owned(),
+            github_repo_id: 3003,
+            installation_id: 4004,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+    let triggered = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "b".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "flake-check".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: Vec::new(),
+                spec_json: "{}".to_owned(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let run_id = triggered.run.unwrap().id;
+
+    let assignment = worker_client
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 1, nanos: 0 }),
+            },
+            &paired.bearer_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    let leased_project = assignment.project.unwrap();
+    assert_eq!(leased_project.id, project.id);
+    assert_eq!(leased_project.github_owner, "lorenzolfm");
+    assert_eq!(leased_project.github_repo, "tiny");
+
+    let (database, _close) = database_runtime::Database::build_with_budgeting(
+        served.test_database.database_url(),
+        crate::databases::COMMAND,
+        database::Budgeting::WhenScoped,
+    );
+    let pool = database.pool();
+    let early = features::ci_runs::reap_stale(&pool).await.unwrap();
+    assert_eq!(early.expired_leases, 0);
+
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    let reaped = features::ci_runs::reap_stale(&pool).await.unwrap();
+    assert_eq!(reaped.expired_leases, 1);
+    let again = features::ci_runs::reap_stale(&pool).await.unwrap();
+    assert_eq!(again.expired_leases, 0);
+
+    let got = control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(got.run.unwrap().state, i32::from(crate::proto::RunState::Failed));
+    assert_eq!(got.jobs[0].state, i32::from(crate::proto::JobState::WorkerLost));
+
+    let late = worker_client
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id: got.jobs[0].id,
+                lease_id: assignment.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+            },
+            &paired.bearer_token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(late.code(), tonic::Code::FailedPrecondition);
+}

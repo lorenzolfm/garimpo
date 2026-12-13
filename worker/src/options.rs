@@ -1,0 +1,341 @@
+pub const COMMAND_DEFAULT: [&str; 4] = ["nix", "flake", "check", "-L"];
+pub const GIT_BASE_URL_DEFAULT: &str = "https://github.com";
+pub const LEASE_TTL_DEFAULT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const LEASE_TTL_MIN: std::time::Duration = std::time::Duration::from_secs(3);
+pub const LEASE_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(1);
+pub const JOB_TIMEOUT_DEFAULT: std::time::Duration = std::time::Duration::from_hours(3);
+pub const JOB_TIMEOUT_MAX: std::time::Duration = std::time::Duration::from_hours(24);
+pub const MAX_CONCURRENCY_MAX: u16 = 256;
+pub const LABELS_MAX: usize = 32;
+pub const COMMAND_ARGS_MAX: usize = 64;
+
+const _: () = assert!(LEASE_TTL_MIN.as_secs() <= LEASE_TTL_DEFAULT.as_secs());
+const _: () = assert!(LEASE_TTL_DEFAULT.as_secs() <= LEASE_TTL_MAX.as_secs());
+const _: () = assert!(JOB_TIMEOUT_DEFAULT.as_secs() <= JOB_TIMEOUT_MAX.as_secs());
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOptions {
+    pub server: String,
+    pub name: String,
+    pub state_dir: std::path::PathBuf,
+    pub token_file: Option<std::path::PathBuf>,
+    pub github_token_file: Option<std::path::PathBuf>,
+    pub max_concurrency: std::num::NonZeroU16,
+    pub labels: Vec<String>,
+    pub command: Vec<String>,
+    pub git_base_url: String,
+    pub lease_ttl: std::time::Duration,
+    pub job_timeout: std::time::Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OptionError {
+    Unknown(String),
+    MissingValue(&'static str),
+    Repeated(&'static str),
+    Missing(&'static str),
+    Invalid { flag: &'static str, reason: &'static str },
+}
+
+impl std::fmt::Display for OptionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unknown(flag) => write!(f, "unknown option for run: {flag}"),
+            Self::MissingValue(flag) => write!(f, "{flag} needs a value"),
+            Self::Repeated(flag) => write!(f, "{flag} given more than once"),
+            Self::Missing(flag) => write!(f, "run needs {flag}"),
+            Self::Invalid { flag, reason } => write!(f, "{flag}: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for OptionError {}
+
+#[derive(Default)]
+struct Given {
+    server: Option<String>,
+    name: Option<String>,
+    state_dir: Option<String>,
+    token_file: Option<String>,
+    github_token_file: Option<String>,
+    max_concurrency: Option<String>,
+    labels: Vec<String>,
+    command: Option<String>,
+    git_base_url: Option<String>,
+    lease_ttl_secs: Option<String>,
+    job_timeout_secs: Option<String>,
+}
+
+fn set_once(
+    slot: &mut Option<String>,
+    flag: &'static str,
+    value: String,
+) -> Result<(), OptionError> {
+    if slot.is_some() {
+        return Err(OptionError::Repeated(flag));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn absolute_path(flag: &'static str, raw: String) -> Result<std::path::PathBuf, OptionError> {
+    let path = std::path::PathBuf::from(raw);
+    if !path.is_absolute() {
+        return Err(OptionError::Invalid { flag, reason: "must be an absolute path" });
+    }
+    Ok(path)
+}
+
+fn seconds(
+    flag: &'static str,
+    raw: &str,
+    min: std::time::Duration,
+    max: std::time::Duration,
+    reason: &'static str,
+) -> Result<std::time::Duration, OptionError> {
+    let secs: u64 = raw.parse().map_err(|_| OptionError::Invalid { flag, reason })?;
+    let duration = std::time::Duration::from_secs(secs);
+    if duration < min || duration > max {
+        return Err(OptionError::Invalid { flag, reason });
+    }
+    Ok(duration)
+}
+
+impl RunOptions {
+    pub fn parse(arguments: Vec<String>) -> Result<Self, OptionError> {
+        let mut given = Given::default();
+        let mut iter = arguments.into_iter();
+        while let Some(flag) = iter.next() {
+            let name: &'static str = match flag.as_str() {
+                "--server" => "--server",
+                "--name" => "--name",
+                "--state-dir" => "--state-dir",
+                "--token-file" => "--token-file",
+                "--github-token-file" => "--github-token-file",
+                "--max-concurrency" => "--max-concurrency",
+                "--label" => "--label",
+                "--command" => "--command",
+                "--git-base-url" => "--git-base-url",
+                "--lease-ttl-secs" => "--lease-ttl-secs",
+                "--job-timeout-secs" => "--job-timeout-secs",
+                _ => return Err(OptionError::Unknown(flag)),
+            };
+            let value = iter.next().ok_or(OptionError::MissingValue(name))?;
+            match name {
+                "--server" => set_once(&mut given.server, name, value)?,
+                "--name" => set_once(&mut given.name, name, value)?,
+                "--state-dir" => set_once(&mut given.state_dir, name, value)?,
+                "--token-file" => set_once(&mut given.token_file, name, value)?,
+                "--github-token-file" => set_once(&mut given.github_token_file, name, value)?,
+                "--max-concurrency" => set_once(&mut given.max_concurrency, name, value)?,
+                "--label" => given.labels.push(value),
+                "--command" => set_once(&mut given.command, name, value)?,
+                "--git-base-url" => set_once(&mut given.git_base_url, name, value)?,
+                "--lease-ttl-secs" => set_once(&mut given.lease_ttl_secs, name, value)?,
+                "--job-timeout-secs" => set_once(&mut given.job_timeout_secs, name, value)?,
+                _ => unreachable!("{name} is matched above"),
+            }
+        }
+        Self::from_given(given)
+    }
+
+    fn from_given(given: Given) -> Result<Self, OptionError> {
+        let server = given.server.ok_or(OptionError::Missing("--server"))?;
+        if server.starts_with("https://") {
+            return Err(OptionError::Invalid {
+                flag: "--server",
+                reason: "garimpo-worker has no TLS built in yet; reach garimpo's gRPC port over \
+                         http:// inside the cluster or the tailnet",
+            });
+        }
+        if !server.starts_with("http://") || server.len() == "http://".len() {
+            return Err(OptionError::Invalid {
+                flag: "--server",
+                reason: "must be an http:// URL, as http://garimpo:50051",
+            });
+        }
+        let name = given.name.ok_or(OptionError::Missing("--name"))?;
+        if name.is_empty() {
+            return Err(OptionError::Invalid { flag: "--name", reason: "must not be empty" });
+        }
+        let state_dir = absolute_path(
+            "--state-dir",
+            given.state_dir.ok_or(OptionError::Missing("--state-dir"))?,
+        )?;
+        let token_file =
+            given.token_file.map(|raw| absolute_path("--token-file", raw)).transpose()?;
+        let github_token_file = given
+            .github_token_file
+            .map(|raw| absolute_path("--github-token-file", raw))
+            .transpose()?;
+        let max_concurrency = match given.max_concurrency {
+            None => std::num::NonZeroU16::MIN,
+            Some(raw) => raw
+                .parse::<std::num::NonZeroU16>()
+                .ok()
+                .filter(|count| count.get() <= MAX_CONCURRENCY_MAX)
+                .ok_or(OptionError::Invalid {
+                    flag: "--max-concurrency",
+                    reason: "must be in 1..=256",
+                })?,
+        };
+        if given.labels.len() > LABELS_MAX {
+            return Err(OptionError::Invalid { flag: "--label", reason: "at most 32 labels" });
+        }
+        if given.labels.iter().any(String::is_empty) {
+            return Err(OptionError::Invalid { flag: "--label", reason: "must not be empty" });
+        }
+        let command: Vec<String> = match given.command {
+            None => COMMAND_DEFAULT.iter().map(|part| (*part).to_owned()).collect(),
+            Some(raw) => raw.split_ascii_whitespace().map(str::to_owned).collect(),
+        };
+        if command.is_empty() || command.len() > COMMAND_ARGS_MAX {
+            return Err(OptionError::Invalid {
+                flag: "--command",
+                reason: "must hold 1..=64 words, split on whitespace, with no shell",
+            });
+        }
+        let git_base_url = given.git_base_url.unwrap_or_else(|| GIT_BASE_URL_DEFAULT.to_owned());
+        let scheme_ok = ["https://", "http://", "file://"]
+            .iter()
+            .any(|scheme| git_base_url.starts_with(scheme) && git_base_url.len() > scheme.len());
+        if !scheme_ok || git_base_url.ends_with('/') {
+            return Err(OptionError::Invalid {
+                flag: "--git-base-url",
+                reason: "must be an https://, http:// or file:// URL with no trailing slash",
+            });
+        }
+        let lease_ttl = match given.lease_ttl_secs {
+            None => LEASE_TTL_DEFAULT,
+            Some(raw) => seconds(
+                "--lease-ttl-secs",
+                &raw,
+                LEASE_TTL_MIN,
+                LEASE_TTL_MAX,
+                "must be whole seconds in 3..=3600",
+            )?,
+        };
+        let job_timeout = match given.job_timeout_secs {
+            None => JOB_TIMEOUT_DEFAULT,
+            Some(raw) => seconds(
+                "--job-timeout-secs",
+                &raw,
+                std::time::Duration::from_secs(1),
+                JOB_TIMEOUT_MAX,
+                "must be whole seconds in 1..=86400",
+            )?,
+        };
+        Ok(Self {
+            server,
+            name,
+            state_dir,
+            token_file,
+            github_token_file,
+            max_concurrency,
+            labels: given.labels,
+            command,
+            git_base_url,
+            lease_ttl,
+            job_timeout,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn parse(
+        arguments: &[&str],
+    ) -> Result<crate::options::RunOptions, crate::options::OptionError> {
+        crate::options::RunOptions::parse(arguments.iter().map(|part| (*part).to_owned()).collect())
+    }
+
+    const REQUIRED: [&str; 6] =
+        ["--server", "http://garimpo:50051", "--name", "homelab-2", "--state-dir", "/var/lib/w"];
+
+    #[test]
+    fn takes_the_required_options_and_defaults_the_rest() {
+        let options = parse(&REQUIRED).unwrap();
+        assert_eq!(options.server, "http://garimpo:50051");
+        assert_eq!(options.name, "homelab-2");
+        assert_eq!(options.state_dir, std::path::PathBuf::from("/var/lib/w"));
+        assert_eq!(options.token_file, None);
+        assert_eq!(options.max_concurrency.get(), 1);
+        assert_eq!(options.command, ["nix", "flake", "check", "-L"]);
+        assert_eq!(options.git_base_url, "https://github.com");
+        assert_eq!(options.lease_ttl, crate::options::LEASE_TTL_DEFAULT);
+        assert_eq!(options.job_timeout, crate::options::JOB_TIMEOUT_DEFAULT);
+    }
+
+    #[test]
+    fn takes_every_option_the_nixos_module_passes() {
+        let mut arguments = REQUIRED.to_vec();
+        arguments.extend([
+            "--max-concurrency",
+            "2",
+            "--label",
+            "homelab-2",
+            "--label",
+            "nix",
+            "--token-file",
+            "/run/credentials/token",
+            "--github-token-file",
+            "/run/credentials/github",
+            "--command",
+            "  nix   build -L ",
+            "--git-base-url",
+            "file:///srv/git",
+            "--lease-ttl-secs",
+            "15",
+            "--job-timeout-secs",
+            "60",
+        ]);
+        let options = parse(&arguments).unwrap();
+        assert_eq!(options.max_concurrency.get(), 2);
+        assert_eq!(options.labels, ["homelab-2", "nix"]);
+        assert_eq!(options.token_file, Some(std::path::PathBuf::from("/run/credentials/token")));
+        assert_eq!(options.command, ["nix", "build", "-L"]);
+        assert_eq!(options.git_base_url, "file:///srv/git");
+        assert_eq!(options.lease_ttl, std::time::Duration::from_secs(15));
+        assert_eq!(options.job_timeout, std::time::Duration::from_mins(1));
+    }
+
+    #[test]
+    fn refuses_missing_repeated_unknown_and_out_of_range_options() {
+        assert_eq!(parse(&[]), Err(crate::options::OptionError::Missing("--server")));
+        assert_eq!(
+            parse(&["--server"]),
+            Err(crate::options::OptionError::MissingValue("--server"))
+        );
+        assert_eq!(
+            parse(&["--attic-cache", "main"]),
+            Err(crate::options::OptionError::Unknown("--attic-cache".to_owned()))
+        );
+        let refused = |extra: &[&str]| {
+            let mut arguments = REQUIRED.to_vec();
+            arguments.extend(extra);
+            parse(&arguments).unwrap_err()
+        };
+        assert_eq!(refused(&["--name", "again"]), crate::options::OptionError::Repeated("--name"));
+        for extra in [
+            ["--max-concurrency", "0"],
+            ["--max-concurrency", "257"],
+            ["--lease-ttl-secs", "2"],
+            ["--lease-ttl-secs", "3601"],
+            ["--job-timeout-secs", "0"],
+            ["--command", "   "],
+            ["--git-base-url", "https://github.com/"],
+            ["--git-base-url", "ssh://github.com"],
+            ["--token-file", "relative/token"],
+            ["--label", ""],
+        ] {
+            assert!(
+                matches!(refused(&extra), crate::options::OptionError::Invalid { .. }),
+                "{extra:?}"
+            );
+        }
+        let https = ["--server", "https://garimpo", "--name", "n", "--state-dir", "/s"];
+        assert!(matches!(parse(&https), Err(crate::options::OptionError::Invalid { .. })));
+        let relative = ["--server", "http://g:1", "--name", "n", "--state-dir", "s"];
+        assert!(matches!(parse(&relative), Err(crate::options::OptionError::Invalid { .. })));
+    }
+}

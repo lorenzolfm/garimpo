@@ -68,6 +68,7 @@ pub async fn rerun_job(
 pub enum LeaseAssignmentOutcome {
     Assigned {
         leased: Box<database::queries::ci_runs::LeasedJob>,
+        project: Box<database::queries::ci_projects::Project>,
         secrets: Vec<crate::ci_projects::DecryptedSecret>,
     },
     NoEligibleJob,
@@ -110,6 +111,13 @@ pub async fn lease_job(
                     .await?;
             let outcome = match leased {
                 database::queries::ci_runs::LeaseJobOutcome::Leased(leased) => {
+                    let project = Box::new(
+                        database::queries::ci_projects::get_project(
+                            connection,
+                            leased.run.project_id,
+                        )
+                        .await?,
+                    );
                     let secrets = if let Some(deploy_ref) =
                         database::types::ci::DeployRef::for_trigger_and_ref(
                             leased.run.trigger.event(),
@@ -140,7 +148,7 @@ pub async fn lease_job(
                     } else {
                         Vec::new()
                     };
-                    LeaseAssignmentOutcome::Assigned { leased, secrets }
+                    LeaseAssignmentOutcome::Assigned { leased, project, secrets }
                 },
                 database::queries::ci_runs::LeaseJobOutcome::NoEligibleJob => {
                     LeaseAssignmentOutcome::NoEligibleJob
@@ -166,6 +174,27 @@ pub async fn lease_job(
             Err(crate::ci_projects::SecretError::Database(error))
         },
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reaped {
+    pub offline_workers: usize,
+    pub expired_leases: usize,
+}
+
+pub async fn reap_stale(pool: &database::Pool) -> Result<Reaped, database::Error> {
+    pool.write(async move |connection| {
+        let offline_workers = database::queries::ci_workers::mark_stale_workers_offline(
+            connection,
+            database::queries::ci_workers::WORKER_OFFLINE_AFTER_DEFAULT,
+            REAP_BATCH,
+        )
+        .await?;
+        let expired_leases =
+            database::queries::ci_runs::expire_stale_leases(connection, REAP_BATCH).await?;
+        Ok(Reaped { offline_workers, expired_leases })
+    })
+    .await
 }
 
 pub async fn renew_lease(
