@@ -95,7 +95,7 @@ async fn serve(
     let databases = crate::databases::Databases::build(database_url.expose());
     drop(database_url);
 
-    let telemetry = telemetry::init(telemetry)?;
+    let mut telemetry = telemetry::init(telemetry)?;
     let mut watches = garimpo::watch::Builder::new();
     let run_watch = watches.hub::<features::ci_watch::RunWatch>();
     let job_logs_watch = watches.hub::<features::ci_watch::JobLogsWatch>();
@@ -256,6 +256,14 @@ async fn serve(
         Ran::Failed { flush_by } => (std::process::ExitCode::FAILURE, flush_by),
         Ran::Interrupted(signal) => {
             tracing::error!(signal = signal.name(), "a second signal, so the process exits now");
+            if let Some(stdout) = telemetry.take_stdout() {
+                drop(
+                    tokio::task::spawn_blocking(move || {
+                        stdout.shutdown(std::time::Duration::from_millis(200))
+                    })
+                    .await,
+                );
+            }
             std::process::exit(1);
         },
     };
@@ -265,6 +273,7 @@ async fn serve(
     if within.is_zero() {
         tracing::warn!("no time left to flush the telemetry");
     }
+    let stdout = telemetry.take_stdout();
     let flushed = tokio::task::spawn_blocking(move || telemetry.shutdown(within)).await;
     match flushed {
         Ok(Ok(())) => {},
@@ -274,6 +283,12 @@ async fn serve(
         Err(error) => {
             tracing::warn!(target: telemetry::STDOUT_ALONE, %error, "telemetry's shutdown failed");
         },
+    }
+    if let Some(stdout) = stdout {
+        let left = flush_by
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(std::time::Duration::from_millis(200));
+        drop(tokio::task::spawn_blocking(move || stdout.shutdown(left)).await);
     }
     Ok(code)
 }

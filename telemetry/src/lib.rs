@@ -49,6 +49,7 @@ pub struct Telemetry {
     traces: opentelemetry_sdk::trace::SdkTracerProvider,
     logs: Option<opentelemetry_sdk::logs::SdkLoggerProvider>,
     metrics: Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
+    stdout: Option<tracing_appender::non_blocking::WorkerGuard>,
 }
 
 pub fn init(settings: Settings) -> Result<Telemetry, InitError> {
@@ -135,7 +136,10 @@ pub fn init(settings: Settings) -> Result<Telemetry, InitError> {
         None => None,
     };
 
-    subscriber(stdout, std::io::stdout, &traces, service_name, logs.as_ref()).try_init()?;
+    let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .lossy(true)
+        .finish(std::io::stdout());
+    subscriber(stdout, writer, &traces, service_name, logs.as_ref()).try_init()?;
 
     if let Some(provider) = &metrics {
         opentelemetry::global::set_meter_provider(provider.clone());
@@ -144,7 +148,7 @@ pub fn init(settings: Settings) -> Result<Telemetry, InitError> {
     std::panic::set_hook(Box::new(move |info| {
         log_panic(info, std::backtrace::Backtrace::capture, &*unheard);
     }));
-    Ok(Telemetry { traces, logs, metrics })
+    Ok(Telemetry { traces, logs, metrics, stdout: Some(guard) })
 }
 
 #[must_use]
@@ -259,63 +263,103 @@ impl From<tracing_subscriber::util::TryInitError> for InitError {
     }
 }
 
-impl Telemetry {
-    pub fn shutdown(self, within: std::time::Duration) -> Result<(), ShutdownError> {
-        let deadline = std::time::Instant::now() + within;
-        let (done, finished) = std::sync::mpsc::channel();
-        let mut pending = Vec::new();
-        let mut failures = Vec::new();
-        let mut started = 0_usize;
+#[must_use = "dropping it drops what has yet to be written to stdout"]
+pub struct StdoutGuard(tracing_appender::non_blocking::WorkerGuard);
 
-        let Self { traces, logs, metrics } = self;
-        let mut start =
-            |signal: &'static str, shutdown: Box<dyn FnOnce() -> OTelSdkResult + Send>| {
-                started += 1;
-                let done = done.clone();
-                let spawned = std::thread::Builder::new()
-                    .name(format!("telemetry-shutdown-{signal}"))
-                    .spawn(move || {
-                        drop(done.send((signal, shutdown())));
-                    });
-                match spawned {
-                    Ok(_detached) => pending.push(signal),
-                    Err(error) => failures.push((signal, error.to_string())),
-                }
-            };
-        start("traces", Box::new(move || traces.shutdown_with_timeout(within)));
+impl StdoutGuard {
+    pub fn shutdown(self, within: std::time::Duration) -> Result<(), ShutdownError> {
+        let guard = self.0;
+        shutdown_signals(
+            within,
+            vec![(
+                "stdout",
+                Box::new(move || {
+                    drop(guard);
+                    Ok(())
+                }),
+            )],
+        )
+    }
+}
+
+impl Telemetry {
+    #[must_use]
+    pub fn take_stdout(&mut self) -> Option<StdoutGuard> {
+        self.stdout.take().map(StdoutGuard)
+    }
+
+    pub fn shutdown(self, within: std::time::Duration) -> Result<(), ShutdownError> {
+        let Self { traces, logs, metrics, stdout } = self;
+        let mut tasks: Vec<ShutdownTask> =
+            vec![("traces", Box::new(move || traces.shutdown_with_timeout(within)))];
         if let Some(logs) = logs {
-            start("logs", Box::new(move || logs.shutdown_with_timeout(within)));
+            tasks.push(("logs", Box::new(move || logs.shutdown_with_timeout(within))));
         }
         if let Some(metrics) = metrics {
-            start("metrics", Box::new(move || metrics.shutdown_with_timeout(within)));
+            tasks.push(("metrics", Box::new(move || metrics.shutdown_with_timeout(within))));
         }
-        drop(done);
-        assert!((1..=3).contains(&started), "{started} signals");
-
-        while !pending.is_empty() {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            match finished.recv_timeout(left) {
-                Ok((signal, result)) => {
-                    let count = pending.len();
-                    pending.retain(|pending| *pending != signal);
-                    assert_eq!(pending.len() + 1, count, "{signal} ends once");
-                    if let Err(error) = result {
-                        failures.push((signal, error.to_string()));
-                    }
-                },
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    let ended = pending.drain(..).map(|signal| (signal, "ended with no result"));
-                    failures.extend(ended.map(|(signal, why)| (signal, why.to_owned())));
-                },
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    failures
-                        .extend(pending.drain(..).map(|signal| (signal, "timed out".to_owned())));
-                },
-            }
+        if let Some(stdout) = stdout {
+            tasks.push((
+                "stdout",
+                Box::new(move || {
+                    drop(stdout);
+                    Ok(())
+                }),
+            ));
         }
-        assert!(failures.len() <= started, "{failures:?}");
-        if failures.is_empty() { Ok(()) } else { Err(ShutdownError(failures)) }
+        assert!((1..=4).contains(&tasks.len()), "{} signals", tasks.len());
+        shutdown_signals(within, tasks)
     }
+}
+
+type ShutdownTask = (&'static str, Box<dyn FnOnce() -> OTelSdkResult + Send>);
+
+fn shutdown_signals(
+    within: std::time::Duration,
+    tasks: Vec<ShutdownTask>,
+) -> Result<(), ShutdownError> {
+    let deadline = std::time::Instant::now() + within;
+    let (done, finished) = std::sync::mpsc::channel();
+    let mut pending = Vec::new();
+    let mut failures = Vec::new();
+    let started = tasks.len();
+
+    for (signal, shutdown) in tasks {
+        let done = done.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("telemetry-shutdown-{signal}"))
+            .spawn(move || {
+                drop(done.send((signal, shutdown())));
+            });
+        match spawned {
+            Ok(_detached) => pending.push(signal),
+            Err(error) => failures.push((signal, error.to_string())),
+        }
+    }
+    drop(done);
+
+    while !pending.is_empty() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match finished.recv_timeout(left) {
+            Ok((signal, result)) => {
+                let count = pending.len();
+                pending.retain(|pending| *pending != signal);
+                assert_eq!(pending.len() + 1, count, "{signal} ends once");
+                if let Err(error) = result {
+                    failures.push((signal, error.to_string()));
+                }
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let ended = pending.drain(..).map(|signal| (signal, "ended with no result"));
+                failures.extend(ended.map(|(signal, why)| (signal, why.to_owned())));
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                failures.extend(pending.drain(..).map(|signal| (signal, "timed out".to_owned())));
+            },
+        }
+    }
+    assert!(failures.len() <= started, "{failures:?}");
+    if failures.is_empty() { Ok(()) } else { Err(ShutdownError(failures)) }
 }
 
 type OTelSdkResult = Result<(), opentelemetry_sdk::error::OTelSdkError>;
@@ -600,7 +644,7 @@ mod tests {
         let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
             .with_simple_exporter(opentelemetry_sdk::trace::InMemorySpanExporter::default())
             .build();
-        crate::Telemetry { traces, logs: None, metrics: None }
+        crate::Telemetry { traces, logs: None, metrics: None, stdout: None }
             .shutdown(std::time::Duration::from_secs(10))
             .unwrap();
 
@@ -618,7 +662,16 @@ mod tests {
                 .build(),
             )
             .build();
-        let telemetry = crate::Telemetry { traces, logs: Some(logs), metrics: Some(metrics) };
+        let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+            .lossy(true)
+            .finish(Lines::default());
+        drop(writer);
+        let telemetry = crate::Telemetry {
+            traces,
+            logs: Some(logs),
+            metrics: Some(metrics),
+            stdout: Some(guard),
+        };
 
         let started = std::time::Instant::now();
         telemetry.shutdown(std::time::Duration::from_secs(10)).unwrap();
@@ -631,6 +684,7 @@ mod tests {
             traces: traces_with_one_span(Exporter::Stuck),
             logs: None,
             metrics: None,
+            stdout: None,
         };
         let started = std::time::Instant::now();
         let error = telemetry.shutdown(std::time::Duration::from_millis(200)).unwrap_err();
@@ -645,9 +699,76 @@ mod tests {
             traces: traces_with_one_span(Exporter::Refusing),
             logs: Some(logs),
             metrics: None,
+            stdout: None,
         };
         let error = telemetry.shutdown(std::time::Duration::from_secs(10)).unwrap_err();
         assert!(error.to_string().starts_with("logs: "), "{error}");
         assert!(!error.to_string().contains("traces"), "{error}");
+    }
+
+    struct BlockingWriter {
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl std::io::Write for BlockingWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let _ = self.entered.try_send(());
+            let _ = self.release.recv();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_shutdown_gives_up_at_its_deadline_when_stdout_blocks() {
+        let (entered, waiting) = std::sync::mpsc::sync_channel(1);
+        let (release, wait) = std::sync::mpsc::channel();
+        let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+            .lossy(true)
+            .finish(BlockingWriter { entered, release: wait });
+        let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_simple_exporter(opentelemetry_sdk::trace::InMemorySpanExporter::default())
+            .build();
+        let subscriber =
+            crate::subscriber("info".parse().unwrap(), writer, &traces, "test".to_owned(), None);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("blocks the background writer");
+        });
+        waiting.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+
+        let telemetry = crate::Telemetry { traces, logs: None, metrics: None, stdout: Some(guard) };
+        let started = std::time::Instant::now();
+        let error = telemetry.shutdown(std::time::Duration::from_millis(200)).unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!(error.to_string(), "stdout: timed out");
+        drop(release);
+    }
+
+    #[test]
+    fn stdout_alone_warnings_still_write_after_otlp_shutdown_fails() {
+        let lines = Lines::default();
+        let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+            .lossy(true)
+            .finish(lines.clone());
+        let traces = traces_with_one_span(Exporter::Stuck);
+        let subscriber =
+            crate::subscriber("info".parse().unwrap(), writer, &traces, "test".to_owned(), None);
+        let mut telemetry =
+            crate::Telemetry { traces, logs: None, metrics: None, stdout: Some(guard) };
+        let stdout = telemetry.take_stdout().unwrap();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let error = telemetry.shutdown(std::time::Duration::from_millis(50)).unwrap_err();
+            tracing::warn!(target: crate::STDOUT_ALONE, %error, "telemetry left unexported");
+        });
+        stdout.shutdown(std::time::Duration::from_secs(2)).unwrap();
+
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("telemetry left unexported"), "{text}");
+        assert!(text.contains("traces: timed out"), "{text}");
     }
 }
