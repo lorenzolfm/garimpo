@@ -20,20 +20,13 @@ pub enum SetOutcome {
     Forbidden,
 }
 
-pub async fn set_in_tx<S: ?Sized>(
-    connection: &mut database::WriteConnection<'_>,
-    admin: &database::queries::admin_users::ActiveAdmin,
-    set: SetEnabled<S>,
-) -> Result<(), database::Error> {
-    let SetEnabled { cron, enabled } = set;
-    database::queries::crons::set(connection, cron.key(), enabled, admin.id()).await
-}
-
 pub async fn set<S: ?Sized>(
     database: &database::Pool,
     token: &crate::admin_sessions::Token,
     set: SetEnabled<S>,
 ) -> Result<SetOutcome, database::Error> {
+    let SetEnabled { cron, enabled } = set;
+    let key = cron.key();
     let digest = token.digest();
     let written = database.write(async move |connection| {
         let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await? else {
@@ -49,7 +42,7 @@ pub async fn set<S: ?Sized>(
                 return Ok(SetOutcome::MustChangePassword);
             },
         }
-        set_in_tx(connection, &admin, set).await?;
+        database::queries::crons::set(connection, key, enabled, admin.id()).await?;
         Ok(SetOutcome::Set)
     });
     written.await
@@ -70,25 +63,6 @@ pub enum ListOutcome<L = Vec<Listed>> {
     NoSession,
     MustChangePassword,
     Forbidden,
-}
-
-pub async fn list_in_tx<S: crate::cron::Schedule + ?Sized>(
-    connection: &mut database::ReadConnection<'_>,
-    schedule: &S,
-) -> Result<Vec<Listed>, database::Error> {
-    let crons = schedule.specs();
-    let switches = database::queries::crons::switches(connection, schedule.keys()).await?;
-    assert_eq!(switches.len(), crons.len(), "a switch for each cron");
-    Ok(crons
-        .iter()
-        .zip(switches)
-        .map(|(cron, switch)| Listed {
-            key: cron.key,
-            interval: cron.interval,
-            timeout: cron.timeout,
-            switch,
-        })
-        .collect())
 }
 
 pub async fn list<S: crate::cron::Schedule + ?Sized>(

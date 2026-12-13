@@ -166,66 +166,6 @@ impl<'connection> WriteConnection<'connection> {
     ) -> Self {
         Self { read: ReadConnection::new(connection, now, metrics) }
     }
-
-    pub async fn try_savepoint<T>(
-        &mut self,
-        body: impl AsyncFnOnce(&mut WriteConnection<'_>) -> Result<T, crate::Error>,
-    ) -> Result<Result<T, crate::Error>, crate::Error> {
-        use diesel_async::SimpleAsyncConnection as _;
-        use sealed::Session as _;
-        if let sealed::Standing::Aborted(first) = self.read.standing {
-            return Err(crate::Error::Aborted(first));
-        }
-        self.read.sent();
-        self.read
-            .connection
-            .batch_execute("SAVEPOINT admin_subtx")
-            .await
-            .map_err(|error| crate::Error::from(self.read.record_failure(error)))?;
-        self.read.answered();
-        let mut child =
-            WriteConnection::new(self.read.connection, self.read.now, self.read.metrics);
-        match body(&mut child).await {
-            Ok(value) => {
-                let standing = child.read.standing;
-                if standing != sealed::Standing::Alive {
-                    self.read.standing = standing;
-                    return Err(crate::Error::Query(diesel::result::Error::NotInTransaction));
-                }
-                self.read.sent();
-                self.read
-                    .connection
-                    .batch_execute("RELEASE SAVEPOINT admin_subtx")
-                    .await
-                    .map_err(|error| crate::Error::from(self.read.record_failure(error)))?;
-                self.read.answered();
-                Ok(Ok(value))
-            },
-            Err(error) => {
-                if error.is_serialization_failure()
-                    || !matches!(
-                        error,
-                        crate::Error::Query(diesel::result::Error::DatabaseError(_, _))
-                    )
-                {
-                    self.read.standing = child.read.standing;
-                    return Err(error);
-                }
-                self.read.sent();
-                self.read
-                    .connection
-                    .batch_execute(
-                        "ROLLBACK TO SAVEPOINT admin_subtx; RELEASE SAVEPOINT admin_subtx",
-                    )
-                    .await
-                    .map_err(|rollback_error| {
-                        crate::Error::from(self.read.record_failure(rollback_error))
-                    })?;
-                self.read.answered();
-                Ok(Err(error))
-            },
-        }
-    }
 }
 
 impl<'connection> std::ops::Deref for WriteConnection<'connection> {

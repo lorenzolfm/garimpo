@@ -70,43 +70,6 @@ pub struct SigningIn {
     pub client_address: database::queries::admin_user_auth_attempts::ClientAddress,
 }
 
-pub struct PreparedFinish {
-    issued: time::OffsetDateTime,
-    asserted: crate::admin_passkeys::Asserted,
-    client_address: database::queries::admin_user_auth_attempts::ClientAddress,
-    digest: database::queries::admin_sessions::TokenDigest,
-}
-
-pub fn prepare_finish(
-    indexes: &blind_index::Indexes,
-    signing_in: SigningIn,
-) -> Result<Option<(crate::admin_sessions::Token, PreparedFinish)>, crate::admin_sessions::Error> {
-    let SigningIn { asserted, client_address } = signing_in;
-    let Some(issued) = issued_of(indexes, &asserted.challenge) else {
-        return Ok(None);
-    };
-    let token = crate::admin_sessions::Token::generate()
-        .map_err(crate::admin_sessions::Error::NoRandomness)?;
-    let digest = token.digest();
-    Ok(Some((token, PreparedFinish { issued, asserted, client_address, digest })))
-}
-
-pub async fn finish_in_tx(
-    connection: &mut database::WriteConnection<'_>,
-    relying_party: &webauthn::RelyingParty,
-    prepared: &PreparedFinish,
-) -> Result<Option<bool>, database::Error> {
-    let signed = Signed {
-        issued: prepared.issued,
-        asserted: &prepared.asserted,
-        client_address: prepared.client_address,
-    };
-    match record(connection, relying_party, signed, &prepared.digest).await? {
-        Opened::Session { password_must_change } => Ok(Some(password_must_change)),
-        Opened::Refused => Ok(None),
-    }
-}
-
 pub async fn finish(
     database: &database::Pool,
     indexes: &blind_index::Indexes,

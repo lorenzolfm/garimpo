@@ -72,20 +72,14 @@ async fn session_lookup_loads_session_and_active_admin_in_one_sql_query() {
     };
 
     let observed_pool = database::testing::pool(test_database.url(), connections, wait).unwrap();
-    let digest = signed_in.token.digest();
-    let seen = observed_pool
-        .write(async move |connection| features::admin_sessions::seen(connection, &digest).await)
-        .await
-        .unwrap();
-    assert!(matches!(seen, features::admin_sessions::Seen::Open(_)));
+    let outcome =
+        features::admin_sessions::authenticate(&observed_pool, &signed_in.token).await.unwrap();
+    assert!(matches!(outcome, features::admin_sessions::AuthenticateOutcome::MustChangePassword));
 
     let before = count_selects();
-    let digest = signed_in.token.digest();
-    let seen_again = observed_pool
-        .write(async move |connection| features::admin_sessions::seen(connection, &digest).await)
-        .await
-        .unwrap();
-    assert!(matches!(seen_again, features::admin_sessions::Seen::Open(_)));
+    let outcome =
+        features::admin_sessions::authenticate(&observed_pool, &signed_in.token).await.unwrap();
+    assert!(matches!(outcome, features::admin_sessions::AuthenticateOutcome::MustChangePassword));
     let after = count_selects();
 
     assert_eq!(after - before, 1, "look_up must load session + active admin in 1 SQL query");

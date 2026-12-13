@@ -241,40 +241,6 @@ async fn record_begin_add(
     Ok(Beginning::Made { user_handle: admin.public_id(), user_name, excluded })
 }
 
-pub fn generate_challenge() -> Result<webauthn::Challenge, crate::admin_sessions::Error> {
-    webauthn::Challenge::generate()
-        .map_err(|error| crate::admin_sessions::Error::NoRandomness(error.0))
-}
-
-pub async fn begin_add_in_tx(
-    connection: &mut database::WriteConnection<'_>,
-    cipher: &impl seal::Open,
-    indexes: &blind_index::Indexes,
-    admin: &database::queries::admin_users::ActiveAdmin,
-    challenge: &webauthn::Challenge,
-) -> Result<Result<BeginOutcome, crate::admin_sessions::Error>, database::Error> {
-    let live = database::queries::admin_user_passkeys::list_live(connection, admin.id()).await?;
-    if live.len() >= usize::from(LIVE_MAX) {
-        return Ok(Ok(BeginOutcome::TooMany));
-    }
-    let stored = database::queries::admin_users::email(connection, admin.id()).await?;
-    let user_name = match crate::admins::open_email(cipher, indexes, &stored) {
-        Ok(email) => email,
-        Err(error) => return Ok(Err(error)),
-    };
-    database::queries::admin_passkey_challenges::begin(connection, admin.id(), CEREMONY, challenge)
-        .await?;
-    let excluded: Vec<webauthn::CredentialId> =
-        live.into_iter().map(|passkey| passkey.credential_id).collect();
-    assert!(excluded.len() < usize::from(LIVE_MAX), "{}: room for one more", excluded.len());
-    Ok(Ok(BeginOutcome::Begun(Begun {
-        challenge: challenge.clone(),
-        user_handle: admin.public_id(),
-        user_name,
-        excluded,
-    })))
-}
-
 pub async fn begin_add(
     database: &database::Pool,
     cipher: std::sync::Arc<impl seal::Open>,
@@ -323,43 +289,6 @@ pub enum AddOutcome {
     CredentialTaken,
 }
 
-pub fn verify_registration(
-    relying_party: &webauthn::RelyingParty,
-    adding: &Adding,
-) -> Result<webauthn::Credential, webauthn::Refused> {
-    let registration = webauthn::Registration {
-        client_data_json: &adding.client_data_json,
-        attestation_object: &adding.attestation_object,
-    };
-    relying_party.verify_registration(&adding.challenge, &registration)
-}
-
-pub async fn finish_add_password_in_tx(
-    connection: &mut database::WriteConnection<'_>,
-    digest: &database::queries::admin_sessions::TokenDigest,
-    fresh: &crate::admin_step_up::Fresh,
-    challenge: &webauthn::Challenge,
-    name: &database::queries::admin_user_passkeys::Name,
-    credential: &webauthn::Credential,
-) -> Result<AddOutcome, database::Error> {
-    let registered = Registered { challenge, name, credential };
-    record_add(connection, digest, fresh, registered).await
-}
-
-pub async fn finish_add_passkey_in_tx(
-    connection: &mut database::WriteConnection<'_>,
-    admin: database::queries::admin_users::ActiveAdmin,
-    proof: &crate::admin_step_up::PasskeyProof,
-    relying_party: &webauthn::RelyingParty,
-    challenge: &webauthn::Challenge,
-    name: &database::queries::admin_user_passkeys::Name,
-    credential: &webauthn::Credential,
-) -> Result<AddOutcome, database::Error> {
-    let rechecked = crate::admin_step_up::rechecked_passkey(admin, proof, relying_party);
-    let registered = Registered { challenge, name, credential };
-    record_add_rechecked(connection, &rechecked, registered).await
-}
-
 pub async fn finish_add(
     database: &database::Pool,
     keys: &crate::admin_step_up::Keys<'_, impl seal::Open>,
@@ -400,19 +329,11 @@ async fn record_add(
     fresh: &crate::admin_step_up::Fresh,
     registered: Registered<'_>,
 ) -> Result<AddOutcome, database::Error> {
+    let Registered { challenge, name, credential } = registered;
     let rechecked = match crate::admin_step_up::fresh_admin(connection, digest, fresh).await? {
         std::ops::ControlFlow::Continue(rechecked) => rechecked,
         std::ops::ControlFlow::Break(refused) => return Ok(AddOutcome::Refused(refused)),
     };
-    record_add_rechecked(connection, &rechecked, registered).await
-}
-
-async fn record_add_rechecked(
-    connection: &mut database::WriteConnection<'_>,
-    rechecked: &crate::admin_step_up::Rechecked<'_>,
-    registered: Registered<'_>,
-) -> Result<AddOutcome, database::Error> {
-    let Registered { challenge, name, credential } = registered;
     let admin_id = rechecked.admin().id();
     let challenge_taken = database::queries::admin_passkey_challenges::take(
         connection, admin_id, CEREMONY, challenge,
@@ -427,7 +348,7 @@ async fn record_add_rechecked(
         },
     }
     let step_up = database::queries::admin_user_auth_attempts::StepUp::AddPasskey;
-    let judged = crate::admin_step_up::judge(connection, rechecked, step_up);
+    let judged = crate::admin_step_up::judge(connection, &rechecked, step_up);
     let passed = match judged.await? {
         std::ops::ControlFlow::Continue(passed) => passed,
         std::ops::ControlFlow::Break(refused) => return Ok(AddOutcome::Refused(refused)),
@@ -467,26 +388,6 @@ pub enum ListOutcome {
     Listed(Vec<Listed>),
     NoSession,
     MustChangePassword,
-}
-
-pub async fn list_in_tx(
-    connection: &mut database::WriteConnection<'_>,
-    admin: &database::queries::admin_users::ActiveAdmin,
-) -> Result<Vec<Listed>, database::Error> {
-    let live = database::queries::admin_user_passkeys::list_live(connection, admin.id()).await?;
-    let listed = live
-        .into_iter()
-        .map(|passkey| {
-            let database::queries::admin_user_passkeys::Passkey {
-                id: _,
-                name,
-                credential_id,
-                added_at,
-            } = passkey;
-            Listed { name, credential_id, added_at }
-        })
-        .collect();
-    Ok(listed)
 }
 
 pub async fn list(
@@ -533,26 +434,6 @@ pub enum RemoveOutcome {
     NoPasskey,
 }
 
-pub async fn remove_password_in_tx(
-    connection: &mut database::WriteConnection<'_>,
-    digest: &database::queries::admin_sessions::TokenDigest,
-    fresh: &crate::admin_step_up::Fresh,
-    credential_id: &webauthn::CredentialId,
-) -> Result<RemoveOutcome, database::Error> {
-    record_remove(connection, digest, fresh, credential_id).await
-}
-
-pub async fn remove_passkey_in_tx(
-    connection: &mut database::WriteConnection<'_>,
-    admin: database::queries::admin_users::ActiveAdmin,
-    proof: &crate::admin_step_up::PasskeyProof,
-    relying_party: &webauthn::RelyingParty,
-    credential_id: &webauthn::CredentialId,
-) -> Result<RemoveOutcome, database::Error> {
-    let rechecked = crate::admin_step_up::rechecked_passkey(admin, proof, relying_party);
-    record_remove_rechecked(connection, &rechecked, credential_id).await
-}
-
 pub async fn remove(
     database: &database::Pool,
     keys: &crate::admin_step_up::Keys<'_, impl seal::Open>,
@@ -581,16 +462,8 @@ async fn record_remove(
         std::ops::ControlFlow::Continue(rechecked) => rechecked,
         std::ops::ControlFlow::Break(refused) => return Ok(RemoveOutcome::Refused(refused)),
     };
-    record_remove_rechecked(connection, &rechecked, credential_id).await
-}
-
-async fn record_remove_rechecked(
-    connection: &mut database::WriteConnection<'_>,
-    rechecked: &crate::admin_step_up::Rechecked<'_>,
-    credential_id: &webauthn::CredentialId,
-) -> Result<RemoveOutcome, database::Error> {
     let step_up = database::queries::admin_user_auth_attempts::StepUp::RemovePasskey;
-    let judged = crate::admin_step_up::judge(connection, rechecked, step_up);
+    let judged = crate::admin_step_up::judge(connection, &rechecked, step_up);
     let passed = match judged.await? {
         std::ops::ControlFlow::Continue(passed) => passed,
         std::ops::ControlFlow::Break(refused) => return Ok(RemoveOutcome::Refused(refused)),
@@ -626,29 +499,6 @@ enum StepUpBeginning {
     Made(Vec<webauthn::CredentialId>),
     Refused(crate::admin_sessions::FreshRefused),
     NoPasskey,
-}
-
-pub async fn begin_step_up_in_tx(
-    connection: &mut database::WriteConnection<'_>,
-    admin: &database::queries::admin_users::ActiveAdmin,
-    challenge: &webauthn::Challenge,
-) -> Result<BeginStepUpOutcome, database::Error> {
-    let live = database::queries::admin_user_passkeys::list_live(connection, admin.id()).await?;
-    if live.is_empty() {
-        return Ok(BeginStepUpOutcome::NoPasskey);
-    }
-    let stepping_up = database::queries::admin_passkey_challenges::Ceremony::StepUp;
-    let pending = database::queries::admin_passkey_challenges::begin(
-        connection,
-        admin.id(),
-        stepping_up,
-        challenge,
-    );
-    pending.await?;
-    let allowed: Vec<webauthn::CredentialId> =
-        live.into_iter().map(|passkey| passkey.credential_id).collect();
-    assert!(!allowed.is_empty(), "a step-up is begun with a live passkey");
-    Ok(BeginStepUpOutcome::Begun(StepUpBegun { challenge: challenge.clone(), allowed }))
 }
 
 pub async fn begin_step_up(
