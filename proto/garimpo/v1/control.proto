@@ -1,0 +1,211 @@
+syntax = "proto3";
+package garimpo.v1;
+
+import "garimpo/v1/types.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+service ControlService {
+  rpc CreatePairingToken(CreatePairingTokenRequest) returns (CreatePairingTokenResponse);
+  rpc ListWorkers(ListWorkersRequest) returns (ListWorkersResponse);
+  rpc UpdateWorker(UpdateWorkerRequest) returns (UpdateWorkerResponse);
+  rpc RevokeWorker(RevokeWorkerRequest) returns (RevokeWorkerResponse);
+  rpc ListProjects(ListProjectsRequest) returns (ListProjectsResponse);
+  rpc UpsertProject(UpsertProjectRequest) returns (UpsertProjectResponse);
+  rpc UpsertProjectSecret(UpsertProjectSecretRequest) returns (UpsertProjectSecretResponse);
+  rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
+  rpc GetRun(GetRunRequest) returns (GetRunResponse);
+  rpc TriggerRun(TriggerRunRequest) returns (TriggerRunResponse);
+  rpc CancelRun(CancelRunRequest) returns (CancelRunResponse);
+  rpc RerunJob(RerunJobRequest) returns (RerunJobResponse);
+  rpc WatchRun(WatchRunRequest) returns (stream WatchRunResponse);
+  rpc StreamJobLogs(StreamJobLogsRequest) returns (stream StreamJobLogsResponse);
+}
+
+message CreatePairingTokenRequest {
+  repeated string labels = 1;
+  optional google.protobuf.Duration ttl = 2;
+}
+
+message CreatePairingTokenResponse {
+  int64 token_id = 1;
+  string token = 2;
+  google.protobuf.Timestamp expires_at = 3;
+}
+
+message ListWorkersRequest {
+  optional uint32 limit = 1;
+}
+
+message ListWorkersResponse {
+  repeated Worker workers = 1;
+}
+
+message LabelList {
+  repeated string labels = 1;
+}
+
+message UpdateWorkerRequest {
+  int64 worker_id = 1;
+  optional bool paused = 2;
+  optional uint32 max_concurrency = 3;
+  optional LabelList labels = 4;
+  optional bool drain = 5;
+}
+
+message UpdateWorkerResponse {
+  Worker worker = 1;
+}
+
+message RevokeWorkerRequest {
+  int64 worker_id = 1;
+}
+
+message RevokeWorkerResponse {
+  Worker worker = 1;
+}
+
+message ListProjectsRequest {
+  optional uint32 limit = 1;
+}
+
+message ListProjectsResponse {
+  repeated Project projects = 1;
+}
+
+message TrustedAuthorsPolicyInput {
+  repeated string trusted_authors = 1;
+  bool allow_forks = 2;
+}
+
+message UpsertProjectRequest {
+  string slug = 1;
+  string github_owner = 2;
+  string github_repo = 3;
+  int64 github_repo_id = 4;
+  int64 installation_id = 5;
+  oneof visibility {
+    google.protobuf.Empty public = 6;
+    google.protobuf.Empty private = 7;
+  }
+  oneof trust_policy {
+    TrustedAuthorsPolicyInput trusted_authors_only = 8;
+    google.protobuf.Empty any_author = 9;
+  }
+  repeated string default_labels = 10;
+  optional string config_override_toml = 11;
+  bool enabled = 12;
+}
+
+message UpsertProjectResponse {
+  Project project = 1;
+}
+
+message UpsertProjectSecretRequest {
+  int64 project_id = 1;
+  string name = 2;
+  string branch_pattern = 3;
+  bytes plaintext_value = 4;
+}
+
+message UpsertProjectSecretResponse {
+  ProjectSecretMeta secret = 1;
+}
+
+message ListRunsRequest {
+  optional int64 project_id = 1;
+  optional uint32 limit = 2;
+}
+
+message ListRunsResponse {
+  repeated Run runs = 1;
+}
+
+message GetRunRequest {
+  int64 run_id = 1;
+}
+
+message GetRunResponse {
+  Run run = 1;
+  repeated Job jobs = 2;
+}
+
+message ManualTriggerInput {
+  optional string base_sha = 1;
+}
+
+message PushTriggerInput {
+  optional string base_sha = 1;
+}
+
+message PullRequestTriggerInput {
+  uint32 pr_number = 1;
+  string base_sha = 2;
+}
+
+message ScheduleTriggerInput {
+  optional string base_sha = 1;
+}
+
+message TriggerRunRequest {
+  int64 project_id = 1;
+  oneof trigger {
+    ManualTriggerInput manual = 2;
+    PushTriggerInput push = 3;
+    PullRequestTriggerInput pull_request = 4;
+    ScheduleTriggerInput schedule = 5;
+  }
+  string ref_name = 6;
+  string head_sha = 7;
+  string actor = 8;
+  repeated NewJobInput jobs = 9;
+}
+
+message TriggerRunResponse {
+  Run run = 1;
+  repeated Job jobs = 2;
+}
+
+message CancelRunRequest {
+  int64 run_id = 1;
+  oneof reason {
+    google.protobuf.Empty user_requested = 2;
+    google.protobuf.Empty superseded = 3;
+    google.protobuf.Empty timeout = 4;
+    google.protobuf.Empty untrusted = 5;
+  }
+}
+
+message CancelRunResponse {
+  Run run = 1;
+  repeated Job jobs = 2;
+}
+
+message RerunJobRequest {
+  int64 job_id = 1;
+}
+
+message RerunJobResponse {
+  Job job = 1;
+  Run run = 2;
+}
+
+message WatchRunRequest {
+  int64 run_id = 1;
+}
+
+message WatchRunResponse {
+  Run run = 1;
+  repeated Job jobs = 2;
+}
+
+message StreamJobLogsRequest {
+  int64 job_id = 1;
+  optional int64 after_seq = 2;
+  bool follow = 3;
+}
+
+message StreamJobLogsResponse {
+  JobLogChunk chunk = 1;
+}

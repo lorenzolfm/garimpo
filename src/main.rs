@@ -6,6 +6,7 @@ mod leader;
 mod migrate;
 #[cfg(test)]
 #[expect(
+    clippy::pedantic,
     clippy::allow_attributes,
     clippy::allow_attributes_without_reason,
     dead_code,
@@ -81,7 +82,10 @@ async fn serve(
     drop(database_url);
 
     let telemetry = telemetry::init(telemetry)?;
-    let watches = garimpo::watch::Builder::new().build();
+    let mut watches = garimpo::watch::Builder::new();
+    let run_watch = watches.hub::<features::ci_watch::RunWatch>();
+    let job_logs_watch = watches.hub::<features::ci_watch::JobLogsWatch>();
+    let watches = watches.build();
     let admin = handlers::grpc::admin::AdminState {
         database: databases.admin.pool(),
         cipher: std::sync::Arc::clone(&cipher),
@@ -92,7 +96,13 @@ async fn serve(
         relying_party: std::sync::Arc::new(relying_party),
         schedule: std::sync::Arc::clone(&schedule),
     };
-    let state = handlers::state::AppState { database: databases.public.pool(), cipher, indexes };
+    let state = handlers::state::AppState {
+        database: databases.public.pool(),
+        cipher,
+        indexes,
+        run_watch,
+        job_logs_watch,
+    };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
             stopped(error);

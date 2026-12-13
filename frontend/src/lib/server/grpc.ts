@@ -1,5 +1,6 @@
 import { env } from "$env/dynamic/private";
 import { AdminServiceClient } from "$lib/proto/garimpo/admin/v1/admin.grpc-client";
+import { ControlServiceClient } from "$lib/proto/garimpo/v1/control.grpc-client";
 import { GarimpoServiceClient } from "$lib/proto/garimpo/v1/garimpo.grpc-client";
 import {
   type CallOptions,
@@ -21,6 +22,7 @@ const DEV_GARIMPO_GRPC_TARGET = "127.0.0.1:50051";
 const DEV_GARIMPO_ADMIN_GRPC_TARGET = "127.0.0.1:50052";
 
 let ciClient: GarimpoServiceClient | undefined;
+let controlClient: ControlServiceClient | undefined;
 let adminClient: AdminServiceClient | undefined;
 
 function parseEndpoint(name: string, raw: string | undefined, devDefault: string): string {
@@ -52,6 +54,17 @@ export function ci(): GarimpoServiceClient {
     );
   }
   return ciClient;
+}
+
+export function control(): ControlServiceClient {
+  if (!controlClient) {
+    controlClient = new ControlServiceClient(
+      parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
+      credentials.createInsecure(),
+      CHANNEL_OPTIONS,
+    );
+  }
+  return controlClient;
 }
 
 export function admin(): AdminServiceClient {
