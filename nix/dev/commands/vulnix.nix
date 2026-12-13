@@ -2,13 +2,17 @@
 {
   name = "vulnix";
   usage = "[args...]";
-  help = "check the runtime closure of the package, which the image holds, against NVD";
+  help = "check the runtime closures of all deployable services against NVD";
   tools = [
     pkgs.nix
     pkgs.vulnix
   ];
   text = ''
-    package="$(nix build --no-update-lock-file --no-link --print-out-paths .#default)"
-    vulnix --closure --whitelist vulnix.toml "$@" "$package"
+    mapfile -t packages < <(
+      nix build --no-update-lock-file --no-link --print-out-paths \
+        .#default .#garimpo-worker .#web
+    )
+    wait "$!"
+    vulnix --closure --whitelist vulnix.toml "$@" "''${packages[@]}" "${pkgs.nodejs-slim_24}"
   '';
 }

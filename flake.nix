@@ -180,7 +180,11 @@
           workerBinary = pkgs.lib.getExe ciWorker;
 
           checkImage =
-            name: unchecked: exe:
+            name: unchecked: allowed:
+            let
+              allowedList = pkgs.lib.concatMapStrings (path: "${path}\n") allowed;
+              allowedFile = pkgs.writeText "${name}-allowed" allowedList;
+            in
             pkgs.runCommand name { nativeBuildInputs = [ pkgs.jq ]; } ''
               tar -xzf ${unchecked}
 
@@ -196,8 +200,9 @@
               jq -r '.[0].Layers[]' manifest.json | while read -r layer; do
                 tar --list --absolute-names --file "$layer"
               done > files
-              if grep -E '(^|/)s?bin/.' files | grep -vxF '${exe}'; then
-                echo "the image holds the programs above, and it should hold only ${exe}" >&2
+              if grep -E '(^|/)s?bin/.' files | grep -vxFf ${allowedFile}; then
+                echo "the image holds the programs above, and it should hold only:" >&2
+                cat ${allowedFile} >&2
                 exit 1
               fi
 
@@ -227,7 +232,7 @@
             };
           };
 
-          image = checkImage "garimpo-image.tar.gz" uncheckedImage binary;
+          image = checkImage "garimpo-image.tar.gz" uncheckedImage [ binary ];
 
           uncheckedWorkerImage = pkgs.dockerTools.buildLayeredImage {
             name = "garimpo-worker";
@@ -246,7 +251,9 @@
             };
           };
 
-          workerImage = checkImage "garimpo-worker-image.tar.gz" uncheckedWorkerImage workerBinary;
+          workerImage = checkImage "garimpo-worker-image.tar.gz" uncheckedWorkerImage [
+            workerBinary
+          ];
 
           clippyRun = "--all-targets --workspace";
 
@@ -858,6 +865,7 @@
             src = webSrc;
             nodejs = pkgs.nodejs_24;
             npmDepsHash = webDepsHash;
+            dontPatchShebangs = true;
             nativeBuildInputs = [ pkgs.protobuf ];
             preBuild = ''
               cp -r ${./proto} ../proto
@@ -865,6 +873,7 @@
             installPhase = ''
               runHook preInstall
               npm prune --omit=dev
+              rm -rf node_modules/.bin node_modules/@grpc/proto-loader/build/bin
               mkdir -p "$out"
               cp -r build node_modules package.json "$out/"
               runHook postInstall
@@ -896,12 +905,12 @@
             '';
           };
 
-          webImage = pkgs.dockerTools.buildLayeredImage {
+          uncheckedWebImage = pkgs.dockerTools.buildLayeredImage {
             name = "garimpo-web";
             tag = "local";
             config = {
               Entrypoint = [
-                "${pkgs.nodejs_24}/bin/node"
+                "${pkgs.nodejs-slim_24}/bin/node"
                 "${web}/build/index.js"
               ];
               WorkingDir = "${web}";
@@ -917,6 +926,10 @@
               };
             };
           };
+
+          webImage = checkImage "garimpo-web-image.tar.gz" uncheckedWebImage [
+            "${pkgs.nodejs-slim_24}/bin/node"
+          ];
 
           testPostgresCheck = import ./nix/test-postgres-check.nix {
             inherit pkgs postgres sandboxTestPostgres;
