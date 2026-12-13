@@ -583,7 +583,8 @@ mod tests {
     }
 
     fn read_request(stream: &std::net::TcpStream) -> Request {
-        use std::io::{BufRead as _, Read as _};
+        use std::io::BufRead as _;
+        use std::io::Read as _;
         let mut reader = std::io::BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
