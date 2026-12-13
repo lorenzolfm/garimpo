@@ -63,10 +63,7 @@ jobs:
             connect-timeout = 5
             fallback = true
 
-      # Restore-only: ci.yml is the one writer of the nix-ci- key. A save here
-      # would claim the key with this smaller closure, and ci.yml never saves
-      # over a primary-key hit.
-      - name: Cache Nix store (GitHub-hosted fallback)
+      - name: Restore ci.yml's Nix store cache, never save it (GitHub-hosted fallback)
         if: ${{ runner.environment == 'github-hosted' }}
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
         with:

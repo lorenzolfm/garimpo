@@ -81,20 +81,18 @@ jobs:
           case "$TRUSTED_SELF_HOSTED" in
             true)
               trust_mode="self-hosted-read-only"
-              runner_environment_expected="self-hosted"
+              runner_environment_runs_on_should_pick="self-hosted"
               ;;
             false)
               trust_mode="github-hosted"
-              runner_environment_expected="github-hosted"
+              runner_environment_runs_on_should_pick="github-hosted"
               ;;
             *)
               echo "unexpected TRUSTED_SELF_HOSTED value: $TRUSTED_SELF_HOSTED" >&2
               exit 1
               ;;
           esac
-          # runs-on and TRUSTED_SELF_HOSTED repeat one predicate, because env
-          # is not available to runs-on. Fail before checkout if they drift.
-          if [[ "$RUNNER_ENVIRONMENT" != "$runner_environment_expected" ]]; then
+          if [[ "$RUNNER_ENVIRONMENT" != "$runner_environment_runs_on_should_pick" ]]; then
             echo "TRUSTED_SELF_HOSTED=$TRUSTED_SELF_HOSTED, but the job runs on a" \
               "$RUNNER_ENVIRONMENT runner: runs-on and TRUSTED_SELF_HOSTED disagree" >&2
             exit 1
