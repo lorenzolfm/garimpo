@@ -50,9 +50,6 @@ impl AdminCommand {
     }
 }
 
-/// A refusal of the command line. No variant carries an argument: an operator who puts the
-/// email in the wrong place (`garimpo admin admin@example.com`) must not see it echoed to
-/// stderr, which a service manager may keep in its journal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UsageError {
     NonUtf8Argument,
@@ -564,58 +561,66 @@ mod tests {
 
     #[test]
     fn parses_known_commands_and_help_and_version_flags() {
-        use crate::commands::AdminCommand;
-        use crate::commands::Command;
-
-        assert_eq!(parse(&[]), Ok(Command::Serve));
-        assert_eq!(parse(&["serve"]), Ok(Command::Serve));
-        assert_eq!(parse(&["admin", "create"]), Ok(Command::Admin(AdminCommand::Create)));
-        assert_eq!(parse(&["admin", "deactivate"]), Ok(Command::Admin(AdminCommand::Deactivate)));
+        assert_eq!(parse(&[]), Ok(crate::commands::Command::Serve));
+        assert_eq!(parse(&["serve"]), Ok(crate::commands::Command::Serve));
+        assert_eq!(
+            parse(&["admin", "create"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Create))
+        );
+        assert_eq!(
+            parse(&["admin", "deactivate"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Deactivate))
+        );
         assert_eq!(
             parse(&["admin", "remove-passkeys"]),
-            Ok(Command::Admin(AdminCommand::RemovePasskeys))
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::RemovePasskeys))
         );
         for help in ["--help", "-h", "help"] {
-            assert_eq!(parse(&[help]), Ok(Command::Help), "{help}");
+            assert_eq!(parse(&[help]), Ok(crate::commands::Command::Help), "{help}");
         }
         for version in ["--version", "-V", "version"] {
-            assert_eq!(parse(&[version]), Ok(Command::Version), "{version}");
+            assert_eq!(parse(&[version]), Ok(crate::commands::Command::Version), "{version}");
         }
     }
 
     #[test]
     fn refuses_other_arguments_naming_what_was_wrong_without_echoing_them() {
-        use crate::commands::AdminCommand;
-        use crate::commands::UsageError;
-
         let email = "admin@example.com";
         let refused = [
-            (&["admin"][..], UsageError::MissingAdminSubcommand),
-            (&["admin", "delete"], UsageError::UnknownAdminSubcommand),
-            (&["admin", "remove_passkeys"], UsageError::UnknownAdminSubcommand),
-            (&["admin", "Deactivate"], UsageError::UnknownAdminSubcommand),
-            (&["admin", email], UsageError::UnknownAdminSubcommand),
-            (&["admin", email, "create"], UsageError::UnknownAdminSubcommand),
-            (&["Admin", "create"], UsageError::UnknownCommand),
-            (&[email], UsageError::UnknownCommand),
-            (&["serve", email], UsageError::UnexpectedArgument),
-            (&["--help", email], UsageError::UnexpectedArgument),
-            (&["--version", email], UsageError::UnexpectedArgument),
+            (&["admin"][..], crate::commands::UsageError::MissingAdminSubcommand),
+            (&["admin", "delete"], crate::commands::UsageError::UnknownAdminSubcommand),
+            (&["admin", "remove_passkeys"], crate::commands::UsageError::UnknownAdminSubcommand),
+            (&["admin", "Deactivate"], crate::commands::UsageError::UnknownAdminSubcommand),
+            (&["admin", email], crate::commands::UsageError::UnknownAdminSubcommand),
+            (&["admin", email, "create"], crate::commands::UsageError::UnknownAdminSubcommand),
+            (&["Admin", "create"], crate::commands::UsageError::UnknownCommand),
+            (&[email], crate::commands::UsageError::UnknownCommand),
+            (&["serve", email], crate::commands::UsageError::UnexpectedArgument),
+            (&["--help", email], crate::commands::UsageError::UnexpectedArgument),
+            (&["--version", email], crate::commands::UsageError::UnexpectedArgument),
             (
                 &["admin", "create", email],
-                UsageError::UnexpectedAdminArgument(AdminCommand::Create),
+                crate::commands::UsageError::UnexpectedAdminArgument(
+                    crate::commands::AdminCommand::Create,
+                ),
             ),
             (
                 &["admin", "create", "a@b", "c@d"],
-                UsageError::UnexpectedAdminArgument(AdminCommand::Create),
+                crate::commands::UsageError::UnexpectedAdminArgument(
+                    crate::commands::AdminCommand::Create,
+                ),
             ),
             (
                 &["admin", "deactivate", email],
-                UsageError::UnexpectedAdminArgument(AdminCommand::Deactivate),
+                crate::commands::UsageError::UnexpectedAdminArgument(
+                    crate::commands::AdminCommand::Deactivate,
+                ),
             ),
             (
                 &["admin", "remove-passkeys", email],
-                UsageError::UnexpectedAdminArgument(AdminCommand::RemovePasskeys),
+                crate::commands::UsageError::UnexpectedAdminArgument(
+                    crate::commands::AdminCommand::RemovePasskeys,
+                ),
             ),
         ];
         for (arguments, expected) in refused {
@@ -627,12 +632,12 @@ mod tests {
         }
 
         let admin_arguments = [
-            (AdminCommand::Create, "admin create"),
-            (AdminCommand::Deactivate, "admin deactivate"),
-            (AdminCommand::RemovePasskeys, "admin remove-passkeys"),
+            (crate::commands::AdminCommand::Create, "admin create"),
+            (crate::commands::AdminCommand::Deactivate, "admin deactivate"),
+            (crate::commands::AdminCommand::RemovePasskeys, "admin remove-passkeys"),
         ];
         for (admin, named) in admin_arguments {
-            let message = UsageError::UnexpectedAdminArgument(admin).to_string();
+            let message = crate::commands::UsageError::UnexpectedAdminArgument(admin).to_string();
             assert!(message.contains(&format!("'{named}'")), "{message}");
             assert!(message.contains("stdin"), "{message}");
         }
