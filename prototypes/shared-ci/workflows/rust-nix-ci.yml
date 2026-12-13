@@ -43,11 +43,13 @@ on:
         type: number
         default: 4
       attic_cache:
-        description: Optional Attic cache name for nix-fast-build --attic-cache (trusted runs only)
+        description: Optional Attic cache name for nix-fast-build --attic-cache (trusted pushes to refs/heads/main only)
         type: string
         default: ""
       attic_endpoint:
-        description: Optional Attic server URL (requires attic_cache; leave empty if runner nix.conf handles Attic)
+        description: >-
+          Optional Attic server URL for trusted pushes to refs/heads/main
+          (requires attic_cache; leave empty if runner nix.conf handles Attic)
         type: string
         default: ""
       skip_cached:
@@ -88,7 +90,9 @@ on:
         default: 30
     secrets:
       ATTIC_TOKEN:
-        description: Optional Attic push token (only needed if runner does not have local auth)
+        description: >-
+          Optional Attic push token for trusted pushes to refs/heads/main only
+          (only needed if runner does not have local auth)
         required: false
 
 jobs:
@@ -123,6 +127,15 @@ jobs:
               || (github.event_name == 'pull_request'
                   && github.event.pull_request.head.repo.full_name == github.repository
                   && github.event.pull_request.user.login == inputs.trusted_actor))
+        }}
+      CAN_PUSH_ATTIC: >-
+        ${{
+          inputs.self_hosted_runner != ''
+          && inputs.trusted_actor != ''
+          && github.actor == inputs.trusted_actor
+          && github.triggering_actor == inputs.trusted_actor
+          && github.event_name == 'push'
+          && github.ref == 'refs/heads/main'
         }}
     steps:
       - name: Validate workflow inputs
@@ -211,7 +224,7 @@ jobs:
       - name: Authenticate Attic (optional)
         id: attic-auth
         if: >-
-          ${{ env.TRUSTED_SELF_HOSTED == 'true'
+          ${{ env.CAN_PUSH_ATTIC == 'true'
           && inputs.attic_cache != ''
           && inputs.attic_endpoint != '' }}
         env:
@@ -275,7 +288,7 @@ jobs:
           NIX_CI_FLAKE: ${{ inputs.nix_ci_flake }}
           EXTRA_OUTPUTS: ${{ inputs.extra_outputs }}
           EVAL_WORKERS: ${{ inputs.eval_workers }}
-          ATTIC_CACHE: ${{ env.TRUSTED_SELF_HOSTED == 'true' && inputs.attic_cache || '' }}
+          ATTIC_CACHE: ${{ env.CAN_PUSH_ATTIC == 'true' && inputs.attic_cache || '' }}
           SKIP_CACHED: ${{ inputs.skip_cached }}
         run: |
           set -euo pipefail
