@@ -333,6 +333,271 @@ let
         '';
       }
     ];
+
+  sharedGateOptions =
+    {
+      enableDescription,
+      commandDescription ? ''
+        Optional custom executable hook (exit 0 = available, non-zero = veto).
+        When combined with built-in checks, runs after all built-in checks pass.
+      '',
+      maxRootDiskPercentDefault ? null,
+      maxRootDiskPercentExample ? null,
+      maxRootDiskPercentDescription ? "Maximum root filesystem usage percent before vetoing.",
+      intervalSecondsDefault ? 5,
+      intervalSecondsDefaultText ? null,
+      hysteresisSecondsDefault ? 600,
+    }:
+    {
+      enable = lib.mkEnableOption enableDescription;
+
+      command = lib.mkOption {
+        type = lib.types.nullOr (
+          lib.types.either lib.types.package (lib.types.either lib.types.path lib.types.str)
+        );
+        default = null;
+        description = commandDescription;
+      };
+
+      maxRootDiskPercent = lib.mkOption (
+        {
+          type = lib.types.nullOr (lib.types.ints.between 1 99);
+          default = maxRootDiskPercentDefault;
+          description = maxRootDiskPercentDescription;
+        }
+        // lib.optionalAttrs (maxRootDiskPercentExample != null) {
+          example = maxRootDiskPercentExample;
+        }
+      );
+
+      intervalSeconds = lib.mkOption (
+        {
+          type = lib.types.ints.positive;
+          default = intervalSecondsDefault;
+          description = "Polling interval in seconds for in-flight gate re-checks.";
+        }
+        // lib.optionalAttrs (intervalSecondsDefaultText != null) {
+          defaultText = intervalSecondsDefaultText;
+        }
+      );
+
+      hysteresisSeconds = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = hysteresisSecondsDefault;
+        description = "Cooldown seconds after a veto clears before resuming leases.";
+      };
+    };
+
+  sharedGateAssertions =
+    {
+      gate,
+      hasBuiltinGateChecks,
+      customGateExecutable,
+    }:
+    [
+      {
+        assertion = !gate.enable || hasBuiltinGateChecks || customGateExecutable != null;
+        message = ''
+          services.garimpo-worker.availabilityGate.enable requires either a
+          custom command or at least one built-in gate check.
+        '';
+      }
+      {
+        assertion =
+          let
+            ok = customGateExecutable == null || isNonRootHostPath customGateExecutable;
+          in
+          !gate.enable || ok;
+        message = ''
+          services.garimpo-worker.availabilityGate.command must resolve to a
+          non-root absolute path.
+        '';
+      }
+    ];
+
+  resolveCustomGateExecutable =
+    command:
+    if command == null then
+      null
+    else if lib.isDerivation command && (command.meta.mainProgram or null) != null then
+      lib.getExe command
+    else
+      toString command;
+
+  resolveGatePath =
+    {
+      enable,
+      hasBuiltinGateChecks,
+      customGateExecutable,
+      builtinGateScript,
+    }:
+    if !enable then
+      null
+    else if customGateExecutable != null && !hasBuiltinGateChecks then
+      customGateExecutable
+    else
+      lib.getExe builtinGateScript;
+
+  mkBuiltinGateScript =
+    {
+      pkgs,
+      name,
+      gate,
+      customGateExecutable,
+      extraRuntimeInputs ? [ ],
+      checksBeforeDisk ? "",
+      checksAfterDisk ? "",
+    }:
+    pkgs.writeShellApplication {
+      inherit name;
+      runtimeInputs = [
+        pkgs.coreutils
+        pkgs.gawk
+        pkgs.gnugrep
+      ]
+      ++ extraRuntimeInputs;
+      text = ''
+        ${lib.optionalString (gate.inhibitFile != null) ''
+          if [ -e ${lib.escapeShellArg gate.inhibitFile} ]; then
+            exit 1
+          fi
+        ''}
+
+        ${checksBeforeDisk}
+
+        ${lib.optionalString (gate.maxRootDiskPercent != null) ''
+          disk_pct="$(df --output=pcent / | tail -n1 | tr -dc '0-9')"
+          if [[ ! "$disk_pct" =~ ^[0-9]+$ ]] \
+            || [ "$disk_pct" -ge ${toString gate.maxRootDiskPercent} ]; then
+            exit 1
+          fi
+        ''}
+
+        ${checksAfterDisk}
+
+        ${lib.optionalString (customGateExecutable != null) ''
+          exec ${lib.escapeShellArg customGateExecutable}
+        ''}
+
+        exit 0
+      '';
+    };
+
+  mkLauncherScript =
+    {
+      pkgs,
+      name,
+      cfg,
+      gatePath,
+      stateDirExpr,
+      tokenMode,
+      runtimeInputs ? [ ],
+      preLaunch ? "",
+      extraExports ? "",
+    }:
+    assert lib.assertMsg (builtins.elem tokenMode [
+      "systemd-credentials"
+      "direct-file"
+    ]) "mkLauncherScript: unsupported tokenMode ${toString tokenMode}";
+    let
+      gate = cfg.availabilityGate;
+      gateIntervalArg = lib.escapeShellArg (toString gate.intervalSeconds);
+      gateHysteresisArg = lib.escapeShellArg (toString gate.hysteresisSeconds);
+
+      mkTokenBlock =
+        credName: filePath:
+        let
+          varName = "${lib.replaceStrings [ "-" ] [ "_" ] credName}_file";
+          varRef = "$" + varName;
+          envVar = "GARIMPO_WORKER_${lib.toUpper varName}";
+          flag = "--${credName}-file";
+          label = "${lib.replaceStrings [ "-" ] [ " " ] credName} file";
+        in
+        if filePath == null then
+          ""
+        else if tokenMode == "systemd-credentials" then
+          ''
+            if [ -z "''${CREDENTIALS_DIRECTORY:-}" ] \
+              || [ ! -f "$CREDENTIALS_DIRECTORY/${credName}" ] \
+              || [ ! -r "$CREDENTIALS_DIRECTORY/${credName}" ] \
+              || [ ! -s "$CREDENTIALS_DIRECTORY/${credName}" ]; then
+              echo "garimpo-worker: missing systemd ${credName} credential" >&2
+              exit 1
+            fi
+            export ${envVar}="$CREDENTIALS_DIRECTORY/${credName}"
+            args+=(${flag} "$CREDENTIALS_DIRECTORY/${credName}")
+          ''
+        else
+          ''
+            ${varName}=${lib.escapeShellArg filePath}
+            if [ ! -f "${varRef}" ] || [ ! -r "${varRef}" ] || [ ! -s "${varRef}" ]; then
+              echo "garimpo-worker: ${label} missing, empty, or unreadable: ${varRef}" >&2
+              exit 1
+            fi
+            export ${envVar}="${varRef}"
+            args+=(${flag} "${varRef}")
+          '';
+    in
+    pkgs.writeShellApplication {
+      inherit name runtimeInputs;
+      inheritPath = true;
+      text = ''
+        ${preLaunch}
+
+        export GARIMPO_WORKER_SERVER_URL=${lib.escapeShellArg cfg.serverUrl}
+        export GARIMPO_WORKER_NAME=${lib.escapeShellArg cfg.name}
+        export GARIMPO_WORKER_STATE_DIR=${stateDirExpr}
+        export GARIMPO_WORKER_MAX_CONCURRENCY=${lib.escapeShellArg (toString cfg.maxConcurrency)}
+
+        ${extraExports}
+
+        args=(
+          run
+          --server ${lib.escapeShellArg cfg.serverUrl}
+          --name ${lib.escapeShellArg cfg.name}
+          --state-dir ${stateDirExpr}
+          --max-concurrency ${lib.escapeShellArg (toString cfg.maxConcurrency)}
+        )
+
+        ${lib.optionalString (cfg.labels != [ ]) ''
+          export GARIMPO_WORKER_LABELS=${lib.escapeShellArg (lib.concatStringsSep "," cfg.labels)}
+          ${lib.concatMapStringsSep "\n" (label: ''
+            args+=(--label ${lib.escapeShellArg label})
+          '') cfg.labels}
+        ''}
+
+        ${mkTokenBlock "token" cfg.tokenFile}
+
+        ${lib.optionalString (cfg.attic.endpoint != null) ''
+          export GARIMPO_WORKER_ATTIC_ENDPOINT=${lib.escapeShellArg cfg.attic.endpoint}
+          args+=(--attic-endpoint ${lib.escapeShellArg cfg.attic.endpoint})
+        ''}
+
+        ${lib.optionalString (cfg.attic.cache != null) ''
+          export GARIMPO_WORKER_ATTIC_CACHE=${lib.escapeShellArg cfg.attic.cache}
+          args+=(--attic-cache ${lib.escapeShellArg cfg.attic.cache})
+        ''}
+
+        ${mkTokenBlock "attic-token" cfg.attic.tokenFile}
+
+        ${lib.optionalString (gatePath != null) ''
+          export GARIMPO_WORKER_GATE_CMD=${lib.escapeShellArg gatePath}
+          export GARIMPO_WORKER_GATE_INTERVAL_SECS=${gateIntervalArg}
+          export GARIMPO_WORKER_HYSTERESIS_SECS=${gateHysteresisArg}
+          args+=(
+            --gate-cmd ${lib.escapeShellArg gatePath}
+            --gate-interval-secs ${gateIntervalArg}
+            --hysteresis-secs ${gateHysteresisArg}
+          )
+        ''}
+
+        ${lib.concatMapStringsSep "\n" (arg: ''
+          args+=(${lib.escapeShellArg arg})
+        '') cfg.extraArgs}
+
+        exec ${lib.escapeShellArg (lib.getExe cfg.package)} "''${args[@]}"
+      '';
+    };
 in
 {
   inherit
@@ -358,5 +623,11 @@ in
     escapeEre
     sharedOptions
     sharedAssertions
+    sharedGateOptions
+    sharedGateAssertions
+    resolveCustomGateExecutable
+    resolveGatePath
+    mkBuiltinGateScript
+    mkLauncherScript
     ;
 }
