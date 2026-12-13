@@ -21,7 +21,9 @@
     rev="$(git rev-parse HEAD)"
 
     headers="$(gh api --include --silent user)"
-    classic_token_scopes="$(printf '%s\n' "$headers" | grep --ignore-case '^x-oauth-scopes:' || true)"
+    classic_token_scopes="$(
+      printf '%s\n' "$headers" | grep --ignore-case '^x-oauth-scopes:' || true
+    )"
     if [ -n "$classic_token_scopes" ]; then
       case "$classic_token_scopes" in
         *write:packages*) ;;
