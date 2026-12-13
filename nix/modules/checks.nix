@@ -27,9 +27,9 @@ let
     let
       failures = failedAssertions eval;
     in
-    assert lib.assertMsg (failures == [ ]) (
-      "${label}: unexpected assertion failures: ${lib.concatStringsSep "; " failures}"
-    );
+    assert lib.assertMsg (
+      failures == [ ]
+    ) "${label}: unexpected assertion failures: ${lib.concatStringsSep "; " failures}";
     eval;
 
   assertSomeFailed =
@@ -40,8 +40,6 @@ let
     assert lib.assertMsg (failures != [ ]) "${label}: expected an assertion failure, got none";
     true;
 
-  # Lightweight nix-darwin stub so darwinModules.garimpo-worker is evaluated and
-  # plist-validated on every system, including x86_64-linux CI.
   darwinStubModule =
     { lib, ... }:
     {
@@ -359,9 +357,11 @@ let
     };
   });
 
-  darwinGateLauncher = builtins.head (
-    darwinGateHarnessEval.config.launchd.user.agents.garimpo-worker.serviceConfig.ProgramArguments
-  );
+  darwinGateLauncher =
+    let
+      agent = darwinGateHarnessEval.config.launchd.user.agents.garimpo-worker;
+    in
+    builtins.head agent.serviceConfig.ProgramArguments;
 
   darwinModuleCheck =
     assert darwinStaticAssertions;
@@ -373,7 +373,7 @@ let
         ];
       }
       ''
-        # 1. Validate generated launchd plists are well-formed XML with required keys.
+        echo "expect: generated launchd plists are well-formed XML with the required keys"
         xmllint --noout ${agentPlist}
         xmllint --noout ${daemonPlist}
         grep -qF '<string>org.garimpo.worker</string>' ${agentPlist}
@@ -382,41 +382,35 @@ let
         grep -qF '<key>UserName</key>' ${daemonPlist}
         grep -qF '<string>_garimpo-worker</string>' ${daemonPlist}
 
-        # 2. Verify Darwin launcher & availability gate behavior.
         test_dir="$TMPDIR/darwin-gate"
         fake_home="$TMPDIR/home"
         mkdir -p "$test_dir" "$fake_home"
         printf '0\n' > "$test_dir/custom.rc"
 
-        # Battery power: launcher exits 0 cleanly without starting worker,
-        # even if another line mentions "AC Power".
         printf "Now drawing from 'Battery Power'\nAC Power adapter: none\n" > "$test_dir/pmset.out"
         printf '    "HIDIdleTime" = 900000000000\n' > "$test_dir/ioreg.out"
         result="$(GARIMPO_TEST_DIR="$test_dir" HOME="$fake_home" ${darwinGateLauncher})"
         if [ -n "$result" ]; then
-          echo "expected battery veto to skip worker launch, got: $result" >&2
+          echo "expected battery veto despite an 'AC Power' pmset line, got: $result" >&2
           exit 1
         fi
 
-        # AC power with corrupted HIDIdleTime fails closed (never coerces to 0).
         printf "Now drawing from 'AC Power'\n" > "$test_dir/pmset.out"
         printf '    "HIDIdleTime" = garbage\n' > "$test_dir/ioreg.out"
         result="$(GARIMPO_TEST_DIR="$test_dir" HOME="$fake_home" ${darwinGateLauncher})"
         if [ -n "$result" ]; then
-          echo "expected corrupted HIDIdleTime to fail closed, got: $result" >&2
+          echo "expected corrupt HIDIdleTime to fail closed, not as 0, got: $result" >&2
           exit 1
         fi
 
-        # AC power but active user (120s idle < 600s): skips worker cleanly.
         printf "Now drawing from 'AC Power'\n" > "$test_dir/pmset.out"
         printf '    "HIDIdleTime" = 120000000000\n' > "$test_dir/ioreg.out"
         result="$(GARIMPO_TEST_DIR="$test_dir" HOME="$fake_home" ${darwinGateLauncher})"
         if [ -n "$result" ]; then
-          echo "expected active-user veto to skip worker launch, got: $result" >&2
+          echo "expected active-user veto (120s idle < 600s) to skip the worker, got: $result" >&2
           exit 1
         fi
 
-        # pmset failure fails closed.
         printf '    "HIDIdleTime" = 900000000000\n' > "$test_dir/ioreg.out"
         touch "$test_dir/pmset.fail"
         result="$(GARIMPO_TEST_DIR="$test_dir" HOME="$fake_home" ${darwinGateLauncher})"
@@ -426,7 +420,6 @@ let
         fi
         rm -f "$test_dir/pmset.fail"
 
-        # Custom hook veto propagates.
         printf '1\n' > "$test_dir/custom.rc"
         result="$(GARIMPO_TEST_DIR="$test_dir" HOME="$fake_home" ${darwinGateLauncher})"
         if [ -n "$result" ]; then
@@ -435,8 +428,8 @@ let
         fi
         printf '0\n' > "$test_dir/custom.rc"
 
-        # AC power + realistic multi-line ioreg output (IOHIDParameters dict
-        # preceding top-level HIDIdleTime >= 600s) launches worker.
+        echo "expect: AC power and top-level HIDIdleTime >= 600s launch the worker,"
+        echo "  ignoring HIDIdleTime=0 nested in IOHIDParameters"
         {
           printf '  |   "IOHIDParameters" = {"HIDIdleTime"=0, "HIDKeyRepeat"=33333333}\n'
           printf '  |   "HIDIdleTime" = 900000000000\n'
@@ -451,7 +444,6 @@ let
         touch "$out"
       '';
 
-  # Linux-only NixOS module evaluation and behavioral checks.
   nixosChecks =
     let
       evalNixos =
@@ -768,8 +760,8 @@ let
         assert lib.assertMsg (
           nixosDefaultPkgName == "garimpo-worker"
         ) "default package must be garimpo-worker";
-        assert lib.assertMsg (nixosAlwaysOnCfg.users.users.garimpo-worker.isSystemUser
-        ) "worker user must be a system user";
+        assert lib.assertMsg nixosAlwaysOnCfg.users.users.garimpo-worker.isSystemUser
+          "worker user must be a system user";
         assert lib.assertMsg (nixosAlwaysOnSlice.CPUWeight == 10) "CPUWeight must default to 10";
         assert lib.assertMsg (nixosAlwaysOnSlice.MemoryHigh == "8G") "MemoryHigh must be 8G";
         assert lib.assertMsg (nixosAlwaysOnSlice.MemoryMax == "12G") "MemoryMax must be 12G";
@@ -951,7 +943,6 @@ let
             nativeBuildInputs = [ pkgs.gnugrep ];
           }
           ''
-            # 1. Launcher fails closed without CREDENTIALS_DIRECTORY or on empty token.
             if ${nixosAlwaysOnSvc.serviceConfig.ExecStart} >/dev/null 2>&1; then
               echo "expected launcher to fail without CREDENTIALS_DIRECTORY" >&2
               exit 1
@@ -967,7 +958,7 @@ let
               exit 1
             fi
 
-            # 2. Launcher passes expected args & env with systemd credentials.
+            echo "expect: launcher passes the configured args and env with systemd credentials"
             printf 'secret-worker-token' > "$creds/token"
             result="$(CREDENTIALS_DIRECTORY="$creds" ${nixosAlwaysOnSvc.serviceConfig.ExecStart})"
             grep -qF -- '--server] [https://garimpo.tail174781.ts.net]' <<<"$result"
@@ -978,7 +969,6 @@ let
             grep -qF -- 'GARIMPO_WORKER_LABELS=nix,x86_64-linux' <<<"$result"
             grep -qF -- "GARIMPO_WORKER_TOKEN_FILE=$creds/token" <<<"$result"
 
-            # 3. Missing nvidia-smi and invalid timezone fail closed.
             if ${missingNvidiaGate}; then
               echo "expected gate to fail closed when nvidia-smi is missing" >&2
               exit 1
@@ -989,7 +979,6 @@ let
             fi
             grep -qF -- 'systemctl show --property=ActiveState --value' ${desktopGate}
 
-            # 4. Gate behavioral checks: idle GPU, inhibit, util, 3D client, parse error, hook.
             test_dir="$TMPDIR/nixos-gate"
             inhibit="/build/garimpo-test-inhibit"
             mkdir -p "$test_dir"
@@ -1004,7 +993,6 @@ let
 
             GARIMPO_TEST_DIR="$test_dir" ${nixosGate}
 
-            # Literal dot in ignoredClients must not match arbitrary characters.
             printf '# gpu pid type sm mem enc dec jpg ofa command\n' > "$test_dir/gpu.pmon"
             printf '0 1236 G 1 2 - - - - fooXbar\n' >> "$test_dir/gpu.pmon"
             if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
@@ -1012,7 +1000,6 @@ let
               exit 1
             fi
 
-            # Process name with space ending in an ignored client name must still veto.
             printf '# gpu pid type sm mem enc dec jpg ofa command\n' > "$test_dir/gpu.pmon"
             printf '0 1237 G 1 2 - - - - Game Xorg\n' >> "$test_dir/gpu.pmon"
             if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
@@ -1020,7 +1007,6 @@ let
               exit 1
             fi
 
-            # Missing pmon header must fail closed.
             : > "$test_dir/gpu.pmon"
             if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
               echo "expected empty nvidia-smi pmon output to fail closed" >&2
@@ -1029,7 +1015,6 @@ let
             printf '# gpu pid type sm mem enc dec jpg ofa command\n' > "$test_dir/gpu.pmon"
             printf '0 1234 G 1 2 - - - - Hyprland\n' >> "$test_dir/gpu.pmon"
 
-            # Manual inhibit vetoes.
             touch "$inhibit"
             if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
               echo "expected gate to veto when inhibit file exists" >&2
@@ -1037,23 +1022,20 @@ let
             fi
             rm -f "$inhibit"
 
-            # High GPU utilization vetoes.
             printf '42\n' > "$test_dir/gpu.util"
             if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
               echo "expected gate to veto when GPU utilization > 15%" >&2
               exit 1
             fi
 
-            # Non-compositor graphics client (game on pause screen) vetoes even at 2% util.
             printf '2\n' > "$test_dir/gpu.util"
             printf '# gpu pid type sm mem enc dec jpg ofa command\n' > "$test_dir/gpu.pmon"
             printf '0 9999 G 2 10 - - - - wine64-preloader\n' >> "$test_dir/gpu.pmon"
             if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
-              echo "expected gate to veto on non-compositor 3D client" >&2
+              echo "expected a paused game (non-compositor 3D client) to veto at 2% GPU" >&2
               exit 1
             fi
 
-            # Non-numeric GPU output fails closed.
             printf 'NVML version mismatch\n' > "$test_dir/gpu.util"
             printf '# gpu pid type sm mem enc dec jpg ofa command\n' > "$test_dir/gpu.pmon"
             if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
@@ -1061,7 +1043,6 @@ let
               exit 1
             fi
 
-            # Custom hook veto propagates.
             printf '0\n' > "$test_dir/gpu.util"
             printf '1\n' > "$test_dir/custom.rc"
             if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then

@@ -361,6 +361,15 @@ let
     || common.isUnderDir "/var/tmp" path;
 
   subIdLimit = 4294967294;
+
+  podmanPathWithCapabilityWrappersBeforeShadowTools = lib.optionals podman.enable [
+    "/run/wrappers"
+    pkgs.podman
+    pkgs.crun
+    pkgs.catatonit
+  ];
+
+  outerUnitRelaxedForSetuidWrappersAndDelegatedCgroups = podman.enable;
 in
 {
   options.services.garimpo-worker =
@@ -978,7 +987,7 @@ in
     users.users = lib.mkIf (cfg.createUser && isNonRootUser cfg.user) {
       ${cfg.user} = {
         isSystemUser = true;
-        group = cfg.group;
+        inherit (cfg) group;
         home = cfg.stateDir;
         createHome = true;
         description = "garimpo CI and fuzzing worker";
@@ -999,170 +1008,160 @@ in
       };
     };
 
-    systemd.slices.garimpo-worker = {
-      description = "Resource-contained slice for garimpo-worker";
-      sliceConfig = {
-        CPUAccounting = true;
-        MemoryAccounting = true;
-        IOAccounting = true;
-        CPUWeight = res.cpuWeight;
-        IOWeight = res.ioWeight;
-      }
-      // lib.optionalAttrs (res.cpuQuota != null) { CPUQuota = res.cpuQuota; }
-      // lib.optionalAttrs (res.memoryHigh != null) { MemoryHigh = res.memoryHigh; }
-      // lib.optionalAttrs (res.memoryMax != null) { MemoryMax = res.memoryMax; }
-      // lib.optionalAttrs (res.memorySwapMax != null) { MemorySwapMax = res.memorySwapMax; }
-      // lib.optionalAttrs (res.tasksMax != null) { TasksMax = res.tasksMax; };
-    };
+    systemd = {
+      slices.garimpo-worker = {
+        description = "Resource-contained slice for garimpo-worker";
+        sliceConfig = {
+          CPUAccounting = true;
+          MemoryAccounting = true;
+          IOAccounting = true;
+          CPUWeight = res.cpuWeight;
+          IOWeight = res.ioWeight;
+        }
+        // lib.optionalAttrs (res.cpuQuota != null) { CPUQuota = res.cpuQuota; }
+        // lib.optionalAttrs (res.memoryHigh != null) { MemoryHigh = res.memoryHigh; }
+        // lib.optionalAttrs (res.memoryMax != null) { MemoryMax = res.memoryMax; }
+        // lib.optionalAttrs (res.memorySwapMax != null) { MemorySwapMax = res.memorySwapMax; }
+        // lib.optionalAttrs (res.tasksMax != null) { TasksMax = res.tasksMax; };
+      };
 
-    systemd.tmpfiles.rules = [
-      "d ${cfg.stateDir} 0700 ${cfg.user} ${cfg.group} -"
-    ]
-    ++ lib.optional usesDefaultInhibitDir "d /run/garimpo-worker 0755 root root -";
-
-    systemd.services.garimpo-worker = {
-      description = "garimpo CI and fuzzing worker";
-      after = [
-        "network-online.target"
+      tmpfiles.rules = [
+        "d ${cfg.stateDir} 0700 ${cfg.user} ${cfg.group} -"
       ]
-      ++ lib.optional (config.services.tailscale.enable or false) "tailscaled.service";
-      wants = [ "network-online.target" ];
-      wantedBy = lib.optionals (!sched.enable) [ "multi-user.target" ];
-      restartIfChanged = !sched.enable;
+      ++ lib.optional usesDefaultInhibitDir "d /run/garimpo-worker 0755 root root -";
 
-      # Keep /run/wrappers first for rootless Podman so NixOS's capability-bearing
-      # newuidmap/newgidmap wrappers are never shadowed by unprivileged shadow tools.
-      path =
-        lib.optionals podman.enable [
-          "/run/wrappers"
-          pkgs.podman
-          pkgs.crun
-          pkgs.catatonit
+      services.garimpo-worker = {
+        description = "garimpo CI and fuzzing worker";
+        after = [
+          "network-online.target"
         ]
-        ++ lib.optionals cfg.enableNix [
-          config.nix.package
-          pkgs.git
-          pkgs.coreutils
-        ]
-        ++ lib.optional (cfg.attic.endpoint != null) pkgs.attic-client
-        ++ lib.optional (
-          gate.enable && (customGateExecutable == null || hasBuiltinGateChecks)
-        ) builtinGateScript
-        ++ cfg.extraPackages;
+        ++ lib.optional (config.services.tailscale.enable or false) "tailscaled.service";
+        wants = [ "network-online.target" ];
+        wantedBy = lib.optionals (!sched.enable) [ "multi-user.target" ];
+        restartIfChanged = !sched.enable;
 
-      environment = {
-        RUST_LOG = cfg.logLevel;
-      }
-      // lib.optionalAttrs podman.enable {
-        XDG_RUNTIME_DIR = "/run/garimpo-worker-runtime";
-      }
-      // cfg.environment;
+        path =
+          podmanPathWithCapabilityWrappersBeforeShadowTools
+          ++ lib.optionals cfg.enableNix [
+            config.nix.package
+            pkgs.git
+            pkgs.coreutils
+          ]
+          ++ lib.optional (cfg.attic.endpoint != null) pkgs.attic-client
+          ++ lib.optional (
+            gate.enable && (customGateExecutable == null || hasBuiltinGateChecks)
+          ) builtinGateScript
+          ++ cfg.extraPackages;
 
-      serviceConfig = {
-        Type = "simple";
-        User = cfg.user;
-        Group = cfg.group;
-        Slice = "garimpo-worker.slice";
-        WorkingDirectory = cfg.stateDir;
-        ExecStart = lib.getExe launcherScript;
-        TimeoutStopSec = "${toString cfg.timeoutStopSec}s";
-        KillMode = "control-group";
-        UMask = "0077";
+        environment = {
+          RUST_LOG = cfg.logLevel;
+        }
+        // lib.optionalAttrs podman.enable {
+          XDG_RUNTIME_DIR = "/run/garimpo-worker-runtime";
+        }
+        // cfg.environment;
 
-        # Priority & OOM protection (inherited by all child job processes).
-        Nice = res.nice;
-        CPUSchedulingPolicy = res.cpuSchedulingPolicy;
-        IOSchedulingClass = res.ioSchedulingClass;
-        OOMScoreAdjust = res.oomScoreAdjust;
+        serviceConfig = {
+          Type = "simple";
+          User = cfg.user;
+          Group = cfg.group;
+          Slice = "garimpo-worker.slice";
+          WorkingDirectory = cfg.stateDir;
+          ExecStart = lib.getExe launcherScript;
+          TimeoutStopSec = "${toString cfg.timeoutStopSec}s";
+          KillMode = "control-group";
+          UMask = "0077";
 
-        # Host hardening. When rootlessPodman is enabled, NoNewPrivileges,
-        # RestrictSUIDSGID, and ProtectControlGroups are relaxed on the outer
-        # unit so newuidmap/newgidmap wrappers and delegated cgroup v2 work;
-        # inner job containers enforce --security-opt=no-new-privileges:true.
-        PrivateTmp = true;
-        ProtectHome = true;
-        ProtectSystem = "strict";
-        PrivateDevices = !(gate.enable && gate.nvidia.enable);
-        DevicePolicy = "closed";
-        ProtectKernelTunables = true;
-        ProtectKernelModules = true;
-        ProtectKernelLogs = true;
-        ProtectControlGroups = !podman.enable;
-        ProtectClock = true;
-        ProtectHostname = true;
-        LockPersonality = true;
-        RestrictRealtime = true;
-        RestrictSUIDSGID = !podman.enable;
-        NoNewPrivileges = !podman.enable;
-        SystemCallArchitectures = "native";
-        RestrictAddressFamilies = [
-          "AF_UNIX"
-          "AF_INET"
-          "AF_INET6"
-        ]
-        ++ lib.optional podman.enable "AF_NETLINK";
-        ReadWritePaths = [
-          cfg.stateDir
-        ]
-        ++ lib.optional cfg.enableNix "-/nix/var/nix/daemon-socket";
-        InaccessiblePaths = [
-          "-/var/lib/sops-nix"
-          "-/run/docker.sock"
-        ];
-      }
-      // lib.optionalAttrs (gate.enable && gate.nvidia.enable) {
-        DeviceAllow = map (dev: "${dev} rw") gate.nvidia.devices;
-      }
-      // lib.optionalAttrs podman.enable {
-        Delegate = true;
-        RuntimeDirectory = "garimpo-worker-runtime";
-        RuntimeDirectoryMode = "0700";
-      }
-      // lib.optionalAttrs (loadCredentials != [ ]) {
-        LoadCredential = loadCredentials;
-      }
-      // lib.optionalAttrs (gatePath != null) {
-        ExecCondition = gatePath;
-      }
-      // lib.optionalAttrs (!sched.enable) {
-        Restart = "on-failure";
-        RestartSec = "10s";
-      }
-      // lib.optionalAttrs (sched.enable && sched.runtimeMaxSec != null) {
-        RuntimeMaxSec = sched.runtimeMaxSec;
+          Nice = res.nice;
+          CPUSchedulingPolicy = res.cpuSchedulingPolicy;
+          IOSchedulingClass = res.ioSchedulingClass;
+          OOMScoreAdjust = res.oomScoreAdjust;
+
+          PrivateTmp = true;
+          ProtectHome = true;
+          ProtectSystem = "strict";
+          PrivateDevices = !(gate.enable && gate.nvidia.enable);
+          DevicePolicy = "closed";
+          ProtectKernelTunables = true;
+          ProtectKernelModules = true;
+          ProtectKernelLogs = true;
+          ProtectControlGroups = !outerUnitRelaxedForSetuidWrappersAndDelegatedCgroups;
+          ProtectClock = true;
+          ProtectHostname = true;
+          LockPersonality = true;
+          RestrictRealtime = true;
+          RestrictSUIDSGID = !outerUnitRelaxedForSetuidWrappersAndDelegatedCgroups;
+          NoNewPrivileges = !outerUnitRelaxedForSetuidWrappersAndDelegatedCgroups;
+          SystemCallArchitectures = "native";
+          RestrictAddressFamilies = [
+            "AF_UNIX"
+            "AF_INET"
+            "AF_INET6"
+          ]
+          ++ lib.optional podman.enable "AF_NETLINK";
+          ReadWritePaths = [
+            cfg.stateDir
+          ]
+          ++ lib.optional cfg.enableNix "-/nix/var/nix/daemon-socket";
+          InaccessiblePaths = [
+            "-/var/lib/sops-nix"
+            "-/run/docker.sock"
+          ];
+        }
+        // lib.optionalAttrs (gate.enable && gate.nvidia.enable) {
+          DeviceAllow = map (dev: "${dev} rw") gate.nvidia.devices;
+        }
+        // lib.optionalAttrs podman.enable {
+          Delegate = true;
+          RuntimeDirectory = "garimpo-worker-runtime";
+          RuntimeDirectoryMode = "0700";
+        }
+        // lib.optionalAttrs (loadCredentials != [ ]) {
+          LoadCredential = loadCredentials;
+        }
+        // lib.optionalAttrs (gatePath != null) {
+          ExecCondition = gatePath;
+        }
+        // lib.optionalAttrs (!sched.enable) {
+          Restart = "on-failure";
+          RestartSec = "10s";
+        }
+        // lib.optionalAttrs (sched.enable && sched.runtimeMaxSec != null) {
+          RuntimeMaxSec = sched.runtimeMaxSec;
+        };
       };
-    };
 
-    systemd.timers.garimpo-worker = lib.mkIf (sched.enable || gate.enable) {
-      description =
-        if sched.enable then
-          "Scheduled trigger for garimpo-worker"
-        else
-          "Availability-gate retry trigger for garimpo-worker";
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        OnCalendar = if sched.enable then sched.onCalendar else [ gate.retryCalendar ];
-        Persistent = false;
-        Unit = "garimpo-worker.service";
+      timers.garimpo-worker = lib.mkIf (sched.enable || gate.enable) {
+        description =
+          if sched.enable then
+            "Scheduled trigger for garimpo-worker"
+          else
+            "Availability-gate retry trigger for garimpo-worker";
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          OnCalendar = if sched.enable then sched.onCalendar else [ gate.retryCalendar ];
+          Persistent = false;
+          Unit = "garimpo-worker.service";
+        };
       };
-    };
 
-    systemd.services.garimpo-worker-stop = lib.mkIf (sched.enable && sched.stopAt != null) {
-      description = "Hard wall-clock stop safety net for garimpo-worker";
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = "${pkgs.systemd}/bin/systemctl stop garimpo-worker.service";
+      services.garimpo-worker-stop = lib.mkIf (sched.enable && sched.stopAt != null) {
+        description = "Hard wall-clock stop safety net for garimpo-worker";
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = "${pkgs.systemd}/bin/systemctl stop garimpo-worker.service";
+        };
       };
-    };
 
-    systemd.timers.garimpo-worker-stop = lib.mkIf (sched.enable && sched.stopAt != null) {
-      description = "Hard wall-clock stop timer for garimpo-worker";
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        OnCalendar = sched.stopAt;
-        AccuracySec = "1s";
-        Persistent = false;
-        Unit = "garimpo-worker-stop.service";
+      timers.garimpo-worker-stop = lib.mkIf (sched.enable && sched.stopAt != null) {
+        description = "Hard wall-clock stop timer for garimpo-worker";
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          OnCalendar = sched.stopAt;
+          AccuracySec = "1s";
+          Persistent = false;
+          Unit = "garimpo-worker-stop.service";
+        };
       };
     };
 
