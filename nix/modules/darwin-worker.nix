@@ -46,7 +46,7 @@ let
           exit 1
         fi
         batt="$("$pmset_bin" -g batt)" || exit 1
-        if ! grep -q "AC Power" <<<"$batt"; then
+        if ! grep -qF -- "Now drawing from 'AC Power'" <<<"$batt"; then
           exit 1
         fi
       ''}
@@ -57,7 +57,12 @@ let
           exit 1
         fi
         ioreg_out="$("$ioreg_bin" -c IOHIDSystem)" || exit 1
-        idle_secs="$(awk '/HIDIdleTime/ { print int($NF / 1000000000); exit }' <<<"$ioreg_out")"
+        idle_secs="$(awk '
+          match($0, /"HIDIdleTime"[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*$/, m) {
+            print int(m[1] / 1000000000)
+            exit
+          }
+        ' <<<"$ioreg_out")"
         if [[ ! "$idle_secs" =~ ^[0-9]+$ ]] \
           || [ "$idle_secs" -lt ${toString gate.minIdleSeconds} ]; then
           exit 1
@@ -65,7 +70,7 @@ let
       ''}
 
       ${lib.optionalString (gate.maxRootDiskPercent != null) ''
-        disk_pct="$(df -P / | awk 'NR == 2 { gsub(/%/, "", $5); print $5 }')"
+        disk_pct="$(df --output=pcent / | tail -n1 | tr -dc '0-9')"
         if [[ ! "$disk_pct" =~ ^[0-9]+$ ]] \
           || [ "$disk_pct" -ge ${toString gate.maxRootDiskPercent} ]; then
           exit 1
@@ -103,8 +108,10 @@ let
     ++ lib.optional (cfg.attic.endpoint != null) pkgs.attic-client
     ++ cfg.extraPackages;
 
+  packageBinPath = lib.makeBinPath pathEntries;
+
   servicePath = lib.concatStringsSep ":" (
-    (map (pkg: "${pkg}/bin") pathEntries)
+    lib.optional (packageBinPath != "") packageBinPath
     ++ [
       "/run/current-system/sw/bin"
       "/nix/var/nix/profiles/default/bin"
@@ -114,6 +121,15 @@ let
       "/sbin"
     ]
   );
+
+  daemonStateDir = if cfg.stateDir != null then cfg.stateDir else "/var/lib/garimpo-worker";
+  daemonOwner =
+    if cfg.user == null then
+      ""
+    else if cfg.group != null then
+      "${cfg.user}:${cfg.group}"
+    else
+      cfg.user;
 
   gateIntervalArg = lib.escapeShellArg (toString gate.intervalSeconds);
   gateHysteresisArg = lib.escapeShellArg (toString gate.hysteresisSeconds);
@@ -179,8 +195,8 @@ let
 
       ${lib.optionalString (cfg.tokenFile != null) ''
         token_file=${lib.escapeShellArg cfg.tokenFile}
-        if [ ! -r "$token_file" ]; then
-          echo "garimpo-worker: token file not readable: $token_file" >&2
+        if [ ! -f "$token_file" ] || [ ! -r "$token_file" ] || [ ! -s "$token_file" ]; then
+          echo "garimpo-worker: token file missing, empty, or unreadable: $token_file" >&2
           exit 1
         fi
         export GARIMPO_WORKER_TOKEN_FILE="$token_file"
@@ -199,8 +215,11 @@ let
 
       ${lib.optionalString (cfg.attic.tokenFile != null) ''
         attic_token_file=${lib.escapeShellArg cfg.attic.tokenFile}
-        if [ ! -r "$attic_token_file" ]; then
-          echo "garimpo-worker: attic token file not readable: $attic_token_file" >&2
+        if [ ! -f "$attic_token_file" ] \
+          || [ ! -r "$attic_token_file" ] \
+          || [ ! -s "$attic_token_file" ]; then
+          echo "garimpo-worker: attic token file missing, empty, or unreadable: $attic_token_file" \
+            >&2
           exit 1
         fi
         export GARIMPO_WORKER_ATTIC_TOKEN_FILE="$attic_token_file"
@@ -254,9 +273,6 @@ let
   }
   // lib.optionalAttrs gate.enable {
     StartInterval = gate.startInterval;
-  }
-  // lib.optionalAttrs (cfg.stateDir != null) {
-    WorkingDirectory = cfg.stateDir;
   }
   // lib.optionalAttrs (cfg.logFile != null) {
     StandardOutPath = cfg.logFile;
@@ -415,8 +431,23 @@ in
 
         inhibitFile = lib.mkOption {
           type = lib.types.nullOr lib.types.str;
-          default = "/tmp/garimpo-worker.inhibit";
-          description = "Manual pause sentinel file checked by the built-in macOS gate.";
+          default =
+            let
+              daemonInhibit = "/var/run/garimpo-worker/inhibit";
+              agentInhibit = "/tmp/garimpo-worker.inhibit";
+            in
+            if cfg.mode == "daemon" then daemonInhibit else agentInhibit;
+          defaultText = lib.literalExpression ''
+            if config.services.garimpo-worker.mode == "daemon" then
+              "/var/run/garimpo-worker/inhibit"
+            else
+              "/tmp/garimpo-worker.inhibit"
+          '';
+          description = ''
+            Manual pause sentinel file checked by the built-in macOS gate.
+            Defaults to /var/run/garimpo-worker/inhibit in daemon mode to avoid
+            world-writable /tmp DoS, and /tmp/garimpo-worker.inhibit in agent mode.
+          '';
         };
 
         requireAcPower = lib.mkOption {
@@ -432,7 +463,7 @@ in
         };
 
         minIdleSeconds = lib.mkOption {
-          type = lib.types.nullOr lib.types.ints.unsigned;
+          type = lib.types.nullOr lib.types.ints.positive;
           default = 600;
           description = ''
             Minimum HID user idle time in seconds (ioreg IOHIDSystem) before
@@ -479,17 +510,47 @@ in
     assertions = (common.sharedAssertions cfg) ++ [
       {
         assertion = common.isSafeIdentifier cfg.label;
-        message = "services.garimpo-worker.label must match [A-Za-z0-9._-]+.";
+        message = ''
+          services.garimpo-worker.label must start with [A-Za-z0-9_] and match
+          [A-Za-z0-9_][A-Za-z0-9._-]*.
+        '';
+      }
+      {
+        assertion = !(cfg.environment ? PATH);
+        message = ''
+          services.garimpo-worker.environment must not override PATH; use
+          services.garimpo-worker.extraPackages instead.
+        '';
+      }
+      {
+        assertion = !(nixConfigValue != "" && cfg.environment ? NIX_CONFIG);
+        message = ''
+          services.garimpo-worker.environment must not override NIX_CONFIG when
+          resources.nixCores or resources.nixMaxJobs is set.
+        '';
       }
       {
         assertion =
           let
-            validDaemonUser = cfg.user != null && cfg.user != "" && cfg.user != "root";
+            validDaemonUser = cfg.user != null && common.isUnixName cfg.user && cfg.user != "root";
           in
           cfg.mode != "daemon" || validDaemonUser;
         message = ''
-          services.garimpo-worker.user must be set to a non-root macOS user
-          when mode = "daemon".
+          services.garimpo-worker.user must be set to a valid non-root macOS
+          user name when mode = "daemon".
+        '';
+      }
+      {
+        assertion =
+          let
+            grp = cfg.group;
+            nonAdmin = grp != "root" && grp != "wheel";
+            validDaemonGroup = grp == null || (common.isUnixName grp && nonAdmin);
+          in
+          cfg.mode != "daemon" || validDaemonGroup;
+        message = ''
+          services.garimpo-worker.group must be null or a valid non-root/non-wheel
+          macOS group name when mode = "daemon".
         '';
       }
       {
@@ -500,16 +561,25 @@ in
         '';
       }
       {
-        assertion = cfg.stateDir == null || common.isAbsoluteHostPath cfg.stateDir;
-        message = "services.garimpo-worker.stateDir must be an absolute path.";
+        assertion = cfg.stateDir == null || common.isSecretPath cfg.stateDir;
+        message = ''
+          services.garimpo-worker.stateDir must be a non-root absolute host path
+          outside /nix/store.
+        '';
       }
       {
-        assertion = cfg.logFile == null || common.isAbsoluteHostPath cfg.logFile;
-        message = "services.garimpo-worker.logFile must be an absolute path.";
+        assertion = cfg.logFile == null || common.isSecretPath cfg.logFile;
+        message = ''
+          services.garimpo-worker.logFile must be a non-root absolute host path
+          outside /nix/store.
+        '';
       }
       {
-        assertion = cfg.errorLogFile == null || common.isAbsoluteHostPath cfg.errorLogFile;
-        message = "services.garimpo-worker.errorLogFile must be an absolute path.";
+        assertion = cfg.errorLogFile == null || common.isSecretPath cfg.errorLogFile;
+        message = ''
+          services.garimpo-worker.errorLogFile must be a non-root absolute host
+          path outside /nix/store.
+        '';
       }
       {
         assertion = !gate.enable || hasBuiltinGateChecks || customGateExecutable != null;
@@ -521,42 +591,56 @@ in
       {
         assertion =
           let
-            ok = customGateExecutable == null || common.isAbsoluteHostPath customGateExecutable;
+            ok = customGateExecutable == null || common.isNonRootHostPath customGateExecutable;
           in
           !gate.enable || ok;
         message = ''
-          services.garimpo-worker.availabilityGate.command must resolve to an
+          services.garimpo-worker.availabilityGate.command must resolve to a
+          non-root absolute path.
+        '';
+      }
+      {
+        assertion =
+          let
+            ok = gate.inhibitFile == null || common.isNonRootHostPath gate.inhibitFile;
+          in
+          !gate.enable || ok;
+        message = ''
+          services.garimpo-worker.availabilityGate.inhibitFile must be a
+          non-root absolute path.
+        '';
+      }
+      {
+        assertion =
+          let
+            ok = !gate.requireAcPower || common.isNonRootHostPath gate.pmsetPath;
+          in
+          !gate.enable || ok;
+        message = ''
+          services.garimpo-worker.availabilityGate.pmsetPath must be a non-root
           absolute path.
         '';
       }
       {
         assertion =
           let
-            ok = gate.inhibitFile == null || common.isAbsoluteHostPath gate.inhibitFile;
+            ok = gate.minIdleSeconds == null || common.isNonRootHostPath gate.ioregPath;
           in
           !gate.enable || ok;
         message = ''
-          services.garimpo-worker.availabilityGate.inhibitFile must be an
+          services.garimpo-worker.availabilityGate.ioregPath must be a non-root
           absolute path.
         '';
-      }
-      {
-        assertion =
-          let
-            ok = !gate.requireAcPower || common.isAbsoluteHostPath gate.pmsetPath;
-          in
-          !gate.enable || ok;
-        message = "services.garimpo-worker.availabilityGate.pmsetPath must be an absolute path.";
-      }
-      {
-        assertion =
-          let
-            ok = gate.minIdleSeconds == null || common.isAbsoluteHostPath gate.ioregPath;
-          in
-          !gate.enable || ok;
-        message = "services.garimpo-worker.availabilityGate.ioregPath must be an absolute path.";
       }
     ];
+
+    system.activationScripts.postActivation.text =
+      lib.mkIf (cfg.mode == "daemon" && cfg.user != null)
+        ''
+          mkdir -p ${lib.escapeShellArg daemonStateDir}
+          chown ${lib.escapeShellArg daemonOwner} ${lib.escapeShellArg daemonStateDir}
+          chmod 0700 ${lib.escapeShellArg daemonStateDir}
+        '';
 
     launchd.user.agents = lib.mkIf (cfg.mode == "agent") {
       garimpo-worker = {

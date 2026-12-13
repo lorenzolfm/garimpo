@@ -44,7 +44,12 @@ let
           ''[ "$now_min" -lt ${toString startMin} ] && [ "$now_min" -ge ${toString endMin} ]'';
     in
     ''
-      hhmm="$(TZ=${lib.escapeShellArg gate.timeWindow.timezone} date +%H%M)" || exit 1
+      tz=${lib.escapeShellArg gate.timeWindow.timezone}
+      tzdir=${lib.escapeShellArg "${pkgs.tzdata}/share/zoneinfo"}
+      if [ ! -f "$tzdir/$tz" ]; then
+        exit 1
+      fi
+      hhmm="$(TZ=":$tzdir/$tz" date +%H%M)" || exit 1
       if [[ ! "$hhmm" =~ ^[0-9]{4}$ ]]; then
         exit 1
       fi
@@ -54,13 +59,9 @@ let
       fi
     '';
 
-  exactProcessRegex = lib.concatStringsSep "|" gate.vetoProcesses.exact;
+  exactProcessRegex = lib.concatStringsSep "|" (map common.escapeEre gate.vetoProcesses.exact);
   patternProcessRegex = lib.concatStringsSep "|" gate.vetoProcesses.pattern;
-  ignoredClientsRegex =
-    if gate.nvidia.ignoredClients == [ ] then
-      "^$"
-    else
-      "^(${lib.concatStringsSep "|" gate.nvidia.ignoredClients})$";
+  ignoredClientsList = lib.concatStringsSep "\n" gate.nvidia.ignoredClients;
 
   builtinGateScript = pkgs.writeShellApplication {
     name = "garimpo-availability-gate";
@@ -82,15 +83,20 @@ let
 
       ${lib.optionalString gate.checkSystemdInhibit ''
         inhibitors="$(systemd-inhibit --list --no-legend)" || exit 1
-        if grep -qiF -- ${lib.escapeShellArg gate.inhibitPattern} <<<"$inhibitors"; then
+        grep_status=0
+        grep -qiF -- ${lib.escapeShellArg gate.inhibitPattern} <<<"$inhibitors" || grep_status=$?
+        if [ "$grep_status" -ne 1 ]; then
           exit 1
         fi
       ''}
 
       ${lib.concatMapStringsSep "\n" (unit: ''
-        if systemctl is-active --quiet -- ${lib.escapeShellArg unit}; then
-          exit 1
-        fi
+        unit_state="$(systemctl show --property=ActiveState --value \
+          -- ${lib.escapeShellArg unit})" || exit 1
+        case "$unit_state" in
+          inactive | failed) ;;
+          *) exit 1 ;;
+        esac
       '') gate.conflictUnits}
 
       ${lib.optionalString gate.timeWindow.enable timeWindowCheck}
@@ -136,13 +142,39 @@ let
         fi
 
         pmon_out="$("$nvidia_smi" pmon -c 1)" || exit 1
-        gpu_clients="$(awk \
-          -v ignored=${lib.escapeShellArg ignoredClientsRegex} \
-          '!/^#/ && $2 ~ /^[0-9]+$/ && $3 ~ /[CG]/ && $NF !~ ignored { print $2 }' \
-          <<<"$pmon_out")"
-        if [ -n "$gpu_clients" ]; then
-          exit 1
-        fi
+        GARIMPO_IGNORED_GPU_CLIENTS=${lib.escapeShellArg ignoredClientsList} awk '
+          BEGIN {
+            n = split(ENVIRON["GARIMPO_IGNORED_GPU_CLIENTS"], items, "\n")
+            for (i = 1; i <= n; i++) {
+              if (items[i] != "") ignored[items[i]] = 1
+            }
+            cmd_col = 0
+            found = 0
+          }
+          /^#/ {
+            if ($1 == "#" && $2 == "gpu" && $NF == "command") {
+              cmd_col = NF - 1
+            } else if ($1 == "#gpu" && $NF == "command") {
+              cmd_col = NF
+            }
+            next
+          }
+          cmd_col > 0 && $2 ~ /^[0-9]+$/ && $3 ~ /[CG]/ {
+            cmd = $cmd_col
+            for (i = cmd_col + 1; i <= NF; i++) {
+              cmd = cmd " " $i
+            }
+            if (!(cmd in ignored)) {
+              found = 1
+              exit 1
+            }
+          }
+          END {
+            if (found) exit 1
+            if (cmd_col == 0) exit 2
+            exit 0
+          }
+        ' <<<"$pmon_out" || exit 1
       ''}
 
       ${lib.optionalString (gate.maxRootDiskPercent != null) ''
@@ -206,7 +238,9 @@ let
 
       ${lib.optionalString (cfg.tokenFile != null) ''
         if [ -z "''${CREDENTIALS_DIRECTORY:-}" ] \
-          || [ ! -r "$CREDENTIALS_DIRECTORY/token" ]; then
+          || [ ! -f "$CREDENTIALS_DIRECTORY/token" ] \
+          || [ ! -r "$CREDENTIALS_DIRECTORY/token" ] \
+          || [ ! -s "$CREDENTIALS_DIRECTORY/token" ]; then
           echo "garimpo-worker: missing systemd token credential" >&2
           exit 1
         fi
@@ -226,7 +260,9 @@ let
 
       ${lib.optionalString (cfg.attic.tokenFile != null) ''
         if [ -z "''${CREDENTIALS_DIRECTORY:-}" ] \
-          || [ ! -r "$CREDENTIALS_DIRECTORY/attic-token" ]; then
+          || [ ! -f "$CREDENTIALS_DIRECTORY/attic-token" ] \
+          || [ ! -r "$CREDENTIALS_DIRECTORY/attic-token" ] \
+          || [ ! -s "$CREDENTIALS_DIRECTORY/attic-token" ]; then
           echo "garimpo-worker: missing systemd attic-token credential" >&2
           exit 1
         fi
@@ -260,12 +296,16 @@ let
       pkgs.systemd
     ];
     text = ''
+      if [ "$#" -gt 1 ]; then
+        echo "usage: garimpo-worker-ctl [pause|resume|check|status]" >&2
+        exit 2
+      fi
       inhibit=${lib.escapeShellArg gate.inhibitFile}
       case "''${1:-status}" in
         pause)
           mkdir -p "$(dirname "$inhibit")"
           touch "$inhibit"
-          systemctl stop garimpo-worker.service || true
+          systemctl stop garimpo-worker.service
           echo "garimpo-worker inhibited at $inhibit"
           ;;
         resume)
@@ -310,6 +350,17 @@ let
   loadCredentials =
     lib.optional (cfg.tokenFile != null) "token:${cfg.tokenFile}"
     ++ lib.optional (cfg.attic.tokenFile != null) "attic-token:${cfg.attic.tokenFile}";
+
+  isNonRootUser = name: common.isUnixName name && name != "root";
+
+  isSandboxHiddenPath =
+    path:
+    common.isUnderDir "/home" path
+    || common.isUnderDir "/root" path
+    || common.isUnderDir "/tmp" path
+    || common.isUnderDir "/var/tmp" path;
+
+  subIdLimit = 4294967294;
 in
 {
   options.services.garimpo-worker =
@@ -505,7 +556,8 @@ in
 
           timezone = lib.mkOption {
             type = lib.types.str;
-            default = "UTC";
+            default = if config.time.timeZone != null then config.time.timeZone else "UTC";
+            defaultText = lib.literalExpression ''config.time.timeZone or "UTC"'';
             example = "America/Sao_Paulo";
             description = "IANA timezone used to evaluate the availability window.";
           };
@@ -622,6 +674,15 @@ in
             are enabled.
           '';
         };
+
+        retryCalendar = lib.mkOption {
+          type = lib.types.str;
+          default = "*:0/5";
+          description = ''
+            Systemd OnCalendar expression used to re-check ExecCondition when
+            availabilityGate.enable is true and schedule.enable is false.
+          '';
+        };
       };
 
       schedule = {
@@ -657,16 +718,26 @@ in
   config = lib.mkIf cfg.enable {
     assertions = (common.sharedAssertions cfg) ++ [
       {
-        assertion = cfg.user != "" && cfg.user != "root";
-        message = "services.garimpo-worker.user must be a non-root user.";
+        assertion = isNonRootUser cfg.user;
+        message = "services.garimpo-worker.user must be a valid non-root Unix user name.";
       }
       {
-        assertion = cfg.group != "" && cfg.group != "root";
-        message = "services.garimpo-worker.group must be a non-root group.";
+        assertion = isNonRootUser cfg.group;
+        message = "services.garimpo-worker.group must be a valid non-root Unix group name.";
       }
       {
-        assertion = common.isAbsoluteHostPath cfg.stateDir;
-        message = "services.garimpo-worker.stateDir must be an absolute path.";
+        assertion = common.isSecretPath cfg.stateDir && !isSandboxHiddenPath cfg.stateDir;
+        message = ''
+          services.garimpo-worker.stateDir must be an absolute non-root host
+          path outside /nix/store, /home, /root, /tmp, and /var/tmp.
+        '';
+      }
+      {
+        assertion = !(podman.enable && cfg.environment ? XDG_RUNTIME_DIR);
+        message = ''
+          services.garimpo-worker.environment must not override XDG_RUNTIME_DIR
+          when rootlessPodman.enable is true.
+        '';
       }
       {
         assertion = res.cpuQuota == null || common.isCpuQuota res.cpuQuota;
@@ -690,6 +761,18 @@ in
         '';
       }
       {
+        assertion =
+          res.memoryHigh == null
+          || res.memoryMax == null
+          || !common.isSystemdSize res.memoryHigh
+          || !common.isSystemdSize res.memoryMax
+          || common.systemdSizeLeq res.memoryHigh res.memoryMax;
+        message = ''
+          services.garimpo-worker.resources.memoryHigh must be less than or
+          equal to resources.memoryMax.
+        '';
+      }
+      {
         assertion = res.memorySwapMax == null || common.isSystemdSize res.memorySwapMax;
         message = ''
           services.garimpo-worker.resources.memorySwapMax must be a valid
@@ -697,17 +780,29 @@ in
         '';
       }
       {
-        assertion = !podman.enable || podman.subUidStart >= 65536;
+        assertion =
+          !podman.enable
+          || (
+            podman.subUidStart >= 65536
+            && podman.subUidCount >= 65536
+            && podman.subUidStart + podman.subUidCount <= subIdLimit
+          );
         message = ''
-          services.garimpo-worker.rootlessPodman.subUidStart must be >= 65536
-          to stay disjoint from host UIDs.
+          services.garimpo-worker.rootlessPodman subUid range must start at
+          >= 65536, have count >= 65536, and stay within 32-bit UID bounds.
         '';
       }
       {
-        assertion = !podman.enable || podman.subGidStart >= 65536;
+        assertion =
+          !podman.enable
+          || (
+            podman.subGidStart >= 65536
+            && podman.subGidCount >= 65536
+            && podman.subGidStart + podman.subGidCount <= subIdLimit
+          );
         message = ''
-          services.garimpo-worker.rootlessPodman.subGidStart must be >= 65536
-          to stay disjoint from host GIDs.
+          services.garimpo-worker.rootlessPodman subGid range must start at
+          >= 65536, have count >= 65536, and stay within 32-bit GID bounds.
         '';
       }
       {
@@ -720,23 +815,53 @@ in
       {
         assertion =
           let
-            ok = customGateExecutable == null || common.isAbsoluteHostPath customGateExecutable;
+            ok = customGateExecutable == null || common.isNonRootHostPath customGateExecutable;
           in
           !gate.enable || ok;
         message = ''
-          services.garimpo-worker.availabilityGate.command must resolve to an
-          absolute path.
+          services.garimpo-worker.availabilityGate.command must resolve to a
+          non-root absolute path.
         '';
       }
       {
         assertion =
           let
-            ok = gate.inhibitFile == null || common.isAbsoluteHostPath gate.inhibitFile;
+            path = gate.inhibitFile;
+            ok = path == null || (common.isNonRootHostPath path && !isSandboxHiddenPath path);
           in
           !gate.enable || ok;
         message = ''
-          services.garimpo-worker.availabilityGate.inhibitFile must be an
-          absolute path.
+          services.garimpo-worker.availabilityGate.inhibitFile must be a
+          non-root absolute path outside /home, /root, /tmp, and /var/tmp.
+        '';
+      }
+      {
+        assertion =
+          let
+            ok = common.isSingleLineNonEmpty gate.inhibitPattern;
+          in
+          !gate.enable || !gate.checkSystemdInhibit || ok;
+        message = ''
+          services.garimpo-worker.availabilityGate.inhibitPattern must be a
+          non-empty single-line string when checkSystemdInhibit is enabled.
+        '';
+      }
+      {
+        assertion = !gate.enable || lib.all common.isSystemdUnit gate.conflictUnits;
+        message = ''
+          services.garimpo-worker.availabilityGate.conflictUnits must contain
+          valid systemd unit names.
+        '';
+      }
+      {
+        assertion =
+          let
+            ok = common.isTimezone gate.timeWindow.timezone;
+          in
+          !gate.enable || !gate.timeWindow.enable || ok;
+        message = ''
+          services.garimpo-worker.availabilityGate.timeWindow.timezone must be
+          a valid IANA timezone name (e.g. "UTC", "America/Sao_Paulo").
         '';
       }
       {
@@ -755,13 +880,32 @@ in
       }
       {
         assertion =
+          !gate.enable
+          || lib.all (
+            p: common.isSingleLineNonEmpty p && builtins.stringLength p <= 15
+          ) gate.vetoProcesses.exact;
+        message = ''
+          services.garimpo-worker.availabilityGate.vetoProcesses.exact entries
+          must be non-empty single-line names of at most 15 characters
+          (Linux /proc/<pid>/comm limit).
+        '';
+      }
+      {
+        assertion = !gate.enable || lib.all common.isSingleLineNonEmpty gate.vetoProcesses.pattern;
+        message = ''
+          services.garimpo-worker.availabilityGate.vetoProcesses.pattern
+          entries must be non-empty single-line patterns.
+        '';
+      }
+      {
+        assertion =
           let
-            ok = common.isAbsoluteHostPath gate.nvidia.nvidiaSmiPath;
+            ok = common.isNonRootHostPath gate.nvidia.nvidiaSmiPath;
           in
           !gate.enable || !gate.nvidia.enable || ok;
         message = ''
           services.garimpo-worker.availabilityGate.nvidia.nvidiaSmiPath must be
-          an absolute path.
+          a non-root absolute path.
         '';
       }
       {
@@ -772,33 +916,66 @@ in
           !gate.enable || !gate.nvidia.enable || ok;
         message = ''
           services.garimpo-worker.availabilityGate.nvidia.ignoredClients must
-          contain plain process names matching [A-Za-z0-9._-]+.
+          contain plain process names matching [A-Za-z0-9_][A-Za-z0-9._-]*.
         '';
       }
       {
         assertion =
           !gate.enable
           || !gate.nvidia.enable
-          || (gate.nvidia.devices != [ ] && lib.all (lib.hasPrefix "/dev/") gate.nvidia.devices);
+          || (gate.nvidia.devices != [ ] && lib.all common.isDevicePath gate.nvidia.devices);
         message = ''
           services.garimpo-worker.availabilityGate.nvidia.devices must list at
-          least one /dev/* path.
+          least one valid /dev/* path.
         '';
       }
       {
-        assertion = !sched.enable || sched.onCalendar != [ ];
+        assertion = !gate.enable || sched.enable || common.isSingleLineNonEmpty gate.retryCalendar;
         message = ''
-          services.garimpo-worker.schedule.onCalendar must be non-empty when
-          schedule.enable is true.
+          services.garimpo-worker.availabilityGate.retryCalendar must be a
+          non-empty single-line systemd OnCalendar expression.
+        '';
+      }
+      {
+        assertion =
+          let
+            ok = sched.onCalendar != [ ] && lib.all common.isSingleLineNonEmpty sched.onCalendar;
+          in
+          !sched.enable || ok;
+        message = ''
+          services.garimpo-worker.schedule.onCalendar must contain at least one
+          non-empty single-line systemd OnCalendar expression.
+        '';
+      }
+      {
+        assertion =
+          let
+            ok = sched.stopAt == null || common.isSingleLineNonEmpty sched.stopAt;
+          in
+          !sched.enable || ok;
+        message = ''
+          services.garimpo-worker.schedule.stopAt must be null or a non-empty
+          single-line systemd OnCalendar expression.
+        '';
+      }
+      {
+        assertion =
+          let
+            ok = sched.runtimeMaxSec == null || common.isSingleLineNonEmpty sched.runtimeMaxSec;
+          in
+          !sched.enable || ok;
+        message = ''
+          services.garimpo-worker.schedule.runtimeMaxSec must be null or a
+          non-empty single-line systemd duration.
         '';
       }
     ];
 
-    users.groups = lib.mkIf (cfg.createUser && cfg.group != "" && cfg.group != "root") {
+    users.groups = lib.mkIf (cfg.createUser && isNonRootUser cfg.group) {
       ${cfg.group} = { };
     };
 
-    users.users = lib.mkIf (cfg.createUser && cfg.user != "" && cfg.user != "root") {
+    users.users = lib.mkIf (cfg.createUser && isNonRootUser cfg.user) {
       ${cfg.user} = {
         isSystemUser = true;
         group = cfg.group;
@@ -922,7 +1099,8 @@ in
           "AF_UNIX"
           "AF_INET"
           "AF_INET6"
-        ];
+        ]
+        ++ lib.optional podman.enable "AF_NETLINK";
         ReadWritePaths = [
           cfg.stateDir
         ]
@@ -955,11 +1133,15 @@ in
       };
     };
 
-    systemd.timers.garimpo-worker = lib.mkIf sched.enable {
-      description = "Scheduled trigger for garimpo-worker";
+    systemd.timers.garimpo-worker = lib.mkIf (sched.enable || gate.enable) {
+      description =
+        if sched.enable then
+          "Scheduled trigger for garimpo-worker"
+        else
+          "Availability-gate retry trigger for garimpo-worker";
       wantedBy = [ "timers.target" ];
       timerConfig = {
-        OnCalendar = sched.onCalendar;
+        OnCalendar = if sched.enable then sched.onCalendar else [ gate.retryCalendar ];
         Persistent = false;
         Unit = "garimpo-worker.service";
       };
@@ -978,6 +1160,7 @@ in
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnCalendar = sched.stopAt;
+        AccuracySec = "1s";
         Persistent = false;
         Unit = "garimpo-worker-stop.service";
       };
