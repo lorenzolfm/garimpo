@@ -23,6 +23,7 @@ async fn run_command(
         &[
             ("GRPC_SOCKET", "127.0.0.1:0"),
             ("REST_SOCKET", "127.0.0.1:0"),
+            crate::MCP_SOCKET,
             crate::ADMIN_SOCKET,
             crate::ADMIN_SLOTS,
             crate::ERROR_FLOOR,

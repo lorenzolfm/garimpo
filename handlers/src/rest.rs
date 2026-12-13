@@ -127,7 +127,14 @@ fn outer_layers_with_limit<S: Clone + Send + Sync + 'static>(
 }
 
 pub fn router(state: crate::state::AppState, draining: stop::Draining) -> axum::Router {
-    let routes = with_fallbacks(app_routes(draining)).layer(axum::middleware::from_fn(read_body));
+    router_from(app_routes(draining), state)
+}
+
+pub(crate) fn router_from<S: Clone + Send + Sync + 'static>(
+    routes: budgeted::BudgetedRouter<S>,
+    state: S,
+) -> axum::Router {
+    let routes = with_fallbacks(routes).layer(axum::middleware::from_fn(read_body));
     outer_layers(routes).with_state(state)
 }
 

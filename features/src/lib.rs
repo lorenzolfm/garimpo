@@ -17,6 +17,8 @@ pub mod cron;
 pub mod crons;
 pub mod forwarded;
 pub mod github;
+pub mod mcp;
+pub mod mcp_tokens;
 pub mod outbox;
 pub mod ping;
 pub mod projects;

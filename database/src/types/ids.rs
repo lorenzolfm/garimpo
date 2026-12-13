@@ -73,9 +73,19 @@ diesel_ids!(
     RunId(i64) as BigInt,
     JobId(i64) as BigInt,
     JobArtifactId(i64) as BigInt,
+    McpTokenId(i64) as BigInt,
 );
 
-positive_ids!(PairingTokenId, WorkerId, ProjectId, ProjectSecretId, RunId, JobId);
+positive_ids!(
+    PairingTokenId,
+    WorkerId,
+    ProjectId,
+    ProjectSecretId,
+    RunId,
+    JobId,
+    JobArtifactId,
+    McpTokenId
+);
 
 #[derive(
     Debug,

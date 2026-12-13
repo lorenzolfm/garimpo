@@ -14,6 +14,8 @@ pub mod cron_runs;
 pub mod crons;
 pub mod github_webhook_deliveries;
 pub mod key_checks;
+pub mod mcp_read;
+pub mod mcp_tokens;
 pub mod outbox;
 pub mod projects;
 pub mod runs;

@@ -566,6 +566,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "the keys are the database's",
         "gRPC listening",
         "REST listening",
+        "MCP listening",
         "admin gRPC listening",
         "leading",
         "draining",
