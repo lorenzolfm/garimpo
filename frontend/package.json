@@ -9,6 +9,7 @@
     "build": "npm run proto && vite build",
     "preview": "vite preview",
     "check": "npm run proto && svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+    "test": "npm run proto && svelte-kit sync && node --test tests/*.test.mjs",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },
