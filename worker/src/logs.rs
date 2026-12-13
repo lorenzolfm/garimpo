@@ -231,7 +231,48 @@ fn append_tail(tail: &mut std::collections::VecDeque<u8>, data: &[u8], limit: us
     assert!(tail.len() <= limit);
 }
 
-pub struct MaskedLogStream<'m> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildExit {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+}
+
+pub async fn record_child_output<O, E>(
+    child: &mut tokio::process::Child,
+    stdout: O,
+    stderr: E,
+    masker: &crate::secrets::SecretMasker,
+    recorder: &BoundedLogRecorder<'_>,
+    timeout: std::time::Duration,
+) -> std::io::Result<ChildExit>
+where
+    O: tokio::io::AsyncRead + Unpin,
+    E: tokio::io::AsyncRead + Unpin,
+{
+    let mut stdout_log = MaskedLogStream::new(LogStream::Stdout, masker);
+    let mut stderr_log = MaskedLogStream::new(LogStream::Stderr, masker);
+    let finished = tokio::time::timeout(timeout, async {
+        let (stdout_res, stderr_res, wait_res) = tokio::join!(
+            stdout_log.record_until_eof(stdout, recorder),
+            stderr_log.record_until_eof(stderr, recorder),
+            child.wait(),
+        );
+        stdout_res?;
+        stderr_res?;
+        wait_res
+    })
+    .await;
+    stdout_log.finish(recorder);
+    stderr_log.finish(recorder);
+    if let Ok(exited) = finished {
+        return exited.map(ChildExit::Exited);
+    }
+    drop(child.kill().await);
+    drop(child.wait().await);
+    Ok(ChildExit::TimedOut)
+}
+
+struct MaskedLogStream<'m> {
     stream: LogStream,
     masker: crate::secrets::StreamMasker<'m>,
     partial_line: Vec<u8>,
@@ -239,11 +280,11 @@ pub struct MaskedLogStream<'m> {
 
 impl<'m> MaskedLogStream<'m> {
     #[must_use]
-    pub fn new(stream: LogStream, masker: &'m crate::secrets::SecretMasker) -> Self {
+    fn new(stream: LogStream, masker: &'m crate::secrets::SecretMasker) -> Self {
         Self { stream, masker: masker.new_stream(), partial_line: Vec::new() }
     }
 
-    pub async fn record_until_eof<R>(
+    async fn record_until_eof<R>(
         &mut self,
         mut reader: R,
         recorder: &BoundedLogRecorder<'_>,
@@ -262,7 +303,7 @@ impl<'m> MaskedLogStream<'m> {
         }
     }
 
-    pub fn finish(mut self, recorder: &BoundedLogRecorder<'_>) {
+    fn finish(mut self, recorder: &BoundedLogRecorder<'_>) {
         self.partial_line.extend_from_slice(&self.masker.finish());
         recorder.push_masked(self.stream, self.partial_line);
     }
@@ -277,6 +318,7 @@ impl<'m> MaskedLogStream<'m> {
             recorder.push_masked(self.stream, std::mem::take(&mut self.partial_line));
         }
         assert!(self.partial_line.len() < PARTIAL_LINE_MAX_BYTES);
+        assert!(!self.partial_line.contains(&b'\n'));
     }
 }
 

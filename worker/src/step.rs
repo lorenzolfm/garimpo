@@ -386,34 +386,25 @@ pub(crate) async fn execute_step_with_masker(
         return Err(StepError::Io("step stderr was not piped".to_owned()));
     };
 
-    let mut stdout_log = crate::logs::MaskedLogStream::new(crate::logs::LogStream::Stdout, masker);
-    let mut stderr_log = crate::logs::MaskedLogStream::new(crate::logs::LogStream::Stderr, masker);
-    let run_future = async {
-        let (stdout_res, stderr_res, wait_res) = tokio::join!(
-            stdout_log.record_until_eof(stdout, &recorder),
-            stderr_log.record_until_eof(stderr, &recorder),
-            child.wait(),
-        );
-        stdout_res.map_err(|error| StepError::Io(error.to_string()))?;
-        stderr_res.map_err(|error| StepError::Io(error.to_string()))?;
-        wait_res.map_err(|error| StepError::Io(error.to_string()))
-    };
-
-    let finished = tokio::time::timeout(step.timeout.as_duration(), run_future).await;
-    stdout_log.finish(&recorder);
-    stderr_log.finish(&recorder);
-    let status = match finished {
-        Ok(Ok(exit_status)) => {
+    let exit = crate::logs::record_child_output(
+        &mut child,
+        stdout,
+        stderr,
+        masker,
+        &recorder,
+        step.timeout.as_duration(),
+    )
+    .await
+    .map_err(|error| StepError::Io(error.to_string()))?;
+    let status = match exit {
+        crate::logs::ChildExit::Exited(exit_status) => {
             if exit_status.success() {
                 StepStatus::Succeeded
             } else {
                 StepStatus::Failed { exit_code: exit_status.code() }
             }
         },
-        Ok(Err(error)) => return Err(error),
-        Err(_) => {
-            drop(child.kill().await);
-            drop(child.wait().await);
+        crate::logs::ChildExit::TimedOut => {
             recorder.push_system_line(
                 masker,
                 &format!("step timed out after {}s", step.timeout.as_duration().as_secs()),
