@@ -516,6 +516,7 @@ pub enum RevokeWorkerDetailedOutcome {
     NotFound,
 }
 
+#[cfg(feature = "testing")]
 pub async fn revoke_worker(
     connection: &mut crate::WriteConnection<'_>,
     worker_id: crate::types::WorkerId,

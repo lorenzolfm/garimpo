@@ -102,34 +102,13 @@ pub async fn lease_job(
     worker_id: database::types::WorkerId,
     lease_ttl: database::queries::ci_runs::LeaseTtl,
 ) -> Result<LeaseAssignmentOutcome, crate::ci_projects::SecretError> {
-    let (offline_workers, expired_leases) = pool
-        .write(async move |connection| {
-            let offline_workers = database::queries::ci_workers::mark_stale_workers_offline(
-                connection,
-                database::queries::ci_workers::WORKER_OFFLINE_AFTER_DEFAULT,
-                REAP_BATCH,
-            )
-            .await?;
-            let expired =
-                database::queries::ci_runs::expire_stale_leases_detailed(connection, REAP_BATCH)
-                    .await?;
-            for terminated in &expired.terminated {
-                if crate::github::is_github_triggered(terminated.trigger_event)
-                    || terminated.github_check_run_id.is_some()
-                {
-                    crate::github::enqueue_check_run_report(
-                        connection,
-                        terminated.job_id,
-                        crate::github::CheckRunStage::Completed,
-                    )
-                    .await?;
-                }
-            }
-            Ok((offline_workers, expired.total))
-        })
-        .await?;
-    if offline_workers > 0 || expired_leases > 0 {
-        tracing::debug!(offline_workers, expired_leases, "reaped stale workers and leases");
+    let reaped = reap_stale(pool).await?;
+    if reaped.offline_workers > 0 || reaped.expired_leases > 0 {
+        tracing::debug!(
+            offline_workers = reaped.offline_workers,
+            expired_leases = reaped.expired_leases,
+            "reaped stale workers and leases"
+        );
     }
 
     let secret_limit = std::num::NonZeroU16::new(crate::ci_projects::SECRETS_PER_PROJECT_MAX)
@@ -223,9 +202,22 @@ pub async fn reap_stale(pool: &database::Pool) -> Result<Reaped, database::Error
             REAP_BATCH,
         )
         .await?;
-        let expired_leases =
-            database::queries::ci_runs::expire_stale_leases(connection, REAP_BATCH).await?;
-        Ok(Reaped { offline_workers, expired_leases })
+        let expired =
+            database::queries::ci_runs::expire_stale_leases_detailed(connection, REAP_BATCH)
+                .await?;
+        for terminated in &expired.terminated {
+            if crate::github::is_github_triggered(terminated.trigger_event)
+                || terminated.github_check_run_id.is_some()
+            {
+                crate::github::enqueue_check_run_report(
+                    connection,
+                    terminated.job_id,
+                    crate::github::CheckRunStage::Completed,
+                )
+                .await?;
+            }
+        }
+        Ok(Reaped { offline_workers, expired_leases: expired.total })
     })
     .await
 }

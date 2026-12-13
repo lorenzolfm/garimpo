@@ -1697,6 +1697,7 @@ pub async fn release_unstarted_lease(
     }
 }
 
+#[cfg(feature = "testing")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum ExpireLeaseOutcome {
@@ -1706,11 +1707,22 @@ pub enum ExpireLeaseOutcome {
 }
 
 enum ExpireLeaseDetailed {
-    Requeued(Box<JobRecord>),
-    WorkerLost { job: Box<JobRecord>, run: Box<RunRecord>, cascaded: Vec<TerminatedJobRef> },
+    Requeued(
+        #[cfg_attr(
+            not(feature = "testing"),
+            expect(dead_code, reason = "read by expire_lease under the testing feature")
+        )]
+        Box<JobRecord>,
+    ),
+    WorkerLost {
+        job: Box<JobRecord>,
+        run: Box<RunRecord>,
+        cascaded: Vec<TerminatedJobRef>,
+    },
     NotExpiredOrStale,
 }
 
+#[cfg(feature = "testing")]
 pub async fn expire_lease(
     connection: &mut crate::WriteConnection<'_>,
     job_id: crate::types::JobId,
@@ -1814,14 +1826,6 @@ async fn expire_lease_detailed(
 pub struct ExpiredLeases {
     pub total: usize,
     pub terminated: Vec<TerminatedJobRef>,
-}
-
-pub async fn expire_stale_leases(
-    connection: &mut crate::WriteConnection<'_>,
-    batch: std::num::NonZeroU16,
-) -> Result<usize, crate::Error> {
-    let expired = expire_stale_leases_detailed(connection, batch).await?;
-    Ok(expired.total)
 }
 
 pub async fn expire_stale_leases_detailed(
