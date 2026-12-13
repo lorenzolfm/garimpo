@@ -54,6 +54,14 @@ pub mod sql_types {
     pub struct Argon2idHash;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "artifact_kind"))]
+    pub struct ArtifactKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "artifact_relative_path"))]
+    pub struct ArtifactRelativePath;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "branch_pattern"))]
     pub struct BranchPattern;
 
@@ -150,6 +158,10 @@ pub mod sql_types {
     pub struct KeyCheckBlindIndex;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "non_empty_text"))]
+    pub struct NonEmptyText;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "non_negative_bigint"))]
     pub struct NonNegativeBigint;
 
@@ -232,6 +244,10 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "sha256"))]
     pub struct Sha256;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "target_name"))]
+    pub struct TargetName;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "tautology"))]
@@ -514,6 +530,28 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::ArtifactKind;
+    use super::sql_types::ArtifactRelativePath;
+    use super::sql_types::NonNegativeBigint;
+    use super::sql_types::Sha256;
+
+    job_artifacts (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        job_id -> Int8,
+        kind -> ArtifactKind,
+        relative_path -> ArtifactRelativePath,
+        size_bytes -> NonNegativeBigint,
+        sha256 -> Sha256,
+        metadata_json -> Jsonb,
+        acknowledged_at -> Nullable<Timestamptz>,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::NonNegativeBigint;
     use super::sql_types::JobLogStream;
     use super::sql_types::JobLogChunkData;
@@ -531,6 +569,7 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
     use super::sql_types::JobName;
     use super::sql_types::JobKind;
     use super::sql_types::WorkerArch;
@@ -543,7 +582,9 @@ diesel::table! {
 
     jobs (id) {
         id -> Int8,
+        public_id -> Uuidv7,
         run_id -> Int8,
+        target_id -> Nullable<Int8>,
         name -> JobName,
         kind -> JobKind,
         depends_on -> Array<Nullable<Text>>,
@@ -558,9 +599,11 @@ diesel::table! {
         lease_expires_at -> Nullable<Timestamptz>,
         github_check_run_id -> Nullable<PositiveBigint>,
         summary_markdown -> Nullable<CiSummaryMarkdown>,
+        summary_json -> Jsonb,
         exit_code -> Nullable<Int4>,
         created_at -> Timestamptz,
         started_at -> Nullable<Timestamptz>,
+        stopping_at -> Nullable<Timestamptz>,
         finished_at -> Nullable<Timestamptz>,
         updated_at -> Timestamptz,
     }
@@ -731,25 +774,30 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
     use super::sql_types::CiSlug;
     use super::sql_types::GithubLogin;
     use super::sql_types::GithubRepoName;
     use super::sql_types::PositiveBigint;
+    use super::sql_types::NonEmptyText;
     use super::sql_types::ProjectVisibility;
     use super::sql_types::CiConfigToml;
 
     projects (id) {
         id -> Int8,
+        public_id -> Uuidv7,
         slug -> CiSlug,
         github_owner -> GithubLogin,
         github_repo -> GithubRepoName,
         github_repo_id -> PositiveBigint,
         installation_id -> PositiveBigint,
+        default_branch -> NonEmptyText,
         visibility -> ProjectVisibility,
         trusted_authors_only -> Bool,
         trusted_authors -> Array<Nullable<Text>>,
         allow_forks -> Bool,
         default_labels -> Array<Nullable<Text>>,
+        synced_config_toml -> Nullable<CiConfigToml>,
         config_override_toml -> Nullable<CiConfigToml>,
         enabled -> Bool,
         created_at -> Timestamptz,
@@ -759,6 +807,7 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
     use super::sql_types::RunTriggerEvent;
     use super::sql_types::GitRefName;
     use super::sql_types::GitCommit;
@@ -770,6 +819,7 @@ diesel::table! {
 
     runs (id) {
         id -> Int8,
+        public_id -> Uuidv7,
         project_id -> Int8,
         trigger_event -> RunTriggerEvent,
         ref_name -> GitRefName,
@@ -783,6 +833,30 @@ diesel::table! {
         created_at -> Timestamptz,
         started_at -> Nullable<Timestamptz>,
         finished_at -> Nullable<Timestamptz>,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::TargetName;
+    use super::sql_types::JobKind;
+    use super::sql_types::NonEmptyText;
+    use super::sql_types::PositiveInteger;
+
+    targets (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        project_id -> Int8,
+        name -> TargetName,
+        kind -> JobKind,
+        image -> Nullable<NonEmptyText>,
+        cpu_millicores -> PositiveInteger,
+        memory_mib -> PositiveInteger,
+        default_duration_seconds -> PositiveInteger,
+        enabled -> Bool,
+        created_at -> Timestamptz,
         updated_at -> Timestamptz,
     }
 }
@@ -842,8 +916,11 @@ diesel::joinable!(ci_runs -> ci_machines (machine_id));
 diesel::joinable!(ci_runs -> ci_projects (project_id));
 diesel::joinable!(cron_runs -> crons (key));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
+diesel::joinable!(job_artifacts -> jobs (job_id));
 diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(jobs -> runs (run_id));
+diesel::joinable!(jobs -> targets (target_id));
 diesel::joinable!(jobs -> workers (worker_id));
 diesel::joinable!(project_secrets -> projects (project_id));
 diesel::joinable!(runs -> projects (project_id));
+diesel::joinable!(targets -> projects (project_id));

@@ -57,6 +57,7 @@
             root = ./.;
             fileset = pkgs.lib.fileset.unions [
               cargoFiles
+              ./examples
               (pkgs.lib.fileset.fileFilter (file: file.name == "clippy.toml") ./.)
             ];
           };
@@ -67,6 +68,7 @@
               cargoFiles
               ./.cargo/config.toml
               ./.config/nextest.toml
+              ./examples
               ./fuzz/corpus
             ];
           };
@@ -251,6 +253,7 @@
           clippyFuzzRun = "-p fuzz --features libfuzzer --lib --bins";
 
           isolatedCrates = [
+            "artifacts"
             "blind_index"
             "garimpo-worker"
             "database"
@@ -259,6 +262,9 @@
             "handlers"
             "keytext"
             "password"
+            "project_config"
+            "runner"
+            "scheduler"
             "seal"
             "stop"
             "totp"
@@ -918,6 +924,10 @@
             inherit self nixpkgs pkgs;
           };
 
+          runnerEntrypointBundle = import ./nix/runner-entrypoint.nix {
+            inherit pkgs systems;
+          };
+
           dev = import ./nix/dev {
             inherit
               pkgs
@@ -943,6 +953,7 @@
             garimpo = ciServer;
             garimpo-worker = ciWorker;
             default = ciServer;
+            runnerEntrypoint = runnerEntrypointBundle.package;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             inherit image workerImage webImage;
@@ -963,6 +974,7 @@
                 ;
               lineWidth = lineWidthCheck;
               inherit selectExpressionsAreOneValue testOnlyQueries vulnixWhitelist;
+              runnerEntrypoint = runnerEntrypointBundle.check;
               test = tested;
               testPostgres = testPostgresCheck;
             }

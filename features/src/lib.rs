@@ -8,6 +8,7 @@ pub mod admin_sessions;
 pub mod admin_step_up;
 pub mod admin_totp;
 pub mod admins;
+pub mod batch;
 pub mod ci;
 pub mod ci_projects;
 pub mod ci_runs;
@@ -18,6 +19,8 @@ pub mod crons;
 pub mod forwarded;
 pub mod outbox;
 pub mod ping;
+pub mod projects;
+pub mod runs;
 pub mod watch;
 
 #[cfg(doctest)]

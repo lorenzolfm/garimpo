@@ -10,24 +10,30 @@ import type { Actions, PageServerLoad } from "./$types";
 
 export const load: PageServerLoad = async () => {
   const grpcTarget = getPublicGrpcTarget();
+  const data = await loadMachinesData();
+  return {
+    pageTitle: "Machines",
+    grpcTarget,
+    serverTimeMs: Date.now(),
+    ...data,
+  };
+};
+
+async function loadMachinesData() {
   try {
     const machines = await listMachines();
     return {
       backendOk: true,
-      grpcTarget,
-      serverTimeMs: Date.now(),
       machines,
     };
   } catch (error) {
     console.error("Failed to load machines:", error);
     return {
       backendOk: false,
-      grpcTarget,
-      serverTimeMs: Date.now(),
       machines: [],
     };
   }
-};
+}
 
 export const actions: Actions = {
   pair: async ({ request, cookies }) => {

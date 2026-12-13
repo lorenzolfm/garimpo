@@ -736,8 +736,10 @@ pub async fn create_run(
     }
     let now = connection.now();
     let one = crate::types::PositiveBigint::try_from(1).unwrap_or_else(|_| unreachable!());
+    let run_public_id = crate::types::Uuidv7::new(now);
     let run_row: RunRow = diesel::insert_into(crate::schema::runs::table)
         .values((
+            crate::schema::runs::public_id.eq(run_public_id),
             crate::schema::runs::project_id.eq(input.project_id),
             crate::schema::runs::trigger_event.eq(input.trigger.event()),
             crate::schema::runs::ref_name.eq(&input.ref_name),
@@ -761,11 +763,15 @@ pub async fn create_run(
         crate::types::NonNegativeSmallint::try_from(0).unwrap_or_else(|_| unreachable!());
     let zero_lease =
         crate::types::NonNegativeBigint::try_from(0).unwrap_or_else(|_| unreachable!());
+    let empty_summary = serde_json::json!({});
     let mut jobs = Vec::with_capacity(input.jobs.len());
     for job in &input.jobs {
+        let job_public_id = crate::types::Uuidv7::new(now);
         let row: JobRow = diesel::insert_into(crate::schema::jobs::table)
             .values((
+                crate::schema::jobs::public_id.eq(job_public_id),
                 crate::schema::jobs::run_id.eq(run.id),
+                crate::schema::jobs::target_id.eq(None::<crate::types::TargetId>),
                 crate::schema::jobs::name.eq(&job.name),
                 crate::schema::jobs::kind.eq(job.kind),
                 crate::schema::jobs::depends_on.eq(&job.depends_on),
@@ -780,9 +786,11 @@ pub async fn create_run(
                 crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::github_check_run_id.eq(None::<crate::types::PositiveBigint>),
                 crate::schema::jobs::summary_markdown.eq(None::<crate::types::ci::SummaryMarkdown>),
+                crate::schema::jobs::summary_json.eq(&empty_summary),
                 crate::schema::jobs::exit_code.eq(None::<i32>),
                 crate::schema::jobs::created_at.eq(now),
                 crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::finished_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::updated_at.eq(now),
             ))
@@ -1423,11 +1431,15 @@ pub async fn report_eval_jobs(
         crate::types::NonNegativeSmallint::try_from(0).unwrap_or_else(|_| unreachable!());
     let zero_lease =
         crate::types::NonNegativeBigint::try_from(0).unwrap_or_else(|_| unreachable!());
+    let empty_summary = serde_json::json!({});
     let mut inserted = Vec::with_capacity(new_jobs.len());
     for job in new_jobs {
+        let job_public_id = crate::types::Uuidv7::new(now);
         let row: JobRow = diesel::insert_into(crate::schema::jobs::table)
             .values((
+                crate::schema::jobs::public_id.eq(job_public_id),
                 crate::schema::jobs::run_id.eq(eval_row.run_id),
+                crate::schema::jobs::target_id.eq(None::<crate::types::TargetId>),
                 crate::schema::jobs::name.eq(&job.name),
                 crate::schema::jobs::kind.eq(job.kind),
                 crate::schema::jobs::depends_on.eq(&job.depends_on),
@@ -1442,9 +1454,11 @@ pub async fn report_eval_jobs(
                 crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::github_check_run_id.eq(None::<crate::types::PositiveBigint>),
                 crate::schema::jobs::summary_markdown.eq(None::<crate::types::ci::SummaryMarkdown>),
+                crate::schema::jobs::summary_json.eq(&empty_summary),
                 crate::schema::jobs::exit_code.eq(None::<i32>),
                 crate::schema::jobs::created_at.eq(now),
                 crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::finished_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::updated_at.eq(now),
             ))
@@ -1633,6 +1647,7 @@ pub async fn expire_lease(
             crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
             crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
             crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
+            crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
             crate::schema::jobs::updated_at.eq(now),
         ))
         .returning(JobRow::as_select())
@@ -1743,6 +1758,7 @@ pub(crate) async fn release_worker_leases(
                     crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
                     crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
                     crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
+                    crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
                     crate::schema::jobs::updated_at.eq(now),
                 ))
                 .execute_one(connection)
@@ -1862,6 +1878,7 @@ pub async fn rerun_job(
         crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
         crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
         crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
+        crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
         crate::schema::jobs::finished_at.eq(None::<time::OffsetDateTime>),
         crate::schema::jobs::exit_code.eq(None::<i32>),
         crate::schema::jobs::summary_markdown.eq(None::<crate::types::ci::SummaryMarkdown>),

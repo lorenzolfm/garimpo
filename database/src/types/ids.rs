@@ -73,8 +73,10 @@ diesel_ids!(
     WorkerId(i64) as BigInt,
     ProjectId(i64) as BigInt,
     ProjectSecretId(i64) as BigInt,
+    TargetId(i64) as BigInt,
     RunId(i64) as BigInt,
     JobId(i64) as BigInt,
+    JobArtifactId(i64) as BigInt,
 );
 
 positive_ids!(PairingTokenId, WorkerId, ProjectId, ProjectSecretId, RunId, JobId);

@@ -1,8 +1,13 @@
 <script lang="ts">
   import { page } from "$app/state";
+  import { formatErrorPageTitle, formatPageTitle } from "$lib/page-title";
   import "../app.css";
 
   let { data, children } = $props();
+
+  const resolvedTitle = $derived(
+    page.error ? formatErrorPageTitle(page.status) : formatPageTitle(page.data.pageTitle),
+  );
 
   const navItems = [
     { href: "/", label: "Overview" },
@@ -19,6 +24,10 @@
   }
 </script>
 
+<svelte:head>
+  <title>{resolvedTitle}</title>
+</svelte:head>
+
 <div class="min-h-screen bg-surface text-on-surface flex flex-col">
   <a
     href="#main-content"
@@ -34,7 +43,9 @@
   <header class="sticky top-0 z-30 border-b border-outline-variant bg-surface">
     <div class="mx-auto flex h-14 w-full max-w-7xl items-center justify-between px-6 lg:px-8">
       <div class="flex items-center gap-3">
-        <a href="/" class="font-mono text-sm font-bold tracking-tight text-primary">garimpo</a>
+        <a href="/" class="rounded-sm font-mono text-sm font-bold tracking-tight text-primary"
+          >garimpo</a
+        >
         <span
           class="rounded border border-outline-variant bg-surface-container-low px-2 py-0.5 font-mono text-[11px] font-medium text-on-surface-variant"
         >

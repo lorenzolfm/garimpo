@@ -1,5 +1,9 @@
 declare global {
-  namespace App {}
+  namespace App {
+    interface PageData {
+      pageTitle?: string;
+    }
+  }
 }
 
 export {};

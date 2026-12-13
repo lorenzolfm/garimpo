@@ -11,22 +11,29 @@ import type { Actions, PageServerLoad } from "./$types";
 
 export const load: PageServerLoad = async () => {
   const grpcTarget = getPublicGrpcTarget();
+  const data = await loadProjectsData();
+  return {
+    pageTitle: "Projects",
+    grpcTarget,
+    ...data,
+  };
+};
+
+async function loadProjectsData() {
   try {
     const projects = await listProjects();
     return {
       backendOk: true,
-      grpcTarget,
       projects,
     };
   } catch (error) {
     console.error("Failed to load projects:", error);
     return {
       backendOk: false,
-      grpcTarget,
       projects: [],
     };
   }
-};
+}
 
 export const actions: Actions = {
   registerProject: async ({ request, cookies }) => {

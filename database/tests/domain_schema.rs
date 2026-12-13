@@ -1,0 +1,345 @@
+async fn connect()
+-> Result<(database::testing::TestDatabase, tokio_postgres::Client), tokio_postgres::Error> {
+    let test_database = database::testing::test_database().await;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    Ok((test_database, client))
+}
+
+async fn seed_project_and_worker(
+    client: &tokio_postgres::Client,
+) -> Result<(i64, i64, i64, i64), tokio_postgres::Error> {
+    let project_id: i64 = client
+        .query_one(
+            "INSERT INTO projects (
+               public_id, slug, github_owner, github_repo, github_repo_id, installation_id,
+               default_branch, visibility, trusted_authors_only, trusted_authors, allow_forks,
+               default_labels, synced_config_toml, config_override_toml, enabled,
+               created_at, updated_at
+             ) VALUES (
+               uuidv7(), 'elo', 'lorenzolfm', 'elo', 1001, 2001,
+               'main', 'private', true, ARRAY['lorenzolfm'], false,
+               ARRAY['homelab'], NULL, NULL, true,
+               now(), now()
+             ) RETURNING id",
+            &[],
+        )
+        .await?
+        .get(0);
+
+    let fuzz_target_id: i64 = client
+        .query_one(
+            "INSERT INTO targets (
+               public_id, project_id, name, kind, image, cpu_millicores, memory_mib,
+               default_duration_seconds, enabled, created_at, updated_at
+             ) VALUES (
+               uuidv7(), $1, 'cbor_reader', 'fuzz', 'ghcr.io/lorenzolfm/elo-fuzz:main', 2000, 2048,
+               3600, true, now(), now()
+             ) RETURNING id",
+            &[&project_id],
+        )
+        .await?
+        .get(0);
+
+    let mutation_target_id: i64 = client
+        .query_one(
+            "INSERT INTO targets (
+               public_id, project_id, name, kind, image, cpu_millicores, memory_mib,
+               default_duration_seconds, enabled, created_at, updated_at
+             ) VALUES (
+               uuidv7(), $1, 'mutants_core', 'mutation', NULL, 4000, 4096,
+               7200, true, now(), now()
+             ) RETURNING id",
+            &[&project_id],
+        )
+        .await?
+        .get(0);
+
+    let token_id: i64 = client
+        .query_one(
+            "INSERT INTO pairing_tokens (
+               token_sha256, labels, created_at, expires_at, consumed_at
+             ) VALUES (
+               decode(repeat('aa', 32), 'hex'), ARRAY['homelab'],
+               now(), now() + INTERVAL '1 hour', now()
+             ) RETURNING id",
+            &[],
+        )
+        .await?
+        .get(0);
+
+    let worker_id: i64 = client
+        .query_one(
+            "INSERT INTO workers (
+               name, paired_from_token_id, token_sha256, status, os, arch,
+               cpu_cores, memory_mib, disk_free_mib, cap_nix, cap_nix_eval_jobs,
+               cap_podman, cap_docker, cap_attic, labels, max_concurrency, paused,
+               accepting_work, created_at, last_heartbeat_at, revoked_at
+             ) VALUES (
+               'homelab-2', $1, decode(repeat('bb', 32), 'hex'), 'online', 'linux', 'x86_64',
+               8, 16384, 100000, true, true,
+               true, false, true, ARRAY['homelab'], 2, false,
+               true, now(), now(), NULL
+             ) RETURNING id",
+            &[&token_id],
+        )
+        .await?
+        .get(0);
+
+    Ok((project_id, fuzz_target_id, mutation_target_id, worker_id))
+}
+
+#[tokio::test]
+async fn extended_batch_job_states_and_kind_invariants_are_enforced_in_postgres() {
+    let (_db, client) = connect().await.unwrap();
+    let (project_id, fuzz_target_id, mutation_target_id, worker_id) =
+        seed_project_and_worker(&client).await.unwrap();
+
+    let run_id: i64 = client
+        .query_one(
+            "INSERT INTO runs (
+               public_id, project_id, trigger_event, ref_name, head_sha, base_sha,
+               pr_number, actor, state, cancel_reason, version,
+               created_at, started_at, finished_at, updated_at
+             ) VALUES (
+               uuidv7(), $1, 'schedule', 'refs/heads/main', repeat('a', 40), NULL,
+               NULL, 'lorenzolfm', 'running', NULL, 1,
+               now(), now(), NULL, now()
+             ) RETURNING id",
+            &[&project_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let fuzz_job_id: i64 = client
+        .query_one(
+            "INSERT INTO jobs (
+               public_id, run_id, target_id, name, kind, depends_on, required_arch,
+               required_labels, spec_json, state, attempt, max_attempts, worker_id,
+               lease_id, lease_expires_at, github_check_run_id, summary_markdown,
+               summary_json, exit_code, created_at, started_at, stopping_at,
+               finished_at, updated_at
+             ) VALUES (
+               uuidv7(), $1, $2, 'fuzz:cbor_reader', 'fuzz', ARRAY[]::text[], 'x86_64',
+               ARRAY['homelab'], '{}'::jsonb, 'queued', 0, 3, NULL,
+               0, NULL, NULL, NULL,
+               '{}'::jsonb, NULL, now(), NULL, NULL,
+               NULL, now()
+             ) RETURNING id",
+            &[&run_id, &fuzz_target_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    client
+        .execute(
+            "UPDATE jobs
+                SET state = 'leased', worker_id = $2, lease_id = 1, attempt = 1,
+                    lease_expires_at = now() + INTERVAL '5 minutes', updated_at = now()
+              WHERE id = $1",
+            &[&fuzz_job_id, &worker_id],
+        )
+        .await
+        .unwrap();
+
+    client
+        .execute(
+            "UPDATE jobs
+                SET state = 'running', started_at = now(), updated_at = now()
+              WHERE id = $1",
+            &[&fuzz_job_id],
+        )
+        .await
+        .unwrap();
+
+    client
+        .execute(
+            "UPDATE jobs
+                SET state = 'stopping', stopping_at = now(),
+                    lease_expires_at = now() + INTERVAL '10 minutes', updated_at = now()
+              WHERE id = $1",
+            &[&fuzz_job_id],
+        )
+        .await
+        .unwrap();
+
+    let wrong_incomplete = client
+        .execute(
+            "UPDATE jobs
+                SET state = 'incomplete', lease_expires_at = NULL,
+                    finished_at = now(), updated_at = now()
+              WHERE id = $1",
+            &[&fuzz_job_id],
+        )
+        .await;
+    assert!(wrong_incomplete.is_err(), "fuzz job must not transition to incomplete");
+
+    client
+        .execute(
+            "UPDATE jobs
+                SET state = 'crashed', lease_expires_at = NULL,
+                    finished_at = now(), updated_at = now()
+              WHERE id = $1",
+            &[&fuzz_job_id],
+        )
+        .await
+        .unwrap();
+
+    let mutation_job_id: i64 = client
+        .query_one(
+            "INSERT INTO jobs (
+               public_id, run_id, target_id, name, kind, depends_on, required_arch,
+               required_labels, spec_json, state, attempt, max_attempts, worker_id,
+               lease_id, lease_expires_at, github_check_run_id, summary_markdown,
+               summary_json, exit_code, created_at, started_at, stopping_at,
+               finished_at, updated_at
+             ) VALUES (
+               uuidv7(), $1, $2, 'mutants:core', 'mutation', ARRAY[]::text[], 'x86_64',
+               ARRAY['homelab'], '{}'::jsonb, 'queued', 0, 3, NULL,
+               0, NULL, NULL, NULL,
+               '{}'::jsonb, NULL, now(), NULL, NULL,
+               NULL, now()
+             ) RETURNING id",
+            &[&run_id, &mutation_target_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    client
+        .execute(
+            "UPDATE jobs
+                SET state = 'leased', worker_id = $2, lease_id = 1, attempt = 1,
+                    lease_expires_at = now() + INTERVAL '5 minutes', updated_at = now()
+              WHERE id = $1",
+            &[&mutation_job_id, &worker_id],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "UPDATE jobs
+                SET state = 'running', started_at = now(), updated_at = now()
+              WHERE id = $1",
+            &[&mutation_job_id],
+        )
+        .await
+        .unwrap();
+
+    let wrong_crashed = client
+        .execute(
+            "UPDATE jobs
+                SET state = 'crashed', lease_expires_at = NULL,
+                    finished_at = now(), updated_at = now()
+              WHERE id = $1",
+            &[&mutation_job_id],
+        )
+        .await;
+    assert!(wrong_crashed.is_err(), "mutation job must not transition to crashed");
+
+    client
+        .execute(
+            "UPDATE jobs
+                SET state = 'incomplete', lease_expires_at = NULL,
+                    finished_at = now(), updated_at = now()
+              WHERE id = $1",
+            &[&mutation_job_id],
+        )
+        .await
+        .unwrap();
+
+    let preempted_job_id: i64 = client
+        .query_one(
+            "INSERT INTO jobs (
+               public_id, run_id, target_id, name, kind, depends_on, required_arch,
+               required_labels, spec_json, state, attempt, max_attempts, worker_id,
+               lease_id, lease_expires_at, github_check_run_id, summary_markdown,
+               summary_json, exit_code, created_at, started_at, stopping_at,
+               finished_at, updated_at
+             ) VALUES (
+               uuidv7(), $1, $2, 'fuzz:preempted', 'fuzz', ARRAY[]::text[], 'x86_64',
+               ARRAY['homelab'], '{}'::jsonb, 'queued', 0, 2, NULL,
+               0, NULL, NULL, NULL,
+               '{}'::jsonb, NULL, now(), NULL, NULL,
+               NULL, now()
+             ) RETURNING id",
+            &[&run_id, &fuzz_target_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    client
+        .execute(
+            "UPDATE jobs
+                SET state = 'leased', worker_id = $2, lease_id = 1, attempt = 1,
+                    lease_expires_at = now() + INTERVAL '5 minutes', updated_at = now()
+              WHERE id = $1",
+            &[&preempted_job_id, &worker_id],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "UPDATE jobs
+                SET state = 'preempted', lease_expires_at = NULL,
+                    finished_at = now(), updated_at = now()
+              WHERE id = $1",
+            &[&preempted_job_id],
+        )
+        .await
+        .unwrap();
+
+    let mismatched_target = client
+        .execute(
+            "INSERT INTO jobs (
+               public_id, run_id, target_id, name, kind, depends_on, required_arch,
+               required_labels, spec_json, state, attempt, max_attempts, worker_id,
+               lease_id, lease_expires_at, github_check_run_id, summary_markdown,
+               summary_json, exit_code, created_at, started_at, stopping_at,
+               finished_at, updated_at
+             ) VALUES (
+               uuidv7(), $1, $2, 'bad:kind', 'fuzz', ARRAY[]::text[], 'x86_64',
+               ARRAY[]::text[], '{}'::jsonb, 'queued', 0, 1, NULL,
+               0, NULL, NULL, NULL,
+               '{}'::jsonb, NULL, now(), NULL, NULL,
+               NULL, now()
+             )",
+            &[&run_id, &mutation_target_id],
+        )
+        .await;
+    assert!(mismatched_target.is_err(), "job target kind must match job kind");
+
+    let non_crash_ack = client
+        .execute(
+            "INSERT INTO job_artifacts (
+               public_id, job_id, kind, relative_path, size_bytes, sha256,
+               metadata_json, acknowledged_at, created_at
+             ) VALUES (
+               uuidv7(), $1, 'mutation_report', 'projects/elo/reports/run-1.json', 128,
+               decode(repeat('cc', 32), 'hex'), '{}'::jsonb, now(), now()
+             )",
+            &[&mutation_job_id],
+        )
+        .await;
+    assert!(non_crash_ack.is_err(), "only crash artifacts may be acknowledged");
+
+    let crash_artifact_id: i64 = client
+        .query_one(
+            "INSERT INTO job_artifacts (
+               public_id, job_id, kind, relative_path, size_bytes, sha256,
+               metadata_json, acknowledged_at, created_at
+             ) VALUES (
+               uuidv7(), $1, 'crash', 'projects/elo/crashes/cbor-deadbeef-panic-aa', 64,
+               decode(repeat('dd', 32), 'hex'), '{}'::jsonb, NULL, now()
+             ) RETURNING id",
+            &[&fuzz_job_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(crash_artifact_id > 0);
+}

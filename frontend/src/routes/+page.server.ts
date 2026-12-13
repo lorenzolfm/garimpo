@@ -15,18 +15,25 @@ import type { Actions, PageServerLoad } from "./$types";
 
 export const load: PageServerLoad = async () => {
   const grpcTarget = getPublicGrpcTarget();
+  const data = await loadOverviewData();
+  return {
+    pageTitle: "Overview",
+    grpcTarget,
+    ...data,
+  };
+};
+
+async function loadOverviewData() {
   try {
     const [message, overview] = await Promise.all([ping(), getOverview()]);
     return {
       backend: { ok: true as const, message },
-      grpcTarget,
       overview,
     };
   } catch (error) {
     console.error("gRPC overview load failed:", error);
     return {
       backend: { ok: false as const },
-      grpcTarget,
       overview: {
         serverTimeMs: Date.now(),
         machines: [],
@@ -35,7 +42,7 @@ export const load: PageServerLoad = async () => {
       },
     };
   }
-};
+}
 
 export const actions: Actions = {
   signIn: async ({ request, cookies }) => {

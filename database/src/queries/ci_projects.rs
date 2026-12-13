@@ -155,21 +155,27 @@ pub async fn upsert_project(
         return Ok(UpsertProjectOutcome::RepoConflict);
     }
     let now = connection.now();
+    let public_id = crate::types::Uuidv7::new(now);
+    let default_branch =
+        crate::types::NonEmptyText::try_from("main".to_owned()).unwrap_or_else(|_| unreachable!());
     let trusted_authors_only = input.trust_policy.trusted_authors_only();
     let trusted_authors = input.trust_policy.stored_authors();
     let allow_forks = input.trust_policy.allow_forks();
     let row: ProjectRow = diesel::insert_into(crate::schema::projects::table)
         .values((
+            crate::schema::projects::public_id.eq(public_id),
             crate::schema::projects::slug.eq(&input.slug),
             crate::schema::projects::github_owner.eq(&input.github_owner),
             crate::schema::projects::github_repo.eq(&input.github_repo),
             crate::schema::projects::github_repo_id.eq(input.github_repo_id),
             crate::schema::projects::installation_id.eq(input.installation_id),
+            crate::schema::projects::default_branch.eq(&default_branch),
             crate::schema::projects::visibility.eq(input.visibility),
             crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
             crate::schema::projects::trusted_authors.eq(&trusted_authors),
             crate::schema::projects::allow_forks.eq(allow_forks),
             crate::schema::projects::default_labels.eq(&input.default_labels),
+            crate::schema::projects::synced_config_toml.eq(None::<crate::types::ci::ConfigToml>),
             crate::schema::projects::config_override_toml.eq(input.config_override_toml.as_ref()),
             crate::schema::projects::enabled.eq(input.enabled),
             crate::schema::projects::created_at.eq(now),

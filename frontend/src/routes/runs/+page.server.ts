@@ -13,7 +13,17 @@ export const load: PageServerLoad = async ({ url }) => {
   const grpcTarget = getPublicGrpcTarget();
   const statusFilter = url.searchParams.get("status")?.trim() || undefined;
   const projectFilter = url.searchParams.get("projectId")?.trim() || undefined;
+  const data = await loadRunsData(statusFilter, projectFilter);
+  return {
+    pageTitle: "Runs",
+    grpcTarget,
+    serverTimeMs: Date.now(),
+    statusFilter: statusFilter ?? "all",
+    ...data,
+  };
+};
 
+async function loadRunsData(statusFilter: string | undefined, projectFilter: string | undefined) {
   try {
     const [runs, projects] = await Promise.all([
       listRuns({ status: statusFilter, projectId: projectFilter }),
@@ -21,9 +31,6 @@ export const load: PageServerLoad = async ({ url }) => {
     ]);
     return {
       backendOk: true,
-      grpcTarget,
-      serverTimeMs: Date.now(),
-      statusFilter: statusFilter ?? "all",
       runs,
       projects,
     };
@@ -31,14 +38,11 @@ export const load: PageServerLoad = async ({ url }) => {
     console.error("Failed to load runs:", error);
     return {
       backendOk: false,
-      grpcTarget,
-      serverTimeMs: Date.now(),
-      statusFilter: statusFilter ?? "all",
       runs: [],
       projects: [],
     };
   }
-};
+}
 
 export const actions: Actions = {
   dispatchRun: async ({ request, cookies }) => {
