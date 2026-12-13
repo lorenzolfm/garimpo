@@ -1,14 +1,10 @@
-export const APP_TITLE = "CI & Fleet Control Plane";
+export const APP_TITLE = "garimpo";
 
-export function formatPageTitle(pageTitle?: string | null): string {
-  const trimmed = pageTitle?.trim();
-  if (!trimmed || trimmed === APP_TITLE) {
-    return APP_TITLE;
-  }
-  return `${trimmed} | ${APP_TITLE}`;
+export function formatPageTitle(pageTitle: string | undefined): string {
+  const topic = pageTitle?.trim();
+  return topic ? `${topic} | ${APP_TITLE}` : APP_TITLE;
 }
 
-export function formatErrorPageTitle(status?: number | null): string {
-  const label = typeof status === "number" && status > 0 ? `Error ${status}` : "Error";
-  return formatPageTitle(label);
+export function formatErrorPageTitle(status: number): string {
+  return formatPageTitle(`Error ${status}`);
 }
