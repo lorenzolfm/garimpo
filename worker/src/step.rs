@@ -1,6 +1,11 @@
+const CONTAINER_PIDS_LIMIT: &str = "2048";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepError {
     MissingSecret { step: String, secret: String },
+    SecretNotAllowedForPullRequest { step: String, secret: String },
+    SecretMasker(crate::secrets::SecretMaskerError),
+    InvalidWorkspacePath(String),
     Io(String),
 }
 
@@ -10,12 +15,26 @@ impl std::fmt::Display for StepError {
             Self::MissingSecret { step, secret } => {
                 write!(f, "step {step:?} requires unavailable secret {secret:?}")
             },
+            Self::SecretNotAllowedForPullRequest { step, secret } => {
+                write!(f, "step {step:?} cannot access secret {secret:?} on pull_request events")
+            },
+            Self::SecretMasker(error) => std::fmt::Display::fmt(error, f),
+            Self::InvalidWorkspacePath(path) => {
+                write!(f, "workspace path {path:?} cannot be safely mounted into container")
+            },
             Self::Io(message) => write!(f, "step execution I/O error: {message}"),
         }
     }
 }
 
-impl std::error::Error for StepError {}
+impl std::error::Error for StepError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::SecretMasker(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepSkipReason {
@@ -159,14 +178,15 @@ pub fn build_step_invocation(
                     }
                     args.push(shell.as_str().to_owned());
                 },
-                crate::config::NixShellEnvironment::Packages(packages) => {
+                crate::config::NixShellEnvironment::Packages { first, rest } => {
                     args.push("shell".to_owned());
                     if offline {
                         args.push("--option".to_owned());
                         args.push("substitute".to_owned());
                         args.push("false".to_owned());
                     }
-                    for package in packages {
+                    args.push(first.as_str().to_owned());
+                    for package in rest {
                         args.push(package.as_str().to_owned());
                     }
                 },
@@ -199,6 +219,9 @@ pub fn build_step_invocation(
                 "run".to_owned(),
                 "--rm".to_owned(),
                 "--init".to_owned(),
+                "--cap-drop=ALL".to_owned(),
+                "--security-opt=no-new-privileges:true".to_owned(),
+                format!("--pids-limit={CONTAINER_PIDS_LIMIT}"),
                 "--workdir".to_owned(),
                 "/workspace".to_owned(),
                 "--volume".to_owned(),
@@ -228,14 +251,11 @@ fn expand_command_spec(
     shell_binary: &str,
 ) -> (String, Vec<String>) {
     match command {
-        crate::config::CommandSpec::Shell(script) => {
-            (shell_binary.to_owned(), vec!["-eu".to_owned(), "-c".to_owned(), script.clone()])
-        },
-        crate::config::CommandSpec::Argv(items) => {
-            let program = items.first().cloned().unwrap_or_default();
-            let args = items.get(1..).map_or_else(Vec::new, <[String]>::to_vec);
-            (program, args)
-        },
+        crate::config::CommandSpec::Shell(script) => (
+            shell_binary.to_owned(),
+            vec!["-eu".to_owned(), "-c".to_owned(), "--".to_owned(), script.clone()],
+        ),
+        crate::config::CommandSpec::Argv { program, args } => (program.clone(), args.clone()),
     }
 }
 
@@ -271,27 +291,30 @@ pub async fn execute_step(
     secret_store: &crate::secrets::SecretStore,
     log_sink: &dyn crate::logs::LogSink,
 ) -> Result<StepOutcome, StepError> {
+    let masker = crate::secrets::SecretMasker::from_secrets(secret_store.all_values())
+        .map_err(StepError::SecretMasker)?;
+    execute_step_with_masker(repo_dir, step, context, config, secret_store, &masker, log_sink).await
+}
+
+pub(crate) async fn execute_step_with_masker(
+    repo_dir: &std::path::Path,
+    step: &crate::config::StepConfig,
+    context: &crate::config::RunContext,
+    config: &StepExecutorConfig,
+    secret_store: &crate::secrets::SecretStore,
+    masker: &crate::secrets::SecretMasker,
+    log_sink: &dyn crate::logs::LogSink,
+) -> Result<StepOutcome, StepError> {
     if let Some(reason) = check_step_eligibility(step, context, config) {
-        let empty_logs = crate::logs::LogSummary {
-            chunks_emitted: 0,
-            total_bytes: 0,
-            truncated: false,
-            tail_text: String::new(),
-        };
-        let status = StepStatus::Skipped(reason);
-        let summary_markdown = format_step_check_run_summary(
-            step.name.as_str(),
-            &status,
-            std::time::Duration::ZERO,
-            &empty_logs,
-            &crate::secrets::SecretMasker::empty(),
-        );
-        return Ok(StepOutcome {
-            name: step.name.as_str().to_owned(),
-            status,
-            duration: std::time::Duration::ZERO,
-            log_summary: empty_logs,
-            summary_markdown,
+        return Ok(skipped_outcome(step.name.as_str(), reason));
+    }
+
+    if context.event == crate::config::TriggerEvent::PullRequest
+        && let Some(secret_name) = step.secrets.first()
+    {
+        return Err(StepError::SecretNotAllowedForPullRequest {
+            step: step.name.as_str().to_owned(),
+            secret: secret_name.as_str().to_owned(),
         });
     }
 
@@ -306,38 +329,40 @@ pub async fn execute_step(
         resolved_secrets.push((secret_name.clone(), value));
     }
 
-    let masker = crate::secrets::SecretMasker::from_secrets(secret_store.all_values());
+    if matches!(step.sandbox, crate::config::SandboxMode::Container(_)) {
+        let rendered = repo_dir.display().to_string();
+        if rendered.contains(':') || rendered.contains('\0') {
+            return Err(StepError::InvalidWorkspacePath(rendered));
+        }
+    }
 
     let home_dir = crate::nix::TempDirGuard::create("garimpo-step-home")
         .map_err(|error| StepError::Io(error.to_string()))?;
     let tmp_dir = crate::nix::TempDirGuard::create("garimpo-step-tmp")
         .map_err(|error| StepError::Io(error.to_string()))?;
 
-    let mut env_with_sandbox = step.env.clone();
-    if matches!(step.sandbox, crate::config::SandboxMode::ReadOnly)
-        && let Ok(key) = crate::config::EnvKey::parse("GARIMPO_SANDBOX")
-    {
-        env_with_sandbox.insert(key, "read_only".to_owned());
-    }
-
-    let forwarded_env_keys: Vec<String> = env_with_sandbox
+    let forwarded_env_keys: Vec<String> = step
+        .env
         .keys()
         .map(|k| k.as_str().to_owned())
         .chain(resolved_secrets.iter().map(|(name, _)| name.as_str().to_owned()))
         .collect();
 
     let invocation = build_step_invocation(step, repo_dir, config, &forwarded_env_keys);
-    let scrubbed = crate::secrets::ScrubbedEnv::build(
+    let mut scrubbed = crate::secrets::ScrubbedEnv::build(
         &config.runtime_env,
         home_dir.path(),
         tmp_dir.path(),
-        &env_with_sandbox,
+        &step.env,
         &resolved_secrets,
         invocation.include_nix_vars,
     );
+    if matches!(step.sandbox, crate::config::SandboxMode::ReadOnly) {
+        scrubbed.set_worker_var("GARIMPO_SANDBOX", "read_only".to_owned());
+    }
 
     let recorder = crate::logs::BoundedLogRecorder::new(log_sink, config.log_budget);
-    recorder.push_system_line(&masker, &format!("running step {}", step.name));
+    recorder.push_system_line(masker, &format!("running step {}", step.name));
 
     let mut command = tokio::process::Command::new(&invocation.program);
     command
@@ -366,13 +391,13 @@ pub async fn execute_step(
             crate::logs::pump_masked_reader(
                 stdout,
                 crate::logs::LogStream::Stdout,
-                &masker,
+                masker,
                 &recorder,
             ),
             crate::logs::pump_masked_reader(
                 stderr,
                 crate::logs::LogStream::Stderr,
-                &masker,
+                masker,
                 &recorder,
             ),
             child.wait(),
@@ -395,7 +420,7 @@ pub async fn execute_step(
             drop(child.kill().await);
             drop(child.wait().await);
             recorder.push_system_line(
-                &masker,
+                masker,
                 &format!("step timed out after {}s", step.timeout.as_duration().as_secs()),
             );
             StepStatus::TimedOut
@@ -405,7 +430,7 @@ pub async fn execute_step(
     let duration = started.elapsed();
     let log_summary = recorder.finish();
     let summary_markdown =
-        format_step_check_run_summary(step.name.as_str(), &status, duration, &log_summary, &masker);
+        format_step_check_run_summary(step.name.as_str(), &status, duration, &log_summary, masker);
 
     Ok(StepOutcome {
         name: step.name.as_str().to_owned(),
@@ -460,12 +485,16 @@ fn format_step_check_run_summary(
         duration.as_secs_f64(),
     );
     if !status.is_success() && !status.is_skipped() && !logs.tail_text.trim().is_empty() {
-        raw.push_str("\n#### Failure Logs\n\n```text\n");
+        let fence = crate::secrets::markdown_fence_for(&logs.tail_text);
+        raw.push_str("\n#### Failure Logs\n\n");
+        raw.push_str(&fence);
+        raw.push_str("text\n");
         raw.push_str(&logs.tail_text);
         if !raw.ends_with('\n') {
             raw.push('\n');
         }
-        raw.push_str("```\n");
+        raw.push_str(&fence);
+        raw.push('\n');
     }
     crate::secrets::sanitize_check_run_summary(&raw, masker, crate::secrets::CHECK_RUN_MAX_BYTES)
 }
@@ -526,6 +555,7 @@ read_only_workspace = true
                 "/bin/sh",
                 "-eu",
                 "-c",
+                "--",
                 "skopeo copy docker-archive:result docker://ghcr.io/lorenzolfm/app:latest",
             ]
         );
@@ -537,6 +567,9 @@ read_only_workspace = true
             &["FOO".to_owned(), "API_KEY".to_owned()],
         );
         assert_eq!(container.program, "podman");
+        assert!(container.args.contains(&"--cap-drop=ALL".to_owned()));
+        assert!(container.args.contains(&"--security-opt=no-new-privileges:true".to_owned()));
+        assert!(container.args.contains(&"--pids-limit=2048".to_owned()));
         assert!(container.args.contains(&"--network=none".to_owned()));
         assert!(container.args.contains(&"/work/repo:/workspace:ro".to_owned()));
         assert!(container.args.contains(&"API_KEY".to_owned()));
@@ -655,5 +688,43 @@ command = "sleep 30"
         .unwrap();
 
         assert_eq!(outcome.status, crate::step::StepStatus::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn blocks_secrets_on_pull_requests_even_if_store_is_populated() {
+        let toml = r#"
+[[steps]]
+name = "publish"
+secrets = ["GHCR_TOKEN"]
+command = "true"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let exec_cfg = crate::step::StepExecutorConfig::new(
+            crate::NixSystem::X86_64Linux,
+            crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+        );
+        let mut store = crate::secrets::SecretStore::new();
+        store.insert(
+            crate::config::SecretName::parse("GHCR_TOKEN").unwrap(),
+            crate::secrets::SecretValue::new("ghp_should_never_leak_to_pr"),
+        );
+        let sink = crate::logs::MemoryLogSink::new();
+
+        let err = crate::step::execute_step(
+            &std::env::temp_dir(),
+            &config.steps[0],
+            &crate::config::RunContext::pull_request("refs/heads/main"),
+            &exec_cfg,
+            &store,
+            &sink,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(
+            err,
+            crate::step::StepError::SecretNotAllowedForPullRequest { ref step, ref secret }
+                if step == "publish" && secret == "GHCR_TOKEN"
+        ));
     }
 }

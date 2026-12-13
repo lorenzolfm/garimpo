@@ -4,6 +4,10 @@ pub const DEFAULT_LOG_BYTE_CAP: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_TAIL_BUFFER_BYTES: usize = 64 * 1024;
 const READ_CHUNK_SIZE: usize = 8 * 1024;
 
+const _: () = assert!(DEFAULT_LOG_BYTE_CAP > 0);
+const _: () = assert!(DEFAULT_TAIL_BUFFER_BYTES > 0);
+const _: () = assert!(READ_CHUNK_SIZE > 0);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogStream {
@@ -146,39 +150,35 @@ impl<'a> BoundedLogRecorder<'a> {
         if data.is_empty() {
             return;
         }
-        let chunk_to_emit = {
-            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if self.budget.tail_bytes() > 0 {
-                append_tail(&mut state.tail, &data, self.budget.tail_bytes());
-            }
-
-            let remaining = self.budget.max_bytes().saturating_sub(state.total_bytes);
-            if remaining == 0 {
-                state.truncated = true;
-                None
-            } else {
-                let data_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
-                let (slice, did_truncate) = if data_len > remaining {
-                    let take = usize::try_from(remaining).unwrap_or(data.len());
-                    (data[..take].to_vec(), true)
-                } else {
-                    (data, false)
-                };
-                if did_truncate {
-                    state.truncated = true;
-                }
-                let seq = state.next_seq;
-                let byte_offset = state.total_bytes;
-                let slice_len = u64::try_from(slice.len()).unwrap_or(u64::MAX);
-                state.next_seq = state.next_seq.saturating_add(1);
-                state.total_bytes = state.total_bytes.saturating_add(slice_len);
-                Some(LogChunk { stream, seq, byte_offset, data: slice })
-            }
-        };
-
-        if let Some(chunk) = chunk_to_emit {
-            self.sink.emit(chunk);
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.budget.tail_bytes() > 0 {
+            append_tail(&mut state.tail, &data, self.budget.tail_bytes());
         }
+
+        let remaining = self.budget.max_bytes().saturating_sub(state.total_bytes);
+        if remaining == 0 {
+            state.truncated = true;
+            return;
+        }
+
+        let data_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        let (slice, did_truncate) = if data_len > remaining {
+            let take = usize::try_from(remaining).unwrap_or(data.len());
+            (data[..take].to_vec(), true)
+        } else {
+            (data, false)
+        };
+        if did_truncate {
+            state.truncated = true;
+        }
+        let seq = state.next_seq;
+        let byte_offset = state.total_bytes;
+        let slice_len = u64::try_from(slice.len()).unwrap_or(u64::MAX);
+        state.next_seq = state.next_seq.saturating_add(1);
+        state.total_bytes = state.total_bytes.saturating_add(slice_len);
+        assert!(state.total_bytes <= self.budget.max_bytes());
+
+        self.sink.emit(LogChunk { stream, seq, byte_offset, data: slice });
     }
 
     pub fn push_system_line(&self, masker: &crate::secrets::SecretMasker, line: &str) {
@@ -216,6 +216,7 @@ fn append_tail(tail: &mut std::collections::VecDeque<u8>, data: &[u8], limit: us
         drop(tail.drain(..overflow));
     }
     tail.extend(data);
+    assert!(tail.len() <= limit);
 }
 
 pub async fn pump_masked_reader<R>(
@@ -251,7 +252,7 @@ mod tests {
     #[tokio::test]
     async fn enforces_hard_byte_cap_while_masking_and_keeping_tail() {
         let secret = crate::secrets::SecretValue::new("top_secret_value_12345");
-        let masker = crate::secrets::SecretMasker::from_secrets([&secret]);
+        let masker = crate::secrets::SecretMasker::from_secrets([&secret]).unwrap();
         let sink = crate::logs::MemoryLogSink::new();
         let recorder =
             crate::logs::BoundedLogRecorder::new(&sink, crate::logs::LogBudget::new(32, 24));

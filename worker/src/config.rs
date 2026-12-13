@@ -8,20 +8,53 @@ pub const MAX_IDENTIFIER_LEN: usize = 128;
 pub const MAX_LABEL_LEN: usize = 64;
 pub const MAX_ATTR_LEN: usize = 256;
 
-const RESERVED_ENV_KEYS: [&str; 6] = [
+const _: () = assert!(MAX_CONFIG_BYTES > 0);
+const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS > 0);
+const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS <= MAX_STEP_TIMEOUT_SECS);
+const _: () = assert!(MAX_STEPS > 0);
+const _: () = assert!(MAX_IDENTIFIER_LEN > 0);
+const _: () = assert!(MAX_LABEL_LEN > 0);
+const _: () = assert!(MAX_ATTR_LEN > 0);
+
+const RESERVED_ENV_KEYS: [&str; 24] = [
     "GARIMPO_WORKER_TOKEN",
     "GARIMPO_PAIRING_TOKEN",
+    "GARIMPO_SANDBOX",
     "ACTIONS_RUNNER_INPUT_JITCONFIG",
+    "PATH",
+    "HOME",
+    "TMPDIR",
     "NIX_REMOTE",
+    "NIX_CONFIG",
+    "NIX_USER_CONF_FILES",
+    "NIX_CONF_DIR",
+    "NIX_SSL_CERT_FILE",
+    "SSL_CERT_FILE",
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "LD_DYNAMIC_WEAK",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "XDG_CONFIG_HOME",
+    "XDG_RUNTIME_DIR",
+    "CONTAINERS_CONF",
+    "CONTAINERS_STORAGE_CONF",
 ];
+
+#[must_use]
+pub(crate) fn is_reserved_env_key(key: &str) -> bool {
+    RESERVED_ENV_KEYS.contains(&key)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
     Io(String),
+    UnsafeConfigPath { path: String, reason: &'static str },
     TooLarge { bytes: usize, max_bytes: usize },
     InvalidToml(String),
+    InvalidEvalLimit { field: &'static str, value: u32, reason: &'static str },
     TooManySteps { count: usize, max: usize },
     InvalidStepName { value: String, reason: &'static str },
     DuplicateStepName(String),
@@ -48,10 +81,16 @@ impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(message) => write!(f, "failed to read config: {message}"),
+            Self::UnsafeConfigPath { path, reason } => {
+                write!(f, "refusing to read config path {path:?}: {reason}")
+            },
             Self::TooLarge { bytes, max_bytes } => {
                 write!(f, "ci.toml size {bytes} bytes exceeds maximum {max_bytes} bytes")
             },
             Self::InvalidToml(message) => write!(f, "invalid ci.toml: {message}"),
+            Self::InvalidEvalLimit { field, value, reason } => {
+                write!(f, "invalid nix.{field}={value}: {reason}")
+            },
             Self::TooManySteps { count, max } => {
                 write!(f, "ci.toml defines {count} steps, exceeding maximum {max}")
             },
@@ -277,10 +316,23 @@ impl FlakeAttr {
                 reason: "must be a bare flake attribute path without leading '#' or '.'",
             });
         }
+        if raw.starts_with('-') {
+            return Err(ConfigError::InvalidFlakeAttr {
+                value: raw.to_owned(),
+                reason: "must not start with '-'",
+            });
+        }
         if raw.contains("..") {
             return Err(ConfigError::InvalidFlakeAttr {
                 value: raw.to_owned(),
                 reason: "must not contain empty path segments",
+            });
+        }
+        let without_system = raw.replace("{system}", "");
+        if without_system.contains('{') || without_system.contains('}') {
+            return Err(ConfigError::InvalidFlakeAttr {
+                value: raw.to_owned(),
+                reason: "only the {system} placeholder is permitted",
             });
         }
         if !raw.bytes().all(|b| {
@@ -372,6 +424,12 @@ impl BranchPattern {
                 reason: "pull request refs are not valid branch patterns",
             });
         }
+        if raw == "refs/" || raw == "refs/heads/" {
+            return Err(ConfigError::InvalidBranchPattern {
+                value: raw.to_owned(),
+                reason: "ref prefix must include a pattern",
+            });
+        }
         Ok(Self(raw.to_owned()))
     }
 
@@ -382,14 +440,14 @@ impl BranchPattern {
 
     #[must_use]
     pub fn matches(&self, ref_name: &str) -> bool {
-        if ref_name.starts_with("refs/pull/") {
+        if ref_name.is_empty() || ref_name.starts_with("refs/pull/") {
             return false;
         }
         if self.0.starts_with("refs/") {
             return glob_matches(&self.0, ref_name);
         }
         if let Some(branch) = ref_name.strip_prefix("refs/heads/") {
-            return glob_matches(&self.0, branch);
+            return !branch.is_empty() && glob_matches(&self.0, branch);
         }
         if ref_name.starts_with("refs/") {
             return false;
@@ -497,10 +555,16 @@ impl RunContext {
 
     #[must_use]
     pub fn branch_name(&self) -> Option<&str> {
-        if self.ref_name.starts_with("refs/pull/") || self.ref_name.starts_with("refs/tags/") {
+        if self.ref_name.is_empty() {
             return None;
         }
-        Some(self.ref_name.strip_prefix("refs/heads/").unwrap_or(&self.ref_name))
+        if let Some(branch) = self.ref_name.strip_prefix("refs/heads/") {
+            return if branch.is_empty() { None } else { Some(branch) };
+        }
+        if self.ref_name.starts_with("refs/") {
+            return None;
+        }
+        Some(&self.ref_name)
     }
 }
 
@@ -518,12 +582,9 @@ impl StepArch {
             "x86_64" | "amd64" => Ok(Self::X86_64),
             "aarch64" | "arm64" => Ok(Self::Aarch64),
             "i686" | "x86" => Ok(Self::I686),
-            "x86_64-linux" => Ok(Self::System(crate::NixSystem::X86_64Linux)),
-            "aarch64-linux" => Ok(Self::System(crate::NixSystem::Aarch64Linux)),
-            "i686-linux" => Ok(Self::System(crate::NixSystem::I686Linux)),
-            "x86_64-darwin" => Ok(Self::System(crate::NixSystem::X86_64Darwin)),
-            "aarch64-darwin" => Ok(Self::System(crate::NixSystem::Aarch64Darwin)),
-            other => Err(ConfigError::InvalidArch(other.to_owned())),
+            other => crate::NixSystem::from_nix_str(other)
+                .map(Self::System)
+                .ok_or_else(|| ConfigError::InvalidArch(other.to_owned())),
         }
     }
 
@@ -605,7 +666,7 @@ impl StepCondition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandSpec {
     Shell(String),
-    Argv(Vec<String>),
+    Argv { program: String, args: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -618,7 +679,7 @@ pub struct NixRunSpec {
 pub enum NixShellEnvironment {
     DefaultDevShell,
     DevShell(FlakeInstallable),
-    Packages(Vec<FlakeInstallable>),
+    Packages { first: FlakeInstallable, rest: Vec<FlakeInstallable> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -757,22 +818,84 @@ impl CiConfig {
         Self::from_raw(raw)
     }
 
+    pub fn load_from_file(
+        path: &std::path::Path,
+        reject_symlink: bool,
+    ) -> Result<Self, ConfigError> {
+        use std::io::Read as _;
+
+        let sym_meta =
+            std::fs::symlink_metadata(path).map_err(|error| ConfigError::Io(error.to_string()))?;
+        if reject_symlink && sym_meta.file_type().is_symlink() {
+            return Err(ConfigError::UnsafeConfigPath {
+                path: path.display().to_string(),
+                reason: "ci.toml inside a repository must not be a symbolic link",
+            });
+        }
+        let target_meta = if reject_symlink {
+            sym_meta.clone()
+        } else {
+            std::fs::metadata(path).map_err(|error| ConfigError::Io(error.to_string()))?
+        };
+        if !target_meta.file_type().is_file() {
+            return Err(ConfigError::UnsafeConfigPath {
+                path: path.display().to_string(),
+                reason: "config path must be a regular file",
+            });
+        }
+        let meta_bytes = usize::try_from(target_meta.len()).unwrap_or(usize::MAX);
+        if meta_bytes > MAX_CONFIG_BYTES {
+            return Err(ConfigError::TooLarge { bytes: meta_bytes, max_bytes: MAX_CONFIG_BYTES });
+        }
+
+        let file = std::fs::File::open(path).map_err(|error| ConfigError::Io(error.to_string()))?;
+        let opened_meta = file.metadata().map_err(|error| ConfigError::Io(error.to_string()))?;
+        if !opened_meta.file_type().is_file() {
+            return Err(ConfigError::UnsafeConfigPath {
+                path: path.display().to_string(),
+                reason: "config path must be a regular file",
+            });
+        }
+        #[cfg(unix)]
+        if reject_symlink {
+            use std::os::unix::fs::MetadataExt as _;
+
+            if (sym_meta.dev(), sym_meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+                return Err(ConfigError::UnsafeConfigPath {
+                    path: path.display().to_string(),
+                    reason: "config file changed concurrently while opening",
+                });
+            }
+        }
+
+        let cap = u64::try_from(MAX_CONFIG_BYTES + 1).unwrap_or(u64::MAX);
+        let mut raw_bytes = Vec::with_capacity(meta_bytes.min(MAX_CONFIG_BYTES));
+        file.take(cap)
+            .read_to_end(&mut raw_bytes)
+            .map_err(|error| ConfigError::Io(error.to_string()))?;
+        if raw_bytes.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigError::TooLarge {
+                bytes: raw_bytes.len(),
+                max_bytes: MAX_CONFIG_BYTES,
+            });
+        }
+        let content =
+            String::from_utf8(raw_bytes).map_err(|error| ConfigError::Io(error.to_string()))?;
+        Self::parse_toml(&content)
+    }
+
     pub fn load_from_repo(
         repo_dir: &std::path::Path,
         host_system: crate::NixSystem,
     ) -> Result<ConfigLoadOutcome, ConfigError> {
         let config_path = repo_dir.join(CONFIG_FILE_NAME);
-        if config_path.is_file() {
-            let metadata = std::fs::metadata(&config_path)
-                .map_err(|error| ConfigError::Io(error.to_string()))?;
-            let bytes = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
-            if bytes > MAX_CONFIG_BYTES {
-                return Err(ConfigError::TooLarge { bytes, max_bytes: MAX_CONFIG_BYTES });
-            }
-            let content = std::fs::read_to_string(&config_path)
-                .map_err(|error| ConfigError::Io(error.to_string()))?;
-            let config = Self::parse_toml(&content)?;
-            return Ok(ConfigLoadOutcome::FromFile(config));
+        match std::fs::symlink_metadata(&config_path) {
+            Ok(_) => {
+                let config = Self::load_from_file(&config_path, true)?;
+                return Ok(ConfigLoadOutcome::FromFile(config));
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(ConfigError::Io(error.to_string())),
         }
 
         if repo_dir.join(FLAKE_FILE_NAME).is_file() {
@@ -787,6 +910,7 @@ impl CiConfig {
         for (index, step) in self.steps.iter().enumerate() {
             name_to_index.insert(step.name.as_str(), index);
         }
+        assert_eq!(name_to_index.len(), self.steps.len());
 
         let mut in_degree = vec![0usize; self.steps.len()];
         let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); self.steps.len()];
@@ -811,6 +935,7 @@ impl CiConfig {
         while let Some((_, index)) = ready.pop_first() {
             ordered.push(index);
             for &dependent in &dependents[index] {
+                assert!(in_degree[dependent] > 0);
                 in_degree[dependent] -= 1;
                 if in_degree[dependent] == 0 {
                     ready.insert((self.steps[dependent].name.as_str(), dependent));
@@ -829,6 +954,7 @@ impl CiConfig {
             return Err(ConfigError::DependencyCycle(cyclic));
         }
 
+        assert_eq!(ordered.len(), self.steps.len());
         Ok(ordered)
     }
 
@@ -886,15 +1012,39 @@ impl CiConfig {
         }
 
         let config = Self { nix, steps };
-        drop(config.topological_order()?);
+        if config.nix.enabled {
+            drop(config.topological_order()?);
+        } else {
+            config.validate_dependencies_against(&std::collections::BTreeSet::new())?;
+        }
         Ok(config)
     }
 }
 
 fn parse_nix_config(raw: RawNixConfig) -> Result<NixConfig, ConfigError> {
+    if let Some(workers) = raw.eval_workers
+        && workers.get() > crate::nix::MAX_EVAL_WORKERS
+    {
+        return Err(ConfigError::InvalidEvalLimit {
+            field: "eval_workers",
+            value: u32::from(workers.get()),
+            reason: "exceeds maximum allowed eval workers",
+        });
+    }
+    if let Some(mem_mib) = raw.max_memory_size_mib
+        && mem_mib.get() < crate::nix::MIN_WORKER_MEMORY_MIB
+    {
+        return Err(ConfigError::InvalidEvalLimit {
+            field: "max_memory_size_mib",
+            value: mem_mib.get(),
+            reason: "below minimum per-worker memory size",
+        });
+    }
+
     let mut systems = Vec::with_capacity(raw.systems.len());
     for system_str in raw.systems {
-        let system = parse_nix_system(&system_str)?;
+        let system = crate::NixSystem::from_nix_str(&system_str)
+            .ok_or(ConfigError::InvalidArch(system_str))?;
         if !systems.contains(&system) {
             systems.push(system);
         }
@@ -924,17 +1074,6 @@ fn parse_nix_config(raw: RawNixConfig) -> Result<NixConfig, ConfigError> {
         eval_workers: raw.eval_workers,
         max_memory_size_mib: raw.max_memory_size_mib,
     })
-}
-
-fn parse_nix_system(raw: &str) -> Result<crate::NixSystem, ConfigError> {
-    match raw {
-        "x86_64-linux" => Ok(crate::NixSystem::X86_64Linux),
-        "aarch64-linux" => Ok(crate::NixSystem::Aarch64Linux),
-        "i686-linux" => Ok(crate::NixSystem::I686Linux),
-        "x86_64-darwin" => Ok(crate::NixSystem::X86_64Darwin),
-        "aarch64-darwin" => Ok(crate::NixSystem::Aarch64Darwin),
-        other => Err(ConfigError::InvalidArch(other.to_owned())),
-    }
 }
 
 fn parse_step_config(raw: RawStepConfig) -> Result<StepConfig, ConfigError> {
@@ -1027,35 +1166,21 @@ fn parse_step_action(
     nix_run: Option<RawNixRun>,
     nix_shell: Option<RawNixShell>,
 ) -> Result<StepAction, ConfigError> {
-    let specified = usize::from(command.is_some())
-        + usize::from(nix_run.is_some())
-        + usize::from(nix_shell.is_some());
-    if specified == 0 {
-        return Err(ConfigError::InvalidAction {
+    match (command, nix_run, nix_shell) {
+        (Some(raw_cmd), None, None) => Ok(StepAction::Command(parse_command_spec(step, raw_cmd)?)),
+        (None, Some(raw_run), None) => Ok(StepAction::NixRun(parse_nix_run_spec(step, raw_run)?)),
+        (None, None, Some(raw_shell)) => {
+            Ok(StepAction::NixShell(parse_nix_shell_spec(step, raw_shell)?))
+        },
+        (None, None, None) => Err(ConfigError::InvalidAction {
             step: step.to_owned(),
             reason: "must specify exactly one of command, nix_run, or nix_shell",
-        });
-    }
-    if specified > 1 {
-        return Err(ConfigError::InvalidAction {
+        }),
+        _ => Err(ConfigError::InvalidAction {
             step: step.to_owned(),
             reason: "command, nix_run, and nix_shell are mutually exclusive",
-        });
+        }),
     }
-
-    if let Some(raw_cmd) = command {
-        return Ok(StepAction::Command(parse_command_spec(step, raw_cmd)?));
-    }
-
-    if let Some(raw_run) = nix_run {
-        return Ok(StepAction::NixRun(parse_nix_run_spec(step, raw_run)?));
-    }
-
-    if let Some(raw_shell) = nix_shell {
-        return Ok(StepAction::NixShell(parse_nix_shell_spec(step, raw_shell)?));
-    }
-
-    Err(ConfigError::InvalidAction { step: step.to_owned(), reason: "missing step action" })
 }
 
 fn parse_command_spec(step: &str, raw: RawCommand) -> Result<CommandSpec, ConfigError> {
@@ -1070,13 +1195,20 @@ fn parse_command_spec(step: &str, raw: RawCommand) -> Result<CommandSpec, Config
             Ok(CommandSpec::Shell(script))
         },
         RawCommand::Argv(argv) => {
-            if argv.is_empty() || argv[0].trim().is_empty() {
+            let mut iter = argv.into_iter();
+            let Some(program) = iter.next() else {
+                return Err(ConfigError::InvalidAction {
+                    step: step.to_owned(),
+                    reason: "command argv must start with a non-empty executable",
+                });
+            };
+            if program.trim().is_empty() {
                 return Err(ConfigError::InvalidAction {
                     step: step.to_owned(),
                     reason: "command argv must start with a non-empty executable",
                 });
             }
-            Ok(CommandSpec::Argv(argv))
+            Ok(CommandSpec::Argv { program, args: iter.collect() })
         },
     }
 }
@@ -1127,11 +1259,19 @@ fn parse_nix_shell_spec(step: &str, raw: RawNixShell) -> Result<NixShellSpec, Co
                 });
             }
             let environment = if !table.packages.is_empty() {
-                let mut parsed = Vec::with_capacity(table.packages.len());
-                for package in table.packages {
-                    parsed.push(FlakeInstallable::parse(&package)?);
+                let mut iter = table.packages.into_iter();
+                let Some(first_raw) = iter.next() else {
+                    return Err(ConfigError::InvalidAction {
+                        step: step.to_owned(),
+                        reason: "nix_shell packages must not be empty",
+                    });
+                };
+                let first = FlakeInstallable::parse(&first_raw)?;
+                let mut rest = Vec::with_capacity(iter.len());
+                for package in iter {
+                    rest.push(FlakeInstallable::parse(&package)?);
                 }
-                NixShellEnvironment::Packages(parsed)
+                NixShellEnvironment::Packages { first, rest }
             } else if let Some(dev_shell) = table.dev_shell {
                 NixShellEnvironment::DevShell(FlakeInstallable::parse(&dev_shell)?)
             } else {
@@ -1581,5 +1721,54 @@ env = { GARIMPO_WORKER_TOKEN = "evil" }
         );
 
         drop(std::fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_ci_toml_and_protected_env_or_eval_limits() {
+        let base = crate::nix::TempDirGuard::create("garimpo-cfg-sec").unwrap();
+        let secret_file = base.path().join("host-secret.txt");
+        std::fs::write(&secret_file, "TOP_SECRET_WORKER_TOKEN_XYZ\n").unwrap();
+        std::os::unix::fs::symlink(&secret_file, base.path().join("ci.toml")).unwrap();
+
+        let err =
+            crate::config::CiConfig::load_from_repo(base.path(), crate::NixSystem::X86_64Linux)
+                .unwrap_err();
+        assert!(matches!(err, crate::config::ConfigError::UnsafeConfigPath { .. }));
+        assert!(!err.to_string().contains("TOP_SECRET_WORKER_TOKEN_XYZ"));
+
+        for key in
+            ["PATH", "HOME", "TMPDIR", "DYLD_INSERT_LIBRARIES", "NIX_CONFIG", "XDG_CONFIG_HOME"]
+        {
+            let toml =
+                format!("[[steps]]\nname = 'a'\ncommand = 'true'\nenv = {{ {key} = 'evil' }}\n");
+            assert!(
+                matches!(
+                    crate::config::CiConfig::parse_toml(&toml),
+                    Err(crate::config::ConfigError::InvalidEnvKey { .. })
+                ),
+                "expected reserved env key rejection for {key}"
+            );
+        }
+
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml("[nix]\neval_workers = 100\n"),
+            Err(crate::config::ConfigError::InvalidEvalLimit { field: "eval_workers", .. })
+        ));
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml("[nix]\nmax_memory_size_mib = 64\n"),
+            Err(crate::config::ConfigError::InvalidEvalLimit { field: "max_memory_size_mib", .. })
+        ));
+        let missing_dep =
+            "[nix]\nenabled = false\n[[steps]]\nname = 'a'\nneeds = ['typo']\ncommand = 'true'\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(missing_dep),
+            Err(crate::config::ConfigError::UnknownDependency { .. })
+        ));
+        assert!(crate::config::FlakeAttr::parse("packages.{bogus}.default").is_err());
+        assert!(crate::config::FlakeAttr::parse("-bad").is_err());
+        assert!(!crate::config::BranchPattern::parse("*").unwrap().matches(""));
+        assert_eq!(crate::config::RunContext::push("").branch_name(), None);
+        assert_eq!(crate::config::RunContext::push("refs/notes/commits").branch_name(), None);
     }
 }

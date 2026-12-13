@@ -3,6 +3,7 @@ pub enum PipelineError {
     Config(crate::config::ConfigError),
     Nix(crate::nix::NixError),
     Step(crate::step::StepError),
+    SecretMasker(crate::secrets::SecretMaskerError),
 }
 
 impl std::fmt::Display for PipelineError {
@@ -11,6 +12,7 @@ impl std::fmt::Display for PipelineError {
             Self::Config(error) => std::fmt::Display::fmt(error, f),
             Self::Nix(error) => std::fmt::Display::fmt(error, f),
             Self::Step(error) => std::fmt::Display::fmt(error, f),
+            Self::SecretMasker(error) => std::fmt::Display::fmt(error, f),
         }
     }
 }
@@ -21,6 +23,7 @@ impl std::error::Error for PipelineError {
             Self::Config(error) => Some(error),
             Self::Nix(error) => Some(error),
             Self::Step(error) => Some(error),
+            Self::SecretMasker(error) => Some(error),
         }
     }
 }
@@ -46,7 +49,7 @@ impl PipelineOutcome {
     pub fn succeeded(&self) -> bool {
         let eval_ok = self.nix_eval_errors.is_empty();
         let builds_ok = self.nix_builds.iter().all(|b| b.status.is_success());
-        let attic_ok = !matches!(self.attic_push, crate::nix::AtticPushOutcome::Failed { .. });
+        let attic_ok = self.attic_push.is_ok();
         let steps_ok = self.steps.iter().all(|s| s.status.is_success() || s.status.is_skipped());
         eval_ok && builds_ok && attic_ok && steps_ok
     }
@@ -55,8 +58,51 @@ impl PipelineOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TargetState {
     Succeeded,
-    Failed,
     Skipped,
+    Failed,
+}
+
+impl TargetState {
+    const fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Failed, _) | (_, Self::Failed) => Self::Failed,
+            (Self::Skipped, _) | (_, Self::Skipped) => Self::Skipped,
+            (Self::Succeeded, Self::Succeeded) => Self::Succeeded,
+        }
+    }
+}
+
+fn record_target_state(
+    completed: &mut std::collections::BTreeMap<String, TargetState>,
+    key: String,
+    state: TargetState,
+) {
+    completed.entry(key).and_modify(|existing| *existing = existing.merge(state)).or_insert(state);
+}
+
+fn record_eval_error_aliases(
+    flake_attr: &str,
+    host_system: crate::NixSystem,
+    external_names: &mut std::collections::BTreeSet<String>,
+    completed_targets: &mut std::collections::BTreeMap<String, TargetState>,
+) {
+    external_names.insert(flake_attr.to_owned());
+    record_target_state(completed_targets, flake_attr.to_owned(), TargetState::Failed);
+
+    let checks_prefix = format!("checks.{}.", host_system.as_str());
+    if let Some(check_name) = flake_attr.strip_prefix(&checks_prefix)
+        && !check_name.is_empty()
+    {
+        external_names.insert(check_name.to_owned());
+        record_target_state(completed_targets, check_name.to_owned(), TargetState::Failed);
+    }
+
+    if let Some(short_name) = flake_attr.rsplit('.').next()
+        && !short_name.is_empty()
+    {
+        external_names.insert(short_name.to_owned());
+        record_target_state(completed_targets, short_name.to_owned(), TargetState::Failed);
+    }
 }
 
 pub async fn run_pipeline(
@@ -72,7 +118,8 @@ pub async fn run_pipeline(
     if let Some(attic) = &pipeline_config.attic {
         masker_values.push(&attic.token);
     }
-    let masker = crate::secrets::SecretMasker::from_secrets(masker_values);
+    let masker = crate::secrets::SecretMasker::from_secrets(masker_values)
+        .map_err(PipelineError::SecretMasker)?;
 
     let mut completed_targets: std::collections::BTreeMap<String, TargetState> =
         std::collections::BTreeMap::new();
@@ -81,7 +128,8 @@ pub async fn run_pipeline(
     let mut realized_paths = Vec::new();
 
     let host_system = pipeline_config.step.host_system;
-    let has_flake = repo_dir.join(crate::config::FLAKE_FILE_NAME).is_file();
+    let has_flake = pipeline_config.flake_ref_override.is_some()
+        || repo_dir.join(crate::config::FLAKE_FILE_NAME).is_file();
 
     if has_flake && config.nix.should_evaluate_system(host_system) {
         let flake_ref = pipeline_config.flake_ref_override.as_deref().unwrap_or(".");
@@ -103,8 +151,12 @@ pub async fn run_pipeline(
             external_names.insert(job.flake_attr.clone());
         }
         for eval_error in &eval_result.eval_errors {
-            external_names.insert(eval_error.flake_attr.clone());
-            completed_targets.insert(eval_error.flake_attr.clone(), TargetState::Failed);
+            record_eval_error_aliases(
+                &eval_error.flake_attr,
+                host_system,
+                &mut external_names,
+                &mut completed_targets,
+            );
         }
         nix_eval_errors = eval_result.eval_errors;
 
@@ -131,9 +183,9 @@ pub async fn run_pipeline(
             } else {
                 TargetState::Failed
             };
-            completed_targets.insert(outcome.job_name.clone(), target_state);
-            completed_targets.insert(outcome.short_name.clone(), target_state);
-            completed_targets.insert(outcome.flake_attr.clone(), target_state);
+            record_target_state(&mut completed_targets, outcome.job_name.clone(), target_state);
+            record_target_state(&mut completed_targets, outcome.short_name.clone(), target_state);
+            record_target_state(&mut completed_targets, outcome.flake_attr.clone(), target_state);
             nix_builds.push(outcome);
         }
 
@@ -176,12 +228,13 @@ pub async fn run_pipeline(
             continue;
         }
 
-        let outcome = crate::step::execute_step(
+        let outcome = crate::step::execute_step_with_masker(
             repo_dir,
             step,
             context,
             &pipeline_config.step,
             secret_store,
+            &masker,
             log_sink,
         )
         .await
@@ -308,5 +361,105 @@ command = "echo should-also-skip"
         );
         assert!(!sink.combined_text().contains("should-never-run"));
         assert!(!sink.combined_text().contains("should-also-skip"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sticky_nix_failure_and_eval_error_aliases_block_downstream_steps() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = crate::nix::TempDirGuard::create("garimpo-pipeline-alias").unwrap();
+        std::fs::write(temp.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+
+        let fake_eval = temp.path().join("fake-eval");
+        let eval_script = "#!/bin/sh\nset -eu\n\
+             case \"$*\" in\n\
+               *packages.x86_64-linux.default*)\n\
+                 printf '%s\\n' '{\"attr\":\"\",\"attrPath\":[],\
+                 \"drvPath\":\"/nix/store/pkg-default.drv\",\"name\":\"default\",\
+                 \"outputs\":{\"out\":\"/nix/store/pkg-default-out\"},\
+                 \"cacheStatus\":\"notBuilt\",\"system\":\"x86_64-linux\"}'\n\
+                 ;;\n\
+               *)\n\
+                 printf '%s\\n' '{\"attr\":\"default\",\"attrPath\":[\"default\"],\
+                 \"drvPath\":\"/nix/store/chk-default.drv\",\"name\":\"default\",\
+                 \"outputs\":{\"out\":\"/nix/store/chk-default-out\"},\
+                 \"cacheStatus\":\"notBuilt\",\"system\":\"x86_64-linux\"}'\n\
+                 printf '%s\\n' '{\"attr\":\"clippy\",\"attrPath\":[\"clippy\"],\
+                 \"error\":\"eval boom\"}'\n\
+                 ;;\n\
+             esac\n";
+        std::fs::write(&fake_eval, eval_script).unwrap();
+        std::fs::set_permissions(&fake_eval, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_nix = temp.path().join("fake-nix");
+        let nix_script = "#!/bin/sh\nset -eu\n\
+             case \"$*\" in\n\
+               *chk-default.drv*) exit 1 ;;\n\
+               *) echo built ;;\n\
+             esac\n";
+        std::fs::write(&fake_nix, nix_script).unwrap();
+        std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let toml = r#"
+[nix]
+extra_outputs = ["packages.{system}.default"]
+
+[[steps]]
+name = "deploy-default"
+needs = ["default"]
+command = "echo deployed-default"
+
+[[steps]]
+name = "after-clippy"
+needs = ["clippy"]
+command = "echo ran-after-clippy"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let limits =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+        let mut nix_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env.clone());
+        nix_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
+        nix_cfg.nix_binary = fake_nix.display().to_string();
+        let pipeline_cfg = crate::pipeline::PipelineConfig {
+            nix: nix_cfg,
+            step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
+            attic: None,
+            flake_ref_override: None,
+        };
+        let reporter = crate::nix::MemoryEvalReporter::new();
+        let sink = crate::logs::MemoryLogSink::new();
+
+        let outcome = crate::pipeline::run_pipeline(
+            temp.path(),
+            &config,
+            &crate::config::RunContext::push("refs/heads/main"),
+            &pipeline_cfg,
+            &crate::secrets::SecretStore::new(),
+            &reporter,
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        assert!(!outcome.succeeded());
+        assert_eq!(outcome.nix_eval_errors.len(), 1);
+        let by_name: std::collections::BTreeMap<&str, &crate::step::StepStatus> =
+            outcome.steps.iter().map(|s| (s.name.as_str(), &s.status)).collect();
+        assert_eq!(
+            by_name["deploy-default"],
+            &crate::step::StepStatus::Skipped(crate::step::StepSkipReason::DependencyFailed(
+                "default".to_owned()
+            ))
+        );
+        assert_eq!(
+            by_name["after-clippy"],
+            &crate::step::StepStatus::Skipped(crate::step::StepSkipReason::DependencyFailed(
+                "clippy".to_owned()
+            ))
+        );
+        assert!(!sink.combined_text().contains("deployed-default"));
+        assert!(!sink.combined_text().contains("ran-after-clippy"));
     }
 }

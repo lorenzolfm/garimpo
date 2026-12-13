@@ -1,17 +1,48 @@
+use std::hash::BuildHasher as _;
+use std::hash::Hasher as _;
 use tokio::io::AsyncBufReadExt as _;
+use tokio::io::AsyncReadExt as _;
+use zeroize::Zeroize as _;
 
 pub const HOMELAB_2_NIX_DAEMON_CEILING_MIB: u32 = 8_192;
+pub const HOMELAB_2_NIX_DAEMON_CEILING: std::num::NonZeroU32 =
+    std::num::NonZeroU32::MIN.saturating_add(HOMELAB_2_NIX_DAEMON_CEILING_MIB - 1);
 pub const DEFAULT_WORKER_MEMORY_MIB: u32 = 2_048;
 pub const MIN_WORKER_MEMORY_MIB: u32 = 512;
 pub const MAX_EVAL_WORKERS: u16 = 8;
 pub const DEFAULT_NIX_EVAL_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_NIX_BUILD_TIMEOUT_SECS: u64 = 1_800;
 pub const DEFAULT_ATTIC_PUSH_TIMEOUT_SECS: u64 = 300;
+pub const MAX_EVAL_LINE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_EVAL_JOBS: usize = 4_096;
+
+const STDERR_READ_CHUNK_BYTES: usize = 8 * 1024;
+const STDERR_TAIL_MAX_BYTES: usize = 8 * 1024;
+const TEMP_DIR_CREATE_ATTEMPTS_MAX: usize = 64;
+
+const _: () = assert!(HOMELAB_2_NIX_DAEMON_CEILING.get() == HOMELAB_2_NIX_DAEMON_CEILING_MIB);
+const _: () = assert!(MIN_WORKER_MEMORY_MIB > 0);
+const _: () = assert!(DEFAULT_WORKER_MEMORY_MIB >= MIN_WORKER_MEMORY_MIB);
+const _: () = assert!(HOMELAB_2_NIX_DAEMON_CEILING_MIB >= DEFAULT_WORKER_MEMORY_MIB);
+const _: () = assert!(MAX_EVAL_WORKERS > 0);
+const _: () = assert!(MAX_EVAL_LINE_BYTES > 0);
+const _: () = assert!(MAX_EVAL_JOBS > 0);
+const _: () = assert!(STDERR_READ_CHUNK_BYTES > 0);
+const _: () = assert!(STDERR_TAIL_MAX_BYTES > 0);
+const _: () = assert!(TEMP_DIR_CREATE_ATTEMPTS_MAX > 0);
 
 static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NixError {
+    EvalWorkersExceedMax {
+        workers: u16,
+        max_workers: u16,
+    },
+    WorkerMemoryTooSmall {
+        max_memory_size_mib: u32,
+        minimum_mib: u32,
+    },
     EvalMemoryExceedsCeiling {
         workers: u16,
         max_memory_size_mib: u32,
@@ -23,6 +54,7 @@ pub enum NixError {
         minimum_mib: u32,
     },
     InvalidFlakeRef(String),
+    InvalidStorePath(String),
     Io(String),
     EvalFailed {
         target: String,
@@ -33,17 +65,30 @@ pub enum NixError {
         target: String,
         timeout_secs: u64,
     },
+    EvalOutputLimitExceeded {
+        target: String,
+        reason: &'static str,
+    },
     InvalidEvalJson {
         line: String,
         reason: String,
     },
     ReporterFailed(String),
     AtticConfigError(String),
+    SecretMasker(crate::secrets::SecretMaskerError),
 }
 
 impl std::fmt::Display for NixError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::EvalWorkersExceedMax { workers, max_workers } => {
+                write!(f, "nix-eval-jobs workers={workers} exceeds maximum {max_workers}")
+            },
+            Self::WorkerMemoryTooSmall { max_memory_size_mib, minimum_mib } => write!(
+                f,
+                "nix-eval-jobs max_memory_size_mib={max_memory_size_mib} is below minimum \
+                 {minimum_mib} MiB"
+            ),
             Self::EvalMemoryExceedsCeiling {
                 workers,
                 max_memory_size_mib,
@@ -58,6 +103,7 @@ impl std::fmt::Display for NixError {
                 write!(f, "memory ceiling {ceiling_mib} MiB is below minimum {minimum_mib} MiB")
             },
             Self::InvalidFlakeRef(reference) => write!(f, "invalid flake reference: {reference:?}"),
+            Self::InvalidStorePath(path) => write!(f, "invalid Nix store path: {path:?}"),
             Self::Io(message) => write!(f, "nix executor I/O error: {message}"),
             Self::EvalFailed { target, exit_code, stderr_tail } => {
                 write!(f, "nix-eval-jobs failed for {target} (exit={exit_code:?}): {stderr_tail}")
@@ -65,16 +111,27 @@ impl std::fmt::Display for NixError {
             Self::EvalTimedOut { target, timeout_secs } => {
                 write!(f, "nix-eval-jobs timed out after {timeout_secs}s for {target}")
             },
+            Self::EvalOutputLimitExceeded { target, reason } => {
+                write!(f, "nix-eval-jobs output limit exceeded for {target}: {reason}")
+            },
             Self::InvalidEvalJson { line, reason } => {
                 write!(f, "failed to parse nix-eval-jobs JSON line ({reason}): {line}")
             },
             Self::ReporterFailed(reason) => write!(f, "ReportEvalJobs failed: {reason}"),
             Self::AtticConfigError(reason) => write!(f, "attic configuration error: {reason}"),
+            Self::SecretMasker(error) => std::fmt::Display::fmt(error, f),
         }
     }
 }
 
-impl std::error::Error for NixError {}
+impl std::error::Error for NixError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::SecretMasker(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EvalLimits {
@@ -89,6 +146,18 @@ impl EvalLimits {
         max_memory_size_mib: std::num::NonZeroU32,
         memory_ceiling_mib: std::num::NonZeroU32,
     ) -> Result<Self, NixError> {
+        if workers.get() > MAX_EVAL_WORKERS {
+            return Err(NixError::EvalWorkersExceedMax {
+                workers: workers.get(),
+                max_workers: MAX_EVAL_WORKERS,
+            });
+        }
+        if max_memory_size_mib.get() < MIN_WORKER_MEMORY_MIB {
+            return Err(NixError::WorkerMemoryTooSmall {
+                max_memory_size_mib: max_memory_size_mib.get(),
+                minimum_mib: MIN_WORKER_MEMORY_MIB,
+            });
+        }
         let total_mib = u64::from(workers.get()) * u64::from(max_memory_size_mib.get());
         if total_mib > u64::from(memory_ceiling_mib.get()) {
             return Err(NixError::EvalMemoryExceedsCeiling {
@@ -117,10 +186,13 @@ impl EvalLimits {
         let budget_mib = ceiling.saturating_sub(headroom_mib).max(MIN_WORKER_MEMORY_MIB);
 
         let per_worker_mib = DEFAULT_WORKER_MEMORY_MIB.min(budget_mib);
+        assert!(per_worker_mib >= MIN_WORKER_MEMORY_MIB);
         let max_by_memory = (budget_mib / per_worker_mib).max(1);
         let max_by_cpu = cpu_cores.get().min(u32::from(MAX_EVAL_WORKERS));
         let worker_count_u32 = max_by_memory.min(max_by_cpu).max(1);
         let worker_count = u16::try_from(worker_count_u32).unwrap_or(1);
+        assert!(worker_count >= 1);
+        assert!(worker_count <= MAX_EVAL_WORKERS);
 
         let workers = std::num::NonZeroU16::new(worker_count).unwrap_or(std::num::NonZeroU16::MIN);
         let max_memory_size_mib =
@@ -130,9 +202,7 @@ impl EvalLimits {
     }
 
     pub fn for_homelab_2(cpu_cores: std::num::NonZeroU32) -> Result<Self, NixError> {
-        let ceiling = std::num::NonZeroU32::new(HOMELAB_2_NIX_DAEMON_CEILING_MIB)
-            .unwrap_or(std::num::NonZeroU32::MIN);
-        Self::for_memory_ceiling(ceiling, cpu_cores)
+        Self::for_memory_ceiling(HOMELAB_2_NIX_DAEMON_CEILING, cpu_cores)
     }
 
     pub fn apply_config_overrides(
@@ -206,10 +276,16 @@ pub struct NixBuildJobSpec {
     pub required_system_features: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalJobKind {
+    NixBuild,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EvalJobReport {
     pub name: String,
-    pub kind: String,
+    pub kind: EvalJobKind,
     pub depends_on: Vec<String>,
     pub required_arch: String,
     pub required_labels: Vec<String>,
@@ -252,7 +328,7 @@ impl DiscoveredNixJob {
             .map_err(|error| NixError::ReporterFailed(error.to_string()))?;
         Ok(EvalJobReport {
             name: self.job_name.clone(),
-            kind: "nix_build".to_owned(),
+            kind: EvalJobKind::NixBuild,
             depends_on: Vec::new(),
             required_arch: self.system.rust_arch().to_owned(),
             required_labels: required_labels.to_vec(),
@@ -313,17 +389,54 @@ pub struct TempDirGuard {
 
 impl TempDirGuard {
     pub fn create(prefix: &str) -> Result<Self, NixError> {
-        let id = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir_name = format!("{prefix}-{}-{id}", std::process::id());
-        let path = std::env::temp_dir().join(dir_name);
-        std::fs::create_dir_all(&path).map_err(|error| NixError::Io(error.to_string()))?;
-        Ok(Self { path })
+        if prefix.is_empty()
+            || !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(NixError::Io(format!("invalid temp directory prefix: {prefix:?}")));
+        }
+
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+
+        for attempt in 0..TEMP_DIR_CREATE_ATTEMPTS_MAX {
+            let id = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u32(pid);
+            hasher.write_u64(id);
+            hasher.write_usize(attempt);
+            let nonce = hasher.finish();
+            let dir_name = format!("{prefix}-{pid}-{id}-{nonce:016x}");
+            let path = base.join(dir_name);
+
+            match create_private_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+                Err(error) => return Err(NixError::Io(error.to_string())),
+            }
+        }
+
+        Err(NixError::Io(format!(
+            "failed to create unique temporary directory for {prefix:?} after \
+             {TEMP_DIR_CREATE_ATTEMPTS_MAX} attempts"
+        )))
     }
 
     #[must_use]
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }
+}
+
+fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        builder.mode(0o700);
+    }
+    builder.create(path)
 }
 
 impl Drop for TempDirGuard {
@@ -423,12 +536,35 @@ pub enum AtticPushOutcome {
     Pushed { store_paths: Vec<String>, duration: std::time::Duration },
     Skipped { reason: AtticSkipReason },
     Failed { exit_code: Option<i32>, log_summary: crate::logs::LogSummary },
+    TimedOut { log_summary: crate::logs::LogSummary },
+}
+
+impl AtticPushOutcome {
+    #[must_use]
+    pub const fn is_ok(&self) -> bool {
+        matches!(self, Self::Pushed { .. } | Self::Skipped { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EvalTarget {
-    pub attr_root: String,
-    pub is_checks_root: bool,
+pub enum EvalTarget {
+    Checks(crate::NixSystem),
+    ExtraOutput(String),
+}
+
+impl EvalTarget {
+    #[must_use]
+    pub fn attr_root(&self) -> String {
+        match self {
+            Self::Checks(system) => format!("checks.{}", system.as_str()),
+            Self::ExtraOutput(attr) => attr.clone(),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_checks_root(&self) -> bool {
+        matches!(self, Self::Checks(_))
+    }
 }
 
 #[must_use]
@@ -439,18 +575,52 @@ pub fn build_eval_targets(
     if !nix_config.should_evaluate_system(system) {
         return Vec::new();
     }
-    let mut targets =
-        vec![EvalTarget { attr_root: format!("checks.{}", system.as_str()), is_checks_root: true }];
+    let checks_target = EvalTarget::Checks(system);
     let mut seen = std::collections::BTreeSet::new();
-    seen.insert(targets[0].attr_root.clone());
+    seen.insert(checks_target.attr_root());
+    let mut targets = vec![checks_target];
 
     for extra in &nix_config.extra_outputs {
         let expanded = extra.expand_for_system(system);
         if seen.insert(expanded.clone()) {
-            targets.push(EvalTarget { attr_root: expanded, is_checks_root: false });
+            targets.push(EvalTarget::ExtraOutput(expanded));
         }
     }
     targets
+}
+
+pub fn validate_flake_ref(flake_ref: &str) -> Result<(), NixError> {
+    if flake_ref.is_empty()
+        || flake_ref.starts_with('-')
+        || flake_ref.contains('#')
+        || flake_ref.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(NixError::InvalidFlakeRef(flake_ref.to_owned()));
+    }
+    Ok(())
+}
+
+pub fn validate_store_path(path: &str) -> Result<(), NixError> {
+    const PREFIX: &str = "/nix/store/";
+
+    let Some(entry) = path.strip_prefix(PREFIX) else {
+        return Err(NixError::InvalidStorePath(path.to_owned()));
+    };
+    if entry.is_empty()
+        || entry.contains("..")
+        || entry.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(NixError::InvalidStorePath(path.to_owned()));
+    }
+    Ok(())
+}
+
+pub fn validate_drv_path(path: &str) -> Result<(), NixError> {
+    validate_store_path(path)?;
+    if !path.as_bytes().ends_with(b".drv") {
+        return Err(NixError::InvalidStorePath(path.to_owned()));
+    }
+    Ok(())
 }
 
 #[must_use]
@@ -528,11 +698,8 @@ pub fn parse_eval_job_line(
         String::new()
     };
 
-    let flake_attr = if suffix.is_empty() {
-        target.attr_root.clone()
-    } else {
-        format!("{}.{suffix}", target.attr_root)
-    };
+    let attr_root = target.attr_root();
+    let flake_attr = if suffix.is_empty() { attr_root } else { format!("{attr_root}.{suffix}") };
 
     if let Some(error) = raw.error {
         return Ok(ParsedEvalLine::Error(EvalAttrError { flake_attr, error }));
@@ -544,14 +711,25 @@ pub fn parse_eval_job_line(
             reason: "missing both drvPath and error fields".to_owned(),
         });
     };
+    validate_drv_path(&drv_path).map_err(|_| NixError::InvalidEvalJson {
+        line: line.to_owned(),
+        reason: format!("invalid drvPath {drv_path:?}"),
+    })?;
+    for store_path in raw.outputs.values() {
+        validate_store_path(store_path).map_err(|_| NixError::InvalidEvalJson {
+            line: line.to_owned(),
+            reason: format!("invalid output store path {store_path:?}"),
+        })?;
+    }
 
     let system = match raw.system.as_deref() {
-        Some("x86_64-linux") => crate::NixSystem::X86_64Linux,
-        Some("aarch64-linux") => crate::NixSystem::Aarch64Linux,
-        Some("i686-linux") => crate::NixSystem::I686Linux,
-        Some("x86_64-darwin") => crate::NixSystem::X86_64Darwin,
-        Some("aarch64-darwin") => crate::NixSystem::Aarch64Darwin,
-        _ => fallback_system,
+        None => fallback_system,
+        Some(raw_system) => {
+            crate::NixSystem::from_nix_str(raw_system).ok_or_else(|| NixError::InvalidEvalJson {
+                line: line.to_owned(),
+                reason: format!("unsupported Nix system {raw_system:?}"),
+            })?
+        },
     };
 
     let cache_status = match raw.cache_status.as_deref() {
@@ -565,7 +743,7 @@ pub fn parse_eval_job_line(
         },
     };
 
-    let job_name = if target.is_checks_root && !suffix.is_empty() {
+    let job_name = if target.is_checks_root() && !suffix.is_empty() {
         suffix.clone()
     } else {
         flake_attr.clone()
@@ -598,9 +776,7 @@ pub async fn evaluate_flake(
     executor_config: &NixExecutorConfig,
     reporter: &dyn EvalJobReporter,
 ) -> Result<NixEvalResult, NixError> {
-    if flake_ref.trim().is_empty() || flake_ref.starts_with('-') {
-        return Err(NixError::InvalidFlakeRef(flake_ref.to_owned()));
-    }
+    validate_flake_ref(flake_ref)?;
 
     let limits = executor_config
         .eval_limits
@@ -622,12 +798,13 @@ pub async fn evaluate_flake(
     let started = std::time::Instant::now();
     let mut discovered = Vec::new();
     let mut eval_errors = Vec::new();
-    let mut seen_drvs = std::collections::BTreeSet::new();
+    let mut seen_flake_attrs = std::collections::BTreeSet::new();
 
     for target in &targets {
+        let target_attr_root = target.attr_root();
         let args = build_nix_eval_jobs_args(
             flake_ref,
-            &target.attr_root,
+            &target_attr_root,
             gc_roots.path(),
             limits,
             executor_config.check_cache_status,
@@ -657,40 +834,62 @@ pub async fn evaluate_flake(
             return Err(NixError::Io("nix-eval-jobs stderr was not piped".to_owned()));
         };
 
-        let eval_future = async {
-            let mut stdout_lines = tokio::io::BufReader::new(stdout).lines();
-            let stderr_task = tokio::spawn(async move {
-                let mut reader = tokio::io::BufReader::new(stderr);
-                let mut tail = String::new();
-                let mut line = String::new();
-                while let Ok(read) = reader.read_line(&mut line).await {
-                    if read == 0 {
-                        break;
-                    }
-                    tail.push_str(&line);
-                    if tail.len() > 8_192 {
-                        let drain_to = tail.len() - 8_192;
-                        let cut = floor_boundary(&tail, drain_to);
-                        drop(tail.drain(..cut));
-                    }
-                    line.clear();
+        let mut stderr_task = tokio::spawn(async move {
+            let mut reader = stderr;
+            let mut buf = [0u8; STDERR_READ_CHUNK_BYTES];
+            let mut tail = std::collections::VecDeque::with_capacity(STDERR_TAIL_MAX_BYTES);
+            loop {
+                let read = reader.read(&mut buf).await?;
+                if read == 0 {
+                    break;
                 }
-                tail
-            });
+                append_bounded_tail(&mut tail, &buf[..read], STDERR_TAIL_MAX_BYTES);
+            }
+            let bytes: Vec<u8> = tail.into_iter().collect();
+            Ok::<String, std::io::Error>(String::from_utf8_lossy(&bytes).into_owned())
+        });
 
+        let eval_future = async {
+            let mut stdout_reader = tokio::io::BufReader::new(stdout);
+            let mut raw_line = Vec::new();
             let mut target_discovered = Vec::new();
             let mut target_errors = Vec::new();
+            let mut total_records = discovered.len() + eval_errors.len();
 
-            while let Some(line) =
-                stdout_lines.next_line().await.map_err(|error| NixError::Io(error.to_string()))?
-            {
+            loop {
+                match read_bounded_line(&mut stdout_reader, &mut raw_line, MAX_EVAL_LINE_BYTES)
+                    .await
+                    .map_err(|error| NixError::Io(error.to_string()))?
+                {
+                    BoundedLine::Eof => break,
+                    BoundedLine::TooLong => {
+                        return Err(NixError::EvalOutputLimitExceeded {
+                            target: target_attr_root.clone(),
+                            reason: "eval JSON line exceeds maximum allowed byte length",
+                        });
+                    },
+                    BoundedLine::Line => {},
+                }
+                let line = String::from_utf8(raw_line.clone()).map_err(|error| {
+                    NixError::InvalidEvalJson {
+                        line: String::from_utf8_lossy(&raw_line).into_owned(),
+                        reason: error.to_string(),
+                    }
+                })?;
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
+                total_records += 1;
+                if total_records > MAX_EVAL_JOBS {
+                    return Err(NixError::EvalOutputLimitExceeded {
+                        target: target_attr_root.clone(),
+                        reason: "eval job count exceeds maximum allowed records",
+                    });
+                }
                 match parse_eval_job_line(trimmed, target, system, nix_config)? {
                     ParsedEvalLine::Job(job) => {
-                        if seen_drvs.insert(job.flake_attr.clone()) {
+                        if seen_flake_attrs.insert(job.flake_attr.clone()) {
                             let report =
                                 job.to_eval_report(flake_ref, &executor_config.required_labels)?;
                             reporter.report_eval_job(&report).map_err(NixError::ReporterFailed)?;
@@ -704,11 +903,14 @@ pub async fn evaluate_flake(
             }
 
             let status = child.wait().await.map_err(|error| NixError::Io(error.to_string()))?;
-            let stderr_tail = stderr_task.await.unwrap_or_default();
+            let stderr_tail = (&mut stderr_task)
+                .await
+                .map_err(|error| NixError::Io(error.to_string()))?
+                .map_err(|error| NixError::Io(error.to_string()))?;
 
-            if !status.success() && target_discovered.is_empty() && target_errors.is_empty() {
+            if !status.success() && (status.code().is_none() || target_errors.is_empty()) {
                 return Err(NixError::EvalFailed {
-                    target: target.attr_root.clone(),
+                    target: target_attr_root.clone(),
                     exit_code: status.code(),
                     stderr_tail: stderr_tail.trim().to_owned(),
                 });
@@ -719,10 +921,19 @@ pub async fn evaluate_flake(
 
         let (target_discovered, target_errors) =
             match tokio::time::timeout(executor_config.eval_timeout, eval_future).await {
-                Ok(result) => result?,
+                Ok(Ok(pair)) => pair,
+                Ok(Err(error)) => {
+                    stderr_task.abort();
+                    drop(child.kill().await);
+                    drop(child.wait().await);
+                    return Err(error);
+                },
                 Err(_) => {
+                    stderr_task.abort();
+                    drop(child.kill().await);
+                    drop(child.wait().await);
                     return Err(NixError::EvalTimedOut {
-                        target: target.attr_root.clone(),
+                        target: target_attr_root,
                         timeout_secs: executor_config.eval_timeout.as_secs(),
                     });
                 },
@@ -735,6 +946,65 @@ pub async fn evaluate_flake(
     Ok(NixEvalResult { discovered, eval_errors, duration: started.elapsed(), gc_roots })
 }
 
+enum BoundedLine {
+    Eof,
+    Line,
+    TooLong,
+}
+
+async fn read_bounded_line<R>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    out.clear();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(if out.is_empty() { BoundedLine::Eof } else { BoundedLine::Line });
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Ok(BoundedLine::TooLong);
+            }
+            out.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            assert!(out.len() <= max_bytes);
+            return Ok(BoundedLine::Line);
+        }
+        let chunk_len = available.len();
+        if out.len().saturating_add(chunk_len) > max_bytes {
+            reader.consume(chunk_len);
+            return Ok(BoundedLine::TooLong);
+        }
+        out.extend_from_slice(available);
+        reader.consume(chunk_len);
+    }
+}
+
+fn append_bounded_tail(tail: &mut std::collections::VecDeque<u8>, data: &[u8], limit: usize) {
+    if limit == 0 || data.is_empty() {
+        return;
+    }
+    if data.len() >= limit {
+        tail.clear();
+        tail.extend(&data[data.len() - limit..]);
+        assert!(tail.len() <= limit);
+        return;
+    }
+    let overflow = tail.len().saturating_add(data.len()).saturating_sub(limit);
+    if overflow > 0 {
+        drop(tail.drain(..overflow));
+    }
+    tail.extend(data);
+    assert!(tail.len() <= limit);
+}
+
 pub async fn build_derivation(
     repo_dir: &std::path::Path,
     job: &DiscoveredNixJob,
@@ -742,6 +1012,8 @@ pub async fn build_derivation(
     masker: &crate::secrets::SecretMasker,
     log_sink: &dyn crate::logs::LogSink,
 ) -> Result<NixBuildOutcome, NixError> {
+    validate_drv_path(&job.drv_path)?;
+
     let build_home = TempDirGuard::create("garimpo-build-home")?;
     let build_tmp = TempDirGuard::create("garimpo-build-tmp")?;
     let scrubbed = crate::secrets::ScrubbedEnv::build(
@@ -840,13 +1112,13 @@ pub async fn build_derivation(
     })
 }
 
-pub fn evaluate_attic_push_gate(
+pub fn evaluate_attic_push_gate<'a>(
     build_succeeded: bool,
     context: &crate::config::RunContext,
     nix_config: &crate::config::NixConfig,
-    attic: Option<&AtticPushConfig>,
+    attic: Option<&'a AtticPushConfig>,
     store_paths: &[String],
-) -> Result<(), AtticSkipReason> {
+) -> Result<&'a AtticPushConfig, AtticSkipReason> {
     let Some(attic) = attic else {
         return Err(AtticSkipReason::NotConfigured);
     };
@@ -865,7 +1137,7 @@ pub fn evaluate_attic_push_gate(
     if store_paths.is_empty() {
         return Err(AtticSkipReason::NoStorePaths);
     }
-    Ok(())
+    Ok(attic)
 }
 
 pub async fn push_to_attic(
@@ -878,42 +1150,44 @@ pub async fn push_to_attic(
     log_budget: crate::logs::LogBudget,
     log_sink: &dyn crate::logs::LogSink,
 ) -> Result<AtticPushOutcome, NixError> {
-    if let Err(reason) =
-        evaluate_attic_push_gate(build_succeeded, context, nix_config, attic, store_paths)
-    {
-        return Ok(AtticPushOutcome::Skipped { reason });
+    let attic =
+        match evaluate_attic_push_gate(build_succeeded, context, nix_config, attic, store_paths) {
+            Ok(attic) => attic,
+            Err(reason) => return Ok(AtticPushOutcome::Skipped { reason }),
+        };
+
+    validate_attic_identifier("cache name", &attic.cache_name)?;
+    for path in store_paths {
+        validate_store_path(path)?;
     }
-    let Some(attic) = attic else {
-        return Ok(AtticPushOutcome::Skipped { reason: AtticSkipReason::NotConfigured });
-    };
 
     let xdg_dir = TempDirGuard::create("garimpo-attic-xdg")?;
     let home_dir = TempDirGuard::create("garimpo-attic-home")?;
     let tmp_dir = TempDirGuard::create("garimpo-attic-tmp")?;
     let attic_cfg_dir = xdg_dir.path().join("attic");
-    std::fs::create_dir_all(&attic_cfg_dir)
+    create_private_dir(&attic_cfg_dir)
         .map_err(|error| NixError::AtticConfigError(error.to_string()))?;
 
-    let config_toml =
+    let mut config_toml =
         render_attic_client_config(&attic.server_name, &attic.server_url, attic.token.expose())?;
     let config_path = attic_cfg_dir.join("config.toml");
-    write_private_file(&config_path, config_toml.as_bytes())?;
+    let write_res = write_private_file(&config_path, config_toml.as_bytes());
+    config_toml.zeroize();
+    write_res?;
 
-    let masker = crate::secrets::SecretMasker::from_secrets([&attic.token]);
+    let masker = crate::secrets::SecretMasker::from_secrets([&attic.token])
+        .map_err(NixError::SecretMasker)?;
     let recorder = crate::logs::BoundedLogRecorder::new(log_sink, log_budget);
 
-    let mut extra_env = std::collections::BTreeMap::new();
-    let xdg_key = crate::config::EnvKey::parse("XDG_CONFIG_HOME")
-        .map_err(|error| NixError::AtticConfigError(error.to_string()))?;
-    extra_env.insert(xdg_key, xdg_dir.path().display().to_string());
-    let scrubbed = crate::secrets::ScrubbedEnv::build(
+    let mut scrubbed = crate::secrets::ScrubbedEnv::build(
         runtime_env,
         home_dir.path(),
         tmp_dir.path(),
-        &extra_env,
+        &std::collections::BTreeMap::new(),
         &[],
         true,
     );
+    scrubbed.set_worker_var("XDG_CONFIG_HOME", xdg_dir.path().display().to_string());
 
     let target_cache = format!("{}:{}", attic.server_name, attic.cache_name);
     let mut command = tokio::process::Command::new(&attic.binary);
@@ -977,11 +1251,24 @@ pub async fn push_to_attic(
                 &masker,
                 &format!("attic push timed out after {}s", attic.timeout.as_secs()),
             );
-            AtticPushOutcome::Failed { exit_code: None, log_summary: recorder.finish() }
+            AtticPushOutcome::TimedOut { log_summary: recorder.finish() }
         },
     };
 
     Ok(outcome)
+}
+
+fn validate_attic_identifier(kind: &'static str, value: &str) -> Result<(), NixError> {
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return Err(NixError::AtticConfigError(format!("invalid attic {kind}: {value:?}")));
+    };
+    if !first.is_ascii_alphanumeric()
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(NixError::AtticConfigError(format!("invalid attic {kind}: {value:?}")));
+    }
+    Ok(())
 }
 
 fn render_attic_client_config(
@@ -989,17 +1276,25 @@ fn render_attic_client_config(
     server_url: &str,
     token: &str,
 ) -> Result<String, NixError> {
-    if server_name.is_empty()
-        || !server_name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        return Err(NixError::AtticConfigError(format!(
-            "invalid attic server name: {server_name:?}"
-        )));
-    }
-    if !(server_url.starts_with("http://") || server_url.starts_with("https://")) {
+    validate_attic_identifier("server name", server_name)?;
+    let url_rest =
+        server_url.strip_prefix("https://").or_else(|| server_url.strip_prefix("http://"));
+    let Some(host_and_path) = url_rest else {
         return Err(NixError::AtticConfigError(format!(
             "invalid attic server URL: {server_url:?}"
         )));
+    };
+    if host_and_path.is_empty()
+        || server_url.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(NixError::AtticConfigError(format!(
+            "invalid attic server URL: {server_url:?}"
+        )));
+    }
+    if token.is_empty() || token.bytes().any(|b| b.is_ascii_control()) {
+        return Err(NixError::AtticConfigError(
+            "attic token must be non-empty and contain no control characters".to_owned(),
+        ));
     }
     let escaped_url = serde_json::to_string(server_url)
         .map_err(|error| NixError::AtticConfigError(error.to_string()))?;
@@ -1055,22 +1350,18 @@ fn format_nix_check_run_summary(
         job.drv_path,
     );
     if !status.is_success() && !logs.tail_text.trim().is_empty() {
-        raw.push_str("\n#### Failure Logs\n\n```text\n");
+        let fence = crate::secrets::markdown_fence_for(&logs.tail_text);
+        raw.push_str("\n#### Failure Logs\n\n");
+        raw.push_str(&fence);
+        raw.push_str("text\n");
         raw.push_str(&logs.tail_text);
         if !raw.ends_with('\n') {
             raw.push('\n');
         }
-        raw.push_str("```\n");
+        raw.push_str(&fence);
+        raw.push('\n');
     }
     crate::secrets::sanitize_check_run_summary(&raw, masker, crate::secrets::CHECK_RUN_MAX_BYTES)
-}
-
-fn floor_boundary(text: &str, index: usize) -> usize {
-    let mut cut = index.min(text.len());
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    cut
 }
 
 #[cfg(test)]
@@ -1159,10 +1450,7 @@ mod tests {
             max_memory_size_mib: None,
         };
 
-        let checks_target = crate::nix::EvalTarget {
-            attr_root: "checks.x86_64-linux".to_owned(),
-            is_checks_root: true,
-        };
+        let checks_target = crate::nix::EvalTarget::Checks(crate::NixSystem::X86_64Linux);
         let check_line = concat!(
             r#"{"attr":"clippy","attrPath":["clippy"],"#,
             r#""drvPath":"/nix/store/abc-clippy.drv","name":"clippy","#,
@@ -1184,10 +1472,8 @@ mod tests {
         assert_eq!(job.cache_status, crate::nix::EvalCacheStatus::Cached);
         assert!(!job.rebuild);
 
-        let pkg_target = crate::nix::EvalTarget {
-            attr_root: "packages.x86_64-linux.default".to_owned(),
-            is_checks_root: false,
-        };
+        let pkg_target =
+            crate::nix::EvalTarget::ExtraOutput("packages.x86_64-linux.default".to_owned());
         let single_drv_line = concat!(
             r#"{"attr":"","attrPath":[],"drvPath":"/nix/store/def-app.drv","#,
             r#""name":"app","outputs":{"out":"/nix/store/uvw-app"},"#,
@@ -1249,8 +1535,9 @@ mod tests {
                 &nix_cfg,
                 Some(&attic),
                 &paths,
-            ),
-            Err(crate::nix::AtticSkipReason::BuildFailed)
+            )
+            .err(),
+            Some(crate::nix::AtticSkipReason::BuildFailed)
         );
         assert_eq!(
             crate::nix::evaluate_attic_push_gate(
@@ -1259,8 +1546,9 @@ mod tests {
                 &nix_cfg,
                 Some(&attic),
                 &paths,
-            ),
-            Err(crate::nix::AtticSkipReason::NotPushEvent)
+            )
+            .err(),
+            Some(crate::nix::AtticSkipReason::NotPushEvent)
         );
         assert_eq!(
             crate::nix::evaluate_attic_push_gate(
@@ -1269,8 +1557,9 @@ mod tests {
                 &nix_cfg,
                 Some(&attic),
                 &paths,
-            ),
-            Err(crate::nix::AtticSkipReason::BranchNotAllowedByConfig)
+            )
+            .err(),
+            Some(crate::nix::AtticSkipReason::BranchNotAllowedByConfig)
         );
         assert_eq!(
             crate::nix::evaluate_attic_push_gate(
@@ -1279,18 +1568,19 @@ mod tests {
                 &nix_cfg,
                 Some(&attic),
                 &paths,
-            ),
-            Err(crate::nix::AtticSkipReason::BranchNotAllowedByToken)
+            )
+            .err(),
+            Some(crate::nix::AtticSkipReason::BranchNotAllowedByToken)
         );
-        assert_eq!(
+        assert!(
             crate::nix::evaluate_attic_push_gate(
                 true,
                 &crate::config::RunContext::push("refs/heads/main"),
                 &nix_cfg,
                 Some(&attic),
                 &paths,
-            ),
-            Ok(())
+            )
+            .is_ok()
         );
     }
 
@@ -1382,7 +1672,7 @@ mod tests {
         assert!(recorded_argv.contains("--max-memory-size\n2048\n"));
 
         let secret = crate::secrets::SecretValue::new("attic_push_secret_99");
-        let masker = crate::secrets::SecretMasker::from_secrets([&secret]);
+        let masker = crate::secrets::SecretMasker::from_secrets([&secret]).unwrap();
         let sink = crate::logs::MemoryLogSink::new();
 
         let ok_build = crate::nix::build_derivation(
@@ -1443,5 +1733,118 @@ mod tests {
         let attic_logs = attic_sink.combined_text();
         assert!(!attic_logs.contains(secret.expose()));
         assert!(attic_logs.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn rejects_eval_worker_fork_bomb_and_invalid_eval_json_inputs() {
+        let ceiling = std::num::NonZeroU32::new(8_192).unwrap();
+        let limits = crate::nix::EvalLimits::for_memory_ceiling(
+            ceiling,
+            std::num::NonZeroU32::new(8).unwrap(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            limits.apply_config_overrides(
+                Some(std::num::NonZeroU16::new(64).unwrap()),
+                Some(std::num::NonZeroU32::new(64).unwrap()),
+            ),
+            Err(crate::nix::NixError::EvalWorkersExceedMax { workers: 64, .. })
+        ));
+        assert!(matches!(
+            limits.apply_config_overrides(
+                Some(std::num::NonZeroU16::new(2).unwrap()),
+                Some(std::num::NonZeroU32::new(128).unwrap()),
+            ),
+            Err(crate::nix::NixError::WorkerMemoryTooSmall { max_memory_size_mib: 128, .. })
+        ));
+
+        let target = crate::nix::EvalTarget::Checks(crate::NixSystem::X86_64Linux);
+        let nix_cfg = crate::config::NixConfig::default();
+
+        let unknown_sys = concat!(
+            r#"{"attr":"foo","drvPath":"/nix/store/abc-foo.drv","#,
+            r#""system":"riscv64-linux"}"#,
+        );
+        assert!(matches!(
+            crate::nix::parse_eval_job_line(
+                unknown_sys,
+                &target,
+                crate::NixSystem::X86_64Linux,
+                &nix_cfg,
+            ),
+            Err(crate::nix::NixError::InvalidEvalJson { .. })
+        ));
+
+        let bad_drv = r#"{"attr":"foo","drvPath":"--evil","system":"x86_64-linux"}"#;
+        assert!(matches!(
+            crate::nix::parse_eval_job_line(
+                bad_drv,
+                &target,
+                crate::NixSystem::X86_64Linux,
+                &nix_cfg,
+            ),
+            Err(crate::nix::NixError::InvalidEvalJson { .. })
+        ));
+
+        let bad_out = concat!(
+            r#"{"attr":"foo","drvPath":"/nix/store/abc-foo.drv","#,
+            r#""outputs":{"out":"--stdin"},"system":"x86_64-linux"}"#,
+        );
+        assert!(matches!(
+            crate::nix::parse_eval_job_line(
+                bad_out,
+                &target,
+                crate::NixSystem::X86_64Linux,
+                &nix_cfg,
+            ),
+            Err(crate::nix::NixError::InvalidEvalJson { .. })
+        ));
+
+        assert!(crate::nix::validate_flake_ref(".#injected").is_err());
+        assert!(crate::nix::validate_flake_ref("-bad").is_err());
+        assert!(crate::nix::TempDirGuard::create("../escape").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fails_closed_when_nix_eval_jobs_crashes_after_partial_output() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = crate::nix::TempDirGuard::create("garimpo-eval-crash").unwrap();
+        let mode = std::fs::metadata(temp.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let fake_eval = temp.path().join("fake-eval-crash");
+        let script = "#!/bin/sh\nset -eu\n\
+             printf '%s\\n' '{\"attr\":\"clippy\",\"attrPath\":[\"clippy\"],\
+             \"drvPath\":\"/nix/store/fake-clippy.drv\",\"name\":\"clippy\",\
+             \"outputs\":{\"out\":\"/nix/store/fake-clippy-out\"},\
+             \"cacheStatus\":\"notBuilt\",\"system\":\"x86_64-linux\"}'\n\
+             echo 'fatal: out of memory' >&2\n\
+             exit 137\n";
+        std::fs::write(&fake_eval, script).unwrap();
+        std::fs::set_permissions(&fake_eval, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let limits =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+        let mut exec_cfg = crate::nix::NixExecutorConfig::new(
+            limits,
+            crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+        );
+        exec_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
+
+        let err = crate::nix::evaluate_flake(
+            temp.path(),
+            ".",
+            &crate::config::NixConfig::default(),
+            crate::NixSystem::X86_64Linux,
+            &exec_cfg,
+            &crate::nix::NoopEvalReporter,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, crate::nix::NixError::EvalFailed { exit_code: Some(137), .. }));
     }
 }

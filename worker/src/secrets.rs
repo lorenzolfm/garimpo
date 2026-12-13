@@ -9,6 +9,22 @@ pub const DEFAULT_SAFE_PATH: &str = "/run/current-system/sw/bin:/usr/local/bin:/
 const MIN_DERIVED_PATTERN_LEN: usize = 6;
 const MIN_MULTILINE_LINE_LEN: usize = 4;
 
+const _: () = assert!(CHECK_RUN_MAX_BYTES == 65_535);
+const _: () = assert!(MIN_DERIVED_PATTERN_LEN >= MIN_MULTILINE_LINE_LEN);
+const _: () = assert!(matches!(REDACTED.as_bytes(), [_, ..]));
+const _: () = assert!(REDACTED_BYTES.len() == REDACTED.len());
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretMaskerError(String);
+
+impl std::fmt::Display for SecretMaskerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "failed to initialize secret masker: {}", self.0)
+    }
+}
+
+impl std::error::Error for SecretMaskerError {}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretValue {
     inner: String,
@@ -109,19 +125,23 @@ impl SecretStore {
 }
 
 #[derive(Debug, Clone)]
+enum MaskerEngine {
+    Empty,
+    Active { automaton: aho_corasick::AhoCorasick, max_pattern_len: std::num::NonZeroUsize },
+}
+
+#[derive(Debug, Clone)]
 pub struct SecretMasker {
-    automaton: Option<aho_corasick::AhoCorasick>,
-    max_pattern_len: usize,
+    engine: MaskerEngine,
 }
 
 impl SecretMasker {
     #[must_use]
     pub fn empty() -> Self {
-        Self { automaton: None, max_pattern_len: 0 }
+        Self { engine: MaskerEngine::Empty }
     }
 
-    #[must_use]
-    pub fn from_secrets<'a, I>(secrets: I) -> Self
+    pub fn from_secrets<'a, I>(secrets: I) -> Result<Self, SecretMaskerError>
     where
         I: IntoIterator<Item = &'a SecretValue>,
     {
@@ -131,35 +151,37 @@ impl SecretMasker {
         }
 
         if patterns.is_empty() {
-            return Self::empty();
+            return Ok(Self::empty());
         }
 
-        let max_pattern_len = patterns.iter().map(Vec::len).max().unwrap_or(0);
+        let max_len =
+            patterns.iter().map(Vec::len).max().and_then(std::num::NonZeroUsize::new).ok_or_else(
+                || SecretMaskerError("non-empty secret set had zero length".to_owned()),
+            )?;
         let pattern_list: Vec<Vec<u8>> = patterns.into_iter().collect();
         let automaton = aho_corasick::AhoCorasickBuilder::new()
             .match_kind(aho_corasick::MatchKind::LeftmostLongest)
             .build(&pattern_list)
-            .ok();
+            .map_err(|error| SecretMaskerError(error.to_string()))?;
 
-        match automaton {
-            Some(automaton) => Self { automaton: Some(automaton), max_pattern_len },
-            None => Self::empty(),
-        }
+        Ok(Self { engine: MaskerEngine::Active { automaton, max_pattern_len: max_len } })
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.automaton.is_none()
+        matches!(self.engine, MaskerEngine::Empty)
     }
 
     #[must_use]
     pub fn mask_bytes(&self, input: &[u8]) -> Vec<u8> {
-        let Some(automaton) = &self.automaton else {
+        let MaskerEngine::Active { automaton, .. } = &self.engine else {
             return input.to_vec();
         };
         let mut output = Vec::with_capacity(input.len());
         let mut cursor = 0usize;
         for mat in automaton.find_iter(input) {
+            assert!(mat.start() >= cursor);
+            assert!(mat.end() <= input.len());
             output.extend_from_slice(&input[cursor..mat.start()]);
             output.extend_from_slice(REDACTED_BYTES);
             cursor = mat.end();
@@ -178,6 +200,16 @@ impl SecretMasker {
     pub fn new_stream(&self) -> StreamMasker<'_> {
         StreamMasker { masker: self, pending: Vec::new() }
     }
+}
+
+fn collect_encoded_variants(value: &str, patterns: &mut std::collections::BTreeSet<Vec<u8>>) {
+    if value.len() < MIN_DERIVED_PATTERN_LEN {
+        return;
+    }
+    let bytes = value.as_bytes();
+    patterns.insert(base64::engine::general_purpose::STANDARD.encode(bytes).into_bytes());
+    patterns.insert(base64::engine::general_purpose::STANDARD_NO_PAD.encode(bytes).into_bytes());
+    patterns.insert(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes).into_bytes());
 }
 
 fn collect_secret_patterns(raw: &str, patterns: &mut std::collections::BTreeSet<Vec<u8>>) {
@@ -200,15 +232,9 @@ fn collect_secret_patterns(raw: &str, patterns: &mut std::collections::BTreeSet<
         }
     }
 
-    if raw.len() >= MIN_DERIVED_PATTERN_LEN {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
-        patterns.insert(encoded.into_bytes());
-        let url_encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw.as_bytes());
-        patterns.insert(url_encoded.into_bytes());
-    }
-    if trimmed.len() >= MIN_DERIVED_PATTERN_LEN && trimmed != raw {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(trimmed.as_bytes());
-        patterns.insert(encoded.into_bytes());
+    collect_encoded_variants(raw, patterns);
+    if trimmed != raw {
+        collect_encoded_variants(trimmed, patterns);
     }
 }
 
@@ -218,10 +244,16 @@ pub struct StreamMasker<'a> {
     pending: Vec<u8>,
 }
 
+impl Drop for StreamMasker<'_> {
+    fn drop(&mut self) {
+        self.pending.zeroize();
+    }
+}
+
 impl StreamMasker<'_> {
     #[must_use]
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
-        let Some(automaton) = &self.masker.automaton else {
+        let MaskerEngine::Active { automaton, max_pattern_len } = &self.masker.engine else {
             return chunk.to_vec();
         };
         if chunk.is_empty() {
@@ -229,11 +261,13 @@ impl StreamMasker<'_> {
         }
 
         self.pending.extend_from_slice(chunk);
-        let hold = self.masker.max_pattern_len.saturating_sub(1);
+        let hold = max_pattern_len.get().saturating_sub(1);
         if self.pending.len() <= hold {
             return Vec::new();
         }
         let safe_end = self.pending.len() - hold;
+        assert!(safe_end > 0);
+        assert!(safe_end <= self.pending.len());
 
         let mut output = Vec::with_capacity(safe_end);
         let mut cursor = 0usize;
@@ -255,11 +289,15 @@ impl StreamMasker<'_> {
             }
         }
 
+        assert!(cursor <= remainder_start);
+        assert!(remainder_start <= self.pending.len());
+
         if cursor < remainder_start {
             output.extend_from_slice(&self.pending[cursor..remainder_start]);
         }
 
         let remaining = self.pending.split_off(remainder_start);
+        self.pending.zeroize();
         self.pending = remaining;
         output
     }
@@ -269,8 +307,10 @@ impl StreamMasker<'_> {
         if self.pending.is_empty() {
             return Vec::new();
         }
-        let tail = std::mem::take(&mut self.pending);
-        self.masker.mask_bytes(&tail)
+        let mut tail = std::mem::take(&mut self.pending);
+        let masked = self.masker.mask_bytes(&tail);
+        tail.zeroize();
+        masked
     }
 }
 
@@ -333,9 +373,25 @@ pub fn sanitize_check_run_summary(raw: &str, masker: &SecretMasker, max_bytes: u
 }
 
 #[must_use]
+pub fn markdown_fence_for(content: &str) -> String {
+    let mut max_run = 0usize;
+    let mut current_run = 0usize;
+    for byte in content.bytes() {
+        if byte == b'`' {
+            current_run += 1;
+            if current_run > max_run {
+                max_run = current_run;
+            }
+        } else {
+            current_run = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
+}
+
+#[must_use]
 pub fn truncate_utf8_markdown(input: &str, max_bytes: usize) -> String {
     const NOTICE: &str = "\n...[truncated]";
-    const CLOSED_FENCE_NOTICE: &str = "\n```\n...[truncated]";
 
     if input.len() <= max_bytes {
         return input.to_owned();
@@ -343,24 +399,67 @@ pub fn truncate_utf8_markdown(input: &str, max_bytes: usize) -> String {
 
     if max_bytes <= NOTICE.len() {
         let boundary = floor_char_boundary(input, max_bytes);
-        return input[..boundary].to_owned();
+        let truncated = input[..boundary].to_owned();
+        assert!(truncated.len() <= max_bytes);
+        return truncated;
     }
 
-    let initial_limit = max_bytes.saturating_sub(CLOSED_FENCE_NOTICE.len());
-    let boundary = floor_char_boundary(input, initial_limit);
-    let prefix = &input[..boundary];
-    let fence_count = prefix.lines().filter(|line| line.trim_start().starts_with("```")).count();
+    let cut_plain = floor_char_boundary(input, max_bytes - NOTICE.len());
+    let Some(open_fence_len) = unclosed_backtick_fence(&input[..cut_plain]) else {
+        let mut result = String::with_capacity(cut_plain + NOTICE.len());
+        result.push_str(&input[..cut_plain]);
+        result.push_str(NOTICE);
+        assert!(result.len() <= max_bytes);
+        return result;
+    };
 
-    let suffix = if fence_count % 2 == 1 { CLOSED_FENCE_NOTICE } else { NOTICE };
-    let target_len = max_bytes.saturating_sub(suffix.len());
-    let cut = floor_char_boundary(input, target_len);
-    let mut result = String::with_capacity(cut + suffix.len());
-    result.push_str(&input[..cut]);
-    result.push_str(suffix);
+    let close_overhead = 1 + open_fence_len + NOTICE.len();
+    if max_bytes <= close_overhead {
+        let boundary = floor_char_boundary(input, max_bytes);
+        let truncated = input[..boundary].to_owned();
+        assert!(truncated.len() <= max_bytes);
+        return truncated;
+    }
+
+    let cut_closed = floor_char_boundary(input, max_bytes - close_overhead);
+    let mut result = String::with_capacity(max_bytes);
+    result.push_str(&input[..cut_closed]);
+    if let Some(remaining_fence_len) = unclosed_backtick_fence(&input[..cut_closed])
+        && remaining_fence_len <= open_fence_len
+    {
+        result.push('\n');
+        for _ in 0..remaining_fence_len {
+            result.push('`');
+        }
+    }
+    result.push_str(NOTICE);
+    assert!(result.len() <= max_bytes);
     result
 }
 
-fn floor_char_boundary(input: &str, max_bytes: usize) -> usize {
+fn unclosed_backtick_fence(text: &str) -> Option<usize> {
+    let mut active_fence: Option<usize> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let leading_ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+        if leading_ticks < 3 {
+            continue;
+        }
+        match active_fence {
+            None => {
+                active_fence = Some(leading_ticks);
+            },
+            Some(open_len) => {
+                if leading_ticks >= open_len && trimmed[leading_ticks..].trim().is_empty() {
+                    active_fence = None;
+                }
+            },
+        }
+    }
+    active_fence
+}
+
+pub(crate) fn floor_char_boundary(input: &str, max_bytes: usize) -> usize {
     if max_bytes >= input.len() {
         return input.len();
     }
@@ -368,6 +467,8 @@ fn floor_char_boundary(input: &str, max_bytes: usize) -> usize {
     while index > 0 && !input.is_char_boundary(index) {
         index -= 1;
     }
+    assert!(input.is_char_boundary(index));
+    assert!(index <= max_bytes);
     index
 }
 
@@ -420,14 +521,26 @@ impl ScrubbedEnv {
         include_nix_vars: bool,
     ) -> Self {
         let mut vars = std::collections::BTreeMap::new();
+        vars.insert("TERM".to_owned(), "dumb".to_owned());
+        vars.insert("NO_COLOR".to_owned(), "1".to_owned());
+        vars.insert("LC_ALL".to_owned(), "C.UTF-8".to_owned());
+
+        for (key, value) in step_env {
+            assert!(!crate::config::is_reserved_env_key(key.as_str()));
+            vars.insert(key.as_str().to_owned(), value.clone());
+        }
+
+        for (name, value) in step_secrets {
+            assert!(!crate::config::is_reserved_env_key(name.as_str()));
+            assert!(!step_env.keys().any(|env_key| env_key.as_str() == name.as_str()));
+            vars.insert(name.as_str().to_owned(), value.expose().to_owned());
+        }
+
         vars.insert("PATH".to_owned(), runtime.path.clone());
         vars.insert("HOME".to_owned(), home_dir.display().to_string());
         vars.insert("TMPDIR".to_owned(), tmp_dir.display().to_string());
         vars.insert("CI".to_owned(), "true".to_owned());
         vars.insert("GARIMPO".to_owned(), "true".to_owned());
-        vars.insert("TERM".to_owned(), "dumb".to_owned());
-        vars.insert("NO_COLOR".to_owned(), "1".to_owned());
-        vars.insert("LC_ALL".to_owned(), "C.UTF-8".to_owned());
 
         if include_nix_vars {
             if let Some(nix_remote) = &runtime.nix_remote {
@@ -441,15 +554,11 @@ impl ScrubbedEnv {
             vars.insert("SSL_CERT_FILE".to_owned(), cert_file.clone());
         }
 
-        for (key, value) in step_env {
-            vars.insert(key.as_str().to_owned(), value.clone());
-        }
-
-        for (name, value) in step_secrets {
-            vars.insert(name.as_str().to_owned(), value.expose().to_owned());
-        }
-
         Self { vars }
+    }
+
+    pub(crate) fn set_worker_var(&mut self, key: &'static str, value: String) {
+        self.vars.insert(key.to_owned(), value);
     }
 
     pub fn apply_to_tokio_command(&self, command: &mut tokio::process::Command) {
@@ -471,7 +580,7 @@ mod tests {
     fn masks_secrets_across_arbitrary_stream_chunk_boundaries() {
         let secret_a = crate::secrets::SecretValue::new("ghp_SuperSecretToken123456");
         let secret_b = crate::secrets::SecretValue::new("ghp_SuperSecretToken123456_extended");
-        let masker = crate::secrets::SecretMasker::from_secrets([&secret_a, &secret_b]);
+        let masker = crate::secrets::SecretMasker::from_secrets([&secret_a, &secret_b]).unwrap();
 
         let payload = format!("start {} middle {} end", secret_a.expose(), secret_b.expose());
 
@@ -506,7 +615,7 @@ mod tests {
             "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY-----",
         );
         let token = crate::secrets::SecretValue::new("attic_live_secret_987654321");
-        let masker = crate::secrets::SecretMasker::from_secrets([&pem, &token]);
+        let masker = crate::secrets::SecretMasker::from_secrets([&pem, &token]).unwrap();
 
         let encoded = base64::engine::general_purpose::STANDARD.encode(token.as_bytes());
         let text = format!(
@@ -522,7 +631,7 @@ mod tests {
     #[test]
     fn sanitizes_check_run_summary_with_ansi_split_secrets_and_byte_limit() {
         let secret = crate::secrets::SecretValue::new("ghs_SecretSplitByAnsiColor99");
-        let masker = crate::secrets::SecretMasker::from_secrets([&secret]);
+        let masker = crate::secrets::SecretMasker::from_secrets([&secret]).unwrap();
 
         let raw = "```log\n\x1b[31mghs_SecretSplit\x1b[0mByAnsiColor99 failed\n```\n";
         let sanitized = crate::secrets::sanitize_check_run_summary(
@@ -568,5 +677,33 @@ mod tests {
         let formatted = format!("{secret:?}");
         assert_eq!(formatted, crate::secrets::REDACTED);
         assert!(!formatted.contains("never-print-me"));
+    }
+
+    #[test]
+    fn truncate_utf8_markdown_preserves_bound_and_balances_fences_at_every_limit() {
+        let input =
+            "header\n```text\nline1\nline2\n```\nfooter\n```log\ninside_fence_body_data\n```";
+        for max_bytes in 0..=input.len() + 4 {
+            let truncated = crate::secrets::truncate_utf8_markdown(input, max_bytes);
+            assert!(
+                truncated.len() <= max_bytes,
+                "exceeded max_bytes={max_bytes}: len={}",
+                truncated.len()
+            );
+            if max_bytes >= 32 {
+                assert!(
+                    crate::secrets::unclosed_backtick_fence(&truncated).is_none(),
+                    "left unclosed fence at max_bytes={max_bytes}: {truncated:?}"
+                );
+            }
+        }
+
+        let tricky = "0123456789\n```\nabcdefghijklmnopqrstuvwxyz";
+        let truncated = crate::secrets::truncate_utf8_markdown(tricky, 30);
+        assert!(truncated.len() <= 30);
+        assert!(crate::secrets::unclosed_backtick_fence(&truncated).is_none());
+
+        assert_eq!(crate::secrets::markdown_fence_for("no ticks"), "```");
+        assert_eq!(crate::secrets::markdown_fence_for("has ``` inside"), "````");
     }
 }
