@@ -129,5 +129,11 @@ jobs:
 
       - name: Check public repository fork-PR approval policy drift
         env:
-          GH_TOKEN: ${{ secrets.HARDENING_AUDIT_TOKEN || github.token }}
-        run: ./scripts/harden-public-repos.sh --check
+          GH_TOKEN: ${{ secrets.HARDENING_AUDIT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "HARDENING_AUDIT_TOKEN is not set: github.token cannot read other repos" >&2
+            exit 1
+          fi
+          ./scripts/harden-public-repos.sh --check
