@@ -155,8 +155,10 @@ export const handleError: HandleServerError = ({ error, event, status }) => {
   }
 
   const errorId = randomUUID().slice(0, 8);
+  const { method } = event.request;
+  const { pathname } = event.url;
   console.error(
-    `[error:${errorId}] Unhandled server error (${status}) on ${event.request.method} ${event.url.pathname}:`,
+    `[error:${errorId}] Unhandled server error (${status}) on ${method} ${pathname}:`,
     error,
   );
 

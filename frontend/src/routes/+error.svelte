@@ -17,9 +17,13 @@
       {notFound ? "Page not found" : "Something went wrong"}
     </h1>
     <p class="mt-3 text-sm leading-relaxed text-fg-secondary">
-      {notFound
-        ? "The page you requested does not exist or may have moved. Return to the overview or try loading this page again."
-        : "Something went wrong while loading this page. Return to the overview or try loading this page again."}
+      {#if notFound}
+        The page you requested does not exist or may have moved. Return to the overview or try
+        loading this page again.
+      {:else}
+        Something went wrong while loading this page. Return to the overview or try loading this
+        page again.
+      {/if}
     </p>
     {#if errorId}
       <p class="mt-4 font-mono text-xs text-fg-muted">
