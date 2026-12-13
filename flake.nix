@@ -844,6 +844,7 @@
               ./frontend/scripts
               ./frontend/src
               ./frontend/svelte.config.js
+              ./frontend/tests
               ./frontend/tsconfig.json
               ./frontend/vite.config.ts
             ];
@@ -887,6 +888,7 @@
               cp -r ${./proto} ../proto
               npm run check
               npm run format:check
+              npm test
               runHook postBuild
             '';
             installPhase = ''

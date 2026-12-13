@@ -8,6 +8,7 @@ import {
   Metadata,
   type ServiceError,
   credentials,
+  status as grpcStatus,
 } from "@grpc/grpc-js";
 
 const CHANNEL_OPTIONS = {
@@ -18,8 +19,19 @@ const CHANNEL_OPTIONS = {
 
 const TIMEOUT_MS_DEFAULT = 5_000;
 const TIMEOUT_MS_MAX = 30_000;
+const STATUS_CHECK_TIMEOUT_MS = 2_000;
 const DEV_GARIMPO_GRPC_TARGET = "127.0.0.1:50051";
 const DEV_GARIMPO_ADMIN_GRPC_TARGET = "127.0.0.1:50052";
+
+export type BackendStatus =
+  { state: "connected" } | { state: "error"; label: string; guidance: string };
+
+export class EndpointConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EndpointConfigError";
+  }
+}
 
 let ciClient: GarimpoServiceClient | undefined;
 let controlClient: ControlServiceClient | undefined;
@@ -28,19 +40,19 @@ let adminClient: AdminServiceClient | undefined;
 function parseEndpoint(name: string, raw: string | undefined, devDefault: string): string {
   if (raw === undefined) {
     if (env.NODE_ENV === "production") {
-      throw new Error(`${name} is required when NODE_ENV=production`);
+      throw new EndpointConfigError(`${name} is required when NODE_ENV=production`);
     }
     return devDefault;
   }
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
-    throw new Error(`${name} must not be empty`);
+    throw new EndpointConfigError(`${name} must not be empty`);
   }
   if (/\s/.test(trimmed)) {
-    throw new Error(`${name} must not contain whitespace`);
+    throw new EndpointConfigError(`${name} must not contain whitespace`);
   }
   if (/^https?:\/\//i.test(trimmed)) {
-    throw new Error(`${name} must be a gRPC target (host:port), not an HTTP URL`);
+    throw new EndpointConfigError(`${name} must be a gRPC target (host:port), not an HTTP URL`);
   }
   return trimmed;
 }
@@ -116,11 +128,43 @@ export function unary<Client, Req, Res>(
   });
 }
 
-export async function ping(): Promise<string> {
+export async function ping(timeoutMs: number): Promise<string> {
   const client = ci();
-  const response = await unary(client, client.ping, {});
+  const response = await unary(client, client.ping, {}, { timeoutMs });
   if (response.message.length === 0) {
     throw new Error("gRPC Ping returned an empty message");
   }
   return response.message;
+}
+
+export function classifyBackendError(error: unknown): Extract<BackendStatus, { state: "error" }> {
+  if (error instanceof EndpointConfigError) {
+    return {
+      state: "error",
+      label: "Backend configuration error",
+      guidance: "Check the GARIMPO_GRPC_URL configuration on the server, then try again.",
+    };
+  }
+  if ((error as Partial<ServiceError> | null)?.code === grpcStatus.DEADLINE_EXCEEDED) {
+    return {
+      state: "error",
+      label: "Connection timed out",
+      guidance: "The control plane did not respond in time. Try again or inspect server logs.",
+    };
+  }
+  return {
+    state: "error",
+    label: "Control plane unreachable",
+    guidance: "Verify the backend service is running, then try again.",
+  };
+}
+
+export async function checkBackendStatus(): Promise<BackendStatus> {
+  try {
+    await ping(STATUS_CHECK_TIMEOUT_MS);
+    return { state: "connected" };
+  } catch (error) {
+    console.error("Control plane status check failed:", error);
+    return classifyBackendError(error);
+  }
 }
