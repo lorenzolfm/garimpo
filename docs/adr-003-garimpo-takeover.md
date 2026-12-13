@@ -1,13 +1,19 @@
 # ADR-003: This Repository Becomes `garimpo` and Takes Over the Standalone `garimpo` Project
 
-- **Status:** Proposed
+- **Status:** Accepted (implementation in progress, see "Implementation status" below)
 - **Date:** 2026-12-12
 - **Issue:** [lorenzolfm/ci#29](https://github.com/lorenzolfm/ci/issues/29)
 - **Related:** #30 (port the domain code), #31 (retire the old repo), #32 (rename `ci` → `garimpo`), #3, #12–#18, #22, #24, #25, #27, [ADR-001](adr-001-shared-rust-nix-ci.md), [ADR-002](adr-002-desktop-offhours-and-multiarch.md)
 
 **Notation.** `#N` is an issue or PR in this repository. `old#N` is an issue or PR in the standalone `lorenzolfm/garimpo` repository as it stands today. Once the GitHub repos are renamed (§3.2), a link written as `lorenzolfm/garimpo#N` before the rename will resolve to *this* repository's issue N, so this document does not use that form for the old repo.
 
-Every claim about the old repo below was checked against `lorenzolfm/garimpo` at `origin/main` = `37a48d5` (old#41, 2026-12-12). Every claim about this repo was checked against branch `rename-garimpo` (#32) at `1b6d189`.
+Every claim about the old repo below was checked against `lorenzolfm/garimpo` at `origin/main` = `37a48d5` (old#41, 2026-12-12). Every claim about this repo was checked against branch `rename-garimpo` (#32) at `1b6d189`. The sections below describe that snapshot. They are not kept up to date. What has landed on `main` since then:
+
+**Implementation status (2026-12-13, `main` = `168507b`).**
+
+- Done: #32 merged, including the §5.4 leftovers (`GARIMPO_*` env vars, the dev database string). #35 (#12) landed the schema along the lines of §7.2: `job_kind` has `fuzz` / `mutation`, `job_state` has `stopping` / `crashed` / `incomplete` / `preempted`, and `projects.default_branch`, `jobs.target_id` and `jobs.summary_json` exist. #56 (#30) ported `scheduler`, `artifacts`, `project_config`, `runner`, `nix/runner-entrypoint.nix`, the two-pass `dev mutants`, multi-file `handlers/build.rs`, the `ast-grep` rule and `docs/design/002`–`006`.
+- Diverges from §7.3: `main` has both #12's `ControlService` and the old `ProjectsService` / `RunsService`, and the two overlap (`TriggerRun`, `CancelRun`, `ListRuns`, `GetRun`; `ListProjects` vs `ListDomainProjects`). §7.3's "keep one set" is still open.
+- Not started: porting the admin sign-in UI (§5.1 `frontend/`, #17), the homelab cutover (§9 steps 3–4), the GitHub repo rename and GHCR steps (§3.2), and #31.
 
 ---
 
