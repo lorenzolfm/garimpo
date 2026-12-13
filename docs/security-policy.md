@@ -728,7 +728,7 @@ If we ever decide to run **third-party / fork PRs** on self-hosted hardware (for
 
 ## 7. Rollout & Verification Checklist
 
-- [ ] **Layer 1 (Immediate):** Run `./scripts/harden-public-repos.sh --apply` to switch all 29 public `lorenzolfm` repos from `first_time_contributors` to `all_external_contributors`.
+- [x] **Layer 1 (Immediate):** Run `./scripts/harden-public-repos.sh --apply` to switch all 29 public `lorenzolfm` repos from `first_time_contributors` to `all_external_contributors` (applied & verified with `--check` on 2026-12-12: `total=29 ok=29 drifted=0 errors=0`).
 - [ ] **Layer 1 (Bonus hygiene):** Tighten `default_workflow_permissions` from `write` to `read` on `lorenzolfm/ansible` and `lorenzolfm/lorenzolfm`.
 - [ ] **Layer 1 (Ongoing):** Add a weekly scheduled drift check running `./scripts/harden-public-repos.sh --check` (or run it whenever creating a new public repo).
 - [ ] **Layer 2 (Per-repo rollout):** Adopt the canonical `runs-on` fallback snippet (Section 3) in `elo`, `serialmint`, `garimpo`, `lune`, `nixos`, and `wt` before enabling self-hosted runners on any public repo.
