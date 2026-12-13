@@ -26,9 +26,13 @@ export const load: PageServerLoad = async () => {
         id: project.id.toString(),
         slug: project.slug,
         repository: `${project.githubOwner}/${project.githubRepo}`,
+        githubRepoId: project.githubRepoId.toString(),
         visibility: project.visibility === ProjectVisibility.PRIVATE ? "private" : "public",
         labels: project.defaultLabels,
+        trustedAuthors: project.trustPolicy?.trustedAuthors ?? [],
+        allowForks: project.trustPolicy?.allowForks ?? false,
         enabled: project.enabled,
+        managedInGit: project.managedInGit,
       })),
       problem: null,
     };

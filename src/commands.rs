@@ -13,6 +13,12 @@ commands:
   admin mcp-token create  mint an MCP token (--name <agent> --scope read --ttl <=30d)
   admin mcp-token list    list MCP tokens
   admin mcp-token revoke  revoke an MCP token (--name <agent>)
+  admin pairing-token create --machine <name> [--ttl <duration>] [--label <label>...]
+                          create a one-time worker pairing token (prints token on stdout)
+  admin worker list       list paired workers
+  admin worker revoke --machine <name>
+                          revoke an active worker so it cannot lease jobs \
+                          (frees name for re-pairing)
   --version               print garimpo version
   --help                  show this help message";
 
@@ -28,11 +34,21 @@ pub(crate) enum Command {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum AdminCommand {
-    Create,
-    Deactivate,
-    RemovePasskeys,
-    McpToken(McpTokenCommand),
+pub(crate) struct PairingTokenCreateArgs {
+    pub(crate) machine: database::types::ci::WorkerName,
+    pub(crate) ttl: database::queries::ci_workers::PairingTokenTtl,
+    pub(crate) labels: database::types::ci::Labels,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PairingTokenCommand {
+    Create(PairingTokenCreateArgs),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorkerCommand {
+    List,
+    Revoke { machine: database::types::ci::WorkerName },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +81,16 @@ impl EmailAdminCommand {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AdminCommand {
+    Create,
+    Deactivate,
+    RemovePasskeys,
+    McpToken(McpTokenCommand),
+    PairingToken(PairingTokenCommand),
+    Worker(WorkerCommand),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UsageError {
     NonUtf8Argument,
@@ -76,6 +102,12 @@ pub(crate) enum UsageError {
     MissingMcpTokenSubcommand,
     UnknownMcpTokenSubcommand,
     InvalidMcpTokenArguments(&'static str),
+    MissingPairingTokenSubcommand,
+    UnknownPairingTokenSubcommand,
+    InvalidPairingTokenArgs(&'static str),
+    MissingWorkerSubcommand,
+    UnknownWorkerSubcommand,
+    InvalidWorkerArgs(&'static str),
 }
 
 impl std::fmt::Display for UsageError {
@@ -101,13 +133,27 @@ impl std::fmt::Display for UsageError {
                 write!(f, "unknown mcp-token subcommand\n\n{USAGE}")
             },
             Self::InvalidMcpTokenArguments(reason) => write!(f, "{reason}\n\n{USAGE}"),
+            Self::MissingPairingTokenSubcommand => {
+                write!(f, "missing pairing-token subcommand\n\n{USAGE}")
+            },
+            Self::UnknownPairingTokenSubcommand => {
+                write!(f, "unknown pairing-token subcommand\n\n{USAGE}")
+            },
+            Self::InvalidPairingTokenArgs(reason) => {
+                write!(f, "invalid arguments for 'admin pairing-token create': {reason}\n\n{USAGE}")
+            },
+            Self::MissingWorkerSubcommand => write!(f, "missing worker subcommand\n\n{USAGE}"),
+            Self::UnknownWorkerSubcommand => write!(f, "unknown worker subcommand\n\n{USAGE}"),
+            Self::InvalidWorkerArgs(reason) => {
+                write!(f, "invalid arguments for 'admin worker': {reason}\n\n{USAGE}")
+            },
         }
     }
 }
 
 impl std::error::Error for UsageError {}
 
-fn next_flag_value<'a>(
+fn next_mcp_flag_value<'a>(
     flag: &'a str,
     rest: &mut std::slice::Iter<'_, &'a str>,
     missing: &'static str,
@@ -132,7 +178,7 @@ fn parse_mcp_token_create(args: &[&str]) -> Result<McpTokenCommand, UsageError> 
                         "duplicate --name flag for 'admin mcp-token create'",
                     ));
                 }
-                let raw = next_flag_value(
+                let raw = next_mcp_flag_value(
                     arg,
                     &mut iter,
                     "missing value for --name in 'admin mcp-token create'",
@@ -151,7 +197,7 @@ fn parse_mcp_token_create(args: &[&str]) -> Result<McpTokenCommand, UsageError> 
                         "duplicate --scope flag for 'admin mcp-token create'",
                     ));
                 }
-                let raw = next_flag_value(
+                let raw = next_mcp_flag_value(
                     arg,
                     &mut iter,
                     "missing value for --scope in 'admin mcp-token create'",
@@ -167,7 +213,7 @@ fn parse_mcp_token_create(args: &[&str]) -> Result<McpTokenCommand, UsageError> 
                         "duplicate --ttl flag for 'admin mcp-token create'",
                     ));
                 }
-                let raw = next_flag_value(
+                let raw = next_mcp_flag_value(
                     arg,
                     &mut iter,
                     "missing value for --ttl in 'admin mcp-token create'",
@@ -207,7 +253,7 @@ fn parse_mcp_token_revoke(args: &[&str]) -> Result<McpTokenCommand, UsageError> 
                     "duplicate --name flag for 'admin mcp-token revoke'",
                 ));
             }
-            let raw = next_flag_value(
+            let raw = next_mcp_flag_value(
                 arg,
                 &mut iter,
                 "missing value for --name in 'admin mcp-token revoke'",
@@ -244,6 +290,133 @@ fn parse_mcp_token(args: &[&str]) -> Result<McpTokenCommand, UsageError> {
     }
 }
 
+const TTL_TEXT_BYTES_MAX: usize = 32;
+
+fn parse_ttl(raw: &str) -> Result<database::queries::ci_workers::PairingTokenTtl, &'static str> {
+    if raw.is_empty() || raw.len() > TTL_TEXT_BYTES_MAX {
+        return Err("--ttl must be a duration in 1s..=24h (e.g. 15m, 1h, 24h)");
+    }
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+    let mut total_secs: u64 = 0;
+    while index < bytes.len() {
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == start || index >= bytes.len() {
+            return Err("--ttl must use s, m, or h units (e.g. 15m, 1h, 24h)");
+        }
+        let number: u64 = raw[start..index].parse().map_err(|_| "--ttl duration overflows")?;
+        let unit_secs: u64 = match bytes[index] {
+            b's' => 1,
+            b'm' => 60,
+            b'h' => 3_600,
+            _ => return Err("--ttl must use s, m, or h units (e.g. 15m, 1h, 24h)"),
+        };
+        index += 1;
+        let part = number.checked_mul(unit_secs).ok_or("--ttl duration overflows")?;
+        total_secs = total_secs.checked_add(part).ok_or("--ttl duration overflows")?;
+    }
+    database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_secs(
+        total_secs,
+    ))
+    .map_err(|_| "--ttl must be in 1s..=24h")
+}
+
+fn next_flag_value<'a>(flag: &'a str, rest: &'a [&'a str], index: &mut usize) -> Option<&'a str> {
+    assert!(*index < rest.len());
+    if let Some(value) = flag.split_once('=').map(|(_, value)| value) {
+        return Some(value);
+    }
+    let value = rest.get(*index + 1).copied()?;
+    *index += 1;
+    Some(value)
+}
+
+fn parse_pairing_token_create(args: &[&str]) -> Result<PairingTokenCreateArgs, UsageError> {
+    let mut machine: Option<&str> = None;
+    let mut ttl_raw: Option<&str> = None;
+    let mut labels_raw: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index];
+        if arg == "--machine" || arg.starts_with("--machine=") {
+            if machine.is_some() {
+                return Err(UsageError::InvalidPairingTokenArgs("--machine specified twice"));
+            }
+            let value = next_flag_value(arg, args, &mut index)
+                .ok_or(UsageError::InvalidPairingTokenArgs("--machine requires a value"))?;
+            machine = Some(value);
+        } else if arg == "--ttl" || arg.starts_with("--ttl=") {
+            if ttl_raw.is_some() {
+                return Err(UsageError::InvalidPairingTokenArgs("--ttl specified twice"));
+            }
+            let value = next_flag_value(arg, args, &mut index)
+                .ok_or(UsageError::InvalidPairingTokenArgs("--ttl requires a value"))?;
+            ttl_raw = Some(value);
+        } else if arg == "--label" || arg.starts_with("--label=") {
+            if labels_raw.len() >= database::types::ci::LABELS_COUNT_MAX {
+                return Err(UsageError::InvalidPairingTokenArgs(
+                    "--label must be valid unique labels, at most 32 entries",
+                ));
+            }
+            let value = next_flag_value(arg, args, &mut index)
+                .ok_or(UsageError::InvalidPairingTokenArgs("--label requires a value"))?;
+            labels_raw.push(value.to_owned());
+        } else {
+            return Err(UsageError::InvalidPairingTokenArgs("unknown flag or positional argument"));
+        }
+        index += 1;
+    }
+    let machine_raw =
+        machine.ok_or(UsageError::InvalidPairingTokenArgs("--machine <name> is required"))?;
+    let machine = database::types::ci::WorkerName::parse(machine_raw.to_owned()).map_err(|_| {
+        UsageError::InvalidPairingTokenArgs(
+            "--machine must be lowercase alphanumeric words joined by '-', at most 64 bytes",
+        )
+    })?;
+    let ttl = match ttl_raw {
+        Some(raw) => parse_ttl(raw).map_err(UsageError::InvalidPairingTokenArgs)?,
+        None => database::queries::ci_workers::PairingTokenTtl::try_new(
+            features::ci_workers::PAIRING_TOKEN_TTL_DEFAULT,
+        )
+        .unwrap_or_else(|_| unreachable!("default pairing token TTL is valid")),
+    };
+    let labels = database::types::ci::Labels::parse(labels_raw).map_err(|_| {
+        UsageError::InvalidPairingTokenArgs(
+            "--label must be valid unique labels, at most 32 entries",
+        )
+    })?;
+    Ok(PairingTokenCreateArgs { machine, ttl, labels })
+}
+
+fn parse_worker_revoke(args: &[&str]) -> Result<database::types::ci::WorkerName, UsageError> {
+    let mut machine: Option<&str> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index];
+        if arg == "--machine" || arg.starts_with("--machine=") {
+            if machine.is_some() {
+                return Err(UsageError::InvalidWorkerArgs("--machine specified twice"));
+            }
+            let value = next_flag_value(arg, args, &mut index)
+                .ok_or(UsageError::InvalidWorkerArgs("--machine requires a value"))?;
+            machine = Some(value);
+        } else {
+            return Err(UsageError::InvalidWorkerArgs("unknown flag or positional argument"));
+        }
+        index += 1;
+    }
+    let machine_raw =
+        machine.ok_or(UsageError::InvalidWorkerArgs("--machine <name> is required"))?;
+    database::types::ci::WorkerName::parse(machine_raw.to_owned()).map_err(|_| {
+        UsageError::InvalidWorkerArgs(
+            "--machine must be lowercase alphanumeric words joined by '-', at most 64 bytes",
+        )
+    })
+}
+
 impl Command {
     pub(crate) fn parse(
         arguments: impl IntoIterator<Item = std::ffi::OsString>,
@@ -261,6 +434,24 @@ impl Command {
             ["admin", "mcp-token", rest @ ..] => {
                 Ok(Self::Admin(AdminCommand::McpToken(parse_mcp_token(rest)?)))
             },
+            ["admin", "pairing-token"] => Err(UsageError::MissingPairingTokenSubcommand),
+            ["admin", "pairing-token", "create", rest @ ..] => {
+                let args = parse_pairing_token_create(rest)?;
+                Ok(Self::Admin(AdminCommand::PairingToken(PairingTokenCommand::Create(args))))
+            },
+            ["admin", "pairing-token", _, ..] => Err(UsageError::UnknownPairingTokenSubcommand),
+            ["admin", "worker"] => Err(UsageError::MissingWorkerSubcommand),
+            ["admin", "worker", "list"] => {
+                Ok(Self::Admin(AdminCommand::Worker(WorkerCommand::List)))
+            },
+            ["admin", "worker", "list", _, ..] => {
+                Err(UsageError::InvalidWorkerArgs("unexpected argument for 'admin worker list'"))
+            },
+            ["admin", "worker", "revoke", rest @ ..] => {
+                let machine = parse_worker_revoke(rest)?;
+                Ok(Self::Admin(AdminCommand::Worker(WorkerCommand::Revoke { machine })))
+            },
+            ["admin", "worker", _, ..] => Err(UsageError::UnknownWorkerSubcommand),
             ["admin", subcommand, rest @ ..] => {
                 let (admin, email_cmd) = match *subcommand {
                     "create" => (AdminCommand::Create, EmailAdminCommand::Create),
@@ -421,6 +612,171 @@ async fn remove_passkeys(
         },
         features::admin_passkeys::RemoveAllOutcome::NoPasskey => {
             Err("admin remove-passkeys: the admin of that email has no live passkey".to_owned())
+        },
+    }
+}
+
+pub(crate) async fn admin_pairing_token_create(
+    settings: crate::environment::Settings,
+    args: PairingTokenCreateArgs,
+) -> Result<(), String> {
+    let crate::environment::Settings { database_url, .. } = settings;
+    let (database, close_pool) =
+        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
+    drop(database_url);
+    let mut out = std::io::stdout().lock();
+    let mut err = std::io::stderr().lock();
+    let created = pairing_token_create(&database, &sessions, &args, &mut out, &mut err).await;
+    close_pool.close();
+    close_sessions.close();
+    created
+}
+
+async fn pairing_token_create(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    args: &PairingTokenCreateArgs,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    let pool = database.pool();
+    let issued = database::within(
+        database::Budget::of(1),
+        features::ci_workers::create_pairing_token(
+            &pool,
+            &args.labels,
+            Some(args.machine.clone()),
+            args.ttl,
+        ),
+    )
+    .await
+    .map_err(|error| format!("admin pairing-token create: {error}"))?;
+    let length = issued.token.len() + 1;
+    let mut line = zeroize::Zeroizing::new(String::with_capacity(length));
+    line.push_str(&issued.token);
+    line.push('\n');
+    assert_eq!(line.len(), length);
+    assert_eq!(line.capacity(), length);
+    let shown = out.write_all(line.as_bytes()).and_then(|()| out.flush());
+    drop(line);
+    shown
+        .map_err(|error| format!("the pairing token was created, and it wasn't shown: {error}"))?;
+    drop(writeln!(
+        err,
+        "pairing token #{} for {} expires at {}",
+        *issued.id,
+        args.machine.as_str(),
+        issued.expires_at
+    ));
+    drop(err.flush());
+    Ok(())
+}
+
+pub(crate) async fn admin_worker_list(
+    settings: crate::environment::Settings,
+) -> Result<(), String> {
+    let crate::environment::Settings { database_url, .. } = settings;
+    let (database, close_pool) =
+        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
+    drop(database_url);
+    let mut out = std::io::stdout().lock();
+    let listed = worker_list(&database, &sessions, &mut out).await;
+    close_pool.close();
+    close_sessions.close();
+    listed
+}
+
+async fn worker_list(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    let pool = database.pool();
+    let limit = std::num::NonZeroU16::new(features::ci_workers::LIST_LIMIT_MAX)
+        .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX is positive"));
+    let workers =
+        database::within(database::Budget::of(1), features::ci_workers::list_workers(&pool, limit))
+            .await
+            .map_err(|error| format!("admin worker list: {error}"))?;
+    for worker in workers {
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}/{}\t{}",
+            *worker.id,
+            worker.name.as_str(),
+            worker.lifecycle.status().label(),
+            worker.target.os().label(),
+            worker.target.arch().label(),
+            worker.last_heartbeat_at
+        )
+        .map_err(|error| format!("admin worker list: {error}"))?;
+    }
+    out.flush().map_err(|error| format!("admin worker list: {error}"))
+}
+
+pub(crate) async fn admin_worker_revoke(
+    settings: crate::environment::Settings,
+    machine: database::types::ci::WorkerName,
+) -> Result<(), String> {
+    let crate::environment::Settings { database_url, .. } = settings;
+    let (database, close_pool) =
+        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
+    drop(database_url);
+    let mut out = std::io::stdout().lock();
+    let revoked = worker_revoke(&database, &sessions, &machine, &mut out).await;
+    close_pool.close();
+    close_sessions.close();
+    revoked
+}
+
+async fn worker_revoke(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    machine: &database::types::ci::WorkerName,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    let pool = database.pool();
+    let outcome = database::within(
+        database::Budget::of(1),
+        features::ci_workers::revoke_worker_by_name(&pool, machine),
+    )
+    .await
+    .map_err(|error| format!("admin worker revoke: {error}"))?;
+    match outcome {
+        database::queries::ci_workers::RevokeWorkerOutcome::Revoked(worker) => {
+            writeln!(out, "revoked worker {} (id {})", worker.name.as_str(), *worker.id)
+                .and_then(|()| out.flush())
+                .map_err(|error| format!("the worker was revoked, and it wasn't shown: {error}"))
+        },
+        database::queries::ci_workers::RevokeWorkerOutcome::AlreadyRevoked => {
+            Err("admin worker revoke: worker is already revoked".to_owned())
+        },
+        database::queries::ci_workers::RevokeWorkerOutcome::NotFound => {
+            Err("admin worker revoke: no worker has that machine name".to_owned())
         },
     }
 }
@@ -1157,5 +1513,230 @@ mod tests {
         let error = crate::commands::Command::parse(arguments).unwrap_err();
         assert_eq!(error, crate::commands::UsageError::NonUtf8Argument);
         assert!(error.to_string().contains(crate::commands::USAGE));
+    }
+
+    #[test]
+    fn parses_pairing_token_and_worker_admin_commands() {
+        let parsed = parse(&[
+            "admin",
+            "pairing-token",
+            "create",
+            "--machine",
+            "homelab-2",
+            "--ttl",
+            "24h",
+            "--label",
+            "nix",
+            "--label=homelab-2",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed,
+            crate::commands::Command::Admin(crate::commands::AdminCommand::PairingToken(
+                crate::commands::PairingTokenCommand::Create(
+                    crate::commands::PairingTokenCreateArgs {
+                        machine: database::types::ci::WorkerName::parse("homelab-2").unwrap(),
+                        ttl: database::queries::ci_workers::PairingTokenTtl::try_new(
+                            std::time::Duration::from_hours(24),
+                        )
+                        .unwrap(),
+                        labels: database::types::ci::Labels::parse(vec![
+                            "nix".to_owned(),
+                            "homelab-2".to_owned(),
+                        ])
+                        .unwrap(),
+                    }
+                )
+            ))
+        );
+
+        let default_ttl =
+            parse(&["admin", "pairing-token", "create", "--machine=desktop"]).unwrap();
+        assert_eq!(
+            default_ttl,
+            crate::commands::Command::Admin(crate::commands::AdminCommand::PairingToken(
+                crate::commands::PairingTokenCommand::Create(
+                    crate::commands::PairingTokenCreateArgs {
+                        machine: database::types::ci::WorkerName::parse("desktop").unwrap(),
+                        ttl: database::queries::ci_workers::PairingTokenTtl::try_new(
+                            features::ci_workers::PAIRING_TOKEN_TTL_DEFAULT,
+                        )
+                        .unwrap(),
+                        labels: database::types::ci::Labels::empty(),
+                    }
+                )
+            ))
+        );
+
+        assert_eq!(
+            parse(&["admin", "worker", "list"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
+                crate::commands::WorkerCommand::List
+            )))
+        );
+        assert_eq!(
+            parse(&["admin", "worker", "revoke", "--machine", "homelab-2"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
+                crate::commands::WorkerCommand::Revoke {
+                    machine: database::types::ci::WorkerName::parse("homelab-2").unwrap(),
+                }
+            )))
+        );
+
+        for bad in [
+            &["admin", "pairing-token"][..],
+            &["admin", "pairing-token", "delete"][..],
+            &["admin", "pairing-token", "create"][..],
+            &["admin", "pairing-token", "create", "--machine", "homelab-2", "--ttl", "25h"][..],
+            &["admin", "pairing-token", "create", "--machine", "homelab-2", "--ttl", "0s"][..],
+            &[
+                "admin",
+                "pairing-token",
+                "create",
+                "--machine",
+                "homelab-2",
+                "--ttl",
+                "1s1s1s1s1s1s1s1s1s1s1s1s1s1s1s1s1s",
+            ][..],
+            &["admin", "pairing-token", "create", "--machine", "BAD_NAME"][..],
+            &["admin", "worker"][..],
+            &["admin", "worker", "delete"][..],
+            &["admin", "worker", "list", "extra"][..],
+            &["admin", "worker", "revoke"][..],
+            &["admin", "worker", "revoke", "--machine", "BAD_NAME"][..],
+        ] {
+            let error = parse(bad).unwrap_err();
+            assert!(error.to_string().ends_with(crate::commands::USAGE), "{bad:?}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pairing_token_create_binds_machine_and_worker_revoke_allows_repair() {
+        let (_test_database, database, sessions, _client) = setup().await;
+        let machine = database::types::ci::WorkerName::parse("homelab-2").unwrap();
+        let args = crate::commands::PairingTokenCreateArgs {
+            machine: machine.clone(),
+            ttl: database::queries::ci_workers::PairingTokenTtl::try_new(
+                std::time::Duration::from_hours(1),
+            )
+            .unwrap(),
+            labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        crate::commands::pairing_token_create(
+            &database,
+            &sessions,
+            &args,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await
+        .unwrap();
+        let stdout_text = String::from_utf8(stdout).unwrap();
+        assert!(stdout_text.ends_with('\n'), "{stdout_text:?}");
+        assert_eq!(stdout_text.lines().count(), 1, "{stdout_text:?}");
+        let token = stdout_text.trim().to_owned();
+        assert_ne!(token, "");
+        assert!(token.bytes().all(|byte| byte.is_ascii_graphic()), "{token:?}");
+        let stderr_text = String::from_utf8(stderr).unwrap();
+        assert!(stderr_text.contains("homelab-2"), "{stderr_text}");
+
+        let pool = database.pool();
+        let hardware = database::queries::ci_workers::WorkerHardware {
+            cpu_cores: database::types::PositiveInteger::try_from(4).unwrap(),
+            memory_mib: database::types::PositiveInteger::try_from(8192).unwrap(),
+            disk_free_mib: database::types::NonNegativeBigint::try_from(1000).unwrap(),
+        };
+        let capabilities = database::types::ci::WorkerCapabilities::new(
+            database::types::ci::NixCapability::Available { eval_jobs: false },
+            false,
+            false,
+            false,
+        );
+        let max_concurrency = database::types::ci::MaxConcurrency::try_new(2).unwrap();
+
+        let wrong_machine = database::within(
+            database::Budget::of(1),
+            features::ci_workers::pair_worker(
+                &pool,
+                &token,
+                database::types::ci::WorkerName::parse("other-box").unwrap(),
+                database::types::ci::WorkerTarget::X86_64Linux,
+                hardware,
+                capabilities,
+                database::types::ci::Labels::empty(),
+                max_concurrency,
+                true,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(wrong_machine, features::ci_workers::PairOutcome::MachineMismatch));
+
+        let paired = database::within(
+            database::Budget::of(1),
+            features::ci_workers::pair_worker(
+                &pool,
+                &token,
+                machine.clone(),
+                database::types::ci::WorkerTarget::X86_64Linux,
+                hardware,
+                capabilities,
+                database::types::ci::Labels::empty(),
+                max_concurrency,
+                true,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(paired, features::ci_workers::PairOutcome::Paired { .. }));
+
+        let mut list_out = Vec::new();
+        crate::commands::worker_list(&database, &sessions, &mut list_out).await.unwrap();
+        let listed = String::from_utf8(list_out).unwrap();
+        assert!(listed.contains("\thomelab-2\tonline\tlinux/x86_64\t"), "{listed}");
+
+        let mut revoke_out = Vec::new();
+        crate::commands::worker_revoke(&database, &sessions, &machine, &mut revoke_out)
+            .await
+            .unwrap();
+        let revoked_text = String::from_utf8(revoke_out).unwrap();
+        assert!(revoked_text.starts_with("revoked worker homelab-2 "), "{revoked_text}");
+
+        let repeat =
+            crate::commands::worker_revoke(&database, &sessions, &machine, &mut Vec::new())
+                .await
+                .unwrap_err();
+        assert!(repeat.contains("already revoked"), "{repeat}");
+
+        let mut second_token_out = Vec::new();
+        crate::commands::pairing_token_create(
+            &database,
+            &sessions,
+            &args,
+            &mut second_token_out,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        let second_token = String::from_utf8(second_token_out).unwrap().trim().to_owned();
+        let repaired = database::within(
+            database::Budget::of(1),
+            features::ci_workers::pair_worker(
+                &pool,
+                &second_token,
+                machine,
+                database::types::ci::WorkerTarget::X86_64Linux,
+                hardware,
+                capabilities,
+                database::types::ci::Labels::empty(),
+                max_concurrency,
+                true,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(repaired, features::ci_workers::PairOutcome::Paired { .. }));
     }
 }

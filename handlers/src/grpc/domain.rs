@@ -135,6 +135,7 @@ fn proto_project(row: &database::queries::projects::ProjectRow) -> crate::proto:
         enabled: row.enabled,
         created_at: Some(proto_timestamp(row.created_at)),
         updated_at: Some(proto_timestamp(row.updated_at)),
+        managed_in_git: row.managed_in_git.is_some(),
     }
 }
 
@@ -394,12 +395,21 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
             config_override_toml,
             enabled: req.enabled,
         };
-        let row = features::projects::upsert(&self.state.database, input)
+        match features::projects::upsert(&self.state.database, input)
             .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-        Ok(tonic::Response::new(crate::proto::UpsertDomainProjectResponse {
-            project: Some(proto_project(&row)),
-        }))
+            .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            features::projects::UpsertProjectOutcome::Upserted(row) => {
+                Ok(tonic::Response::new(crate::proto::UpsertDomainProjectResponse {
+                    project: Some(proto_project(&row)),
+                }))
+            },
+            features::projects::UpsertProjectOutcome::ManagedInGit => {
+                Err(tonic::Status::failed_precondition(
+                    "project is managed in git; edit projects.toml instead",
+                ))
+            },
+        }
     }
 
     async fn sync_project_config(
@@ -525,6 +535,11 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
             },
             features::projects::SetProjectEnabledOutcome::NotFound => {
                 Err(tonic::Status::not_found("project not found"))
+            },
+            features::projects::SetProjectEnabledOutcome::ManagedInGit => {
+                Err(tonic::Status::failed_precondition(
+                    "project is managed in git; edit projects.toml instead",
+                ))
             },
         }
     }

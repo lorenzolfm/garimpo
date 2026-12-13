@@ -26,6 +26,7 @@ service ControlService {
 message CreatePairingTokenRequest {
   repeated string labels = 1;
   optional google.protobuf.Duration ttl = 2;
+  optional string machine_name = 3;
 }
 
 message CreatePairingTokenResponse {

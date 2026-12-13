@@ -11,6 +11,7 @@
   const sections = [
     { href: "/", label: "Overview", owns: (id: string) => id === "/" },
     { href: "/projects", label: "Projects", owns: (id: string) => id === "/projects" },
+    { href: "/machines", label: "Machines", owns: (id: string) => id === "/machines" },
     {
       href: "/runs",
       label: "Runs",

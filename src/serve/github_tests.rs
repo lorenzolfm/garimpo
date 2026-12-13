@@ -761,6 +761,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
             labels: vec!["homelab-2".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
         })
         .await
         .unwrap()
@@ -1084,6 +1085,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
             labels: vec!["homelab-2".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
         })
         .await
         .unwrap()

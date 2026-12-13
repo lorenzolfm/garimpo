@@ -26,10 +26,13 @@ async fn server_syncs_elo_config_triggers_fuzz_run_records_artifacts_and_preserv
         config_override_toml: None,
         enabled: true,
     };
-    let project =
+    let outcome =
         database::within(database::Budget::of(1), features::projects::upsert(&pool, upsert))
             .await
             .unwrap();
+    let features::projects::UpsertProjectOutcome::Upserted(project) = outcome else {
+        panic!("expected project to upsert, got {outcome:?}");
+    };
     assert_eq!(&*project.slug, "elo");
 
     let synced = database::within(

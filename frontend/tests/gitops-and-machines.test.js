@@ -1,0 +1,136 @@
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import { createServer } from "vite";
+
+/** @type {import("vite").ViteDevServer} */
+let vite;
+/** @type {typeof import("svelte/server").render} */
+let render;
+/** @type {typeof import("../src/lib/machines").formatMib} */
+let formatMib;
+/** @type {typeof import("../src/lib/machines").workerStatusTone} */
+let workerStatusTone;
+/** @type {import("svelte").Component<any>} */
+let projectsPage;
+/** @type {import("svelte").Component<any>} */
+let machinesPage;
+
+before(async () => {
+  vite = await createServer({
+    logLevel: "error",
+    server: { middlewareMode: true, hmr: false },
+    appType: "custom",
+  });
+  ({ render } = await vite.ssrLoadModule("svelte/server"));
+  ({ formatMib, workerStatusTone } = await vite.ssrLoadModule("/src/lib/machines.ts"));
+  projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
+  machinesPage = (await vite.ssrLoadModule("/src/routes/machines/+page.svelte")).default;
+});
+
+after(async () => {
+  await vite.close();
+});
+
+describe("projects page", () => {
+  it("marks git-managed projects read-only and disables Run now when removed", () => {
+    const { body } = render(projectsPage, {
+      props: {
+        data: {
+          pageTitle: "Projects",
+          problem: null,
+          projects: [
+            {
+              id: "1",
+              slug: "ci",
+              repository: "lorenzolfm/ci",
+              githubRepoId: "1001",
+              visibility: "public",
+              labels: ["nix", "homelab-2"],
+              trustedAuthors: ["lorenzolfm"],
+              allowForks: false,
+              enabled: true,
+              managedInGit: true,
+            },
+            {
+              id: "2",
+              slug: "elo",
+              repository: "lorenzolfm/elo",
+              githubRepoId: "1002",
+              visibility: "private",
+              labels: [],
+              trustedAuthors: ["lorenzolfm"],
+              allowForks: false,
+              enabled: false,
+              managedInGit: true,
+            },
+          ],
+        },
+        form: null,
+      },
+    });
+    assert.match(body, /managed in git/);
+    assert.match(body, /Read-only; edit/);
+    assert.match(body, /trusted: lorenzolfm/);
+    assert.match(body, /labels: nix, homelab-2/);
+    assert.match(body, /disabled/);
+  });
+});
+
+describe("machines page", () => {
+  it("shows enrolled machines online with platform, hardware, and labels", () => {
+    const { body } = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          workers: [
+            {
+              id: "7",
+              name: "homelab-2",
+              status: "online",
+              os: "linux",
+              arch: "x86_64",
+              cpuCores: 16,
+              memoryMib: 32768,
+              diskFreeMib: "204800",
+              capabilities: ["nix", "podman"],
+              labels: ["homelab-2", "nix"],
+              maxConcurrency: 4,
+              paused: false,
+              acceptingWork: true,
+              lastHeartbeatAt: "2026-12-13T15:00:00.000Z",
+              revokedAt: null,
+            },
+          ],
+        },
+      },
+    });
+    assert.match(body, /homelab-2/);
+    assert.match(body, /online/);
+    assert.match(body, /linux\/x86_64/);
+    assert.match(body, /16c/);
+    assert.match(body, /32\.0 GiB/);
+    assert.match(body, /nix, podman/);
+  });
+
+  it("explains CLI enrollment when no machines are paired yet", () => {
+    const { body } = render(machinesPage, {
+      props: {
+        data: { pageTitle: "Machines", problem: null, workers: [] },
+      },
+    });
+    assert.match(body, /garimpo admin pairing-token create/);
+    assert.match(body, /--token-file/);
+  });
+
+  it("formats MiB safely and rejects empty or invalid strings", () => {
+    assert.equal(formatMib(""), "—");
+    assert.equal(formatMib("   "), "—");
+    assert.equal(formatMib("-1"), "—");
+    assert.equal(formatMib(512), "512 MiB");
+    assert.equal(formatMib("2048"), "2.0 GiB");
+    assert.match(workerStatusTone("online"), /emerald/);
+    assert.match(workerStatusTone("revoked"), /rose/);
+    assert.match(workerStatusTone("offline"), /zinc/);
+  });
+});

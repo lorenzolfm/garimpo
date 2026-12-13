@@ -4,6 +4,7 @@ mod environment;
 mod keys;
 mod leader;
 mod migrate;
+mod projects_file;
 #[cfg(test)]
 #[expect(
     clippy::pedantic,
@@ -69,6 +70,29 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 .await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::PairingToken(
+            crate::commands::PairingTokenCommand::Create(args),
+        )) => {
+            crate::commands::admin_pairing_token_create(
+                crate::environment::Settings::read()?,
+                args,
+            )
+            .await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
+            crate::commands::WorkerCommand::List,
+        )) => {
+            crate::commands::admin_worker_list(crate::environment::Settings::read()?).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
+            crate::commands::WorkerCommand::Revoke { machine },
+        )) => {
+            crate::commands::admin_worker_revoke(crate::environment::Settings::read()?, machine)
+                .await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
     }
 }
 
@@ -82,6 +106,7 @@ async fn serve(
         admin_grpc_socket,
         webhook,
         github_app,
+        projects_file,
         admin_hasher_slots,
         admin_error_floor,
         trusted_proxies,
@@ -204,6 +229,22 @@ async fn serve(
             Ok(checked) => tracing::info!(?checked, "the keys are the database's"),
             Err(error) => break 'ran failed(&error),
         }
+        let projects_watch = match projects_file {
+            Some(path) => {
+                let synced = tokio::select! {
+                    biased;
+                    signal = signals.next() => {
+                        break 'ran failed(&format!("{} during the boot", signal.name()))
+                    },
+                    synced = crate::projects_file::sync_boot(&databases.public, &path) => synced,
+                };
+                match synced {
+                    Ok(initial) => Some((path, initial)),
+                    Err(error) => break 'ran failed(&error),
+                }
+            },
+            None => None,
+        };
         let bind_all = async {
             let grpc = bind("gRPC", "GRPC_SOCKET", grpc_socket).await?;
             let rest = bind("REST", "REST_SOCKET", rest_socket).await?;
@@ -268,6 +309,12 @@ async fn serve(
         tasks.spawn("MCP", |stop| serve::mcp(mcp, mcp_state, stop.closed()));
         if let Some((listener, webhook_state)) = webhook_listener {
             tasks.spawn("webhook", |stop| serve::webhook(listener, webhook_state, stop.closed()));
+        }
+        if let Some((path, initial)) = projects_watch {
+            let projects_database = databases.public.clone();
+            tasks.spawn("projects-file", |stop| {
+                crate::projects_file::watch(projects_database, path, initial, stop)
+            });
         }
         tasks.spawn("leader", |stop| {
             leader::lead(leader_outbox, leader_sessions, outbox_addresses, leader_draining, stop)

@@ -24,6 +24,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
             labels: vec!["homelab-2".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
         })
         .await
         .unwrap()
@@ -498,6 +499,7 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
             labels: Vec::new(),
             ttl: None,
+            machine_name: None,
         })
         .await
         .unwrap()
@@ -625,4 +627,145 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
         .await
         .unwrap_err();
     assert_eq!(late.code(), tonic::Code::FailedPrecondition);
+}
+
+#[tokio::test]
+async fn git_managed_projects_are_read_only_over_grpc_and_machine_bound_tokens_enforce_name() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker_client = WorkerClient::new(channel);
+
+    let (database, close_pool) = database_runtime::Database::build(
+        served.test_database.database_url(),
+        crate::databases::COMMAND,
+    );
+    let raw_projects = "\
+[defaults]
+installation_id = 9001
+trusted_authors = [\"lorenzolfm\"]
+
+[[projects]]
+slug = \"ci\"
+repo = \"lorenzolfm/ci\"
+github_repo_id = 4242
+visibility = \"public\"
+default_labels = [\"nix\"]
+";
+    let pool = database.pool();
+    let reconciled = database::within(
+        database::Budget::of(1),
+        features::ci_projects::reconcile_projects_toml(&pool, raw_projects),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        reconciled,
+        features::ci_projects::ReconcileProjectsOutcome::Reconciled(
+            features::ci_projects::ReconcileSummary { upserted: 1, disabled: 0 }
+        )
+    ));
+
+    let listed = control
+        .list_projects(crate::proto::ListProjectsRequest { limit: None })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.projects.len(), 1);
+    assert!(listed.projects[0].managed_in_git);
+
+    let denied = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "ci".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "ci".to_owned(),
+            github_repo_id: 4242,
+            installation_id: 9001,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+            trust_policy: Some(
+                crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                    crate::proto::TrustedAuthorsPolicyInput {
+                        trusted_authors: vec!["lorenzolfm".to_owned()],
+                        allow_forks: false,
+                    },
+                ),
+            ),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::FailedPrecondition);
+
+    let bound = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["nix".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
+            machine_name: Some("homelab-2".to_owned()),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let Err(mismatch) = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: bound.token.clone(),
+            name: "wrong-host".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8_192,
+                disk_free_mib: 1_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: false,
+                podman: false,
+                docker: false,
+                attic: false,
+            }),
+            labels: Vec::new(),
+            max_concurrency: 1,
+            accepting_work: true,
+        })
+        .await
+    else {
+        panic!("expected pairing token bound to homelab-2 to reject wrong-host");
+    };
+    assert_eq!(mismatch.code(), tonic::Code::PermissionDenied);
+
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: bound.token,
+            name: "homelab-2".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8_192,
+                disk_free_mib: 1_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: false,
+                podman: false,
+                docker: false,
+                attic: false,
+            }),
+            labels: Vec::new(),
+            max_concurrency: 1,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(paired.worker.unwrap().name, "homelab-2");
+    close_pool.close();
 }
