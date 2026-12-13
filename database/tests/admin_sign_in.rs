@@ -884,3 +884,95 @@ async fn a_session_that_timed_out_ends_for_its_timeout_whatever_the_reason_given
     let ends: Vec<String> = ends.iter().map(|row| row.get(0)).collect();
     assert_eq!(ends, ["idle", "replaced"]);
 }
+
+fn first_execution_shared_buffers(plan: &str) -> Result<u64, Failed> {
+    let line = plan
+        .lines()
+        .take_while(|line| !line.starts_with("Planning:"))
+        .find_map(|line| line.trim().strip_prefix("Buffers: shared "))
+        .ok_or_else(|| format!("no shared buffers line in plan:\n{plan}"))?;
+    let mut total = 0_u64;
+    for token in line.split_whitespace() {
+        if let Some(value) = token.strip_prefix("hit=").or_else(|| token.strip_prefix("read=")) {
+            total += value.parse::<u64>()?;
+        }
+    }
+    Ok(total)
+}
+
+#[tokio::test]
+async fn locked_until_uses_the_covering_index_with_bounded_buffers() {
+    let setup = setup().await.unwrap();
+    let admin = setup.admin("admin@example.com").await.unwrap();
+    let client = setup.look().await.unwrap();
+    let seed_others = "INSERT INTO admin_users (
+                         public_id, created_at, email, email_blind_index, created_on_host
+                       )
+                       SELECT (left(public_id::text, 24) || lpad(n::text, 12, '0'))::uuid,
+                         created_at, email,
+                         decode('0003' || repeat(lpad(to_hex(n + 16), 2, '0'), 32), 'hex'),
+                         created_on_host
+                       FROM admin_users, generate_series(1, 19) AS n
+                       WHERE id = $1";
+    client.execute(seed_others, &[&*admin.id]).await.unwrap();
+    let seed_admin = "INSERT INTO admin_user_auth_attempts (
+                        admin_user_id, kind, method, outcome, client_address, at
+                      )
+                      SELECT $1, 'sign_in', 'password',
+                        (ARRAY['wrong_password', 'locked_out', 'succeeded'])
+                          [1 + (n % 3)]::admin_auth_outcome,
+                        '203.0.113.7',
+                        TIMESTAMP WITH TIME ZONE '2025-11-08 12:00:00+00'
+                          + (n * INTERVAL '1 second')
+                      FROM generate_series(1, 500) AS n";
+    client.execute(seed_admin, &[&*admin.id]).await.unwrap();
+    for _ in 1..=5 {
+        setup.pass(std::time::Duration::from_secs(1));
+        setup.fail(admin.id).await.unwrap();
+    }
+    let seed_other_attempts = "INSERT INTO admin_user_auth_attempts (
+                                 admin_user_id, kind, method, outcome, client_address, at
+                               )
+                               SELECT u.id, 'sign_in', 'password',
+                                 (ARRAY['wrong_password', 'locked_out', 'succeeded'])
+                                   [1 + (n % 3)]::admin_auth_outcome,
+                                 '203.0.113.7',
+                                 TIMESTAMP WITH TIME ZONE '2025-11-08 13:00:00+00'
+                                   + (n * INTERVAL '1 second')
+                               FROM admin_users AS u, generate_series(1, 100) AS n
+                               WHERE u.id <> $1";
+    client.execute(seed_other_attempts, &[&*admin.id]).await.unwrap();
+    client.batch_execute("VACUUM ANALYZE admin_user_auth_attempts").await.unwrap();
+
+    let explain = "EXPLAIN (ANALYZE, BUFFERS)
+                   SELECT outcome = $3::text::admin_auth_outcome, at
+                   FROM admin_user_auth_attempts
+                   WHERE admin_user_id = $1
+                     AND (
+                       outcome = ANY($2::text[]::admin_auth_outcome[])
+                       OR (
+                         outcome = $3::text::admin_auth_outcome
+                         AND method <> $4::text::admin_auth_method
+                       )
+                     )
+                   ORDER BY id DESC
+                   LIMIT $5";
+    let failed: &[&str] = &["wrong_password", "wrong_second_factor", "missing_second_factor"];
+    let rows = client
+        .query(explain, &[&*admin.id, &failed, &"succeeded", &"passkey", &12_i64])
+        .await
+        .unwrap();
+    let plan = rows.iter().map(|row| row.get::<_, String>(0)).collect::<Vec<_>>().join("\n");
+
+    assert!(
+        plan.contains("Index Only Scan using admin_user_auth_attempts_lockout"),
+        "expected index-only scan on admin_user_auth_attempts_lockout:\n{plan}"
+    );
+    assert!(!plan.contains("Sort"), "expected no sort node in plan:\n{plan}");
+    let buffers = first_execution_shared_buffers(&plan).unwrap();
+    assert!((1..=16).contains(&buffers), "expected bounded shared buffers, got {buffers}:\n{plan}");
+    assert_eq!(
+        setup.locked_until(admin.id).await.unwrap(),
+        Some(setup.now() + std::time::Duration::from_mins(1))
+    );
+}
