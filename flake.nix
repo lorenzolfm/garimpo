@@ -151,7 +151,7 @@
 
               meta = {
                 description = "Self-hosted Rust + Nix CI, fuzzing, and binary cache platform";
-                homepage = "https://github.com/lorenzolfm/ci";
+                homepage = "https://github.com/lorenzolfm/garimpo";
                 mainProgram = "garimpo";
                 platforms = systems;
               };
@@ -169,7 +169,7 @@
 
               meta = {
                 description = "Standalone black-box worker agent for the garimpo compute platform";
-                homepage = "https://github.com/lorenzolfm/ci";
+                homepage = "https://github.com/lorenzolfm/garimpo";
                 mainProgram = "garimpo-worker";
                 platforms = systems;
               };
@@ -873,7 +873,7 @@
             '';
             meta = {
               description = "Web control plane for garimpo";
-              homepage = "https://github.com/lorenzolfm/ci";
+              homepage = "https://github.com/lorenzolfm/garimpo";
               platforms = systems;
             };
           };

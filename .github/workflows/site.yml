@@ -65,5 +65,5 @@ jobs:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: >-
           python3 .github/scripts/image_deploy.py
-          --app garimpo-site --source lorenzolfm/ci --sha "$SHA"
+          --app garimpo-site --source lorenzolfm/garimpo --sha "$SHA"
           --pin "apps/garimpo-site/app.yaml=docker.io/lorenzolfm/garimpo-site@${DIGEST}"

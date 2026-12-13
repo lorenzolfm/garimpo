@@ -2,10 +2,10 @@
 
 - **Status:** Accepted (implementation in progress, see "Implementation status" below)
 - **Date:** 2026-12-12
-- **Issue:** [lorenzolfm/ci#29](https://github.com/lorenzolfm/ci/issues/29)
+- **Issue:** [lorenzolfm/garimpo#29](https://github.com/lorenzolfm/garimpo/issues/29)
 - **Related:** #30 (port the domain code), #31 (retire the old repo), #32 (rename `ci` → `garimpo`), #3, #12–#18, #22, #24, #25, #27, [ADR-001](adr-001-shared-rust-nix-ci.md), [ADR-002](adr-002-desktop-offhours-and-multiarch.md)
 
-**Notation.** `#N` is an issue or PR in this repository. `old#N` is an issue or PR in the standalone `lorenzolfm/garimpo` repository as it stands today. Once the GitHub repos are renamed (§3.2), a link written as `lorenzolfm/garimpo#N` before the rename will resolve to *this* repository's issue N, so this document does not use that form for the old repo.
+**Notation.** `#N` is an issue or PR in this repository. `old#N` is an issue or PR in the standalone garimpo repository, `lorenzolfm/garimpo` when this ADR was written and `lorenzolfm/garimpo-old` since the rename. Now that the GitHub repos are renamed (§3.2), a link written as `lorenzolfm/garimpo#N` before the rename resolves to *this* repository's issue N, so this document does not use that form for the old repo.
 
 Every claim about the old repo below was checked against `lorenzolfm/garimpo` at `origin/main` = `37a48d5` (old#41, 2026-12-12). Every claim about this repo was checked against branch `rename-garimpo` (#32) at `1b6d189`. The sections below describe that snapshot. They are not kept up to date. What has landed on `main` since then:
 
@@ -13,7 +13,8 @@ Every claim about the old repo below was checked against `lorenzolfm/garimpo` at
 
 - Done: #32 merged, including the §5.4 leftovers (`GARIMPO_*` env vars, the dev database string). #35 (#12) landed the schema along the lines of §7.2: `job_kind` has `fuzz` / `mutation`, `job_state` has `stopping` / `crashed` / `incomplete` / `preempted`, and `projects.default_branch`, `jobs.target_id` and `jobs.summary_json` exist. #56 (#30) ported `scheduler`, `artifacts`, `project_config`, `runner`, `nix/runner-entrypoint.nix`, the two-pass `dev mutants`, multi-file `handlers/build.rs`, the `ast-grep` rule and `docs/design/002`–`006`.
 - Diverges from §7.3: `main` has both #12's `ControlService` and the old `ProjectsService` / `RunsService`, and the two overlap (`TriggerRun`, `CancelRun`, `ListRuns`, `GetRun`; `ListProjects` vs `ListDomainProjects`). §7.3's "keep one set" is still open.
-- Not started: porting the admin sign-in UI (§5.1 `frontend/`, #17), the homelab cutover (§9 steps 3–4), the GitHub repo rename and GHCR steps (§3.2), and #31.
+- Done (2026-12-13): the GitHub repo rename, §3.2 steps 2–4. The old repo is `lorenzolfm/garimpo-old` (lorenzolfm/homelab#572), this repo is `lorenzolfm/garimpo` (lorenzolfm/homelab#573), and #86 pointed the crate, flake, workflow and doc links at the new name.
+- Not started: porting the admin sign-in UI (§5.1 `frontend/`, #17), the homelab cutover (§9 steps 3–4), the GHCR step (§3.2 step 5), and #31.
 
 ---
 
@@ -92,12 +93,12 @@ One maintainer and one homelab node cannot keep two control planes, two UIs and 
 
 Because the old product was already called `garimpo`, the rename removes translation work: the proto package, config file name, job env contract and pod labels from the old repo all fit without changes.
 
-### 3.2 GitHub repo and GHCR steps (pending the owner's go-ahead; not done)
+### 3.2 GitHub repo and GHCR steps (steps 2–4 done 2026-12-13; steps 5–6 pending)
 
 1. Freeze the old repo: no merges (from today).
-2. Rename `lorenzolfm/garimpo` to a holding name such as `lorenzolfm/garimpo-legacy`. GitHub adds a redirect from the old name.
-3. Rename `lorenzolfm/ci` to `lorenzolfm/garimpo`. The real repo replaces the redirect from step 2, and GitHub adds a redirect from `lorenzolfm/ci`.
-4. Update `repository` in `Cargo.toml` and `worker/Cargo.toml`, the flake `meta.homepage` values, and `lorenzolfm/ci` links in docs.
+2. **Done** (lorenzolfm/homelab#572). Rename `lorenzolfm/garimpo` to the holding name `lorenzolfm/garimpo-old`. GitHub adds a redirect from the old name.
+3. **Done** (lorenzolfm/homelab#573). Rename `lorenzolfm/ci` to `lorenzolfm/garimpo`. The real repo replaces the redirect from step 2, and GitHub adds a redirect from `lorenzolfm/ci`.
+4. **Done** (#86). Update `repository` in `Cargo.toml` and `worker/Cargo.toml`, the flake `meta.homepage` values, and `lorenzolfm/ci` links in docs.
 5. GHCR: packages `garimpo` and `garimpo-web` already exist. They are private, have 13 versions each, and are linked to the old repo's ID. Pushes from the renamed repo would land in packages it does not own. Once homelab-2 no longer pulls them (§9), delete both packages so #24 recreates them linked to this repo. The other option is to grant this repo write access in each package's settings. Deleting is simpler, and the old versions have no value.
 6. After #31: point the old README at this repo and archive it.
 
@@ -282,7 +283,7 @@ Issue bodies here that still describe garimpo as a separate service and need rew
 2. **#30, steps 1–3 of §5.3:** the pure crates, `runner` and the entrypoint land here. Nothing is deployed yet.
 3. **#25 replaces `apps/garimpo/` in place** in `lorenzolfm/homelab`. Do not add `apps/ci/`. Drop and recreate the `garimpo` database. Seal fresh keys (#25 already requires that). Move the `batch/jobs` Role from the server's ServiceAccount to the worker's. Keep the `garimpo-data` PV only if the worker's K8s backend uses it as a corpus cache. Otherwise delete it and `/mnt/data/garimpo`.
 4. **GHCR:** once homelab-2 runs images built from this repo, delete the old `garimpo` and `garimpo-web` packages (§3.2 step 5) before #24's first push, or grant this repo access.
-5. **GitHub repo rename** (§3.2 steps 2–4), after the owner's go-ahead.
+5. **GitHub repo rename** (§3.2 steps 2–4). Done 2026-12-13.
 6. **#31:** nightly fuzz and mutants for `scaffold`, `serialmint` and `elo` run here for 7 nights. Then remove the per-repo `fuzz.yml` / heavy `mutants` jobs, and the homelab `apps/elo-fuzz` CronJob (01:00 nightly, `ghcr.io/lorenzolfm/elo-fuzz:main`), which this replaces. Archive the old repo.
 
 ---
