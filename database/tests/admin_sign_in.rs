@@ -916,7 +916,7 @@ async fn the_lockout_read_walks_its_admin_s_newest_attempts_and_no_other_admin_s
                  OR (outcome = 'succeeded' AND method <> 'passkey')
                )
              ORDER BY id DESC
-             LIMIT 11",
+             LIMIT 12",
             &[&*admin.id],
         )
         .await
