@@ -208,7 +208,12 @@ async fn admin_create_refuses_keys_other_than_the_databases() {
 #[tokio::test]
 async fn arguments_that_name_no_command_are_refused_with_the_usage() {
     let directory = crate::directory("arguments_that_name_no_command");
-    let arguments = [&["admin"][..], &["admin", "create", "admin@example.com"], &["serve", "now"]];
+    let arguments = [
+        &["admin"][..],
+        &["admin", "create", "admin@example.com"],
+        &["admin", "admin@example.com"],
+        &["serve", "now"],
+    ];
     for arguments in arguments {
         let refused = crate::binary(&directory, &[]).args(arguments).output().await.unwrap();
 

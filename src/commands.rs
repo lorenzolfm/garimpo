@@ -16,44 +16,68 @@ commands:
 const _: () = assert!(matches!(VERSION.as_bytes(), [_, ..]));
 const _: () = assert!(matches!(USAGE.as_bytes(), [_, ..]));
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Command {
     Serve,
-    AdminCreate,
-    AdminDeactivate,
-    AdminRemovePasskeys,
+    Admin(AdminCommand),
     Version,
     Help,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdminCommand {
+    Create,
+    Deactivate,
+    RemovePasskeys,
+}
+
+impl AdminCommand {
+    fn parse(word: &str) -> Option<Self> {
+        match word {
+            "create" => Some(Self::Create),
+            "deactivate" => Some(Self::Deactivate),
+            "remove-passkeys" => Some(Self::RemovePasskeys),
+            _ => None,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Deactivate => "deactivate",
+            Self::RemovePasskeys => "remove-passkeys",
+        }
+    }
+}
+
+/// A refusal of the command line. No variant carries an argument: an operator who puts the
+/// email in the wrong place (`garimpo admin admin@example.com`) must not see it echoed to
+/// stderr, which a service manager may keep in its journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UsageError {
     NonUtf8Argument,
-    UnknownCommand(String),
+    UnknownCommand,
     MissingAdminSubcommand,
-    UnknownAdminSubcommand(String),
-    UnexpectedArgument(String),
-    UnexpectedAdminArgument(&'static str),
+    UnknownAdminSubcommand,
+    UnexpectedArgument,
+    UnexpectedAdminArgument(AdminCommand),
 }
 
 impl std::fmt::Display for UsageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NonUtf8Argument => write!(f, "argument is not valid UTF-8\n\n{USAGE}"),
-            Self::UnknownCommand(command) => write!(f, "unknown command: {command}\n\n{USAGE}"),
-            Self::MissingAdminSubcommand => {
-                write!(f, "missing admin subcommand\n\n{USAGE}")
+            Self::UnknownCommand => write!(f, "unknown command\n\n{USAGE}"),
+            Self::MissingAdminSubcommand => write!(f, "missing admin subcommand\n\n{USAGE}"),
+            Self::UnknownAdminSubcommand => write!(f, "unknown admin subcommand\n\n{USAGE}"),
+            Self::UnexpectedArgument => {
+                write!(f, "unexpected argument after the command\n\n{USAGE}")
             },
-            Self::UnknownAdminSubcommand(subcommand) => {
-                write!(f, "unknown admin subcommand: {subcommand}\n\n{USAGE}")
-            },
-            Self::UnexpectedArgument(argument) => {
-                write!(f, "unexpected argument: {argument}\n\n{USAGE}")
-            },
-            Self::UnexpectedAdminArgument(subcommand) => write!(
+            Self::UnexpectedAdminArgument(admin) => write!(
                 f,
-                "unexpected argument for 'admin {subcommand}': pipe the email on stdin instead of \
-                 passing it as a command-line argument\n\n{USAGE}"
+                "unexpected argument for 'admin {}': pipe the email on stdin instead of passing \
+                 it as a command-line argument\n\n{USAGE}",
+                admin.name()
             ),
         }
     }
@@ -73,25 +97,28 @@ impl Command {
         }
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         match words.as_slice() {
-            [] | ["serve"] => Ok(Self::Serve),
-            ["--version" | "-V" | "version"] => Ok(Self::Version),
-            ["--help" | "-h" | "help"] => Ok(Self::Help),
-            ["serve" | "--version" | "-V" | "version" | "--help" | "-h" | "help", extra, ..] => {
-                Err(UsageError::UnexpectedArgument((*extra).to_owned()))
-            },
+            [] => Ok(Self::Serve),
             ["admin"] => Err(UsageError::MissingAdminSubcommand),
-            ["admin", "create"] => Ok(Self::AdminCreate),
-            ["admin", "deactivate"] => Ok(Self::AdminDeactivate),
-            ["admin", "remove-passkeys"] => Ok(Self::AdminRemovePasskeys),
-            ["admin", "create", _, ..] => Err(UsageError::UnexpectedAdminArgument("create")),
-            ["admin", "deactivate", _, ..] => {
-                Err(UsageError::UnexpectedAdminArgument("deactivate"))
+            ["admin", subcommand, rest @ ..] => {
+                let admin =
+                    AdminCommand::parse(subcommand).ok_or(UsageError::UnknownAdminSubcommand)?;
+                match rest {
+                    [] => Ok(Self::Admin(admin)),
+                    [_, ..] => Err(UsageError::UnexpectedAdminArgument(admin)),
+                }
             },
-            ["admin", "remove-passkeys", _, ..] => {
-                Err(UsageError::UnexpectedAdminArgument("remove-passkeys"))
+            [command, rest @ ..] => {
+                let command = match *command {
+                    "serve" => Self::Serve,
+                    "--version" | "-V" | "version" => Self::Version,
+                    "--help" | "-h" | "help" => Self::Help,
+                    _ => return Err(UsageError::UnknownCommand),
+                };
+                match rest {
+                    [] => Ok(command),
+                    [_, ..] => Err(UsageError::UnexpectedArgument),
+                }
             },
-            ["admin", other, ..] => Err(UsageError::UnknownAdminSubcommand((*other).to_owned())),
-            [other, ..] => Err(UsageError::UnknownCommand((*other).to_owned())),
         }
     }
 }
@@ -537,71 +564,77 @@ mod tests {
 
     #[test]
     fn parses_known_commands_and_help_and_version_flags() {
-        assert_eq!(parse(&[]), Ok(crate::commands::Command::Serve));
-        assert_eq!(parse(&["serve"]), Ok(crate::commands::Command::Serve));
-        assert_eq!(parse(&["admin", "create"]), Ok(crate::commands::Command::AdminCreate));
-        assert_eq!(parse(&["admin", "deactivate"]), Ok(crate::commands::Command::AdminDeactivate));
+        use crate::commands::AdminCommand;
+        use crate::commands::Command;
+
+        assert_eq!(parse(&[]), Ok(Command::Serve));
+        assert_eq!(parse(&["serve"]), Ok(Command::Serve));
+        assert_eq!(parse(&["admin", "create"]), Ok(Command::Admin(AdminCommand::Create)));
+        assert_eq!(parse(&["admin", "deactivate"]), Ok(Command::Admin(AdminCommand::Deactivate)));
         assert_eq!(
             parse(&["admin", "remove-passkeys"]),
-            Ok(crate::commands::Command::AdminRemovePasskeys)
+            Ok(Command::Admin(AdminCommand::RemovePasskeys))
         );
-        assert_eq!(parse(&["--help"]), Ok(crate::commands::Command::Help));
-        assert_eq!(parse(&["-h"]), Ok(crate::commands::Command::Help));
-        assert_eq!(parse(&["help"]), Ok(crate::commands::Command::Help));
-        assert_eq!(parse(&["--version"]), Ok(crate::commands::Command::Version));
-        assert_eq!(parse(&["-V"]), Ok(crate::commands::Command::Version));
-        assert_eq!(parse(&["version"]), Ok(crate::commands::Command::Version));
+        for help in ["--help", "-h", "help"] {
+            assert_eq!(parse(&[help]), Ok(Command::Help), "{help}");
+        }
+        for version in ["--version", "-V", "version"] {
+            assert_eq!(parse(&[version]), Ok(Command::Version), "{version}");
+        }
     }
 
     #[test]
-    fn rejects_invalid_arguments_and_guides_stdin_for_admin_subcommands() {
-        assert_eq!(parse(&["admin"]), Err(crate::commands::UsageError::MissingAdminSubcommand));
-        assert_eq!(
-            parse(&["admin", "delete"]),
-            Err(crate::commands::UsageError::UnknownAdminSubcommand("delete".to_owned()))
-        );
-        assert_eq!(
-            parse(&["admin", "remove_passkeys"]),
-            Err(crate::commands::UsageError::UnknownAdminSubcommand("remove_passkeys".to_owned()))
-        );
-        assert_eq!(
-            parse(&["admin", "Deactivate"]),
-            Err(crate::commands::UsageError::UnknownAdminSubcommand("Deactivate".to_owned()))
-        );
-        assert_eq!(
-            parse(&["Admin", "create"]),
-            Err(crate::commands::UsageError::UnknownCommand("Admin".to_owned()))
-        );
-        assert_eq!(
-            parse(&["serve", "extra"]),
-            Err(crate::commands::UsageError::UnexpectedArgument("extra".to_owned()))
-        );
-        assert_eq!(
-            parse(&["--help", "extra"]),
-            Err(crate::commands::UsageError::UnexpectedArgument("extra".to_owned()))
-        );
-        assert_eq!(
-            parse(&["--version", "extra"]),
-            Err(crate::commands::UsageError::UnexpectedArgument("extra".to_owned()))
-        );
+    fn refuses_other_arguments_naming_what_was_wrong_without_echoing_them() {
+        use crate::commands::AdminCommand;
+        use crate::commands::UsageError;
 
-        let admin_with_args = [
-            (&["admin", "create", "admin@example.com"][..], "create"),
-            (&["admin", "create", "a@b", "c@d"], "create"),
-            (&["admin", "deactivate", "admin@example.com"], "deactivate"),
-            (&["admin", "remove-passkeys", "admin@example.com"], "remove-passkeys"),
+        let email = "admin@example.com";
+        let refused = [
+            (&["admin"][..], UsageError::MissingAdminSubcommand),
+            (&["admin", "delete"], UsageError::UnknownAdminSubcommand),
+            (&["admin", "remove_passkeys"], UsageError::UnknownAdminSubcommand),
+            (&["admin", "Deactivate"], UsageError::UnknownAdminSubcommand),
+            (&["admin", email], UsageError::UnknownAdminSubcommand),
+            (&["admin", email, "create"], UsageError::UnknownAdminSubcommand),
+            (&["Admin", "create"], UsageError::UnknownCommand),
+            (&[email], UsageError::UnknownCommand),
+            (&["serve", email], UsageError::UnexpectedArgument),
+            (&["--help", email], UsageError::UnexpectedArgument),
+            (&["--version", email], UsageError::UnexpectedArgument),
+            (
+                &["admin", "create", email],
+                UsageError::UnexpectedAdminArgument(AdminCommand::Create),
+            ),
+            (
+                &["admin", "create", "a@b", "c@d"],
+                UsageError::UnexpectedAdminArgument(AdminCommand::Create),
+            ),
+            (
+                &["admin", "deactivate", email],
+                UsageError::UnexpectedAdminArgument(AdminCommand::Deactivate),
+            ),
+            (
+                &["admin", "remove-passkeys", email],
+                UsageError::UnexpectedAdminArgument(AdminCommand::RemovePasskeys),
+            ),
         ];
-        for (arguments, subcommand) in admin_with_args {
+        for (arguments, expected) in refused {
             let error = parse(arguments).unwrap_err();
-            assert_eq!(
-                error,
-                crate::commands::UsageError::UnexpectedAdminArgument(subcommand),
-                "{arguments:?}"
-            );
+            assert_eq!(error, expected, "{arguments:?}");
             let message = error.to_string();
+            assert!(message.ends_with(crate::commands::USAGE), "{message}");
+            assert!(!message.contains(email), "{message}");
+        }
+
+        let admin_arguments = [
+            (AdminCommand::Create, "admin create"),
+            (AdminCommand::Deactivate, "admin deactivate"),
+            (AdminCommand::RemovePasskeys, "admin remove-passkeys"),
+        ];
+        for (admin, named) in admin_arguments {
+            let message = UsageError::UnexpectedAdminArgument(admin).to_string();
+            assert!(message.contains(&format!("'{named}'")), "{message}");
             assert!(message.contains("stdin"), "{message}");
-            assert!(message.contains(crate::commands::USAGE), "{message}");
-            assert!(!message.contains("admin@example.com"), "{message}");
         }
     }
 

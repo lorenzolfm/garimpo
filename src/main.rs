@@ -52,15 +52,15 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::Serve => serve(crate::environment::Settings::read()?).await,
-        crate::commands::Command::AdminCreate => {
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Create) => {
             crate::commands::admin_create(crate::environment::Settings::read()?).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
-        crate::commands::Command::AdminDeactivate => {
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Deactivate) => {
             crate::commands::admin_deactivate(crate::environment::Settings::read()?).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
-        crate::commands::Command::AdminRemovePasskeys => {
+        crate::commands::Command::Admin(crate::commands::AdminCommand::RemovePasskeys) => {
             crate::commands::admin_remove_passkeys(crate::environment::Settings::read()?).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
