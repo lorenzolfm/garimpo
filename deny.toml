@@ -101,6 +101,9 @@ deny = [
   { crate = "tonic-reflection", wrappers = [
     "garimpo",
   ], reason = "only garimpo runs gRPC servers" },
+  { crate = "rmcp", reason = """
+MCP uses a small hand-written Streamable HTTP JSON-RPC layer in handlers::mcp \
+to keep dependencies minimal and enforce budgets, auth, and caps directly""" },
 ]
 
 [sources]

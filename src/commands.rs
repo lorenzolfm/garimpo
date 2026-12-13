@@ -6,17 +6,20 @@ const USAGE: &str = "\
 usage: garimpo [command]
 
 commands:
-  serve                  run the server (default when no command is given)
-  admin create           create an admin user (reads email from stdin)
-  admin deactivate       deactivate an admin user (reads email from stdin)
-  admin remove-passkeys  remove all passkeys for an admin user (reads email from stdin)
-  --version              print garimpo version
-  --help                 show this help message";
+  serve                   run the server (default when no command is given)
+  admin create            create an admin user (reads email from stdin)
+  admin deactivate        deactivate an admin user (reads email from stdin)
+  admin remove-passkeys   remove all passkeys for an admin user (reads email from stdin)
+  admin mcp-token create  mint an MCP token (--name <agent> --scope read --ttl <=30d)
+  admin mcp-token list    list MCP tokens
+  admin mcp-token revoke  revoke an MCP token (--name <agent>)
+  --version               print garimpo version
+  --help                  show this help message";
 
 const _: () = assert!(matches!(VERSION.as_bytes(), [_, ..]));
 const _: () = assert!(matches!(USAGE.as_bytes(), [_, ..]));
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
     Serve,
     Admin(AdminCommand),
@@ -24,23 +27,35 @@ pub(crate) enum Command {
     Help,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AdminCommand {
+    Create,
+    Deactivate,
+    RemovePasskeys,
+    McpToken(McpTokenCommand),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum McpTokenCommand {
+    Create {
+        name: database::types::mcp::McpTokenName,
+        scope: database::types::mcp::McpTokenScope,
+        ttl: database::types::mcp::McpTokenTtl,
+    },
+    List,
+    Revoke {
+        name: database::types::mcp::McpTokenName,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmailAdminCommand {
     Create,
     Deactivate,
     RemovePasskeys,
 }
 
-impl AdminCommand {
-    fn parse(word: &str) -> Option<Self> {
-        match word {
-            "create" => Some(Self::Create),
-            "deactivate" => Some(Self::Deactivate),
-            "remove-passkeys" => Some(Self::RemovePasskeys),
-            _ => None,
-        }
-    }
-
+impl EmailAdminCommand {
     const fn name(self) -> &'static str {
         match self {
             Self::Create => "create",
@@ -57,7 +72,10 @@ pub(crate) enum UsageError {
     MissingAdminSubcommand,
     UnknownAdminSubcommand,
     UnexpectedArgument,
-    UnexpectedAdminArgument(AdminCommand),
+    UnexpectedAdminArgument(EmailAdminCommand),
+    MissingMcpTokenSubcommand,
+    UnknownMcpTokenSubcommand,
+    InvalidMcpTokenArguments(&'static str),
 }
 
 impl std::fmt::Display for UsageError {
@@ -76,11 +94,155 @@ impl std::fmt::Display for UsageError {
                  it as a command-line argument\n\n{USAGE}",
                 admin.name()
             ),
+            Self::MissingMcpTokenSubcommand => {
+                write!(f, "missing mcp-token subcommand\n\n{USAGE}")
+            },
+            Self::UnknownMcpTokenSubcommand => {
+                write!(f, "unknown mcp-token subcommand\n\n{USAGE}")
+            },
+            Self::InvalidMcpTokenArguments(reason) => write!(f, "{reason}\n\n{USAGE}"),
         }
     }
 }
 
 impl std::error::Error for UsageError {}
+
+fn next_flag_value<'a>(
+    flag: &'a str,
+    rest: &mut std::slice::Iter<'_, &'a str>,
+    missing: &'static str,
+) -> Result<&'a str, UsageError> {
+    if let Some((_, inline)) = flag.split_once('=') {
+        return Ok(inline);
+    }
+    rest.next().copied().ok_or(UsageError::InvalidMcpTokenArguments(missing))
+}
+
+fn parse_mcp_token_create(args: &[&str]) -> Result<McpTokenCommand, UsageError> {
+    let mut name: Option<database::types::mcp::McpTokenName> = None;
+    let mut scope: Option<database::types::mcp::McpTokenScope> = None;
+    let mut ttl: Option<database::types::mcp::McpTokenTtl> = None;
+    let mut iter = args.iter();
+    while let Some(&arg) = iter.next() {
+        let flag = arg.split_once('=').map_or(arg, |(name, _)| name);
+        match flag {
+            "--name" => {
+                if name.is_some() {
+                    return Err(UsageError::InvalidMcpTokenArguments(
+                        "duplicate --name flag for 'admin mcp-token create'",
+                    ));
+                }
+                let raw = next_flag_value(
+                    arg,
+                    &mut iter,
+                    "missing value for --name in 'admin mcp-token create'",
+                )?;
+                let parsed = raw.parse::<database::types::mcp::McpTokenName>().map_err(|_| {
+                    UsageError::InvalidMcpTokenArguments(
+                        "invalid --name: use lowercase alphanumeric words joined by '.', '_' or \
+                         '-' (at most 64 bytes)",
+                    )
+                })?;
+                name = Some(parsed);
+            },
+            "--scope" => {
+                if scope.is_some() {
+                    return Err(UsageError::InvalidMcpTokenArguments(
+                        "duplicate --scope flag for 'admin mcp-token create'",
+                    ));
+                }
+                let raw = next_flag_value(
+                    arg,
+                    &mut iter,
+                    "missing value for --scope in 'admin mcp-token create'",
+                )?;
+                let parsed = raw.parse::<database::types::mcp::McpTokenScope>().map_err(|_| {
+                    UsageError::InvalidMcpTokenArguments("invalid --scope: only 'read' is allowed")
+                })?;
+                scope = Some(parsed);
+            },
+            "--ttl" => {
+                if ttl.is_some() {
+                    return Err(UsageError::InvalidMcpTokenArguments(
+                        "duplicate --ttl flag for 'admin mcp-token create'",
+                    ));
+                }
+                let raw = next_flag_value(
+                    arg,
+                    &mut iter,
+                    "missing value for --ttl in 'admin mcp-token create'",
+                )?;
+                let parsed = raw.parse::<database::types::mcp::McpTokenTtl>().map_err(|_| {
+                    UsageError::InvalidMcpTokenArguments(
+                        "invalid --ttl: expected 1s..=30d (e.g. 7d, 24h, 30m, 60s)",
+                    )
+                })?;
+                ttl = Some(parsed);
+            },
+            _ => {
+                return Err(UsageError::InvalidMcpTokenArguments(
+                    "unknown argument for 'admin mcp-token create'",
+                ));
+            },
+        }
+    }
+    let name = name.ok_or(UsageError::InvalidMcpTokenArguments(
+        "missing required --name for 'admin mcp-token create'",
+    ))?;
+    let scope = scope.ok_or(UsageError::InvalidMcpTokenArguments(
+        "missing required --scope for 'admin mcp-token create'",
+    ))?;
+    let ttl = ttl.unwrap_or(database::types::mcp::McpTokenTtl::DEFAULT);
+    Ok(McpTokenCommand::Create { name, scope, ttl })
+}
+
+fn parse_mcp_token_revoke(args: &[&str]) -> Result<McpTokenCommand, UsageError> {
+    let mut name: Option<database::types::mcp::McpTokenName> = None;
+    let mut iter = args.iter();
+    while let Some(&arg) = iter.next() {
+        let flag = arg.split_once('=').map_or(arg, |(name, _)| name);
+        if flag == "--name" {
+            if name.is_some() {
+                return Err(UsageError::InvalidMcpTokenArguments(
+                    "duplicate --name flag for 'admin mcp-token revoke'",
+                ));
+            }
+            let raw = next_flag_value(
+                arg,
+                &mut iter,
+                "missing value for --name in 'admin mcp-token revoke'",
+            )?;
+            let parsed = raw.parse::<database::types::mcp::McpTokenName>().map_err(|_| {
+                UsageError::InvalidMcpTokenArguments(
+                    "invalid --name: use lowercase alphanumeric words joined by '.', '_' or '-' \
+                     (at most 64 bytes)",
+                )
+            })?;
+            name = Some(parsed);
+        } else {
+            return Err(UsageError::InvalidMcpTokenArguments(
+                "unknown argument for 'admin mcp-token revoke'",
+            ));
+        }
+    }
+    let name = name.ok_or(UsageError::InvalidMcpTokenArguments(
+        "missing required --name for 'admin mcp-token revoke'",
+    ))?;
+    Ok(McpTokenCommand::Revoke { name })
+}
+
+fn parse_mcp_token(args: &[&str]) -> Result<McpTokenCommand, UsageError> {
+    match args {
+        [] => Err(UsageError::MissingMcpTokenSubcommand),
+        ["create", rest @ ..] => parse_mcp_token_create(rest),
+        ["list"] => Ok(McpTokenCommand::List),
+        ["list", _, ..] => Err(UsageError::InvalidMcpTokenArguments(
+            "unexpected argument for 'admin mcp-token list'",
+        )),
+        ["revoke", rest @ ..] => parse_mcp_token_revoke(rest),
+        [_, ..] => Err(UsageError::UnknownMcpTokenSubcommand),
+    }
+}
 
 impl Command {
     pub(crate) fn parse(
@@ -96,12 +258,21 @@ impl Command {
         match words.as_slice() {
             [] => Ok(Self::Serve),
             ["admin"] => Err(UsageError::MissingAdminSubcommand),
+            ["admin", "mcp-token", rest @ ..] => {
+                Ok(Self::Admin(AdminCommand::McpToken(parse_mcp_token(rest)?)))
+            },
             ["admin", subcommand, rest @ ..] => {
-                let admin =
-                    AdminCommand::parse(subcommand).ok_or(UsageError::UnknownAdminSubcommand)?;
+                let (admin, email_cmd) = match *subcommand {
+                    "create" => (AdminCommand::Create, EmailAdminCommand::Create),
+                    "deactivate" => (AdminCommand::Deactivate, EmailAdminCommand::Deactivate),
+                    "remove-passkeys" => {
+                        (AdminCommand::RemovePasskeys, EmailAdminCommand::RemovePasskeys)
+                    },
+                    _ => return Err(UsageError::UnknownAdminSubcommand),
+                };
                 match rest {
                     [] => Ok(Self::Admin(admin)),
-                    [_, ..] => Err(UsageError::UnexpectedAdminArgument(admin)),
+                    [_, ..] => Err(UsageError::UnexpectedAdminArgument(email_cmd)),
                 }
             },
             [command, rest @ ..] => {
@@ -358,6 +529,156 @@ async fn create(
 const EMAIL_TAKEN: &str = "admin create: an admin has that email already";
 
 const PASSWORD_LABEL: &str = "password: ";
+const MCP_TOKEN_LABEL: &str = "token: ";
+const MCP_TOKEN_NAME_TAKEN: &str = "admin mcp-token create: an active token has that name already";
+
+pub(crate) async fn admin_mcp_token(
+    settings: crate::environment::Settings,
+    command: McpTokenCommand,
+) -> Result<(), String> {
+    let crate::environment::Settings { database_url, .. } = settings;
+    let (database, close_pool) =
+        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
+    drop(database_url);
+    let mut out = std::io::stdout().lock();
+    let result = run_mcp_token(&database, &sessions, command, &mut out).await;
+    close_pool.close();
+    close_sessions.close();
+    result
+}
+
+async fn run_mcp_token(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    command: McpTokenCommand,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    let pool = database.pool();
+    match command {
+        McpTokenCommand::Create { name, scope, ttl } => {
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::mcp_tokens::prepare(&pool, name, scope, ttl),
+            )
+            .await
+            .map_err(|error| format!("admin mcp-token create: {error}"))?;
+            let prepared = match outcome {
+                features::mcp_tokens::PrepareOutcome::Prepared(prepared) => prepared,
+                features::mcp_tokens::PrepareOutcome::NameTaken => {
+                    return Err(MCP_TOKEN_NAME_TAKEN.to_owned());
+                },
+            };
+            let token_value = prepared.token();
+            let length = MCP_TOKEN_LABEL.len() + token_value.len() + 1;
+            let mut line = zeroize::Zeroizing::new(String::with_capacity(length));
+            line.push_str(MCP_TOKEN_LABEL);
+            line.push_str(token_value);
+            line.push('\n');
+            assert_eq!(line.len(), length);
+            assert_eq!(line.capacity(), length);
+            let shown = out
+                .flush()
+                .and_then(|()| out.write_all(line.as_bytes()))
+                .and_then(|()| out.flush());
+            drop(line);
+            shown.map_err(|error| {
+                format!(
+                    "admin mcp-token create: no token was made, as its value wasn't shown: {error}"
+                )
+            })?;
+            let created = database::within(
+                database::Budget::of(1),
+                features::mcp_tokens::create(&pool, prepared),
+            )
+            .await;
+            let warning =
+                "and the token shown is of no record unless a retry says the name is taken";
+            match created.map_err(|error| format!("admin mcp-token create: {error}, {warning}"))? {
+                features::mcp_tokens::CreateOutcome::Created(row) => {
+                    let created_at = row
+                        .created_at
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .unwrap_or_else(|error| unreachable!("timestamp formats: {error}"));
+                    let expires_at = row
+                        .expires_at
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .unwrap_or_else(|error| unreachable!("timestamp formats: {error}"));
+                    writeln!(out, "public id: {}", *row.public_id)
+                        .and_then(|()| writeln!(out, "name: {}", row.name))
+                        .and_then(|()| writeln!(out, "scope: {}", row.scope))
+                        .and_then(|()| writeln!(out, "created at: {created_at}"))
+                        .and_then(|()| writeln!(out, "expires at: {expires_at}"))
+                        .and_then(|()| out.flush())
+                        .map_err(|error| {
+                            format!("the token was made, and its metadata wasn't shown: {error}")
+                        })
+                },
+                features::mcp_tokens::CreateOutcome::NameTaken => {
+                    Err(format!("{MCP_TOKEN_NAME_TAKEN}, and the token shown is of no record"))
+                },
+            }
+        },
+        McpTokenCommand::List => {
+            let limit = std::num::NonZeroU16::new(features::mcp_tokens::LIST_LIMIT_DEFAULT)
+                .unwrap_or_else(|| unreachable!());
+            let rows =
+                database::within(database::Budget::of(1), features::mcp_tokens::list(&pool, limit))
+                    .await
+                    .map_err(|error| format!("admin mcp-token list: {error}"))?;
+            for row in rows {
+                let expires_at = row
+                    .expires_at
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap_or_else(|error| unreachable!("timestamp formats: {error}"));
+                let state = match row.status {
+                    database::queries::mcp_tokens::McpTokenStatus::Active => "active".to_owned(),
+                    database::queries::mcp_tokens::McpTokenStatus::Expired => "expired".to_owned(),
+                    database::queries::mcp_tokens::McpTokenStatus::Revoked { at } => {
+                        let formatted = at
+                            .format(&time::format_description::well_known::Rfc3339)
+                            .unwrap_or_else(|error| unreachable!("timestamp formats: {error}"));
+                        format!("revoked ({formatted})")
+                    },
+                };
+                writeln!(
+                    out,
+                    "{} {} scope={} expires_at={} state={}",
+                    *row.public_id, row.name, row.scope, expires_at, state
+                )
+                .map_err(|error| format!("admin mcp-token list: {error}"))?;
+            }
+            out.flush().map_err(|error| format!("admin mcp-token list: {error}"))
+        },
+        McpTokenCommand::Revoke { name } => {
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::mcp_tokens::revoke_by_name(&pool, name),
+            )
+            .await
+            .map_err(|error| format!("admin mcp-token revoke: {error}"))?;
+            match outcome {
+                features::mcp_tokens::RevokeOutcome::Revoked(row) => {
+                    writeln!(out, "revoked mcp token '{}' ({})", row.name, *row.public_id)
+                        .and_then(|()| out.flush())
+                        .map_err(|error| {
+                            format!("the token was revoked, and it wasn't shown: {error}")
+                        })
+                },
+                features::mcp_tokens::RevokeOutcome::NotFound => {
+                    Err("admin mcp-token revoke: no active token has that name".to_owned())
+                },
+            }
+        },
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -581,6 +902,145 @@ mod tests {
         for version in ["--version", "-V", "version"] {
             assert_eq!(parse(&[version]), Ok(crate::commands::Command::Version), "{version}");
         }
+        assert_eq!(
+            parse(&[
+                "admin",
+                "mcp-token",
+                "create",
+                "--name",
+                "claude-desktop",
+                "--scope",
+                "read",
+                "--ttl",
+                "7d",
+            ]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(
+                crate::commands::McpTokenCommand::Create {
+                    name: "claude-desktop".parse().unwrap(),
+                    scope: database::types::mcp::McpTokenScope::Read,
+                    ttl: "7d".parse().unwrap(),
+                },
+            )))
+        );
+        assert_eq!(
+            parse(&["admin", "mcp-token", "create", "--scope=read", "--name=lune"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(
+                crate::commands::McpTokenCommand::Create {
+                    name: "lune".parse().unwrap(),
+                    scope: database::types::mcp::McpTokenScope::Read,
+                    ttl: database::types::mcp::McpTokenTtl::DEFAULT,
+                },
+            )))
+        );
+        assert_eq!(
+            parse(&["admin", "mcp-token", "list"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(
+                crate::commands::McpTokenCommand::List,
+            )))
+        );
+        assert_eq!(
+            parse(&["admin", "mcp-token", "revoke", "--name", "lune"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(
+                crate::commands::McpTokenCommand::Revoke { name: "lune".parse().unwrap() },
+            )))
+        );
+        for bad_mcp in [
+            &["admin", "mcp-token"][..],
+            &["admin", "mcp-token", "nope"],
+            &["admin", "mcp-token", "create", "--name", "lune"],
+            &["admin", "mcp-token", "create", "--scope", "read"],
+            &["admin", "mcp-token", "create", "--name", "lune", "--scope", "write"],
+            &["admin", "mcp-token", "create", "--name", "lune", "--scope", "read", "--ttl", "31d"],
+            &["admin", "mcp-token", "create", "--name", "lune", "--scope", "read", "--ttl", "0s"],
+            &["admin", "mcp-token", "create", "--name", "BadName", "--scope", "read"],
+            &["admin", "mcp-token", "list", "extra"],
+            &["admin", "mcp-token", "revoke"],
+        ] {
+            assert!(parse(bad_mcp).is_err(), "{bad_mcp:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_mcp_token_create_makes_no_row_when_stdout_fails_and_revokes_cleanly() {
+        let (_test_database, database, sessions, client) = setup().await;
+        let create_cmd = crate::commands::McpTokenCommand::Create {
+            name: "claude-desktop".parse().unwrap(),
+            scope: database::types::mcp::McpTokenScope::Read,
+            ttl: "7d".parse().unwrap(),
+        };
+
+        let refused =
+            crate::commands::run_mcp_token(&database, &sessions, create_cmd.clone(), &mut Closed)
+                .await
+                .unwrap_err();
+        assert!(refused.contains("no token was made"), "{refused}");
+        let count: i64 =
+            client.query_one("SELECT count(*) FROM mcp_tokens", &[]).await.unwrap().get(0);
+        assert_eq!(count, 0);
+
+        let mut out = Writes(Vec::new());
+        crate::commands::run_mcp_token(&database, &sessions, create_cmd, &mut out).await.unwrap();
+        let output = String::from_utf8(out.0.concat()).unwrap();
+        assert!(output.starts_with("token: gmcp_"), "{output}");
+        assert!(output.contains("\nname: claude-desktop\n"), "{output}");
+        assert!(output.contains("\nscope: read\n"), "{output}");
+
+        let mut list_out = Writes(Vec::new());
+        crate::commands::run_mcp_token(
+            &database,
+            &sessions,
+            crate::commands::McpTokenCommand::List,
+            &mut list_out,
+        )
+        .await
+        .unwrap();
+        let listed = String::from_utf8(list_out.0.concat()).unwrap();
+        assert!(listed.contains("claude-desktop scope=read"), "{listed}");
+        assert!(listed.contains("state=active"), "{listed}");
+
+        client
+            .execute(
+                "INSERT INTO mcp_tokens (
+                   public_id, name, scope, token_sha256, created_at, expires_at
+                 ) VALUES (
+                   '01900000-0000-7000-8000-0000000000ff'::uuidv7,
+                   'expired-agent',
+                   'read',
+                   decode(repeat('ee', 32), 'hex'),
+                   now() - INTERVAL '2 hours',
+                   now() - INTERVAL '1 hour'
+                 )",
+                &[],
+            )
+            .await
+            .unwrap();
+        let mut list_with_expired = Writes(Vec::new());
+        crate::commands::run_mcp_token(
+            &database,
+            &sessions,
+            crate::commands::McpTokenCommand::List,
+            &mut list_with_expired,
+        )
+        .await
+        .unwrap();
+        let listed_with_expired = String::from_utf8(list_with_expired.0.concat()).unwrap();
+        assert!(
+            listed_with_expired.contains("expired-agent scope=read")
+                && listed_with_expired.contains("state=expired"),
+            "{listed_with_expired}"
+        );
+
+        let mut revoke_out = Writes(Vec::new());
+        crate::commands::run_mcp_token(
+            &database,
+            &sessions,
+            crate::commands::McpTokenCommand::Revoke { name: "claude-desktop".parse().unwrap() },
+            &mut revoke_out,
+        )
+        .await
+        .unwrap();
+        let revoked = String::from_utf8(revoke_out.0.concat()).unwrap();
+        assert!(revoked.contains("revoked mcp token 'claude-desktop'"), "{revoked}");
     }
 
     #[test]
@@ -601,25 +1061,25 @@ mod tests {
             (
                 &["admin", "create", email],
                 crate::commands::UsageError::UnexpectedAdminArgument(
-                    crate::commands::AdminCommand::Create,
+                    crate::commands::EmailAdminCommand::Create,
                 ),
             ),
             (
                 &["admin", "create", "a@b", "c@d"],
                 crate::commands::UsageError::UnexpectedAdminArgument(
-                    crate::commands::AdminCommand::Create,
+                    crate::commands::EmailAdminCommand::Create,
                 ),
             ),
             (
                 &["admin", "deactivate", email],
                 crate::commands::UsageError::UnexpectedAdminArgument(
-                    crate::commands::AdminCommand::Deactivate,
+                    crate::commands::EmailAdminCommand::Deactivate,
                 ),
             ),
             (
                 &["admin", "remove-passkeys", email],
                 crate::commands::UsageError::UnexpectedAdminArgument(
-                    crate::commands::AdminCommand::RemovePasskeys,
+                    crate::commands::EmailAdminCommand::RemovePasskeys,
                 ),
             ),
         ];
@@ -632,9 +1092,9 @@ mod tests {
         }
 
         let admin_arguments = [
-            (crate::commands::AdminCommand::Create, "admin create"),
-            (crate::commands::AdminCommand::Deactivate, "admin deactivate"),
-            (crate::commands::AdminCommand::RemovePasskeys, "admin remove-passkeys"),
+            (crate::commands::EmailAdminCommand::Create, "admin create"),
+            (crate::commands::EmailAdminCommand::Deactivate, "admin deactivate"),
+            (crate::commands::EmailAdminCommand::RemovePasskeys, "admin remove-passkeys"),
         ];
         for (admin, named) in admin_arguments {
             let message = crate::commands::UsageError::UnexpectedAdminArgument(admin).to_string();

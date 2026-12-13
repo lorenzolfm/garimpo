@@ -27,6 +27,7 @@ pub(crate) struct GithubAppSettings {
 pub(crate) struct Settings {
     pub(crate) grpc_socket: std::net::SocketAddr,
     pub(crate) rest_socket: std::net::SocketAddr,
+    pub(crate) mcp_socket: std::net::SocketAddr,
     pub(crate) admin_grpc_socket: std::net::SocketAddr,
     pub(crate) webhook: Option<WebhookSettings>,
     pub(crate) github_app: Option<GithubAppSettings>,
@@ -56,6 +57,7 @@ impl Settings {
     fn from_sources<P: Process>(mut sources: Sources<P>) -> Result<Self, String> {
         let grpc_socket = sources.parse("GRPC_SOCKET")?;
         let rest_socket = sources.parse("REST_SOCKET")?;
+        let mcp_socket = sources.parse("MCP_SOCKET")?;
         let admin_grpc_socket = sources.parse("ADMIN_GRPC_SOCKET")?;
         let admin_hasher_slots = sources.parse("ADMIN_HASHER_SLOTS")?;
         let admin_error_floor = sources.parse("ADMIN_ERROR_FLOOR_MILLIS")?;
@@ -66,6 +68,7 @@ impl Settings {
         let settings = Self {
             grpc_socket,
             rest_socket,
+            mcp_socket,
             admin_grpc_socket,
             webhook,
             github_app,
@@ -182,6 +185,7 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
         let Settings {
             grpc_socket: _,
             rest_socket: _,
+            mcp_socket: _,
             admin_grpc_socket: _,
             webhook: _,
             github_app: _,

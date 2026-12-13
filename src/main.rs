@@ -64,6 +64,11 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             crate::commands::admin_remove_passkeys(crate::environment::Settings::read()?).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(command)) => {
+            crate::commands::admin_mcp_token(crate::environment::Settings::read()?, command)
+                .await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
     }
 }
 
@@ -73,6 +78,7 @@ async fn serve(
     let crate::environment::Settings {
         grpc_socket,
         rest_socket,
+        mcp_socket,
         admin_grpc_socket,
         webhook,
         github_app,
@@ -131,6 +137,7 @@ async fn serve(
             let minter: std::sync::Arc<dyn features::github::CloneTokenMinter> = cloned;
             minter
         });
+    let mcp_state = handlers::mcp::McpState::new(databases.public.pool());
     let state = handlers::state::AppState {
         database: databases.public.pool(),
         cipher,
@@ -200,6 +207,7 @@ async fn serve(
         let bind_all = async {
             let grpc = bind("gRPC", "GRPC_SOCKET", grpc_socket).await?;
             let rest = bind("REST", "REST_SOCKET", rest_socket).await?;
+            let mcp = bind("MCP", "MCP_SOCKET", mcp_socket).await?;
             let admin_grpc = bind("admin gRPC", "ADMIN_GRPC_SOCKET", admin_grpc_socket).await?;
             let webhook_listener = match webhook {
                 Some(crate::environment::WebhookSettings { socket, secret, trusted_senders }) => {
@@ -215,7 +223,7 @@ async fn serve(
                 },
                 None => None,
             };
-            Ok::<_, Box<dyn std::error::Error>>((grpc, rest, admin_grpc, webhook_listener))
+            Ok::<_, Box<dyn std::error::Error>>((grpc, rest, mcp, admin_grpc, webhook_listener))
         };
         let bound = tokio::select! {
             biased;
@@ -224,7 +232,7 @@ async fn serve(
             },
             bound = bind_all => bound,
         };
-        let (grpc, rest, admin_grpc, webhook_listener) = match bound {
+        let (grpc, rest, mcp, admin_grpc, webhook_listener) = match bound {
             Ok(listeners) => listeners,
             Err(error) => break 'ran failed(&error),
         };
@@ -257,6 +265,7 @@ async fn serve(
             garimpo::watch::run(watches, watch_database, watch_sessions, stop)
         });
         tasks.spawn("REST", |stop| serve::rest(rest, state, draining, stop.closed()));
+        tasks.spawn("MCP", |stop| serve::mcp(mcp, mcp_state, stop.closed()));
         if let Some((listener, webhook_state)) = webhook_listener {
             tasks.spawn("webhook", |stop| serve::webhook(listener, webhook_state, stop.closed()));
         }

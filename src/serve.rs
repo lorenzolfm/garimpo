@@ -181,6 +181,17 @@ pub(crate) async fn webhook(
     serve_on(listener, router, shutdown).await
 }
 
+pub(crate) async fn mcp(
+    listener: tokio::net::TcpListener,
+    state: handlers::mcp::McpState,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), stop::Error> {
+    let listener =
+        crate::serve::limit::Limited::new(listener, CLIENT_CONNECTIONS_MAX, CLIENT_WAIT_MAX);
+    let router = handlers::mcp::router_with::<crate::serve::limit::Serving>(state);
+    serve_on(listener, router, shutdown).await
+}
+
 struct PerConnection {
     router: handlers::rest::Served<crate::serve::limit::Serving>,
 }
@@ -222,5 +233,7 @@ mod admin_tests;
 mod ci_tests;
 #[cfg(test)]
 mod github_tests;
+#[cfg(test)]
+mod mcp_tests;
 #[cfg(test)]
 mod rest_tests;
