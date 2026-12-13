@@ -23,6 +23,7 @@ jobs:
       nix_ci_flake: github:lorenzolfm/nix-ci/<PINNED_COMMIT_SHA>
       self_hosted_runner: ${{ vars.SELF_HOSTED_RUNNER }}
       attic_cache: ${{ vars.ATTIC_CACHE }}
+      skip_draft_prs: true
       extra_outputs: packages.x86_64-linux.elo-image packages.x86_64-linux.elo-fuzz-image
       rebuild_outputs: elo elo.cargoArtifacts
       image_smoke_output: packages.x86_64-linux.elo-image
