@@ -203,6 +203,7 @@ pub async fn create_pairing_token(
     connection: &mut crate::WriteConnection<'_>,
     token_digest: &crate::types::ci::CiTokenDigest,
     labels: &crate::types::ci::Labels,
+    machine_name: Option<&crate::types::ci::WorkerName>,
     ttl: PairingTokenTtl,
 ) -> Result<CreatedPairingToken, crate::Error> {
     let now = connection.now();
@@ -215,6 +216,7 @@ pub async fn create_pairing_token(
                 crate::schema::pairing_tokens::created_at.eq(now),
                 crate::schema::pairing_tokens::expires_at.eq(expires_at),
                 crate::schema::pairing_tokens::consumed_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::pairing_tokens::machine_name.eq(machine_name),
             ))
             .returning(crate::schema::pairing_tokens::id)
             .get_one(connection)
@@ -242,6 +244,7 @@ pub enum PairWorkerOutcome {
     InvalidToken,
     TokenExpired,
     TokenAlreadyConsumed,
+    MachineMismatch,
     NameTaken,
     TooManyLabels,
 }
@@ -253,6 +256,7 @@ struct PairingTokenRow {
     labels: crate::types::ci::Labels,
     expires_at: time::OffsetDateTime,
     consumed_at: Option<time::OffsetDateTime>,
+    machine_name: Option<crate::types::ci::WorkerName>,
 }
 
 fn map_worker_name_conflict(error: crate::Error) -> crate::Error {
@@ -289,6 +293,9 @@ pub async fn pair_worker(
     }
     if token.expires_at <= now.get() {
         return Ok(PairWorkerOutcome::TokenExpired);
+    }
+    if token.machine_name.as_ref().is_some_and(|expected| expected != &input.name) {
+        return Ok(PairWorkerOutcome::MachineMismatch);
     }
     let Ok(merged_labels) = token.labels.merge_unique(&input.labels) else {
         return Ok(PairWorkerOutcome::TooManyLabels);
@@ -567,6 +574,31 @@ pub async fn revoke_worker_detailed(
     let terminated_jobs =
         crate::queries::ci_runs::release_worker_leases(connection, worker_id).await?;
     Ok(RevokeWorkerDetailedOutcome::Revoked { worker: Worker::from_row(row)?, terminated_jobs })
+}
+
+pub async fn revoke_worker_by_name_detailed(
+    connection: &mut crate::WriteConnection<'_>,
+    name: &crate::types::ci::WorkerName,
+) -> Result<RevokeWorkerDetailedOutcome, crate::Error> {
+    let active_id: Option<crate::types::WorkerId> = crate::schema::workers::table
+        .filter(crate::schema::workers::name.eq(name))
+        .filter(crate::schema::workers::status.ne(crate::types::ci::WorkerStatus::Revoked))
+        .select(crate::schema::workers::id)
+        .load_at_most_one(connection)
+        .await?;
+    if let Some(worker_id) = active_id {
+        return revoke_worker_detailed(connection, worker_id).await;
+    }
+    let revoked_any: Vec<crate::types::WorkerId> = crate::schema::workers::table
+        .filter(crate::schema::workers::name.eq(name))
+        .select(crate::schema::workers::id)
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
+        .await?;
+    if revoked_any.is_empty() {
+        Ok(RevokeWorkerDetailedOutcome::NotFound)
+    } else {
+        Ok(RevokeWorkerDetailedOutcome::AlreadyRevoked)
+    }
 }
 
 pub async fn mark_stale_workers_offline(

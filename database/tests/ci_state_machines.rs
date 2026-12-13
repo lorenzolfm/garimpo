@@ -84,6 +84,7 @@ async fn pair_named_worker(
             connection,
             &pairing_digest,
             &token_labels,
+            None,
             ttl,
         )
         .await
@@ -175,6 +176,7 @@ async fn pairing_token_is_single_use_and_worker_lifecycle_transitions_cleanly() 
                 connection,
                 &token_digest,
                 &token_labels,
+                None,
                 ttl,
             )
             .await
@@ -907,6 +909,7 @@ async fn concurrent_pairing_with_same_worker_name_yields_name_taken_not_error() 
                     connection,
                     digest,
                     &empty_labels,
+                    None,
                     ttl,
                 )
                 .await

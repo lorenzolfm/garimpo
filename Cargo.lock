@@ -773,6 +773,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-postgres",
+ "toml",
  "tonic-prost-build",
  "totp",
  "tracing",

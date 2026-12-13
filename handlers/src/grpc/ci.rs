@@ -398,6 +398,7 @@ fn proto_project(project: &database::queries::ci_projects::Project) -> crate::pr
         enabled: project.enabled,
         created_at: Some(timestamp_of(project.created_at)),
         updated_at: Some(timestamp_of(project.updated_at)),
+        managed_in_git: project.managed_in_git,
     }
 }
 
@@ -714,6 +715,11 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             | features::ci_workers::PairOutcome::TokenExpired
             | features::ci_workers::PairOutcome::TokenAlreadyConsumed => {
                 Err(tonic::Status::unauthenticated("invalid, expired, or consumed pairing token"))
+            },
+            features::ci_workers::PairOutcome::MachineMismatch => {
+                Err(tonic::Status::permission_denied(
+                    "pairing token is bound to a different machine name",
+                ))
             },
             features::ci_workers::PairOutcome::NameTaken => {
                 Err(tonic::Status::already_exists("an active worker already holds this name"))
@@ -1102,15 +1108,24 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         let request = request.into_inner();
         let labels = database::types::ci::Labels::parse(request.labels)
             .map_err(|error| tonic::Status::invalid_argument(format!("labels: {error}")))?;
+        let machine_name =
+            request.machine_name.map(database::types::ci::WorkerName::parse).transpose().map_err(
+                |error| tonic::Status::invalid_argument(format!("machine_name: {error}")),
+            )?;
         let duration = match request.ttl {
             None => features::ci_workers::PAIRING_TOKEN_TTL_DEFAULT,
             Some(duration) => parse_duration(duration, "ttl")?,
         };
         let ttl = database::queries::ci_workers::PairingTokenTtl::try_new(duration)
             .map_err(|error| tonic::Status::invalid_argument(format!("ttl: {error}")))?;
-        let issued = features::ci_workers::create_pairing_token(&self.state.database, &labels, ttl)
-            .await
-            .map_err(|error| worker_feature_status(&error))?;
+        let issued = features::ci_workers::create_pairing_token(
+            &self.state.database,
+            &labels,
+            machine_name,
+            ttl,
+        )
+        .await
+        .map_err(|error| worker_feature_status(&error))?;
         Ok(tonic::Response::new(crate::proto::CreatePairingTokenResponse {
             token_id: *issued.id,
             token: (*issued.token).clone(),
@@ -1296,6 +1311,11 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             database::queries::ci_projects::UpsertProjectOutcome::RepoConflict => {
                 Err(tonic::Status::already_exists(
                     "another project already uses this GitHub repository",
+                ))
+            },
+            database::queries::ci_projects::UpsertProjectOutcome::ManagedInGit => {
+                Err(tonic::Status::failed_precondition(
+                    "project is managed in git; edit projects.toml instead",
                 ))
             },
         }

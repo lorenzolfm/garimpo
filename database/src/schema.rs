@@ -689,6 +689,7 @@ diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::Sha256;
     use super::sql_types::Tautology;
+    use super::sql_types::CiWorkerName;
 
     pairing_tokens (id) {
         id -> Int8,
@@ -698,6 +699,7 @@ diesel::table! {
         expires_at -> Timestamptz,
         consumed_at -> Nullable<Timestamptz>,
         consumed -> Nullable<Tautology>,
+        machine_name -> Nullable<CiWorkerName>,
     }
 }
 
@@ -728,6 +730,7 @@ diesel::table! {
     use super::sql_types::NonEmptyText;
     use super::sql_types::ProjectVisibility;
     use super::sql_types::CiConfigToml;
+    use super::sql_types::Tautology;
 
     projects (id) {
         id -> Int8,
@@ -748,6 +751,7 @@ diesel::table! {
         enabled -> Bool,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        managed_in_git -> Nullable<Tautology>,
     }
 }
 

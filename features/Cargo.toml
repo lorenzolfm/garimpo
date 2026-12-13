@@ -24,6 +24,7 @@ serde_json = { workspace = true }
 stop = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+toml = { workspace = true }
 totp = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["serde"] }

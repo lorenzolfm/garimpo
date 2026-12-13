@@ -191,6 +191,7 @@ message Project {
   bool enabled = 11;
   google.protobuf.Timestamp created_at = 12;
   google.protobuf.Timestamp updated_at = 13;
+  bool managed_in_git = 14;
 }
 
 message ProjectSecretMeta {

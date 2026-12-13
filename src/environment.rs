@@ -31,6 +31,7 @@ pub(crate) struct Settings {
     pub(crate) admin_grpc_socket: std::net::SocketAddr,
     pub(crate) webhook: Option<WebhookSettings>,
     pub(crate) github_app: Option<GithubAppSettings>,
+    pub(crate) projects_file: Option<std::path::PathBuf>,
     pub(crate) admin_hasher_slots: std::num::NonZeroU8,
     pub(crate) admin_error_floor: handlers::grpc::admin::floor::ErrorFloor,
     pub(crate) trusted_proxies: features::forwarded::TrustedProxies,
@@ -65,6 +66,7 @@ impl Settings {
         let relying_party = sources.relying_party()?;
         let webhook = sources.webhook()?;
         let github_app = sources.github_app(relying_party.origin())?;
+        let projects_file = sources.projects_file()?;
         let settings = Self {
             grpc_socket,
             rest_socket,
@@ -72,6 +74,7 @@ impl Settings {
             admin_grpc_socket,
             webhook,
             github_app,
+            projects_file,
             admin_hasher_slots,
             admin_error_floor,
             trusted_proxies,
@@ -189,6 +192,7 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
             admin_grpc_socket: _,
             webhook: _,
             github_app: _,
+            projects_file: _,
             admin_hasher_slots: _,
             admin_error_floor: _,
             trusted_proxies: _,
@@ -426,6 +430,16 @@ impl<P: Process> Sources<P> {
                 }))
             },
         }
+    }
+
+    fn projects_file(&mut self) -> Result<Option<std::path::PathBuf>, String> {
+        let Some(raw) = self.maybe_take("PROJECTS_FILE")? else {
+            return Ok(None);
+        };
+        if raw.contains('\0') {
+            return Err("PROJECTS_FILE: must not contain NUL".to_owned());
+        }
+        Ok(Some(std::path::PathBuf::from(raw.as_str())))
     }
 
     fn relying_party(&mut self) -> Result<webauthn::RelyingParty, String> {
@@ -1128,5 +1142,26 @@ D=postgres://host/db?options=-c%20x=y
             })
             .unwrap();
         assert!(empty_ssl_cert.github_app.is_none());
+        assert!(empty_ssl_cert.projects_file.is_none());
+
+        let with_projects =
+            crate::environment::Settings::from_sources(crate::environment::Sources {
+                files: files(base),
+                process: process(&[db, ("PROJECTS_FILE", "/etc/garimpo/projects.toml")]),
+            })
+            .unwrap();
+        assert_eq!(
+            with_projects.projects_file,
+            Some(std::path::PathBuf::from("/etc/garimpo/projects.toml"))
+        );
+
+        let empty_projects =
+            crate::environment::Settings::from_sources(crate::environment::Sources {
+                files: files(base),
+                process: process(&[db, ("PROJECTS_FILE", "")]),
+            })
+            .err()
+            .unwrap();
+        assert_eq!(empty_projects, "PROJECTS_FILE: empty");
     }
 }

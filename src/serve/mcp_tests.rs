@@ -239,7 +239,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
     assert_eq!(listed_tools["result"]["tools"].as_array().unwrap().len(), 6);
 
     let cipher = seal::testing::cipher();
-    let project_enabled = database::within(
+    let features::projects::UpsertProjectOutcome::Upserted(project_enabled) = database::within(
         database::Budget::of(1),
         features::projects::upsert(
             &pool,
@@ -261,9 +261,11 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
         ),
     )
     .await
-    .unwrap();
+    .unwrap() else {
+        panic!("expected project to upsert");
+    };
 
-    let disabled_project = database::within(
+    let features::projects::UpsertProjectOutcome::Upserted(disabled_project) = database::within(
         database::Budget::of(1),
         features::projects::upsert(
             &pool,
@@ -285,7 +287,9 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
         ),
     )
     .await
-    .unwrap();
+    .unwrap() else {
+        panic!("expected disabled project to upsert");
+    };
     assert!(!disabled_project.enabled);
 
     let secret_plaintext = "SUPER_SECRET_DEPLOY_TOKEN_DO_NOT_LEAK";
@@ -312,6 +316,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
         features::ci_workers::create_pairing_token(
             &pool,
             &database::types::ci::Labels::parse(vec!["homelab".to_owned()]).unwrap(),
+            None,
             database::queries::ci_workers::PairingTokenTtl::try_new(
                 std::time::Duration::from_mins(10),
             )
@@ -736,7 +741,7 @@ async fn job_log_tail_handles_more_than_1024_small_chunks_and_rejects_contradict
     .await;
     assert_eq!(contradictory_workers["result"]["isError"], serde_json::json!(true));
 
-    let project = database::within(
+    let features::projects::UpsertProjectOutcome::Upserted(project) = database::within(
         database::Budget::of(1),
         features::projects::upsert(
             &pool,
@@ -758,7 +763,9 @@ async fn job_log_tail_handles_more_than_1024_small_chunks_and_rejects_contradict
         ),
     )
     .await
-    .unwrap();
+    .unwrap() else {
+        panic!("expected project to upsert");
+    };
     let created = database::within(
         database::Budget::of(1),
         features::runs::trigger_run(

@@ -145,6 +145,7 @@ message DomainProject {
   bool enabled = 16;
   google.protobuf.Timestamp created_at = 17;
   google.protobuf.Timestamp updated_at = 18;
+  bool managed_in_git = 19;
 }
 
 message Target {
