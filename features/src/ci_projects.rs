@@ -13,7 +13,7 @@ pub enum ProjectsFileError {
     Syntax(String),
     TooManyProjects { count: usize, max: u16 },
     InvalidField { location: String, message: String },
-    Duplicate { kind: &'static str, value: String },
+    Duplicate { field: database::queries::ci_projects::DuplicateProjectField, value: String },
 }
 
 impl std::fmt::Display for ProjectsFileError {
@@ -30,8 +30,8 @@ impl std::fmt::Display for ProjectsFileError {
                 )
             },
             Self::InvalidField { location, message } => write!(formatter, "{location}: {message}"),
-            Self::Duplicate { kind, value } => {
-                write!(formatter, "duplicate {kind} '{value}' in projects file")
+            Self::Duplicate { field, value } => {
+                write!(formatter, "duplicate {} '{value}' in projects file", field.label())
             },
         }
     }
@@ -117,7 +117,7 @@ fn parse_repo_pair(
 
 pub fn parse_projects_toml(
     raw: &str,
-) -> Result<Vec<database::queries::ci_projects::DeclaredProject>, ProjectsFileError> {
+) -> Result<database::queries::ci_projects::DeclaredProjects, ProjectsFileError> {
     if raw.len() > PROJECTS_FILE_BYTES_MAX {
         return Err(ProjectsFileError::TooLarge { bytes: raw.len(), max: PROJECTS_FILE_BYTES_MAX });
     }
@@ -164,9 +164,6 @@ pub fn parse_projects_toml(
     };
 
     let mut declared = Vec::with_capacity(parsed.projects.len());
-    let mut seen_slugs = std::collections::BTreeSet::new();
-    let mut seen_repo_ids = std::collections::BTreeSet::new();
-    let mut seen_repos = std::collections::BTreeSet::new();
 
     for (index, entry) in parsed.projects.into_iter().enumerate() {
         let prefix = format!("projects[{index}]");
@@ -230,27 +227,6 @@ pub fn parse_projects_toml(
             .transpose()?;
         let enabled = entry.enabled.unwrap_or(true);
 
-        if !seen_slugs.insert(slug.as_str().to_owned()) {
-            return Err(ProjectsFileError::Duplicate {
-                kind: "slug",
-                value: slug.as_str().to_owned(),
-            });
-        }
-        if !seen_repo_ids.insert(*github_repo_id) {
-            return Err(ProjectsFileError::Duplicate {
-                kind: "github_repo_id",
-                value: (*github_repo_id).to_string(),
-            });
-        }
-        let repo_key =
-            (github_owner.as_str().to_ascii_lowercase(), github_repo.as_str().to_ascii_lowercase());
-        if !seen_repos.insert(repo_key) {
-            return Err(ProjectsFileError::Duplicate {
-                kind: "repo",
-                value: format!("{}/{}", github_owner.as_str(), github_repo.as_str()),
-            });
-        }
-
         declared.push(database::queries::ci_projects::DeclaredProject {
             slug,
             github_owner,
@@ -266,7 +242,15 @@ pub fn parse_projects_toml(
         });
     }
 
-    Ok(declared)
+    database::queries::ci_projects::DeclaredProjects::try_new(declared).map_err(|error| match error
+    {
+        database::queries::ci_projects::DeclaredProjectsError::TooMany { count, max } => {
+            ProjectsFileError::TooManyProjects { count, max }
+        },
+        database::queries::ci_projects::DeclaredProjectsError::Duplicate { field, value } => {
+            ProjectsFileError::Duplicate { field, value }
+        },
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -476,6 +460,7 @@ github_repo_id = 102
 enabled = false
 ";
         let declared = crate::ci_projects::parse_projects_toml(raw).unwrap();
+        let declared = declared.as_slice();
         assert_eq!(declared.len(), 2);
         assert_eq!(declared[0].slug.as_str(), "garimpo");
         assert_eq!(declared[0].github_owner.as_str(), "lorenzolfm");

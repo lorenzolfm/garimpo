@@ -1,5 +1,5 @@
 import { env } from "$env/dynamic/private";
-import type { WorkerView } from "$lib/machines";
+import type { WorkerStatusName, WorkerView } from "$lib/machines";
 import type { LogChunkView, LogStreamName, JobView, RunView } from "$lib/runs";
 import type { Job, JobLogChunk, Project, Run, Worker } from "$lib/proto/garimpo/v1/types";
 import {
@@ -233,11 +233,26 @@ function workerCapabilities(worker: Worker): string[] {
   return caps;
 }
 
+function workerStatusName(status: WorkerStatus): WorkerStatusName {
+  switch (status) {
+    case WorkerStatus.ONLINE:
+      return "online";
+    case WorkerStatus.OFFLINE:
+      return "offline";
+    case WorkerStatus.DRAINING:
+      return "draining";
+    case WorkerStatus.REVOKED:
+      return "revoked";
+    default:
+      return "unknown";
+  }
+}
+
 export function workerView(worker: Worker): WorkerView {
   return {
     id: worker.id.toString(),
     name: worker.name,
-    status: enumName(WorkerStatus, worker.status),
+    status: workerStatusName(worker.status),
     os: enumName(WorkerOs, worker.os),
     arch: enumName(WorkerArch, worker.arch),
     cpuCores: worker.hardware?.cpuCores ?? 0,

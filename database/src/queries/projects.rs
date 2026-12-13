@@ -121,7 +121,7 @@ pub async fn upsert_project(
         input.trusted_authors.iter().map(String::as_str).map(Some).collect();
     let default_labels: Vec<Option<&str>> =
         input.default_labels.iter().map(String::as_str).map(Some).collect();
-    let row: ProjectRow = diesel::insert_into(crate::schema::projects::table)
+    let upsert = diesel::insert_into(crate::schema::projects::table)
         .values((
             crate::schema::projects::public_id.eq(public_id),
             crate::schema::projects::slug.eq(&input.slug),
@@ -159,11 +159,18 @@ pub async fn upsert_project(
             crate::schema::projects::config_override_toml.eq(&input.config_override_toml),
             crate::schema::projects::enabled.eq(input.enabled),
             crate::schema::projects::updated_at.eq(now),
-        ))
-        .returning(ProjectRow::as_returning())
-        .get_one(connection)
-        .await?;
-    Ok(UpsertProjectOutcome::Upserted(Box::new(row)))
+        ));
+    let row: Option<ProjectRow> = diesel::query_dsl::methods::FilterDsl::filter(
+        upsert,
+        crate::schema::projects::managed_in_git.is_null(),
+    )
+    .returning(ProjectRow::as_returning())
+    .get_at_most_one(connection)
+    .await?;
+    Ok(match row {
+        Some(project) => UpsertProjectOutcome::Upserted(Box::new(project)),
+        None => UpsertProjectOutcome::ManagedInGit,
+    })
 }
 
 pub async fn get_public_id_by_id(
@@ -250,18 +257,6 @@ pub async fn set_project_enabled(
     public_id: crate::types::Uuidv7,
     enabled: bool,
 ) -> Result<SetProjectEnabledOutcome, crate::Error> {
-    let existing_managed: Option<Option<crate::types::Tautology>> = crate::schema::projects::table
-        .filter(crate::schema::projects::public_id.eq(public_id))
-        .select(crate::schema::projects::managed_in_git)
-        .load_at_most_one(connection)
-        .await?;
-    match existing_managed {
-        None => return Ok(SetProjectEnabledOutcome::NotFound),
-        Some(Some(crate::types::Tautology)) => {
-            return Ok(SetProjectEnabledOutcome::ManagedInGit);
-        },
-        Some(None) => {},
-    }
     let now = connection.now();
     let row: Option<ProjectRow> = diesel::update(
         crate::schema::projects::table
@@ -275,9 +270,18 @@ pub async fn set_project_enabled(
     .returning(ProjectRow::as_returning())
     .get_at_most_one(connection)
     .await?;
-    Ok(match row {
-        Some(project) => SetProjectEnabledOutcome::Updated(Box::new(project)),
+    if let Some(project) = row {
+        return Ok(SetProjectEnabledOutcome::Updated(Box::new(project)));
+    }
+    let existing_managed: Option<Option<crate::types::Tautology>> = crate::schema::projects::table
+        .filter(crate::schema::projects::public_id.eq(public_id))
+        .select(crate::schema::projects::managed_in_git)
+        .load_at_most_one(connection)
+        .await?;
+    Ok(match existing_managed {
         None => SetProjectEnabledOutcome::NotFound,
+        Some(Some(crate::types::Tautology)) => SetProjectEnabledOutcome::ManagedInGit,
+        Some(None) => unreachable!("unmanaged row would have been updated above"),
     })
 }
 

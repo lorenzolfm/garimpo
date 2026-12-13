@@ -1,6 +1,7 @@
 use std::io::Read as _;
 
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+const _: () = assert!(features::ci_projects::PROJECTS_FILE_BYTES_MAX < usize::MAX);
 
 fn read_bounded(path: &std::path::Path) -> Result<String, String> {
     let handle =
@@ -65,6 +66,7 @@ pub(crate) async fn watch(
     let mut state = WatchState { last_applied: initial_contents, last_failed: None };
     loop {
         tokio::select! {
+            biased;
             () = stop.closed() => return Ok(()),
             () = tokio::time::sleep(POLL_INTERVAL) => {},
         }

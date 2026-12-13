@@ -17,7 +17,8 @@ commands:
                           create a one-time worker pairing token (prints token on stdout)
   admin worker list       list paired workers
   admin worker revoke --machine <name>
-                          revoke an active worker so it cannot lease jobs or be re-paired
+                          revoke an active worker so it cannot lease jobs \
+                          (frees name for re-pairing)
   --version               print garimpo version
   --help                  show this help message";
 
@@ -289,8 +290,10 @@ fn parse_mcp_token(args: &[&str]) -> Result<McpTokenCommand, UsageError> {
     }
 }
 
+const TTL_TEXT_BYTES_MAX: usize = 32;
+
 fn parse_ttl(raw: &str) -> Result<database::queries::ci_workers::PairingTokenTtl, &'static str> {
-    if raw.is_empty() {
+    if raw.is_empty() || raw.len() > TTL_TEXT_BYTES_MAX {
         return Err("--ttl must be a duration in 1s..=24h (e.g. 15m, 1h, 24h)");
     }
     let bytes = raw.as_bytes();
@@ -322,6 +325,7 @@ fn parse_ttl(raw: &str) -> Result<database::queries::ci_workers::PairingTokenTtl
 }
 
 fn next_flag_value<'a>(flag: &'a str, rest: &'a [&'a str], index: &mut usize) -> Option<&'a str> {
+    assert!(*index < rest.len());
     if let Some(value) = flag.split_once('=').map(|(_, value)| value) {
         return Some(value);
     }
@@ -352,6 +356,11 @@ fn parse_pairing_token_create(args: &[&str]) -> Result<PairingTokenCreateArgs, U
                 .ok_or(UsageError::InvalidPairingTokenArgs("--ttl requires a value"))?;
             ttl_raw = Some(value);
         } else if arg == "--label" || arg.starts_with("--label=") {
+            if labels_raw.len() >= database::types::ci::LABELS_COUNT_MAX {
+                return Err(UsageError::InvalidPairingTokenArgs(
+                    "--label must be valid unique labels, at most 32 entries",
+                ));
+            }
             let value = next_flag_value(arg, args, &mut index)
                 .ok_or(UsageError::InvalidPairingTokenArgs("--label requires a value"))?;
             labels_raw.push(value.to_owned());
@@ -1580,6 +1589,15 @@ mod tests {
             &["admin", "pairing-token", "create"][..],
             &["admin", "pairing-token", "create", "--machine", "homelab-2", "--ttl", "25h"][..],
             &["admin", "pairing-token", "create", "--machine", "homelab-2", "--ttl", "0s"][..],
+            &[
+                "admin",
+                "pairing-token",
+                "create",
+                "--machine",
+                "homelab-2",
+                "--ttl",
+                "1s1s1s1s1s1s1s1s1s1s1s1s1s1s1s1s1s",
+            ][..],
             &["admin", "pairing-token", "create", "--machine", "BAD_NAME"][..],
             &["admin", "worker"][..],
             &["admin", "worker", "delete"][..],

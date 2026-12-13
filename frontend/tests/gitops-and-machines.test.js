@@ -6,6 +6,10 @@ import { createServer } from "vite";
 let vite;
 /** @type {typeof import("svelte/server").render} */
 let render;
+/** @type {typeof import("../src/lib/machines").formatMib} */
+let formatMib;
+/** @type {typeof import("../src/lib/machines").workerStatusTone} */
+let workerStatusTone;
 /** @type {import("svelte").Component<any>} */
 let projectsPage;
 /** @type {import("svelte").Component<any>} */
@@ -18,6 +22,7 @@ before(async () => {
     appType: "custom",
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
+  ({ formatMib, workerStatusTone } = await vite.ssrLoadModule("/src/lib/machines.ts"));
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
   machinesPage = (await vite.ssrLoadModule("/src/routes/machines/+page.svelte")).default;
 });
@@ -116,5 +121,16 @@ describe("machines page", () => {
     });
     assert.match(body, /garimpo admin pairing-token create/);
     assert.match(body, /--token-file/);
+  });
+
+  it("formats MiB safely and rejects empty or invalid strings", () => {
+    assert.equal(formatMib(""), "—");
+    assert.equal(formatMib("   "), "—");
+    assert.equal(formatMib("-1"), "—");
+    assert.equal(formatMib(512), "512 MiB");
+    assert.equal(formatMib("2048"), "2.0 GiB");
+    assert.match(workerStatusTone("online"), /emerald/);
+    assert.match(workerStatusTone("revoked"), /rose/);
+    assert.match(workerStatusTone("offline"), /zinc/);
   });
 });
