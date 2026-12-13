@@ -617,11 +617,13 @@ exit 1
         .unwrap();
 
         assert_eq!(outcome.status, crate::step::StepStatus::Failed { exit_code: Some(1) });
+        let stdout = sink.stream_text(crate::logs::LogStream::Stdout);
+        let stderr = sink.stream_text(crate::logs::LogStream::Stderr);
         let combined = sink.combined_text();
-        assert!(combined.contains("ALLOWED=visible_value"));
-        assert!(combined.contains("HOST_USER=unset"));
-        assert!(combined.contains("SECRET=[REDACTED]"));
-        assert!(combined.contains("LEAK_ERR=[REDACTED]"));
+        assert!(stdout.contains("ALLOWED=visible_value"), "{stdout:?}");
+        assert!(stdout.contains("HOST_USER=unset"), "{stdout:?}");
+        assert!(stdout.contains("SECRET=[REDACTED]"), "{stdout:?}");
+        assert!(stderr.contains("LEAK_ERR=[REDACTED]"), "{stderr:?}");
         assert!(!combined.contains(secret_val));
         assert!(!outcome.summary_markdown.contains(secret_val));
         assert!(outcome.summary_markdown.contains("[REDACTED]"));
