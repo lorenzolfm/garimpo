@@ -20,13 +20,10 @@
     fi
     rev="$(git rev-parse HEAD)"
 
-    # A classic token lists its scopes in this header, and GHCR refuses a push
-    # without write:packages only after all three images are built. Other
-    # tokens send no header, and the push itself is then the check.
     headers="$(gh api --include --silent user)"
-    scopes="$(printf '%s\n' "$headers" | grep --ignore-case '^x-oauth-scopes:' || true)"
-    if [ -n "$scopes" ]; then
-      case "$scopes" in
+    classic_token_scopes="$(printf '%s\n' "$headers" | grep --ignore-case '^x-oauth-scopes:' || true)"
+    if [ -n "$classic_token_scopes" ]; then
+      case "$classic_token_scopes" in
         *write:packages*) ;;
         *)
           echo "dev publish: the gh token lacks write:packages" >&2
@@ -37,14 +34,11 @@
     fi
     login="$(gh api user --jq .login)"
 
-    # skopeo creates the authfile itself (an empty one is invalid JSON), and
-    # copy needs a trust policy, which a machine without podman lacks. This
-    # one accepts only the local archives built below.
     work="$(mktemp --directory)"
     trap 'rm -rf "$work"' EXIT
     authfile="$work/auth.json"
-    policy="$work/policy.json"
-    cat >"$policy" <<'POLICY'
+    local_archives_only_policy="$work/policy.json"
+    cat >"$local_archives_only_policy" <<'POLICY'
     {
       "default": [{ "type": "reject" }],
       "transports": { "docker-archive": { "": [{ "type": "insecureAcceptAnything" }] } }
@@ -69,7 +63,8 @@
       fi
       ref="$registry/$name:sha-$rev"
       digestfile="$work/$name.digest"
-      skopeo --policy "$policy" copy --quiet --authfile "$authfile" --digestfile "$digestfile" \
+      skopeo --policy "$local_archives_only_policy" copy --quiet \
+        --authfile "$authfile" --digestfile "$digestfile" \
         "docker-archive:$archive" "docker://$ref"
       printf '%s@%s\n' "$ref" "$(cat "$digestfile")"
     done
