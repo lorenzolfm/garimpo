@@ -180,7 +180,6 @@
           );
 
           binary = pkgs.lib.getExe ciServer;
-          workerBinary = pkgs.lib.getExe ciWorker;
 
           checkImage =
             name: unchecked: exe:
@@ -234,24 +233,18 @@
 
           image = checkImage "garimpo-image.tar.gz" uncheckedImage binary;
 
-          uncheckedWorkerImage = pkgs.dockerTools.buildLayeredImage {
-            name = "garimpo-worker";
-            tag = "local";
-            config = {
-              Entrypoint = [ workerBinary ];
-              Env = [
-                "SERVICE_VERSION=${revision}"
-                "RUST_LOG=info"
-              ];
-              User = "65532:65532";
-              Labels = {
-                "org.opencontainers.image.revision" = revision;
-                "org.opencontainers.image.source" = ciWorker.meta.homepage;
-              };
-            };
+          workerImageBundle = import ./nix/worker-image.nix {
+            inherit
+              pkgs
+              crane
+              toolchain
+              version
+              src
+              revision
+              ;
+            inherit (ciWorker.meta) homepage;
+            inherit (ciWorker) meta;
           };
-
-          workerImage = checkImage "garimpo-worker-image.tar.gz" uncheckedWorkerImage workerBinary;
 
           clippyRun = "--all-targets --workspace";
 
@@ -964,7 +957,8 @@
             runnerEntrypoint = runnerEntrypointBundle.package;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            inherit image workerImage webImage;
+            inherit image webImage;
+            workerImage = workerImageBundle.image;
           };
 
           checks =
@@ -986,7 +980,10 @@
               test = tested;
               testPostgres = testPostgresCheck;
             }
-            // moduleChecks;
+            // moduleChecks
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+              workerImage = workerImageBundle.check;
+            };
 
           formatter = pkgs.writeShellApplication {
             name = "garimpo-fmt";
