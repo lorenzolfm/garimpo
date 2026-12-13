@@ -4,17 +4,17 @@
 
   let { data }: { data: PageData } = $props();
 
-  let backend: Awaited<PageData["backend"]> | undefined = $state();
-  let checking = $state(true);
+  type BackendStatus = Awaited<PageData["backend"]>;
+
+  let settled: { check: PageData["backend"]; status: BackendStatus } | undefined = $state.raw();
+  const checking = $derived(settled?.check !== data.backend);
 
   $effect(() => {
-    const pending = data.backend;
+    const check = data.backend;
     let current = true;
-    checking = true;
-    pending.then((status) => {
+    check.then((status) => {
       if (current) {
-        backend = status;
-        checking = false;
+        settled = { check, status };
       }
     });
     return () => {
@@ -43,27 +43,27 @@
       class="flex items-center gap-2 rounded-full border border-zinc-800 bg-zinc-900 px-3.5 py-1.5
              font-mono text-xs"
     >
-      {#if checking || backend === undefined}
+      {#if settled === undefined || checking}
         <span aria-hidden="true" class="h-2 w-2 animate-pulse rounded-full bg-zinc-400"></span>
         <span class="text-zinc-300">Checking control plane…</span>
-      {:else if backend.state === "connected"}
+      {:else if settled.status.state === "connected"}
         <span aria-hidden="true" class="h-2 w-2 rounded-full bg-emerald-400"></span>
         <span class="text-emerald-300">Control plane connected</span>
       {:else}
         <span aria-hidden="true" class="h-2 w-2 rounded-full bg-rose-400"></span>
-        <span class="text-rose-300">{backend.label}</span>
+        <span class="text-rose-300">{settled.status.label}</span>
       {/if}
     </div>
   </div>
 
-  {#if backend?.state === "error"}
+  {#if settled?.status.state === "error"}
     <div
       class="flex flex-col gap-3 rounded-lg border border-rose-500/30 bg-rose-950/30 px-5 py-3.5
              sm:flex-row sm:items-center sm:justify-between"
     >
       <div class="space-y-0.5">
-        <p class="text-sm font-medium text-zinc-100">{backend.label}</p>
-        <p class="text-xs text-zinc-300">{backend.guidance}</p>
+        <p class="text-sm font-medium text-zinc-100">{settled.status.label}</p>
+        <p class="text-xs text-zinc-300">{settled.status.guidance}</p>
       </div>
       <button
         type="button"
