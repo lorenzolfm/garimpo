@@ -5,6 +5,7 @@
 
   let { children } = $props();
 
+  const onOverview = $derived(page.url.pathname === "/");
   const resolvedTitle = $derived(
     page.error ? formatErrorPageTitle(page.status) : formatPageTitle(page.data.pageTitle),
   );
@@ -27,11 +28,12 @@
   </a>
 
   <header class="border-b border-zinc-800 bg-zinc-900/60 backdrop-blur">
-    <div class="mx-auto flex max-w-6xl items-center justify-between px-6 py-4">
+    <div class="mx-auto flex max-w-6xl items-center justify-between px-6 py-2">
       <div class="flex items-center gap-3">
         <a
           href="/"
-          class="rounded-sm font-mono text-lg font-semibold tracking-tight text-amber-400"
+          class="inline-flex min-h-11 items-center rounded-sm font-mono text-lg font-semibold
+                 tracking-tight text-amber-400"
         >
           garimpo
         </a>
@@ -39,8 +41,15 @@
           control plane
         </span>
       </div>
-      <nav class="flex items-center gap-6 text-sm text-zinc-400">
-        <a href="/" class="rounded-sm text-zinc-100">Overview</a>
+      <nav aria-label="Primary" class="flex items-center gap-6 text-sm text-zinc-400">
+        <a
+          href="/"
+          aria-current={onOverview ? "page" : undefined}
+          class="-mx-3 inline-flex min-h-11 items-center rounded-sm px-3
+                 aria-[current=page]:text-zinc-100"
+        >
+          Overview
+        </a>
       </nav>
     </div>
   </header>
