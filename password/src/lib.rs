@@ -209,7 +209,7 @@ impl Hasher {
             return Err(Busy);
         };
         assert_eq!(memory.len(), PARAMETERS.block_count());
-        Ok(Slot { memory, pool: std::sync::Arc::clone(&self.0), dirty: false })
+        Ok(Slot { memory, pool: std::sync::Arc::clone(&self.0) })
     }
 }
 
@@ -227,14 +227,10 @@ impl std::error::Error for Busy {}
 pub struct Slot {
     memory: Memory,
     pool: std::sync::Arc<Pool>,
-    dirty: bool,
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        if self.dirty {
-            self.memory.zeroize();
-        }
         let memory = std::mem::replace(&mut self.memory, zeroize::Zeroizing::new(Box::default()));
         assert_eq!(memory.len(), PARAMETERS.block_count());
         let mut free = self.pool.free.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -272,10 +268,6 @@ impl Slot {
         stored: &str,
     ) -> (Result<Verified, VerifyError>, Self) {
         let check = self.check(password.expose().as_bytes(), stored);
-        if self.dirty {
-            self.memory.zeroize();
-            self.dirty = false;
-        }
         (check.map(|check| check.verified(password, stored)), self)
     }
 
@@ -293,7 +285,6 @@ impl Slot {
     }
 
     fn hash_with_salt(mut self, password: &[u8], salt: &[u8; SALT_BYTES]) -> Hash {
-        self.dirty = true;
         let output = argon2id(&mut self.memory, &PARAMETERS, password, salt);
         let parameters = argon2::password_hash::phc::ParamsString::try_from(&PARAMETERS)
             .unwrap_or_else(|error| unreachable!("the parameters encode: {error}"));
@@ -315,7 +306,6 @@ impl Slot {
     fn check(&mut self, password: &[u8], stored: &str) -> Result<Check, VerifyError> {
         let parsed = argon2::PasswordHash::new(stored).map_err(|_| VerifyError::NotPhc)?;
         let Stored { standing, parameters, salt, expected } = stored_of(&parsed)?;
-        self.dirty = true;
         let output = argon2id(&mut self.memory, &parameters, password, salt);
         let output = argon2::password_hash::phc::Output::new(&output)
             .unwrap_or_else(|error| unreachable!("a hash encodes: {error}"));
@@ -327,16 +317,25 @@ impl Slot {
     }
 }
 
+struct Wiping<'memory>(&'memory mut Memory);
+
+impl Drop for Wiping<'_> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 fn argon2id(
-    memory: &mut [argon2::Block],
+    memory: &mut Memory,
     parameters: &argon2::Params,
     password: &[u8],
     salt: &[u8],
 ) -> [u8; HASH_BYTES] {
+    let wiping = Wiping(memory);
     assert!(parameters.m_cost() <= PARAMETERS.m_cost(), "{}", parameters.m_cost());
     assert!(parameters.t_cost() <= PARAMETERS.t_cost(), "{}", parameters.t_cost());
     assert!(parameters.p_cost() <= PARAMETERS.p_cost(), "{}", parameters.p_cost());
-    assert!(parameters.block_count() <= memory.len(), "{}", parameters.block_count());
+    assert!(parameters.block_count() <= wiping.0.len(), "{}", parameters.block_count());
     assert!(password.len() <= BYTES_MAX, "{}", password.len());
     assert_eq!(salt.len(), SALT_BYTES);
     let argon2 = argon2::Argon2::new(
@@ -346,7 +345,7 @@ fn argon2id(
     );
     let mut output = [0_u8; HASH_BYTES];
     argon2
-        .hash_password_into_with_memory(password, salt, &mut output, memory)
+        .hash_password_into_with_memory(password, salt, &mut output, &mut wiping.0[..])
         .unwrap_or_else(|error| unreachable!("Argon2id takes what it was given: {error}"));
     output
 }
