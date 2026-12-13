@@ -32,6 +32,8 @@ const GARIMPO_V1_FILES: &[&str] = &[
     "../proto/garimpo/v1/control.proto",
     "../proto/garimpo/v1/types.proto",
     "../proto/garimpo/v1/worker.proto",
+    "../proto/garimpo/v1/projects.proto",
+    "../proto/garimpo/v1/runs.proto",
 ];
 
 const GARIMPO_V1_SKIP_DEBUG: &[&str] = &[

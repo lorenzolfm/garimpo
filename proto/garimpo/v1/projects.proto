@@ -1,0 +1,167 @@
+syntax = "proto3";
+package garimpo.v1;
+
+import "garimpo/v1/types.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+service ProjectsService {
+  rpc UpsertDomainProject(UpsertDomainProjectRequest) returns (UpsertDomainProjectResponse);
+  rpc SyncProjectConfig(SyncProjectConfigRequest) returns (SyncProjectConfigResponse);
+  rpc ListDomainProjects(ListDomainProjectsRequest) returns (ListDomainProjectsResponse);
+  rpc GetProject(GetProjectRequest) returns (GetProjectResponse);
+  rpc SetProjectEnabled(SetProjectEnabledRequest) returns (SetProjectEnabledResponse);
+  rpc SetTargetEnabled(SetTargetEnabledRequest) returns (SetTargetEnabledResponse);
+}
+
+message ProjectVisibilityChoice {
+  oneof visibility {
+    google.protobuf.Empty public = 1;
+    google.protobuf.Empty private = 2;
+  }
+}
+
+message JobKindChoice {
+  oneof kind {
+    google.protobuf.Empty nix_eval = 1;
+    google.protobuf.Empty nix_build = 2;
+    google.protobuf.Empty step = 3;
+    google.protobuf.Empty fuzz = 4;
+    google.protobuf.Empty mutation = 5;
+  }
+}
+
+message WorkerArchChoice {
+  oneof arch {
+    google.protobuf.Empty x86_64 = 1;
+    google.protobuf.Empty aarch64 = 2;
+    google.protobuf.Empty i686 = 3;
+  }
+}
+
+message TrustedAuthorsPolicy {
+  repeated string trusted_authors = 1;
+  bool allow_forks = 2;
+}
+
+message TrustPolicyChoice {
+  oneof policy {
+    TrustedAuthorsPolicy trusted_authors_only = 1;
+    google.protobuf.Empty any_author = 2;
+  }
+}
+
+message UpsertDomainProjectRequest {
+  string slug = 1;
+  string github_owner = 2;
+  string github_repo = 3;
+  int64 github_repo_id = 4;
+  int64 installation_id = 5;
+  string default_branch = 6;
+  ProjectVisibilityChoice visibility = 7;
+  TrustPolicyChoice trust_policy = 8;
+  repeated string default_labels = 9;
+  optional string config_override_toml = 10;
+  bool enabled = 11;
+}
+
+message UpsertDomainProjectResponse {
+  DomainProject project = 1;
+}
+
+message SyncProjectConfigRequest {
+  string slug = 1;
+  string config_toml = 2;
+}
+
+message SyncProjectConfigResponse {
+  DomainProject project = 1;
+  repeated Target targets = 2;
+}
+
+message ListDomainProjectsRequest {
+  bool include_disabled = 1;
+  optional int64 after = 2;
+  optional uint32 limit = 3;
+}
+
+message ListDomainProjectsResponse {
+  repeated ProjectWithTargets projects = 1;
+  optional int64 next_after = 2;
+}
+
+message GetProjectRequest {
+  oneof lookup {
+    string public_id = 1;
+    string slug = 2;
+  }
+}
+
+message GetProjectResponse {
+  DomainProject project = 1;
+  repeated Target targets = 2;
+}
+
+message SetProjectEnabledRequest {
+  string public_id = 1;
+  oneof switch {
+    google.protobuf.Empty on = 2;
+    google.protobuf.Empty off = 3;
+  }
+}
+
+message SetProjectEnabledResponse {
+  DomainProject project = 1;
+}
+
+message SetTargetEnabledRequest {
+  string target_public_id = 1;
+  oneof switch {
+    google.protobuf.Empty on = 2;
+    google.protobuf.Empty off = 3;
+  }
+}
+
+message SetTargetEnabledResponse {
+  Target target = 1;
+}
+
+message DomainProject {
+  int64 id = 1;
+  string public_id = 2;
+  string slug = 3;
+  string github_owner = 4;
+  string github_repo = 5;
+  int64 github_repo_id = 6;
+  int64 installation_id = 7;
+  string default_branch = 8;
+  ProjectVisibility visibility = 9;
+  bool trusted_authors_only = 10;
+  repeated string trusted_authors = 11;
+  bool allow_forks = 12;
+  repeated string default_labels = 13;
+  optional string synced_config_toml = 14;
+  optional string config_override_toml = 15;
+  bool enabled = 16;
+  google.protobuf.Timestamp created_at = 17;
+  google.protobuf.Timestamp updated_at = 18;
+}
+
+message Target {
+  string public_id = 1;
+  string project_public_id = 2;
+  string name = 3;
+  JobKind kind = 4;
+  optional string image = 5;
+  int32 cpu_millicores = 6;
+  int32 memory_mib = 7;
+  int32 default_duration_seconds = 8;
+  bool enabled = 9;
+  google.protobuf.Timestamp created_at = 10;
+  google.protobuf.Timestamp updated_at = 11;
+}
+
+message ProjectWithTargets {
+  DomainProject project = 1;
+  repeated Target targets = 2;
+}

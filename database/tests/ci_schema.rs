@@ -38,12 +38,13 @@ const FIXTURES: &str = "
       '2026-12-12 12:05:00+00', '2026-12-12 12:05:00+00', NULL
     FROM pairing_tokens WHERE consumed_at IS NOT NULL;
     INSERT INTO projects (
-      slug, github_owner, github_repo, github_repo_id, installation_id, visibility,
-      trusted_authors_only, trusted_authors, allow_forks, default_labels, config_override_toml,
-      enabled, created_at, updated_at
+      public_id, slug, github_owner, github_repo, github_repo_id, installation_id, default_branch,
+      visibility, trusted_authors_only, trusted_authors, allow_forks, default_labels,
+      synced_config_toml, config_override_toml, enabled, created_at, updated_at
     ) VALUES (
-      'ci', 'lorenzolfm', 'ci', 1001, 2002, 'private', TRUE, ARRAY['lorenzolfm'], FALSE,
-      ARRAY['nix'], NULL, TRUE, '2026-12-12 12:00:00+00', '2026-12-12 12:00:00+00'
+      uuidv7(), 'ci', 'lorenzolfm', 'ci', 1001, 2002, 'main', 'private', TRUE,
+      ARRAY['lorenzolfm'], FALSE, ARRAY['nix'], NULL, NULL, TRUE,
+      '2026-12-12 12:00:00+00', '2026-12-12 12:00:00+00'
     );
     INSERT INTO project_secrets (
       project_id, name, branch_pattern, ciphertext, created_at, updated_at
@@ -53,22 +54,23 @@ const FIXTURES: &str = "
       '2026-12-12 12:00:00+00', '2026-12-12 12:00:00+00'
     FROM projects;
     INSERT INTO runs (
-      project_id, trigger_event, ref_name, head_sha, base_sha, pr_number, actor, state,
+      public_id, project_id, trigger_event, ref_name, head_sha, base_sha, pr_number, actor, state,
       cancel_reason, version, created_at, started_at, finished_at, updated_at
     )
     SELECT
-      id, 'push', 'refs/heads/main', repeat('a', 40), NULL, NULL, 'lorenzolfm', 'pending',
-      NULL, 1, '2026-12-12 12:05:00+00', NULL, NULL, '2026-12-12 12:05:00+00'
+      uuidv7(), id, 'push', 'refs/heads/main', repeat('a', 40), NULL, NULL, 'lorenzolfm',
+      'pending', NULL, 1, '2026-12-12 12:05:00+00', NULL, NULL, '2026-12-12 12:05:00+00'
     FROM projects;
     INSERT INTO jobs (
-      run_id, name, kind, depends_on, required_arch, required_labels, spec_json, state,
-      attempt, max_attempts, worker_id, lease_id, lease_expires_at, github_check_run_id,
-      summary_markdown, exit_code, created_at, started_at, finished_at, updated_at
+      public_id, run_id, target_id, name, kind, depends_on, required_arch, required_labels,
+      spec_json, state, attempt, max_attempts, worker_id, lease_id, lease_expires_at,
+      github_check_run_id, summary_markdown, summary_json, exit_code, created_at, started_at,
+      stopping_at, finished_at, updated_at
     )
     SELECT
-      id, 'nix-eval', 'nix_eval', ARRAY[]::text[], 'x86_64', ARRAY['nix'], '{}'::jsonb,
-      'queued', 0, 3, NULL, 0, NULL, NULL, NULL, NULL, '2026-12-12 12:05:00+00', NULL, NULL,
-      '2026-12-12 12:05:00+00'
+      uuidv7(), id, NULL, 'nix-eval', 'nix_eval', ARRAY[]::text[], 'x86_64', ARRAY['nix'],
+      '{}'::jsonb, 'queued', 0, 3, NULL, 0, NULL, NULL, NULL, '{}'::jsonb, NULL,
+      '2026-12-12 12:05:00+00', NULL, NULL, NULL, '2026-12-12 12:05:00+00'
     FROM runs;
     INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at)
     SELECT id, 0, 'stdout', convert_to('hello', 'UTF8'), 0, '2026-12-12 12:05:01+00'
@@ -238,11 +240,11 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     (
         "pull request run missing pr_number",
         "INSERT INTO runs (
-           project_id, trigger_event, ref_name, head_sha, base_sha, pr_number, actor, state,
-           cancel_reason, version, created_at, started_at, finished_at, updated_at
+           public_id, project_id, trigger_event, ref_name, head_sha, base_sha, pr_number, actor,
+           state, cancel_reason, version, created_at, started_at, finished_at, updated_at
          )
-         SELECT id, 'pull_request', 'refs/pull/1/head', repeat('b', 40), repeat('c', 40), NULL,
-           'lorenzolfm', 'pending', NULL, 1, '2026-12-12 12:05:00+00', NULL, NULL,
+         SELECT uuidv7(), id, 'pull_request', 'refs/pull/1/head', repeat('b', 40), repeat('c', 40),
+           NULL, 'lorenzolfm', 'pending', NULL, 1, '2026-12-12 12:05:00+00', NULL, NULL,
            '2026-12-12 12:05:00+00'
          FROM projects",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
@@ -276,14 +278,15 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     (
         "job depending on itself on insert",
         "INSERT INTO jobs (
-           run_id, name, kind, depends_on, required_arch, required_labels, spec_json, state,
-           attempt, max_attempts, worker_id, lease_id, lease_expires_at, github_check_run_id,
-           summary_markdown, exit_code, created_at, started_at, finished_at, updated_at
+           public_id, run_id, target_id, name, kind, depends_on, required_arch, required_labels,
+           spec_json, state, attempt, max_attempts, worker_id, lease_id, lease_expires_at,
+           github_check_run_id, summary_markdown, summary_json, exit_code, created_at, started_at,
+           stopping_at, finished_at, updated_at
          )
          SELECT
-           id, 'self-dep', 'step', ARRAY['self-dep'], 'x86_64', ARRAY[]::text[], '{}'::jsonb,
-           'queued', 0, 1, NULL, 0, NULL, NULL, NULL, NULL, '2026-12-12 12:05:00+00', NULL, NULL,
-           '2026-12-12 12:05:00+00'
+           uuidv7(), id, NULL, 'self-dep', 'step', ARRAY['self-dep'], 'x86_64', ARRAY[]::text[],
+           '{}'::jsonb, 'queued', 0, 1, NULL, 0, NULL, NULL, NULL, '{}'::jsonb, NULL,
+           '2026-12-12 12:05:00+00', NULL, NULL, NULL, '2026-12-12 12:05:00+00'
          FROM runs",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
