@@ -486,8 +486,8 @@ mod tests {
         assert!(!crate::job::is_commit("-uploadpack=evil"));
         assert!(!crate::job::is_commit(&"a".repeat(39)));
         assert_eq!(
-            crate::job::clone_url("https://github.com", "lorenzolfm", "ci"),
-            "https://github.com/lorenzolfm/ci.git"
+            crate::job::clone_url("https://github.com", "lorenzolfm", "garimpo"),
+            "https://github.com/lorenzolfm/garimpo.git"
         );
     }
 }

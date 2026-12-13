@@ -2,7 +2,7 @@
 
 This document defines the mandatory security invariants, copy-pasteable guardrails, dispatcher validation rules, runtime isolation controls on `homelab-2`, and future microVM evaluation for running self-hosted CI across `lorenzolfm`'s public and private repositories.
 
-Related tracking: [`lorenzolfm/ci#4`](https://github.com/lorenzolfm/ci/issues/4), [`lorenzolfm/ci#5`](https://github.com/lorenzolfm/ci/issues/5), [`lorenzolfm/homelab#520`](https://github.com/lorenzolfm/homelab/issues/520).
+Related tracking: [`lorenzolfm/garimpo#4`](https://github.com/lorenzolfm/garimpo/issues/4), [`lorenzolfm/garimpo#5`](https://github.com/lorenzolfm/garimpo/issues/5), [`lorenzolfm/homelab#520`](https://github.com/lorenzolfm/homelab/issues/520).
 
 ---
 

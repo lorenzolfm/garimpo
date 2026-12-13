@@ -346,12 +346,12 @@ impl WalkingHarness {
         }
     }
 
-    async fn register_ci_project(&self, control: &mut ControlClient) -> i64 {
+    async fn register_garimpo_project(&self, control: &mut ControlClient) -> i64 {
         let response = control
             .upsert_project(crate::proto::UpsertProjectRequest {
-                slug: "ci".to_owned(),
+                slug: "garimpo".to_owned(),
                 github_owner: "lorenzolfm".to_owned(),
-                github_repo: "ci".to_owned(),
+                github_repo: "garimpo".to_owned(),
                 github_repo_id: REPO_ID,
                 installation_id: INSTALLATION_ID,
                 visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
@@ -394,8 +394,8 @@ fn push_payload(repo_id: i64, sender: &str, branch: &str, head_sha: &str) -> Vec
         "deleted": false,
         "repository": {
             "id": repo_id,
-            "html_url": "https://github.com/lorenzolfm/ci",
-            "clone_url": "https://github.com/lorenzolfm/ci.git"
+            "html_url": "https://github.com/lorenzolfm/garimpo",
+            "clone_url": "https://github.com/lorenzolfm/garimpo.git"
         },
         "sender": {
             "login": sender
@@ -432,8 +432,8 @@ fn pr_payload(
         },
         "repository": {
             "id": base_repo_id,
-            "html_url": "https://github.com/lorenzolfm/ci",
-            "clone_url": "https://github.com/lorenzolfm/ci.git"
+            "html_url": "https://github.com/lorenzolfm/garimpo",
+            "clone_url": "https://github.com/lorenzolfm/garimpo.git"
         },
         "sender": {
             "login": sender
@@ -451,7 +451,7 @@ async fn webhook_listener_enforces_route_isolation_hmac_dedup_and_fail_closed_tr
         .await
         .unwrap();
     let mut control = ControlClient::new(channel);
-    let project_id = harness.register_ci_project(&mut control).await;
+    let project_id = harness.register_garimpo_project(&mut control).await;
 
     for hidden_path in ["/healthz", "/readyz", "/", "/runs"] {
         let (status, _) =
@@ -754,7 +754,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
         .unwrap();
     let mut control = ControlClient::new(channel.clone());
     let mut worker = WorkerClient::new(channel);
-    let project_id = harness.register_ci_project(&mut control).await;
+    let project_id = harness.register_garimpo_project(&mut control).await;
     assert!(project_id > 0);
 
     let pairing = control
@@ -830,7 +830,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
     let recorded_after_queued = harness.mock_state.recorded().await;
     let create_attempts: Vec<&RecordedRequest> = recorded_after_queued
         .iter()
-        .filter(|req| req.method == "POST" && req.path == "/repos/lorenzolfm/ci/check-runs")
+        .filter(|req| req.method == "POST" && req.path == "/repos/lorenzolfm/garimpo/check-runs")
         .collect();
     assert_eq!(create_attempts.len(), 2, "expected 1 failed 502 + 1 retried 201");
     assert_eq!(create_attempts[1].body["name"], "garimpo / nix flake check");
@@ -853,7 +853,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
     assert_eq!(leased.job.as_ref().unwrap().id, job_id);
     assert_eq!(leased.run.as_ref().unwrap().head_sha, head_sha);
     assert_eq!(leased.project.as_ref().unwrap().github_owner, "lorenzolfm");
-    assert_eq!(leased.project.as_ref().unwrap().github_repo, "ci");
+    assert_eq!(leased.project.as_ref().unwrap().github_repo, "garimpo");
     assert_eq!(leased.clone_token.as_deref(), Some("ghs_short_lived_clone_token_ci_read_only"));
 
     let clone_token_request = harness
@@ -866,7 +866,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
                 && req.body.get("repositories").is_some()
         })
         .expect("clone token mint request");
-    assert_eq!(clone_token_request.body["repositories"], serde_json::json!(["ci"]));
+    assert_eq!(clone_token_request.body["repositories"], serde_json::json!(["garimpo"]));
     assert_eq!(clone_token_request.body["permissions"], serde_json::json!({ "contents": "read" }));
 
     let renewed = worker
@@ -888,7 +888,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
         &harness.mock_state,
         "PATCH",
         "in_progress",
-        "/repos/lorenzolfm/ci/check-runs/9000",
+        "/repos/lorenzolfm/garimpo/check-runs/9000",
     )
     .await;
     assert_eq!(in_progress.body["details_url"], expected_details_url);
@@ -946,7 +946,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
         &harness.mock_state,
         "PATCH",
         "completed",
-        "/repos/lorenzolfm/ci/check-runs/9000",
+        "/repos/lorenzolfm/garimpo/check-runs/9000",
     )
     .await;
     assert_eq!(completed_check.body["conclusion"], "success");
@@ -1051,11 +1051,11 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
             let found = harness.mock_state.recorded().await.into_iter().find(|req| {
                 req.body.get("status").and_then(serde_json::Value::as_str) == Some("completed")
                     && ((req.method == "POST"
-                        && req.path == "/repos/lorenzolfm/ci/check-runs"
+                        && req.path == "/repos/lorenzolfm/garimpo/check-runs"
                         && req.body.get("head_sha").and_then(serde_json::Value::as_str)
                             == Some(failing_sha))
                         || (req.method == "PATCH"
-                            && req.path == "/repos/lorenzolfm/ci/check-runs/9001"))
+                            && req.path == "/repos/lorenzolfm/garimpo/check-runs/9001"))
             });
             if let Some(req) = found {
                 return req;
@@ -1078,7 +1078,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
         .unwrap();
     let mut control = ControlClient::new(channel.clone());
     let mut worker = WorkerClient::new(channel);
-    let project_id = harness.register_ci_project(&mut control).await;
+    let project_id = harness.register_garimpo_project(&mut control).await;
     assert!(project_id > 0);
 
     let pairing = control
@@ -1169,7 +1169,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
         &harness.mock_state,
         "POST",
         "queued",
-        "/repos/lorenzolfm/ci/check-runs",
+        "/repos/lorenzolfm/garimpo/check-runs",
     )
     .await;
     assert_eq!(queued_a.body["head_sha"], sha_a);
@@ -1194,7 +1194,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
         loop {
             let saw_failed_in_progress = harness.mock_state.recorded().await.iter().any(|req| {
                 req.method == "PATCH"
-                    && req.path == "/repos/lorenzolfm/ci/check-runs/9000"
+                    && req.path == "/repos/lorenzolfm/garimpo/check-runs/9000"
                     && req.body.get("status").and_then(serde_json::Value::as_str)
                         == Some("in_progress")
             });
@@ -1227,7 +1227,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
         &harness.mock_state,
         "PATCH",
         "completed",
-        "/repos/lorenzolfm/ci/check-runs/9000",
+        "/repos/lorenzolfm/garimpo/check-runs/9000",
     )
     .await;
     assert_eq!(completed_a.body["conclusion"], "success");
@@ -1238,7 +1238,9 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
         .recorded()
         .await
         .into_iter()
-        .filter(|req| req.method == "PATCH" && req.path == "/repos/lorenzolfm/ci/check-runs/9000")
+        .filter(|req| {
+            req.method == "PATCH" && req.path == "/repos/lorenzolfm/garimpo/check-runs/9000"
+        })
         .filter_map(|req| {
             req.body.get("status").and_then(serde_json::Value::as_str).map(str::to_owned)
         })
@@ -1294,7 +1296,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
         &harness.mock_state,
         "PATCH",
         "in_progress",
-        "/repos/lorenzolfm/ci/check-runs/9001",
+        "/repos/lorenzolfm/garimpo/check-runs/9001",
     )
     .await;
     assert_eq!(in_progress_b.body["status"], "in_progress");
@@ -1305,7 +1307,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
         &harness.mock_state,
         "PATCH",
         "completed",
-        "/repos/lorenzolfm/ci/check-runs/9001",
+        "/repos/lorenzolfm/garimpo/check-runs/9001",
     )
     .await;
     assert_eq!(revoked_check.body["conclusion"], "failure");
