@@ -1,0 +1,312 @@
+#[derive(Debug)]
+pub enum PipelineError {
+    Config(crate::config::ConfigError),
+    Nix(crate::nix::NixError),
+    Step(crate::step::StepError),
+}
+
+impl std::fmt::Display for PipelineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Config(error) => std::fmt::Display::fmt(error, f),
+            Self::Nix(error) => std::fmt::Display::fmt(error, f),
+            Self::Step(error) => std::fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl std::error::Error for PipelineError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Config(error) => Some(error),
+            Self::Nix(error) => Some(error),
+            Self::Step(error) => Some(error),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PipelineConfig {
+    pub nix: crate::nix::NixExecutorConfig,
+    pub step: crate::step::StepExecutorConfig,
+    pub attic: Option<crate::nix::AtticPushConfig>,
+    pub flake_ref_override: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineOutcome {
+    pub nix_eval_errors: Vec<crate::nix::EvalAttrError>,
+    pub nix_builds: Vec<crate::nix::NixBuildOutcome>,
+    pub attic_push: crate::nix::AtticPushOutcome,
+    pub steps: Vec<crate::step::StepOutcome>,
+}
+
+impl PipelineOutcome {
+    #[must_use]
+    pub fn succeeded(&self) -> bool {
+        let eval_ok = self.nix_eval_errors.is_empty();
+        let builds_ok = self.nix_builds.iter().all(|b| b.status.is_success());
+        let attic_ok = !matches!(self.attic_push, crate::nix::AtticPushOutcome::Failed { .. });
+        let steps_ok = self.steps.iter().all(|s| s.status.is_success() || s.status.is_skipped());
+        eval_ok && builds_ok && attic_ok && steps_ok
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetState {
+    Succeeded,
+    Failed,
+    Skipped,
+}
+
+pub async fn run_pipeline(
+    repo_dir: &std::path::Path,
+    config: &crate::config::CiConfig,
+    context: &crate::config::RunContext,
+    pipeline_config: &PipelineConfig,
+    secret_store: &crate::secrets::SecretStore,
+    reporter: &dyn crate::nix::EvalJobReporter,
+    log_sink: &dyn crate::logs::LogSink,
+) -> Result<PipelineOutcome, PipelineError> {
+    let mut masker_values = secret_store.all_values();
+    if let Some(attic) = &pipeline_config.attic {
+        masker_values.push(&attic.token);
+    }
+    let masker = crate::secrets::SecretMasker::from_secrets(masker_values);
+
+    let mut completed_targets: std::collections::BTreeMap<String, TargetState> =
+        std::collections::BTreeMap::new();
+    let mut nix_eval_errors = Vec::new();
+    let mut nix_builds = Vec::new();
+    let mut realized_paths = Vec::new();
+
+    let host_system = pipeline_config.step.host_system;
+    let has_flake = repo_dir.join(crate::config::FLAKE_FILE_NAME).is_file();
+
+    if has_flake && config.nix.should_evaluate_system(host_system) {
+        let flake_ref = pipeline_config.flake_ref_override.as_deref().unwrap_or(".");
+        let eval_result = crate::nix::evaluate_flake(
+            repo_dir,
+            flake_ref,
+            &config.nix,
+            host_system,
+            &pipeline_config.nix,
+            reporter,
+        )
+        .await
+        .map_err(PipelineError::Nix)?;
+
+        let mut external_names = std::collections::BTreeSet::new();
+        for job in &eval_result.discovered {
+            external_names.insert(job.job_name.clone());
+            external_names.insert(job.short_name.clone());
+            external_names.insert(job.flake_attr.clone());
+        }
+        for eval_error in &eval_result.eval_errors {
+            external_names.insert(eval_error.flake_attr.clone());
+            completed_targets.insert(eval_error.flake_attr.clone(), TargetState::Failed);
+        }
+        nix_eval_errors = eval_result.eval_errors;
+
+        config.validate_dependencies_against(&external_names).map_err(PipelineError::Config)?;
+
+        for job in &eval_result.discovered {
+            let outcome = crate::nix::build_derivation(
+                repo_dir,
+                job,
+                &pipeline_config.nix,
+                &masker,
+                log_sink,
+            )
+            .await
+            .map_err(PipelineError::Nix)?;
+
+            let target_state = if outcome.status.is_success() {
+                for store_path in outcome.outputs.values() {
+                    if !realized_paths.contains(store_path) {
+                        realized_paths.push(store_path.clone());
+                    }
+                }
+                TargetState::Succeeded
+            } else {
+                TargetState::Failed
+            };
+            completed_targets.insert(outcome.job_name.clone(), target_state);
+            completed_targets.insert(outcome.short_name.clone(), target_state);
+            completed_targets.insert(outcome.flake_attr.clone(), target_state);
+            nix_builds.push(outcome);
+        }
+
+        drop(eval_result.gc_roots);
+    } else {
+        let empty_external = std::collections::BTreeSet::new();
+        config.validate_dependencies_against(&empty_external).map_err(PipelineError::Config)?;
+    }
+
+    let all_nix_ok =
+        nix_eval_errors.is_empty() && nix_builds.iter().all(|build| build.status.is_success());
+    let attic_push = crate::nix::push_to_attic(
+        all_nix_ok,
+        context,
+        &config.nix,
+        pipeline_config.attic.as_ref(),
+        &realized_paths,
+        &pipeline_config.nix.runtime_env,
+        pipeline_config.nix.log_budget,
+        log_sink,
+    )
+    .await
+    .map_err(PipelineError::Nix)?;
+
+    let order = config.topological_order().map_err(PipelineError::Config)?;
+    let mut step_outcomes = Vec::with_capacity(order.len());
+
+    for index in order {
+        let step = &config.steps[index];
+        if let Some(skip_reason) = check_dependencies(step, &completed_targets) {
+            let outcome = crate::step::skipped_outcome(step.name.as_str(), skip_reason);
+            let state = match &outcome.status {
+                crate::step::StepStatus::Skipped(
+                    crate::step::StepSkipReason::DependencyFailed(_),
+                ) => TargetState::Failed,
+                _ => TargetState::Skipped,
+            };
+            completed_targets.insert(step.name.as_str().to_owned(), state);
+            step_outcomes.push(outcome);
+            continue;
+        }
+
+        let outcome = crate::step::execute_step(
+            repo_dir,
+            step,
+            context,
+            &pipeline_config.step,
+            secret_store,
+            log_sink,
+        )
+        .await
+        .map_err(PipelineError::Step)?;
+
+        let state = match &outcome.status {
+            crate::step::StepStatus::Succeeded => TargetState::Succeeded,
+            crate::step::StepStatus::Skipped(_) => TargetState::Skipped,
+            crate::step::StepStatus::Failed { .. } | crate::step::StepStatus::TimedOut => {
+                TargetState::Failed
+            },
+        };
+        completed_targets.insert(step.name.as_str().to_owned(), state);
+        step_outcomes.push(outcome);
+    }
+
+    Ok(PipelineOutcome { nix_eval_errors, nix_builds, attic_push, steps: step_outcomes })
+}
+
+fn check_dependencies(
+    step: &crate::config::StepConfig,
+    completed: &std::collections::BTreeMap<String, TargetState>,
+) -> Option<crate::step::StepSkipReason> {
+    for dep in &step.needs {
+        match completed.get(dep.as_str()) {
+            Some(TargetState::Succeeded) => {},
+            Some(TargetState::Failed) => {
+                return Some(crate::step::StepSkipReason::DependencyFailed(
+                    dep.as_str().to_owned(),
+                ));
+            },
+            Some(TargetState::Skipped) | None => {
+                return Some(crate::step::StepSkipReason::DependencySkipped(
+                    dep.as_str().to_owned(),
+                ));
+            },
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn cascades_dependency_failures_and_skips_in_dag_order() {
+        let toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "prepare"
+command = "echo ok"
+
+[[steps]]
+name = "failing-check"
+needs = ["prepare"]
+command = "echo boom >&2; exit 2"
+
+[[steps]]
+name = "downstream-after-fail"
+needs = ["failing-check"]
+command = "echo should-never-run"
+
+[[steps]]
+name = "main-only"
+when = { branch = ["main"], event = ["push"] }
+command = "echo main"
+
+[[steps]]
+name = "downstream-after-skip"
+needs = ["main-only"]
+command = "echo should-also-skip"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let limits =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+        let pipeline_cfg = crate::pipeline::PipelineConfig {
+            nix: crate::nix::NixExecutorConfig::new(limits, runtime_env.clone()),
+            step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
+            attic: None,
+            flake_ref_override: None,
+        };
+        let reporter = crate::nix::MemoryEvalReporter::new();
+        let sink = crate::logs::MemoryLogSink::new();
+        let temp = crate::nix::TempDirGuard::create("garimpo-pipeline-test").unwrap();
+
+        let outcome = crate::pipeline::run_pipeline(
+            temp.path(),
+            &config,
+            &crate::config::RunContext::pull_request("refs/heads/feature"),
+            &pipeline_cfg,
+            &crate::secrets::SecretStore::new(),
+            &reporter,
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        assert!(!outcome.succeeded());
+        let by_name: std::collections::BTreeMap<&str, &crate::step::StepStatus> =
+            outcome.steps.iter().map(|s| (s.name.as_str(), &s.status)).collect();
+
+        assert_eq!(by_name["prepare"], &crate::step::StepStatus::Succeeded);
+        assert_eq!(
+            by_name["failing-check"],
+            &crate::step::StepStatus::Failed { exit_code: Some(2) }
+        );
+        assert_eq!(
+            by_name["downstream-after-fail"],
+            &crate::step::StepStatus::Skipped(crate::step::StepSkipReason::DependencyFailed(
+                "failing-check".to_owned()
+            ))
+        );
+        assert_eq!(
+            by_name["main-only"],
+            &crate::step::StepStatus::Skipped(crate::step::StepSkipReason::ConditionNotMet)
+        );
+        assert_eq!(
+            by_name["downstream-after-skip"],
+            &crate::step::StepStatus::Skipped(crate::step::StepSkipReason::DependencySkipped(
+                "main-only".to_owned()
+            ))
+        );
+        assert!(!sink.combined_text().contains("should-never-run"));
+        assert!(!sink.combined_text().contains("should-also-skip"));
+    }
+}

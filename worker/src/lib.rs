@@ -1,12 +1,22 @@
+pub mod config;
+pub mod logs;
+pub mod nix;
+pub mod pipeline;
+pub mod secrets;
+pub mod step;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "\
-usage: garimpo-worker <command>
+usage: garimpo-worker <command> [options]
 
 commands:
-  info       show detected machine capabilities and nix system
-  --version  print garimpo-worker version
-  --help     show this help message";
+  info             show detected machine capabilities and nix system
+  validate-config  parse and validate a ci.toml file
+  eval-nix         stream ReportEvalJobs JSON for a flake repository
+  run-local        execute Nix checks and ci.toml steps locally
+  --version        print garimpo-worker version
+  --help           show this help message";
 
 const _: () = assert!(matches!(VERSION.as_bytes(), [_, ..]));
 const _: () = assert!(matches!(USAGE.as_bytes(), [_, ..]));
@@ -14,8 +24,34 @@ const _: () =
     assert!(NixSystem::from_rust_target(std::env::consts::ARCH, std::env::consts::OS).is_some());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvalNixArgs {
+    pub repo_path: std::path::PathBuf,
+    pub flake_ref: Option<String>,
+    pub system: Option<NixSystem>,
+    pub extra_outputs: Vec<String>,
+    pub memory_ceiling_mib: std::num::NonZeroU32,
+    pub nix_eval_jobs_binary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunLocalArgs {
+    pub repo_path: std::path::PathBuf,
+    pub flake_ref: Option<String>,
+    pub system: Option<NixSystem>,
+    pub branch: String,
+    pub event: crate::config::TriggerEvent,
+    pub extra_outputs: Vec<String>,
+    pub memory_ceiling_mib: std::num::NonZeroU32,
+    pub nix_eval_jobs_binary: String,
+    pub nix_binary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Info,
+    ValidateConfig { path: std::path::PathBuf },
+    EvalNix(EvalNixArgs),
+    RunLocal(RunLocalArgs),
     Version,
     Help,
 }
@@ -26,6 +62,8 @@ pub enum UsageError {
     NonUtf8Argument,
     UnknownCommand(String),
     UnexpectedArgument(String),
+    MissingOptionValue(&'static str),
+    InvalidOptionValue { option: &'static str, value: String },
 }
 
 impl std::fmt::Display for UsageError {
@@ -36,6 +74,12 @@ impl std::fmt::Display for UsageError {
             Self::UnknownCommand(command) => write!(f, "unknown command: {command}\n\n{USAGE}"),
             Self::UnexpectedArgument(argument) => {
                 write!(f, "unexpected argument: {argument}\n\n{USAGE}")
+            },
+            Self::MissingOptionValue(option) => {
+                write!(f, "missing value for {option}\n\n{USAGE}")
+            },
+            Self::InvalidOptionValue { option, value } => {
+                write!(f, "invalid value {value:?} for {option}\n\n{USAGE}")
             },
         }
     }
@@ -56,20 +100,222 @@ impl Command {
         let Some(first) = first.as_ref().to_str() else {
             return Err(UsageError::NonUtf8Argument);
         };
-        let command = match first {
-            "info" => Self::Info,
-            "--version" | "-V" | "version" => Self::Version,
-            "--help" | "-h" | "help" => Self::Help,
-            other => return Err(UsageError::UnknownCommand(other.to_owned())),
+        match first {
+            "info" => {
+                reject_extra(iter)?;
+                Ok(Self::Info)
+            },
+            "--version" | "-V" | "version" => {
+                reject_extra(iter)?;
+                Ok(Self::Version)
+            },
+            "--help" | "-h" | "help" => {
+                reject_extra(iter)?;
+                Ok(Self::Help)
+            },
+            "validate-config" => parse_validate_config(iter),
+            "eval-nix" => parse_eval_nix(iter),
+            "run-local" => parse_run_local(iter),
+            other => Err(UsageError::UnknownCommand(other.to_owned())),
+        }
+    }
+}
+
+fn reject_extra<I, S>(mut iter: I) -> Result<(), UsageError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    if let Some(extra) = iter.next() {
+        let Some(extra) = extra.as_ref().to_str() else {
+            return Err(UsageError::NonUtf8Argument);
         };
-        if let Some(extra) = iter.next() {
-            let Some(extra) = extra.as_ref().to_str() else {
+        return Err(UsageError::UnexpectedArgument(extra.to_owned()));
+    }
+    Ok(())
+}
+
+fn next_utf8<I, S>(iter: &mut I, option: &'static str) -> Result<String, UsageError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let Some(val) = iter.next() else {
+        return Err(UsageError::MissingOptionValue(option));
+    };
+    let Some(val) = val.as_ref().to_str() else {
+        return Err(UsageError::NonUtf8Argument);
+    };
+    Ok(val.to_owned())
+}
+
+fn parse_validate_config<I, S>(mut iter: I) -> Result<Command, UsageError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let path = match iter.next() {
+        Some(arg) => {
+            let Some(text) = arg.as_ref().to_str() else {
                 return Err(UsageError::NonUtf8Argument);
             };
-            return Err(UsageError::UnexpectedArgument(extra.to_owned()));
+            std::path::PathBuf::from(text)
+        },
+        None => std::path::PathBuf::from(crate::config::CONFIG_FILE_NAME),
+    };
+    reject_extra(iter)?;
+    Ok(Command::ValidateConfig { path })
+}
+
+fn default_ceiling_mib() -> std::num::NonZeroU32 {
+    std::num::NonZeroU32::new(crate::nix::HOMELAB_2_NIX_DAEMON_CEILING_MIB)
+        .unwrap_or(std::num::NonZeroU32::MIN)
+}
+
+fn parse_eval_nix<I, S>(mut iter: I) -> Result<Command, UsageError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut repo_path: Option<std::path::PathBuf> = None;
+    let mut flake_ref = None;
+    let mut system = None;
+    let mut extra_outputs = Vec::new();
+    let mut memory_ceiling_mib = default_ceiling_mib();
+    let mut nix_eval_jobs_binary = "nix-eval-jobs".to_owned();
+
+    while let Some(arg) = iter.next() {
+        let Some(text) = arg.as_ref().to_str() else {
+            return Err(UsageError::NonUtf8Argument);
+        };
+        match text {
+            "--flake-ref" => flake_ref = Some(next_utf8(&mut iter, "--flake-ref")?),
+            "--system" => {
+                let raw = next_utf8(&mut iter, "--system")?;
+                system = Some(parse_nix_system_opt("--system", &raw)?);
+            },
+            "--extra-output" => extra_outputs.push(next_utf8(&mut iter, "--extra-output")?),
+            "--memory-ceiling-mib" => {
+                let raw = next_utf8(&mut iter, "--memory-ceiling-mib")?;
+                memory_ceiling_mib = parse_nonzero_u32_opt("--memory-ceiling-mib", &raw)?;
+            },
+            "--nix-eval-jobs" => {
+                nix_eval_jobs_binary = next_utf8(&mut iter, "--nix-eval-jobs")?;
+            },
+            other if other.starts_with('-') => {
+                return Err(UsageError::UnexpectedArgument(other.to_owned()));
+            },
+            other => {
+                if repo_path.is_some() {
+                    return Err(UsageError::UnexpectedArgument(other.to_owned()));
+                }
+                repo_path = Some(std::path::PathBuf::from(other));
+            },
         }
-        Ok(command)
     }
+
+    let Some(repo_path) = repo_path else {
+        return Err(UsageError::MissingOptionValue("<repo-path>"));
+    };
+
+    Ok(Command::EvalNix(EvalNixArgs {
+        repo_path,
+        flake_ref,
+        system,
+        extra_outputs,
+        memory_ceiling_mib,
+        nix_eval_jobs_binary,
+    }))
+}
+
+fn parse_run_local<I, S>(mut iter: I) -> Result<Command, UsageError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut repo_path: Option<std::path::PathBuf> = None;
+    let mut flake_ref = None;
+    let mut system = None;
+    let mut branch = "refs/heads/main".to_owned();
+    let mut event = crate::config::TriggerEvent::Push;
+    let mut extra_outputs = Vec::new();
+    let mut memory_ceiling_mib = default_ceiling_mib();
+    let mut nix_eval_jobs_binary = "nix-eval-jobs".to_owned();
+    let mut nix_binary = "nix".to_owned();
+
+    while let Some(arg) = iter.next() {
+        let Some(text) = arg.as_ref().to_str() else {
+            return Err(UsageError::NonUtf8Argument);
+        };
+        match text {
+            "--flake-ref" => flake_ref = Some(next_utf8(&mut iter, "--flake-ref")?),
+            "--system" => {
+                let raw = next_utf8(&mut iter, "--system")?;
+                system = Some(parse_nix_system_opt("--system", &raw)?);
+            },
+            "--branch" => branch = next_utf8(&mut iter, "--branch")?,
+            "--event" => {
+                let raw = next_utf8(&mut iter, "--event")?;
+                event = crate::config::TriggerEvent::parse(&raw)
+                    .ok_or(UsageError::InvalidOptionValue { option: "--event", value: raw })?;
+            },
+            "--extra-output" => extra_outputs.push(next_utf8(&mut iter, "--extra-output")?),
+            "--memory-ceiling-mib" => {
+                let raw = next_utf8(&mut iter, "--memory-ceiling-mib")?;
+                memory_ceiling_mib = parse_nonzero_u32_opt("--memory-ceiling-mib", &raw)?;
+            },
+            "--nix-eval-jobs" => {
+                nix_eval_jobs_binary = next_utf8(&mut iter, "--nix-eval-jobs")?;
+            },
+            "--nix-binary" => {
+                nix_binary = next_utf8(&mut iter, "--nix-binary")?;
+            },
+            other if other.starts_with('-') => {
+                return Err(UsageError::UnexpectedArgument(other.to_owned()));
+            },
+            other => {
+                if repo_path.is_some() {
+                    return Err(UsageError::UnexpectedArgument(other.to_owned()));
+                }
+                repo_path = Some(std::path::PathBuf::from(other));
+            },
+        }
+    }
+
+    let Some(repo_path) = repo_path else {
+        return Err(UsageError::MissingOptionValue("<repo-path>"));
+    };
+
+    Ok(Command::RunLocal(RunLocalArgs {
+        repo_path,
+        flake_ref,
+        system,
+        branch,
+        event,
+        extra_outputs,
+        memory_ceiling_mib,
+        nix_eval_jobs_binary,
+        nix_binary,
+    }))
+}
+
+fn parse_nix_system_opt(option: &'static str, raw: &str) -> Result<NixSystem, UsageError> {
+    match raw {
+        "x86_64-linux" => Ok(NixSystem::X86_64Linux),
+        "aarch64-linux" => Ok(NixSystem::Aarch64Linux),
+        "i686-linux" => Ok(NixSystem::I686Linux),
+        "x86_64-darwin" => Ok(NixSystem::X86_64Darwin),
+        "aarch64-darwin" => Ok(NixSystem::Aarch64Darwin),
+        _ => Err(UsageError::InvalidOptionValue { option, value: raw.to_owned() }),
+    }
+}
+
+fn parse_nonzero_u32_opt(
+    option: &'static str,
+    raw: &str,
+) -> Result<std::num::NonZeroU32, UsageError> {
+    raw.parse::<std::num::NonZeroU32>()
+        .map_err(|_| UsageError::InvalidOptionValue { option, value: raw.to_owned() })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +462,11 @@ impl HostInfo {
 pub enum RunError {
     Detect(DetectError),
     Write(std::io::Error),
+    Config(crate::config::ConfigError),
+    Nix(crate::nix::NixError),
+    Pipeline(crate::pipeline::PipelineError),
+    Runtime(std::io::Error),
+    PipelineFailed,
 }
 
 impl std::fmt::Display for RunError {
@@ -223,6 +474,11 @@ impl std::fmt::Display for RunError {
         match self {
             Self::Detect(error) => std::fmt::Display::fmt(error, f),
             Self::Write(error) => std::fmt::Display::fmt(error, f),
+            Self::Config(error) => std::fmt::Display::fmt(error, f),
+            Self::Nix(error) => std::fmt::Display::fmt(error, f),
+            Self::Pipeline(error) => std::fmt::Display::fmt(error, f),
+            Self::Runtime(error) => write!(f, "failed to initialize async runtime: {error}"),
+            Self::PipelineFailed => f.write_str("one or more checks or steps failed"),
         }
     }
 }
@@ -231,7 +487,11 @@ impl std::error::Error for RunError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Detect(error) => Some(error),
-            Self::Write(error) => Some(error),
+            Self::Write(error) | Self::Runtime(error) => Some(error),
+            Self::Config(error) => Some(error),
+            Self::Nix(error) => Some(error),
+            Self::Pipeline(error) => Some(error),
+            Self::PipelineFailed => None,
         }
     }
 }
@@ -246,6 +506,118 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
             writeln!(out, "nix_system: {}", host.nix_system()).map_err(RunError::Write)?;
             writeln!(out, "cpu_cores: {}", host.cpu_cores()).map_err(RunError::Write)?;
         },
+        Command::ValidateConfig { path } => {
+            let raw = std::fs::read_to_string(path).map_err(|error| {
+                RunError::Config(crate::config::ConfigError::Io(error.to_string()))
+            })?;
+            let config = crate::config::CiConfig::parse_toml(&raw).map_err(RunError::Config)?;
+            let order = config.topological_order().map_err(RunError::Config)?;
+            writeln!(out, "nix.enabled: {}", config.nix.enabled).map_err(RunError::Write)?;
+            writeln!(out, "steps: {}", config.steps.len()).map_err(RunError::Write)?;
+            for index in order {
+                writeln!(out, "  - {}", config.steps[index].name).map_err(RunError::Write)?;
+            }
+        },
+        Command::EvalNix(args) => {
+            let host = HostInfo::detect().map_err(RunError::Detect)?;
+            let system = args.system.unwrap_or_else(|| host.nix_system());
+            let mut config = load_or_zero_config(&args.repo_path, system)?;
+            append_extra_outputs(&mut config.nix, &args.extra_outputs)?;
+
+            let limits = crate::nix::EvalLimits::for_memory_ceiling(
+                args.memory_ceiling_mib,
+                host.cpu_cores(),
+            )
+            .map_err(RunError::Nix)?;
+            let mut nix_cfg = crate::nix::NixExecutorConfig::new(
+                limits,
+                crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+            );
+            nix_cfg.nix_eval_jobs_binary.clone_from(&args.nix_eval_jobs_binary);
+
+            let flake_ref = args.flake_ref.as_deref().unwrap_or(".");
+            let reporter = crate::nix::MemoryEvalReporter::new();
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(RunError::Runtime)?;
+
+            let eval_result = runtime
+                .block_on(crate::nix::evaluate_flake(
+                    &args.repo_path,
+                    flake_ref,
+                    &config.nix,
+                    system,
+                    &nix_cfg,
+                    &reporter,
+                ))
+                .map_err(RunError::Nix)?;
+
+            for report in reporter.reports() {
+                let line = serde_json::to_string(&report).map_err(|error| {
+                    RunError::Nix(crate::nix::NixError::ReporterFailed(error.to_string()))
+                })?;
+                writeln!(out, "{line}").map_err(RunError::Write)?;
+            }
+            for eval_error in &eval_result.eval_errors {
+                writeln!(out, "EVAL_ERROR {}: {}", eval_error.flake_attr, eval_error.error)
+                    .map_err(RunError::Write)?;
+            }
+            if !eval_result.eval_errors.is_empty() {
+                return Err(RunError::PipelineFailed);
+            }
+        },
+        Command::RunLocal(args) => {
+            let host = HostInfo::detect().map_err(RunError::Detect)?;
+            let system = args.system.unwrap_or_else(|| host.nix_system());
+            let mut config = load_or_zero_config(&args.repo_path, system)?;
+            append_extra_outputs(&mut config.nix, &args.extra_outputs)?;
+
+            let limits = crate::nix::EvalLimits::for_memory_ceiling(
+                args.memory_ceiling_mib,
+                host.cpu_cores(),
+            )
+            .map_err(RunError::Nix)?;
+            let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+            let mut nix_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env.clone());
+            nix_cfg.nix_eval_jobs_binary.clone_from(&args.nix_eval_jobs_binary);
+            nix_cfg.nix_binary.clone_from(&args.nix_binary);
+
+            let mut step_cfg = crate::step::StepExecutorConfig::new(system, runtime_env);
+            step_cfg.nix_binary.clone_from(&args.nix_binary);
+
+            let pipeline_cfg = crate::pipeline::PipelineConfig {
+                nix: nix_cfg,
+                step: step_cfg,
+                attic: None,
+                flake_ref_override: args.flake_ref.clone(),
+            };
+            let context =
+                crate::config::RunContext { event: args.event, ref_name: args.branch.clone() };
+            let reporter = crate::nix::MemoryEvalReporter::new();
+            let sink = crate::logs::MemoryLogSink::new();
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(RunError::Runtime)?;
+
+            let outcome = runtime
+                .block_on(crate::pipeline::run_pipeline(
+                    &args.repo_path,
+                    &config,
+                    &context,
+                    &pipeline_cfg,
+                    &crate::secrets::SecretStore::new(),
+                    &reporter,
+                    &sink,
+                ))
+                .map_err(RunError::Pipeline)?;
+
+            write_pipeline_report(out, &outcome)?;
+            if !outcome.succeeded() {
+                return Err(RunError::PipelineFailed);
+            }
+        },
         Command::Version => {
             writeln!(out, "garimpo-worker {VERSION}").map_err(RunError::Write)?;
         },
@@ -254,6 +626,70 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
         },
     }
     out.flush().map_err(RunError::Write)?;
+    Ok(())
+}
+
+fn load_or_zero_config(
+    repo_path: &std::path::Path,
+    system: NixSystem,
+) -> Result<crate::config::CiConfig, RunError> {
+    match crate::config::CiConfig::load_from_repo(repo_path, system).map_err(RunError::Config)? {
+        crate::config::ConfigLoadOutcome::FromFile(cfg)
+        | crate::config::ConfigLoadOutcome::ZeroConfigFlake(cfg) => Ok(cfg),
+        crate::config::ConfigLoadOutcome::NoConfig => Ok(crate::config::CiConfig {
+            nix: crate::config::NixConfig { enabled: false, ..crate::config::NixConfig::default() },
+            steps: Vec::new(),
+        }),
+    }
+}
+
+fn append_extra_outputs(
+    nix_cfg: &mut crate::config::NixConfig,
+    extra_outputs: &[String],
+) -> Result<(), RunError> {
+    for raw in extra_outputs {
+        let attr = crate::config::FlakeAttr::parse(raw).map_err(RunError::Config)?;
+        if !nix_cfg.extra_outputs.contains(&attr) {
+            nix_cfg.extra_outputs.push(attr);
+        }
+    }
+    Ok(())
+}
+
+fn write_pipeline_report(
+    out: &mut impl std::io::Write,
+    outcome: &crate::pipeline::PipelineOutcome,
+) -> Result<(), RunError> {
+    for eval_err in &outcome.nix_eval_errors {
+        writeln!(out, "[FAIL] eval {} : {}", eval_err.flake_attr, eval_err.error)
+            .map_err(RunError::Write)?;
+    }
+    for build in &outcome.nix_builds {
+        let label = match build.status {
+            crate::nix::NixBuildStatus::Succeeded { cached: true } => "PASS (cached)",
+            crate::nix::NixBuildStatus::Succeeded { cached: false } => "PASS",
+            crate::nix::NixBuildStatus::Failed { .. } => "FAIL",
+            crate::nix::NixBuildStatus::TimedOut => "TIMEOUT",
+        };
+        writeln!(out, "[{label}] {} ({:.2}s)", build.flake_attr, build.duration.as_secs_f64())
+            .map_err(RunError::Write)?;
+        if !build.status.is_success() {
+            writeln!(out, "{}", build.summary_markdown).map_err(RunError::Write)?;
+        }
+    }
+    for step in &outcome.steps {
+        let label = match &step.status {
+            crate::step::StepStatus::Succeeded => "PASS",
+            crate::step::StepStatus::Failed { .. } => "FAIL",
+            crate::step::StepStatus::TimedOut => "TIMEOUT",
+            crate::step::StepStatus::Skipped(_) => "SKIP",
+        };
+        writeln!(out, "[{label}] step {} ({:.2}s)", step.name, step.duration.as_secs_f64())
+            .map_err(RunError::Write)?;
+        if !step.status.is_success() && !step.status.is_skipped() {
+            writeln!(out, "{}", step.summary_markdown).map_err(RunError::Write)?;
+        }
+    }
     Ok(())
 }
 
@@ -268,6 +704,35 @@ mod tests {
         assert_eq!(crate::Command::parse(["--help"]), Ok(crate::Command::Help));
         assert_eq!(crate::Command::parse(["-h"]), Ok(crate::Command::Help));
         assert_eq!(crate::Command::parse(["help"]), Ok(crate::Command::Help));
+        assert_eq!(
+            crate::Command::parse(["validate-config", "ci.toml"]),
+            Ok(crate::Command::ValidateConfig { path: std::path::PathBuf::from("ci.toml") })
+        );
+        assert!(matches!(
+            crate::Command::parse([
+                "eval-nix",
+                "/tmp/repo",
+                "--extra-output",
+                "packages.x86_64-linux.default",
+                "--memory-ceiling-mib",
+                "8192",
+            ]),
+            Ok(crate::Command::EvalNix(args))
+                if args.memory_ceiling_mib.get() == 8_192 && args.extra_outputs.len() == 1
+        ));
+        let run_local = crate::Command::parse([
+            "run-local",
+            "/tmp/repo",
+            "--branch",
+            "main",
+            "--event",
+            "push",
+        ]);
+        assert!(matches!(
+            run_local,
+            Ok(crate::Command::RunLocal(args))
+                if args.branch == "main" && args.event == crate::config::TriggerEvent::Push
+        ));
     }
 
     #[test]

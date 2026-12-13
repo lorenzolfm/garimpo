@@ -1,0 +1,274 @@
+use tokio::io::AsyncReadExt as _;
+
+pub const DEFAULT_LOG_BYTE_CAP: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_TAIL_BUFFER_BYTES: usize = 64 * 1024;
+const READ_CHUNK_SIZE: usize = 8 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogStream {
+    Stdout,
+    Stderr,
+    System,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogChunk {
+    pub stream: LogStream,
+    pub seq: u64,
+    pub byte_offset: u64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogSummary {
+    pub chunks_emitted: u64,
+    pub total_bytes: u64,
+    pub truncated: bool,
+    pub tail_text: String,
+}
+
+pub trait LogSink: Send + Sync {
+    fn emit(&self, chunk: LogChunk);
+}
+
+#[derive(Debug, Default)]
+pub struct MemoryLogSink {
+    chunks: std::sync::Mutex<Vec<LogChunk>>,
+}
+
+impl MemoryLogSink {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn chunks(&self) -> Vec<LogChunk> {
+        let guard = self.chunks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clone()
+    }
+
+    #[must_use]
+    pub fn combined_text(&self) -> String {
+        let guard = self.chunks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut combined = Vec::new();
+        for chunk in guard.iter() {
+            combined.extend_from_slice(&chunk.data);
+        }
+        String::from_utf8_lossy(&combined).into_owned()
+    }
+}
+
+impl LogSink for MemoryLogSink {
+    fn emit(&self, chunk: LogChunk) {
+        let mut guard = self.chunks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.push(chunk);
+    }
+}
+
+#[derive(Debug)]
+pub struct ChannelLogSink {
+    sender: tokio::sync::mpsc::UnboundedSender<LogChunk>,
+}
+
+impl ChannelLogSink {
+    #[must_use]
+    pub const fn new(sender: tokio::sync::mpsc::UnboundedSender<LogChunk>) -> Self {
+        Self { sender }
+    }
+}
+
+impl LogSink for ChannelLogSink {
+    fn emit(&self, chunk: LogChunk) {
+        drop(self.sender.send(chunk));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogBudget {
+    max_bytes: u64,
+    tail_bytes: usize,
+}
+
+impl LogBudget {
+    #[must_use]
+    pub const fn new(max_bytes: u64, tail_bytes: usize) -> Self {
+        Self { max_bytes, tail_bytes }
+    }
+
+    #[must_use]
+    pub const fn max_bytes(self) -> u64 {
+        self.max_bytes
+    }
+
+    #[must_use]
+    pub const fn tail_bytes(self) -> usize {
+        self.tail_bytes
+    }
+}
+
+impl Default for LogBudget {
+    fn default() -> Self {
+        Self { max_bytes: DEFAULT_LOG_BYTE_CAP, tail_bytes: DEFAULT_TAIL_BUFFER_BYTES }
+    }
+}
+
+struct RecorderState {
+    next_seq: u64,
+    total_bytes: u64,
+    truncated: bool,
+    tail: std::collections::VecDeque<u8>,
+}
+
+pub struct BoundedLogRecorder<'a> {
+    sink: &'a dyn LogSink,
+    budget: LogBudget,
+    state: std::sync::Mutex<RecorderState>,
+}
+
+impl<'a> BoundedLogRecorder<'a> {
+    #[must_use]
+    pub fn new(sink: &'a dyn LogSink, budget: LogBudget) -> Self {
+        Self {
+            sink,
+            budget,
+            state: std::sync::Mutex::new(RecorderState {
+                next_seq: 0,
+                total_bytes: 0,
+                truncated: false,
+                tail: std::collections::VecDeque::with_capacity(budget.tail_bytes().min(8 * 1024)),
+            }),
+        }
+    }
+
+    pub fn push_masked(&self, stream: LogStream, data: Vec<u8>) {
+        if data.is_empty() {
+            return;
+        }
+        let chunk_to_emit = {
+            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.budget.tail_bytes() > 0 {
+                append_tail(&mut state.tail, &data, self.budget.tail_bytes());
+            }
+
+            let remaining = self.budget.max_bytes().saturating_sub(state.total_bytes);
+            if remaining == 0 {
+                state.truncated = true;
+                None
+            } else {
+                let data_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                let (slice, did_truncate) = if data_len > remaining {
+                    let take = usize::try_from(remaining).unwrap_or(data.len());
+                    (data[..take].to_vec(), true)
+                } else {
+                    (data, false)
+                };
+                if did_truncate {
+                    state.truncated = true;
+                }
+                let seq = state.next_seq;
+                let byte_offset = state.total_bytes;
+                let slice_len = u64::try_from(slice.len()).unwrap_or(u64::MAX);
+                state.next_seq = state.next_seq.saturating_add(1);
+                state.total_bytes = state.total_bytes.saturating_add(slice_len);
+                Some(LogChunk { stream, seq, byte_offset, data: slice })
+            }
+        };
+
+        if let Some(chunk) = chunk_to_emit {
+            self.sink.emit(chunk);
+        }
+    }
+
+    pub fn push_system_line(&self, masker: &crate::secrets::SecretMasker, line: &str) {
+        let mut bytes = masker.mask_bytes(line.as_bytes());
+        if !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        self.push_masked(LogStream::System, bytes);
+    }
+
+    #[must_use]
+    pub fn finish(&self) -> LogSummary {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tail_bytes: Vec<u8> = state.tail.iter().copied().collect();
+        LogSummary {
+            chunks_emitted: state.next_seq,
+            total_bytes: state.total_bytes,
+            truncated: state.truncated,
+            tail_text: String::from_utf8_lossy(&tail_bytes).into_owned(),
+        }
+    }
+}
+
+fn append_tail(tail: &mut std::collections::VecDeque<u8>, data: &[u8], limit: usize) {
+    if limit == 0 {
+        return;
+    }
+    if data.len() >= limit {
+        tail.clear();
+        tail.extend(&data[data.len() - limit..]);
+        return;
+    }
+    let overflow = tail.len().saturating_add(data.len()).saturating_sub(limit);
+    if overflow > 0 {
+        drop(tail.drain(..overflow));
+    }
+    tail.extend(data);
+}
+
+pub async fn pump_masked_reader<R>(
+    mut reader: R,
+    stream: LogStream,
+    masker: &crate::secrets::SecretMasker,
+    recorder: &BoundedLogRecorder<'_>,
+) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut stream_masker = masker.new_stream();
+    let mut buffer = vec![0u8; READ_CHUNK_SIZE];
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        let redacted = stream_masker.push(&buffer[..read]);
+        if !redacted.is_empty() {
+            recorder.push_masked(stream, redacted);
+        }
+    }
+    let trailing = stream_masker.finish();
+    if !trailing.is_empty() {
+        recorder.push_masked(stream, trailing);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn enforces_hard_byte_cap_while_masking_and_keeping_tail() {
+        let secret = crate::secrets::SecretValue::new("top_secret_value_12345");
+        let masker = crate::secrets::SecretMasker::from_secrets([&secret]);
+        let sink = crate::logs::MemoryLogSink::new();
+        let recorder =
+            crate::logs::BoundedLogRecorder::new(&sink, crate::logs::LogBudget::new(32, 24));
+
+        let payload = b"prefix top_secret_value_12345 middle suffix_tail_end\n";
+        let cursor = std::io::Cursor::new(&payload[..]);
+        crate::logs::pump_masked_reader(cursor, crate::logs::LogStream::Stdout, &masker, &recorder)
+            .await
+            .unwrap();
+
+        let summary = recorder.finish();
+        assert!(summary.truncated);
+        assert_eq!(summary.total_bytes, 32);
+        let streamed = sink.combined_text();
+        assert_eq!(streamed.len(), 32);
+        assert!(!streamed.contains(secret.expose()));
+        assert!(!summary.tail_text.contains(secret.expose()));
+        assert!(summary.tail_text.ends_with("suffix_tail_end\n"));
+    }
+}
