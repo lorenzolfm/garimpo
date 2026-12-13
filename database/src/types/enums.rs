@@ -1,0 +1,518 @@
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownEnumValue {
+    enum_name: &'static str,
+    value: String,
+}
+
+impl std::fmt::Display for UnknownEnumValue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "unknown {} value {:?}", self.enum_name, self.value)
+    }
+}
+
+impl std::error::Error for UnknownEnumValue {}
+
+macro_rules! impl_pg_enum {
+    ($name:ident as $pg_name:literal over $sql:ident) => {
+        impl std::fmt::Display for $name {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str(self.as_str())
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = UnknownEnumValue;
+
+            fn from_str(text: &str) -> Result<Self, Self::Err> {
+                Self::ALL
+                    .iter()
+                    .copied()
+                    .find(|variant| variant.as_str() == text)
+                    .ok_or_else(|| UnknownEnumValue { enum_name: $pg_name, value: text.to_owned() })
+            }
+        }
+
+        impl diesel::serialize::ToSql<crate::schema::sql_types::$sql, diesel::pg::Pg> for $name {
+            fn to_sql<'bytes>(
+                &'bytes self,
+                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+            ) -> diesel::serialize::Result {
+                std::io::Write::write_all(out, self.as_str().as_bytes())?;
+                Ok(diesel::serialize::IsNull::No)
+            }
+        }
+
+        impl diesel::deserialize::FromSql<crate::schema::sql_types::$sql, diesel::pg::Pg>
+            for $name
+        {
+            fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+                let text = std::str::from_utf8(bytes.as_bytes())?;
+                text.parse::<Self>().map_err(Into::into)
+            }
+        }
+    };
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::WorkerStatus)]
+pub enum WorkerStatus {
+    Online,
+    Offline,
+    Draining,
+    Revoked,
+}
+
+impl WorkerStatus {
+    const ALL: &[Self] = &[Self::Online, Self::Offline, Self::Draining, Self::Revoked];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Offline => "offline",
+            Self::Draining => "draining",
+            Self::Revoked => "revoked",
+        }
+    }
+}
+
+impl_pg_enum!(WorkerStatus as "worker_status" over WorkerStatus);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::WorkerOs)]
+pub enum WorkerOs {
+    Linux,
+    Darwin,
+}
+
+impl WorkerOs {
+    const ALL: &[Self] = &[Self::Linux, Self::Darwin];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Darwin => "darwin",
+        }
+    }
+}
+
+impl_pg_enum!(WorkerOs as "worker_os" over WorkerOs);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::WorkerArch)]
+pub enum WorkerArch {
+    X86_64,
+    Aarch64,
+    I686,
+}
+
+impl WorkerArch {
+    const ALL: &[Self] = &[Self::X86_64, Self::Aarch64, Self::I686];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+            Self::I686 => "i686",
+        }
+    }
+}
+
+impl_pg_enum!(WorkerArch as "worker_arch" over WorkerArch);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::ProjectVisibility)]
+pub enum ProjectVisibility {
+    Public,
+    Private,
+}
+
+impl ProjectVisibility {
+    const ALL: &[Self] = &[Self::Public, Self::Private];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Private => "private",
+        }
+    }
+}
+
+impl_pg_enum!(ProjectVisibility as "project_visibility" over ProjectVisibility);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::RunTriggerEvent)]
+pub enum RunTriggerEvent {
+    Push,
+    PullRequest,
+    Manual,
+    Schedule,
+    Idle,
+}
+
+impl RunTriggerEvent {
+    const ALL: &[Self] = &[Self::Push, Self::PullRequest, Self::Manual, Self::Schedule, Self::Idle];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Push => "push",
+            Self::PullRequest => "pull_request",
+            Self::Manual => "manual",
+            Self::Schedule => "schedule",
+            Self::Idle => "idle",
+        }
+    }
+}
+
+impl_pg_enum!(RunTriggerEvent as "run_trigger_event" over RunTriggerEvent);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::RunState)]
+pub enum RunState {
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl RunState {
+    const ALL: &[Self] =
+        &[Self::Pending, Self::Running, Self::Succeeded, Self::Failed, Self::Cancelled];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl_pg_enum!(RunState as "run_state" over RunState);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::RunCancelReason)]
+pub enum RunCancelReason {
+    UserRequested,
+    Superseded,
+    Timeout,
+    Untrusted,
+}
+
+impl RunCancelReason {
+    const ALL: &[Self] = &[Self::UserRequested, Self::Superseded, Self::Timeout, Self::Untrusted];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UserRequested => "user_requested",
+            Self::Superseded => "superseded",
+            Self::Timeout => "timeout",
+            Self::Untrusted => "untrusted",
+        }
+    }
+}
+
+impl_pg_enum!(RunCancelReason as "run_cancel_reason" over RunCancelReason);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::JobKind)]
+pub enum JobKind {
+    NixEval,
+    NixBuild,
+    Step,
+    Fuzz,
+    Mutation,
+}
+
+impl JobKind {
+    const ALL: &[Self] = &[Self::NixEval, Self::NixBuild, Self::Step, Self::Fuzz, Self::Mutation];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NixEval => "nix_eval",
+            Self::NixBuild => "nix_build",
+            Self::Step => "step",
+            Self::Fuzz => "fuzz",
+            Self::Mutation => "mutation",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_batch(self) -> bool {
+        matches!(self, Self::Fuzz | Self::Mutation)
+    }
+}
+
+impl_pg_enum!(JobKind as "job_kind" over JobKind);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::JobState)]
+pub enum JobState {
+    Queued,
+    Leased,
+    Running,
+    Stopping,
+    Succeeded,
+    Failed,
+    Cancelled,
+    TimedOut,
+    WorkerLost,
+    Crashed,
+    Incomplete,
+    Preempted,
+}
+
+impl JobState {
+    const ALL: &[Self] = &[
+        Self::Queued,
+        Self::Leased,
+        Self::Running,
+        Self::Stopping,
+        Self::Succeeded,
+        Self::Failed,
+        Self::Cancelled,
+        Self::TimedOut,
+        Self::WorkerLost,
+        Self::Crashed,
+        Self::Incomplete,
+        Self::Preempted,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Leased => "leased",
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+            Self::WorkerLost => "worker_lost",
+            Self::Crashed => "crashed",
+            Self::Incomplete => "incomplete",
+            Self::Preempted => "preempted",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded
+                | Self::Failed
+                | Self::Cancelled
+                | Self::TimedOut
+                | Self::WorkerLost
+                | Self::Crashed
+                | Self::Incomplete
+                | Self::Preempted
+        )
+    }
+}
+
+impl_pg_enum!(JobState as "job_state" over JobState);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::JobLogStream)]
+pub enum JobLogStream {
+    Stdout,
+    Stderr,
+    System,
+}
+
+impl JobLogStream {
+    const ALL: &[Self] = &[Self::Stdout, Self::Stderr, Self::System];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+            Self::System => "system",
+        }
+    }
+}
+
+impl_pg_enum!(JobLogStream as "job_log_stream" over JobLogStream);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::ArtifactKind)]
+pub enum ArtifactKind {
+    Crash,
+    CorpusSummary,
+    MutationReport,
+}
+
+impl ArtifactKind {
+    const ALL: &[Self] = &[Self::Crash, Self::CorpusSummary, Self::MutationReport];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Crash => "crash",
+            Self::CorpusSummary => "corpus_summary",
+            Self::MutationReport => "mutation_report",
+        }
+    }
+}
+
+impl_pg_enum!(ArtifactKind as "artifact_kind" over ArtifactKind);
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn all_domain_enums_round_trip_through_str_and_reject_unknown() {
+        for status in crate::types::enums::WorkerStatus::ALL {
+            assert_eq!(status.as_str().parse(), Ok(*status));
+        }
+        for os in crate::types::enums::WorkerOs::ALL {
+            assert_eq!(os.as_str().parse(), Ok(*os));
+        }
+        for arch in crate::types::enums::WorkerArch::ALL {
+            assert_eq!(arch.as_str().parse(), Ok(*arch));
+        }
+        for vis in crate::types::enums::ProjectVisibility::ALL {
+            assert_eq!(vis.as_str().parse(), Ok(*vis));
+        }
+        for event in crate::types::enums::RunTriggerEvent::ALL {
+            assert_eq!(event.as_str().parse(), Ok(*event));
+        }
+        for state in crate::types::enums::RunState::ALL {
+            assert_eq!(state.as_str().parse(), Ok(*state));
+        }
+        for reason in crate::types::enums::RunCancelReason::ALL {
+            assert_eq!(reason.as_str().parse(), Ok(*reason));
+        }
+        for kind in crate::types::enums::JobKind::ALL {
+            assert_eq!(kind.as_str().parse(), Ok(*kind));
+        }
+        for state in crate::types::enums::JobState::ALL {
+            assert_eq!(state.as_str().parse(), Ok(*state));
+        }
+        for stream in crate::types::enums::JobLogStream::ALL {
+            assert_eq!(stream.as_str().parse(), Ok(*stream));
+        }
+        for kind in crate::types::enums::ArtifactKind::ALL {
+            assert_eq!(kind.as_str().parse(), Ok(*kind));
+        }
+        assert!("bogus".parse::<crate::types::enums::JobState>().is_err());
+        assert!(crate::types::enums::JobKind::Fuzz.is_batch());
+        assert!(crate::types::enums::JobKind::Mutation.is_batch());
+        assert!(!crate::types::enums::JobKind::NixBuild.is_batch());
+        assert!(!crate::types::enums::JobState::Stopping.is_terminal());
+        assert!(crate::types::enums::JobState::Crashed.is_terminal());
+        assert!(crate::types::enums::JobState::Incomplete.is_terminal());
+        assert!(crate::types::enums::JobState::Preempted.is_terminal());
+    }
+}

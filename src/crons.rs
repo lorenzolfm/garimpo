@@ -27,4 +27,44 @@ pub const EXPIRE_CHALLENGES: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
-pub static CRONS: &[crate::cron::Cron] = &[EXPIRE_ENROLMENTS, EXPIRE_CHALLENGES];
+pub const BATCH_SCHEDULER_TICK: crate::cron::Cron = crate::cron::Cron::new(
+    "batch-scheduler-tick",
+    std::time::Duration::from_secs(15),
+    std::time::Duration::from_secs(30),
+    database::Budget::of(1),
+    |context, _stop| {
+        Box::pin(async move {
+            let summary = features::batch::tick_batch_scheduler(&context.database.pool()).await?;
+            tracing::info!(
+                moved_to_stopping = summary.moved_to_stopping,
+                preempted = summary.preempted,
+                "ticked expired batch jobs"
+            );
+            Ok(crate::cron::JobEnd::Finished)
+        })
+    },
+);
+
+pub const ARTIFACT_RETENTION: crate::cron::Cron = crate::cron::Cron::new(
+    "artifact-retention",
+    std::time::Duration::from_hours(1),
+    std::time::Duration::from_mins(5),
+    database::Budget::of(1),
+    |context, _stop| {
+        Box::pin(async move {
+            let policy = artifacts::retention::RetentionPolicy::default();
+            let outcome =
+                features::batch::prune_expired_artifacts(&context.database.pool(), policy).await?;
+            tracing::info!(
+                pruned = outcome.pruned_count,
+                reclaimed_bytes = outcome.reclaimed_bytes,
+                kept_bytes = outcome.kept_bytes,
+                "pruned expired job artifacts"
+            );
+            Ok(crate::cron::JobEnd::Finished)
+        })
+    },
+);
+
+pub static CRONS: &[crate::cron::Cron] =
+    &[EXPIRE_ENROLMENTS, EXPIRE_CHALLENGES, BATCH_SCHEDULER_TICK, ARTIFACT_RETENTION];

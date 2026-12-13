@@ -750,6 +750,7 @@ name = "features"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "artifacts",
  "base64",
  "blind_index",
  "database",
@@ -759,9 +760,11 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "password",
+ "project_config",
  "proptest",
  "prost",
  "prost-types",
+ "scheduler",
  "seal",
  "serde",
  "serde_json",

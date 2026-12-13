@@ -1,11 +1,15 @@
+DROP TABLE job_artifacts;
 DROP TABLE job_log_chunks;
 DROP TABLE jobs;
 DROP TABLE runs;
+DROP TABLE targets;
 DROP TABLE project_secrets;
 DROP TABLE projects;
 DROP TABLE workers;
 DROP TABLE pairing_tokens;
 
+DROP FUNCTION targets_keep_jobs_aligned();
+DROP FUNCTION jobs_match_run_and_target();
 DROP FUNCTION jobs_notify_log_watch();
 DROP FUNCTION job_log_chunks_notify();
 DROP FUNCTION job_log_chunks_sequence();
@@ -21,6 +25,8 @@ DROP FUNCTION ci_labels_valid(TEXT[]);
 DROP DOMAIN ci_config_toml;
 DROP DOMAIN ci_summary_markdown;
 DROP DOMAIN job_log_chunk_data;
+DROP DOMAIN artifact_relative_path;
+DROP DOMAIN target_name;
 DROP DOMAIN job_name;
 DROP DOMAIN branch_pattern;
 DROP DOMAIN secret_name;
@@ -31,6 +37,7 @@ DROP DOMAIN github_login;
 DROP DOMAIN ci_worker_name;
 DROP DOMAIN ci_slug;
 
+DROP TYPE artifact_kind;
 DROP TYPE job_log_stream;
 DROP TYPE job_state;
 DROP TYPE job_kind;

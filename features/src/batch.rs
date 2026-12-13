@@ -1,0 +1,78 @@
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PruneOutcome {
+    pub pruned_count: usize,
+    pub reclaimed_bytes: u64,
+    pub kept_bytes: u64,
+}
+
+pub const BATCH_GRACE_SECONDS: u32 = 30;
+
+pub async fn tick_batch_scheduler(
+    pool: &database::Pool,
+) -> Result<database::queries::runs::BatchTickSummary, database::Error> {
+    let grace_period = scheduler::GracePeriod::from_seconds(BATCH_GRACE_SECONDS)
+        .unwrap_or_else(|_| unreachable!("30s is within GRACE_PERIOD_MAX"));
+    let grace = std::time::Duration::from_secs(
+        u64::try_from(grace_period.as_duration().whole_seconds()).unwrap_or(30),
+    );
+    pool.write(async move |connection| {
+        database::queries::runs::tick_expired_batch_jobs(connection, grace).await
+    })
+    .await
+}
+
+pub async fn prune_expired_artifacts(
+    pool: &database::Pool,
+    policy: artifacts::retention::RetentionPolicy,
+) -> Result<PruneOutcome, database::Error> {
+    pool.write(async move |connection| {
+        let now = connection.now();
+        let rows = database::queries::runs::list_retention_artifacts(connection).await?;
+        let mut records = Vec::with_capacity(rows.len());
+        let mut path_to_id = std::collections::BTreeMap::new();
+        for row in &rows {
+            let Ok(path) = artifacts::layout::RelativePath::parse(&row.relative_path) else {
+                continue;
+            };
+            if path_to_id.contains_key(&path) {
+                continue;
+            }
+            let kind = match row.kind {
+                database::types::ArtifactKind::Crash => artifacts::retention::ArtifactKind::Crash {
+                    acknowledged_at: row.acknowledged_at,
+                },
+                database::types::ArtifactKind::CorpusSummary => {
+                    artifacts::retention::ArtifactKind::Corpus
+                },
+                database::types::ArtifactKind::MutationReport => {
+                    let group_key = format!("job-{}", *row.job_id);
+                    artifacts::retention::ArtifactKind::MutationReport { group_key }
+                },
+            };
+            let size_bytes = u64::try_from(*row.size_bytes).unwrap_or(0);
+            let previous = path_to_id.insert(path.clone(), row.id);
+            assert!(previous.is_none());
+            records.push(artifacts::retention::ArtifactRecord {
+                path,
+                kind,
+                created_at: row.created_at,
+                size_bytes,
+            });
+        }
+
+        let plan = artifacts::retention::plan_pruning(&records, now.get(), policy);
+        let ids_to_delete: Vec<database::types::JobArtifactId> = plan
+            .prune
+            .iter()
+            .filter_map(|candidate| path_to_id.get(&candidate.path).copied())
+            .collect();
+        let pruned_count =
+            database::queries::runs::delete_artifacts_by_ids(connection, &ids_to_delete).await?;
+        Ok(PruneOutcome {
+            pruned_count,
+            reclaimed_bytes: plan.reclaimed_bytes,
+            kept_bytes: plan.kept_bytes,
+        })
+    })
+    .await
+}

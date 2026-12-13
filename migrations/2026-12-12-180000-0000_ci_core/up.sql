@@ -25,7 +25,8 @@ CREATE TYPE run_trigger_event AS ENUM (
   'push',
   'pull_request',
   'manual',
-  'schedule'
+  'schedule',
+  'idle'
 );
 
 CREATE TYPE run_state AS ENUM (
@@ -46,24 +47,36 @@ CREATE TYPE run_cancel_reason AS ENUM (
 CREATE TYPE job_kind AS ENUM (
   'nix_eval',
   'nix_build',
-  'step'
+  'step',
+  'fuzz',
+  'mutation'
 );
 
 CREATE TYPE job_state AS ENUM (
   'queued',
   'leased',
   'running',
+  'stopping',
   'succeeded',
   'failed',
   'cancelled',
   'timed_out',
-  'worker_lost'
+  'worker_lost',
+  'crashed',
+  'incomplete',
+  'preempted'
 );
 
 CREATE TYPE job_log_stream AS ENUM (
   'stdout',
   'stderr',
   'system'
+);
+
+CREATE TYPE artifact_kind AS ENUM (
+  'crash',
+  'corpus_summary',
+  'mutation_report'
 );
 
 CREATE DOMAIN ci_slug AS TEXT
@@ -119,6 +132,21 @@ CREATE DOMAIN job_name AS TEXT
     VALUE ~ '^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$'
   );
 
+CREATE DOMAIN target_name AS TEXT
+  CONSTRAINT target_name_words CHECK (
+    VALUE ~ '^[a-z0-9]+([_-][a-z0-9]+)*$' AND octet_length(VALUE) <= 64
+  );
+
+CREATE DOMAIN artifact_relative_path AS non_empty_text
+  CONSTRAINT artifact_relative_path_safe CHECK (
+    octet_length(VALUE) <= 1024
+    AND VALUE !~ '^/'
+    AND VALUE !~ '/$'
+    AND VALUE !~ '//'
+    AND VALUE !~ '(^|/)\.\.?(/|$)'
+    AND VALUE !~ '[\\\x01-\x1f\x7f-\x9f]'
+  );
+
 CREATE DOMAIN job_log_chunk_data AS BYTEA
   CONSTRAINT job_log_chunk_data_bounds CHECK (
     octet_length(VALUE) >= 1 AND octet_length(VALUE) <= 65536
@@ -131,7 +159,7 @@ CREATE DOMAIN ci_summary_markdown AS TEXT
 
 CREATE DOMAIN ci_config_toml AS TEXT
   CONSTRAINT ci_config_toml_bounds CHECK (
-    octet_length(VALUE) >= 1 AND octet_length(VALUE) <= 65536
+    octet_length(VALUE) >= 1 AND octet_length(VALUE) <= 262144
   );
 
 CREATE FUNCTION ci_labels_valid(labels TEXT[]) RETURNS BOOLEAN LANGUAGE sql IMMUTABLE AS $$
@@ -231,6 +259,7 @@ $$;
 CREATE FUNCTION runs_state_transition() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
   IF NEW.project_id <> OLD.project_id
+     OR NEW.public_id <> OLD.public_id
      OR NEW.trigger_event <> OLD.trigger_event
      OR NEW.ref_name <> OLD.ref_name
      OR NEW.head_sha <> OLD.head_sha
@@ -287,6 +316,8 @@ $$;
 CREATE FUNCTION jobs_state_transition() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
   IF NEW.run_id <> OLD.run_id
+     OR NEW.public_id <> OLD.public_id
+     OR NEW.target_id IS DISTINCT FROM OLD.target_id
      OR NEW.name <> OLD.name
      OR NEW.kind <> OLD.kind
      OR NEW.depends_on <> OLD.depends_on
@@ -356,6 +387,28 @@ BEGIN
     END IF;
     RETURN NEW;
   END IF;
+  IF OLD.state = 'running' AND NEW.state = 'stopping' THEN
+    IF NEW.lease_id <> OLD.lease_id
+       OR NEW.attempt <> OLD.attempt
+       OR NEW.worker_id IS DISTINCT FROM OLD.worker_id
+       OR NEW.started_at IS DISTINCT FROM OLD.started_at
+       OR NEW.lease_expires_at < OLD.lease_expires_at THEN
+      RAISE EXCEPTION 'stopping a running job must preserve fence, started_at, and expiry'
+        USING ERRCODE = 'check_violation', CONSTRAINT = 'jobs_state_transition';
+    END IF;
+    RETURN NEW;
+  END IF;
+  IF OLD.state = 'stopping' AND NEW.state = 'stopping' THEN
+    IF NEW.lease_id <> OLD.lease_id
+       OR NEW.attempt <> OLD.attempt
+       OR NEW.worker_id IS DISTINCT FROM OLD.worker_id
+       OR NEW.started_at IS DISTINCT FROM OLD.started_at
+       OR NEW.lease_expires_at < OLD.lease_expires_at THEN
+      RAISE EXCEPTION 'renewing a stopping lease must preserve fence, started_at, and expiry'
+        USING ERRCODE = 'check_violation', CONSTRAINT = 'jobs_state_transition';
+    END IF;
+    RETURN NEW;
+  END IF;
   IF OLD.state IN ('leased', 'running') AND NEW.state = 'queued' THEN
     IF NEW.lease_id <> OLD.lease_id OR NEW.attempt <> OLD.attempt THEN
       RAISE EXCEPTION 'requeuing a leased job keeps lease_id and attempt'
@@ -363,19 +416,29 @@ BEGIN
     END IF;
     RETURN NEW;
   END IF;
-  IF OLD.state = 'running'
-     AND NEW.state IN ('succeeded', 'failed', 'cancelled', 'timed_out', 'worker_lost') THEN
+  IF OLD.state IN ('running', 'stopping')
+     AND NEW.state IN (
+       'succeeded',
+       'failed',
+       'cancelled',
+       'timed_out',
+       'worker_lost',
+       'crashed',
+       'incomplete',
+       'preempted'
+     ) THEN
     IF NEW.lease_id <> OLD.lease_id
        OR NEW.attempt <> OLD.attempt
        OR NEW.worker_id IS DISTINCT FROM OLD.worker_id
        OR NEW.started_at IS DISTINCT FROM OLD.started_at THEN
       RAISE EXCEPTION
-        'completing a running job must preserve lease_id, attempt, worker_id, and started_at'
+        'completing an active job must preserve lease_id, attempt, worker_id, and started_at'
         USING ERRCODE = 'check_violation', CONSTRAINT = 'jobs_state_transition';
     END IF;
     RETURN NEW;
   END IF;
-  IF OLD.state = 'leased' AND NEW.state IN ('failed', 'cancelled', 'timed_out', 'worker_lost') THEN
+  IF OLD.state = 'leased'
+     AND NEW.state IN ('failed', 'cancelled', 'timed_out', 'worker_lost', 'preempted') THEN
     IF NEW.lease_id <> OLD.lease_id
        OR NEW.attempt <> OLD.attempt
        OR NEW.worker_id IS DISTINCT FROM OLD.worker_id THEN
@@ -384,7 +447,16 @@ BEGIN
     END IF;
     RETURN NEW;
   END IF;
-  IF OLD.state IN ('failed', 'cancelled', 'timed_out', 'worker_lost') AND NEW.state = 'queued' THEN
+  IF OLD.state IN (
+       'failed',
+       'cancelled',
+       'timed_out',
+       'worker_lost',
+       'crashed',
+       'incomplete',
+       'preempted'
+     )
+     AND NEW.state = 'queued' THEN
     IF NEW.lease_id <> OLD.lease_id OR NEW.attempt <> OLD.attempt THEN
       RAISE EXCEPTION 'rerunning a job keeps lease_id and attempt'
         USING ERRCODE = 'check_violation', CONSTRAINT = 'jobs_state_transition';
@@ -392,7 +464,16 @@ BEGIN
     RETURN NEW;
   END IF;
   IF OLD.state = NEW.state
-     AND OLD.state IN ('succeeded', 'failed', 'cancelled', 'timed_out', 'worker_lost') THEN
+     AND OLD.state IN (
+       'succeeded',
+       'failed',
+       'cancelled',
+       'timed_out',
+       'worker_lost',
+       'crashed',
+       'incomplete',
+       'preempted'
+     ) THEN
     IF NEW.lease_id <> OLD.lease_id
        OR NEW.attempt <> OLD.attempt
        OR NEW.worker_id IS DISTINCT FROM OLD.worker_id
@@ -541,16 +622,19 @@ CREATE TABLE workers (
 
 CREATE TABLE projects (
   id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  public_id uuidv7 NOT NULL CONSTRAINT projects_public_id_unique UNIQUE,
   slug ci_slug NOT NULL CONSTRAINT projects_slug_unique UNIQUE,
   github_owner github_login NOT NULL,
   github_repo github_repo_name NOT NULL,
   github_repo_id positive_bigint NOT NULL CONSTRAINT projects_github_repo_id_unique UNIQUE,
   installation_id positive_bigint NOT NULL,
+  default_branch non_empty_text NOT NULL,
   visibility project_visibility NOT NULL,
   trusted_authors_only BOOLEAN NOT NULL,
   trusted_authors TEXT[] NOT NULL,
   allow_forks BOOLEAN NOT NULL,
   default_labels TEXT[] NOT NULL,
+  synced_config_toml ci_config_toml,
   config_override_toml ci_config_toml,
   enabled BOOLEAN NOT NULL,
   created_at TIMESTAMPTZ NOT NULL,
@@ -585,8 +669,29 @@ CREATE TABLE project_secrets (
   )
 );
 
+CREATE TABLE targets (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  public_id uuidv7 NOT NULL CONSTRAINT targets_public_id_unique UNIQUE,
+  project_id BIGINT NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
+  name target_name NOT NULL,
+  kind job_kind NOT NULL,
+  image non_empty_text,
+  cpu_millicores positive_integer NOT NULL,
+  memory_mib positive_integer NOT NULL,
+  default_duration_seconds positive_integer NOT NULL,
+  enabled BOOLEAN NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL,
+  CONSTRAINT targets_project_name_unique UNIQUE (project_id, name),
+  CONSTRAINT targets_batch_kind CHECK (kind IN ('fuzz', 'mutation')),
+  CONSTRAINT targets_timestamps_ordered CHECK (
+    isfinite(created_at) AND isfinite(updated_at) AND updated_at >= created_at
+  )
+);
+
 CREATE TABLE runs (
   id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  public_id uuidv7 NOT NULL CONSTRAINT runs_public_id_unique UNIQUE,
   project_id BIGINT NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
   trigger_event run_trigger_event NOT NULL,
   ref_name git_ref_name NOT NULL,
@@ -642,7 +747,9 @@ CREATE TABLE runs (
 
 CREATE TABLE jobs (
   id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  public_id uuidv7 NOT NULL CONSTRAINT jobs_public_id_unique UNIQUE,
   run_id BIGINT NOT NULL REFERENCES runs (id) ON DELETE RESTRICT,
+  target_id BIGINT REFERENCES targets (id) ON DELETE RESTRICT,
   name job_name NOT NULL,
   kind job_kind NOT NULL,
   depends_on TEXT[] NOT NULL,
@@ -657,17 +764,23 @@ CREATE TABLE jobs (
   lease_expires_at TIMESTAMPTZ,
   github_check_run_id positive_bigint,
   summary_markdown ci_summary_markdown,
+  summary_json JSONB NOT NULL,
   exit_code INTEGER,
   created_at TIMESTAMPTZ NOT NULL,
   started_at TIMESTAMPTZ,
+  stopping_at TIMESTAMPTZ,
   finished_at TIMESTAMPTZ,
   updated_at TIMESTAMPTZ NOT NULL,
   CONSTRAINT jobs_run_name_unique UNIQUE (run_id, name),
+  CONSTRAINT jobs_target_kind_batch CHECK (
+    target_id IS NULL OR kind IN ('fuzz', 'mutation')
+  ),
   CONSTRAINT jobs_depends_on_valid CHECK (
     ci_job_names_valid(depends_on) AND NOT (name::text = ANY(depends_on))
   ),
   CONSTRAINT jobs_required_labels_valid CHECK (ci_labels_valid(required_labels)),
   CONSTRAINT jobs_spec_json_object CHECK (jsonb_typeof(spec_json) = 'object'),
+  CONSTRAINT jobs_summary_json_object CHECK (jsonb_typeof(summary_json) = 'object'),
   CONSTRAINT jobs_max_attempts_max CHECK (max_attempts <= 100),
   CONSTRAINT jobs_attempt_within_max CHECK (attempt <= max_attempts),
   CONSTRAINT jobs_state CHECK (
@@ -676,6 +789,7 @@ CREATE TABLE jobs (
         worker_id IS NULL
         AND lease_expires_at IS NULL
         AND started_at IS NULL
+        AND stopping_at IS NULL
         AND finished_at IS NULL
         AND exit_code IS NULL
         AND summary_markdown IS NULL
@@ -685,6 +799,7 @@ CREATE TABLE jobs (
         AND lease_id > 0
         AND lease_expires_at IS NOT NULL
         AND started_at IS NULL
+        AND stopping_at IS NULL
         AND finished_at IS NULL
         AND exit_code IS NULL
         AND summary_markdown IS NULL
@@ -694,9 +809,19 @@ CREATE TABLE jobs (
         AND lease_id > 0
         AND lease_expires_at IS NOT NULL
         AND started_at IS NOT NULL
+        AND stopping_at IS NULL
         AND finished_at IS NULL
         AND exit_code IS NULL
         AND summary_markdown IS NULL
+        AND attempt > 0
+      WHEN 'stopping' THEN
+        worker_id IS NOT NULL
+        AND lease_id > 0
+        AND lease_expires_at IS NOT NULL
+        AND started_at IS NOT NULL
+        AND stopping_at IS NOT NULL
+        AND finished_at IS NULL
+        AND exit_code IS NULL
         AND attempt > 0
       WHEN 'succeeded' THEN
         worker_id IS NOT NULL
@@ -733,6 +858,29 @@ CREATE TABLE jobs (
         AND finished_at IS NOT NULL
         AND exit_code IS NULL
         AND attempt > 0
+      WHEN 'crashed' THEN
+        kind = 'fuzz'
+        AND worker_id IS NOT NULL
+        AND lease_id > 0
+        AND lease_expires_at IS NULL
+        AND started_at IS NOT NULL
+        AND finished_at IS NOT NULL
+        AND attempt > 0
+      WHEN 'incomplete' THEN
+        kind = 'mutation'
+        AND worker_id IS NOT NULL
+        AND lease_id > 0
+        AND lease_expires_at IS NULL
+        AND started_at IS NOT NULL
+        AND finished_at IS NOT NULL
+        AND attempt > 0
+      WHEN 'preempted' THEN
+        worker_id IS NOT NULL
+        AND lease_id > 0
+        AND lease_expires_at IS NULL
+        AND finished_at IS NOT NULL
+        AND exit_code IS NULL
+        AND attempt > 0
       ELSE FALSE
     END
   ),
@@ -749,11 +897,21 @@ CREATE TABLE jobs (
       OR (isfinite(started_at) AND started_at >= created_at AND updated_at >= started_at)
     )
     AND (
+      stopping_at IS NULL
+      OR (
+        started_at IS NOT NULL
+        AND isfinite(stopping_at)
+        AND stopping_at >= started_at
+        AND updated_at >= stopping_at
+      )
+    )
+    AND (
       finished_at IS NULL
       OR (
         isfinite(finished_at)
         AND finished_at >= created_at
         AND (started_at IS NULL OR finished_at >= started_at)
+        AND (stopping_at IS NULL OR finished_at >= stopping_at)
         AND updated_at >= finished_at
       )
     )
@@ -774,6 +932,79 @@ CREATE TABLE job_log_chunks (
   CONSTRAINT job_log_chunks_created_at_finite CHECK (isfinite(created_at))
 );
 
+CREATE TABLE job_artifacts (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  public_id uuidv7 NOT NULL CONSTRAINT job_artifacts_public_id_unique UNIQUE,
+  job_id BIGINT NOT NULL REFERENCES jobs (id) ON DELETE RESTRICT,
+  kind artifact_kind NOT NULL,
+  relative_path artifact_relative_path NOT NULL,
+  size_bytes non_negative_bigint NOT NULL,
+  sha256 sha256 NOT NULL,
+  metadata_json JSONB NOT NULL,
+  acknowledged_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL,
+  CONSTRAINT job_artifacts_job_path_unique UNIQUE (job_id, relative_path),
+  CONSTRAINT job_artifacts_state CHECK (
+    CASE kind
+      WHEN 'crash' THEN TRUE
+      WHEN 'corpus_summary' THEN acknowledged_at IS NULL
+      WHEN 'mutation_report' THEN acknowledged_at IS NULL
+      ELSE FALSE
+    END
+  ),
+  CONSTRAINT job_artifacts_acknowledged_after_created CHECK (acknowledged_at >= created_at),
+  CONSTRAINT job_artifacts_metadata_json_object CHECK (jsonb_typeof(metadata_json) = 'object'),
+  CONSTRAINT job_artifacts_timestamps_finite CHECK (
+    isfinite(created_at) AND (acknowledged_at IS NULL OR isfinite(acknowledged_at))
+  )
+);
+
+CREATE FUNCTION jobs_match_run_and_target() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+  run_project_id BIGINT;
+  target_project_id BIGINT;
+  target_kind job_kind;
+BEGIN
+  IF NEW.target_id IS NULL THEN
+    RETURN NULL;
+  END IF;
+  SELECT project_id INTO run_project_id FROM runs WHERE id = NEW.run_id;
+  SELECT project_id, kind INTO target_project_id, target_kind
+    FROM targets WHERE id = NEW.target_id;
+  IF run_project_id <> target_project_id OR NEW.kind <> target_kind THEN
+    RAISE EXCEPTION 'a job target matches its run''s project and job kind'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'jobs_match_run_and_target';
+  END IF;
+  RETURN NULL;
+END
+$$;
+
+CREATE CONSTRAINT TRIGGER jobs_match_run_and_target
+  AFTER INSERT OR UPDATE OF run_id, target_id, kind ON jobs
+  DEFERRABLE INITIALLY IMMEDIATE
+  FOR EACH ROW EXECUTE FUNCTION jobs_match_run_and_target();
+
+CREATE FUNCTION targets_keep_jobs_aligned() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  IF (NEW.project_id <> OLD.project_id OR NEW.kind <> OLD.kind) AND EXISTS (
+    SELECT 1
+      FROM jobs
+      JOIN runs ON runs.id = jobs.run_id
+     WHERE jobs.target_id = NEW.id
+       AND (runs.project_id <> NEW.project_id OR jobs.kind <> NEW.kind)
+  ) THEN
+    RAISE EXCEPTION 'a target''s project and kind stay aligned with its jobs'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'targets_keep_jobs_aligned';
+  END IF;
+  RETURN NULL;
+END
+$$;
+
+CREATE CONSTRAINT TRIGGER targets_keep_jobs_aligned
+  AFTER UPDATE OF project_id, kind ON targets
+  DEFERRABLE INITIALLY IMMEDIATE
+  FOR EACH ROW EXECUTE FUNCTION targets_keep_jobs_aligned();
+
 CREATE UNIQUE INDEX pairing_tokens_unconsumed_token
   ON pairing_tokens (token_sha256) WHERE consumed_at IS NULL;
 
@@ -792,6 +1023,8 @@ CREATE INDEX workers_online_by_heartbeat
 
 CREATE INDEX project_secrets_by_project ON project_secrets (project_id, name);
 
+CREATE INDEX targets_of_a_project ON targets (project_id, kind, name);
+
 CREATE INDEX runs_by_project_created ON runs (project_id, created_at DESC, id DESC);
 
 CREATE INDEX runs_active_by_project_ref
@@ -803,16 +1036,22 @@ CREATE INDEX jobs_queued_by_arch
   ON jobs (required_arch, created_at, id) WHERE state = 'queued';
 
 CREATE UNIQUE INDEX jobs_single_active_lease
-  ON jobs (id) WHERE state IN ('leased', 'running');
+  ON jobs (id) WHERE state IN ('leased', 'running', 'stopping');
 
 CREATE INDEX jobs_active_leases_by_worker
-  ON jobs (worker_id, lease_expires_at) WHERE state IN ('leased', 'running');
+  ON jobs (worker_id, lease_expires_at) WHERE state IN ('leased', 'running', 'stopping');
 
 CREATE INDEX jobs_active_leases_by_expiry
-  ON jobs (lease_expires_at) WHERE state IN ('leased', 'running');
+  ON jobs (lease_expires_at) WHERE state IN ('leased', 'running', 'stopping');
 
 CREATE UNIQUE INDEX jobs_github_check_run_id_unique
   ON jobs (github_check_run_id) WHERE github_check_run_id IS NOT NULL;
+
+CREATE INDEX job_artifacts_of_a_job ON job_artifacts (job_id, id);
+
+CREATE INDEX job_artifacts_unacknowledged_crashes
+  ON job_artifacts (created_at, id)
+  WHERE kind = 'crash' AND acknowledged_at IS NULL;
 
 CREATE TRIGGER pairing_tokens_immutable BEFORE UPDATE ON pairing_tokens
   FOR EACH ROW EXECUTE FUNCTION pairing_tokens_immutable();

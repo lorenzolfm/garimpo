@@ -1,0 +1,179 @@
+syntax = "proto3";
+package garimpo.v1;
+
+import "garimpo/v1/projects.proto";
+import "garimpo/v1/types.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+service RunsService {
+  rpc TriggerRun(TriggerDomainRunRequest) returns (TriggerDomainRunResponse);
+  rpc CancelRun(CancelDomainRunRequest) returns (CancelDomainRunResponse);
+  rpc ListRuns(ListDomainRunsRequest) returns (ListDomainRunsResponse);
+  rpc GetRun(GetDomainRunRequest) returns (GetDomainRunResponse);
+  rpc ListArtifacts(ListArtifactsRequest) returns (ListArtifactsResponse);
+  rpc AcknowledgeCrash(AcknowledgeCrashRequest) returns (AcknowledgeCrashResponse);
+}
+
+message RunTriggerEventChoice {
+  oneof event {
+    google.protobuf.Empty push = 1;
+    google.protobuf.Empty pull_request = 2;
+    google.protobuf.Empty manual = 3;
+    google.protobuf.Empty schedule = 4;
+    google.protobuf.Empty idle = 5;
+  }
+}
+
+message RunStateChoice {
+  oneof state {
+    google.protobuf.Empty pending = 1;
+    google.protobuf.Empty running = 2;
+    google.protobuf.Empty succeeded = 3;
+    google.protobuf.Empty failed = 4;
+    google.protobuf.Empty cancelled = 5;
+  }
+}
+
+message RunCancelReasonChoice {
+  oneof reason {
+    google.protobuf.Empty user_requested = 1;
+    google.protobuf.Empty superseded = 2;
+    google.protobuf.Empty timeout = 3;
+    google.protobuf.Empty untrusted = 4;
+  }
+}
+
+message ArtifactKindChoice {
+  oneof kind {
+    google.protobuf.Empty crash = 1;
+    google.protobuf.Empty corpus_summary = 2;
+    google.protobuf.Empty mutation_report = 3;
+  }
+}
+
+message TriggerJobInput {
+  string name = 1;
+  JobKindChoice kind = 2;
+  optional string target_public_id = 3;
+  repeated string depends_on = 4;
+  WorkerArchChoice required_arch = 5;
+  repeated string required_labels = 6;
+  string spec_json = 7;
+  optional uint32 max_attempts = 8;
+}
+
+message TriggerDomainRunRequest {
+  string project_public_id = 1;
+  RunTriggerEventChoice trigger_event = 2;
+  string ref_name = 3;
+  string head_sha = 4;
+  optional string base_sha = 5;
+  optional uint32 pr_number = 6;
+  string actor = 7;
+  repeated TriggerJobInput jobs = 8;
+}
+
+message TriggerDomainRunResponse {
+  DomainRun run = 1;
+  repeated DomainJob jobs = 2;
+}
+
+message CancelDomainRunRequest {
+  string public_id = 1;
+  RunCancelReasonChoice reason = 2;
+}
+
+message CancelDomainRunResponse {
+  DomainRun run = 1;
+  repeated DomainJob jobs = 2;
+}
+
+message ListDomainRunsRequest {
+  optional string project_public_id = 1;
+  optional RunStateChoice state = 2;
+  optional uint32 limit = 3;
+}
+
+message ListDomainRunsResponse {
+  repeated DomainRun runs = 1;
+}
+
+message GetDomainRunRequest {
+  string public_id = 1;
+}
+
+message GetDomainRunResponse {
+  DomainRun run = 1;
+  repeated DomainJob jobs = 2;
+  repeated JobArtifact artifacts = 3;
+}
+
+message ListArtifactsRequest {
+  string run_public_id = 1;
+  optional ArtifactKindChoice kind = 2;
+  bool unacknowledged_only = 3;
+}
+
+message ListArtifactsResponse {
+  repeated JobArtifact artifacts = 1;
+}
+
+message AcknowledgeCrashRequest {
+  string artifact_public_id = 1;
+}
+
+message AcknowledgeCrashResponse {
+  JobArtifact artifact = 1;
+}
+
+message DomainRun {
+  string public_id = 1;
+  string project_public_id = 2;
+  RunTriggerEvent trigger_event = 3;
+  string ref_name = 4;
+  string head_sha = 5;
+  optional string base_sha = 6;
+  optional uint32 pr_number = 7;
+  string actor = 8;
+  RunState state = 9;
+  optional RunCancelReason cancel_reason = 10;
+  int64 version = 11;
+  google.protobuf.Timestamp created_at = 12;
+  optional google.protobuf.Timestamp started_at = 13;
+  optional google.protobuf.Timestamp finished_at = 14;
+  google.protobuf.Timestamp updated_at = 15;
+}
+
+message DomainJob {
+  string public_id = 1;
+  string name = 2;
+  JobKind kind = 3;
+  repeated string depends_on = 4;
+  WorkerArch required_arch = 5;
+  repeated string required_labels = 6;
+  string spec_json = 7;
+  JobState state = 8;
+  uint32 attempt = 9;
+  uint32 max_attempts = 10;
+  int64 lease_id = 11;
+  string summary_json = 12;
+  optional int32 exit_code = 13;
+  google.protobuf.Timestamp created_at = 14;
+  optional google.protobuf.Timestamp started_at = 15;
+  optional google.protobuf.Timestamp stopping_at = 16;
+  optional google.protobuf.Timestamp finished_at = 17;
+  google.protobuf.Timestamp updated_at = 18;
+}
+
+message JobArtifact {
+  string public_id = 1;
+  string job_public_id = 2;
+  ArtifactKind kind = 3;
+  string relative_path = 4;
+  int64 size_bytes = 5;
+  bytes sha256 = 6;
+  string metadata_json = 7;
+  optional google.protobuf.Timestamp acknowledged_at = 8;
+  google.protobuf.Timestamp created_at = 9;
+}

@@ -10,4 +10,6 @@ exec protoc \
   ../proto/garimpo/v1/types.proto \
   ../proto/garimpo/v1/worker.proto \
   ../proto/garimpo/v1/control.proto \
+  ../proto/garimpo/v1/projects.proto \
+  ../proto/garimpo/v1/runs.proto \
   ../proto/garimpo/admin/v1/admin.proto
