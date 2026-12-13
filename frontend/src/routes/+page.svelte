@@ -1,5 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { invalidate } from "$app/navigation";
   import {
     NIX_SYSTEMS,
     formatJobType,
@@ -11,6 +12,16 @@
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
+  type BackendStatus = Awaited<PageData["backend"]>;
+
+  let settled: { check: PageData["backend"]; status: BackendStatus } | undefined = $state.raw();
+  const checking = $derived(settled?.check !== data.backend);
+
+  const runs = $derived(data.overview?.runs ?? []);
+  const machines = $derived(data.overview?.machines ?? []);
+  const projects = $derived(data.overview?.projects ?? []);
+  const serverTimeMs = $derived(data.overview?.serverTimeMs ?? 0);
+
   let selectedRunId = $state<string | null>(null);
   let activeModal = $state<"pair" | "register" | "dispatch" | "signIn" | null>(null);
   let dispatchProjectId = $state("");
@@ -18,9 +29,20 @@
   let dispatchJobType = $state("nix_build");
   let copiedCommand = $state(false);
 
-  let effectiveSelectedRunId = $derived(
-    selectedRunId ?? (data.overview.runs.length > 0 ? data.overview.runs[0].id : null),
-  );
+  let effectiveSelectedRunId = $derived(selectedRunId ?? (runs.length > 0 ? runs[0].id : null));
+
+  $effect(() => {
+    const check = data.backend;
+    let current = true;
+    check.then((status) => {
+      if (current) {
+        settled = { check, status };
+      }
+    });
+    return () => {
+      current = false;
+    };
+  });
 
   $effect(() => {
     if (!form) return;
@@ -37,8 +59,14 @@
     }
   });
 
+  function retry() {
+    if (!checking) {
+      invalidate("ci:backend-status");
+    }
+  }
+
   function openDispatchModal(projectId?: string, defaultBranch?: string) {
-    const fallback = data.overview.projects[0];
+    const fallback = projects[0];
     dispatchProjectId = projectId ?? fallback?.id ?? "";
     dispatchGitRef = defaultBranch ?? fallback?.defaultBranch ?? "main";
     dispatchJobType = "nix_build";
@@ -110,16 +138,21 @@
 
   <div class="flex flex-wrap items-center gap-3 shrink-0">
     <div
-      class="flex items-center gap-2 rounded border border-outline-variant bg-surface-container-low px-3 py-1.5"
+      role="status"
+      class="flex items-center gap-2 rounded border border-outline-variant bg-surface-container-low px-3 py-1.5 font-mono text-[11px] font-medium"
     >
-      {#if data.backend.ok}
-        <span class="inline-block h-2 w-2 rounded-full bg-secondary"></span>
-        <span class="font-mono text-[11px] font-medium text-on-surface">
-          gRPC: {data.backend.message}
-        </span>
+      {#if settled === undefined || checking}
+        <span
+          aria-hidden="true"
+          class="inline-block h-2 w-2 animate-pulse rounded-full bg-on-surface-variant"
+        ></span>
+        <span class="text-on-surface-variant">Checking control plane…</span>
+      {:else if settled.status.state === "connected"}
+        <span aria-hidden="true" class="inline-block h-2 w-2 rounded-full bg-secondary"></span>
+        <span class="text-on-surface">Control plane connected</span>
       {:else}
-        <span class="inline-block h-2 w-2 rounded-full bg-tertiary"></span>
-        <span class="font-mono text-[11px] font-medium text-tertiary">gRPC: unreachable</span>
+        <span aria-hidden="true" class="inline-block h-2 w-2 rounded-full bg-tertiary"></span>
+        <span class="text-tertiary">{settled.status.label}</span>
       {/if}
     </div>
 
@@ -140,6 +173,25 @@
     </button>
   </div>
 </div>
+
+{#if settled?.status.state === "error"}
+  <div
+    class="mt-6 flex flex-col gap-3 rounded-lg border border-tertiary/30 bg-tertiary/10 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+  >
+    <div class="space-y-0.5">
+      <p class="text-sm font-medium text-on-surface">{settled.status.label}</p>
+      <p class="text-xs text-on-surface-variant">{settled.status.guidance}</p>
+    </div>
+    <button
+      type="button"
+      onclick={retry}
+      aria-disabled={checking}
+      class="shrink-0 self-start rounded border border-outline-variant bg-surface-container-low px-3 py-1.5 text-xs font-medium text-on-surface transition-colors duration-150 hover:bg-surface-container-high aria-disabled:cursor-wait aria-disabled:opacity-70 sm:self-auto"
+    >
+      {checking ? "Retrying…" : "Retry"}
+    </button>
+  </div>
+{/if}
 
 {#if form && "error" in form && form.error && activeModal === null}
   <div
@@ -167,16 +219,16 @@
     <div class="flex items-center justify-between border-b border-outline-variant px-5 py-4">
       <h2 class="text-base font-semibold text-on-surface">Recent &amp; Active Runs</h2>
       <span class="font-mono text-[11px] font-medium text-on-surface-variant tabular-nums">
-        {data.overview.runs.length}
-        {data.overview.runs.length === 1 ? "run" : "runs"}
+        {runs.length}
+        {runs.length === 1 ? "run" : "runs"}
       </span>
     </div>
 
-    {#if data.overview.runs.length === 0}
+    {#if runs.length === 0}
       <div class="px-5 py-10 text-center">
         <p class="text-sm text-on-surface-variant">No builds or checks have been dispatched yet.</p>
         <div class="mt-4 flex justify-center gap-3">
-          {#if data.overview.projects.length > 0}
+          {#if projects.length > 0}
             <button
               type="button"
               onclick={() => openDispatchModal()}
@@ -197,7 +249,7 @@
       </div>
     {:else}
       <div class="divide-y divide-outline-variant">
-        {#each data.overview.runs as run (run.id)}
+        {#each runs as run (run.id)}
           {@const selected = effectiveSelectedRunId === run.id}
           {@const lines = logLines(run.logTail)}
           <div
@@ -225,7 +277,7 @@
 
               <div class="flex shrink-0 items-center gap-4">
                 <span class="font-mono text-xs text-on-surface-variant tabular-nums">
-                  {formatRunDuration(run.startedAtMs, run.finishedAtMs, data.overview.serverTimeMs)}
+                  {formatRunDuration(run.startedAtMs, run.finishedAtMs, serverTimeMs)}
                 </span>
                 <span
                   class={`inline-flex items-center gap-1.5 rounded px-2.5 py-0.5 font-mono text-[11px] font-medium ${statusBadgeClasses(run.status)}`}
@@ -289,7 +341,7 @@
         </button>
       </div>
 
-      {#if data.overview.machines.length === 0}
+      {#if machines.length === 0}
         <div class="px-5 py-6 text-center">
           <p class="text-sm text-on-surface-variant">No workers paired yet.</p>
           <button
@@ -302,7 +354,7 @@
         </div>
       {:else}
         <div class="divide-y divide-outline-variant">
-          {#each data.overview.machines as machine (machine.id)}
+          {#each machines as machine (machine.id)}
             <div
               class="px-5 py-3.5 transition-colors duration-150 hover:bg-surface-container-high/40"
             >
@@ -327,7 +379,7 @@
               <div class="mt-1 font-mono text-[11px] text-on-surface-variant tabular-nums">
                 {machine.nixSystem} · {machine.cpuCores} cores · {formatRelativeAge(
                   machine.lastHeartbeatAtMs,
-                  data.overview.serverTimeMs,
+                  serverTimeMs,
                 )}
               </div>
             </div>
@@ -351,7 +403,7 @@
         </button>
       </div>
 
-      {#if data.overview.projects.length === 0}
+      {#if projects.length === 0}
         <div class="px-5 py-6 text-center">
           <p class="text-sm text-on-surface-variant">No projects registered yet.</p>
           <button
@@ -364,7 +416,7 @@
         </div>
       {:else}
         <div class="divide-y divide-outline-variant">
-          {#each data.overview.projects as project (project.id)}
+          {#each projects as project (project.id)}
             <div
               class="flex items-center justify-between px-5 py-3 transition-colors duration-150 hover:bg-surface-container-high/40"
             >
@@ -583,7 +635,7 @@
               {form.error}
             </div>
           {/if}
-          {#if data.overview.projects.length === 0}
+          {#if projects.length === 0}
             <p class="text-sm text-on-surface-variant">
               Register a project first before dispatching a run.
             </p>
@@ -607,7 +659,7 @@
                 bind:value={dispatchProjectId}
                 class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest px-3 py-2 font-mono text-sm text-on-surface focus:border-primary focus:outline-none"
               >
-                {#each data.overview.projects as project (project.id)}
+                {#each projects as project (project.id)}
                   <option value={project.id}>{project.name} ({project.targetNixSystem})</option>
                 {/each}
               </select>

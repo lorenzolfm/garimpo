@@ -1,45 +1,40 @@
 import {
+  type OverviewDto,
   SESSION_COOKIE,
   adminSignIn,
   adminSignOut,
+  checkBackendStatus,
   createPairingToken,
   dispatchRun,
   getOverview,
   getPublicGrpcTarget,
   grpcErrorInfo,
-  ping,
   registerProject,
 } from "$lib/server/grpc";
 import { fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
-export const load: PageServerLoad = async () => {
-  const grpcTarget = getPublicGrpcTarget();
-  const data = await loadOverviewData();
+export const load: PageServerLoad = async ({ depends }) => {
+  depends("ci:backend-status");
+  const backend = checkBackendStatus();
+  const overview = await loadOverviewData();
   return {
     pageTitle: "Overview",
-    grpcTarget,
-    ...data,
+    backend,
+    overview,
   };
 };
 
-async function loadOverviewData() {
+async function loadOverviewData(): Promise<OverviewDto> {
   try {
-    const [message, overview] = await Promise.all([ping(), getOverview()]);
-    return {
-      backend: { ok: true as const, message },
-      overview,
-    };
+    return await getOverview();
   } catch (error) {
     console.error("gRPC overview load failed:", error);
     return {
-      backend: { ok: false as const },
-      overview: {
-        serverTimeMs: Date.now(),
-        machines: [],
-        projects: [],
-        runs: [],
-      },
+      serverTimeMs: Date.now(),
+      machines: [],
+      projects: [],
+      runs: [],
     };
   }
 }
