@@ -122,7 +122,11 @@
               src = testSrc;
               cargoArtifacts = deps;
               doInstallCargoArtifacts = true;
-              nativeCheckInputs = common.nativeCheckInputs ++ [ sandboxTestPostgres ];
+              # git serves and fetches a private repo in garimpo-worker's checkout test.
+              nativeCheckInputs = common.nativeCheckInputs ++ [
+                sandboxTestPostgres
+                pkgs.git
+              ];
 
               __darwinAllowLocalNetworking = true;
 

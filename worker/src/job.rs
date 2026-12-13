@@ -324,7 +324,9 @@ async fn execute(
         context.github_token.as_ref().map(crate::agent::Token::as_str),
     ) {
         Ok(auth) => auth,
-        Err(reason) => return failed(None, format!("Could not use the clone token: {reason}.")),
+        Err(reason) => {
+            return failed(None, format!("Could not set up git's clone credential: {reason}."));
+        },
     };
     let env = job_env(&context.options.state_dir, scratch);
     let source = scratch.join("src");
