@@ -24,6 +24,11 @@ declare global {
       session: AdminSession | null;
     }
 
+    interface Error {
+      message: string;
+      errorId?: string;
+    }
+
     interface PageData {
       pageTitle?: string;
     }

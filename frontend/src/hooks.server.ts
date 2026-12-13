@@ -5,7 +5,8 @@ import {
   whoAmI,
 } from "$lib/server/auth";
 import { describeGrpcError } from "$lib/server/grpc";
-import { error, json, redirect, type Handle } from "@sveltejs/kit";
+import { error, json, redirect, type Handle, type HandleServerError } from "@sveltejs/kit";
+import { randomUUID } from "node:crypto";
 
 // Every check below reads the route that SvelteKit's router matched, not the raw pathname.
 // The router decodes the pathname before it matches, so "/admin/passkeys/%62egin" runs the
@@ -144,4 +145,23 @@ export const handle: Handle = async ({ event, resolve }) => {
   }
 
   return withNoStore(await resolve(event));
+};
+
+export const handleError: HandleServerError = ({ error, event, status }) => {
+  if (status === 404) {
+    return {
+      message: "Page not found",
+    };
+  }
+
+  const errorId = randomUUID().slice(0, 8);
+  console.error(
+    `[error:${errorId}] Unhandled server error (${status}) on ${event.request.method} ${event.url.pathname}:`,
+    error,
+  );
+
+  return {
+    message: "An unexpected error occurred.",
+    errorId,
+  };
 };

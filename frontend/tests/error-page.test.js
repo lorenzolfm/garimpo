@@ -100,8 +100,65 @@ describe("error page", () => {
     assert.equal(response.status, 404);
     assert.match(body, /<title>Error 404 \| garimpo<\/title>/);
     assert.match(body, /<nav aria-label="Primary"/);
+    assert.match(body, /Error 404/);
     assert.match(body, /<h1 id="error-heading"[^>]*>\s*Page not found\s*<\/h1>/);
     assert.match(body, /<a href="\/"[^>]*>\s*Back to Overview\s*<\/a>/);
+    assert.match(body, /<button[^>]*type="button"[^>]*>\s*Try again\s*<\/button>/);
+    assert.doesNotMatch(body, /Error reference:/);
+  });
+});
+
+describe("server handleError hook", () => {
+  it("logs unexpected errors with a short errorId and returns a safe message", async () => {
+    const { handleError } = await vite.ssrLoadModule("/src/hooks.server.ts");
+    /** @type {unknown[][]} */
+    const logged = [];
+    const originalConsoleError = console.error;
+    console.error = (...args) => logged.push(args);
+    try {
+      const secretError = new Error("GARIMPO_GRPC_URL is required when NODE_ENV=production");
+      const result = handleError({
+        error: secretError,
+        event: {
+          request: { method: "GET" },
+          url: new URL("http://127.0.0.1/runs/123"),
+        },
+        status: 500,
+        message: "Internal Error",
+      });
+      assert.equal(result.message, "An unexpected error occurred.");
+      assert.match(result.errorId, /^[0-9a-f-]{8}$/);
+      assert.doesNotMatch(result.message, /GARIMPO_GRPC_URL/);
+      assert.equal(logged.length, 1);
+      assert.match(String(logged[0][0]), new RegExp(`\\[error:${result.errorId}\\]`));
+      assert.match(String(logged[0][0]), /GET \/runs\/123/);
+      assert.equal(logged[0][1], secretError);
+    } finally {
+      console.error = originalConsoleError;
+    }
+  });
+
+  it("returns a plain 404 message without an errorId or server error log", async () => {
+    const { handleError } = await vite.ssrLoadModule("/src/hooks.server.ts");
+    /** @type {unknown[][]} */
+    const logged = [];
+    const originalConsoleError = console.error;
+    console.error = (...args) => logged.push(args);
+    try {
+      const result = handleError({
+        error: new Error("Not found: /missing"),
+        event: {
+          request: { method: "GET" },
+          url: new URL("http://127.0.0.1/missing"),
+        },
+        status: 404,
+        message: "Not Found",
+      });
+      assert.deepEqual(result, { message: "Page not found" });
+      assert.equal(logged.length, 0);
+    } finally {
+      console.error = originalConsoleError;
+    }
   });
 });
 
