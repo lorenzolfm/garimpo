@@ -501,13 +501,11 @@ dependencies = [
  "diesel_migrations",
  "futures-core",
  "opentelemetry",
- "opentelemetry_sdk",
  "time",
  "tokio",
  "tokio-postgres",
  "tracing",
  "tracing-opentelemetry",
- "tracing-subscriber",
  "zeroize",
 ]
 
@@ -776,7 +774,6 @@ dependencies = [
  "tonic-prost-build",
  "totp",
  "tracing",
- "tracing-subscriber",
  "uuid",
  "webauthn",
  "zeroize",
@@ -942,7 +939,6 @@ dependencies = [
 name = "garimpo"
 version = "0.1.0"
 dependencies = [
- "argon2",
  "artifacts",
  "axum",
  "base64",
@@ -958,20 +954,17 @@ dependencies = [
  "opentelemetry-proto",
  "opentelemetry_sdk",
  "password",
- "proptest",
  "prost",
  "prost-types",
  "seal",
  "serde",
  "serde_json",
- "sha2",
  "stop",
  "telemetry",
  "time",
  "tokio",
  "tokio-postgres",
  "tokio-stream",
- "tokio-util",
  "tonic",
  "tonic-health",
  "tonic-prost",
@@ -1104,7 +1097,6 @@ name = "handlers"
 version = "0.1.0"
 dependencies = [
  "axum",
- "base64",
  "blind_index",
  "database",
  "deadpool",
