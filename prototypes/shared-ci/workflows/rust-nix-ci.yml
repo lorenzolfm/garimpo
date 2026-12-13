@@ -5,8 +5,10 @@
 # - Read-only permissions (`contents: read` only); OCI publishing lives in
 #   `rust-nix-publish.yml` so non-publishing repos never grant `packages: write`.
 # - Self-hosted routing uses an explicit event allowlist (`push`, `workflow_dispatch`,
-#   or same-repo `pull_request` authored and triggered by `inputs.trusted_actor`);
-#   all forks and untrusted events fall back to GitHub-hosted `ubuntu-latest`.
+#   or same-repo `pull_request` authored by `inputs.trusted_actor`) and requires
+#   both `github.actor` and `github.triggering_actor` to be `inputs.trusted_actor`;
+#   forks, untrusted events and re-runs by anyone else fall back to GitHub-hosted
+#   `ubuntu-latest`.
 # - Draft PRs are skipped (`!github.event.pull_request.draft`); callers MUST include
 #   `ready_for_review` in `on.pull_request.types` so un-drafting triggers CI.
 # - Attic authentication and cache pushes are gated to trusted pushes to
