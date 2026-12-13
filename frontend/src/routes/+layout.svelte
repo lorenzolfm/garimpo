@@ -5,7 +5,9 @@
 
   let { children } = $props();
 
-  const isOverview = $derived((page.url.pathname.replace(/\/+$/, "") || "/") === "/");
+  // The matched route, not the raw pathname: the router has already parsed the URL, and an
+  // unknown path (route id null) can never be mistaken for the overview.
+  const isOverview = $derived(page.route.id === "/");
   const resolvedTitle = $derived(
     page.error ? formatErrorPageTitle(page.status) : formatPageTitle(page.data.pageTitle),
   );
