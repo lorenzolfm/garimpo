@@ -7,10 +7,10 @@ import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
 
 service RunsService {
-  rpc TriggerRun(TriggerDomainRunRequest) returns (TriggerDomainRunResponse);
-  rpc CancelRun(CancelDomainRunRequest) returns (CancelDomainRunResponse);
-  rpc ListRuns(ListDomainRunsRequest) returns (ListDomainRunsResponse);
-  rpc GetRun(GetDomainRunRequest) returns (GetDomainRunResponse);
+  rpc TriggerRun(RunsServiceTriggerRunRequest) returns (RunsServiceTriggerRunResponse);
+  rpc CancelRun(RunsServiceCancelRunRequest) returns (RunsServiceCancelRunResponse);
+  rpc ListRuns(RunsServiceListRunsRequest) returns (RunsServiceListRunsResponse);
+  rpc GetRun(RunsServiceGetRunRequest) returns (RunsServiceGetRunResponse);
   rpc ListArtifacts(ListArtifactsRequest) returns (ListArtifactsResponse);
   rpc AcknowledgeCrash(AcknowledgeCrashRequest) returns (AcknowledgeCrashResponse);
 }
@@ -63,7 +63,7 @@ message TriggerJobInput {
   optional uint32 max_attempts = 8;
 }
 
-message TriggerDomainRunRequest {
+message RunsServiceTriggerRunRequest {
   string project_public_id = 1;
   RunTriggerEventChoice trigger_event = 2;
   string ref_name = 3;
@@ -74,36 +74,36 @@ message TriggerDomainRunRequest {
   repeated TriggerJobInput jobs = 8;
 }
 
-message TriggerDomainRunResponse {
+message RunsServiceTriggerRunResponse {
   DomainRun run = 1;
   repeated DomainJob jobs = 2;
 }
 
-message CancelDomainRunRequest {
+message RunsServiceCancelRunRequest {
   string public_id = 1;
   RunCancelReasonChoice reason = 2;
 }
 
-message CancelDomainRunResponse {
+message RunsServiceCancelRunResponse {
   DomainRun run = 1;
   repeated DomainJob jobs = 2;
 }
 
-message ListDomainRunsRequest {
+message RunsServiceListRunsRequest {
   optional string project_public_id = 1;
   optional RunStateChoice state = 2;
   optional uint32 limit = 3;
 }
 
-message ListDomainRunsResponse {
+message RunsServiceListRunsResponse {
   repeated DomainRun runs = 1;
 }
 
-message GetDomainRunRequest {
+message RunsServiceGetRunRequest {
   string public_id = 1;
 }
 
-message GetDomainRunResponse {
+message RunsServiceGetRunResponse {
   DomainRun run = 1;
   repeated DomainJob jobs = 2;
   repeated JobArtifact artifacts = 3;

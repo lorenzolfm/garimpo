@@ -82,7 +82,9 @@ pub struct RunLocalArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Info,
-    ValidateConfig { path: std::path::PathBuf },
+    ValidateConfig {
+        path: std::path::PathBuf,
+    },
     EvalNix(EvalNixArgs),
     RunLocal(RunLocalArgs),
     RunBatch {

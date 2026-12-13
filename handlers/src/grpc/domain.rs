@@ -315,14 +315,14 @@ fn validate_trusted_authors(authors: &[String]) -> Result<(), tonic::Status> {
 
 #[tonic::async_trait]
 impl crate::grpc::whole::public::ProjectsService for Projects {
-    const UPSERT_PROJECT_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const UPSERT_DOMAIN_PROJECT_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const SYNC_PROJECT_CONFIG_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const LIST_PROJECTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_DOMAIN_PROJECTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_PROJECT_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const SET_PROJECT_ENABLED_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const SET_TARGET_ENABLED_TRANSACTIONS: database::Budget = database::Budget::of(1);
 
-    async fn upsert_project(
+    async fn upsert_domain_project(
         &self,
         request: tonic::Request<crate::grpc::whole::public::UpsertDomainProjectRequest>,
     ) -> Result<tonic::Response<crate::proto::UpsertDomainProjectResponse>, tonic::Status> {
@@ -434,7 +434,7 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
         }
     }
 
-    async fn list_projects(
+    async fn list_domain_projects(
         &self,
         request: tonic::Request<crate::grpc::whole::public::ListDomainProjectsRequest>,
     ) -> Result<tonic::Response<crate::proto::ListDomainProjectsResponse>, tonic::Status> {
@@ -465,10 +465,7 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
                 }
             })
             .collect();
-        Ok(tonic::Response::new(crate::proto::ListDomainProjectsResponse {
-            projects,
-            next_after,
-        }))
+        Ok(tonic::Response::new(crate::proto::ListDomainProjectsResponse { projects, next_after }))
     }
 
     async fn get_project(
@@ -570,8 +567,8 @@ impl crate::grpc::whole::public::RunsService for Runs {
 
     async fn trigger_run(
         &self,
-        request: tonic::Request<crate::grpc::whole::public::TriggerDomainRunRequest>,
-    ) -> Result<tonic::Response<crate::proto::TriggerDomainRunResponse>, tonic::Status> {
+        request: tonic::Request<crate::grpc::whole::public::RunsServiceTriggerRunRequest>,
+    ) -> Result<tonic::Response<crate::proto::RunsServiceTriggerRunResponse>, tonic::Status> {
         let req = request.into_inner();
         let project_public_id = parse_uuid("project_public_id", &req.project_public_id)?;
         let trigger_event = match req.trigger_event.event {
@@ -753,7 +750,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
             .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {
             features::runs::TriggerRunOutcome::Created { project_public_id, run, jobs } => {
-                Ok(tonic::Response::new(crate::proto::TriggerDomainRunResponse {
+                Ok(tonic::Response::new(crate::proto::RunsServiceTriggerRunResponse {
                     run: Some(proto_run(project_public_id, &run)),
                     jobs: jobs.iter().map(proto_job).collect(),
                 }))
@@ -781,8 +778,8 @@ impl crate::grpc::whole::public::RunsService for Runs {
 
     async fn cancel_run(
         &self,
-        request: tonic::Request<crate::grpc::whole::public::CancelDomainRunRequest>,
-    ) -> Result<tonic::Response<crate::proto::CancelDomainRunResponse>, tonic::Status> {
+        request: tonic::Request<crate::grpc::whole::public::RunsServiceCancelRunRequest>,
+    ) -> Result<tonic::Response<crate::proto::RunsServiceCancelRunResponse>, tonic::Status> {
         let req = request.into_inner();
         let public_id = parse_uuid("public_id", &req.public_id)?;
         let reason = match req.reason.reason {
@@ -804,7 +801,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
             .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {
             features::runs::CancelRunOutcome::Cancelled { project_public_id, run, jobs } => {
-                Ok(tonic::Response::new(crate::proto::CancelDomainRunResponse {
+                Ok(tonic::Response::new(crate::proto::RunsServiceCancelRunResponse {
                     run: Some(proto_run(project_public_id, &run)),
                     jobs: jobs.iter().map(proto_job).collect(),
                 }))
@@ -823,8 +820,8 @@ impl crate::grpc::whole::public::RunsService for Runs {
 
     async fn list_runs(
         &self,
-        request: tonic::Request<crate::grpc::whole::public::ListDomainRunsRequest>,
-    ) -> Result<tonic::Response<crate::proto::ListDomainRunsResponse>, tonic::Status> {
+        request: tonic::Request<crate::grpc::whole::public::RunsServiceListRunsRequest>,
+    ) -> Result<tonic::Response<crate::proto::RunsServiceListRunsResponse>, tonic::Status> {
         let req = request.into_inner();
         let project_public_id = req
             .project_public_id
@@ -855,7 +852,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
                 .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {
             features::runs::ListRunsOutcome::Listed(runs) => {
-                Ok(tonic::Response::new(crate::proto::ListDomainRunsResponse {
+                Ok(tonic::Response::new(crate::proto::RunsServiceListRunsResponse {
                     runs: runs
                         .iter()
                         .map(|(project_pid, run)| proto_run(*project_pid, run))
@@ -870,8 +867,8 @@ impl crate::grpc::whole::public::RunsService for Runs {
 
     async fn get_run(
         &self,
-        request: tonic::Request<crate::grpc::whole::public::GetDomainRunRequest>,
-    ) -> Result<tonic::Response<crate::proto::GetDomainRunResponse>, tonic::Status> {
+        request: tonic::Request<crate::grpc::whole::public::RunsServiceGetRunRequest>,
+    ) -> Result<tonic::Response<crate::proto::RunsServiceGetRunResponse>, tonic::Status> {
         let req = request.into_inner();
         let public_id = parse_uuid("public_id", &req.public_id)?;
         let outcome = features::runs::get_run(&self.state.database, public_id)
@@ -881,7 +878,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
             features::runs::GetRunOutcome::Found { project_public_id, run, jobs, artifacts } => {
                 let job_public_ids: std::collections::BTreeMap<_, _> =
                     jobs.iter().map(|job| (job.id, job.public_id.to_string())).collect();
-                Ok(tonic::Response::new(crate::proto::GetDomainRunResponse {
+                Ok(tonic::Response::new(crate::proto::RunsServiceGetRunResponse {
                     run: Some(proto_run(project_public_id, &run)),
                     jobs: jobs.iter().map(proto_job).collect(),
                     artifacts: artifacts

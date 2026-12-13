@@ -144,7 +144,7 @@ CREATE DOMAIN artifact_relative_path AS non_empty_text
     AND VALUE !~ '/$'
     AND VALUE !~ '//'
     AND VALUE !~ '(^|/)\.\.?(/|$)'
-    AND VALUE !~ '[^/]{256}'
+    AND VALUE !~ '[^/]{255}[^/]'
     AND VALUE !~ '[\\\x01-\x1f\x7f-\x9f]'
   );
 

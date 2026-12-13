@@ -6,9 +6,9 @@ import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
 
 service ProjectsService {
-  rpc UpsertProject(UpsertDomainProjectRequest) returns (UpsertDomainProjectResponse);
+  rpc UpsertDomainProject(UpsertDomainProjectRequest) returns (UpsertDomainProjectResponse);
   rpc SyncProjectConfig(SyncProjectConfigRequest) returns (SyncProjectConfigResponse);
-  rpc ListProjects(ListDomainProjectsRequest) returns (ListDomainProjectsResponse);
+  rpc ListDomainProjects(ListDomainProjectsRequest) returns (ListDomainProjectsResponse);
   rpc GetProject(GetProjectRequest) returns (GetProjectResponse);
   rpc SetProjectEnabled(SetProjectEnabledRequest) returns (SetProjectEnabledResponse);
   rpc SetTargetEnabled(SetTargetEnabledRequest) returns (SetTargetEnabledResponse);

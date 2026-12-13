@@ -158,7 +158,7 @@ let
       }
 
       verify_no_symlink_ancestors() {
-        local root="$1" rel="$2" current="$1" segment
+        local current="$1" rel="$2" segment
         local IFS='/'
         for segment in $rel; do
           [ -n "$segment" ] || continue

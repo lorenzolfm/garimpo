@@ -376,7 +376,7 @@ memory_mib = 16385
                 path: String::from("fuzz_targets[0].timeout_seconds"),
                 value: 0,
                 min: 1,
-                max: 3_600,
+                max: 9,
             },
             project_config::ValidationError::OutOfBounds {
                 path: String::from("fuzz_targets[0].default_duration_seconds"),
@@ -483,7 +483,10 @@ fn accepts_exact_min_and_max_fuzzer_limits() {
 
     let max_input = format!(
         "{}\nmax_len = {}\ntimeout_seconds = {}\n",
-        minimal_fuzz_config(),
+        minimal_fuzz_config().replace(
+            "default_duration_seconds = 600",
+            &format!("default_duration_seconds = {}", project_config::TIMEOUT_SECONDS_MAX),
+        ),
         project_config::MAX_LEN_MAX,
         project_config::TIMEOUT_SECONDS_MAX,
     );
