@@ -511,25 +511,15 @@ fn format_sha256_hex(digest: &database::types::Sha256Digest) -> String {
     hex
 }
 
-fn parse_page_limit(raw: Option<u32>) -> Result<std::num::NonZeroU16, ToolCallError> {
+fn parse_page_limit(raw: Option<u32>) -> Result<features::mcp::PageLimit, ToolCallError> {
     let max = features::mcp::PAGE_LIMIT_MAX;
-    let value = match raw {
-        None => features::mcp::PAGE_LIMIT_DEFAULT,
-        Some(0) => {
-            return Err(ToolCallError::InvalidArguments(format!("limit must be in 1..={max}")));
-        },
-        Some(n) => {
-            let narrowed = u16::try_from(n).map_err(|_| {
-                ToolCallError::InvalidArguments(format!("limit must be in 1..={max}"))
-            })?;
-            if narrowed > max {
-                return Err(ToolCallError::InvalidArguments(format!("limit must be in 1..={max}")));
-            }
-            narrowed
-        },
+    let Some(n) = raw else {
+        return Ok(features::mcp::PageLimit::DEFAULT);
     };
-    Ok(std::num::NonZeroU16::new(value)
-        .unwrap_or_else(|| unreachable!("validated page limit is positive")))
+    u16::try_from(n)
+        .ok()
+        .and_then(features::mcp::PageLimit::try_new)
+        .ok_or_else(|| ToolCallError::InvalidArguments(format!("limit must be in 1..={max}")))
 }
 
 fn parse_project_filter(raw: &str) -> Result<features::mcp::ProjectFilter, ToolCallError> {
@@ -579,34 +569,43 @@ fn parse_job_lookup(raw: &str) -> Result<features::mcp::JobLookup, ToolCallError
     ))
 }
 
+fn parse_positive_bytes(
+    value: u64,
+    field: &'static str,
+) -> Result<std::num::NonZeroUsize, ToolCallError> {
+    if value == 0 {
+        return Err(ToolCallError::InvalidArguments(format!("{field} must be at least 1")));
+    }
+    let narrowed = usize::try_from(value).unwrap_or(usize::MAX);
+    Ok(std::num::NonZeroUsize::new(narrowed)
+        .unwrap_or_else(|| unreachable!("non-zero u64 narrowed to usize is non-zero")))
+}
+
 fn parse_job_log_request(args: &JobLogArgs) -> Result<features::mcp::JobLogRequest, ToolCallError> {
     if args.start_byte.is_some() && args.tail_bytes.is_some() {
         return Err(ToolCallError::InvalidArguments(
             "start_byte and tail_bytes cannot be used together".to_owned(),
         ));
     }
+    if args.tail_bytes.is_some() && args.max_bytes.is_some() {
+        return Err(ToolCallError::InvalidArguments(
+            "tail_bytes and max_bytes cannot be used together".to_owned(),
+        ));
+    }
     if let Some(start_byte) = args.start_byte {
         let max_bytes = match args.max_bytes {
             None => features::mcp::JOB_LOG_BYTES_DEFAULT,
-            Some(0) => {
-                return Err(ToolCallError::InvalidArguments(
-                    "max_bytes must be at least 1".to_owned(),
-                ));
-            },
-            Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
+            Some(n) => parse_positive_bytes(n, "max_bytes")?,
         };
         Ok(features::mcp::JobLogRequest::Range { start_byte, max_bytes })
-    } else {
-        let max_bytes = match args.tail_bytes.or(args.max_bytes) {
-            None => features::mcp::JOB_LOG_BYTES_DEFAULT,
-            Some(0) => {
-                return Err(ToolCallError::InvalidArguments(
-                    "tail_bytes must be at least 1".to_owned(),
-                ));
-            },
-            Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
-        };
+    } else if let Some(n) = args.tail_bytes {
+        let max_bytes = parse_positive_bytes(n, "tail_bytes")?;
         Ok(features::mcp::JobLogRequest::Tail { max_bytes })
+    } else if let Some(n) = args.max_bytes {
+        let max_bytes = parse_positive_bytes(n, "max_bytes")?;
+        Ok(features::mcp::JobLogRequest::Tail { max_bytes })
+    } else {
+        Ok(features::mcp::JobLogRequest::Tail { max_bytes: features::mcp::JOB_LOG_BYTES_DEFAULT })
     }
 }
 
@@ -640,10 +639,10 @@ pub(crate) fn map_job_log_output(
     job_public_id: String,
     page: features::mcp::JobLogPage,
 ) -> JobLogOutput {
-    let prev_range = page
-        .prev_start_byte
-        .zip(page.prev_max_bytes)
-        .map(|(start_byte, max_bytes)| JobLogPrevRangeOutput { start_byte, max_bytes });
+    let prev_range = page.prev_range.map(|prev| JobLogPrevRangeOutput {
+        start_byte: prev.start_byte,
+        max_bytes: prev.max_bytes.get(),
+    });
     JobLogOutput {
         job_id,
         job_public_id,
@@ -680,13 +679,16 @@ pub(crate) async fn execute(
             let args: ListProjectsArgs = serde_json::from_value(arguments).map_err(|error| {
                 ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
             })?;
-            if let Some(after) = args.after
-                && after <= 0
-            {
-                return Err(ToolCallError::InvalidArguments("after must be positive".to_owned()));
-            }
+            let after = args
+                .after
+                .map(|raw| {
+                    database::types::ProjectId::try_from(raw).map_err(|_| {
+                        ToolCallError::InvalidArguments("after must be positive".to_owned())
+                    })
+                })
+                .transpose()?;
             let limit = parse_page_limit(args.limit)?;
-            let page = features::mcp::list_projects(pool, args.include_disabled, args.after, limit)
+            let page = features::mcp::list_projects(pool, args.include_disabled, after, limit)
                 .await
                 .map_err(ToolCallError::Database)?;
             let output = ListProjectsOutput {
@@ -826,13 +828,15 @@ pub(crate) async fn execute(
                         artifacts: artifacts
                             .into_iter()
                             .map(|artifact| {
-                                let job_public_id = job_public_ids
-                                    .get(&artifact.job_id)
-                                    .cloned()
-                                    .unwrap_or_default();
+                                let Some(job_public_id) = job_public_ids.get(&artifact.job_id)
+                                else {
+                                    unreachable!(
+                                        "artifact.job_id belongs to one of the run's jobs"
+                                    );
+                                };
                                 McpArtifactOutput {
                                     public_id: artifact.public_id.to_string(),
-                                    job_public_id,
+                                    job_public_id: job_public_id.clone(),
                                     kind: artifact.kind.as_str().to_owned(),
                                     relative_path: artifact.relative_path.into_string(),
                                     size_bytes: *artifact.size_bytes,
@@ -874,6 +878,16 @@ pub(crate) async fn execute(
             let args: ListWorkersArgs = serde_json::from_value(arguments).map_err(|error| {
                 ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
             })?;
+            let visibility = match (args.online_only, args.include_revoked) {
+                (true, true) => {
+                    return Err(ToolCallError::InvalidArguments(
+                        "online_only and include_revoked cannot both be true".to_owned(),
+                    ));
+                },
+                (true, false) => features::mcp::WorkerVisibility::OnlineOnly,
+                (false, false) => features::mcp::WorkerVisibility::NonRevoked,
+                (false, true) => features::mcp::WorkerVisibility::All,
+            };
             let after_id = args
                 .after_id
                 .map(|raw| {
@@ -883,15 +897,9 @@ pub(crate) async fn execute(
                 })
                 .transpose()?;
             let limit = parse_page_limit(args.limit)?;
-            let page = features::mcp::list_workers(
-                pool,
-                args.online_only,
-                args.include_revoked,
-                after_id,
-                limit,
-            )
-            .await
-            .map_err(ToolCallError::Database)?;
+            let page = features::mcp::list_workers(pool, visibility, after_id, limit)
+                .await
+                .map_err(ToolCallError::Database)?;
             let output = ListWorkersOutput {
                 workers: page
                     .workers
@@ -913,8 +921,8 @@ pub(crate) async fn execute(
                             docker: item.worker.cap_docker,
                             attic: item.worker.cap_attic,
                         },
-                        labels: item.worker.labels.into_iter().flatten().collect(),
-                        max_concurrency: *item.worker.max_concurrency,
+                        labels: item.worker.labels.to_strings(),
+                        max_concurrency: item.worker.max_concurrency.get(),
                         paused: item.worker.paused,
                         accepting_work: item.worker.accepting_work,
                         current_jobs: item

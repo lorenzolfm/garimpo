@@ -638,13 +638,15 @@ async fn run_mcp_token(
                     .expires_at
                     .format(&time::format_description::well_known::Rfc3339)
                     .unwrap_or_else(|error| unreachable!("timestamp formats: {error}"));
-                let state = if let Some(revoked_at) = row.revoked_at {
-                    let at = revoked_at
-                        .format(&time::format_description::well_known::Rfc3339)
-                        .unwrap_or_else(|error| unreachable!("timestamp formats: {error}"));
-                    format!("revoked ({at})")
-                } else {
-                    "active".to_owned()
+                let state = match row.status {
+                    database::queries::mcp_tokens::McpTokenStatus::Active => "active".to_owned(),
+                    database::queries::mcp_tokens::McpTokenStatus::Expired => "expired".to_owned(),
+                    database::queries::mcp_tokens::McpTokenStatus::Revoked { at } => {
+                        let formatted = at
+                            .format(&time::format_description::well_known::Rfc3339)
+                            .unwrap_or_else(|error| unreachable!("timestamp formats: {error}"));
+                        format!("revoked ({formatted})")
+                    },
                 };
                 writeln!(
                     out,
@@ -995,6 +997,38 @@ mod tests {
         let listed = String::from_utf8(list_out.0.concat()).unwrap();
         assert!(listed.contains("claude-desktop scope=read"), "{listed}");
         assert!(listed.contains("state=active"), "{listed}");
+
+        client
+            .execute(
+                "INSERT INTO mcp_tokens (
+                   public_id, name, scope, token_sha256, created_at, expires_at
+                 ) VALUES (
+                   '01900000-0000-7000-8000-0000000000ff'::uuidv7,
+                   'expired-agent',
+                   'read',
+                   decode(repeat('ee', 32), 'hex'),
+                   now() - INTERVAL '2 hours',
+                   now() - INTERVAL '1 hour'
+                 )",
+                &[],
+            )
+            .await
+            .unwrap();
+        let mut list_with_expired = Writes(Vec::new());
+        crate::commands::run_mcp_token(
+            &database,
+            &sessions,
+            crate::commands::McpTokenCommand::List,
+            &mut list_with_expired,
+        )
+        .await
+        .unwrap();
+        let listed_with_expired = String::from_utf8(list_with_expired.0.concat()).unwrap();
+        assert!(
+            listed_with_expired.contains("expired-agent scope=read")
+                && listed_with_expired.contains("state=expired"),
+            "{listed_with_expired}"
+        );
 
         let mut revoke_out = Writes(Vec::new());
         crate::commands::run_mcp_token(

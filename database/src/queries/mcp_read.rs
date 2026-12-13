@@ -5,9 +5,12 @@ use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
+pub const PAGE_LIMIT_DEFAULT: u16 = 25;
 pub const PAGE_LIMIT_MAX: u16 = 50;
 pub const LOG_CHUNKS_SCAN_MAX: u16 = 1024;
 pub const ACTIVE_JOBS_PER_PAGE_MAX: u16 = 2048;
+
+const _: () = assert!(PAGE_LIMIT_DEFAULT >= 1 && PAGE_LIMIT_DEFAULT <= PAGE_LIMIT_MAX);
 
 const fn nonzero_u16(value: u16) -> std::num::NonZeroU16 {
     match std::num::NonZeroU16::new(value) {
@@ -17,6 +20,34 @@ const fn nonzero_u16(value: u16) -> std::num::NonZeroU16 {
 }
 
 const LOG_CHUNKS_SCAN_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(LOG_CHUNKS_SCAN_MAX);
+const ACTIVE_JOBS_PER_PAGE_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(ACTIVE_JOBS_PER_PAGE_MAX);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageLimit(std::num::NonZeroU16);
+
+impl PageLimit {
+    pub const DEFAULT: Self = Self(nonzero_u16(PAGE_LIMIT_DEFAULT));
+
+    #[must_use]
+    pub const fn try_new(value: u16) -> Option<Self> {
+        if value == 0 || value > PAGE_LIMIT_MAX {
+            return None;
+        }
+        Some(Self(nonzero_u16(value)))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> std::num::NonZeroU16 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerVisibility {
+    OnlineOnly,
+    NonRevoked,
+    All,
+}
 
 macro_rules! pair_not_equal {
     ($a:path, $b:path) => {
@@ -114,23 +145,33 @@ pub struct WorkerSummaryRow {
     pub cap_podman: bool,
     pub cap_docker: bool,
     pub cap_attic: bool,
-    pub labels: Vec<Option<String>>,
-    pub max_concurrency: crate::types::PositiveSmallint,
+    pub labels: crate::types::ci::Labels,
+    pub max_concurrency: crate::types::ci::MaxConcurrency,
     pub paused: bool,
     pub accepting_work: bool,
     pub created_at: time::OffsetDateTime,
     pub last_heartbeat_at: time::OffsetDateTime,
 }
 
-#[derive(
-    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
-)]
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
-pub struct ActiveWorkerJobRow {
+struct ActiveWorkerJobRow {
+    id: crate::types::JobId,
+    public_id: crate::types::Uuidv7,
+    run_id: crate::types::RunId,
+    worker_id: Option<crate::types::WorkerId>,
+    name: crate::types::JobName,
+    kind: crate::types::JobKind,
+    state: crate::types::JobState,
+    started_at: Option<time::OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveWorkerJob {
     pub id: crate::types::JobId,
     pub public_id: crate::types::Uuidv7,
     pub run_id: crate::types::RunId,
-    pub worker_id: Option<crate::types::WorkerId>,
+    pub worker_id: crate::types::WorkerId,
     pub name: crate::types::JobName,
     pub kind: crate::types::JobKind,
     pub state: crate::types::JobState,
@@ -213,10 +254,8 @@ pub async fn list_runs_filtered(
     ref_name: Option<&crate::types::GitRefName>,
     state: Option<crate::types::RunState>,
     before_id: Option<crate::types::RunId>,
-    limit: std::num::NonZeroU16,
+    limit: PageLimit,
 ) -> Result<crate::Page<crate::queries::runs::RunRow>, crate::Error> {
-    let capped = std::num::NonZeroU16::new(limit.get().min(PAGE_LIMIT_MAX))
-        .unwrap_or_else(|| unreachable!("min of two positive u16 values is positive"));
     let mut query = crate::schema::runs::table
         .select(crate::queries::runs::RunRow::as_select())
         .order(crate::schema::runs::id.desc())
@@ -233,7 +272,7 @@ pub async fn list_runs_filtered(
     if let Some(cursor) = before_id {
         query = query.filter(crate::schema::runs::id.lt(cursor));
     }
-    query.load_page(connection, capped).await
+    query.load_page(connection, limit.get()).await
 }
 
 pub async fn get_run_by_id(
@@ -310,6 +349,35 @@ pub async fn get_job_log_total_bytes(
     })
 }
 
+fn assert_chunks_monotonic(chunks: &[LogChunkRow]) {
+    for pair in chunks.windows(2) {
+        assert!(*pair[0].seq < *pair[1].seq);
+        assert!(*pair[0].byte_offset < *pair[1].byte_offset);
+    }
+}
+
+async fn find_first_chunk_seq_at_or_before(
+    connection: &mut crate::ReadConnection<'_>,
+    job_id: crate::types::JobId,
+    start_byte: u64,
+) -> Result<Option<crate::types::NonNegativeBigint>, crate::Error> {
+    let Ok(start_i32) = i32::try_from(start_byte) else {
+        return Ok(None);
+    };
+    let start_offset = crate::types::NonNegativeInteger::try_from(start_i32)
+        .unwrap_or_else(|_| unreachable!("u64 narrowed to i32 is non-negative"));
+    let seq = crate::schema::job_log_chunks::table
+        .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
+        .filter(crate::schema::job_log_chunks::byte_offset.le(start_offset))
+        .select(crate::schema::job_log_chunks::seq)
+        .order(crate::schema::job_log_chunks::byte_offset.desc())
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
+        .await?
+        .into_iter()
+        .next();
+    Ok(seq)
+}
+
 pub async fn read_job_log_chunks_for_range(
     connection: &mut crate::ReadConnection<'_>,
     job_id: crate::types::JobId,
@@ -319,74 +387,87 @@ pub async fn read_job_log_chunks_for_range(
     if start_byte >= end_byte {
         return Ok(Vec::new());
     }
-    let Ok(start_i32) = i32::try_from(start_byte) else {
-        return Ok(Vec::new());
-    };
-    let start_offset = crate::types::NonNegativeInteger::try_from(start_i32)
-        .unwrap_or_else(|_| unreachable!("u64 narrowed to i32 is non-negative"));
-    let first_seq: Option<crate::types::NonNegativeBigint> = crate::schema::job_log_chunks::table
-        .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
-        .filter(crate::schema::job_log_chunks::byte_offset.le(start_offset))
-        .select(crate::schema::job_log_chunks::seq)
-        .order(crate::schema::job_log_chunks::byte_offset.desc())
-        .load_up_to(connection, std::num::NonZeroU16::MIN)
-        .await?
-        .into_iter()
-        .next();
-    let Some(first_seq) = first_seq else {
+    let Some(first_seq) = find_first_chunk_seq_at_or_before(connection, job_id, start_byte).await?
+    else {
         return Ok(Vec::new());
     };
     let end_i32 = i32::try_from(end_byte).unwrap_or(i32::MAX);
     let end_offset = crate::types::NonNegativeInteger::try_from(end_i32)
         .unwrap_or_else(|_| unreachable!("positive end_byte fits in NonNegativeInteger"));
-    crate::schema::job_log_chunks::table
+    let chunks = crate::schema::job_log_chunks::table
         .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
         .filter(crate::schema::job_log_chunks::seq.ge(first_seq))
         .filter(crate::schema::job_log_chunks::byte_offset.lt(end_offset))
         .select(LogChunkRow::as_select())
         .order(crate::schema::job_log_chunks::seq.asc())
         .load_up_to(connection, LOG_CHUNKS_SCAN_MAX_NZ)
-        .await
+        .await?;
+    assert_chunks_monotonic(&chunks);
+    Ok(chunks)
+}
+
+pub async fn read_job_log_chunks_for_tail(
+    connection: &mut crate::ReadConnection<'_>,
+    job_id: crate::types::JobId,
+    start_byte: u64,
+) -> Result<Vec<LogChunkRow>, crate::Error> {
+    let Some(first_seq) = find_first_chunk_seq_at_or_before(connection, job_id, start_byte).await?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut chunks = crate::schema::job_log_chunks::table
+        .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
+        .filter(crate::schema::job_log_chunks::seq.ge(first_seq))
+        .select(LogChunkRow::as_select())
+        .order(crate::schema::job_log_chunks::seq.desc())
+        .load_up_to(connection, LOG_CHUNKS_SCAN_MAX_NZ)
+        .await?;
+    chunks.reverse();
+    assert_chunks_monotonic(&chunks);
+    Ok(chunks)
 }
 
 pub async fn list_workers_page(
     connection: &mut crate::ReadConnection<'_>,
-    online_only: bool,
-    include_revoked: bool,
+    visibility: WorkerVisibility,
     after_id: Option<crate::types::WorkerId>,
-    limit: std::num::NonZeroU16,
+    limit: PageLimit,
 ) -> Result<crate::Page<WorkerSummaryRow>, crate::Error> {
-    let capped = std::num::NonZeroU16::new(limit.get().min(PAGE_LIMIT_MAX))
-        .unwrap_or_else(|| unreachable!("min of two positive u16 values is positive"));
     let mut query = crate::schema::workers::table
         .select(WorkerSummaryRow::as_select())
         .order(crate::schema::workers::id.asc())
         .into_boxed();
-    if online_only {
-        query = query.filter(crate::schema::workers::status.eq(crate::types::WorkerStatus::Online));
-    } else if !include_revoked {
-        query =
-            query.filter(crate::schema::workers::status.ne(crate::types::WorkerStatus::Revoked));
+    match visibility {
+        WorkerVisibility::OnlineOnly => {
+            query =
+                query.filter(crate::schema::workers::status.eq(crate::types::WorkerStatus::Online));
+        },
+        WorkerVisibility::NonRevoked => {
+            query = query
+                .filter(crate::schema::workers::status.ne(crate::types::WorkerStatus::Revoked));
+        },
+        WorkerVisibility::All => {},
     }
     if let Some(cursor) = after_id {
         query = query.filter(crate::schema::workers::id.gt(cursor));
     }
-    query.load_page(connection, capped).await
+    query.load_page(connection, limit.get()).await
 }
 
 pub async fn list_active_jobs_for_workers(
     connection: &mut crate::ReadConnection<'_>,
     worker_ids: &[crate::types::WorkerId],
-) -> Result<Vec<ActiveWorkerJobRow>, crate::Error> {
+) -> Result<Vec<ActiveWorkerJob>, crate::Error> {
     if worker_ids.is_empty() {
         return Ok(Vec::new());
     }
+    assert!(worker_ids.len() <= usize::from(PAGE_LIMIT_MAX));
     let active_states = [
         crate::types::JobState::Leased,
         crate::types::JobState::Running,
         crate::types::JobState::Stopping,
     ];
-    crate::schema::jobs::table
+    let rows = crate::schema::jobs::table
         .filter(
             crate::schema::jobs::worker_id
                 .eq_any(worker_ids.iter().copied().map(Some).collect::<Vec<_>>())
@@ -394,8 +475,28 @@ pub async fn list_active_jobs_for_workers(
         )
         .select(ActiveWorkerJobRow::as_select())
         .order((crate::schema::jobs::worker_id.asc(), crate::schema::jobs::id.asc()))
-        .load_at_most(connection, ACTIVE_JOBS_PER_PAGE_MAX)
-        .await
+        .load_up_to(connection, ACTIVE_JOBS_PER_PAGE_MAX_NZ)
+        .await?;
+    assert!(rows.len() <= usize::from(ACTIVE_JOBS_PER_PAGE_MAX));
+    rows.into_iter()
+        .map(|row| {
+            let Some(worker_id) = row.worker_id else {
+                return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                    format!("active job {} has null worker_id", *row.id).into(),
+                )));
+            };
+            Ok(ActiveWorkerJob {
+                id: row.id,
+                public_id: row.public_id,
+                run_id: row.run_id,
+                worker_id,
+                name: row.name,
+                kind: row.kind,
+                state: row.state,
+                started_at: row.started_at,
+            })
+        })
+        .collect()
 }
 
 pub async fn get_run_public_ids_by_ids(
@@ -419,10 +520,8 @@ pub async fn list_unacknowledged_crashes(
     connection: &mut crate::ReadConnection<'_>,
     project_id: Option<crate::types::ProjectId>,
     before_id: Option<crate::types::JobArtifactId>,
-    limit: std::num::NonZeroU16,
+    limit: PageLimit,
 ) -> Result<(Vec<UnacknowledgedCrashRow>, Option<crate::types::JobArtifactId>), crate::Error> {
-    let capped = std::num::NonZeroU16::new(limit.get().min(PAGE_LIMIT_MAX))
-        .unwrap_or_else(|| unreachable!("min of two positive u16 values is positive"));
     let mut query = crate::schema::job_artifacts::table
         .inner_join(
             crate::schema::jobs::table
@@ -446,7 +545,7 @@ pub async fn list_unacknowledged_crashes(
     if let Some(cursor) = before_id {
         query = query.filter(crate::schema::job_artifacts::id.lt(cursor));
     }
-    let page = query.load_page(connection, capped).await?;
+    let page = query.load_page(connection, limit.get()).await?;
     let next_before_id = page.more_after().map(|row| row.artifact.id);
     let crashes = page
         .into_rows()

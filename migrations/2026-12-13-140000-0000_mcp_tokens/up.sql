@@ -13,7 +13,8 @@ BEGIN
     RAISE EXCEPTION 'a revoked mcp token cannot be changed'
       USING ERRCODE = 'check_violation', CONSTRAINT = 'mcp_tokens_immutable';
   END IF;
-  IF NEW.public_id <> OLD.public_id
+  IF NEW.id <> OLD.id
+     OR NEW.public_id <> OLD.public_id
      OR NEW.name <> OLD.name
      OR NEW.scope <> OLD.scope
      OR NEW.created_at <> OLD.created_at
@@ -34,15 +35,15 @@ CREATE TABLE mcp_tokens (
   public_id uuidv7 NOT NULL CONSTRAINT mcp_tokens_public_id_unique UNIQUE,
   name mcp_token_name NOT NULL,
   scope mcp_token_scope NOT NULL,
-  token_sha256 sha256 CONSTRAINT mcp_tokens_token_sha256_unique UNIQUE,
+  token_sha256 sha256,
   created_at TIMESTAMPTZ NOT NULL,
   expires_at TIMESTAMPTZ NOT NULL,
   revoked_at TIMESTAMPTZ,
   CONSTRAINT mcp_tokens_ttl_bounded CHECK (
     isfinite(created_at)
     AND isfinite(expires_at)
-    AND expires_at > created_at
-    AND expires_at <= created_at + INTERVAL '30 days'
+    AND expires_at >= created_at + INTERVAL '1 second'
+    AND expires_at <= created_at + INTERVAL '720 hours'
   ),
   CONSTRAINT mcp_tokens_revocation_state CHECK (
     (revoked_at IS NULL AND token_sha256 IS NOT NULL)

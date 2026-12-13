@@ -18,9 +18,9 @@ async fn pool_of(
 }
 
 async fn mint_read_token(pool: &database::Pool, name: &str, ttl: &str) -> String {
-    let minted = database::within(
+    let prepared = database::within(
         database::Budget::of(1),
-        features::mcp_tokens::mint(
+        features::mcp_tokens::prepare(
             pool,
             name.parse().unwrap(),
             database::types::mcp::McpTokenScope::Read,
@@ -29,10 +29,19 @@ async fn mint_read_token(pool: &database::Pool, name: &str, ttl: &str) -> String
     )
     .await
     .unwrap();
-    let features::mcp_tokens::MintOutcome::Minted { token, .. } = minted else {
-        panic!("expected minted token for {name}");
+    let features::mcp_tokens::PrepareOutcome::Prepared(prepared) = prepared else {
+        panic!("expected prepared token for {name}");
     };
-    token.as_str().to_owned()
+    let token = prepared.token().to_owned();
+    let created =
+        database::within(database::Budget::of(1), features::mcp_tokens::create(pool, prepared))
+            .await
+            .unwrap();
+    assert!(
+        matches!(created, features::mcp_tokens::CreateOutcome::Created(_)),
+        "expected created token for {name}"
+    );
+    token
 }
 
 async fn post_mcp(
@@ -685,6 +694,163 @@ async fn per_token_rate_limit_caps_calls_per_minute_independently() {
 
     let (status, _, _) = post_mcp(&router, Some(&token_b), &ping).await;
     assert_eq!(status, axum::http::StatusCode::OK);
+
+    let duplicate_auth = axum::http::Request::post("/mcp")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .header(axum::http::header::AUTHORIZATION, format!("Bearer {token_b}"))
+        .header(axum::http::header::AUTHORIZATION, format!("Bearer {token_b}"))
+        .body(axum::body::Body::from(serde_json::to_vec(&ping).unwrap()))
+        .unwrap();
+    let response = router.clone().oneshot(duplicate_auth).await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+
+    for expected_status in [
+        axum::http::StatusCode::METHOD_NOT_ALLOWED,
+        axum::http::StatusCode::METHOD_NOT_ALLOWED,
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        let get = axum::http::Request::get("/mcp")
+            .header(axum::http::header::AUTHORIZATION, format!("bearer {token_b}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(get).await.unwrap();
+        assert_eq!(response.status(), expected_status);
+    }
+
+    closer.close();
+}
+
+#[tokio::test]
+async fn job_log_tail_handles_more_than_1024_small_chunks_and_rejects_contradictory_args() {
+    let test_database = database::testing::test_database().await;
+    let (pool, closer, client) = pool_of(&test_database).await;
+    let router = handlers::mcp::router(handlers::mcp::McpState::new(pool.clone()));
+    let token = mint_read_token(&pool, "tail-agent", "1d").await;
+
+    let contradictory_workers = call_tool(
+        &router,
+        &token,
+        "list_workers",
+        serde_json::json!({ "online_only": true, "include_revoked": true }),
+    )
+    .await;
+    assert_eq!(contradictory_workers["result"]["isError"], serde_json::json!(true));
+
+    let project = database::within(
+        database::Budget::of(1),
+        features::projects::upsert(
+            &pool,
+            database::queries::projects::UpsertProject {
+                slug: "small-chunks".parse().unwrap(),
+                github_owner: "lorenzolfm".parse().unwrap(),
+                github_repo: "small-chunks".parse().unwrap(),
+                github_repo_id: database::types::PositiveBigint::try_from(901).unwrap(),
+                installation_id: database::types::PositiveBigint::try_from(902).unwrap(),
+                default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
+                visibility: database::types::ProjectVisibility::Private,
+                trusted_authors_only: true,
+                trusted_authors: vec!["lorenzolfm".to_owned()],
+                allow_forks: false,
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let created = database::within(
+        database::Budget::of(1),
+        features::runs::trigger_run(
+            &pool,
+            features::runs::TriggerRunRequest {
+                project_public_id: project.public_id,
+                trigger_event: database::types::RunTriggerEvent::Push,
+                ref_name: "refs/heads/main".parse().unwrap(),
+                head_sha: "cccccccccccccccccccccccccccccccccccccccc".parse().unwrap(),
+                base_sha: None,
+                pr_number: None,
+                actor: "lorenzolfm".parse().unwrap(),
+                jobs: vec![features::runs::TriggerJobSpec {
+                    name: "stream".parse().unwrap(),
+                    kind: database::types::JobKind::Step,
+                    target_public_id: None,
+                    depends_on: Vec::new(),
+                    required_arch: database::types::WorkerArch::X86_64,
+                    required_labels: Vec::new(),
+                    spec_json: serde_json::json!({}),
+                    max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
+                }],
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let features::runs::TriggerRunOutcome::Created { jobs, .. } = created else {
+        panic!("expected created run");
+    };
+    let job = &jobs[0];
+
+    let combined = call_tool(
+        &router,
+        &token,
+        "job_log",
+        serde_json::json!({
+            "job_id": job.public_id.to_string(),
+            "tail_bytes": 100,
+            "max_bytes": 200,
+        }),
+    )
+    .await;
+    assert_eq!(combined["result"]["isError"], serde_json::json!(true));
+
+    let zero_max = call_tool(
+        &router,
+        &token,
+        "job_log",
+        serde_json::json!({
+            "job_id": job.public_id.to_string(),
+            "max_bytes": 0,
+        }),
+    )
+    .await;
+    assert_eq!(zero_max["result"]["isError"], serde_json::json!(true));
+    assert!(
+        zero_max["result"]["content"][0]["text"].as_str().unwrap().contains("max_bytes"),
+        "{zero_max}"
+    );
+
+    client
+        .execute(
+            "INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at)
+             SELECT $1,
+                    g::bigint,
+                    'stdout'::job_log_stream,
+                    (CASE WHEN g = 1199 THEN convert_to('FINAL-LINE', 'UTF8')
+                          ELSE convert_to('0123456789', 'UTF8') END)::job_log_chunk_data,
+                    (g * 10)::non_negative_integer,
+                    now()
+             FROM generate_series(0, 1199) AS g",
+            &[&*job.id],
+        )
+        .await
+        .unwrap();
+
+    let tail = tool_json(
+        &call_tool(
+            &router,
+            &token,
+            "job_log",
+            serde_json::json!({ "job_id": job.public_id.to_string() }),
+        )
+        .await,
+    );
+    assert_eq!(tail["total_bytes"], serde_json::json!(12_000));
+    assert_eq!(tail["end_byte"], serde_json::json!(12_000));
+    assert_eq!(tail["has_more_after"], serde_json::json!(false));
+    assert_eq!(tail["has_more_before"], serde_json::json!(true));
+    assert_eq!(tail["start_byte"], serde_json::json!((1200 - 1024) * 10));
+    assert!(tail["content"].as_str().unwrap().ends_with("FINAL-LINE"), "{tail}");
 
     closer.close();
 }

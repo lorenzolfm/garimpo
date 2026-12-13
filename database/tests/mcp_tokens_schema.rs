@@ -26,7 +26,7 @@ async fn mcp_tokens_enforces_ttl_bounds_revocation_state_immutability_and_active
         .unwrap_err();
     assert_eq!(constraint(&over_ttl), Some("mcp_tokens_ttl_bounded"));
 
-    let zero_ttl = client
+    let subsecond_ttl = client
         .execute(
             "INSERT INTO mcp_tokens (public_id, name, scope, token_sha256, created_at, expires_at)
              VALUES (
@@ -35,13 +35,13 @@ async fn mcp_tokens_enforces_ttl_bounds_revocation_state_immutability_and_active
                'read',
                decode(repeat('bb', 32), 'hex'),
                now(),
-               now()
+               now() + INTERVAL '500 milliseconds'
              )",
             &[],
         )
         .await
         .unwrap_err();
-    assert_eq!(constraint(&zero_ttl), Some("mcp_tokens_ttl_bounded"));
+    assert_eq!(constraint(&subsecond_ttl), Some("mcp_tokens_ttl_bounded"));
 
     let active_no_hash = client
         .execute(
@@ -112,6 +112,16 @@ async fn mcp_tokens_enforces_ttl_bounds_revocation_state_immutability_and_active
         .await
         .unwrap_err();
     assert_eq!(constraint(&extend_expiry), Some("mcp_tokens_immutable"));
+
+    let mutate_id = client
+        .execute("UPDATE mcp_tokens SET id = id + 1 WHERE name = 'claude-desktop'", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        mutate_id.as_db_error().map(|error| error.code().code()),
+        Some("428C9"),
+        "{mutate_id}"
+    );
 
     client
         .execute(

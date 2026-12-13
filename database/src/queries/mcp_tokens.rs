@@ -19,6 +19,35 @@ pub struct McpTokenRow {
     pub revoked_at: Option<time::OffsetDateTime>,
 }
 
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::mcp_tokens, check_for_backend(diesel::pg::Pg))]
+pub struct AuthenticatedMcpToken {
+    pub id: crate::types::McpTokenId,
+    pub public_id: crate::types::Uuidv7,
+    pub name: crate::types::mcp::McpTokenName,
+    pub scope: crate::types::mcp::McpTokenScope,
+    pub expires_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpTokenStatus {
+    Active,
+    Expired,
+    Revoked { at: time::OffsetDateTime },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpTokenListing {
+    pub public_id: crate::types::Uuidv7,
+    pub name: crate::types::mcp::McpTokenName,
+    pub scope: crate::types::mcp::McpTokenScope,
+    pub created_at: time::OffsetDateTime,
+    pub expires_at: time::OffsetDateTime,
+    pub status: McpTokenStatus,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum CreateMcpTokenOutcome {
@@ -100,28 +129,54 @@ pub async fn create(
 pub async fn find_active_by_digest(
     connection: &mut crate::ReadConnection<'_>,
     digest: &crate::types::mcp::McpTokenDigest,
-) -> Result<Option<McpTokenRow>, crate::Error> {
+) -> Result<Option<AuthenticatedMcpToken>, crate::Error> {
     let now = connection.now();
-    crate::schema::mcp_tokens::table
+    let found = crate::schema::mcp_tokens::table
         .filter(crate::schema::mcp_tokens::token_sha256.eq(Some(digest)))
         .filter(crate::schema::mcp_tokens::revoked_at.is_null())
         .filter(crate::schema::mcp_tokens::expires_at.gt(now))
-        .select(McpTokenRow::as_select())
+        .select(AuthenticatedMcpToken::as_select())
         .load_at_most_one(connection)
-        .await
+        .await?;
+    if let Some(token) = &found {
+        assert!(token.expires_at > now.get());
+    }
+    Ok(found)
 }
 
 pub async fn list(
     connection: &mut crate::ReadConnection<'_>,
     limit: std::num::NonZeroU16,
-) -> Result<Vec<McpTokenRow>, crate::Error> {
+) -> Result<Vec<McpTokenListing>, crate::Error> {
+    let now = connection.now().get();
     let capped = std::num::NonZeroU16::new(limit.get().min(LIST_LIMIT_MAX))
         .unwrap_or_else(|| unreachable!("min of two positive u16 values is positive"));
-    crate::schema::mcp_tokens::table
+    let rows = crate::schema::mcp_tokens::table
         .select(McpTokenRow::as_select())
         .order(crate::schema::mcp_tokens::id.desc())
         .load_up_to(connection, capped)
-        .await
+        .await?;
+    assert!(rows.len() <= usize::from(capped.get()));
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let status = if let Some(at) = row.revoked_at {
+                McpTokenStatus::Revoked { at }
+            } else if row.expires_at <= now {
+                McpTokenStatus::Expired
+            } else {
+                McpTokenStatus::Active
+            };
+            McpTokenListing {
+                public_id: row.public_id,
+                name: row.name,
+                scope: row.scope,
+                created_at: row.created_at,
+                expires_at: row.expires_at,
+                status,
+            }
+        })
+        .collect())
 }
 
 pub async fn revoke_by_name(

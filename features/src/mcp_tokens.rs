@@ -26,15 +26,23 @@ impl From<database::Error> for Error {
     }
 }
 
+const ENCODED_TOKEN_BODY_BYTES: usize = 43;
+
+const _: () = assert!(
+    TOKEN_PREFIX.len() + ENCODED_TOKEN_BODY_BYTES <= database::types::mcp::MCP_TOKEN_TEXT_BYTES_MAX
+);
+
 fn generate_token()
 -> Result<(zeroize::Zeroizing<String>, database::types::mcp::McpTokenDigest), Error> {
     let mut raw = zeroize::Zeroizing::new([0_u8; database::types::mcp::MCP_TOKEN_BYTES]);
     getrandom::fill(&mut *raw).map_err(Error::Random)?;
-    let encoded_body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(*raw);
-    let mut full =
-        zeroize::Zeroizing::new(String::with_capacity(TOKEN_PREFIX.len() + encoded_body.len()));
+    let capacity = TOKEN_PREFIX.len() + ENCODED_TOKEN_BODY_BYTES;
+    let mut full = zeroize::Zeroizing::new(String::with_capacity(capacity));
     full.push_str(TOKEN_PREFIX);
-    full.push_str(&encoded_body);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode_string(*raw, &mut full);
+    assert!(full.starts_with(TOKEN_PREFIX));
+    assert_eq!(full.len(), capacity);
+    assert!(full.len() <= database::types::mcp::MCP_TOKEN_TEXT_BYTES_MAX);
     let digest = database::types::mcp::McpTokenDigest::from_token_bytes(full.as_bytes());
     Ok((full, digest))
 }
@@ -80,15 +88,9 @@ pub enum CreateOutcome {
 }
 
 #[must_use]
-pub enum MintOutcome {
-    Minted { row: database::queries::mcp_tokens::McpTokenRow, token: zeroize::Zeroizing<String> },
-    NameTaken,
-}
-
-#[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthenticateOutcome {
-    Authenticated(database::queries::mcp_tokens::McpTokenRow),
+    Authenticated(database::queries::mcp_tokens::AuthenticatedMcpToken),
     Unauthenticated,
 }
 
@@ -137,26 +139,6 @@ pub async fn create(
     })
 }
 
-pub async fn mint(
-    pool: &database::Pool,
-    name: database::types::mcp::McpTokenName,
-    scope: database::types::mcp::McpTokenScope,
-    ttl: database::types::mcp::McpTokenTtl,
-) -> Result<MintOutcome, Error> {
-    let (token, digest) = generate_token()?;
-    let created = pool
-        .write(async move |connection| {
-            database::queries::mcp_tokens::create(connection, &name, scope, &digest, ttl).await
-        })
-        .await?;
-    Ok(match created {
-        database::queries::mcp_tokens::CreateMcpTokenOutcome::Created(row) => {
-            MintOutcome::Minted { row, token }
-        },
-        database::queries::mcp_tokens::CreateMcpTokenOutcome::NameTaken => MintOutcome::NameTaken,
-    })
-}
-
 pub async fn authenticate(
     pool: &database::Pool,
     bearer_token: &str,
@@ -181,7 +163,7 @@ pub async fn authenticate(
 pub async fn list(
     pool: &database::Pool,
     limit: std::num::NonZeroU16,
-) -> Result<Vec<database::queries::mcp_tokens::McpTokenRow>, database::Error> {
+) -> Result<Vec<database::queries::mcp_tokens::McpTokenListing>, database::Error> {
     pool.read(async move |connection| database::queries::mcp_tokens::list(connection, limit).await)
         .await
 }

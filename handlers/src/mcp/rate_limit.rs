@@ -36,7 +36,9 @@ impl RateLimiter {
                 drop(map.remove(&evict_id));
             }
         }
-        let queue = map.entry(token_id).or_default();
+        let queue = map
+            .entry(token_id)
+            .or_insert_with(|| std::collections::VecDeque::with_capacity(self.limit));
         while let Some(&front) = queue.front() {
             if now.saturating_duration_since(front) >= WINDOW {
                 let popped = queue.pop_front();
@@ -53,6 +55,7 @@ impl RateLimiter {
         }
         queue.push_back(now);
         assert!(queue.len() <= self.limit);
+        assert!(map.len() <= TRACKED_TOKENS_MAX);
         Ok(())
     }
 }

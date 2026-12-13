@@ -1,10 +1,16 @@
-pub const PAGE_LIMIT_DEFAULT: u16 = 25;
-pub const PAGE_LIMIT_MAX: u16 = database::queries::mcp_read::PAGE_LIMIT_MAX;
-pub const JOB_LOG_BYTES_MAX: usize = 65_536;
-pub const JOB_LOG_BYTES_DEFAULT: usize = 65_536;
+pub use database::queries::mcp_read::PAGE_LIMIT_DEFAULT;
+pub use database::queries::mcp_read::PAGE_LIMIT_MAX;
+pub use database::queries::mcp_read::PageLimit;
+pub use database::queries::mcp_read::WorkerVisibility;
 
-const _: () = assert!(PAGE_LIMIT_DEFAULT >= 1 && PAGE_LIMIT_DEFAULT <= PAGE_LIMIT_MAX);
-const _: () = assert!(JOB_LOG_BYTES_DEFAULT >= 1 && JOB_LOG_BYTES_DEFAULT <= JOB_LOG_BYTES_MAX);
+pub const JOB_LOG_BYTES_MAX: usize = 65_536;
+pub const JOB_LOG_BYTES_DEFAULT: std::num::NonZeroUsize =
+    match std::num::NonZeroUsize::new(JOB_LOG_BYTES_MAX) {
+        Some(value) => value,
+        None => unreachable!(),
+    };
+
+const _: () = assert!(JOB_LOG_BYTES_DEFAULT.get() <= JOB_LOG_BYTES_MAX);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectFilter {
@@ -26,16 +32,23 @@ pub enum JobLookup {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobLogRequest {
-    Tail { max_bytes: usize },
-    Range { start_byte: u64, max_bytes: usize },
+    Tail { max_bytes: std::num::NonZeroUsize },
+    Range { start_byte: u64, max_bytes: std::num::NonZeroUsize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobLogWindow {
     pub start_byte: u64,
     pub end_byte: u64,
-    pub requested_bytes: usize,
+    pub requested_bytes: std::num::NonZeroUsize,
     pub clamped: bool,
+    pub tail: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobLogPrevRange {
+    pub start_byte: u64,
+    pub max_bytes: std::num::NonZeroUsize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,8 +62,7 @@ pub struct JobLogPage {
     pub has_more_before: bool,
     pub has_more_after: bool,
     pub next_offset: Option<u64>,
-    pub prev_start_byte: Option<u64>,
-    pub prev_max_bytes: Option<usize>,
+    pub prev_range: Option<JobLogPrevRange>,
     pub paging_hint: String,
 }
 
@@ -100,7 +112,7 @@ pub enum JobLogOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerActiveJob {
-    pub job: database::queries::mcp_read::ActiveWorkerJobRow,
+    pub job: database::queries::mcp_read::ActiveWorkerJob,
     pub run_public_id: database::types::Uuidv7,
 }
 
@@ -128,25 +140,45 @@ pub enum ListCrashesOutcome {
 
 #[must_use]
 pub fn plan_job_log_window(total_bytes: u64, request: JobLogRequest) -> JobLogWindow {
-    match request {
+    let window = match request {
         JobLogRequest::Tail { max_bytes } => {
-            let clamped = max_bytes > JOB_LOG_BYTES_MAX;
-            let requested_bytes = max_bytes.clamp(1, JOB_LOG_BYTES_MAX);
-            let span = u64::try_from(requested_bytes)
+            let clamped = max_bytes.get() > JOB_LOG_BYTES_MAX;
+            let requested_bytes = std::num::NonZeroUsize::new(
+                max_bytes.get().min(JOB_LOG_BYTES_MAX),
+            )
+            .unwrap_or_else(|| unreachable!("min of two positive usize values is positive"));
+            let span = u64::try_from(requested_bytes.get())
                 .unwrap_or_else(|_| unreachable!("JOB_LOG_BYTES_MAX fits in u64"));
             let start_byte = total_bytes.saturating_sub(span);
-            JobLogWindow { start_byte, end_byte: total_bytes, requested_bytes, clamped }
+            JobLogWindow { start_byte, end_byte: total_bytes, requested_bytes, clamped, tail: true }
         },
         JobLogRequest::Range { start_byte, max_bytes } => {
-            let clamped = max_bytes > JOB_LOG_BYTES_MAX;
-            let requested_bytes = max_bytes.clamp(1, JOB_LOG_BYTES_MAX);
-            let span = u64::try_from(requested_bytes)
+            let clamped = max_bytes.get() > JOB_LOG_BYTES_MAX;
+            let requested_bytes = std::num::NonZeroUsize::new(
+                max_bytes.get().min(JOB_LOG_BYTES_MAX),
+            )
+            .unwrap_or_else(|| unreachable!("min of two positive usize values is positive"));
+            let span = u64::try_from(requested_bytes.get())
                 .unwrap_or_else(|_| unreachable!("JOB_LOG_BYTES_MAX fits in u64"));
             let clamped_start = start_byte.min(total_bytes);
             let end_byte = clamped_start.saturating_add(span).min(total_bytes);
-            JobLogWindow { start_byte: clamped_start, end_byte, requested_bytes, clamped }
+            JobLogWindow {
+                start_byte: clamped_start,
+                end_byte,
+                requested_bytes,
+                clamped,
+                tail: false,
+            }
         },
-    }
+    };
+    assert!(window.start_byte <= window.end_byte);
+    assert!(window.end_byte <= total_bytes);
+    assert!(
+        window.end_byte - window.start_byte
+            <= u64::try_from(JOB_LOG_BYTES_MAX)
+                .unwrap_or_else(|_| unreachable!("JOB_LOG_BYTES_MAX fits in u64"))
+    );
+    window
 }
 
 #[must_use]
@@ -190,8 +222,18 @@ pub fn slice_log_chunks(
             cursor = cursor.saturating_add(added);
         }
     }
+    assert!(output.len() <= desired);
     assert!(output.len() <= JOB_LOG_BYTES_MAX);
     output
+}
+
+fn leading_utf8_continuation_bytes(bytes: &[u8]) -> usize {
+    let mut skip = 0;
+    let max_skip = bytes.len().min(3);
+    while skip < max_skip && (bytes[skip] & 0b1100_0000) == 0b1000_0000 {
+        skip += 1;
+    }
+    if skip < bytes.len() { skip } else { 0 }
 }
 
 fn trim_trailing_incomplete_utf8(bytes: &[u8]) -> &[u8] {
@@ -231,53 +273,86 @@ fn decode_bounded_utf8(raw_slice: &[u8], at_eof: bool, max_output_bytes: usize) 
             slice = trimmed;
         }
     }
-    let mut rendered = String::from_utf8_lossy(slice).into_owned();
-    let mut consumed = slice.len();
-    while rendered.len() > JOB_LOG_BYTES_MAX && consumed > 1 {
-        let shrink = (rendered.len() - JOB_LOG_BYTES_MAX).div_ceil(3).max(1);
-        consumed = consumed.saturating_sub(shrink).max(1);
-        rendered = String::from_utf8_lossy(&raw_slice[..consumed]).into_owned();
+    let replacement_len = '\u{FFFD}'.len_utf8();
+    let mut rendered = String::with_capacity(slice.len());
+    let mut consumed = 0_usize;
+    for chunk in slice.utf8_chunks() {
+        let valid = chunk.valid();
+        if !valid.is_empty() {
+            let remaining = JOB_LOG_BYTES_MAX.saturating_sub(rendered.len());
+            if valid.len() <= remaining {
+                rendered.push_str(valid);
+                consumed += valid.len();
+            } else {
+                let boundary = valid.floor_char_boundary(remaining);
+                rendered.push_str(&valid[..boundary]);
+                consumed += boundary;
+                break;
+            }
+        }
+        let invalid = chunk.invalid();
+        if !invalid.is_empty() {
+            if rendered.len() + replacement_len <= JOB_LOG_BYTES_MAX {
+                rendered.push('\u{FFFD}');
+                consumed += invalid.len();
+            } else {
+                break;
+            }
+        }
     }
     assert!(rendered.len() <= JOB_LOG_BYTES_MAX);
+    assert!(consumed <= slice.len());
+    if !slice.is_empty() {
+        assert!(consumed > 0);
+    }
     (rendered, consumed)
 }
 
 #[must_use]
 pub fn build_job_log_page(total_bytes: u64, window: JobLogWindow, raw_slice: &[u8]) -> JobLogPage {
-    let raw_end = window.start_byte.saturating_add(
-        u64::try_from(raw_slice.len()).unwrap_or_else(|_| unreachable!("slice length fits in u64")),
+    let leading_skip = if window.tail && window.start_byte > 0 {
+        leading_utf8_continuation_bytes(raw_slice)
+    } else {
+        0
+    };
+    let effective_start = window.start_byte.saturating_add(
+        u64::try_from(leading_skip).unwrap_or_else(|_| unreachable!("skip <= 3 fits in u64")),
+    );
+    let aligned_slice = &raw_slice[leading_skip..];
+    let raw_end = effective_start.saturating_add(
+        u64::try_from(aligned_slice.len())
+            .unwrap_or_else(|_| unreachable!("slice length fits in u64")),
     );
     let at_eof = raw_end >= total_bytes;
-    let (content, consumed) = decode_bounded_utf8(raw_slice, at_eof, window.requested_bytes);
-    let end_byte = window.start_byte.saturating_add(
+    let (content, consumed) =
+        decode_bounded_utf8(aligned_slice, at_eof, window.requested_bytes.get());
+    let end_byte = effective_start.saturating_add(
         u64::try_from(consumed).unwrap_or_else(|_| unreachable!("consumed length fits in u64")),
     );
+    assert!(end_byte <= total_bytes);
     let returned_bytes = content.len();
-    let has_more_before = window.start_byte > 0;
+    assert!(returned_bytes <= JOB_LOG_BYTES_MAX);
+    let has_more_before = effective_start > 0;
     let has_more_after = end_byte < total_bytes;
     let truncated = has_more_before || has_more_after || window.clamped;
     let next_offset = has_more_after.then_some(end_byte);
-    let (prev_start_byte, prev_max_bytes) = if has_more_before {
+    let prev_range = if has_more_before {
         let max_u64 = u64::try_from(JOB_LOG_BYTES_MAX)
             .unwrap_or_else(|_| unreachable!("JOB_LOG_BYTES_MAX fits in u64"));
-        let prev_start = window.start_byte.saturating_sub(max_u64);
-        let prev_len = usize::try_from(window.start_byte.saturating_sub(prev_start))
+        let prev_start = effective_start.saturating_sub(max_u64);
+        let prev_len = usize::try_from(effective_start.saturating_sub(prev_start))
             .unwrap_or(JOB_LOG_BYTES_MAX);
-        (Some(prev_start), Some(prev_len))
+        let max_bytes = std::num::NonZeroUsize::new(prev_len)
+            .unwrap_or_else(|| unreachable!("effective_start > 0 guarantees prev_len > 0"));
+        Some(JobLogPrevRange { start_byte: prev_start, max_bytes })
     } else {
-        (None, None)
+        None
     };
-    let paging_hint = format_paging_hint(
-        window.start_byte,
-        end_byte,
-        total_bytes,
-        prev_start_byte,
-        prev_max_bytes,
-        next_offset,
-    );
+    let paging_hint =
+        format_paging_hint(effective_start, end_byte, total_bytes, prev_range, next_offset);
     JobLogPage {
         content,
-        start_byte: window.start_byte,
+        start_byte: effective_start,
         end_byte,
         total_bytes,
         returned_bytes,
@@ -285,8 +360,7 @@ pub fn build_job_log_page(total_bytes: u64, window: JobLogWindow, raw_slice: &[u
         has_more_before,
         has_more_after,
         next_offset,
-        prev_start_byte,
-        prev_max_bytes,
+        prev_range,
         paging_hint,
     }
 }
@@ -295,8 +369,7 @@ fn format_paging_hint(
     start_byte: u64,
     end_byte: u64,
     total_bytes: u64,
-    prev_start_byte: Option<u64>,
-    prev_max_bytes: Option<usize>,
+    prev_range: Option<JobLogPrevRange>,
     next_offset: Option<u64>,
 ) -> String {
     if total_bytes == 0 {
@@ -310,10 +383,12 @@ fn format_paging_hint(
         "Showing bytes {start_byte}..{end_byte} of {total_bytes} \
          (capped at {JOB_LOG_BYTES_MAX} bytes per call)."
     ));
-    if let (Some(prev_start), Some(prev_max)) = (prev_start_byte, prev_max_bytes) {
+    if let Some(prev) = prev_range {
         parts.push(format!(
-            "To read earlier bytes, call job_log with start_byte={prev_start} \
-             and max_bytes={prev_max}."
+            "To read earlier bytes, call job_log with start_byte={} \
+             and max_bytes={}.",
+            prev.start_byte,
+            prev.max_bytes.get()
         ));
     }
     if let Some(next) = next_offset {
@@ -342,12 +417,10 @@ async fn resolve_project_filter(
 pub async fn list_projects(
     pool: &database::Pool,
     include_disabled: bool,
-    after: Option<i64>,
-    limit: std::num::NonZeroU16,
+    after: Option<database::types::ProjectId>,
+    limit: database::queries::mcp_read::PageLimit,
 ) -> Result<crate::projects::ListProjectsPage, database::Error> {
-    let capped = std::num::NonZeroU16::new(limit.get().min(PAGE_LIMIT_MAX))
-        .unwrap_or_else(|| unreachable!("min of two positive u16 values is positive"));
-    crate::projects::list(pool, include_disabled, after, capped).await
+    crate::projects::list(pool, include_disabled, after.map(|id| *id), limit.get()).await
 }
 
 pub async fn list_runs(
@@ -356,10 +429,8 @@ pub async fn list_runs(
     ref_name: Option<database::types::GitRefName>,
     state: Option<database::types::RunState>,
     before_id: Option<database::types::RunId>,
-    limit: std::num::NonZeroU16,
+    limit: database::queries::mcp_read::PageLimit,
 ) -> Result<ListRunsOutcome, database::Error> {
-    let capped = std::num::NonZeroU16::new(limit.get().min(PAGE_LIMIT_MAX))
-        .unwrap_or_else(|| unreachable!("min of two positive u16 values is positive"));
     pool.read(async move |connection| {
         let resolved_project = match &project {
             None => None,
@@ -376,7 +447,7 @@ pub async fn list_runs(
             ref_name.as_ref(),
             state,
             before_id,
-            capped,
+            limit,
         )
         .await?;
         let next_before_id = page.more_after().map(|run| run.id);
@@ -490,15 +561,32 @@ pub async fn job_log(
         };
         let total_bytes =
             database::queries::mcp_read::get_job_log_total_bytes(connection, identity.id).await?;
-        let window = plan_job_log_window(total_bytes, request);
+        let mut window = plan_job_log_window(total_bytes, request);
         let chunks = if window.start_byte < window.end_byte {
-            database::queries::mcp_read::read_job_log_chunks_for_range(
-                connection,
-                identity.id,
-                window.start_byte,
-                window.end_byte,
-            )
-            .await?
+            if window.tail {
+                let tail_chunks = database::queries::mcp_read::read_job_log_chunks_for_tail(
+                    connection,
+                    identity.id,
+                    window.start_byte,
+                )
+                .await?;
+                if let Some(first) = tail_chunks.first() {
+                    let first_offset = u64::try_from(*first.byte_offset)
+                        .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u64"));
+                    if first_offset > window.start_byte {
+                        window.start_byte = first_offset;
+                    }
+                }
+                tail_chunks
+            } else {
+                database::queries::mcp_read::read_job_log_chunks_for_range(
+                    connection,
+                    identity.id,
+                    window.start_byte,
+                    window.end_byte,
+                )
+                .await?
+            }
         } else {
             Vec::new()
         };
@@ -511,22 +599,14 @@ pub async fn job_log(
 
 pub async fn list_workers(
     pool: &database::Pool,
-    online_only: bool,
-    include_revoked: bool,
+    visibility: database::queries::mcp_read::WorkerVisibility,
     after_id: Option<database::types::WorkerId>,
-    limit: std::num::NonZeroU16,
+    limit: database::queries::mcp_read::PageLimit,
 ) -> Result<ListWorkersPage, database::Error> {
-    let capped = std::num::NonZeroU16::new(limit.get().min(PAGE_LIMIT_MAX))
-        .unwrap_or_else(|| unreachable!("min of two positive u16 values is positive"));
     pool.read(async move |connection| {
-        let page = database::queries::mcp_read::list_workers_page(
-            connection,
-            online_only,
-            include_revoked,
-            after_id,
-            capped,
-        )
-        .await?;
+        let page =
+            database::queries::mcp_read::list_workers_page(connection, visibility, after_id, limit)
+                .await?;
         let next_after_id = page.more_after().map(|worker| worker.id);
         let worker_rows = page.into_rows();
         let worker_ids: Vec<database::types::WorkerId> =
@@ -553,14 +633,14 @@ pub async fn list_workers(
             Vec<WorkerActiveJob>,
         > = std::collections::BTreeMap::new();
         for job in active_jobs {
-            if let (Some(worker_id), Some(&run_public_id)) =
-                (job.worker_id, run_public_ids.get(&job.run_id))
-            {
-                jobs_by_worker
-                    .entry(worker_id)
-                    .or_default()
-                    .push(WorkerActiveJob { job, run_public_id });
-            }
+            let Some(&run_public_id) = run_public_ids.get(&job.run_id) else {
+                unreachable!("jobs.run_id references an existing run");
+            };
+            let worker_id = job.worker_id;
+            jobs_by_worker
+                .entry(worker_id)
+                .or_default()
+                .push(WorkerActiveJob { job, run_public_id });
         }
         let workers = worker_rows
             .into_iter()
@@ -578,10 +658,8 @@ pub async fn list_crashes(
     pool: &database::Pool,
     project: Option<ProjectFilter>,
     before_id: Option<database::types::JobArtifactId>,
-    limit: std::num::NonZeroU16,
+    limit: database::queries::mcp_read::PageLimit,
 ) -> Result<ListCrashesOutcome, database::Error> {
-    let capped = std::num::NonZeroU16::new(limit.get().min(PAGE_LIMIT_MAX))
-        .unwrap_or_else(|| unreachable!("min of two positive u16 values is positive"));
     pool.read(async move |connection| {
         let project_id = match &project {
             None => None,
@@ -593,7 +671,7 @@ pub async fn list_crashes(
             },
         };
         let (crashes, next_before_id) = database::queries::mcp_read::list_unacknowledged_crashes(
-            connection, project_id, before_id, capped,
+            connection, project_id, before_id, limit,
         )
         .await?;
         Ok(ListCrashesOutcome::Listed { crashes, next_before_id })
@@ -606,9 +684,10 @@ mod tests {
     #[test]
     fn fifty_megabyte_log_caps_at_64_kib_and_explains_how_to_page() {
         let fifty_mb: u64 = 50 * 1024 * 1024;
+        let fifty_mb_nz = std::num::NonZeroUsize::new(50 * 1024 * 1024).unwrap();
         let tail_window = crate::mcp::plan_job_log_window(
             fifty_mb,
-            crate::mcp::JobLogRequest::Tail { max_bytes: 50 * 1024 * 1024 },
+            crate::mcp::JobLogRequest::Tail { max_bytes: fifty_mb_nz },
         );
         assert!(tail_window.clamped);
         assert_eq!(tail_window.end_byte, fifty_mb);
@@ -625,15 +704,18 @@ mod tests {
         assert!(!tail_page.has_more_after);
         assert_eq!(tail_page.next_offset, None);
         assert_eq!(
-            tail_page.prev_start_byte,
-            Some(fifty_mb - 2 * u64::try_from(crate::mcp::JOB_LOG_BYTES_MAX).unwrap())
+            tail_page.prev_range,
+            Some(crate::mcp::JobLogPrevRange {
+                start_byte: fifty_mb - 2 * u64::try_from(crate::mcp::JOB_LOG_BYTES_MAX).unwrap(),
+                max_bytes: crate::mcp::JOB_LOG_BYTES_DEFAULT,
+            })
         );
         assert!(tail_page.paging_hint.contains("start_byte="), "{}", tail_page.paging_hint);
         assert!(tail_page.paging_hint.contains("65536"), "{}", tail_page.paging_hint);
 
         let range_window = crate::mcp::plan_job_log_window(
             fifty_mb,
-            crate::mcp::JobLogRequest::Range { start_byte: 0, max_bytes: 50 * 1024 * 1024 },
+            crate::mcp::JobLogRequest::Range { start_byte: 0, max_bytes: fifty_mb_nz },
         );
         assert!(range_window.clamped);
         assert_eq!(range_window.start_byte, 0);
@@ -660,7 +742,7 @@ mod tests {
             total,
             crate::mcp::JobLogRequest::Range {
                 start_byte: 0,
-                max_bytes: crate::mcp::JOB_LOG_BYTES_MAX,
+                max_bytes: crate::mcp::JOB_LOG_BYTES_DEFAULT,
             },
         );
         let first_slice = &data[..crate::mcp::JOB_LOG_BYTES_MAX];
@@ -674,12 +756,62 @@ mod tests {
             total,
             crate::mcp::JobLogRequest::Range {
                 start_byte: first_page.next_offset.unwrap(),
-                max_bytes: crate::mcp::JOB_LOG_BYTES_MAX,
+                max_bytes: crate::mcp::JOB_LOG_BYTES_DEFAULT,
             },
         );
         let second_page =
             crate::mcp::build_job_log_page(total, second_window, &data[second_start..]);
         assert_eq!(second_page.content, "é");
         assert!(!second_page.has_more_after);
+    }
+
+    #[test]
+    fn tail_mode_landing_mid_utf8_skips_continuation_and_keeps_true_eof() {
+        let mut data = vec![b'a'; 10];
+        data.extend_from_slice("é".as_bytes());
+        data.extend(std::iter::repeat_n(b'z', crate::mcp::JOB_LOG_BYTES_MAX - 1));
+        let total = u64::try_from(data.len()).unwrap();
+        let tail_window = crate::mcp::plan_job_log_window(
+            total,
+            crate::mcp::JobLogRequest::Tail { max_bytes: crate::mcp::JOB_LOG_BYTES_DEFAULT },
+        );
+        let start = usize::try_from(tail_window.start_byte).unwrap();
+        assert_eq!(data[start], 0xA9, "tail start lands on continuation byte of é");
+        let page = crate::mcp::build_job_log_page(total, tail_window, &data[start..]);
+        assert!(!page.content.contains('\u{FFFD}'));
+        assert!(!page.has_more_after);
+        assert_eq!(page.end_byte, total);
+        assert_eq!(page.start_byte, u64::try_from(start + 1).unwrap());
+        assert_eq!(page.content.len(), crate::mcp::JOB_LOG_BYTES_MAX - 1);
+        let prev = page.prev_range.unwrap();
+        let prev_end = usize::try_from(prev.start_byte).unwrap() + prev.max_bytes.get();
+        assert_eq!(
+            &data[usize::try_from(prev.start_byte).unwrap()..prev_end],
+            b"aaaaaaaaaa\xc3\xa9"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_mixed_with_multibyte_utf8_stays_within_64_kib_and_never_splits_chars() {
+        let mut data = vec![0xFF; 20_000];
+        data.extend(std::iter::repeat_n(b'x', 5_535));
+        data.extend_from_slice("é".as_bytes());
+        data.extend(std::iter::repeat_n(b'y', 40_000));
+        let total = u64::try_from(data.len()).unwrap();
+        let window = crate::mcp::plan_job_log_window(
+            total,
+            crate::mcp::JobLogRequest::Range {
+                start_byte: 0,
+                max_bytes: crate::mcp::JOB_LOG_BYTES_DEFAULT,
+            },
+        );
+        let first_slice = &data[..crate::mcp::JOB_LOG_BYTES_MAX];
+        let first_page = crate::mcp::build_job_log_page(total, window, first_slice);
+        assert!(first_page.returned_bytes <= crate::mcp::JOB_LOG_BYTES_MAX);
+        assert!(first_page.has_more_after);
+        assert_eq!(first_page.end_byte, 25_535);
+        assert_eq!(first_page.returned_bytes, 65_535);
+        let next = usize::try_from(first_page.next_offset.unwrap()).unwrap();
+        assert!(std::str::from_utf8(&data[next..next + 2]).is_ok());
     }
 }

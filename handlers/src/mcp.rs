@@ -93,12 +93,31 @@ fn database_error_response(error: &database::Error) -> axum::response::Response 
     (status, axum::Json(serde_json::json!({ "error": failure.message() }))).into_response()
 }
 
+const LOG_IDENTIFIER_BYTES_MAX: usize = 64;
+
+fn bounded_identifier(text: &str) -> &str {
+    if text.len() <= LOG_IDENTIFIER_BYTES_MAX {
+        return text;
+    }
+    let end = text.floor_char_boundary(LOG_IDENTIFIER_BYTES_MAX);
+    &text[..end]
+}
+
 fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Result<&str, &'static str> {
-    let header =
-        headers.get(axum::http::header::AUTHORIZATION).ok_or("missing authorization header")?;
+    let mut values = headers.get_all(axum::http::header::AUTHORIZATION).iter();
+    let header = values.next().ok_or("missing authorization header")?;
+    if values.next().is_some() {
+        return Err("duplicate authorization header");
+    }
     let text = header.to_str().map_err(|_| "invalid authorization header")?;
-    let token = text.strip_prefix("Bearer ").ok_or("expected Bearer authorization")?;
-    if token.is_empty() || token.len() > database::types::mcp::MCP_TOKEN_TEXT_BYTES_MAX {
+    let (scheme, token) = text.split_once(' ').ok_or("expected Bearer authorization")?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Err("expected Bearer authorization");
+    }
+    if token.is_empty()
+        || token.len() > database::types::mcp::MCP_TOKEN_TEXT_BYTES_MAX
+        || token.bytes().any(|byte| byte.is_ascii_whitespace())
+    {
         return Err("invalid bearer token");
     }
     Ok(token)
@@ -107,7 +126,7 @@ fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Result<&str, &'stati
 async fn authenticate_request(
     state: &McpState,
     headers: &axum::http::HeaderMap,
-) -> Result<database::queries::mcp_tokens::McpTokenRow, axum::response::Response> {
+) -> Result<database::queries::mcp_tokens::AuthenticatedMcpToken, axum::response::Response> {
     let bearer = match extract_bearer_token(headers) {
         Ok(token) => token,
         Err(reason) => return Err(unauthorized_response(reason)),
@@ -119,6 +138,33 @@ async fn authenticate_request(
         },
         Err(error) => Err(database_error_response(&error)),
     }
+}
+
+fn check_rate_limit(
+    state: &McpState,
+    token: &database::queries::mcp_tokens::AuthenticatedMcpToken,
+) -> Result<(), axum::response::Response> {
+    if let Err(retry_after) = state.rate_limiter.check(token.id) {
+        let retry_seconds =
+            retry_after.as_secs().saturating_add(u64::from(retry_after.subsec_nanos() > 0)).max(1);
+        tracing::warn!(
+            token_name = %token.name,
+            token_scope = %token.scope,
+            retry_after_seconds = retry_seconds,
+            outcome = "rate_limited",
+            "mcp call"
+        );
+        return Err((
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            [(axum::http::header::RETRY_AFTER, retry_seconds.to_string())],
+            axum::Json(serde_json::json!({
+                "error": "rate limit exceeded",
+                "retry_after_seconds": retry_seconds,
+            })),
+        )
+            .into_response());
+    }
+    Ok(())
 }
 
 fn accepts_json(headers: &axum::http::HeaderMap) -> bool {
@@ -150,7 +196,7 @@ fn has_json_content_type(headers: &axum::http::HeaderMap) -> bool {
 fn jsonrpc_ok(
     id: &serde_json::Value,
     result: &serde_json::Value,
-    protocol_version: Option<&str>,
+    protocol_version: Option<&'static str>,
 ) -> axum::response::Response {
     let body = serde_json::json!({
         "jsonrpc": "2.0",
@@ -158,9 +204,8 @@ fn jsonrpc_ok(
         "result": result,
     });
     let mut response = (axum::http::StatusCode::OK, axum::Json(body)).into_response();
-    if let Some(version) = protocol_version
-        && let Ok(value) = axum::http::HeaderValue::from_str(version)
-    {
+    if let Some(version) = protocol_version {
+        let value = axum::http::HeaderValue::from_static(version);
         drop(response.headers_mut().insert("mcp-protocol-version", value));
     }
     response
@@ -243,6 +288,9 @@ async fn handle_unsupported_method(
         Ok(token) => token,
         Err(response) => return response,
     };
+    if let Err(response) = check_rate_limit(&state, &token) {
+        return response;
+    }
     tracing::info!(
         token_name = %token.name,
         token_scope = %token.scope,
@@ -266,24 +314,8 @@ async fn handle_post(
         Ok(token) => token,
         Err(response) => return response,
     };
-    if let Err(retry_after) = state.rate_limiter.check(token.id) {
-        let retry_seconds = retry_after.as_secs().max(1);
-        tracing::warn!(
-            token_name = %token.name,
-            token_scope = %token.scope,
-            retry_after_seconds = retry_seconds,
-            outcome = "rate_limited",
-            "mcp call"
-        );
-        return (
-            axum::http::StatusCode::TOO_MANY_REQUESTS,
-            [(axum::http::header::RETRY_AFTER, retry_seconds.to_string())],
-            axum::Json(serde_json::json!({
-                "error": "rate limit exceeded",
-                "retry_after_seconds": retry_seconds,
-            })),
-        )
-            .into_response();
+    if let Err(response) = check_rate_limit(&state, &token) {
+        return response;
     }
     if !accepts_json(&headers) {
         return (
@@ -344,7 +376,7 @@ async fn handle_post(
             tracing::info!(
                 token_name = %token.name,
                 token_scope = %token.scope,
-                method = %method,
+                method = %bounded_identifier(method),
                 outcome = "notification_accepted",
                 "mcp call"
             );
@@ -361,6 +393,17 @@ async fn handle_post(
         },
     };
     let params = object.get("params");
+    if let Some(value) = params
+        && !value.is_object()
+        && !value.is_null()
+    {
+        return jsonrpc_error(
+            axum::http::StatusCode::OK,
+            id,
+            JSONRPC_INVALID_PARAMS,
+            "params must be a JSON object",
+        );
+    }
 
     match method {
         "initialize" => {
@@ -428,10 +471,11 @@ async fn handle_post(
         },
         "tools/call" => handle_tool_call(&state, &token, id, params).await,
         other => {
+            let safe_method = bounded_identifier(other);
             tracing::info!(
                 token_name = %token.name,
                 token_scope = %token.scope,
-                method = %other,
+                method = %safe_method,
                 outcome = "method_not_found",
                 "mcp call"
             );
@@ -439,7 +483,7 @@ async fn handle_post(
                 axum::http::StatusCode::OK,
                 id,
                 JSONRPC_METHOD_NOT_FOUND,
-                format!("method not found: {other}"),
+                format!("method not found: {safe_method}"),
             )
         },
     }
@@ -447,7 +491,7 @@ async fn handle_post(
 
 async fn handle_tool_call(
     state: &McpState,
-    token: &database::queries::mcp_tokens::McpTokenRow,
+    token: &database::queries::mcp_tokens::AuthenticatedMcpToken,
     id: &serde_json::Value,
     params: Option<&serde_json::Value>,
 ) -> axum::response::Response {
@@ -484,11 +528,12 @@ async fn handle_tool_call(
         );
     }
     let Some(spec) = crate::mcp::tools::find_tool(tool_name) else {
+        let safe_tool = bounded_identifier(tool_name);
         tracing::info!(
             token_name = %token.name,
             token_scope = %token.scope,
             method = "tools/call",
-            tool = %tool_name,
+            tool = %safe_tool,
             outcome = "unknown_tool",
             "mcp call"
         );
@@ -496,7 +541,7 @@ async fn handle_tool_call(
             axum::http::StatusCode::OK,
             id,
             JSONRPC_INVALID_PARAMS,
-            format!("unknown tool: {tool_name}"),
+            format!("unknown tool: {safe_tool}"),
         );
     };
     if !token.scope.allows(spec.required_scope) {
