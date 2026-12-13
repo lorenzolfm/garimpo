@@ -1081,7 +1081,9 @@ fn parses_sender_login_and_repo_ids_and_enforces_fail_closed_trust() {
         "{{\"action\":\"opened\",\"number\":7,\
          \"sender\":{{\"login\":\"lorenzolfm\"}},\
          \"pull_request\":{{\"number\":7,\"draft\":false,\
-           \"head\":{{\"sha\":{SAMPLE_SHA:?},\"repo\":{{\"id\":42}}}},\
+           \"user\":{{\"login\":\"lorenzolfm\"}},\
+           \"head\":{{\"sha\":{SAMPLE_SHA:?},\
+             \"repo\":{{\"id\":42,\"owner\":{{\"login\":\"lorenzolfm\"}}}}}},\
            \"base\":{{\"ref\":\"main\"}}}},\
          \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/ci\"}}}}"
     );
@@ -1104,7 +1106,9 @@ fn parses_sender_login_and_repo_ids_and_enforces_fail_closed_trust() {
         "{{\"action\":\"opened\",\"number\":8,\
          \"sender\":{{\"login\":\"lorenzolfm\"}},\
          \"pull_request\":{{\"number\":8,\"draft\":false,\
-           \"head\":{{\"sha\":{SAMPLE_SHA:?},\"repo\":{{\"id\":99}}}},\
+           \"user\":{{\"login\":\"lorenzolfm\"}},\
+           \"head\":{{\"sha\":{SAMPLE_SHA:?},\
+             \"repo\":{{\"id\":99,\"owner\":{{\"login\":\"lorenzolfm\"}}}}}},\
            \"base\":{{\"ref\":\"main\"}}}},\
          \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/ci\"}}}}"
     );
@@ -1125,10 +1129,32 @@ fn parses_sender_login_and_repo_ids_and_enforces_fail_closed_trust() {
         project_config::TrustCheck::Trusted,
     );
 
+    let spoofed_reopen_fork_pr = format!(
+        "{{\"action\":\"reopened\",\"number\":10,\
+         \"sender\":{{\"login\":\"lorenzolfm\"}},\
+         \"pull_request\":{{\"number\":10,\"draft\":false,\
+           \"user\":{{\"login\":\"mallory\"}},\
+           \"head\":{{\"sha\":{SAMPLE_SHA:?},\
+             \"repo\":{{\"id\":99,\"owner\":{{\"login\":\"mallory\"}}}}}},\
+           \"base\":{{\"ref\":\"main\"}}}},\
+         \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/ci\"}}}}"
+    );
+    let project_config::ParsedWebhookEvent::Event(spoofed_event) =
+        project_config::parse_github_webhook("pull_request", spoofed_reopen_fork_pr.as_bytes())
+            .unwrap()
+    else {
+        panic!("expected reopened fork pull_request event");
+    };
+    assert_eq!(
+        project_config::evaluate_webhook_trust(&spoofed_event, &["lorenzolfm"], true),
+        project_config::TrustCheck::UntrustedAuthor { author: "mallory".to_owned() },
+    );
+
     let deleted_fork_pr = format!(
         "{{\"action\":\"opened\",\"number\":9,\
          \"sender\":{{\"login\":\"lorenzolfm\"}},\
          \"pull_request\":{{\"number\":9,\"draft\":false,\
+           \"user\":{{\"login\":\"lorenzolfm\"}},\
            \"head\":{{\"sha\":{SAMPLE_SHA:?},\"repo\":null}},\
            \"base\":{{\"ref\":\"main\"}}}},\
          \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/ci\"}}}}"

@@ -144,6 +144,7 @@ CREATE DOMAIN artifact_relative_path AS non_empty_text
     AND VALUE !~ '/$'
     AND VALUE !~ '//'
     AND VALUE !~ '(^|/)\.\.?(/|$)'
+    AND VALUE !~ '[^/]{256}'
     AND VALUE !~ '[\\\x01-\x1f\x7f-\x9f]'
   );
 
@@ -968,9 +969,9 @@ BEGIN
   IF NEW.target_id IS NULL THEN
     RETURN NULL;
   END IF;
-  SELECT project_id INTO run_project_id FROM runs WHERE id = NEW.run_id;
+  SELECT project_id INTO run_project_id FROM runs WHERE id = NEW.run_id FOR KEY SHARE;
   SELECT project_id, kind INTO target_project_id, target_kind
-    FROM targets WHERE id = NEW.target_id;
+    FROM targets WHERE id = NEW.target_id FOR KEY SHARE;
   IF run_project_id <> target_project_id OR NEW.kind <> target_kind THEN
     RAISE EXCEPTION 'a job target matches its run''s project and job kind'
       USING ERRCODE = 'check_violation', CONSTRAINT = 'jobs_match_run_and_target';
@@ -1005,6 +1006,29 @@ CREATE CONSTRAINT TRIGGER targets_keep_jobs_aligned
   DEFERRABLE INITIALLY IMMEDIATE
   FOR EACH ROW EXECUTE FUNCTION targets_keep_jobs_aligned();
 
+CREATE FUNCTION job_artifacts_immutable() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.id <> OLD.id
+     OR NEW.public_id <> OLD.public_id
+     OR NEW.job_id <> OLD.job_id
+     OR NEW.kind <> OLD.kind
+     OR NEW.relative_path <> OLD.relative_path
+     OR NEW.size_bytes <> OLD.size_bytes
+     OR NEW.sha256 <> OLD.sha256
+     OR NEW.metadata_json <> OLD.metadata_json
+     OR NEW.created_at <> OLD.created_at THEN
+    RAISE EXCEPTION 'job_artifacts metadata is immutable after creation'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'job_artifacts_immutable';
+  END IF;
+  IF OLD.acknowledged_at IS NOT NULL
+     AND NEW.acknowledged_at IS DISTINCT FROM OLD.acknowledged_at THEN
+    RAISE EXCEPTION 'acknowledged_at cannot be cleared or changed once set'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'job_artifacts_immutable';
+  END IF;
+  RETURN NEW;
+END
+$$;
+
 CREATE UNIQUE INDEX pairing_tokens_unconsumed_token
   ON pairing_tokens (token_sha256) WHERE consumed_at IS NULL;
 
@@ -1032,11 +1056,10 @@ CREATE INDEX runs_active_by_project_ref
 
 CREATE INDEX jobs_by_run ON jobs (run_id, id);
 
+CREATE INDEX jobs_by_target ON jobs (target_id) WHERE target_id IS NOT NULL;
+
 CREATE INDEX jobs_queued_by_arch
   ON jobs (required_arch, created_at, id) WHERE state = 'queued';
-
-CREATE UNIQUE INDEX jobs_single_active_lease
-  ON jobs (id) WHERE state IN ('leased', 'running', 'stopping');
 
 CREATE INDEX jobs_active_leases_by_worker
   ON jobs (worker_id, lease_expires_at) WHERE state IN ('leased', 'running', 'stopping');
@@ -1049,12 +1072,19 @@ CREATE UNIQUE INDEX jobs_github_check_run_id_unique
 
 CREATE INDEX job_artifacts_of_a_job ON job_artifacts (job_id, id);
 
+CREATE INDEX job_artifacts_retention_candidates
+  ON job_artifacts (created_at, id)
+  WHERE kind = 'mutation_report' OR (kind = 'crash' AND acknowledged_at IS NOT NULL);
+
 CREATE INDEX job_artifacts_unacknowledged_crashes
   ON job_artifacts (created_at, id)
   WHERE kind = 'crash' AND acknowledged_at IS NULL;
 
 CREATE TRIGGER pairing_tokens_immutable BEFORE UPDATE ON pairing_tokens
   FOR EACH ROW EXECUTE FUNCTION pairing_tokens_immutable();
+
+CREATE TRIGGER job_artifacts_immutable BEFORE UPDATE ON job_artifacts
+  FOR EACH ROW EXECUTE FUNCTION job_artifacts_immutable();
 
 CREATE TRIGGER workers_revoked_is_terminal BEFORE UPDATE ON workers
   FOR EACH ROW EXECUTE FUNCTION workers_revoked_is_terminal();

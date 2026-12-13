@@ -7,6 +7,8 @@ pub const DEFAULT_RUN_AS_GROUP: std::num::NonZeroU32 = crate::spec::nonzero_u32(
 pub const DEFAULT_TTL_SECONDS_AFTER_FINISHED: u32 = 3_600;
 pub const TTL_SECONDS_AFTER_FINISHED_MAX: u32 = 2_147_483_647;
 pub const DEFAULT_TMP_SIZE_LIMIT_MIB: std::num::NonZeroU32 = crate::spec::nonzero_u32(256);
+pub const DEFAULT_EPHEMERAL_STORAGE_MIB: std::num::NonZeroU32 = crate::spec::nonzero_u32(512);
+pub const DEFAULT_TERMINATION_GRACE_PERIOD_SECONDS: u32 = 30;
 
 pub const APP_LABEL: &str = "app";
 pub const APP_JOB_VALUE: &str = "garimpo-job";
@@ -169,7 +171,9 @@ pub fn build_job_manifest(
         ("GARIMPO_TARGET", spec.target_name.clone()),
         ("GARIMPO_KIND", spec.kind.as_str().to_owned()),
         ("GARIMPO_COMMIT_REF", spec.commit_ref.clone()),
+        ("GARIMPO_TIME_BUDGET_SECONDS", spec.deadline_seconds.get().to_string()),
         ("GARIMPO_DATA_DIR", data_mount.to_owned()),
+        ("HOME", "/tmp".to_owned()),
         ("TMPDIR", "/tmp".to_owned()),
     ] {
         let previous = env_map.insert(key.to_owned(), value);
@@ -208,16 +212,19 @@ pub fn build_job_manifest(
             },
         }),
     );
+    let ephemeral_storage = format!("{}Mi", DEFAULT_EPHEMERAL_STORAGE_MIB.get());
     container.insert(
         "resources".to_owned(),
         serde_json::json!({
             "requests": {
                 "cpu": cpu,
                 "memory": memory,
+                "ephemeral-storage": ephemeral_storage,
             },
             "limits": {
                 "cpu": cpu,
                 "memory": memory,
+                "ephemeral-storage": ephemeral_storage,
             },
         }),
     );
@@ -260,6 +267,10 @@ pub fn build_job_manifest(
                 },
                 "spec": {
                     "restartPolicy": "Never",
+                    "terminationGracePeriodSeconds": DEFAULT_TERMINATION_GRACE_PERIOD_SECONDS,
+                    "hostNetwork": false,
+                    "hostPID": false,
+                    "hostIPC": false,
                     "automountServiceAccountToken": false,
                     "enableServiceLinks": false,
                     "nodeSelector": {

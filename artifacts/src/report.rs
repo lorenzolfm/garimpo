@@ -321,6 +321,13 @@ impl PayloadPreview {
             let Ok(shown_len) = usize::try_from(shown_bytes) else {
                 unreachable!("shown_bytes is bounded by PREVIEW_BYTES_HARD_MAX");
             };
+            let max_hex_dump_bytes = shown_len.div_ceil(16).saturating_mul(84).saturating_add(128);
+            if hex_dump.len() > max_hex_dump_bytes {
+                return Err("payload preview hex_dump exceeds maximum length for shown_bytes");
+            }
+            if hex_dump.chars().any(|ch| ch != '\n' && is_unsafe_control_char(ch)) {
+                return Err("payload preview hex_dump contains unsafe control characters");
+            }
             if !is_valid_base64_for_len(&base64, shown_len) {
                 return Err("payload preview base64 does not match shown_bytes");
             }
@@ -669,6 +676,17 @@ fn format_payload_summary(total_bytes: u64, shown_bytes: u64) -> String {
     format!("{total_bytes} bytes (complete)")
 }
 
+fn decode_base64_sextet(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
 fn is_valid_base64_for_len(encoded: &str, byte_len: usize) -> bool {
     let expected_len = byte_len.div_ceil(3).saturating_mul(4);
     if encoded.len() != expected_len {
@@ -677,10 +695,19 @@ fn is_valid_base64_for_len(encoded: &str, byte_len: usize) -> bool {
     let bytes = encoded.as_bytes();
     let expected_padding = (3 - (byte_len % 3)) % 3;
     let payload_end = bytes.len() - expected_padding;
-    bytes[..payload_end]
-        .iter()
-        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'+' || *byte == b'/')
-        && bytes[payload_end..].iter().all(|byte| *byte == b'=')
+    if !bytes[..payload_end].iter().all(|&byte| decode_base64_sextet(byte).is_some())
+        || !bytes[payload_end..].iter().all(|&byte| byte == b'=')
+    {
+        return false;
+    }
+    if expected_padding > 0 {
+        let last_sextet = decode_base64_sextet(bytes[payload_end - 1]).unwrap_or(0xff);
+        let trailing_mask = if expected_padding == 2 { 0x0f } else { 0x03 };
+        if (last_sextet & trailing_mask) != 0 {
+            return false;
+        }
+    }
+    true
 }
 
 fn usize_to_u64(value: usize) -> u64 {

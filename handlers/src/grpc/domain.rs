@@ -6,11 +6,16 @@ pub(crate) struct Runs {
     pub(crate) state: crate::state::AppState,
 }
 
+const TRUSTED_AUTHORS_MAX: usize = 64;
+const LABELS_MAX: usize = 32;
+const LABEL_BYTES_MAX: usize = 64;
+const DEPENDS_ON_MAX: usize = 64;
+const JOB_MAX_ATTEMPTS_LIMIT: i16 = 100;
+
 fn proto_timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
-    prost_types::Timestamp {
-        seconds: at.unix_timestamp(),
-        nanos: i32::try_from(at.nanosecond()).unwrap_or(0),
-    }
+    let nanos = i32::try_from(at.nanosecond())
+        .unwrap_or_else(|_| unreachable!("nanosecond is strictly below 1_000_000_000"));
+    prost_types::Timestamp { seconds: at.unix_timestamp(), nanos }
 }
 
 fn proto_visibility(value: database::types::ProjectVisibility) -> i32 {
@@ -163,7 +168,10 @@ fn proto_run(
         ref_name: row.ref_name.clone().into_string(),
         head_sha: row.head_sha.to_string(),
         base_sha: row.base_sha.map(|sha| sha.to_string()),
-        pr_number: row.pr_number.and_then(|num| u32::try_from(*num).ok()),
+        pr_number: row.pr_number.map(|num| {
+            u32::try_from(*num)
+                .unwrap_or_else(|_| unreachable!("PositiveInteger is positive and fits in u32"))
+        }),
         actor: row.actor.clone().into_string(),
         state: proto_run_state(row.state),
         cancel_reason: row.cancel_reason.map(proto_cancel_reason),
@@ -185,8 +193,10 @@ fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::DomainJob {
         required_labels: row.required_labels.iter().flatten().cloned().collect(),
         spec_json: row.spec_json.to_string(),
         state: proto_job_state(row.state),
-        attempt: u32::try_from(*row.attempt).unwrap_or(0),
-        max_attempts: u32::try_from(*row.max_attempts).unwrap_or(1),
+        attempt: u32::try_from(*row.attempt)
+            .unwrap_or_else(|_| unreachable!("NonNegativeSmallint fits in u32")),
+        max_attempts: u32::try_from(*row.max_attempts)
+            .unwrap_or_else(|_| unreachable!("PositiveSmallint fits in u32")),
         lease_id: *row.lease_id,
         summary_json: row.summary_json.to_string(),
         exit_code: row.exit_code,
@@ -218,6 +228,89 @@ fn proto_artifact(
 fn parse_uuid(field: &'static str, raw: &str) -> Result<database::types::Uuidv7, tonic::Status> {
     raw.parse::<database::types::Uuidv7>()
         .map_err(|error| tonic::Status::invalid_argument(format!("{field}: {error}")))
+}
+
+fn parse_limit(raw: Option<u32>, max: u16) -> Result<std::num::NonZeroU16, tonic::Status> {
+    let value = match raw {
+        None => max,
+        Some(0) => return Err(tonic::Status::invalid_argument("limit must be at least 1")),
+        Some(n) => {
+            let narrowed = u16::try_from(n).map_err(|_| {
+                tonic::Status::invalid_argument(format!("limit must be at most {max}"))
+            })?;
+            if narrowed > max {
+                return Err(tonic::Status::invalid_argument(format!(
+                    "limit must be at most {max}"
+                )));
+            }
+            narrowed
+        },
+    };
+    Ok(std::num::NonZeroU16::new(value)
+        .unwrap_or_else(|| unreachable!("validated limit is positive")))
+}
+
+fn is_valid_label(label: &str) -> bool {
+    if label.is_empty() || label.len() > LABEL_BYTES_MAX {
+        return false;
+    }
+    let bytes = label.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    if !bytes[bytes.len() - 1].is_ascii_lowercase() && !bytes[bytes.len() - 1].is_ascii_digit() {
+        return false;
+    }
+    let mut prev_sep = false;
+    for &byte in bytes {
+        if byte.is_ascii_lowercase() || byte.is_ascii_digit() {
+            prev_sep = false;
+        } else if matches!(byte, b'.' | b'_' | b'-') {
+            if prev_sep {
+                return false;
+            }
+            prev_sep = true;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_labels(field: &'static str, labels: &[String]) -> Result<(), tonic::Status> {
+    if labels.len() > LABELS_MAX {
+        return Err(tonic::Status::invalid_argument(format!(
+            "{field}: at most {LABELS_MAX} labels allowed"
+        )));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for label in labels {
+        if !is_valid_label(label) {
+            return Err(tonic::Status::invalid_argument(format!("{field}: invalid label")));
+        }
+        if !seen.insert(label.as_str()) {
+            return Err(tonic::Status::invalid_argument(format!("{field}: duplicate label")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_trusted_authors(authors: &[String]) -> Result<(), tonic::Status> {
+    if authors.len() > TRUSTED_AUTHORS_MAX {
+        return Err(tonic::Status::invalid_argument(format!(
+            "trusted_authors: at most {TRUSTED_AUTHORS_MAX} entries allowed"
+        )));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for author in authors {
+        author.parse::<database::types::GithubLogin>().map_err(|error| {
+            tonic::Status::invalid_argument(format!("trusted_authors: {error}"))
+        })?;
+        if !seen.insert(author.as_str()) {
+            return Err(tonic::Status::invalid_argument("trusted_authors: duplicate login"));
+        }
+    }
+    Ok(())
 }
 
 #[tonic::async_trait]
@@ -269,19 +362,22 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
                         "trusted_authors_only requires at least one trusted author",
                     ));
                 }
+                validate_trusted_authors(&policy.trusted_authors)?;
                 (true, policy.trusted_authors, policy.allow_forks)
             },
             crate::grpc::whole::public::trust_policy_choice::Policy::AnyAuthor(()) => {
                 (false, Vec::new(), false)
             },
         };
+        validate_labels("default_labels", &req.default_labels)?;
         let config_override_toml = req
             .config_override_toml
-            .map(database::types::ConfigToml::try_from)
-            .transpose()
-            .map_err(|error| {
-                tonic::Status::invalid_argument(format!("config_override_toml: {error}"))
-            })?;
+            .map(|raw| {
+                features::projects::validate_config_toml(&raw).map_err(|error| {
+                    tonic::Status::invalid_argument(format!("config_override_toml: {error}"))
+                })
+            })
+            .transpose()?;
 
         let input = database::queries::projects::UpsertProject {
             slug,
@@ -343,15 +439,19 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
         request: tonic::Request<crate::grpc::whole::public::ListDomainProjectsRequest>,
     ) -> Result<tonic::Response<crate::proto::ListDomainProjectsResponse>, tonic::Status> {
         let req = request.into_inner();
-        let limit = req.limit.map_or(database::queries::projects::LIST_LIMIT_MAX, |value| {
-            u16::try_from(value).unwrap_or(database::queries::projects::LIST_LIMIT_MAX)
-        });
-        let listed =
+        if let Some(after_id) = req.after
+            && after_id <= 0
+        {
+            return Err(tonic::Status::invalid_argument("after must be positive"));
+        }
+        let limit = parse_limit(req.limit, database::queries::projects::LIST_LIMIT_MAX)?;
+        let page =
             features::projects::list(&self.state.database, req.include_disabled, req.after, limit)
                 .await
                 .map_err(|error| crate::grpc::database_status(&error))?;
-        let next_after = listed.last().map(|item| *item.project.id);
-        let projects = listed
+        let next_after = page.next_after;
+        let projects = page
+            .projects
             .iter()
             .map(|item| {
                 let project_public_id = item.project.public_id;
@@ -447,9 +547,9 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
                 .await
                 .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {
-            features::projects::SetTargetEnabledOutcome::Updated(target) => {
+            features::projects::SetTargetEnabledOutcome::Updated { project_public_id, target } => {
                 Ok(tonic::Response::new(crate::proto::SetTargetEnabledResponse {
-                    target: Some(proto_target(target.public_id, &target)),
+                    target: Some(proto_target(project_public_id, &target)),
                 }))
             },
             features::projects::SetTargetEnabledOutcome::NotFound => {
@@ -461,8 +561,8 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
 
 #[tonic::async_trait]
 impl crate::grpc::whole::public::RunsService for Runs {
-    const TRIGGER_RUN_TRANSACTIONS: database::Budget = database::Budget::of(2);
-    const CANCEL_RUN_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const TRIGGER_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const CANCEL_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_RUNS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_ARTIFACTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -517,13 +617,39 @@ impl crate::grpc::whole::public::RunsService for Runs {
             .actor
             .parse::<database::types::GithubActor>()
             .map_err(|error| tonic::Status::invalid_argument(format!("actor: {error}")))?;
+        let is_pr = trigger_event == database::types::RunTriggerEvent::PullRequest;
+        if is_pr != pr_number.is_some() {
+            return Err(tonic::Status::invalid_argument(
+                "pr_number must be set if and only if trigger_event is pull_request",
+            ));
+        }
+        if is_pr && base_sha.is_none() {
+            return Err(tonic::Status::invalid_argument(
+                "base_sha is required when trigger_event is pull_request",
+            ));
+        }
+        if req.jobs.is_empty() {
+            return Err(tonic::Status::invalid_argument("jobs must contain at least one job"));
+        }
+        if req.jobs.len() > usize::from(database::queries::runs::JOBS_PER_RUN_MAX) {
+            return Err(tonic::Status::invalid_argument(format!(
+                "jobs exceeds maximum of {}",
+                database::queries::runs::JOBS_PER_RUN_MAX,
+            )));
+        }
 
+        let mut seen_job_names = std::collections::BTreeSet::new();
         let mut jobs = Vec::with_capacity(req.jobs.len());
         for job in req.jobs {
             let name = job
                 .name
                 .parse::<database::types::JobName>()
                 .map_err(|error| tonic::Status::invalid_argument(format!("jobs.name: {error}")))?;
+            if !seen_job_names.insert(name.clone()) {
+                return Err(tonic::Status::invalid_argument(
+                    "jobs.name: duplicate job name in run",
+                ));
+            }
             let kind = match job.kind.kind {
                 crate::grpc::whole::public::job_kind_choice::Kind::NixEval(()) => {
                     database::types::JobKind::NixEval
@@ -546,6 +672,33 @@ impl crate::grpc::whole::public::RunsService for Runs {
                 .as_deref()
                 .map(|raw| parse_uuid("jobs.target_public_id", raw))
                 .transpose()?;
+            if target_public_id.is_some() && !kind.is_batch() {
+                return Err(tonic::Status::invalid_argument(
+                    "jobs.target_public_id is only allowed for fuzz or mutation jobs",
+                ));
+            }
+            if job.depends_on.len() > DEPENDS_ON_MAX {
+                return Err(tonic::Status::invalid_argument(format!(
+                    "jobs.depends_on exceeds maximum of {DEPENDS_ON_MAX}"
+                )));
+            }
+            let mut seen_deps = std::collections::BTreeSet::new();
+            for dep in &job.depends_on {
+                let parsed_dep = dep.parse::<database::types::JobName>().map_err(|error| {
+                    tonic::Status::invalid_argument(format!("jobs.depends_on: {error}"))
+                })?;
+                if parsed_dep == name {
+                    return Err(tonic::Status::invalid_argument(
+                        "jobs.depends_on must not reference itself",
+                    ));
+                }
+                if !seen_deps.insert(parsed_dep) {
+                    return Err(tonic::Status::invalid_argument(
+                        "jobs.depends_on contains duplicate dependency",
+                    ));
+                }
+            }
+            validate_labels("jobs.required_labels", &job.required_labels)?;
             let required_arch = match job.required_arch.arch {
                 crate::grpc::whole::public::worker_arch_choice::Arch::X8664(()) => {
                     database::types::WorkerArch::X86_64
@@ -564,6 +717,11 @@ impl crate::grpc::whole::public::RunsService for Runs {
             }
             let max_attempts_raw = i16::try_from(job.max_attempts.unwrap_or(1))
                 .map_err(|_| tonic::Status::invalid_argument("max_attempts out of range"))?;
+            if max_attempts_raw > JOB_MAX_ATTEMPTS_LIMIT {
+                return Err(tonic::Status::invalid_argument(format!(
+                    "max_attempts must be at most {JOB_MAX_ATTEMPTS_LIMIT}"
+                )));
+            }
             let max_attempts = database::types::PositiveSmallint::try_from(max_attempts_raw)
                 .map_err(|error| {
                     tonic::Status::invalid_argument(format!("max_attempts: {error}"))
@@ -609,6 +767,15 @@ impl crate::grpc::whole::public::RunsService for Runs {
             features::runs::TriggerRunOutcome::TargetNotFound(target_id) => {
                 Err(tonic::Status::not_found(format!("target {} not found", *target_id)))
             },
+            features::runs::TriggerRunOutcome::TargetDisabled(target_id) => Err(
+                tonic::Status::failed_precondition(format!("target {} is disabled", *target_id)),
+            ),
+            features::runs::TriggerRunOutcome::TargetKindMismatch(target_id) => {
+                Err(tonic::Status::invalid_argument(format!(
+                    "target {} kind does not match job kind",
+                    *target_id,
+                )))
+            },
         }
     }
 
@@ -641,6 +808,12 @@ impl crate::grpc::whole::public::RunsService for Runs {
                     run: Some(proto_run(project_public_id, &run)),
                     jobs: jobs.iter().map(proto_job).collect(),
                 }))
+            },
+            features::runs::CancelRunOutcome::AlreadyTerminal(run) => {
+                Err(tonic::Status::failed_precondition(format!(
+                    "run {} is already terminal ({:?})",
+                    *run.public_id, run.state,
+                )))
             },
             features::runs::CancelRunOutcome::NotFound => {
                 Err(tonic::Status::not_found("run not found"))
@@ -675,9 +848,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
                 database::types::RunState::Cancelled
             },
         });
-        let limit = req.limit.map_or(database::queries::runs::LIST_RUNS_LIMIT_MAX, |value| {
-            u16::try_from(value).unwrap_or(database::queries::runs::LIST_RUNS_LIMIT_MAX)
-        });
+        let limit = parse_limit(req.limit, database::queries::runs::LIST_RUNS_LIMIT_MAX)?;
         let outcome =
             features::runs::list_runs(&self.state.database, project_public_id, state, limit)
                 .await
@@ -785,9 +956,9 @@ impl crate::grpc::whole::public::RunsService for Runs {
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {
-            features::runs::AcknowledgeCrashOutcome::Acknowledged(artifact) => {
+            features::runs::AcknowledgeCrashOutcome::Acknowledged { job_public_id, artifact } => {
                 Ok(tonic::Response::new(crate::proto::AcknowledgeCrashResponse {
-                    artifact: Some(proto_artifact("", &artifact)),
+                    artifact: Some(proto_artifact(&job_public_id.to_string(), &artifact)),
                 }))
             },
             features::runs::AcknowledgeCrashOutcome::NotFound => {

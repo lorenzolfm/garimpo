@@ -9,6 +9,37 @@ pub const JOBS_PER_RUN_MAX: u16 = 256;
 pub const ARTIFACTS_PER_QUERY_MAX: u16 = 500;
 pub const BATCH_TICK_LIMIT: u16 = 64;
 pub const RETENTION_BATCH_MAX: u16 = 500;
+pub const PROTECTED_ARTIFACTS_SCAN_MAX: u16 = 10_000;
+
+const fn nonzero_u16(value: u16) -> std::num::NonZeroU16 {
+    match std::num::NonZeroU16::new(value) {
+        Some(non_zero) => non_zero,
+        None => unreachable!(),
+    }
+}
+
+const ARTIFACTS_PER_QUERY_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(ARTIFACTS_PER_QUERY_MAX);
+const BATCH_TICK_LIMIT_NZ: std::num::NonZeroU16 = nonzero_u16(BATCH_TICK_LIMIT);
+const RETENTION_BATCH_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(RETENTION_BATCH_MAX);
+const PROTECTED_ARTIFACTS_SCAN_MAX_NZ: std::num::NonZeroU16 =
+    nonzero_u16(PROTECTED_ARTIFACTS_SCAN_MAX);
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+pub struct JobGroupRow {
+    pub id: crate::types::JobId,
+    pub target_id: Option<crate::types::TargetId>,
+    pub name: crate::types::JobName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelRunResult {
+    Cancelled { run: Box<RunRow>, jobs: Vec<JobRow> },
+    AlreadyTerminal(Box<RunRow>),
+    NotFound,
+}
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
@@ -210,13 +241,13 @@ pub async fn list_runs(
     connection: &mut crate::ReadConnection<'_>,
     project_id: Option<crate::types::ProjectId>,
     state: Option<crate::types::RunState>,
-    limit: u16,
+    limit: std::num::NonZeroU16,
 ) -> Result<Vec<RunRow>, crate::Error> {
-    let capped = limit.min(LIST_RUNS_LIMIT_MAX);
+    let capped = std::num::NonZeroU16::new(limit.get().min(LIST_RUNS_LIMIT_MAX))
+        .unwrap_or_else(|| unreachable!("min of two positive u16 values is positive"));
     let mut query = crate::schema::runs::table
         .select(RunRow::as_select())
         .order(crate::schema::runs::id.desc())
-        .limit(i64::from(capped))
         .into_boxed();
     if let Some(pid) = project_id {
         query = query.filter(crate::schema::runs::project_id.eq(pid));
@@ -224,7 +255,35 @@ pub async fn list_runs(
     if let Some(filter_state) = state {
         query = query.filter(crate::schema::runs::state.eq(filter_state));
     }
-    query.load_at_most(connection, capped).await
+    query.load_up_to(connection, capped).await
+}
+
+pub async fn get_job_public_id(
+    connection: &mut crate::ReadConnection<'_>,
+    job_id: crate::types::JobId,
+) -> Result<crate::types::Uuidv7, crate::Error> {
+    crate::schema::jobs::table
+        .find(job_id)
+        .select(crate::schema::jobs::public_id)
+        .load_one(connection)
+        .await
+}
+
+pub async fn list_job_groups(
+    connection: &mut crate::ReadConnection<'_>,
+    job_ids: &[crate::types::JobId],
+) -> Result<Vec<JobGroupRow>, crate::Error> {
+    if job_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(job_ids.len() <= usize::from(RETENTION_BATCH_MAX));
+    let count = u16::try_from(job_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by RETENTION_BATCH_MAX"));
+    crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq_any(job_ids))
+        .select(JobGroupRow::as_select())
+        .load_at_most(connection, count)
+        .await
 }
 
 pub async fn list_jobs_for_run(
@@ -243,7 +302,7 @@ pub async fn cancel_run(
     connection: &mut crate::WriteConnection<'_>,
     public_id: crate::types::Uuidv7,
     reason: crate::types::RunCancelReason,
-) -> Result<Option<(RunRow, Vec<JobRow>)>, crate::Error> {
+) -> Result<CancelRunResult, crate::Error> {
     let now = connection.now();
     let existing = crate::schema::runs::table
         .filter(crate::schema::runs::public_id.eq(public_id))
@@ -251,27 +310,47 @@ pub async fn cancel_run(
         .load_at_most_one(connection)
         .await?;
     let Some(run) = existing else {
-        return Ok(None);
+        return Ok(CancelRunResult::NotFound);
     };
-    let next_version =
-        crate::types::PositiveBigint::try_from(*run.version + 1).unwrap_or(run.version);
     let updated_run = match run.state {
         crate::types::RunState::Pending | crate::types::RunState::Running => {
-            diesel::update(crate::schema::runs::table.find(run.id))
-                .set((
-                    crate::schema::runs::state.eq(crate::types::RunState::Cancelled),
-                    crate::schema::runs::cancel_reason.eq(Some(reason)),
-                    crate::schema::runs::version.eq(next_version),
-                    crate::schema::runs::finished_at.eq(Some(now)),
-                    crate::schema::runs::updated_at.eq(now),
-                ))
-                .returning(RunRow::as_returning())
-                .get_one(connection)
-                .await?
+            let next_raw = (*run.version)
+                .checked_add(1)
+                .unwrap_or_else(|| unreachable!("run version will not overflow i64::MAX"));
+            let next_version = crate::types::PositiveBigint::try_from(next_raw)
+                .unwrap_or_else(|_| unreachable!("positive + 1 is positive"));
+            let cancellable = [crate::types::RunState::Pending, crate::types::RunState::Running];
+            diesel::update(
+                crate::schema::runs::table.filter(
+                    crate::schema::runs::id
+                        .eq(run.id)
+                        .and(crate::schema::runs::state.eq_any(cancellable))
+                        .and(crate::schema::runs::version.eq(run.version)),
+                ),
+            )
+            .set((
+                crate::schema::runs::state.eq(crate::types::RunState::Cancelled),
+                crate::schema::runs::cancel_reason.eq(Some(reason)),
+                crate::schema::runs::version.eq(next_version),
+                crate::schema::runs::finished_at.eq(Some(now)),
+                crate::schema::runs::updated_at.eq(now),
+            ))
+            .returning(RunRow::as_returning())
+            .get_one(connection)
+            .await?
         },
-        crate::types::RunState::Succeeded
-        | crate::types::RunState::Failed
-        | crate::types::RunState::Cancelled => run,
+        crate::types::RunState::Cancelled => {
+            let jobs = crate::schema::jobs::table
+                .filter(crate::schema::jobs::run_id.eq(run.id))
+                .order(crate::schema::jobs::id.asc())
+                .select(JobRow::as_select())
+                .load_at_most(connection, JOBS_PER_RUN_MAX)
+                .await?;
+            return Ok(CancelRunResult::Cancelled { run: Box::new(run), jobs });
+        },
+        crate::types::RunState::Succeeded | crate::types::RunState::Failed => {
+            return Ok(CancelRunResult::AlreadyTerminal(Box::new(run)));
+        },
     };
 
     let active_states = [
@@ -304,7 +383,7 @@ pub async fn cancel_run(
         .load_at_most(connection, JOBS_PER_RUN_MAX)
         .await?;
 
-    Ok(Some((updated_run, jobs)))
+    Ok(CancelRunResult::Cancelled { run: Box::new(updated_run), jobs })
 }
 
 pub async fn insert_job_artifact(
@@ -348,7 +427,6 @@ pub async fn list_artifacts_for_run(
         .filter(crate::schema::job_artifacts::job_id.eq_any(job_ids))
         .order(crate::schema::job_artifacts::id.asc())
         .select(JobArtifactRow::as_select())
-        .limit(i64::from(ARTIFACTS_PER_QUERY_MAX))
         .into_boxed();
     if let Some(filter_kind) = kind {
         query = query.filter(crate::schema::job_artifacts::kind.eq(filter_kind));
@@ -356,7 +434,7 @@ pub async fn list_artifacts_for_run(
     if unacknowledged_only {
         query = query.filter(crate::schema::job_artifacts::acknowledged_at.is_null());
     }
-    query.load_at_most(connection, ARTIFACTS_PER_QUERY_MAX).await
+    query.load_up_to(connection, ARTIFACTS_PER_QUERY_MAX_NZ).await
 }
 
 pub async fn acknowledge_crash(
@@ -364,7 +442,22 @@ pub async fn acknowledge_crash(
     public_id: crate::types::Uuidv7,
 ) -> Result<Option<JobArtifactRow>, crate::Error> {
     let now = connection.now();
-    let existing = crate::schema::job_artifacts::table
+    let updated = diesel::update(
+        crate::schema::job_artifacts::table.filter(
+            crate::schema::job_artifacts::public_id
+                .eq(public_id)
+                .and(crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::Crash))
+                .and(crate::schema::job_artifacts::acknowledged_at.is_null()),
+        ),
+    )
+    .set(crate::schema::job_artifacts::acknowledged_at.eq(Some(now)))
+    .returning(JobArtifactRow::as_returning())
+    .get_at_most_one(connection)
+    .await?;
+    if let Some(row) = updated {
+        return Ok(Some(row));
+    }
+    crate::schema::job_artifacts::table
         .filter(
             crate::schema::job_artifacts::public_id
                 .eq(public_id)
@@ -372,19 +465,7 @@ pub async fn acknowledge_crash(
         )
         .select(JobArtifactRow::as_select())
         .load_at_most_one(connection)
-        .await?;
-    let Some(artifact) = existing else {
-        return Ok(None);
-    };
-    if artifact.acknowledged_at.is_some() {
-        return Ok(Some(artifact));
-    }
-    let updated = diesel::update(crate::schema::job_artifacts::table.find(artifact.id))
-        .set(crate::schema::job_artifacts::acknowledged_at.eq(Some(now)))
-        .returning(JobArtifactRow::as_returning())
-        .get_one(connection)
-        .await?;
-    Ok(Some(updated))
+        .await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -397,6 +478,9 @@ pub async fn tick_expired_batch_jobs(
     connection: &mut crate::WriteConnection<'_>,
     grace_period: std::time::Duration,
 ) -> Result<BatchTickSummary, crate::Error> {
+    assert!(!grace_period.is_zero(), "grace_period must be positive");
+    let grace = time::Duration::try_from(grace_period)
+        .unwrap_or_else(|_| unreachable!("bounded grace_period fits in time::Duration"));
     let now = connection.now();
     let batch_kinds = [crate::types::JobKind::Fuzz, crate::types::JobKind::Mutation];
     let active_states = [crate::types::JobState::Running, crate::types::JobState::Stopping];
@@ -409,20 +493,21 @@ pub async fn tick_expired_batch_jobs(
                 .and(crate::schema::jobs::lease_expires_at.le(now)),
         )
         .order(crate::schema::jobs::lease_expires_at.asc())
-        .limit(i64::from(BATCH_TICK_LIMIT))
         .select(JobRow::as_select())
-        .load_at_most(connection, BATCH_TICK_LIMIT)
+        .load_up_to(connection, BATCH_TICK_LIMIT_NZ)
         .await?;
 
     let mut moved_to_stopping = 0_usize;
     let mut preempted = 0_usize;
-    let grace =
-        time::Duration::try_from(grace_period).unwrap_or_else(|_| time::Duration::seconds(30));
+    let mut preempted_run_ids = std::collections::BTreeSet::new();
 
     for job in expired {
         match job.state {
             crate::types::JobState::Running => {
-                let next_expiry = now.get().checked_add(grace).unwrap_or_else(|| now.get());
+                let next_expiry = now
+                    .get()
+                    .checked_add(grace)
+                    .unwrap_or_else(|| unreachable!("transaction timestamp + grace fits"));
                 let updated = diesel::update(
                     crate::schema::jobs::table.filter(
                         crate::schema::jobs::id
@@ -458,6 +543,9 @@ pub async fn tick_expired_batch_jobs(
                 ))
                 .execute_at_most(connection, 1)
                 .await?;
+                if updated > 0 {
+                    preempted_run_ids.insert(job.run_id);
+                }
                 preempted = preempted.saturating_add(updated);
             },
             crate::types::JobState::Queued
@@ -473,6 +561,60 @@ pub async fn tick_expired_batch_jobs(
         }
     }
 
+    let non_terminal_states = [
+        crate::types::JobState::Queued,
+        crate::types::JobState::Leased,
+        crate::types::JobState::Running,
+        crate::types::JobState::Stopping,
+    ];
+    for run_id in preempted_run_ids {
+        let remaining: Option<crate::types::JobId> = crate::schema::jobs::table
+            .filter(
+                crate::schema::jobs::run_id
+                    .eq(run_id)
+                    .and(crate::schema::jobs::state.eq_any(non_terminal_states)),
+            )
+            .select(crate::schema::jobs::id)
+            .load_up_to(connection, nonzero_u16(1))
+            .await?
+            .into_iter()
+            .next();
+        if remaining.is_some() {
+            continue;
+        }
+        let Some(run) = crate::schema::runs::table
+            .find(run_id)
+            .select(RunRow::as_select())
+            .load_at_most_one(connection)
+            .await?
+        else {
+            continue;
+        };
+        if run.state == crate::types::RunState::Running {
+            let next_raw = (*run.version)
+                .checked_add(1)
+                .unwrap_or_else(|| unreachable!("run version will not overflow i64::MAX"));
+            let next_version = crate::types::PositiveBigint::try_from(next_raw)
+                .unwrap_or_else(|_| unreachable!("positive + 1 is positive"));
+            diesel::update(
+                crate::schema::runs::table.filter(
+                    crate::schema::runs::id
+                        .eq(run.id)
+                        .and(crate::schema::runs::state.eq(crate::types::RunState::Running))
+                        .and(crate::schema::runs::version.eq(run.version)),
+                ),
+            )
+            .set((
+                crate::schema::runs::state.eq(crate::types::RunState::Failed),
+                crate::schema::runs::version.eq(next_version),
+                crate::schema::runs::finished_at.eq(Some(now)),
+                crate::schema::runs::updated_at.eq(now),
+            ))
+            .execute_at_most(connection, 1)
+            .await?;
+        }
+    }
+
     Ok(BatchTickSummary { moved_to_stopping, preempted })
 }
 
@@ -480,10 +622,36 @@ pub async fn list_retention_artifacts(
     connection: &mut crate::WriteConnection<'_>,
 ) -> Result<Vec<JobArtifactRow>, crate::Error> {
     crate::schema::job_artifacts::table
-        .order(crate::schema::job_artifacts::created_at.asc())
-        .limit(i64::from(RETENTION_BATCH_MAX))
+        .filter(
+            crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::MutationReport).or(
+                crate::schema::job_artifacts::kind
+                    .eq(crate::types::ArtifactKind::Crash)
+                    .and(crate::schema::job_artifacts::acknowledged_at.is_not_null()),
+            ),
+        )
+        .order((
+            crate::schema::job_artifacts::created_at.asc(),
+            crate::schema::job_artifacts::id.asc(),
+        ))
         .select(JobArtifactRow::as_select())
-        .load_at_most(connection, RETENTION_BATCH_MAX)
+        .load_up_to(connection, RETENTION_BATCH_MAX_NZ)
+        .await
+}
+
+pub async fn list_protected_artifact_sizes(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<crate::types::NonNegativeBigint>, crate::Error> {
+    crate::schema::job_artifacts::table
+        .filter(
+            crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::CorpusSummary).or(
+                crate::schema::job_artifacts::kind
+                    .eq(crate::types::ArtifactKind::Crash)
+                    .and(crate::schema::job_artifacts::acknowledged_at.is_null()),
+            ),
+        )
+        .order(crate::schema::job_artifacts::id.asc())
+        .select(crate::schema::job_artifacts::size_bytes)
+        .load_up_to(connection, PROTECTED_ARTIFACTS_SCAN_MAX_NZ)
         .await
 }
 
@@ -494,10 +662,10 @@ pub async fn delete_artifacts_by_ids(
     if ids.is_empty() {
         return Ok(0);
     }
-    let max_delete = ids.len().min(usize::from(RETENTION_BATCH_MAX));
+    assert!(ids.len() <= usize::from(RETENTION_BATCH_MAX));
     diesel::delete(
         crate::schema::job_artifacts::table.filter(crate::schema::job_artifacts::id.eq_any(ids)),
     )
-    .execute_at_most(connection, max_delete)
+    .execute_at_most(connection, ids.len())
     .await
 }

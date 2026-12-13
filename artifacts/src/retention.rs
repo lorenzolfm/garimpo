@@ -1,11 +1,13 @@
 pub const DEFAULT_LOG_RETENTION_DAYS: u64 = 30;
 pub const DEFAULT_REPORT_RETENTION_DAYS: u64 = 90;
 pub const DEFAULT_REPORT_MIN_KEEP_PER_GROUP: u32 = 20;
+pub const RETENTION_ARTIFACTS_MAX: usize = 100_000;
 
 const SECONDS_PER_DAY: u64 = 86_400;
 
 const _: () = assert!(DEFAULT_LOG_RETENTION_DAYS > 0);
 const _: () = assert!(DEFAULT_REPORT_RETENTION_DAYS >= DEFAULT_LOG_RETENTION_DAYS);
+const _: () = assert!(RETENTION_ARTIFACTS_MAX > 0);
 const _: () = assert!(u32::BITS <= usize::BITS);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -83,6 +85,7 @@ pub fn plan_pruning(
     now: time::OffsetDateTime,
     policy: RetentionPolicy,
 ) -> RetentionPlan {
+    assert!(artifacts.len() <= RETENTION_ARTIFACTS_MAX);
     let mut seen_paths = std::collections::BTreeSet::new();
     let mut total_bytes: u128 = 0;
     for record in artifacts {

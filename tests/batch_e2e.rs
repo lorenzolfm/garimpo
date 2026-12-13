@@ -68,7 +68,7 @@ async fn server_syncs_elo_config_triggers_fuzz_run_records_artifacts_and_preserv
         }],
     };
     let created =
-        database::within(database::Budget::of(2), features::runs::trigger_run(&pool, trigger_req))
+        database::within(database::Budget::of(1), features::runs::trigger_run(&pool, trigger_req))
             .await
             .unwrap();
     let features::runs::TriggerRunOutcome::Created { run, jobs, .. } = created else {
@@ -130,7 +130,24 @@ async fn server_syncs_elo_config_triggers_fuzz_run_records_artifacts_and_preserv
     )
     .await
     .unwrap();
-    assert!(matches!(acked, features::runs::AcknowledgeCrashOutcome::Acknowledged(_)));
+    let features::runs::AcknowledgeCrashOutcome::Acknowledged { job_public_id, .. } = acked else {
+        panic!("expected Acknowledged outcome, got {acked:?}");
+    };
+    assert_eq!(job_public_id, job.public_id);
+
+    let toggled = database::within(
+        database::Budget::of(1),
+        features::projects::set_target_enabled(&pool, fuzz_target.public_id, false),
+    )
+    .await
+    .unwrap();
+    let features::projects::SetTargetEnabledOutcome::Updated { project_public_id, target } =
+        toggled
+    else {
+        panic!("expected Updated target outcome, got {toggled:?}");
+    };
+    assert_eq!(project_public_id, synced_project.public_id);
+    assert!(!target.enabled);
 
     let tick =
         database::within(database::Budget::of(1), features::batch::tick_batch_scheduler(&pool))

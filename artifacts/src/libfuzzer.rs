@@ -3,12 +3,20 @@ pub const CRASH_HASH_MAX_HEX_LEN: usize = crate::layout::SHA256_HEX_LEN;
 pub const ERROR_LINES_MAX: usize = 128;
 pub const ARTIFACT_PATHS_MAX: usize = 256;
 pub const STAT_LINE_TOKENS_MAX: usize = 64;
+pub const LOG_LINES_MAX: usize = 100_000;
+pub const ERROR_LINE_BYTES_MAX: usize = 4_096;
+pub const ARTIFACT_PATH_BYTES_MAX: usize = 4_096;
+
+const ASCII_U64_DIGITS_MAX: usize = 20;
 
 const _: () = assert!(CRASH_HASH_MIN_HEX_LEN <= CRASH_HASH_MAX_HEX_LEN);
 const _: () = assert!(CRASH_HASH_MAX_HEX_LEN == crate::layout::SHA256_HEX_LEN);
 const _: () = assert!(ERROR_LINES_MAX > 0);
 const _: () = assert!(ARTIFACT_PATHS_MAX > 0);
 const _: () = assert!(STAT_LINE_TOKENS_MAX >= 16);
+const _: () = assert!(LOG_LINES_MAX > 0);
+const _: () = assert!(ERROR_LINE_BYTES_MAX > 0);
+const _: () = assert!(ARTIFACT_PATH_BYTES_MAX > 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -381,7 +389,10 @@ fn parse_stat_line_with_event(line: &str) -> Option<(LibFuzzerStats, bool)> {
 }
 
 fn parse_ascii_u64(value: &str) -> Option<u64> {
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+    if value.is_empty()
+        || value.len() > ASCII_U64_DIGITS_MAX
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+    {
         return None;
     }
     value.parse::<u64>().ok()
@@ -440,6 +451,17 @@ fn floor_div_u64(dividend: u64, divisor: u64) -> u64 {
     dividend / divisor
 }
 
+fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
 #[must_use]
 pub fn parse_log(log: &str) -> LibFuzzerReport {
     let mut lines = log.lines().peekable();
@@ -452,8 +474,12 @@ pub fn parse_log(log: &str) -> LibFuzzerReport {
     let mut summary_line: Option<(CrashKind, String)> = None;
     let mut error_lines = Vec::new();
     let mut artifact_paths = Vec::new();
+    let mut scanned_lines = 0_usize;
 
-    while let Some(raw_line) = lines.next() {
+    while scanned_lines < LOG_LINES_MAX
+        && let Some(raw_line) = lines.next()
+    {
+        scanned_lines = scanned_lines.saturating_add(1);
         let trimmed = raw_line.trim();
         if let Some((parsed, is_done)) = parse_stat_line_with_event(trimmed) {
             stats = Some(parsed);
@@ -463,7 +489,7 @@ pub fn parse_log(log: &str) -> LibFuzzerReport {
         }
 
         if let Some((_, path)) = trimmed.split_once("Test unit written to ") {
-            let candidate = path.trim();
+            let candidate = truncate_utf8(path.trim(), ARTIFACT_PATH_BYTES_MAX);
             if !candidate.is_empty() {
                 if let Some(inferred) = infer_kind_from_artifact_path(candidate) {
                     update_crash_kind(&mut inferred_artifact_kind, inferred);
@@ -475,26 +501,33 @@ pub fn parse_log(log: &str) -> LibFuzzerReport {
         }
 
         if let Some((kind, role)) = classify_error_line(trimmed) {
+            let bounded_line = truncate_utf8(trimmed, ERROR_LINE_BYTES_MAX);
             update_crash_kind(&mut crash_kind, kind);
-            push_bounded(&mut error_lines, trimmed.to_owned(), ERROR_LINES_MAX);
+            push_bounded(&mut error_lines, bounded_line.to_owned(), ERROR_LINES_MAX);
 
             match role {
                 ErrorLineRole::Panic => {
-                    let mut combined = trimmed.to_owned();
+                    let mut combined = bounded_line.to_owned();
                     if trimmed.ends_with(':')
+                        && scanned_lines < LOG_LINES_MAX
                         && let Some(&next_line) = lines.peek()
                     {
                         let next_trimmed = next_line.trim();
                         if is_panic_message_continuation(next_trimmed) {
                             let consumed = lines.next();
                             assert!(consumed.is_some());
+                            scanned_lines = scanned_lines.saturating_add(1);
+                            let bounded_next = truncate_utf8(next_trimmed, ERROR_LINE_BYTES_MAX);
                             push_bounded(
                                 &mut error_lines,
-                                next_trimmed.to_owned(),
+                                bounded_next.to_owned(),
                                 ERROR_LINES_MAX,
                             );
-                            combined.push(' ');
-                            combined.push_str(next_trimmed);
+                            if combined.len() < ERROR_LINE_BYTES_MAX {
+                                combined.push(' ');
+                                let remaining = ERROR_LINE_BYTES_MAX.saturating_sub(combined.len());
+                                combined.push_str(truncate_utf8(bounded_next, remaining));
+                            }
                         }
                     }
                     if panic_summary.is_none() {
@@ -502,10 +535,10 @@ pub fn parse_log(log: &str) -> LibFuzzerReport {
                     }
                 },
                 ErrorLineRole::ErrorHeader => {
-                    update_prioritized_line(&mut primary_error, kind, trimmed);
+                    update_prioritized_line(&mut primary_error, kind, bounded_line);
                 },
                 ErrorLineRole::Summary => {
-                    update_prioritized_line(&mut summary_line, kind, trimmed);
+                    update_prioritized_line(&mut summary_line, kind, bounded_line);
                 },
                 ErrorLineRole::Detail => {},
             }

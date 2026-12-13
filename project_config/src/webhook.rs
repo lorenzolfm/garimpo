@@ -6,6 +6,7 @@ pub const WEBHOOK_EVENT_NAME_MAX_LEN: usize = 64;
 pub const WEBHOOK_DELIVERY_ID_MAX_LEN: usize = 128;
 pub const GITHUB_SENDER_LOGIN_MAX_LEN: usize = 44;
 pub const DELIVERY_DEDUP_CAPACITY_MAX: usize = 65_536;
+pub const TRUSTED_SENDERS_MAX: usize = 64;
 
 const GITHUB_LOGIN_BASE_MAX_LEN: usize = 39;
 const GITHUB_BOT_SUFFIX: &str = "[bot]";
@@ -36,6 +37,7 @@ const _: () = assert!(SIGNATURE_PREFIX.len() == 7);
 pub enum SignatureCheck {
     Valid,
     EmptySecret,
+    PayloadTooLarge { bytes: usize, max: usize },
     MalformedHeader,
     InvalidSignature,
 }
@@ -45,6 +47,9 @@ impl std::fmt::Display for SignatureCheck {
         match self {
             Self::Valid => formatter.write_str("valid signature"),
             Self::EmptySecret => formatter.write_str("webhook secret must not be empty"),
+            Self::PayloadTooLarge { bytes, max } => {
+                write!(formatter, "webhook payload is {bytes} bytes, exceeding maximum {max}")
+            },
             Self::MalformedHeader => {
                 formatter.write_str("signature header must be sha256=<64 lowercase hex chars>")
             },
@@ -60,6 +65,12 @@ pub fn verify_github_signature(
 ) -> SignatureCheck {
     if secret.is_empty() {
         return SignatureCheck::EmptySecret;
+    }
+    if payload.len() > WEBHOOK_PAYLOAD_BYTES_MAX {
+        return SignatureCheck::PayloadTooLarge {
+            bytes: payload.len(),
+            max: WEBHOOK_PAYLOAD_BYTES_MAX,
+        };
     }
     let Some(expected) = decode_sha256_header(signature_header) else {
         return SignatureCheck::MalformedHeader;
@@ -224,6 +235,9 @@ pub enum TrustCheck {
     Trusted,
     MissingSender,
     UntrustedSender { sender: String },
+    MissingAuthor,
+    UntrustedAuthor { author: String },
+    UntrustedHeadOwner { owner: String },
     MissingRepositoryId,
     MissingHeadRepositoryId,
     ForkPullRequest { base_repo_id: std::num::NonZeroU64, head_repo_id: std::num::NonZeroU64 },
@@ -237,6 +251,16 @@ impl std::fmt::Display for TrustCheck {
             Self::UntrustedSender { sender } => {
                 write!(formatter, "webhook sender {sender:?} is not in trusted allowlist")
             },
+            Self::MissingAuthor => {
+                formatter.write_str("pull_request payload is missing pull_request.user.login")
+            },
+            Self::UntrustedAuthor { author } => {
+                write!(formatter, "pull_request author {author:?} is not in trusted allowlist")
+            },
+            Self::UntrustedHeadOwner { owner } => write!(
+                formatter,
+                "pull_request head repository owner {owner:?} is not in trusted allowlist",
+            ),
             Self::MissingRepositoryId => {
                 formatter.write_str("webhook payload is missing repository.id")
             },
@@ -256,23 +280,34 @@ pub fn evaluate_webhook_trust(
     trusted_senders: &[&str],
     allow_forks: bool,
 ) -> TrustCheck {
+    assert!(trusted_senders.len() <= TRUSTED_SENDERS_MAX);
     let Some(sender) = event.sender_login() else {
         return TrustCheck::MissingSender;
     };
     if !trusted_senders.iter().any(|allowed| allowed.eq_ignore_ascii_case(sender)) {
         return TrustCheck::UntrustedSender { sender: sender.to_owned() };
     }
-    if let WebhookEvent::PullRequest(pull_request) = event
-        && !allow_forks
-    {
-        let Some(base_repo_id) = pull_request.repository_id() else {
-            return TrustCheck::MissingRepositoryId;
+    if let WebhookEvent::PullRequest(pull_request) = event {
+        let Some(author) = pull_request.author_login() else {
+            return TrustCheck::MissingAuthor;
         };
-        let Some(head_repo_id) = pull_request.head_repo_id() else {
-            return TrustCheck::MissingHeadRepositoryId;
-        };
-        if head_repo_id != base_repo_id {
-            return TrustCheck::ForkPullRequest { base_repo_id, head_repo_id };
+        if !trusted_senders.iter().any(|allowed| allowed.eq_ignore_ascii_case(author)) {
+            return TrustCheck::UntrustedAuthor { author: author.to_owned() };
+        }
+        if !allow_forks {
+            let Some(base_repo_id) = pull_request.repository_id() else {
+                return TrustCheck::MissingRepositoryId;
+            };
+            let Some(head_repo_id) = pull_request.head_repo_id() else {
+                return TrustCheck::MissingHeadRepositoryId;
+            };
+            if head_repo_id != base_repo_id {
+                return TrustCheck::ForkPullRequest { base_repo_id, head_repo_id };
+            }
+        } else if let Some(head_owner) = pull_request.head_repo_owner()
+            && !trusted_senders.iter().any(|allowed| allowed.eq_ignore_ascii_case(head_owner))
+        {
+            return TrustCheck::UntrustedHeadOwner { owner: head_owner.to_owned() };
         }
     }
     TrustCheck::Trusted
@@ -391,11 +426,14 @@ pub struct PullRequestEvent {
     repo_url: String,
     repository_id: Option<std::num::NonZeroU64>,
     head_repo_id: Option<std::num::NonZeroU64>,
+    head_repo_owner: Option<String>,
     base_branch: String,
+    base_sha: Option<String>,
     number: std::num::NonZeroU64,
     commit_sha: String,
     action: PullRequestAction,
     sender_login: Option<String>,
+    author_login: Option<String>,
 }
 
 impl PullRequestEvent {
@@ -415,6 +453,11 @@ impl PullRequestEvent {
     }
 
     #[must_use]
+    pub fn head_repo_owner(&self) -> Option<&str> {
+        self.head_repo_owner.as_deref()
+    }
+
+    #[must_use]
     pub const fn is_same_repository(&self) -> bool {
         match (self.repository_id, self.head_repo_id) {
             (Some(base_id), Some(head_id)) => base_id.get() == head_id.get(),
@@ -425,6 +468,11 @@ impl PullRequestEvent {
     #[must_use]
     pub fn base_branch(&self) -> &str {
         &self.base_branch
+    }
+
+    #[must_use]
+    pub fn base_sha(&self) -> Option<&str> {
+        self.base_sha.as_deref()
     }
 
     #[must_use]
@@ -445,6 +493,11 @@ impl PullRequestEvent {
     #[must_use]
     pub fn sender_login(&self) -> Option<&str> {
         self.sender_login.as_deref()
+    }
+
+    #[must_use]
+    pub fn author_login(&self) -> Option<&str> {
+        self.author_login.as_deref()
     }
 }
 
@@ -715,6 +768,7 @@ struct RawSender {
 #[derive(serde::Deserialize)]
 struct RawHeadRepo {
     id: Option<u64>,
+    owner: Option<RawSender>,
 }
 
 #[derive(serde::Deserialize)]
@@ -742,6 +796,7 @@ struct RawPullRequest {
     number: Option<u64>,
     #[serde(default)]
     draft: bool,
+    user: Option<RawSender>,
     head: Option<RawPullRequestHead>,
     base: Option<RawPullRequestBase>,
 }
@@ -756,6 +811,8 @@ struct RawPullRequestHead {
 struct RawPullRequestBase {
     #[serde(rename = "ref")]
     git_ref: String,
+    sha: Option<String>,
+    repo: Option<RawHeadRepo>,
 }
 
 fn parse_push_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParseError> {
@@ -826,12 +883,32 @@ fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, Webh
         WebhookParseError::InvalidRepositoryId,
     )?;
     let sender_login = extract_optional_sender_login(raw.sender.as_ref())?;
+    let author_login = extract_optional_sender_login(pull_request.user.as_ref())?;
     let head = pull_request.head.ok_or(WebhookParseError::MissingPullRequestHead)?;
     let head_repo_id = extract_optional_repo_id(
         head.repo.as_ref().and_then(|repo| repo.id),
         WebhookParseError::InvalidHeadRepoId,
     )?;
+    let head_repo_owner =
+        extract_optional_sender_login(head.repo.as_ref().and_then(|repo| repo.owner.as_ref()))?;
     let base = pull_request.base.ok_or(WebhookParseError::MissingPullRequestBase)?;
+    if let Some(base_repo_id) = extract_optional_repo_id(
+        base.repo.as_ref().and_then(|repo| repo.id),
+        WebhookParseError::InvalidRepositoryId,
+    )? && let Some(top_repo_id) = repository_id
+        && base_repo_id != top_repo_id
+    {
+        return Err(WebhookParseError::InvalidRepositoryId);
+    }
+    let base_sha = match base.sha {
+        Some(sha) => {
+            if !is_valid_commit_sha(&sha) {
+                return Err(WebhookParseError::InvalidCommitSha { value: sha });
+            }
+            Some(sha)
+        },
+        None => None,
+    };
     if !crate::validate::is_valid_branch(&base.git_ref) {
         return Err(WebhookParseError::InvalidBranch { value: base.git_ref });
     }
@@ -847,11 +924,14 @@ fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, Webh
         repo_url,
         repository_id,
         head_repo_id,
+        head_repo_owner,
         base_branch: base.git_ref,
+        base_sha,
         number,
         commit_sha: head.sha,
         action,
         sender_login,
+        author_login,
     })))
 }
 

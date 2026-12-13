@@ -194,6 +194,9 @@ impl crate::spec::Runner for LocalRunner {
             assert!(store.active_count() <= max_jobs);
         }
 
+        let mut spawn_guard =
+            SpawningGuard { jobs: std::sync::Arc::clone(&self.jobs), handle: Some(handle.clone()) };
+
         let spawn_result = spawn_local_child(
             &self.config,
             spec,
@@ -207,11 +210,24 @@ impl crate::spec::Runner for LocalRunner {
         )
         .await;
         let mut child = match spawn_result {
-            Ok(child) => child,
+            Ok(child) => {
+                spawn_guard.disarm();
+                child
+            },
             Err(error) => {
-                let mut store = self.jobs.lock().await;
-                let removed = store.entries.remove(&handle);
-                assert!(removed.is_some());
+                let remove_disk = !matches!(error, crate::error::RunnerError::AlreadyExists { .. });
+                spawn_guard.disarm();
+                {
+                    let mut store = self.jobs.lock().await;
+                    let removed = store.entries.remove(&handle);
+                    assert!(removed.is_some());
+                }
+                if remove_disk && let Err(cleanup_err) = tokio::fs::remove_dir_all(&job_dir).await {
+                    tracing::warn!(
+                        %cleanup_err,
+                        "failed to clean up local job_dir after spawn error"
+                    );
+                }
                 drop(done_tx);
                 return Err(error);
             },
@@ -458,6 +474,7 @@ async fn spawn_local_child(
         .env("GARIMPO_TARGET", &spec.target_name)
         .env("GARIMPO_KIND", spec.kind.as_str())
         .env("GARIMPO_COMMIT_REF", &spec.commit_ref)
+        .env("GARIMPO_TIME_BUDGET_SECONDS", spec.deadline_seconds.get().to_string())
         .env("GARIMPO_DATA_DIR", data_dir);
 
     command.spawn().map_err(|source| crate::error::RunnerError::Io {
@@ -498,6 +515,34 @@ async fn monitor_child(
                 },
             }
         },
+    }
+}
+
+struct SpawningGuard {
+    jobs: std::sync::Arc<tokio::sync::Mutex<LocalJobStore>>,
+    handle: Option<crate::spec::JobHandle>,
+}
+
+impl SpawningGuard {
+    fn disarm(&mut self) {
+        self.handle = None;
+    }
+}
+
+impl Drop for SpawningGuard {
+    fn drop(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        let jobs = std::sync::Arc::clone(&self.jobs);
+        if let Ok(mut store) = jobs.try_lock() {
+            store.entries.remove(&handle);
+        } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let mut store = jobs.lock().await;
+                store.entries.remove(&handle);
+            });
+        }
     }
 }
 

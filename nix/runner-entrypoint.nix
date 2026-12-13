@@ -137,7 +137,8 @@ let
         local arg
         for arg in "$@"; do
           case "$arg" in
-            -artifact_prefix | -artifact_prefix=* | -max_total_time | -max_total_time=*)
+            -artifact_prefix | -artifact_prefix=* | -exact_artifact_path | -exact_artifact_path=* \
+              | -max_total_time | -max_total_time=*)
               die 64 "do not pass $arg; garimpo-job-run manages budget and artifact_prefix"
               ;;
           esac
@@ -156,6 +157,18 @@ let
         done
       }
 
+      verify_no_symlink_ancestors() {
+        local root="$1" rel="$2" current="$1" segment
+        local IFS='/'
+        for segment in $rel; do
+          [ -n "$segment" ] || continue
+          current="$current/$segment"
+          if [ -L "$current" ]; then
+            die 1 "refusing symlink directory component: $current"
+          fi
+        done
+      }
+
       atomic_copy() {
         local src="$1" dst="$2" dst_dir tmp_dst
         [ -n "$src" ] || die 1 "internal invariant: atomic_copy empty source"
@@ -170,9 +183,13 @@ let
         dst_dir="''${dst%/*}"
         mkdir --parents -- "$dst_dir"
         tmp_dst="$(mktemp "$dst_dir/.tmp.XXXXXX")"
-        if ! cp -- "$src" "$tmp_dst"; then
+        if ! cp --no-dereference -- "$src" "$tmp_dst"; then
           rm --force -- "$tmp_dst"
           return 1
+        fi
+        if [ -L "$tmp_dst" ] || [ ! -f "$tmp_dst" ]; then
+          rm --force -- "$tmp_dst"
+          die 1 "refusing symlink or non-regular file after copy: $src"
         fi
         if ! mv --force --no-target-directory -- "$tmp_dst" "$dst"; then
           rm --force -- "$tmp_dst"
@@ -262,6 +279,7 @@ let
           die 1 "internal invariant: invalid crashes dest_dir: $dest_dir"
         list_file="$(mktemp "$run_tmp/crashes-list.XXXXXX")"
         find -P "$crash_dir" -maxdepth 1 -type f ! -name '.*' -print0 |
+          head --zero-terminated --lines="$((CRASH_ARTIFACTS_MAX + 1))" |
           LC_ALL=C sort --zero-terminated > "$list_file"
         while IFS= read -r -d "" artifact; do
           count=$((count + 1))
@@ -301,7 +319,9 @@ let
         [ -d "$dest_dir" ] && [ ! -L "$dest_dir" ] ||
           die 1 "internal invariant: invalid corpus dest_dir: $dest_dir"
         list_file="$(mktemp "$run_tmp/corpus-list.XXXXXX")"
-        find -P "$work_dir" -mindepth 1 \( -name '.*' -prune \) -o \( -type f -print0 \) |
+        find -P "$work_dir" -mindepth 1 -maxdepth 4 \( -name '.*' -prune \) \
+          -o \( -type f -print0 \) |
+          head --zero-terminated --lines="$((CORPUS_FILES_MAX + 1))" |
           LC_ALL=C sort --zero-terminated > "$list_file"
         while IFS= read -r -d "" input; do
           count=$((count + 1))
@@ -346,7 +366,9 @@ let
         fi
         if [ -d "$src_dir/diff" ]; then
           list_file="$(mktemp "$run_tmp/diff-list.XXXXXX")"
-          find -P "$src_dir/diff" -mindepth 1 \( -name '.*' -prune \) -o \( -type f -print0 \) |
+          find -P "$src_dir/diff" -mindepth 1 -maxdepth 4 \( -name '.*' -prune \) \
+            -o \( -type f -print0 \) |
+            head --zero-terminated --lines="$((MUTATION_DIFFS_MAX + 1))" |
             LC_ALL=C sort --zero-terminated > "$list_file"
           while IFS= read -r -d "" diff_file; do
             count=$((count + 1))
@@ -365,6 +387,7 @@ let
 
         list_file="$(mktemp "$run_tmp/top-diff-list.XXXXXX")"
         find -P "$src_dir" -maxdepth 1 -type f ! -name '.*' -name '*.diff' -print0 |
+          head --zero-terminated --lines="$((MUTATION_DIFFS_MAX + 1))" |
           LC_ALL=C sort --zero-terminated > "$list_file"
         while IFS= read -r -d "" diff_file; do
           count=$((count + 1))
@@ -505,7 +528,7 @@ let
           wait "$pid"
           status=$?
           set -o errexit
-          if [ "$signal_count" -eq "$before_count" ]; then
+          if [ "$signal_count" -eq "$before_count" ] || ! kill -0 "$pid" 2>/dev/null; then
             child_exit="$status"
             return 0
           fi
@@ -515,20 +538,22 @@ let
 
       wait_for_helper() {
         local LC_ALL=C
-        local pid="$1" before_count attempt=0
+        local pid="$1" poll=0
         [[ "$pid" =~ ^[1-9][0-9]*$ ]] || die 1 "internal invariant: invalid helper pid: $pid"
-        while [ "$attempt" -lt "$WAIT_INTERRUPTS_MAX" ]; do
-          attempt=$((attempt + 1))
-          before_count="$signal_count"
-          set +o errexit
-          wait "$pid" 2>/dev/null
-          set -o errexit
-          if [ "$signal_count" -eq "$before_count" ]; then
+        while [ "$poll" -lt 50 ]; do
+          if ! kill -0 "$pid" 2>/dev/null; then
+            set +o errexit
+            wait "$pid" 2>/dev/null
+            set -o errexit
             return 0
           fi
+          poll=$((poll + 1))
+          sleep 0.1
         done
         kill -KILL "$pid" 2>/dev/null || true
-        wait "$pid" 2>/dev/null || true
+        set +o errexit
+        wait "$pid" 2>/dev/null
+        set -o errexit
       }
 
       trap cleanup EXIT
@@ -540,6 +565,8 @@ let
         shift
         corpus_dir="$data_dir/projects/$project/corpus/$target"
         crashes_dir="$data_dir/projects/$project/crashes/$run_id"
+        verify_no_symlink_ancestors "$data_dir" "projects/$project/corpus/$target"
+        verify_no_symlink_ancestors "$data_dir" "projects/$project/crashes/$run_id"
         mkdir --parents -- "$corpus_dir" "$crashes_dir"
 
         run_tmp="$(mktemp --directory "$tmp_root/garimpo-run.XXXXXX")"
@@ -554,9 +581,13 @@ let
         mkfifo "$log_fifo" "$diag_fifo"
 
         fuzzer_args=("$work_corpus" "$corpus_dir")
-        if [ -n "$seed_corpus" ] && [ -d "$seed_corpus" ] &&
-          [ "$seed_corpus" != "$corpus_dir" ]; then
-          fuzzer_args+=("$seed_corpus")
+        if [ -n "$seed_corpus" ]; then
+          if [ -L "$seed_corpus" ]; then
+            die 64 "GARIMPO_SEED_CORPUS_DIR must not be a symlink: $seed_corpus"
+          fi
+          if [ -d "$seed_corpus" ] && [ "$seed_corpus" != "$corpus_dir" ]; then
+            fuzzer_args+=("$seed_corpus")
+          fi
         fi
         fuzzer_args+=(
           "-max_total_time=$budget"
@@ -605,6 +636,7 @@ let
       fi
 
       report_dir="$data_dir/projects/$project/reports/$run_id"
+      verify_no_symlink_ancestors "$data_dir" "projects/$project/reports/$run_id"
       mkdir --parents -- "$report_dir"
 
       run_tmp="$(mktemp --directory "$tmp_root/garimpo-run.XXXXXX")"

@@ -24,7 +24,7 @@ pub fn allocate_fuzz_slices(
     };
     assert!(count > 0);
 
-    let base = remaining_seconds / count;
+    let base = floor_div_u32(remaining_seconds, count);
     let mut extra = remaining_seconds % count;
     assert_eq!(base.checked_mul(count).and_then(|v| v.checked_add(extra)), Some(remaining_seconds));
 
@@ -71,6 +71,7 @@ pub fn redistribute_after_crash(
 ) -> Vec<(crate::types::TargetId, u32)> {
     assert!(targets.len() <= crate::types::TARGETS_MAX);
     assert_unique_target_progress(targets);
+    assert!(targets.iter().any(|target| target.target_id == crashed_target));
 
     let total_elapsed =
         targets.iter().fold(0_u32, |acc, target| acc.saturating_add(target.elapsed_seconds));
@@ -110,6 +111,11 @@ pub fn finalize_fuzz_targets_on_preemption(
         .collect();
     assert_eq!(finalized.len(), targets.len());
     finalized
+}
+
+fn floor_div_u32(dividend: u32, divisor: u32) -> u32 {
+    assert!(divisor > 0);
+    dividend / divisor
 }
 
 #[must_use]

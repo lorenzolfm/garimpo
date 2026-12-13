@@ -153,6 +153,11 @@ async fn k8s_client_drives_full_submit_poll_logs_and_cancel_lifecycle() {
 
     let replies = vec![
         MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({ "items": [] }).to_string(),
+        },
+        MockReply {
             status: 201,
             content_type: "application/json",
             body: serde_json::json!({ "metadata": { "name": expected_name.as_str() } }).to_string(),
@@ -231,7 +236,7 @@ async fn k8s_client_drives_full_submit_poll_logs_and_cancel_lifecycle() {
     client.cancel(&handle).await.unwrap();
 
     let recorded = server.await.unwrap().unwrap();
-    assert_eq!(recorded.len(), 8);
+    assert_eq!(recorded.len(), 9);
     for request in &recorded {
         assert_eq!(
             request.headers.get("authorization").map(String::as_str),
@@ -240,9 +245,17 @@ async fn k8s_client_drives_full_submit_poll_logs_and_cancel_lifecycle() {
         assert_eq!(request.headers.get("connection").map(String::as_str), Some("close"));
     }
 
-    assert_eq!(recorded[0].method, "POST");
-    assert_eq!(recorded[0].path, "/apis/batch/v1/namespaces/garimpo/jobs");
-    let submitted: serde_json::Value = serde_json::from_slice(&recorded[0].body).unwrap();
+    assert_eq!(recorded[0].method, "GET");
+    assert_eq!(
+        recorded[0].path,
+        concat!(
+            "/apis/batch/v1/namespaces/garimpo/jobs",
+            "?labelSelector=app%3Dgarimpo-job%2Capp.kubernetes.io%2Fmanaged-by%3Dgarimpo",
+        ),
+    );
+    assert_eq!(recorded[1].method, "POST");
+    assert_eq!(recorded[1].path, "/apis/batch/v1/namespaces/garimpo/jobs");
+    let submitted: serde_json::Value = serde_json::from_slice(&recorded[1].body).unwrap();
     assert_eq!(submitted["spec"]["backoffLimit"], 0);
     assert_eq!(submitted["spec"]["template"]["spec"]["automountServiceAccountToken"], false);
     assert_eq!(submitted["spec"]["template"]["spec"]["enableServiceLinks"], false);
@@ -250,9 +263,9 @@ async fn k8s_client_drives_full_submit_poll_logs_and_cancel_lifecycle() {
         &submitted["spec"]["template"]["spec"]["containers"][0]["securityContext"];
     assert_eq!(container_security["readOnlyRootFilesystem"], true);
 
-    assert_eq!(recorded[6].method, "DELETE");
+    assert_eq!(recorded[7].method, "DELETE");
     assert_eq!(
-        recorded[6].path,
+        recorded[7].path,
         format!(
             "/apis/batch/v1/namespaces/garimpo/jobs/{}?propagationPolicy=Background",
             expected_name.as_str(),
@@ -369,6 +382,11 @@ async fn k8s_client_rejects_path_traversal_pod_name_and_propagates_pod_list_erro
             .to_string(),
         },
         MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({ "items": [] }).to_string(),
+        },
+        MockReply {
             status: 201,
             content_type: "application/json",
             body: serde_json::json!({ "metadata": { "name": "different-job" } }).to_string(),
@@ -397,7 +415,7 @@ async fn k8s_client_rejects_path_traversal_pod_name_and_propagates_pod_list_erro
     assert!(matches!(submit_err, runner::RunnerError::Parse { .. }), "{submit_err:?}");
 
     let recorded = server.await.unwrap().unwrap();
-    assert_eq!(recorded.len(), 4);
+    assert_eq!(recorded.len(), 5);
 }
 
 #[test]

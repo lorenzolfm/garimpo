@@ -8,6 +8,7 @@ DROP TABLE projects;
 DROP TABLE workers;
 DROP TABLE pairing_tokens;
 
+DROP FUNCTION job_artifacts_immutable();
 DROP FUNCTION targets_keep_jobs_aligned();
 DROP FUNCTION jobs_match_run_and_target();
 DROP FUNCTION jobs_notify_log_watch();

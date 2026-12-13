@@ -9,6 +9,11 @@ const CA_CERT_PEM_BYTES_MAX: usize = 1024 * 1024;
 const CA_CERTS_MAX: usize = 128;
 const TOKEN_BYTES_MAX: usize = 64 * 1024;
 const NAMESPACE_BYTES_MAX: usize = 256;
+const API_ERROR_BODY_BYTES_MAX: usize = 4_096;
+const JOB_CONDITIONS_MAX: usize = 64;
+const JOB_PODS_MAX: usize = 64;
+const POD_CONTAINERS_MAX: usize = 32;
+const ACTIVE_JOBS_LIST_MAX: usize = 1_024;
 
 const _: () = assert!(crate::spec::LOG_READ_MAX_BYTES <= RESPONSE_BODY_MAX_BYTES);
 const _: () = assert!(CA_CERTS_MAX > 0);
@@ -141,6 +146,7 @@ pub struct K8sClient {
     token: BearerToken,
     config: crate::k8s_manifest::K8sRunnerConfig,
     request_timeout: std::time::Duration,
+    submit_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl K8sClient {
@@ -180,7 +186,7 @@ impl K8sClient {
                 reason: format!("service account token is not valid UTF-8: {error}"),
             }
         })?;
-        let token = token_text.trim().to_owned();
+        let token = zeroize::Zeroizing::new(token_text.trim().to_owned());
         if token.is_empty() {
             return Err(crate::error::RunnerError::InvalidConfig {
                 field: "token",
@@ -192,34 +198,38 @@ impl K8sClient {
         let ca_pem =
             read_bounded_file(&ca_path, CA_CERT_PEM_BYTES_MAX, "read service account ca.crt")?;
 
-        let namespace_path = service_account_dir.join("namespace");
-        match read_bounded_file(
-            &namespace_path,
-            NAMESPACE_BYTES_MAX,
-            "read service account namespace",
-        ) {
-            Ok(bytes) => {
-                let raw = String::from_utf8(bytes).map_err(|error| {
-                    crate::error::RunnerError::InvalidConfig {
-                        field: "namespace",
-                        reason: format!("service account namespace is not valid UTF-8: {error}"),
+        if config.namespace == crate::k8s_manifest::DEFAULT_NAMESPACE {
+            let namespace_path = service_account_dir.join("namespace");
+            match read_bounded_file(
+                &namespace_path,
+                NAMESPACE_BYTES_MAX,
+                "read service account namespace",
+            ) {
+                Ok(bytes) => {
+                    let raw = String::from_utf8(bytes).map_err(|error| {
+                        crate::error::RunnerError::InvalidConfig {
+                            field: "namespace",
+                            reason: format!(
+                                "service account namespace is not valid UTF-8: {error}"
+                            ),
+                        }
+                    })?;
+                    let namespace = raw.trim().to_owned();
+                    if namespace.is_empty() {
+                        return Err(crate::error::RunnerError::InvalidConfig {
+                            field: "namespace",
+                            reason: "service account namespace file is empty".to_owned(),
+                        });
                     }
-                })?;
-                let namespace = raw.trim().to_owned();
-                if namespace.is_empty() {
-                    return Err(crate::error::RunnerError::InvalidConfig {
-                        field: "namespace",
-                        reason: "service account namespace file is empty".to_owned(),
-                    });
-                }
-                config.namespace = namespace;
-            },
-            Err(crate::error::RunnerError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound => {},
-            Err(error) => return Err(error),
+                    config.namespace = namespace;
+                },
+                Err(crate::error::RunnerError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound => {},
+                Err(error) => return Err(error),
+            }
         }
 
-        Self::new_https(host, port, token, &ca_pem, config)
+        Self::new_https(host, port, (*token).clone(), &ca_pem, config)
     }
 
     pub fn new_https(
@@ -233,7 +243,13 @@ impl K8sClient {
         let token = BearerToken::parse(bearer_token)?;
         let tls_config = build_tls_config(ca_cert_pem)?;
         let endpoint = K8sEndpoint::build(host, port, Some(std::sync::Arc::new(tls_config)))?;
-        Ok(Self { endpoint, token, config, request_timeout: DEFAULT_REQUEST_TIMEOUT })
+        Ok(Self {
+            endpoint,
+            token,
+            config,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            submit_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        })
     }
 
     pub fn new_http(
@@ -245,7 +261,13 @@ impl K8sClient {
         config.validate()?;
         let token = BearerToken::parse(bearer_token)?;
         let endpoint = K8sEndpoint::build(host, port, None)?;
-        Ok(Self { endpoint, token, config, request_timeout: DEFAULT_REQUEST_TIMEOUT })
+        Ok(Self {
+            endpoint,
+            token,
+            config,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            submit_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        })
     }
 
     pub fn with_request_timeout(
@@ -332,6 +354,47 @@ impl K8sClient {
         }
     }
 
+    async fn active_job_count(&self) -> Result<u32, crate::error::RunnerError> {
+        let path = format!(
+            concat!(
+                "/apis/batch/v1/namespaces/{}/jobs",
+                "?labelSelector=app%3D{}%2Capp.kubernetes.io%2Fmanaged-by%3D{}",
+            ),
+            self.config.namespace,
+            crate::k8s_manifest::APP_JOB_VALUE,
+            crate::k8s_manifest::MANAGED_BY_VALUE,
+        );
+        let (status, body) =
+            self.send_request(http::Method::GET, &path, "application/json", None).await?;
+        if !status.is_success() {
+            return Err(parse_api_error(status, &body));
+        }
+        let list: K8sJobList =
+            serde_json::from_slice(&body).map_err(|error| crate::error::RunnerError::Parse {
+                context: "kubernetes job list",
+                message: error.to_string(),
+            })?;
+        let mut active = 0_u32;
+        for job in list.items.iter().take(ACTIVE_JOBS_LIST_MAX) {
+            if job.metadata.as_ref().and_then(|meta| meta.deletion_timestamp.as_ref()).is_some() {
+                continue;
+            }
+            let Some(job_status) = &job.status else {
+                active = active.saturating_add(1);
+                continue;
+            };
+            let is_terminal = job_status.conditions.iter().take(JOB_CONDITIONS_MAX).any(|cond| {
+                cond.status == "True"
+                    && matches!(cond.condition_type.as_str(), "Complete" | "Failed")
+            }) || job_status.succeeded.unwrap_or(0) > 0
+                || job_status.failed.unwrap_or(0) > 0;
+            if !is_terminal {
+                active = active.saturating_add(1);
+            }
+        }
+        Ok(active)
+    }
+
     async fn list_job_pods(
         &self,
         handle: &crate::spec::JobHandle,
@@ -368,6 +431,13 @@ impl crate::spec::Runner for K8sClient {
                 context: "serialize kubernetes job manifest",
                 message: error.to_string(),
             })?;
+
+        let submit_guard = self.submit_lock.lock().await;
+        let active = self.active_job_count().await?;
+        let max_jobs = self.config.budget.max_concurrent_jobs.get();
+        if active >= max_jobs {
+            return Err(crate::error::RunnerError::CapacityExceeded { active, max: max_jobs });
+        }
 
         let path = format!("/apis/batch/v1/namespaces/{}/jobs", self.config.namespace);
         let (status, body) =
@@ -407,6 +477,7 @@ impl crate::spec::Runner for K8sClient {
                 ),
             });
         }
+        drop(submit_guard);
         Ok(handle)
     }
 
@@ -434,8 +505,12 @@ impl crate::spec::Runner for K8sClient {
                 message: error.to_string(),
             })?;
 
+        if job.metadata.as_ref().and_then(|meta| meta.deletion_timestamp.as_ref()).is_some() {
+            return Ok(crate::spec::JobState::Cancelled);
+        }
+
         let job_status = job.status.unwrap_or_default();
-        for condition in &job_status.conditions {
+        for condition in job_status.conditions.iter().take(JOB_CONDITIONS_MAX) {
             if condition.status != "True" {
                 continue;
             }
@@ -713,10 +788,11 @@ fn parse_api_error(status: http::StatusCode, body: &[u8]) -> crate::error::Runne
             message: parsed.message.unwrap_or_default(),
         };
     }
+    let truncated = &body[..body.len().min(API_ERROR_BODY_BYTES_MAX)];
     crate::error::RunnerError::KubernetesApi {
         status: status.as_u16(),
         reason: status.canonical_reason().unwrap_or("Unknown").to_owned(),
-        message: String::from_utf8_lossy(body).into_owned(),
+        message: String::from_utf8_lossy(truncated).into_owned(),
     }
 }
 
@@ -724,11 +800,11 @@ fn extract_pod_failure(pods: &[K8sPod]) -> (Option<i32>, Option<String>) {
     let mut fallback_terminated: Option<(Option<i32>, Option<String>)> = None;
     let mut fallback_pod_reason: Option<String> = None;
 
-    for pod in pods {
+    for pod in pods.iter().take(JOB_PODS_MAX) {
         let Some(status) = &pod.status else {
             continue;
         };
-        for container in &status.container_statuses {
+        for container in status.container_statuses.iter().take(POD_CONTAINERS_MAX) {
             if let Some(terminated) =
                 container.state.as_ref().and_then(|state| state.terminated.as_ref())
             {
@@ -763,6 +839,14 @@ struct K8sStatusResponse {
 #[derive(serde::Deserialize)]
 struct K8sMetadata {
     name: Option<String>,
+    #[serde(rename = "deletionTimestamp")]
+    deletion_timestamp: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct K8sJobList {
+    #[serde(default)]
+    items: Vec<K8sJob>,
 }
 
 #[derive(serde::Deserialize)]

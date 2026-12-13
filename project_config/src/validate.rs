@@ -234,11 +234,14 @@ fn validate_fuzz_target(
         check_bounds(&format!("{prefix}.max_len"), max_len, MAX_LEN_MIN, MAX_LEN_MAX, errors);
     }
     if let Some(timeout_seconds) = target.timeout_seconds {
+        let max_timeout = TIMEOUT_SECONDS_MAX.min(target.default_duration_seconds);
+        let effective_max =
+            if max_timeout >= TIMEOUT_SECONDS_MIN { max_timeout } else { TIMEOUT_SECONDS_MAX };
         check_bounds(
             &format!("{prefix}.timeout_seconds"),
             timeout_seconds,
             TIMEOUT_SECONDS_MIN,
-            TIMEOUT_SECONDS_MAX,
+            effective_max,
             errors,
         );
     }
@@ -289,6 +292,7 @@ fn validate_mutation_target(
         if arg.len() > SCOPE_ARG_MAX_LEN
             || arg.trim().is_empty()
             || arg.chars().any(char::is_control)
+            || is_forbidden_mutation_scope_arg(arg)
         {
             errors.push(crate::error::ValidationError::InvalidScopeArg {
                 path: format!("{prefix}.scope[{arg_index}]"),
@@ -635,6 +639,33 @@ fn is_valid_oci_digest_algorithm(algorithm: &str) -> bool {
     true
 }
 
+fn is_forbidden_mutation_scope_arg(arg: &str) -> bool {
+    let flag = arg.split_once('=').map_or(arg, |(head, _)| head);
+    matches!(
+        flag,
+        "-o" | "--output"
+            | "-i"
+            | "--in-place"
+            | "-d"
+            | "--dir"
+            | "-t"
+            | "--timeout"
+            | "--minimum-test-timeout"
+            | "--timeout-multiplier"
+            | "--build-timeout"
+            | "--cargo-arg"
+            | "--cargo-test-arg"
+            | "-C"
+            | "--manifest-path"
+            | "--config"
+            | "--no-config"
+            | "--test-tool"
+            | "--baseline"
+    ) || arg.starts_with("-o")
+        || arg.starts_with("-C")
+        || arg.starts_with("-t")
+}
+
 fn is_valid_container_path(value: &str) -> bool {
     if value.len() > CONTAINER_PATH_MAX_LEN {
         return false;
@@ -642,7 +673,7 @@ fn is_valid_container_path(value: &str) -> bool {
     let Some(rest) = value.strip_prefix('/') else {
         return false;
     };
-    if value.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+    if value.chars().any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\\') {
         return false;
     }
     rest.split('/').all(|segment| !segment.is_empty() && segment != "." && segment != "..")

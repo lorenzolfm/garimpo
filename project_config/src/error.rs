@@ -67,6 +67,19 @@ pub enum ValidationError {
     OutOfBounds { path: String, value: u32, min: u32, max: u32 },
 }
 
+const ERROR_VALUE_PREVIEW_BYTES_MAX: usize = 64;
+
+fn preview_value(value: &str) -> &str {
+    if value.len() <= ERROR_VALUE_PREVIEW_BYTES_MAX {
+        return value;
+    }
+    let mut end = ERROR_VALUE_PREVIEW_BYTES_MAX;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
 impl std::fmt::Display for ValidationError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -76,25 +89,30 @@ impl std::fmt::Display for ValidationError {
             Self::Syntax { message } => write!(formatter, "invalid garimpo.toml: {message}"),
             Self::InvalidSlug { value } => write!(
                 formatter,
-                "project.slug {value:?} must be 1..={} kebab-case ASCII characters",
+                "project.slug {:?} must be 1..={} kebab-case ASCII characters",
+                preview_value(value),
                 crate::validate::SLUG_MAX_LEN,
             ),
-            Self::InvalidRepoUrl { value } => {
-                write!(formatter, "project.repo_url {value:?} must be a valid https:// URL")
-            },
-            Self::InvalidDefaultBranch { value } => {
-                write!(formatter, "project.default_branch {value:?} must be a valid branch name")
-            },
+            Self::InvalidRepoUrl { value } => write!(
+                formatter,
+                "project.repo_url {:?} must be a valid https:// URL",
+                preview_value(value),
+            ),
+            Self::InvalidDefaultBranch { value } => write!(
+                formatter,
+                "project.default_branch {:?} must be a valid branch name",
+                preview_value(value),
+            ),
             Self::InvalidDescription => write!(
                 formatter,
                 "project.description must be non-blank and at most {} bytes",
                 crate::validate::DESCRIPTION_MAX_LEN,
             ),
             Self::InvalidTriggerBranch { path, value } => {
-                write!(formatter, "{path} {value:?} must be a valid branch name")
+                write!(formatter, "{path} {:?} must be a valid branch name", preview_value(value))
             },
             Self::DuplicateTriggerBranch { path, branch } => {
-                write!(formatter, "{path} duplicates trigger branch {branch:?}")
+                write!(formatter, "{path} duplicates trigger branch {:?}", preview_value(branch))
             },
             Self::TooManyTriggerBranches { count, max } => {
                 write!(formatter, "triggers.branches has {count} entries, exceeding maximum {max}")
@@ -106,31 +124,44 @@ impl std::fmt::Display for ValidationError {
                 write!(formatter, "config declares {count} targets, exceeding maximum {max}")
             },
             Self::DuplicateTargetName { path, name } => {
-                write!(formatter, "{path} duplicates target name {name:?}")
+                write!(formatter, "{path} duplicates target name {:?}", preview_value(name))
             },
             Self::InvalidTargetName { path, value } => write!(
                 formatter,
-                "{path} {value:?} must be 1..={} lowercase ASCII identifier/kebab/snake chars",
+                "{path} {:?} must be 1..={} lowercase ASCII identifier/kebab/snake chars",
+                preview_value(value),
                 crate::validate::TARGET_NAME_MAX_LEN,
             ),
-            Self::InvalidImage { path, value } => {
-                write!(formatter, "{path} {value:?} must be a valid OCI image reference")
-            },
-            Self::InvalidBinaryPath { path, value } => {
-                write!(formatter, "{path} {value:?} must be an absolute container file path")
-            },
-            Self::InvalidSeedCorpusDir { path, value } => {
-                write!(formatter, "{path} {value:?} must be an absolute container directory path")
-            },
-            Self::InvalidNixFlakeAttr { path, value } => {
-                write!(formatter, "{path} {value:?} must be a valid Nix flake attribute")
-            },
-            Self::InvalidPackageName { path, value } => {
-                write!(formatter, "{path} {value:?} must be a valid Cargo package name")
-            },
-            Self::InvalidScopeArg { path, value } => {
-                write!(formatter, "{path} {value:?} must be a non-blank scope argument")
-            },
+            Self::InvalidImage { path, value } => write!(
+                formatter,
+                "{path} {:?} must be a valid OCI image reference",
+                preview_value(value),
+            ),
+            Self::InvalidBinaryPath { path, value } => write!(
+                formatter,
+                "{path} {:?} must be an absolute container file path",
+                preview_value(value),
+            ),
+            Self::InvalidSeedCorpusDir { path, value } => write!(
+                formatter,
+                "{path} {:?} must be an absolute container directory path",
+                preview_value(value),
+            ),
+            Self::InvalidNixFlakeAttr { path, value } => write!(
+                formatter,
+                "{path} {:?} must be a valid Nix flake attribute",
+                preview_value(value),
+            ),
+            Self::InvalidPackageName { path, value } => write!(
+                formatter,
+                "{path} {:?} must be a valid Cargo package name",
+                preview_value(value),
+            ),
+            Self::InvalidScopeArg { path, value } => write!(
+                formatter,
+                "{path} {:?} must be a non-blank allowed scope argument",
+                preview_value(value),
+            ),
             Self::TooManyScopeArgs { path, count, max } => {
                 write!(formatter, "{path} has {count} entries, exceeding maximum {max}")
             },

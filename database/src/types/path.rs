@@ -1,6 +1,8 @@
 pub const ARTIFACT_RELATIVE_PATH_SIZE_MAX: usize = 1024;
+pub const ARTIFACT_RELATIVE_PATH_SEGMENT_MAX: usize = 255;
 
 const _: () = assert!(ARTIFACT_RELATIVE_PATH_SIZE_MAX == 1024);
+const _: () = assert!(ARTIFACT_RELATIVE_PATH_SEGMENT_MAX == 255);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactRelativePathError {
@@ -48,7 +50,11 @@ impl ArtifactRelativePath {
             return false;
         }
         for segment in text.split('/') {
-            if segment.is_empty() || segment == "." || segment == ".." {
+            if segment.is_empty()
+                || segment.len() > ARTIFACT_RELATIVE_PATH_SEGMENT_MAX
+                || segment == "."
+                || segment == ".."
+            {
                 return false;
             }
         }
@@ -125,7 +131,14 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::ArtifactRelativePath
 mod tests {
     #[test]
     fn accepts_safe_relative_paths_up_to_1024_bytes() {
-        let max = "a".repeat(crate::types::path::ARTIFACT_RELATIVE_PATH_SIZE_MAX);
+        let max = format!(
+            "{}/{}/{}/{}/a",
+            "a".repeat(255),
+            "b".repeat(255),
+            "c".repeat(255),
+            "d".repeat(254)
+        );
+        assert_eq!(max.len(), crate::types::path::ARTIFACT_RELATIVE_PATH_SIZE_MAX);
         for text in [
             "crash-1",
             "projects/elo/crashes/crash-1",
@@ -138,6 +151,8 @@ mod tests {
             assert_eq!(&*parsed, text);
             assert_eq!(parsed.into_string(), text);
         }
+        let over_segment = "a".repeat(crate::types::path::ARTIFACT_RELATIVE_PATH_SEGMENT_MAX + 1);
+        assert!(!crate::types::path::ArtifactRelativePath::is_valid(&over_segment));
     }
 
     #[test]

@@ -38,7 +38,18 @@ options (eval-nix / run-local):
   --nix-eval-jobs <bin>       path or name of nix-eval-jobs binary
   --nix-binary <bin>          path or name of nix binary (run-local)
   --branch <ref>              branch or ref name for when filters (run-local)
-  --event <event>             trigger event: push|pull_request|tag|workflow_dispatch|schedule";
+  --event <event>             trigger event: push|pull_request|tag|workflow_dispatch|schedule
+
+options (run-batch):
+  --backend <k8s|podman|local>  batch runner backend
+  --spec <path>                 path to RunSpec JSON
+  --data-dir <path>             persistent artifact/corpus data directory
+  --namespace <ns>              Kubernetes namespace (--backend k8s)
+  --node-name <node>            Kubernetes node name (--backend k8s)
+  --pvc-name <pvc>              Kubernetes PVC name (--backend k8s)
+  --podman-bin <path>           path to podman binary (--backend podman)";
+
+const CLI_ARGS_MAX: usize = 64;
 
 const _: () = assert!(matches!(VERSION.as_bytes(), [_, ..]));
 const _: () = assert!(matches!(USAGE.as_bytes(), [_, ..]));
@@ -367,6 +378,14 @@ fn parse_nonzero_u32_opt(
         .map_err(|_| UsageError::InvalidOptionValue { option, value: raw.to_owned() })
 }
 
+fn set_unique_option<T>(slot: &mut Option<T>, flag: &str, value: T) -> Result<(), UsageError> {
+    if slot.is_some() {
+        return Err(UsageError::InvalidOption(format!("duplicate option: {flag}")));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
 fn parse_run_batch<I, S>(mut iter: I) -> Result<Command, UsageError>
 where
     I: Iterator<Item = S>,
@@ -375,37 +394,97 @@ where
     let mut backend_kind: Option<String> = None;
     let mut spec_path: Option<std::path::PathBuf> = None;
     let mut data_dir: Option<std::path::PathBuf> = None;
-    let mut podman_bin = std::path::PathBuf::from(runner::podman::DEFAULT_PODMAN_BINARY);
-    let mut namespace = runner::k8s_manifest::DEFAULT_NAMESPACE.to_owned();
-    let mut node_name = runner::k8s_manifest::DEFAULT_NODE_NAME.to_owned();
-    let mut pvc_name = runner::k8s_manifest::DEFAULT_PVC_NAME.to_owned();
+    let mut podman_bin: Option<std::path::PathBuf> = None;
+    let mut namespace: Option<String> = None;
+    let mut node_name: Option<String> = None;
+    let mut pvc_name: Option<String> = None;
 
+    let mut seen_args = 0_usize;
     while let Some(arg) = iter.next() {
+        seen_args = seen_args.saturating_add(1);
+        if seen_args > CLI_ARGS_MAX {
+            return Err(UsageError::InvalidOption(format!(
+                "too many arguments (maximum {CLI_ARGS_MAX})"
+            )));
+        }
         let Some(flag) = arg.as_ref().to_str() else {
             return Err(UsageError::NonUtf8Argument);
         };
         match flag {
-            "--backend" => backend_kind = Some(next_utf8(&mut iter, "--backend")?),
+            "--help" | "-h" => return Ok(Command::Help),
+            "--backend" => {
+                let value = next_utf8(&mut iter, "--backend")?;
+                set_unique_option(&mut backend_kind, "--backend", value)?;
+            },
             "--spec" => {
-                spec_path = Some(std::path::PathBuf::from(next_utf8(&mut iter, "--spec")?));
+                let value = std::path::PathBuf::from(next_utf8(&mut iter, "--spec")?);
+                set_unique_option(&mut spec_path, "--spec", value)?;
             },
             "--data-dir" => {
-                data_dir = Some(std::path::PathBuf::from(next_utf8(&mut iter, "--data-dir")?));
+                let value = std::path::PathBuf::from(next_utf8(&mut iter, "--data-dir")?);
+                set_unique_option(&mut data_dir, "--data-dir", value)?;
             },
             "--podman-bin" => {
-                podman_bin = std::path::PathBuf::from(next_utf8(&mut iter, "--podman-bin")?);
+                let value = std::path::PathBuf::from(next_utf8(&mut iter, "--podman-bin")?);
+                set_unique_option(&mut podman_bin, "--podman-bin", value)?;
             },
-            "--namespace" => namespace = next_utf8(&mut iter, "--namespace")?,
-            "--node-name" => node_name = next_utf8(&mut iter, "--node-name")?,
-            "--pvc-name" => pvc_name = next_utf8(&mut iter, "--pvc-name")?,
+            "--namespace" => {
+                let value = next_utf8(&mut iter, "--namespace")?;
+                set_unique_option(&mut namespace, "--namespace", value)?;
+            },
+            "--node-name" => {
+                let value = next_utf8(&mut iter, "--node-name")?;
+                set_unique_option(&mut node_name, "--node-name", value)?;
+            },
+            "--pvc-name" => {
+                let value = next_utf8(&mut iter, "--pvc-name")?;
+                set_unique_option(&mut pvc_name, "--pvc-name", value)?;
+            },
             other => return Err(UsageError::UnexpectedArgument(other.to_owned())),
         }
     }
 
     let backend = match backend_kind.as_deref() {
-        Some("k8s") => crate::batch::BatchBackend::Kubernetes { namespace, node_name, pvc_name },
-        Some("podman") => crate::batch::BatchBackend::Podman { binary: podman_bin },
-        Some("local") => crate::batch::BatchBackend::Local,
+        Some("k8s") => {
+            if podman_bin.is_some() {
+                return Err(UsageError::InvalidOption(
+                    "--podman-bin is only valid with --backend podman".to_owned(),
+                ));
+            }
+            crate::batch::BatchBackend::Kubernetes {
+                namespace: namespace
+                    .unwrap_or_else(|| runner::k8s_manifest::DEFAULT_NAMESPACE.to_owned()),
+                node_name: node_name
+                    .unwrap_or_else(|| runner::k8s_manifest::DEFAULT_NODE_NAME.to_owned()),
+                pvc_name: pvc_name
+                    .unwrap_or_else(|| runner::k8s_manifest::DEFAULT_PVC_NAME.to_owned()),
+            }
+        },
+        Some("podman") => {
+            if namespace.is_some() || node_name.is_some() || pvc_name.is_some() {
+                return Err(UsageError::InvalidOption(
+                    "--namespace, --node-name, and --pvc-name are only valid with --backend k8s"
+                        .to_owned(),
+                ));
+            }
+            crate::batch::BatchBackend::Podman {
+                binary: podman_bin.unwrap_or_else(|| {
+                    std::path::PathBuf::from(runner::podman::DEFAULT_PODMAN_BINARY)
+                }),
+            }
+        },
+        Some("local") => {
+            if podman_bin.is_some()
+                || namespace.is_some()
+                || node_name.is_some()
+                || pvc_name.is_some()
+            {
+                return Err(UsageError::InvalidOption(
+                    "k8s/podman flags are not valid with --backend local".to_owned(),
+                ));
+            }
+            crate::batch::BatchBackend::Local
+        },
         Some(other) => {
             return Err(UsageError::InvalidOption(format!(
                 "unknown --backend '{other}' (expected k8s, podman, or local)"

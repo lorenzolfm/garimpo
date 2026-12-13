@@ -1,10 +1,13 @@
 pub const OUTCOMES_MAX: usize = 100_000;
+pub const OUTCOMES_JSON_BYTES_MAX: usize = 32 * 1024 * 1024;
 
 const _: () = assert!(OUTCOMES_MAX > 0);
+const _: () = assert!(OUTCOMES_JSON_BYTES_MAX > 0);
 const _: () = assert!(usize::BITS <= u64::BITS);
 
 #[derive(Debug)]
 pub enum MutantsParseError {
+    InputTooLarge { bytes: usize, max: usize },
     InvalidJson(serde_json::Error),
     TooManyOutcomes { count: usize, max: usize },
     UnknownOutcomeSummary(String),
@@ -18,6 +21,9 @@ pub enum MutantsParseError {
 impl std::fmt::Display for MutantsParseError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InputTooLarge { bytes, max } => {
+                write!(formatter, "cargo-mutants JSON is {bytes} bytes, exceeding maximum {max}")
+            },
             Self::InvalidJson(error) => write!(formatter, "invalid cargo-mutants JSON: {error}"),
             Self::TooManyOutcomes { count, max } => {
                 write!(formatter, "cargo-mutants outcomes count {count} exceeds maximum of {max}")
@@ -51,7 +57,8 @@ impl std::error::Error for MutantsParseError {
         match self {
             Self::InvalidJson(error) => Some(error),
             Self::InvalidFilePath(error) | Self::InvalidDiffPath(error) => Some(error),
-            Self::TooManyOutcomes { .. }
+            Self::InputTooLarge { .. }
+            | Self::TooManyOutcomes { .. }
             | Self::UnknownOutcomeSummary(_)
             | Self::UnexpectedBaselineSummary(_)
             | Self::UnexpectedMutantSummary(_)
@@ -262,6 +269,12 @@ impl RawFunction {
 }
 
 pub fn parse_outcomes_json(json: &str) -> Result<MutationReport, MutantsParseError> {
+    if json.len() > OUTCOMES_JSON_BYTES_MAX {
+        return Err(MutantsParseError::InputTooLarge {
+            bytes: json.len(),
+            max: OUTCOMES_JSON_BYTES_MAX,
+        });
+    }
     let raw: RawOutcomesFile =
         serde_json::from_str(json).map_err(MutantsParseError::InvalidJson)?;
 
@@ -360,6 +373,8 @@ pub fn parse_outcomes_json(json: &str) -> Result<MutationReport, MutantsParseErr
 
 #[must_use]
 pub fn diff_reports(previous: &MutationReport, current: &MutationReport) -> MutationDiff {
+    assert!(previous.missed_mutants.len() <= OUTCOMES_MAX);
+    assert!(current.missed_mutants.len() <= OUTCOMES_MAX);
     let previous_by_key: std::collections::BTreeMap<MutantKey, &SurvivingMutant> =
         previous.missed_mutants.iter().map(|mutant| (mutant.key(), mutant)).collect();
     let current_by_key: std::collections::BTreeMap<MutantKey, &SurvivingMutant> =

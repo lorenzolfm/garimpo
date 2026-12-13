@@ -33,7 +33,7 @@ pub fn plan_tick_with_idle(
 
     for run in sorted_runs {
         assert!(seen_run_ids.insert(run.id));
-        occupied_units.insert(&run.capacity_unit_id);
+        assert!(occupied_units.insert(&run.capacity_unit_id));
         let next_booked = if run.is_idle() {
             next_scheduled_by_unit.get(&run.capacity_unit_id).copied()
         } else {
@@ -41,6 +41,12 @@ pub fn plan_tick_with_idle(
         };
         if let Some(action) = evaluate_active_run(now, grace_period, next_booked, run) {
             actions.push(action);
+        }
+    }
+
+    for slot in booked_slots {
+        if slot.status == crate::types::SlotStatus::Active && slot.window.contains(now) {
+            occupied_units.insert(&slot.capacity_unit_id);
         }
     }
 

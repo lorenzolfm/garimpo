@@ -18,8 +18,17 @@ pub enum SetProjectEnabledOutcome {
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetTargetEnabledOutcome {
-    Updated(database::queries::projects::TargetRow),
+    Updated {
+        project_public_id: database::types::Uuidv7,
+        target: database::queries::projects::TargetRow,
+    },
     NotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListProjectsPage {
+    pub projects: Vec<ProjectWithTargets>,
+    pub next_after: Option<i64>,
 }
 
 #[must_use]
@@ -37,6 +46,13 @@ pub enum SyncProjectConfigOutcome {
 pub struct ProjectWithTargets {
     pub project: database::queries::projects::ProjectRow,
     pub targets: Vec<database::queries::projects::TargetRow>,
+}
+
+pub fn validate_config_toml(raw_toml: &str) -> Result<database::types::ConfigToml, String> {
+    if let Err(error) = project_config::parse(raw_toml) {
+        return Err(error.to_string());
+    }
+    database::types::ConfigToml::try_from(raw_toml.to_owned()).map_err(|error| error.to_string())
 }
 
 pub async fn upsert(
@@ -58,6 +74,13 @@ pub async fn sync_config(
         Ok(config) => config,
         Err(error) => return Ok(SyncProjectConfigOutcome::InvalidConfig(error.to_string())),
     };
+    if parsed.project().slug() != &*slug {
+        return Ok(SyncProjectConfigOutcome::InvalidConfig(format!(
+            "config project.slug '{}' does not match target project slug '{}'",
+            parsed.project().slug(),
+            &*slug,
+        )));
+    }
     let config_toml = match database::types::ConfigToml::try_from(raw_toml.to_owned()) {
         Ok(value) => value,
         Err(error) => return Ok(SyncProjectConfigOutcome::InvalidConfig(error.to_string())),
@@ -135,17 +158,18 @@ pub async fn sync_config(
     }
 
     pool.write(async move |connection| {
-        let Some(existing) =
-            database::queries::projects::get_by_slug_for_write(connection, &slug).await?
+        let Some(existing) = database::queries::projects::get_by_slug(connection, &slug).await?
         else {
             return Ok(SyncProjectConfigOutcome::NotFound);
         };
         let project =
             database::queries::projects::save_synced_config(connection, existing.id, &config_toml)
                 .await?;
+        let mut kept_names = Vec::with_capacity(target_inputs.len());
         for (name, kind, image, cpu_millicores, memory_mib, default_duration_seconds) in
             &target_inputs
         {
+            kept_names.push(name.clone());
             let upsert_target = database::queries::projects::UpsertTarget {
                 project_id: project.id,
                 name: name.clone(),
@@ -160,9 +184,15 @@ pub async fn sync_config(
                 database::queries::projects::upsert_target(connection, &upsert_target).await?;
             assert_eq!(upserted.project_id, project.id);
         }
+        let disabled = database::queries::projects::disable_removed_targets(
+            connection,
+            project.id,
+            &kept_names,
+        )
+        .await?;
+        assert!(disabled <= usize::from(database::queries::projects::TARGETS_PER_PROJECT_MAX));
         let targets =
-            database::queries::projects::list_targets_for_project_write(connection, project.id)
-                .await?;
+            database::queries::projects::list_targets_for_project(connection, project.id).await?;
         Ok(SyncProjectConfigOutcome::Synced { project: Box::new(project), targets })
     })
     .await
@@ -205,12 +235,14 @@ pub async fn list(
     pool: &database::Pool,
     include_disabled: bool,
     after: Option<i64>,
-    limit: u16,
-) -> Result<Vec<ProjectWithTargets>, database::Error> {
+    limit: std::num::NonZeroU16,
+) -> Result<ListProjectsPage, database::Error> {
     pool.read(async move |connection| {
-        let projects =
+        let page =
             database::queries::projects::list_projects(connection, include_disabled, after, limit)
                 .await?;
+        let next_after = page.more_after().map(|project| *project.id);
+        let projects = page.into_rows();
         let mut result = Vec::with_capacity(projects.len());
         for project in projects {
             let targets =
@@ -218,7 +250,7 @@ pub async fn list(
                     .await?;
             result.push(ProjectWithTargets { project, targets });
         }
-        Ok(result)
+        Ok(ListProjectsPage { projects: result, next_after })
     })
     .await
 }
@@ -245,12 +277,14 @@ pub async fn set_target_enabled(
     enabled: bool,
 ) -> Result<SetTargetEnabledOutcome, database::Error> {
     pool.write(async move |connection| {
-        match database::queries::projects::set_target_enabled(connection, public_id, enabled)
-            .await?
-        {
-            Some(target) => Ok(SetTargetEnabledOutcome::Updated(target)),
-            None => Ok(SetTargetEnabledOutcome::NotFound),
-        }
+        let Some(target) =
+            database::queries::projects::set_target_enabled(connection, public_id, enabled).await?
+        else {
+            return Ok(SetTargetEnabledOutcome::NotFound);
+        };
+        let project_public_id =
+            database::queries::projects::get_public_id_by_id(connection, target.project_id).await?;
+        Ok(SetTargetEnabledOutcome::Updated { project_public_id, target })
     })
     .await
 }

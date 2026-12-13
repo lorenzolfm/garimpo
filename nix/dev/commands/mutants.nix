@@ -51,7 +51,8 @@
         case "$arg" in
           --) to_nextest=true ;;
           -t | -t* | --timeout | --timeout=* | --minimum-test-timeout | --minimum-test-timeout=* \
-            | --config | --config=* | --no-config | --baseline=skip)
+            | --timeout-multiplier | --timeout-multiplier=* | --build-timeout | --build-timeout=* \
+            | --test-tool | --test-tool=* | --config | --config=* | --no-config | --baseline=skip)
             refuse "$arg"
             ;;
           skip) if [ "$previous" = --baseline ]; then refuse "--baseline skip"; fi ;;
@@ -105,7 +106,7 @@
               )
             )) as $rev
           | ([ $out[0].outcomes[]
-              | select(.summary == "MissedMutant")
+              | select(.summary == "MissedMutant" or .summary == "Timeout")
               | .scenario.Mutant.package
             ] | unique) as $missed
           | ([ $missed[] as $m | ($rev[$m] // [])[] ] | unique) as $start

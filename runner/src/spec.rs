@@ -6,7 +6,9 @@ pub const DEFAULT_MAX_MEMORY_MIB: std::num::NonZeroU32 = nonzero_u32(8_192);
 pub const DEFAULT_MAX_DEADLINE_SECONDS: std::num::NonZeroU32 = nonzero_u32(86_400);
 
 pub const COMMAND_PARTS_MAX: usize = 256;
+pub const COMMAND_PART_BYTES_MAX: usize = 16 * 1024;
 pub const ARGS_MAX: usize = 1_024;
+pub const ARG_BYTES_MAX: usize = 16 * 1024;
 pub const ENV_VARS_MAX: usize = 256;
 pub const METADATA_VALUE_BYTES_MAX: usize = 256;
 pub const IMAGE_BYTES_MAX: usize = 512;
@@ -19,15 +21,23 @@ const DNS_SUBDOMAIN_MAX_LEN: usize = 253;
 const JOB_HANDLE_PREFIX: &str = "garimpo-";
 const UUID_SIMPLE_HEX_LEN: usize = 32;
 
-const RESERVED_ENV_KEYS: [&str; 8] = [
+const RESERVED_ENV_KEYS: [&str; 11] = [
     "GARIMPO_RUN_ID",
     "GARIMPO_PROJECT",
     "GARIMPO_TARGET",
     "GARIMPO_KIND",
     "GARIMPO_COMMIT_REF",
+    "GARIMPO_COMMIT_SHA",
+    "GARIMPO_TIME_BUDGET_SECONDS",
+    "GARIMPO_SEED_CORPUS_DIR",
     "GARIMPO_DATA_DIR",
     "TMPDIR",
     "HOME",
+];
+
+const FORBIDDEN_MOUNT_PREFIXES: [&str; 12] = [
+    "/bin", "/sbin", "/usr", "/etc", "/lib", "/lib64", "/proc", "/sys", "/dev", "/nix", "/run",
+    "/var/run",
 ];
 
 const _: () = assert!(LOG_READ_MAX_BYTES > 0);
@@ -109,8 +119,8 @@ impl RunSpec {
         &self,
         budget: &ResourceBudget,
     ) -> Result<(), crate::error::RunnerError> {
-        validate_metadata_field("project_slug", &self.project_slug, false)?;
-        validate_metadata_field("target_name", &self.target_name, false)?;
+        validate_path_segment_metadata("project_slug", &self.project_slug)?;
+        validate_path_segment_metadata("target_name", &self.target_name)?;
         validate_metadata_field("commit_ref", &self.commit_ref, true)?;
 
         if self.cpu_millicores > budget.max_cpu_millicores {
@@ -163,12 +173,13 @@ impl RunSpec {
             });
         }
         if self.image.trim().is_empty()
+            || self.image.starts_with('-')
             || self.image.chars().any(|ch| ch.is_whitespace() || ch.is_control())
         {
             return Err(crate::error::RunnerError::InvalidSpec {
                 field: "image",
-                reason: "must be a non-empty container image reference without whitespace or \
-                         control characters"
+                reason: "must be a non-empty container image reference not starting with '-' and \
+                         without whitespace or control characters"
                     .to_owned(),
             });
         }
@@ -194,6 +205,26 @@ impl RunSpec {
         }
         Ok(())
     }
+}
+
+fn validate_path_segment_metadata(
+    field: &'static str,
+    value: &str,
+) -> Result<(), crate::error::RunnerError> {
+    validate_metadata_field(field, value, false)?;
+    if value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.chars().any(char::is_whitespace)
+    {
+        return Err(crate::error::RunnerError::InvalidSpec {
+            field,
+            reason: "must be a single path segment without '/', '\\', '..', or whitespace"
+                .to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn validate_metadata_field(
@@ -235,10 +266,13 @@ pub(crate) fn validate_data_mount_path(path: &str) -> Result<(), crate::error::R
             reason: format!("must be at most {DATA_MOUNT_PATH_BYTES_MAX} bytes"),
         });
     }
-    if path.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+    if path
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, ':' | ',' | '\\'))
+    {
         return Err(crate::error::RunnerError::InvalidSpec {
             field: "data_mount_path",
-            reason: "must not contain control characters or whitespace".to_owned(),
+            reason: "must not contain control characters, whitespace, ':', ',', or '\\'".to_owned(),
         });
     }
     if path == "/" {
@@ -252,6 +286,14 @@ pub(crate) fn validate_data_mount_path(path: &str) -> Result<(), crate::error::R
             field: "data_mount_path",
             reason: "must not collide with '/tmp' emptyDir mount".to_owned(),
         });
+    }
+    for prefix in FORBIDDEN_MOUNT_PREFIXES {
+        if path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/')) {
+            return Err(crate::error::RunnerError::InvalidSpec {
+                field: "data_mount_path",
+                reason: format!("must not mount over system path '{prefix}'"),
+            });
+        }
     }
     let remainder = path.strip_prefix('/').unwrap_or("");
     for segment in remainder.split('/') {
@@ -281,6 +323,12 @@ fn validate_command_and_args(
         });
     }
     for part in command {
+        if part.len() > COMMAND_PART_BYTES_MAX {
+            return Err(crate::error::RunnerError::InvalidSpec {
+                field: "command",
+                reason: format!("each command part must be at most {COMMAND_PART_BYTES_MAX} bytes"),
+            });
+        }
         if part.contains('\0') {
             return Err(crate::error::RunnerError::InvalidSpec {
                 field: "command",
@@ -295,6 +343,12 @@ fn validate_command_and_args(
         });
     }
     for arg in args {
+        if arg.len() > ARG_BYTES_MAX {
+            return Err(crate::error::RunnerError::InvalidSpec {
+                field: "args",
+                reason: format!("each arg must be at most {ARG_BYTES_MAX} bytes"),
+            });
+        }
         if arg.contains('\0') {
             return Err(crate::error::RunnerError::InvalidSpec {
                 field: "args",
