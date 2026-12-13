@@ -34,20 +34,34 @@ const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < crate::shutdown::FL
 
 #[tokio::main]
 async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
-    let command = crate::commands::Command::parse(std::env::args_os().skip(1))?;
-    let settings = crate::environment::Settings::read()?;
+    let command = match crate::commands::Command::parse(std::env::args_os().skip(1)) {
+        Ok(command) => command,
+        Err(error) => {
+            use std::io::Write as _;
+            drop(writeln!(std::io::stderr().lock(), "{error}"));
+            return Ok(std::process::ExitCode::from(2));
+        },
+    };
     match command {
-        crate::commands::Command::Serve => serve(settings).await,
+        crate::commands::Command::Help => {
+            crate::commands::write_usage(&mut std::io::stdout().lock())?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::Version => {
+            crate::commands::write_version(&mut std::io::stdout().lock())?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::Serve => serve(crate::environment::Settings::read()?).await,
         crate::commands::Command::AdminCreate => {
-            crate::commands::admin_create(settings).await?;
+            crate::commands::admin_create(crate::environment::Settings::read()?).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::AdminDeactivate => {
-            crate::commands::admin_deactivate(settings).await?;
+            crate::commands::admin_deactivate(crate::environment::Settings::read()?).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::AdminRemovePasskeys => {
-            crate::commands::admin_remove_passkeys(settings).await?;
+            crate::commands::admin_remove_passkeys(crate::environment::Settings::read()?).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
     }
