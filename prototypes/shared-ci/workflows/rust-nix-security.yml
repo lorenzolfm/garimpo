@@ -288,6 +288,9 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+    concurrency:
+      group: nixpkgs-update-${{ github.repository }}
+      cancel-in-progress: false
     env:
       BRANCH: nixpkgs-update
       BASE: ${{ needs.update.outputs.base }}

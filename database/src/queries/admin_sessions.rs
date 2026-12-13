@@ -1,9 +1,40 @@
 use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
+use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 use sha2::Digest as _;
 use std::io::Write as _;
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
+    for crate::schema::admin_sessions::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_user_passwords::table>
+    for crate::schema::admin_sessions::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_sessions::table>
+    for crate::schema::admin_users::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_user_passwords::table>
+    for crate::schema::admin_users::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_sessions::table>
+    for crate::schema::admin_user_passwords::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
+    for crate::schema::admin_user_passwords::table
+{
+}
 
 pub const IDLE_MAX: std::time::Duration = std::time::Duration::from_mins(30);
 
@@ -193,6 +224,44 @@ pub async fn find_by_token(
         .load_at_most_one(connection)
         .await?;
     row.map(Session::from_row).transpose()
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::admin_sessions, check_for_backend(diesel::pg::Pg))]
+struct ActiveSessionRow {
+    #[diesel(embed)]
+    session: Row,
+    #[diesel(embed)]
+    admin: crate::queries::admin_users::ActiveRow,
+    #[diesel(embed)]
+    password: crate::queries::admin_user_passwords::Password,
+}
+
+pub async fn find_active_by_token(
+    connection: &mut crate::ReadConnection<'_>,
+    token: &TokenDigest,
+) -> Result<Option<(Session, crate::queries::admin_users::ActiveAdmin)>, crate::Error> {
+    let row =
+        crate::schema::admin_sessions::table
+            .inner_join(crate::schema::admin_users::table.on(
+                crate::schema::admin_sessions::admin_user_id.eq(crate::schema::admin_users::id),
+            ))
+            .inner_join(
+                crate::schema::admin_user_passwords::table
+                    .on(crate::schema::admin_user_passwords::admin_user_id
+                        .eq(crate::schema::admin_users::id)),
+            )
+            .filter(crate::schema::admin_sessions::token_sha256.eq(token))
+            .filter(crate::queries::admin_users::active())
+            .select(ActiveSessionRow::as_select())
+            .load_at_most_one(connection)
+            .await?;
+    row.map(|ActiveSessionRow { session, admin, password }| {
+        let session = Session::from_row(session)?;
+        let admin = crate::queries::admin_users::ActiveAdmin::from_row(admin, password);
+        Ok((session, admin))
+    })
+    .transpose()
 }
 
 fn open() -> diesel::dsl::IsNull<crate::schema::admin_sessions::ended_at> {

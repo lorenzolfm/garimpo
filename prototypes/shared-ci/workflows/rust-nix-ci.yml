@@ -9,8 +9,9 @@
 #   both `github.actor` and `github.triggering_actor` to be `inputs.trusted_actor`;
 #   forks, untrusted events and re-runs by anyone else fall back to GitHub-hosted
 #   `ubuntu-latest`.
-# - Draft PRs are skipped (`!github.event.pull_request.draft`); callers MUST include
-#   `ready_for_review` in `on.pull_request.types` so un-drafting triggers CI.
+# - Draft PRs run CI unless the caller sets `skip_draft_prs: true`. A skipped job
+#   passes required checks, so a caller that sets it MUST include `ready_for_review`
+#   in `on.pull_request.types`, or un-drafting leaves the PR mergeable without CI.
 # - Attic authentication and cache pushes are gated to trusted pushes to
 #   `refs/heads/main`, keeping pull requests read-only against Attic.
 # - All Nix checks + optional extra outputs run in ONE consolidated job via
@@ -62,6 +63,12 @@ on:
         description: Skip derivations already present in configured binary caches
         type: boolean
         default: false
+      skip_draft_prs:
+        description: >-
+          Skip the job on draft pull requests (the caller MUST then include
+          `ready_for_review` in `on.pull_request.types`)
+        type: boolean
+        default: false
       run_dev_deny:
         description: Run `nix run --no-update-lock-file .#dev -- deny` (online RustSec advisories)
         type: boolean
@@ -105,7 +112,7 @@ jobs:
   # Defense in depth: the self-hosted runner dispatcher MUST also verify
   # sender/triggering_actor == trusted_actor and non-fork before spawning a runner.
   nix:
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !(inputs.skip_draft_prs && github.event.pull_request.draft) }}
     runs-on: >-
       ${{
         (inputs.self_hosted_runner != ''

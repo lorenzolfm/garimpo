@@ -62,6 +62,16 @@ impl MemoryLogSink {
         }
         String::from_utf8_lossy(&combined).into_owned()
     }
+
+    #[must_use]
+    pub fn stream_text(&self, stream: LogStream) -> String {
+        let guard = self.chunks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut combined = Vec::new();
+        for chunk in guard.iter().filter(|chunk| chunk.stream == stream) {
+            combined.extend_from_slice(&chunk.data);
+        }
+        String::from_utf8_lossy(&combined).into_owned()
+    }
 }
 
 impl LogSink for MemoryLogSink {

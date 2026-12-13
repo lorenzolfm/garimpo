@@ -267,7 +267,7 @@ struct Row {
 
 #[derive(Debug, Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::admin_users, check_for_backend(diesel::pg::Pg))]
-struct ActiveRow {
+pub(crate) struct ActiveRow {
     id: crate::types::AdminUserId,
     public_id: crate::types::Uuidv7,
 }
@@ -290,6 +290,14 @@ pub struct ActiveAdmin {
 }
 
 impl ActiveAdmin {
+    pub(crate) const fn from_row(
+        row: ActiveRow,
+        password: crate::queries::admin_user_passwords::Password,
+    ) -> Self {
+        let ActiveRow { id, public_id } = row;
+        Self { id, public_id, password }
+    }
+
     #[must_use]
     pub const fn id(&self) -> crate::types::AdminUserId {
         self.id
@@ -357,19 +365,29 @@ pub async fn find(
     Ok(with_its(row, password))
 }
 
+#[cfg(feature = "testing")]
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::admin_users, check_for_backend(diesel::pg::Pg))]
+struct ActiveWithPasswordRow {
+    #[diesel(embed)]
+    admin: ActiveRow,
+    #[diesel(embed)]
+    password: crate::queries::admin_user_passwords::Password,
+}
+
+#[cfg(feature = "testing")]
 pub async fn find_active(
     connection: &mut crate::ReadConnection<'_>,
     id: crate::types::AdminUserId,
 ) -> Result<ActiveAdmin, crate::Error> {
-    let row = crate::schema::admin_users::table
-        .find(id)
+    let ActiveWithPasswordRow { admin, password } = crate::schema::admin_users::table
+        .inner_join(crate::schema::admin_user_passwords::table)
+        .filter(crate::schema::admin_users::id.eq(id))
         .filter(active())
-        .select(ActiveRow::as_select())
+        .select(ActiveWithPasswordRow::as_select())
         .load_one(connection)
         .await?;
-    let password = crate::queries::admin_user_passwords::find(connection, row.id).await?;
-    let ActiveRow { id, public_id } = row;
-    Ok(ActiveAdmin { id, public_id, password })
+    Ok(ActiveAdmin::from_row(admin, password))
 }
 
 #[derive(

@@ -17,13 +17,14 @@
   ];
 
   function isActive(href: string): boolean {
-    if (page.error) {
+    const routeId = page.route.id;
+    if (page.error || routeId === null) {
       return false;
     }
     if (href === "/") {
-      return page.url.pathname === "/";
+      return routeId === "/";
     }
-    return page.url.pathname.startsWith(href);
+    return routeId === href || routeId.startsWith(`${href}/`);
   }
 </script>
 
@@ -60,7 +61,6 @@
           Control Plane
         </span>
       </div>
-
       <div class="flex items-center gap-6">
         <nav aria-label="Primary" class="flex items-center gap-5 sm:gap-7">
           {#each navItems as item (item.href)}
