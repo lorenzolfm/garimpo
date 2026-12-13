@@ -365,6 +365,7 @@ pub async fn find(
     Ok(with_its(row, password))
 }
 
+#[cfg(feature = "testing")]
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::admin_users, check_for_backend(diesel::pg::Pg))]
 struct ActiveWithPasswordRow {
@@ -374,6 +375,7 @@ struct ActiveWithPasswordRow {
     password: crate::queries::admin_user_passwords::Password,
 }
 
+#[cfg(feature = "testing")]
 pub async fn find_active(
     connection: &mut crate::ReadConnection<'_>,
     id: crate::types::AdminUserId,
