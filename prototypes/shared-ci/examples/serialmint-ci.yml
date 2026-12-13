@@ -44,6 +44,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     uses: lorenzolfm/nix-ci/.github/workflows/rust-nix-publish.yml@<PINNED_COMMIT_SHA>
     with:
       nix_ci_flake: github:lorenzolfm/nix-ci/<PINNED_COMMIT_SHA>

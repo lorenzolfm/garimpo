@@ -445,207 +445,272 @@
             '';
           };
 
-          nixCiPublish = pkgs.writeShellApplication {
-            name = "nix-ci-publish";
-            runtimeInputs = [
-              pkgs.coreutils
-              pkgs.jq
-              pkgs.nix
-              pkgs.skopeo
-            ];
-            text = ''
-              usage() {
-                cat <<'EOF'
-              usage: nix-ci-publish --images-json <json> --repository <owner/repo> --sha <sha> [options]
+          mkNixCiPublish =
+            nixPkg:
+            pkgs.writeShellApplication {
+              name = "nix-ci-publish";
+              runtimeInputs = [
+                pkgs.coreutils
+                pkgs.jq
+                nixPkg
+                pkgs.skopeo
+              ];
+              text = ''
+                usage() {
+                  cat <<'EOF'
+                usage: nix-ci-publish --images-json <json> --repository <owner/repo> --sha <sha> [options]
 
-              Build Nix OCI image archives and push them to a container registry via skopeo
-              (no Docker daemon required; works on rootless Kubernetes and GitHub-hosted runners).
+                Build Nix OCI image archives and push them to a container registry via skopeo
+                (no Docker daemon required; works on rootless Kubernetes and GitHub-hosted runners).
 
-              Options:
-                --images-json <json>    JSON array of {"attr":"...","suffix":""} objects (required)
-                --repository <repo>     Repository path, e.g. owner/repo (required)
-                --sha <sha>             Git commit SHA for the :sha-<sha> tag (required)
-                --registry <host>       Registry hostname (default: ghcr.io)
-                --username <user>       Registry login username (required unless --dest-dir)
-                --tag-latest <name>     Additional tag to push (e.g. "main" when on branch tip)
-                --flake <ref>           Flake reference (default: .)
-                --dest-dir <path>       Copy images to local dir:<path> instead of pushing (for testing)
-                -h, --help              Show this help
+                Options:
+                  --images-json <json>       JSON array of {"attr":"...","suffix":""} objects (required)
+                  --repository <repo>        Repository path, e.g. owner/repo (required)
+                  --sha <sha>                Git commit SHA for the :sha-<sha> tag (required)
+                  --registry <host>          Registry hostname (default: ghcr.io)
+                  --username <user>          Registry login username (required unless --dest-dir)
+                  --tag-latest <name>        Additional tag to push (e.g. "main" when on branch tip)
+                  --flake <ref>              Flake reference (default: .)
+                  --dest-dir <path>          Copy images to local dir:<path> instead of pushing (for testing)
+                  --digest-manifest <path>   Write JSON array of published image digests to <path>
+                  -h, --help                 Show this help
 
-              Environment:
-                REGISTRY_TOKEN          Registry password/token (required unless --dest-dir)
-              EOF
-              }
+                Environment:
+                  REGISTRY_TOKEN             Registry password/token (required unless --dest-dir)
+                EOF
+                }
 
-              die_usage() {
-                echo "nix-ci-publish: $1" >&2
-                usage >&2
-                exit 2
-              }
-
-              require_arg() {
-                local opt="$1"
-                local count="$2"
-                local val="''${3:-}"
-                if [[ "$count" -lt 2 || -z "$val" ]]; then
-                  die_usage "$opt requires a non-empty argument"
-                fi
-              }
-
-              images_json=""
-              repository=""
-              sha=""
-              registry="ghcr.io"
-              username=""
-              tag_latest=""
-              flake="."
-              dest_dir=""
-
-              while [[ $# -gt 0 ]]; do
-                case "$1" in
-                  --images-json)
-                    require_arg "$1" "$#" "''${2:-}"
-                    images_json="$2"
-                    shift 2
-                    ;;
-                  --repository)
-                    require_arg "$1" "$#" "''${2:-}"
-                    repository="$2"
-                    shift 2
-                    ;;
-                  --sha)
-                    require_arg "$1" "$#" "''${2:-}"
-                    sha="$2"
-                    shift 2
-                    ;;
-                  --registry)
-                    require_arg "$1" "$#" "''${2:-}"
-                    registry="$2"
-                    shift 2
-                    ;;
-                  --username)
-                    require_arg "$1" "$#" "''${2:-}"
-                    username="$2"
-                    shift 2
-                    ;;
-                  --tag-latest)
-                    require_arg "$1" "$#" "''${2:-}"
-                    tag_latest="$2"
-                    shift 2
-                    ;;
-                  --flake)
-                    require_arg "$1" "$#" "''${2:-}"
-                    flake="$2"
-                    shift 2
-                    ;;
-                  --dest-dir)
-                    require_arg "$1" "$#" "''${2:-}"
-                    dest_dir="$2"
-                    shift 2
-                    ;;
-                  -h | --help)
-                    usage
-                    exit 0
-                    ;;
-                  *)
-                    die_usage "unknown option: $1"
-                    ;;
-                esac
-              done
-
-              if [[ -z "$images_json" ]]; then
-                die_usage "--images-json is required"
-              fi
-              if [[ -z "$repository" ]]; then
-                die_usage "--repository is required"
-              fi
-              if [[ ! "$sha" =~ ^[0-9a-fA-F]{7,64}$ ]]; then
-                die_usage "--sha must be a hex commit SHA, got: $sha"
-              fi
-              if [[ -n "$tag_latest" && ! "$tag_latest" =~ ^[A-Za-z0-9._-]+$ ]]; then
-                die_usage "--tag-latest contains invalid characters: $tag_latest"
-              fi
-
-              if ! jq -e '
-                type == "array"
-                and length > 0
-                and all(.[];
-                  type == "object"
-                  and ((keys - ["attr", "suffix"]) | length == 0)
-                  and (.attr | type == "string" and length > 0)
-                  and ((.suffix // "") | type == "string" and test("^([-a-z0-9._/]*)$"))
-                )
-              ' >/dev/null 2>&1 <<< "$images_json"; then
-                die_usage "--images-json must be a non-empty JSON array of {attr, suffix?} objects"
-              fi
-
-              if [[ -z "$dest_dir" ]]; then
-                if [[ -z "$username" ]]; then
-                  die_usage "--username is required when pushing to a registry"
-                fi
-                if [[ -z "''${REGISTRY_TOKEN:-}" ]]; then
-                  echo "nix-ci-publish: REGISTRY_TOKEN must be set when pushing to a registry" >&2
+                die_usage() {
+                  echo "nix-ci-publish: $1" >&2
+                  usage >&2
                   exit 2
+                }
+
+                require_arg() {
+                  local opt="$1"
+                  local count="$2"
+                  local val="''${3:-}"
+                  if [[ "$count" -lt 2 || -z "$val" ]]; then
+                    die_usage "$opt requires a non-empty argument"
+                  fi
+                }
+
+                images_json=""
+                repository=""
+                sha=""
+                registry="ghcr.io"
+                username=""
+                tag_latest=""
+                flake="."
+                dest_dir=""
+                digest_manifest=""
+
+                while [[ $# -gt 0 ]]; do
+                  case "$1" in
+                    --images-json)
+                      require_arg "$1" "$#" "''${2:-}"
+                      images_json="$2"
+                      shift 2
+                      ;;
+                    --repository)
+                      require_arg "$1" "$#" "''${2:-}"
+                      repository="$2"
+                      shift 2
+                      ;;
+                    --sha)
+                      require_arg "$1" "$#" "''${2:-}"
+                      sha="$2"
+                      shift 2
+                      ;;
+                    --registry)
+                      require_arg "$1" "$#" "''${2:-}"
+                      registry="$2"
+                      shift 2
+                      ;;
+                    --username)
+                      require_arg "$1" "$#" "''${2:-}"
+                      username="$2"
+                      shift 2
+                      ;;
+                    --tag-latest)
+                      require_arg "$1" "$#" "''${2:-}"
+                      tag_latest="$2"
+                      shift 2
+                      ;;
+                    --flake)
+                      require_arg "$1" "$#" "''${2:-}"
+                      flake="$2"
+                      shift 2
+                      ;;
+                    --dest-dir)
+                      require_arg "$1" "$#" "''${2:-}"
+                      dest_dir="$2"
+                      shift 2
+                      ;;
+                    --digest-manifest)
+                      require_arg "$1" "$#" "''${2:-}"
+                      digest_manifest="$2"
+                      shift 2
+                      ;;
+                    -h | --help)
+                      usage
+                      exit 0
+                      ;;
+                    *)
+                      die_usage "unknown option: $1"
+                      ;;
+                  esac
+                done
+
+                if [[ -z "$images_json" ]]; then
+                  die_usage "--images-json is required"
                 fi
-              fi
-
-              old_umask="$(umask)"
-              umask 077
-              work_dir="$(mktemp --directory)"
-              umask "$old_umask"
-              trap 'rm -rf -- "$work_dir"' EXIT
-
-              policy="$work_dir/policy.json"
-              cat > "$policy" <<'EOF'
-              {"default":[{"type":"insecureAcceptAnything"}]}
-              EOF
-
-              authfile="$work_dir/auth.json"
-              if [[ -z "$dest_dir" ]]; then
-                skopeo login \
-                  --authfile "$authfile" \
-                  --username "$username" \
-                  --password-stdin \
-                  "$registry" <<< "$REGISTRY_TOKEN"
-              fi
-
-              repo_lower="''${repository,,}"
-              count="$(jq 'length' <<< "$images_json")"
-              for ((i = 0; i < count; i++)); do
-                attr="$(jq -r --argjson i "$i" '.[$i].attr' <<< "$images_json")"
-                suffix="$(jq -r --argjson i "$i" '.[$i].suffix // ""' <<< "$images_json")"
-                out_link="$work_dir/image-$i"
-
-                nix build -L --no-update-lock-file --out-link "$out_link" "''${flake}#''${attr}"
-                archive="$(readlink -f "$out_link")"
-                if [[ ! -f "$archive" ]]; then
-                  echo "nix-ci-publish: expected archive file at $archive for $attr" >&2
-                  exit 1
+                if [[ -z "$repository" ]]; then
+                  die_usage "--repository is required"
+                fi
+                if [[ ! "$sha" =~ ^[0-9a-fA-F]{7,64}$ ]]; then
+                  die_usage "--sha must be a hex commit SHA, got: $sha"
+                fi
+                if [[ -n "$tag_latest" && ! "$tag_latest" =~ ^[A-Za-z0-9._-]+$ ]]; then
+                  die_usage "--tag-latest contains invalid characters: $tag_latest"
                 fi
 
-                if [[ -n "$dest_dir" ]]; then
-                  mkdir -p "$dest_dir/$i"
-                  skopeo copy --policy "$policy" "docker-archive:$archive" "dir:$dest_dir/$i"
-                else
+                if ! jq -e '
+                  type == "array"
+                  and length > 0
+                  and all(.[];
+                    type == "object"
+                    and ((keys - ["attr", "suffix"]) | length == 0)
+                    and (.attr | type == "string" and length > 0)
+                    and ((.suffix // "") | type == "string" and test("^([-a-z0-9._/]*)$"))
+                  )
+                ' >/dev/null 2>&1 <<< "$images_json"; then
+                  die_usage "--images-json must be a non-empty JSON array of {attr, suffix?} objects"
+                fi
+
+                if [[ -z "$dest_dir" ]]; then
+                  if [[ -z "$username" ]]; then
+                    die_usage "--username is required when pushing to a registry"
+                  fi
+                  if [[ -z "''${REGISTRY_TOKEN:-}" ]]; then
+                    echo "nix-ci-publish: REGISTRY_TOKEN must be set when pushing to a registry" >&2
+                    exit 2
+                  fi
+                fi
+
+                old_umask="$(umask)"
+                umask 077
+                work_dir="$(mktemp --directory)"
+                umask "$old_umask"
+                trap 'rm -rf -- "$work_dir"' EXIT
+
+                repo_lower="''${repository,,}"
+
+                policy="$work_dir/policy.json"
+                jq -n \
+                  --arg registry "$registry" \
+                  --arg repo "$repo_lower" \
+                  --argjson images "$images_json" \
+                  '{
+                    default: [{type: "reject"}],
+                    transports: {
+                      "docker-archive": {
+                        "": [{type: "insecureAcceptAnything"}]
+                      },
+                      docker: (
+                        $images
+                        | map({
+                            key: "\($registry)/\($repo)\(.suffix // "")",
+                            value: [{type: "insecureAcceptAnything"}]
+                          })
+                        | from_entries
+                      )
+                    }
+                  }' > "$policy"
+
+                authfile="$work_dir/auth.json"
+                if [[ -z "$dest_dir" ]]; then
+                  skopeo login \
+                    --authfile "$authfile" \
+                    --username "$username" \
+                    --password-stdin \
+                    "$registry" <<< "$REGISTRY_TOKEN"
+                fi
+
+                manifest_parts=()
+                count="$(jq 'length' <<< "$images_json")"
+                for ((i = 0; i < count; i++)); do
+                  attr="$(jq -r --argjson i "$i" '.[$i].attr' <<< "$images_json")"
+                  suffix="$(jq -r --argjson i "$i" '.[$i].suffix // ""' <<< "$images_json")"
                   target="''${registry}/''${repo_lower}''${suffix}"
-                  skopeo copy \
-                    --policy "$policy" \
-                    --retry-times 3 \
-                    --dest-authfile "$authfile" \
-                    "docker-archive:$archive" \
-                    "docker://''${target}:sha-''${sha}"
-                  if [[ -n "$tag_latest" ]]; then
+                  out_link="$work_dir/image-$i"
+                  digest_file="$work_dir/digest-$i"
+
+                  nix build -L --no-update-lock-file --out-link "$out_link" "''${flake}#''${attr}"
+                  archive="$(readlink -f "$out_link")"
+                  if [[ ! -f "$archive" ]]; then
+                    echo "nix-ci-publish: expected archive file at $archive for $attr" >&2
+                    exit 1
+                  fi
+
+                  if [[ -n "$dest_dir" ]]; then
+                    mkdir -p "$dest_dir/$i"
+                    skopeo copy \
+                      --policy "$policy" \
+                      --digestfile "$digest_file" \
+                      "docker-archive:$archive" \
+                      "dir:$dest_dir/$i"
+                  else
                     skopeo copy \
                       --policy "$policy" \
                       --retry-times 3 \
                       --dest-authfile "$authfile" \
+                      --digestfile "$digest_file" \
                       "docker-archive:$archive" \
+                      "docker://''${target}:sha-''${sha}"
+                  fi
+
+                  digest="$(tr -d '[:space:]' < "$digest_file")"
+                  if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                    echo "nix-ci-publish: invalid digest captured for $attr: $digest" >&2
+                    exit 1
+                  fi
+
+                  if [[ -z "$dest_dir" && -n "$tag_latest" ]]; then
+                    skopeo copy \
+                      --policy "$policy" \
+                      --retry-times 3 \
+                      --src-authfile "$authfile" \
+                      --dest-authfile "$authfile" \
+                      "docker://''${target}@''${digest}" \
                       "docker://''${target}:''${tag_latest}"
                   fi
+
+                  record_file="$work_dir/record-$i.json"
+                  jq -n \
+                    --arg attr "$attr" \
+                    --arg image "$target" \
+                    --arg digest "$digest" \
+                    --arg sha_tag "sha-''${sha}" \
+                    --arg tag_latest "$tag_latest" \
+                    '{
+                      attr: $attr,
+                      image: $image,
+                      digest: $digest,
+                      tags: (if $tag_latest == "" then [$sha_tag] else [$sha_tag, $tag_latest] end)
+                    }' > "$record_file"
+                  manifest_parts+=("$record_file")
+                done
+
+                if [[ -n "$digest_manifest" ]]; then
+                  mkdir -p "$(dirname "$digest_manifest")"
+                  jq -s '.' "''${manifest_parts[@]}" > "$work_dir/digest-manifest.json"
+                  cp "$work_dir/digest-manifest.json" "$digest_manifest"
                 fi
-              done
-            '';
-          };
+              '';
+            };
+
+          nixCiPublish = mkNixCiPublish pkgs.nix;
 
           # Helper to construct a minimal synthetic Docker archive tarball for testing mkCheckedImage.
           mkSyntheticImage =
@@ -662,7 +727,16 @@
                 touch "work/layer/"${pkgs.lib.escapeShellArg file}
               '') files}
               tar -C work/layer -cf work/layer.tar .
-              jq -n --arg user ${pkgs.lib.escapeShellArg user} '{config: {User: $user}}' > work/config.json
+              layer_sha="$(sha256sum work/layer.tar | cut -d' ' -f1)"
+              jq -n \
+                --arg user ${pkgs.lib.escapeShellArg user} \
+                --arg diff_id "sha256:$layer_sha" \
+                '{
+                  architecture: "amd64",
+                  os: "linux",
+                  config: {User: $user},
+                  rootfs: {type: "layers", diff_ids: [$diff_id]}
+                }' > work/config.json
               jq -n '[{Config: "config.json", Layers: ["layer.tar"]}]' > work/manifest.json
               tar -C work -czf "$out" manifest.json config.json layer.tar
             '';
@@ -672,6 +746,29 @@
             user = "65532:65532";
             files = [ "bin/app" ];
           };
+
+          stubNix = pkgs.writeShellScriptBin "nix" ''
+            set -euo pipefail
+            out_link=""
+            while [[ $# -gt 0 ]]; do
+              case "$1" in
+                --out-link)
+                  out_link="$2"
+                  shift 2
+                  ;;
+                *)
+                  shift
+                  ;;
+              esac
+            done
+            if [[ -z "$out_link" ]]; then
+              echo "stub nix: missing --out-link" >&2
+              exit 1
+            fi
+            ln -s ${pkgs.lib.escapeShellArg "${validSyntheticImage}"} "$out_link"
+          '';
+
+          nixCiPublishTest = mkNixCiPublish stubNix;
 
           validVulnixToml = pkgs.writeText "vulnix.toml" ''
             [example-pkg]
@@ -715,31 +812,79 @@
               touch "$out"
             '';
 
-            nix-ci-publish-cli = pkgs.runCommand "nix-ci-publish-cli" { } ''
-              set -euo pipefail
-              bin=${pkgs.lib.getExe nixCiPublish}
+            nix-ci-publish-cli =
+              pkgs.runCommand "nix-ci-publish-cli" { nativeBuildInputs = [ pkgs.jq ]; } ''
+                set -euo pipefail
+                bin=${pkgs.lib.getExe nixCiPublish}
+                test_bin=${pkgs.lib.getExe nixCiPublishTest}
 
-              "$bin" --help > /dev/null
+                "$bin" --help > /dev/null
 
-              assert_rejects() {
-                local status=0
-                "$bin" "$@" >/dev/null 2>&1 || status=$?
-                if [[ "$status" -ne 2 ]]; then
-                  echo "expected exit 2 for: $*, got $status" >&2
-                  exit 1
-                fi
-              }
+                assert_rejects() {
+                  local status=0
+                  "$bin" "$@" >/dev/null 2>&1 || status=$?
+                  if [[ "$status" -ne 2 ]]; then
+                    echo "expected exit 2 for: $*, got $status" >&2
+                    exit 1
+                  fi
+                }
 
-              assert_rejects
-              assert_rejects --images-json '[]' --repository owner/repo --sha abcdef1 --dest-dir /tmp
-              assert_rejects --images-json '[{"attr":""}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp
-              assert_rejects --images-json '[{"attr":"pkg","suffix":"BAD_UPPER"}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp
-              assert_rejects --images-json '[{"attr":"pkg","extra":1}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp
-              assert_rejects --images-json '[{"attr":"pkg"}]' --repository owner/repo --sha not-a-sha --dest-dir /tmp
-              assert_rejects --images-json '[{"attr":"pkg"}]' --repository owner/repo --sha abcdef1
+                assert_rejects
+                assert_rejects --images-json '[]' --repository owner/repo --sha abcdef1 --dest-dir /tmp
+                assert_rejects --images-json '[{"attr":""}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp
+                assert_rejects --images-json '[{"attr":"pkg","suffix":"BAD_UPPER"}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp
+                assert_rejects --images-json '[{"attr":"pkg","extra":1}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp
+                assert_rejects --images-json '[{"attr":"pkg"}]' --repository owner/repo --sha not-a-sha --dest-dir /tmp
+                assert_rejects --images-json '[{"attr":"pkg"}]' --repository owner/repo --sha abcdef1
+                assert_rejects --images-json '[{"attr":"pkg"}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp --digest-manifest
+                assert_rejects --images-json '[{"attr":"pkg"}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp --digest-manifest ""
 
-              touch "$out"
-            '';
+                dest_single="$TMPDIR/dest-single"
+                manifest_single="$TMPDIR/out/single-digests.json"
+                "$test_bin" \
+                  --images-json '[{"attr":"packages.x86_64-linux.image","suffix":""}]' \
+                  --repository Owner/Repo \
+                  --sha abcdef1 \
+                  --dest-dir "$dest_single" \
+                  --digest-manifest "$manifest_single"
+
+                test -f "$dest_single/0/manifest.json"
+                jq -e '
+                  type == "array"
+                  and length == 1
+                  and .[0].attr == "packages.x86_64-linux.image"
+                  and .[0].image == "ghcr.io/owner/repo"
+                  and (.[0].digest | test("^sha256:[0-9a-f]{64}$"))
+                  and .[0].tags == ["sha-abcdef1"]
+                ' "$manifest_single" > /dev/null
+
+                dest_multi="$TMPDIR/dest-multi"
+                manifest_multi="$TMPDIR/out/multi-digests.json"
+                "$test_bin" \
+                  --images-json '[{"attr":"packages.x86_64-linux.image","suffix":""},{"attr":"packages.x86_64-linux.fuzz-image","suffix":"-fuzz"}]' \
+                  --repository Owner/Repo \
+                  --sha abcdef1 \
+                  --tag-latest main \
+                  --dest-dir "$dest_multi" \
+                  --digest-manifest "$manifest_multi"
+
+                test -f "$dest_multi/0/manifest.json"
+                test -f "$dest_multi/1/manifest.json"
+                jq -e '
+                  type == "array"
+                  and length == 2
+                  and .[0].attr == "packages.x86_64-linux.image"
+                  and .[0].image == "ghcr.io/owner/repo"
+                  and (.[0].digest | test("^sha256:[0-9a-f]{64}$"))
+                  and .[0].tags == ["sha-abcdef1", "main"]
+                  and .[1].attr == "packages.x86_64-linux.fuzz-image"
+                  and .[1].image == "ghcr.io/owner/repo-fuzz"
+                  and (.[1].digest | test("^sha256:[0-9a-f]{64}$"))
+                  and .[1].tags == ["sha-abcdef1", "main"]
+                ' "$manifest_multi" > /dev/null
+
+                touch "$out"
+              '';
 
             checked-image-valid = ciLib.mkCheckedImage {
               pname = "synthetic-valid";

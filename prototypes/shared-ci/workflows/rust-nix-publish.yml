@@ -13,6 +13,8 @@
 #   permissions:
 #     contents: read
 #     packages: write
+#     id-token: write
+#     attestations: write
 
 name: rust-nix-publish
 
@@ -43,6 +45,10 @@ on:
         description: Timeout for the publish job (>= 1)
         type: number
         default: 30
+    outputs:
+      digests_json:
+        description: JSON array of published image records ({attr, image, digest, tags})
+        value: ${{ jobs.publish.outputs.digests_json }}
 
 jobs:
   publish:
@@ -62,6 +68,10 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digests_json: ${{ steps.publish.outputs.digests_json }}
     concurrency:
       group: publish-${{ github.repository }}
       cancel-in-progress: false
@@ -143,6 +153,7 @@ jobs:
           gc-max-store-size: 4G
 
       - name: Build and push OCI images to GHCR
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           REGISTRY_TOKEN: ${{ github.token }}
@@ -151,14 +162,55 @@ jobs:
         run: |
           set -euo pipefail
           tip="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          manifest="$RUNNER_TEMP/digest-manifest.json"
+          checksums="$RUNNER_TEMP/subject-checksums.txt"
           args=(
             --images-json "$IMAGES_JSON"
             --repository "$GITHUB_REPOSITORY"
             --sha "$GITHUB_SHA"
             --username "$GITHUB_ACTOR"
             --flake .
+            --digest-manifest "$manifest"
           )
           if [[ "$tip" == "$GITHUB_SHA" ]]; then
             args+=(--tag-latest main)
           fi
           nix run --no-update-lock-file "$NIX_CI_FLAKE#nix-ci-publish" -- "${args[@]}"
+
+          if ! jq -e '
+            type == "array"
+            and length > 0
+            and all(.[];
+              (.image | type == "string" and length > 0)
+              and (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$"))
+            )
+          ' "$manifest" >/dev/null; then
+            echo "digest manifest is missing or malformed: $manifest" >&2
+            exit 1
+          fi
+
+          jq -r '.[] | "\(.digest | sub("^sha256:"; ""))  \(.image)"' "$manifest" > "$checksums"
+          digests_json="$(jq -c '.' "$manifest")"
+          {
+            echo "digests_json=$digests_json"
+            echo "checksums_file=$checksums"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            printf '### Published OCI Images\n\n'
+            printf '| Attr | Image | Digest | Tags |\n'
+            printf '|---|---|---|---|\n'
+            jq -r '
+              def md_escape:
+                gsub("\\\\"; "\\\\")
+                | gsub("\\|"; "\\|")
+                | gsub("`"; "\\`");
+              .[]
+              | "| `\(.attr | md_escape)` | `\(.image | md_escape)` | `\(.digest | md_escape)` | \((.tags // []) | map("`" + md_escape + "`") | join(", ")) |"
+            ' "$manifest"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: ${{ steps.publish.outputs.checksums_file }}
