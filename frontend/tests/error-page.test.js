@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, describe, it } from "node:test";
 import { createServer } from "vite";
@@ -16,13 +17,17 @@ before(async () => {
     server: { middlewareMode: true, hmr: false, ws: false },
   });
   http = createHttpServer(vite.middlewares);
-  await new Promise((resolve) => http.listen(0, "127.0.0.1", () => resolve(undefined)));
+  // `once` rejects on "error", so a failed bind fails the suite instead of hanging it.
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
   const address = /** @type {import("node:net").AddressInfo} */ (http.address());
   origin = `http://127.0.0.1:${address.port}`;
 });
 
 after(async () => {
-  http.close();
+  await new Promise((resolve, reject) =>
+    http.close((error) => (error ? reject(error) : resolve(undefined))),
+  );
   await vite.close();
 });
 
