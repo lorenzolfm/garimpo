@@ -6,18 +6,8 @@ use diesel::query_dsl::QueryDsl as _;
 use sha2::Digest as _;
 use std::io::Write as _;
 
-impl diesel::query_source::TableNotEqual<crate::schema::admin_sessions::table>
-    for crate::schema::admin_users::table
-{
-}
-
 impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
     for crate::schema::admin_sessions::table
-{
-}
-
-impl diesel::query_source::TableNotEqual<crate::schema::admin_sessions::table>
-    for crate::schema::admin_user_passwords::table
 {
 }
 
@@ -26,13 +16,23 @@ impl diesel::query_source::TableNotEqual<crate::schema::admin_user_passwords::ta
 {
 }
 
-impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
-    for crate::schema::admin_user_passwords::table
+impl diesel::query_source::TableNotEqual<crate::schema::admin_sessions::table>
+    for crate::schema::admin_users::table
 {
 }
 
 impl diesel::query_source::TableNotEqual<crate::schema::admin_user_passwords::table>
     for crate::schema::admin_users::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_sessions::table>
+    for crate::schema::admin_user_passwords::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
+    for crate::schema::admin_user_passwords::table
 {
 }
 

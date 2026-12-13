@@ -129,7 +129,6 @@ pub(crate) async fn prove(
 ) -> Result<std::ops::ControlFlow<Refused, Fresh>, SessionError> {
     match proof {
         Proof::Password(Credentials { password, offered, client_address }) => {
-            let slot = keys.hasher.slot().map_err(crate::admin_sessions::Error::Busy)?;
             let factor = crate::admin_totp::Factor::blind_indexed(offered, keys.indexes);
             let found =
                 find_for_password(database, token.digest(), std::convert::identity, Ok).await?;
@@ -139,6 +138,7 @@ pub(crate) async fn prove(
                     return Ok(std::ops::ControlFlow::Break(refused));
                 },
             };
+            let slot = keys.hasher.slot().map_err(crate::admin_sessions::Error::Busy)?;
             let (found, verified) =
                 crate::admin_sessions::verify(slot, password, found, |found| &found.hash).await?;
             let password =
@@ -165,7 +165,6 @@ pub(crate) async fn prove_with_totp(
 ) -> Result<std::ops::ControlFlow<TotpStopped, FreshWithTotp>, SessionError> {
     match proof {
         Proof::Password(Credentials { password, offered, client_address }) => {
-            let slot = keys.hasher.slot().map_err(crate::admin_sessions::Error::Busy)?;
             let factor = crate::admin_totp::Factor::blind_indexed(offered, keys.indexes);
             let found = find_for_password(database, token.digest(), TotpStopped::Refused, |totp| {
                 totp.ok_or(TotpStopped::TotpOff)
@@ -177,6 +176,7 @@ pub(crate) async fn prove_with_totp(
                     return Ok(std::ops::ControlFlow::Break(stopped));
                 },
             };
+            let slot = keys.hasher.slot().map_err(crate::admin_sessions::Error::Busy)?;
             let (found, verified) =
                 crate::admin_sessions::verify(slot, password, found, |found| &found.hash).await?;
             let password =
