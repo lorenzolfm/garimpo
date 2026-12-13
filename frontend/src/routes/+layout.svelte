@@ -15,38 +15,47 @@
   <title>{resolvedTitle}</title>
 </svelte:head>
 
-<div class="min-h-screen bg-zinc-950 text-zinc-100">
+<div class="min-h-screen">
   <a
     href="#main-content"
     class="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50
-           focus:inline-flex focus:items-center focus:rounded-md focus:bg-amber-400
+           focus:inline-flex focus:items-center focus:rounded-control focus:bg-accent
            focus:px-3.5 focus:py-2 focus:font-mono focus:text-xs focus:font-semibold
-           focus:text-zinc-950 focus:shadow-lg focus:ring-2 focus:ring-zinc-950
-           focus:outline-2 focus:outline-offset-2 focus:outline-zinc-100"
+           focus:text-canvas focus:shadow-lg focus:ring-2 focus:ring-canvas
+           focus:outline-2 focus:outline-offset-2 focus:outline-fg-primary"
   >
     Skip to main content
   </a>
 
-  <header class="border-b border-zinc-800 bg-zinc-900/60 backdrop-blur">
-    <div class="mx-auto flex max-w-6xl items-center justify-between px-6 py-2">
+  <header
+    class="sticky top-0 z-30 border-b border-border-subtle bg-surface-header/80 backdrop-blur-md"
+  >
+    <div class="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-6 lg:px-8">
       <div class="flex items-center gap-3">
         <a
           href="/"
           class="inline-flex min-h-11 items-center rounded-sm font-mono text-lg font-semibold
-                 tracking-tight text-amber-400"
+                 tracking-tight text-accent transition-colors hover:text-accent-hover"
         >
           garimpo
         </a>
-        <span class="rounded border border-zinc-800 px-2 py-0.5 font-mono text-xs text-zinc-400">
+        <span
+          class="rounded-control border border-border-default bg-surface-subtle px-2.5 py-0.5
+                 font-mono text-xs font-medium whitespace-nowrap text-fg-secondary"
+        >
           control plane
         </span>
       </div>
-      <nav aria-label="Primary" class="flex items-center gap-6 text-sm text-zinc-400">
+      <nav aria-label="Primary" class="flex items-center gap-6 text-sm font-medium">
         <a
           href="/"
           aria-current={onOverview ? "page" : undefined}
-          class="-mx-3 inline-flex min-h-11 items-center rounded-sm px-3
-                 aria-[current=page]:text-zinc-100"
+          class="relative -mx-3 inline-flex h-16 items-center rounded-sm px-3 text-fg-secondary
+                 transition-colors hover:text-fg-primary focus-visible:-outline-offset-2
+                 aria-[current=page]:text-fg-primary aria-[current=page]:after:absolute
+                 aria-[current=page]:after:inset-x-2 aria-[current=page]:after:bottom-0
+                 aria-[current=page]:after:h-0.5 aria-[current=page]:after:rounded-full
+                 aria-[current=page]:after:bg-accent"
         >
           Overview
         </a>
@@ -54,7 +63,11 @@
     </div>
   </header>
 
-  <main id="main-content" tabindex="-1" class="mx-auto max-w-6xl px-6 py-8">
+  <main
+    id="main-content"
+    tabindex="-1"
+    class="mx-auto max-w-6xl scroll-mt-16 px-6 py-10 lg:px-8 lg:py-12"
+  >
     {@render children()}
   </main>
 </div>
