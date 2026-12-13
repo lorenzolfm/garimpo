@@ -27,7 +27,7 @@
   this={as}
   aria-labelledby={ariaLabelledby}
   class={[
-    "surface-elevated rounded-card border border-border-subtle",
+    "surface-card rounded-card border border-border-subtle",
     paddingClasses[padding],
     className,
   ]}

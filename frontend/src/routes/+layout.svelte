@@ -19,7 +19,7 @@
   <a
     href="#main-content"
     class="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50
-           focus:inline-flex focus:items-center focus:rounded-badge focus:bg-accent
+           focus:inline-flex focus:items-center focus:rounded-control focus:bg-accent
            focus:px-3.5 focus:py-2 focus:font-mono focus:text-xs focus:font-semibold
            focus:text-canvas focus:shadow-lg focus:ring-2 focus:ring-canvas
            focus:outline-2 focus:outline-offset-2 focus:outline-fg-primary"
@@ -40,7 +40,7 @@
           garimpo
         </a>
         <span
-          class="rounded-badge border border-border-default bg-surface-subtle px-2.5 py-0.5
+          class="rounded-control border border-border-default bg-surface-subtle px-2.5 py-0.5
                  font-mono text-xs font-medium whitespace-nowrap text-fg-secondary"
         >
           control plane
@@ -63,7 +63,11 @@
     </div>
   </header>
 
-  <main id="main-content" tabindex="-1" class="mx-auto max-w-6xl px-6 py-10 lg:px-8 lg:py-12">
+  <main
+    id="main-content"
+    tabindex="-1"
+    class="mx-auto max-w-6xl scroll-mt-16 px-6 py-10 lg:px-8 lg:py-12"
+  >
     {@render children()}
   </main>
 </div>

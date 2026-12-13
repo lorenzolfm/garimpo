@@ -64,7 +64,7 @@
       type="button"
       onclick={retry}
       aria-disabled={checking}
-      class="shrink-0 self-start rounded-badge border border-border-default bg-surface-elevated
+      class="shrink-0 self-start rounded-control border border-border-default bg-surface-elevated
              px-3 py-1.5 text-xs font-medium text-fg-primary transition-colors
              hover:border-border-strong hover:bg-surface aria-disabled:cursor-wait
              aria-disabled:opacity-70 sm:self-auto"

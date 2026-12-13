@@ -18,7 +18,7 @@
     </p>
     <a
       href="/"
-      class="mt-6 inline-flex min-h-11 items-center rounded-badge bg-accent px-4 text-sm
+      class="mt-6 inline-flex min-h-11 items-center rounded-control bg-accent px-4 text-sm
              font-medium text-canvas transition-colors hover:bg-accent-hover"
     >
       Back to Overview
