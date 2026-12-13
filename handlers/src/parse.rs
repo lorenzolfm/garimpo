@@ -57,12 +57,12 @@ from_wire! {
 }
 
 macro_rules! from_wire_smallint {
-    ($($type:ty),+ $(,)?) => {
+    ($($type:ty: from $least:literal),+ $(,)?) => {
         $(
             impl FromWire<i32> for $type {
                 fn from_wire(wire: i32) -> Result<Self, String> {
                     let value = i16::try_from(wire)
-                        .map_err(|_| "is out of a smallint's range".to_owned())?;
+                        .map_err(|_| format!("is from {} to {}", $least, i16::MAX))?;
                     Self::try_from(value).map_err(|error| error.to_string())
                 }
             }
@@ -70,7 +70,10 @@ macro_rules! from_wire_smallint {
     };
 }
 
-from_wire_smallint!(database::types::PositiveSmallint, database::types::NonNegativeSmallint);
+from_wire_smallint! {
+    database::types::PositiveSmallint: from 1,
+    database::types::NonNegativeSmallint: from 0,
+}
 
 impl FromWire<String> for database::types::Uuidv7 {
     fn from_wire(wire: String) -> Result<Self, String> {
@@ -115,6 +118,15 @@ mod tests {
 
         let rank = Some(32768);
         let refused = refusal::<Option<database::types::PositiveSmallint>>(parse!(rank));
-        assert_eq!(refused, "rank is out of a smallint's range");
+        assert_eq!(refused, "rank is from 1 to 32767");
+    }
+
+    #[test]
+    fn a_smallint_below_an_i16_is_refused_by_its_bounds() {
+        let non_negative_smallint = -32769;
+        assert_eq!(
+            refusal::<database::types::NonNegativeSmallint>(parse!(non_negative_smallint)),
+            "non_negative_smallint is from 0 to 32767"
+        );
     }
 }
