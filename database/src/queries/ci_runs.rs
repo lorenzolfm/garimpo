@@ -1206,7 +1206,11 @@ pub async fn lease_next_job(
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum RenewLeaseOutcome {
-    Renewed { job: Box<JobRecord>, lease_expires_at: time::OffsetDateTime },
+    Renewed {
+        job: Box<JobRecord>,
+        lease_expires_at: time::OffsetDateTime,
+        started: Option<crate::types::ci::RunTriggerEvent>,
+    },
     Cancelled,
     StaleLease,
 }
@@ -1282,10 +1286,12 @@ pub async fn renew_lease(
         .get_one(connection)
         .await?;
         let job = JobRecord::from_row(updated)?;
+        let trigger_event = run_row.trigger_event;
         bump_run_version_locked(connection, &run_row).await?;
         return Ok(RenewLeaseOutcome::Renewed {
             job: Box::new(job),
             lease_expires_at: next_expiry,
+            started: Some(trigger_event),
         });
     }
     if !matches!(
@@ -1316,6 +1322,7 @@ pub async fn renew_lease(
     Ok(RenewLeaseOutcome::Renewed {
         job: Box::new(JobRecord::from_row(updated)?),
         lease_expires_at: next_expiry,
+        started: None,
     })
 }
 
@@ -1681,10 +1688,24 @@ pub async fn expire_lease(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiredLeases {
+    pub total: usize,
+    pub worker_lost: Vec<(JobRecord, RunRecord)>,
+}
+
 pub async fn expire_stale_leases(
     connection: &mut crate::WriteConnection<'_>,
     batch: std::num::NonZeroU16,
 ) -> Result<usize, crate::Error> {
+    let expired = expire_stale_leases_detailed(connection, batch).await?;
+    Ok(expired.total)
+}
+
+pub async fn expire_stale_leases_detailed(
+    connection: &mut crate::WriteConnection<'_>,
+    batch: std::num::NonZeroU16,
+) -> Result<ExpiredLeases, crate::Error> {
     let now = connection.now();
     let mut expired: Vec<ExpiredLeaseRow> = crate::schema::jobs::table
         .filter(
@@ -1698,16 +1719,21 @@ pub async fn expire_stale_leases(
         .await?
         .into_rows();
     expired.sort_by_key(|row| (row.run_id, row.id));
-    let mut count = 0;
+    let mut total = 0;
+    let mut worker_lost = Vec::new();
     for ExpiredLeaseRow { id: job_id, lease_id, .. } in expired {
-        if !matches!(
-            expire_lease(connection, job_id, lease_id).await?,
-            ExpireLeaseOutcome::NotExpiredOrStale
-        ) {
-            count += 1;
+        match expire_lease(connection, job_id, lease_id).await? {
+            ExpireLeaseOutcome::Requeued(_) => {
+                total += 1;
+            },
+            ExpireLeaseOutcome::WorkerLost { job, run } => {
+                total += 1;
+                worker_lost.push((job, run));
+            },
+            ExpireLeaseOutcome::NotExpiredOrStale => {},
         }
     }
-    Ok(count)
+    Ok(ExpiredLeases { total, worker_lost })
 }
 
 pub(crate) async fn release_worker_leases(
@@ -2287,4 +2313,160 @@ pub async fn read_job_log_cursors(
         out.push((job_id, JobLogCursor { job_state, run_version, latest_seq }));
     }
     Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum SetCheckRunIdOutcome {
+    Updated,
+    AlreadySet(crate::types::PositiveBigint),
+    NotFound,
+}
+
+pub async fn set_job_github_check_run_id(
+    connection: &mut crate::WriteConnection<'_>,
+    job_id: crate::types::JobId,
+    check_run_id: crate::types::PositiveBigint,
+) -> Result<SetCheckRunIdOutcome, crate::Error> {
+    let now = connection.now();
+    let existing: Option<Option<crate::types::PositiveBigint>> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq(job_id))
+        .select(crate::schema::jobs::github_check_run_id)
+        .for_update()
+        .load_at_most_one(connection)
+        .await?;
+    let Some(current) = existing else {
+        return Ok(SetCheckRunIdOutcome::NotFound);
+    };
+    if let Some(existing_id) = current {
+        return Ok(SetCheckRunIdOutcome::AlreadySet(existing_id));
+    }
+    diesel::update(
+        crate::schema::jobs::table
+            .filter(crate::schema::jobs::id.eq(job_id))
+            .filter(crate::schema::jobs::github_check_run_id.is_null()),
+    )
+    .set((
+        crate::schema::jobs::github_check_run_id.eq(Some(check_run_id)),
+        crate::schema::jobs::updated_at.eq(now),
+    ))
+    .execute_one(connection)
+    .await?;
+    Ok(SetCheckRunIdOutcome::Updated)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobCheckContext {
+    pub project: crate::queries::ci_projects::Project,
+    pub run: RunRecord,
+    pub job: JobRecord,
+}
+
+pub async fn get_job_check_context(
+    connection: &mut crate::ReadConnection<'_>,
+    job_id: crate::types::JobId,
+) -> Result<Option<JobCheckContext>, crate::Error> {
+    let job_row: Option<JobRow> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq(job_id))
+        .select(JobRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    let Some(job_row) = job_row else {
+        return Ok(None);
+    };
+    let job = JobRecord::from_row(job_row)?;
+    let run_row: RunRow = crate::schema::runs::table
+        .filter(crate::schema::runs::id.eq(job.run_id))
+        .select(RunRow::as_select())
+        .load_one(connection)
+        .await?;
+    let run = RunRecord::from_row(run_row)?;
+    let project = crate::queries::ci_projects::get_project(connection, run.project_id).await?;
+    Ok(Some(JobCheckContext { project, run, job }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogTail {
+    pub bytes: Vec<u8>,
+    pub truncated: bool,
+}
+
+const LOG_TAIL_PAGES_MAX: u16 = 64;
+
+pub async fn read_log_tail(
+    connection: &mut crate::ReadConnection<'_>,
+    job_id: crate::types::JobId,
+    max_bytes: usize,
+) -> Result<LogTail, crate::Error> {
+    assert!(max_bytes > 0);
+    let page_size = std::num::NonZeroU16::new(LOG_CHUNKS_PAGE_MAX)
+        .unwrap_or_else(|| unreachable!("LOG_CHUNKS_PAGE_MAX is non-zero"));
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut total_bytes: usize = 0;
+    let mut truncated = false;
+    let mut before_seq: Option<crate::types::NonNegativeBigint> = None;
+
+    for _ in 0..LOG_TAIL_PAGES_MAX {
+        let rows: Vec<JobLogChunkRow> = match before_seq {
+            Some(cursor) => {
+                crate::schema::job_log_chunks::table
+                    .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
+                    .filter(crate::schema::job_log_chunks::seq.lt(cursor))
+                    .select(JobLogChunkRow::as_select())
+                    .order(crate::schema::job_log_chunks::seq.desc())
+                    .load_up_to(connection, page_size)
+                    .await?
+            },
+            None => {
+                crate::schema::job_log_chunks::table
+                    .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
+                    .select(JobLogChunkRow::as_select())
+                    .order(crate::schema::job_log_chunks::seq.desc())
+                    .load_up_to(connection, page_size)
+                    .await?
+            },
+        };
+        if rows.is_empty() {
+            break;
+        }
+        let fetched_full_page = rows.len() == usize::from(LOG_CHUNKS_PAGE_MAX);
+        for row in rows {
+            before_seq = Some(row.seq);
+            let chunk = row.data.into_vec();
+            let remaining = max_bytes.saturating_sub(total_bytes);
+            if chunk.len() > remaining {
+                if remaining > 0 {
+                    let start = chunk.len() - remaining;
+                    chunks.push(chunk[start..].to_vec());
+                    total_bytes += remaining;
+                }
+                truncated = true;
+                break;
+            }
+            total_bytes += chunk.len();
+            chunks.push(chunk);
+        }
+        if truncated {
+            break;
+        }
+        if !fetched_full_page {
+            break;
+        }
+        if let Some(cursor) = before_seq
+            && *cursor == 0
+        {
+            break;
+        }
+    }
+    if !truncated && before_seq.is_some_and(|cursor| *cursor > 0) {
+        truncated = true;
+    }
+
+    chunks.reverse();
+    let mut bytes = Vec::with_capacity(total_bytes);
+    for chunk in chunks {
+        bytes.extend_from_slice(&chunk);
+    }
+    assert!(bytes.len() <= max_bytes);
+    Ok(LogTail { bytes, truncated })
 }

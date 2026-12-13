@@ -49,7 +49,26 @@ pub async fn cancel_run(
     reason: database::types::ci::RunCancelReason,
 ) -> Result<database::queries::ci_runs::CancelRunOutcome, database::Error> {
     pool.write(async move |connection| {
-        database::queries::ci_runs::cancel_run(connection, run_id, reason).await
+        let outcome = database::queries::ci_runs::cancel_run(connection, run_id, reason).await?;
+        if let database::queries::ci_runs::CancelRunOutcome::Cancelled(ref run_with_jobs) = outcome
+            && (crate::github::is_github_triggered(run_with_jobs.run.trigger.event())
+                || run_with_jobs.jobs.iter().any(|job| job.github_check_run_id.is_some()))
+        {
+            for job in &run_with_jobs.jobs {
+                if matches!(
+                    job.lifecycle,
+                    database::queries::ci_runs::JobLifecycle::Cancelled { .. }
+                ) {
+                    crate::github::enqueue_check_run_report(
+                        connection,
+                        job.id,
+                        crate::github::CheckRunStage::Completed,
+                    )
+                    .await?;
+                }
+            }
+        }
+        Ok(outcome)
     })
     .await
 }
@@ -90,9 +109,22 @@ pub async fn lease_job(
                 REAP_BATCH,
             )
             .await?;
-            let expired_leases =
-                database::queries::ci_runs::expire_stale_leases(connection, REAP_BATCH).await?;
-            Ok((offline_workers, expired_leases))
+            let expired =
+                database::queries::ci_runs::expire_stale_leases_detailed(connection, REAP_BATCH)
+                    .await?;
+            for (job, run) in &expired.worker_lost {
+                if crate::github::is_github_triggered(run.trigger.event())
+                    || job.github_check_run_id.is_some()
+                {
+                    crate::github::enqueue_check_run_report(
+                        connection,
+                        job.id,
+                        crate::github::CheckRunStage::Completed,
+                    )
+                    .await?;
+                }
+            }
+            Ok((offline_workers, expired.total))
         })
         .await?;
     if offline_workers > 0 || expired_leases > 0 {
@@ -206,7 +238,7 @@ pub async fn renew_lease(
     mark_running: bool,
 ) -> Result<database::queries::ci_runs::RenewLeaseOutcome, database::Error> {
     pool.write(async move |connection| {
-        database::queries::ci_runs::renew_lease(
+        let outcome = database::queries::ci_runs::renew_lease(
             connection,
             worker_id,
             job_id,
@@ -214,7 +246,23 @@ pub async fn renew_lease(
             lease_ttl,
             mark_running,
         )
-        .await
+        .await?;
+        if let database::queries::ci_runs::RenewLeaseOutcome::Renewed {
+            ref job,
+            started: Some(trigger_event),
+            ..
+        } = outcome
+            && (crate::github::is_github_triggered(trigger_event)
+                || job.github_check_run_id.is_some())
+        {
+            crate::github::enqueue_check_run_report(
+                connection,
+                job.id,
+                crate::github::CheckRunStage::InProgress,
+            )
+            .await?;
+        }
+        Ok(outcome)
     })
     .await
 }
@@ -249,14 +297,27 @@ pub async fn complete_job(
 ) -> Result<database::queries::ci_runs::CompleteJobOutcome, database::Error> {
     let completion = completion.clone();
     pool.write(async move |connection| {
-        database::queries::ci_runs::complete_job(
+        let outcome = database::queries::ci_runs::complete_job(
             connection,
             worker_id,
             job_id,
             lease_id,
             &completion,
         )
-        .await
+        .await?;
+        if let database::queries::ci_runs::CompleteJobOutcome::Completed { ref job, ref run } =
+            outcome
+            && (crate::github::is_github_triggered(run.trigger.event())
+                || job.github_check_run_id.is_some())
+        {
+            crate::github::enqueue_check_run_report(
+                connection,
+                job.id,
+                crate::github::CheckRunStage::Completed,
+            )
+            .await?;
+        }
+        Ok(outcome)
     })
     .await
 }

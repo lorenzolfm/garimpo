@@ -787,8 +787,26 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         .map_err(|error| secret_feature_status(&error))?;
         let assignment = match outcome {
             features::ci_runs::LeaseAssignmentOutcome::Assigned { leased, project, secrets } => {
+                let clone_token = if let Some(minter) = self.state.clone_token_minter.as_ref() {
+                    let minted = minter
+                        .mint_clone_token(project.installation_id, project.github_repo.as_str())
+                        .await
+                        .map_err(|error| {
+                            tracing::error!(
+                                job_id = *leased.job.id,
+                                project_id = *project.id,
+                                %error,
+                                "failed to mint short-lived GitHub clone token"
+                            );
+                            tonic::Status::unavailable(
+                                "failed to mint short-lived GitHub clone token",
+                            )
+                        })?;
+                    Some((*minted).clone())
+                } else {
+                    None
+                };
                 Some(crate::proto::LeasedJobAssignment {
-                    project: Some(proto_project(&project)),
                     job: Some(proto_job(&leased.job)),
                     run: Some(proto_run(&leased.run)),
                     lease_id: leased.lease_id.get(),
@@ -800,6 +818,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                             value: (*secret.value).clone(),
                         })
                         .collect(),
+                    project: Some(proto_project(&project)),
+                    clone_token,
                 })
             },
             features::ci_runs::LeaseAssignmentOutcome::NoEligibleJob

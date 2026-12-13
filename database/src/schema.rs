@@ -515,6 +515,17 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::NonEmptyText;
+
+    github_webhook_deliveries (delivery_id) {
+        delivery_id -> NonEmptyText,
+        event_name -> NonEmptyText,
+        received_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::ArtifactKind;
     use super::sql_types::ArtifactRelativePath;

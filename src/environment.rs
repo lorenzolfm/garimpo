@@ -10,10 +10,26 @@ const TRACKED: &str = include_str!("../.env");
 
 const FILE_BYTES_MAX: u16 = u16::MAX;
 
+pub(crate) struct WebhookSettings {
+    pub(crate) socket: std::net::SocketAddr,
+    pub(crate) secret: Secret<features::github::WebhookSecret>,
+    pub(crate) trusted_senders: features::github::TrustedSenders,
+}
+
+pub(crate) struct GithubAppSettings {
+    pub(crate) app_id: database::types::PositiveBigint,
+    pub(crate) private_key: garimpo::github::AppPrivateKey,
+    pub(crate) api_base_url: garimpo::github::ApiBaseUrl,
+    pub(crate) details_base_url: garimpo::github::DetailsBaseUrl,
+    pub(crate) ca_cert_file: Option<std::path::PathBuf>,
+}
+
 pub(crate) struct Settings {
     pub(crate) grpc_socket: std::net::SocketAddr,
     pub(crate) rest_socket: std::net::SocketAddr,
     pub(crate) admin_grpc_socket: std::net::SocketAddr,
+    pub(crate) webhook: Option<WebhookSettings>,
+    pub(crate) github_app: Option<GithubAppSettings>,
     pub(crate) admin_hasher_slots: std::num::NonZeroU8,
     pub(crate) admin_error_floor: handlers::grpc::admin::floor::ErrorFloor,
     pub(crate) trusted_proxies: features::forwarded::TrustedProxies,
@@ -38,14 +54,25 @@ impl Settings {
     }
 
     fn from_sources<P: Process>(mut sources: Sources<P>) -> Result<Self, String> {
+        let grpc_socket = sources.parse("GRPC_SOCKET")?;
+        let rest_socket = sources.parse("REST_SOCKET")?;
+        let admin_grpc_socket = sources.parse("ADMIN_GRPC_SOCKET")?;
+        let admin_hasher_slots = sources.parse("ADMIN_HASHER_SLOTS")?;
+        let admin_error_floor = sources.parse("ADMIN_ERROR_FLOOR_MILLIS")?;
+        let trusted_proxies = sources.parse("TRUSTED_PROXIES")?;
+        let relying_party = sources.relying_party()?;
+        let webhook = sources.webhook()?;
+        let github_app = sources.github_app(relying_party.origin())?;
         let settings = Self {
-            grpc_socket: sources.parse("GRPC_SOCKET")?,
-            rest_socket: sources.parse("REST_SOCKET")?,
-            admin_grpc_socket: sources.parse("ADMIN_GRPC_SOCKET")?,
-            admin_hasher_slots: sources.parse("ADMIN_HASHER_SLOTS")?,
-            admin_error_floor: sources.parse("ADMIN_ERROR_FLOOR_MILLIS")?,
-            trusted_proxies: sources.parse("TRUSTED_PROXIES")?,
-            relying_party: sources.relying_party()?,
+            grpc_socket,
+            rest_socket,
+            admin_grpc_socket,
+            webhook,
+            github_app,
+            admin_hasher_slots,
+            admin_error_floor,
+            trusted_proxies,
+            relying_party,
             database_url: sources.secret("DATABASE_URL")?,
             cipher: seal::Cipher::new(seal::Keys {
                 sensitive: sources.key(key_setting(seal::KeyId::Sensitive))?.into_exposed(),
@@ -142,16 +169,22 @@ impl Public for telemetry::LogsExporter {}
 impl Public for crate::shutdown::DrainWindow {}
 impl Public for crate::migrate::MigrateWait {}
 impl Public for handlers::grpc::admin::floor::ErrorFloor {}
+impl Public for features::github::TrustedSenders {}
+impl Public for garimpo::github::ApiBaseUrl {}
+impl Public for garimpo::github::DetailsBaseUrl {}
+impl Public for std::path::PathBuf {}
 
 pub(crate) struct Secret<T>(T);
 
 impl<T: zeroize::ZeroizeOnDrop> zeroize::ZeroizeOnDrop for Secret<T> {}
 
-const _: fn(&Settings, &Entry) = |settings, entry| {
+const _: fn(&Settings, &Entry, &WebhookSettings) = |settings, entry, webhook| {
     let Settings {
         grpc_socket: _,
         rest_socket: _,
         admin_grpc_socket: _,
+        webhook: _,
+        github_app: _,
         admin_hasher_slots: _,
         admin_error_floor: _,
         trusted_proxies: _,
@@ -172,11 +205,13 @@ const _: fn(&Settings, &Entry) = |settings, entry| {
                 resource: _,
             },
     } = settings;
+    let WebhookSettings { socket: _, secret: webhook_secret, trusted_senders: _ } = webhook;
     let Entry { value, file: _ } = entry;
     wipes(database_url);
     wipes(cipher);
     wipes(indexes);
     wipes(value);
+    wipes(webhook_secret);
 };
 
 const fn wipes<T: zeroize::ZeroizeOnDrop>(_: &T) {}
@@ -267,6 +302,116 @@ impl<P: Process> Sources<P> {
                 "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: set, and OTEL_LOGS_EXPORTER=none sends no logs"
                     .to_owned(),
             ),
+        }
+    }
+
+    fn maybe_parse<T: Public>(&mut self, key: &str) -> Result<Option<T>, String> {
+        let Some(value) = self.maybe_take(key)? else {
+            return Ok(None);
+        };
+        value.parse().map(Some).map_err(|error| format!("{key}={}: {error}", value.as_str()))
+    }
+
+    fn maybe_secret<T: std::str::FromStr<Err: std::fmt::Display>>(
+        &mut self,
+        key: &str,
+    ) -> Result<Option<Secret<T>>, String> {
+        let Some(value) = self.maybe_take(key)? else {
+            return Ok(None);
+        };
+        value.parse().map(|value| Some(Secret(value))).map_err(|error| format!("{key}: {error}"))
+    }
+
+    fn maybe_take(&mut self, key: &str) -> Result<Option<zeroize::Zeroizing<String>>, String> {
+        match self.lookup(key)? {
+            None => Ok(None),
+            Some((value, _)) if value.is_empty() => Err(format!("{key}: empty")),
+            Some((value, _)) => Ok(Some(value)),
+        }
+    }
+
+    fn webhook(&mut self) -> Result<Option<WebhookSettings>, String> {
+        let socket = self.maybe_parse::<std::net::SocketAddr>("WEBHOOK_SOCKET")?;
+        let secret =
+            self.maybe_secret::<features::github::WebhookSecret>("GITHUB_WEBHOOK_SECRET")?;
+        let trusted_senders =
+            self.maybe_parse::<features::github::TrustedSenders>("GITHUB_TRUSTED_SENDERS")?;
+        match (socket, secret) {
+            (None, None) => {
+                if trusted_senders.is_some() {
+                    return Err(
+                        "GITHUB_TRUSTED_SENDERS: set, and WEBHOOK_SOCKET is not set".to_owned()
+                    );
+                }
+                Ok(None)
+            },
+            (Some(_), None) => {
+                Err("GITHUB_WEBHOOK_SECRET: required when WEBHOOK_SOCKET is set".to_owned())
+            },
+            (None, Some(_)) => {
+                Err("WEBHOOK_SOCKET: required when GITHUB_WEBHOOK_SECRET is set".to_owned())
+            },
+            (Some(socket), Some(secret)) => Ok(Some(WebhookSettings {
+                socket,
+                secret,
+                trusted_senders: trusted_senders
+                    .unwrap_or_else(features::github::TrustedSenders::default_owner),
+            })),
+        }
+    }
+
+    fn github_app(&mut self, default_origin: &str) -> Result<Option<GithubAppSettings>, String> {
+        let raw_app_id = self.maybe_take("GITHUB_APP_ID")?;
+        let raw_private_key = self.maybe_take("GITHUB_APP_PRIVATE_KEY")?;
+        let api_base_url =
+            self.maybe_parse::<garimpo::github::ApiBaseUrl>("GITHUB_API_BASE_URL")?;
+        let details_base_url =
+            self.maybe_parse::<garimpo::github::DetailsBaseUrl>("GITHUB_DETAILS_BASE_URL")?;
+        let ca_cert_file = self.maybe_parse::<std::path::PathBuf>("SSL_CERT_FILE")?;
+        match (raw_app_id, raw_private_key) {
+            (None, None) => {
+                if api_base_url.is_some() {
+                    return Err("GITHUB_API_BASE_URL: set, and GITHUB_APP_ID is not set".to_owned());
+                }
+                if details_base_url.is_some() {
+                    return Err(
+                        "GITHUB_DETAILS_BASE_URL: set, and GITHUB_APP_ID is not set".to_owned()
+                    );
+                }
+                Ok(None)
+            },
+            (Some(_), None) => {
+                Err("GITHUB_APP_PRIVATE_KEY: required when GITHUB_APP_ID is set".to_owned())
+            },
+            (None, Some(_)) => {
+                Err("GITHUB_APP_ID: required when GITHUB_APP_PRIVATE_KEY is set".to_owned())
+            },
+            (Some(raw_app_id), Some(raw_private_key)) => {
+                let parsed_id: i64 = raw_app_id.as_str().parse().map_err(|_| {
+                    format!("GITHUB_APP_ID={}: must be a positive integer", raw_app_id.as_str())
+                })?;
+                let app_id =
+                    database::types::PositiveBigint::try_from(parsed_id).map_err(|_| {
+                        format!("GITHUB_APP_ID={}: must be positive", raw_app_id.as_str())
+                    })?;
+                let private_key =
+                    garimpo::github::AppPrivateKey::parse_pem_or_base64(raw_private_key.as_str())
+                        .map_err(|error| format!("GITHUB_APP_PRIVATE_KEY: {error}"))?;
+                let details_base_url = match details_base_url {
+                    Some(url) => url,
+                    None => default_origin
+                        .parse()
+                        .map_err(|error| format!("WEBAUTHN_ORIGIN={default_origin}: {error}"))?,
+                };
+                Ok(Some(GithubAppSettings {
+                    app_id,
+                    private_key,
+                    api_base_url: api_base_url
+                        .unwrap_or_else(garimpo::github::ApiBaseUrl::default_github),
+                    details_base_url,
+                    ca_cert_file,
+                }))
+            },
         }
     }
 
@@ -892,5 +1037,75 @@ D=postgres://host/db?options=-c%20x=y
             crate::environment::Sources { files: files("READ=1"), process: process(&[]) };
         secret(&mut sources, "READ").unwrap();
         sources.finish().unwrap();
+    }
+
+    #[test]
+    fn webhook_and_github_app_settings_fail_closed_when_half_configured() {
+        let base = include_str!("../.env");
+        let db = ("DATABASE_URL", "postgres://localhost/garimpo");
+
+        let only_socket = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(base),
+            process: process(&[db, ("WEBHOOK_SOCKET", "127.0.0.1:8081")]),
+        })
+        .err()
+        .unwrap();
+        assert!(only_socket.contains("GITHUB_WEBHOOK_SECRET"), "{only_socket}");
+
+        let only_secret = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(base),
+            process: process(&[db, ("GITHUB_WEBHOOK_SECRET", "super-secret")]),
+        })
+        .err()
+        .unwrap();
+        assert!(only_secret.contains("WEBHOOK_SOCKET"), "{only_secret}");
+
+        let empty_secret =
+            crate::environment::Settings::from_sources(crate::environment::Sources {
+                files: files(base),
+                process: process(&[
+                    db,
+                    ("WEBHOOK_SOCKET", "127.0.0.1:8081"),
+                    ("GITHUB_WEBHOOK_SECRET", ""),
+                ]),
+            })
+            .err()
+            .unwrap();
+        assert_eq!(empty_secret, "GITHUB_WEBHOOK_SECRET: empty");
+
+        let configured = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(base),
+            process: process(&[
+                db,
+                ("WEBHOOK_SOCKET", "127.0.0.1:8081"),
+                ("GITHUB_WEBHOOK_SECRET", "top-secret-webhook"),
+            ]),
+        })
+        .unwrap();
+        let webhook = configured.webhook.unwrap();
+        assert_eq!(webhook.socket, "127.0.0.1:8081".parse().unwrap());
+        assert_eq!(format!("{:?}", webhook.secret), "Secret(..)");
+        assert_eq!(webhook.trusted_senders, features::github::TrustedSenders::default_owner());
+
+        let only_app_id = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(base),
+            process: process(&[db, ("GITHUB_APP_ID", "12345")]),
+        })
+        .err()
+        .unwrap();
+        assert!(only_app_id.contains("GITHUB_APP_PRIVATE_KEY"), "{only_app_id}");
+
+        let bad_key = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(base),
+            process: process(&[
+                db,
+                ("GITHUB_APP_ID", "12345"),
+                ("GITHUB_APP_PRIVATE_KEY", "not-a-valid-pem-secret-material"),
+            ]),
+        })
+        .err()
+        .unwrap();
+        assert!(bad_key.starts_with("GITHUB_APP_PRIVATE_KEY: "), "{bad_key}");
+        assert!(!bad_key.contains("not-a-valid-pem-secret-material"), "{bad_key}");
     }
 }

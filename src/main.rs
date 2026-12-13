@@ -74,6 +74,8 @@ async fn serve(
         grpc_socket,
         rest_socket,
         admin_grpc_socket,
+        webhook,
+        github_app,
         admin_hasher_slots,
         admin_error_floor,
         trusted_proxies,
@@ -85,6 +87,19 @@ async fn serve(
         migrate_wait,
         telemetry,
     } = settings;
+    let github_client = match github_app {
+        Some(app) => Some(std::sync::Arc::new(
+            garimpo::github::Client::new(
+                app.app_id,
+                app.private_key,
+                app.api_base_url,
+                app.details_base_url,
+                app.ca_cert_file.as_deref(),
+            )
+            .map_err(|error| format!("github: {error}"))?,
+        )),
+        None => None,
+    };
     let (cipher, indexes) = (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes));
     let schedule = garimpo::cron::Schedule::new(garimpo::crons::CRONS)
         .map_err(|error| format!("crons: {error}"))?;
@@ -110,12 +125,19 @@ async fn serve(
         relying_party: std::sync::Arc::new(relying_party),
         schedule: std::sync::Arc::clone(&schedule),
     };
+    let clone_token_minter: Option<std::sync::Arc<dyn features::github::CloneTokenMinter>> =
+        github_client.as_ref().map(|client| {
+            let cloned = std::sync::Arc::clone(client);
+            let minter: std::sync::Arc<dyn features::github::CloneTokenMinter> = cloned;
+            minter
+        });
     let state = handlers::state::AppState {
         database: databases.public.pool(),
         cipher,
         indexes,
         run_watch,
         job_logs_watch,
+        clone_token_minter,
     };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
@@ -179,7 +201,21 @@ async fn serve(
             let grpc = bind("gRPC", "GRPC_SOCKET", grpc_socket).await?;
             let rest = bind("REST", "REST_SOCKET", rest_socket).await?;
             let admin_grpc = bind("admin gRPC", "ADMIN_GRPC_SOCKET", admin_grpc_socket).await?;
-            Ok::<_, Box<dyn std::error::Error>>((grpc, rest, admin_grpc))
+            let webhook_listener = match webhook {
+                Some(crate::environment::WebhookSettings { socket, secret, trusted_senders }) => {
+                    let listener = bind("webhook", "WEBHOOK_SOCKET", socket).await?;
+                    Some((
+                        listener,
+                        handlers::rest::webhook::WebhookState {
+                            database: databases.public.pool(),
+                            secret: std::sync::Arc::new(secret.into_exposed()),
+                            trusted_senders: std::sync::Arc::new(trusted_senders),
+                        },
+                    ))
+                },
+                None => None,
+            };
+            Ok::<_, Box<dyn std::error::Error>>((grpc, rest, admin_grpc, webhook_listener))
         };
         let bound = tokio::select! {
             biased;
@@ -188,7 +224,7 @@ async fn serve(
             },
             bound = bind_all => bound,
         };
-        let (grpc, rest, admin_grpc) = match bound {
+        let (grpc, rest, admin_grpc, webhook_listener) = match bound {
             Ok(listeners) => listeners,
             Err(error) => break 'ran failed(&error),
         };
@@ -208,7 +244,8 @@ async fn serve(
         tasks.spawn("crons", |stop| {
             garimpo::cron::run(schedule, cron_context, crons_draining, stop)
         });
-        let outbox_context = garimpo::outbox::Context { database: databases.outbox.clone() };
+        let outbox_context =
+            garimpo::outbox::Context { database: databases.outbox.clone(), github: github_client };
         let outbox_sessions = databases.sessions.clone();
         let outbox_addresses = outbox.addresses();
         tasks.spawn("outbox", |stop| {
@@ -220,6 +257,9 @@ async fn serve(
             garimpo::watch::run(watches, watch_database, watch_sessions, stop)
         });
         tasks.spawn("REST", |stop| serve::rest(rest, state, draining, stop.closed()));
+        if let Some((listener, webhook_state)) = webhook_listener {
+            tasks.spawn("webhook", |stop| serve::webhook(listener, webhook_state, stop.closed()));
+        }
         tasks.spawn("leader", |stop| {
             leader::lead(leader_outbox, leader_sessions, outbox_addresses, leader_draining, stop)
         });

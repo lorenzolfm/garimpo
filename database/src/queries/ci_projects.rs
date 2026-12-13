@@ -228,6 +228,18 @@ pub async fn get_project(
     Project::from_row(row)
 }
 
+pub async fn find_project_by_github_repo_id(
+    connection: &mut crate::ReadConnection<'_>,
+    github_repo_id: crate::types::PositiveBigint,
+) -> Result<Option<Project>, crate::Error> {
+    let row: Option<ProjectRow> = crate::schema::projects::table
+        .filter(crate::schema::projects::github_repo_id.eq(github_repo_id))
+        .select(ProjectRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    row.map(Project::from_row).transpose()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectSecretMeta {
     pub id: crate::types::ProjectSecretId,

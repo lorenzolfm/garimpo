@@ -170,6 +170,17 @@ pub(crate) async fn rest(
     serve_on(listener, router, shutdown).await
 }
 
+pub(crate) async fn webhook(
+    listener: tokio::net::TcpListener,
+    state: handlers::rest::webhook::WebhookState,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), stop::Error> {
+    let listener =
+        crate::serve::limit::Limited::new(listener, CLIENT_CONNECTIONS_MAX, CLIENT_WAIT_MAX);
+    let router = handlers::rest::webhook::router_with::<crate::serve::limit::Serving>(state);
+    serve_on(listener, router, shutdown).await
+}
+
 struct PerConnection {
     router: handlers::rest::Served<crate::serve::limit::Serving>,
 }
@@ -209,5 +220,7 @@ async fn serve_on(
 mod admin_tests;
 #[cfg(test)]
 mod ci_tests;
+#[cfg(test)]
+mod github_tests;
 #[cfg(test)]
 mod rest_tests;

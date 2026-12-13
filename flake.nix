@@ -208,6 +208,7 @@
           uncheckedImage = pkgs.dockerTools.buildLayeredImage {
             name = common.pname;
             tag = "local";
+            contents = [ pkgs.cacert ];
             config = {
               Entrypoint = [ binary ];
               Env = [
@@ -218,6 +219,7 @@
                 "ADMIN_HASHER_SLOTS=2"
                 "ADMIN_ERROR_FLOOR_MILLIS=1000"
                 "TRUSTED_PROXIES=none"
+                "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
               ];
               User = "65532:65532";
               Labels = {
