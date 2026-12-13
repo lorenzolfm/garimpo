@@ -884,3 +884,48 @@ async fn a_session_that_timed_out_ends_for_its_timeout_whatever_the_reason_given
     let ends: Vec<String> = ends.iter().map(|row| row.get(0)).collect();
     assert_eq!(ends, ["idle", "replaced"]);
 }
+
+#[tokio::test]
+async fn the_lockout_read_walks_its_admin_s_newest_attempts_and_no_other_admin_s() {
+    let setup = setup().await.unwrap();
+    let admin = setup.admin("admin@example.com").await.unwrap();
+    for other in 1..20 {
+        setup.admin(&format!("other-{other}@example.com")).await.unwrap();
+    }
+    let client = setup.look().await.unwrap();
+    client
+        .batch_execute(
+            "INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT admin_users.id, 'sign_in', 'password', 'succeeded', '203.0.113.7',
+               TIMESTAMPTZ '2025-11-08 12:00:00+00' + n * INTERVAL '1 second'
+             FROM generate_series(1, 100) AS n, admin_users
+             ORDER BY n, admin_users.id",
+        )
+        .await
+        .unwrap();
+    client.batch_execute("VACUUM ANALYZE admin_user_auth_attempts").await.unwrap();
+
+    let plan = client
+        .query(
+            "EXPLAIN SELECT outcome = 'succeeded', at FROM admin_user_auth_attempts
+             WHERE admin_user_id = $1
+               AND (
+                 outcome IN ('wrong_password', 'wrong_second_factor', 'missing_second_factor')
+                 OR (outcome = 'succeeded' AND method <> 'passkey')
+               )
+             ORDER BY id DESC
+             LIMIT 12",
+            &[&*admin.id],
+        )
+        .await
+        .unwrap();
+    let plan: Vec<String> = plan.iter().map(|row| row.get(0)).collect();
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("Index Only Scan using admin_user_auth_attempts_lockout")),
+        "expected admin_user_auth_attempts_lockout in:\n{}",
+        plan.join("\n")
+    );
+}
