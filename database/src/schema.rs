@@ -361,6 +361,7 @@ diesel::table! {
         passkey_challenge -> Nullable<WebauthnChallenge>,
         passkey_id -> Nullable<Int4>,
         succeeded_sign_in -> Nullable<Tautology>,
+        counts_toward_lockout -> Nullable<Tautology>,
     }
 }
 
