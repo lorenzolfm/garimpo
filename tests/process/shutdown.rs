@@ -177,10 +177,17 @@ async fn a_second_signal_during_the_drain_exits_non_zero_at_once() {
 
 #[tokio::test]
 async fn a_second_signal_during_the_wait_exits_non_zero_at_once() {
-    let booted =
+    let mut booted =
         crate::booted::Booted::start_on_its_own("a_second_signal_during_the_wait", &[]).await;
     let (grpc_address, rest_address) = (booted.grpc_address, booted.rest_address);
     let mut silent = tokio::net::TcpStream::connect(grpc_address).await.unwrap();
+    let statuses = health(booted.channel().await).await;
+    assert!(
+        statuses.iter().all(
+            |status| *status == tonic_health::pb::health_check_response::ServingStatus::Serving
+        ),
+        "{statuses:?}"
+    );
 
     let signalled = booted.signal("TERM").await;
     until("gRPC's listener closed", async || refuses(grpc_address).await).await;
