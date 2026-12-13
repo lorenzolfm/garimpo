@@ -352,7 +352,9 @@ async fn complete(
             },
             Err(status) => {
                 tracing::warn!(attempt, %status, "reporting the job's outcome failed");
-                tokio::time::sleep(COMPLETE_BACKOFF * attempt).await;
+                if attempt < COMPLETE_ATTEMPTS {
+                    tokio::time::sleep(COMPLETE_BACKOFF * attempt).await;
+                }
             },
         }
     }
@@ -399,9 +401,8 @@ pub async fn run(context: &crate::agent::Context, assignment: crate::proto::Leas
             complete(context, job.id, lease_id, outcome).await;
         }
         drop(stopper);
-        match std::fs::remove_dir_all(&scratch) {
-            Ok(()) => {},
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        match crate::agent::remove_tree(&scratch) {
+            Ok(_) => {},
             Err(error) => {
                 let path = scratch.display();
                 tracing::warn!(%error, %path, "could not remove the scratch dir");

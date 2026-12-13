@@ -36,8 +36,9 @@
   let connection = $state<"connecting" | "live" | "ended" | "retrying">("connecting");
   let problems = $state<string[]>([]);
   let now = $state(new Date());
-  let follow = $state(true);
-  let logPane = $state<HTMLElement | undefined>();
+  let appended = $state(0);
+  let panes = $state<Record<string, HTMLElement | undefined>>({});
+  let unfollowed = $state<Record<string, boolean>>({});
 
   const decoders = new Map<string, TextDecoder>();
 
@@ -66,6 +67,7 @@
     }
     log.bytes += bytes.length;
     logs[chunk.jobId] = log;
+    appended += 1;
   }
 
   $effect(() => {
@@ -108,17 +110,16 @@
   });
 
   $effect(() => {
-    void logs;
-    if (follow && logPane !== undefined) {
-      logPane.scrollTop = logPane.scrollHeight;
+    void appended;
+    for (const [jobId, pane] of Object.entries(panes)) {
+      if (pane !== undefined && unfollowed[jobId] !== true) {
+        pane.scrollTop = pane.scrollHeight;
+      }
     }
   });
 
-  function onScroll() {
-    if (logPane === undefined) {
-      return;
-    }
-    follow = logPane.scrollHeight - logPane.scrollTop - logPane.clientHeight < SCROLL_SLACK_PX;
+  function onScroll(jobId: string, pane: HTMLElement) {
+    unfollowed[jobId] = pane.scrollHeight - pane.scrollTop - pane.clientHeight >= SCROLL_SLACK_PX;
   }
 
   function streamClass(stream: LogStreamName): string {
@@ -231,8 +232,8 @@
         <p class="border-b border-zinc-800 px-4 py-2 text-xs text-zinc-300">{job.summary}</p>
       {/if}
       <pre
-        bind:this={logPane}
-        onscroll={onScroll}
+        bind:this={panes[job.id]}
+        onscroll={(event) => onScroll(job.id, event.currentTarget)}
         class={LOG_CLASS}
         aria-label={`log of ${job.name}`}>{#if log}{#each log.segments as part, i (i)}<span
               class={streamClass(part.stream)}>{part.text}</span

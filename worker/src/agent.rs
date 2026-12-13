@@ -39,6 +39,7 @@ pub enum Error {
     StateDir(std::path::PathBuf, std::io::Error),
     ReadToken(std::path::PathBuf, std::io::Error),
     BadToken(std::path::PathBuf),
+    PairedToken,
     NoCredential(std::path::PathBuf),
     WriteCredential(std::path::PathBuf, std::io::Error),
     Endpoint(tonic::transport::Error),
@@ -60,6 +61,11 @@ impl std::fmt::Display for Error {
             Self::BadToken(path) => {
                 write!(f, "{} must hold one token of 1..=256 printable ASCII bytes", path.display())
             },
+            Self::PairedToken => f.write_str(
+                "garimpo answered Pair with a bearer token that is not 1..=256 printable ASCII \
+                 bytes, so this worker cannot save it; the pairing token is spent, so create a \
+                 new one",
+            ),
             Self::NoCredential(path) => write!(
                 f,
                 "no credential at {} and no --token-file to pair with; create a pairing token \
@@ -90,7 +96,7 @@ pub struct Context {
     pub client: Client,
     pub options: crate::options::RunOptions,
     pub jobs_dir: std::path::PathBuf,
-    pub github_token: Option<zeroize::Zeroizing<String>>,
+    pub github_token: Option<Token>,
     pub shutdown: tokio_util::sync::CancellationToken,
     pub draining: std::sync::atomic::AtomicBool,
     pub active_jobs: std::sync::atomic::AtomicU32,
@@ -212,14 +218,41 @@ fn private_dir(path: &std::path::Path) -> Result<(), Error> {
         .map_err(|error| Error::StateDir(path.to_owned(), error))
 }
 
+pub fn remove_tree(root: &std::path::Path) -> Result<bool, std::io::Error> {
+    match std::fs::remove_dir_all(root) {
+        Ok(()) => return Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {},
+        Err(error) => return Err(error),
+    }
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let metadata = std::fs::symlink_metadata(&dir)?;
+        if !metadata.is_dir() {
+            continue;
+        }
+        if metadata.permissions().mode() & 0o700 != 0o700 {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    std::fs::remove_dir_all(root)?;
+    Ok(true)
+}
+
 fn prepare_state_dir(state_dir: &std::path::Path) -> Result<std::path::PathBuf, Error> {
     private_dir(state_dir)?;
     let jobs_dir = state_dir.join(JOBS_DIR);
-    match std::fs::remove_dir_all(&jobs_dir) {
-        Ok(()) => {
+    match remove_tree(&jobs_dir) {
+        Ok(true) => {
             tracing::info!(path = %jobs_dir.display(), "removed the scratch dirs a past run left");
         },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Ok(false) => {},
         Err(error) => return Err(Error::StateDir(jobs_dir, error)),
     }
     private_dir(&jobs_dir)?;
@@ -234,15 +267,27 @@ pub fn parse_token(text: &str) -> Option<&str> {
     (!token.is_empty() && token.len() <= TOKEN_BYTES_MAX && printable).then_some(token)
 }
 
-fn read_token(path: &std::path::Path) -> Result<zeroize::Zeroizing<String>, Error> {
+pub struct Token(zeroize::Zeroizing<String>);
+
+impl Token {
+    fn parse(text: &str) -> Option<Self> {
+        parse_token(text).map(|token| Self(zeroize::Zeroizing::new(token.to_owned())))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+fn read_token(path: &std::path::Path) -> Result<Token, Error> {
     let text = zeroize::Zeroizing::new(
         std::fs::read_to_string(path).map_err(|error| Error::ReadToken(path.to_owned(), error))?,
     );
-    let token = parse_token(&text).ok_or_else(|| Error::BadToken(path.to_owned()))?;
-    Ok(zeroize::Zeroizing::new(token.to_owned()))
+    Token::parse(&text).ok_or_else(|| Error::BadToken(path.to_owned()))
 }
 
-fn write_credential(path: &std::path::Path, token: &str) -> Result<(), Error> {
+fn write_credential(path: &std::path::Path, token: &Token) -> Result<(), Error> {
     let fail = |error| Error::WriteCredential(path.to_owned(), error);
     let partial = path.with_extension("partial");
     match std::fs::remove_file(&partial) {
@@ -256,20 +301,25 @@ fn write_credential(path: &std::path::Path, token: &str) -> Result<(), Error> {
         .mode(0o600)
         .open(&partial)
         .map_err(fail)?;
-    file.write_all(token.as_bytes()).map_err(fail)?;
+    file.write_all(token.as_str().as_bytes()).map_err(fail)?;
     file.write_all(b"\n").map_err(fail)?;
     file.sync_all().map_err(fail)?;
     drop(file);
-    std::fs::rename(&partial, path).map_err(fail)
+    std::fs::rename(&partial, path).map_err(fail)?;
+    let Some(dir) = path.parent() else {
+        unreachable!("the credential path is <state-dir>/{CREDENTIAL_FILE}");
+    };
+    std::fs::File::open(dir).and_then(|dir| dir.sync_all()).map_err(fail)
 }
 
-fn bearer(token: &str) -> Result<Bearer, Error> {
-    let mut value: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
-        format!("Bearer {token}")
-            .parse()
-            .map_err(|_| Error::BadToken(std::path::PathBuf::from(CREDENTIAL_FILE)))?;
+fn bearer(token: &Token) -> Bearer {
+    let parsed: Result<tonic::metadata::MetadataValue<tonic::metadata::Ascii>, _> =
+        format!("Bearer {}", token.as_str()).parse();
+    let Ok(mut value) = parsed else {
+        unreachable!("a Token is printable ASCII, which is a valid header value");
+    };
     value.set_sensitive(true);
-    Ok(Bearer(value))
+    Bearer(value)
 }
 
 async fn credential(
@@ -287,7 +337,7 @@ async fn credential(
             }
             let token = read_token(&path)?;
             tracing::info!(path = %path.display(), "using the saved worker credential");
-            return bearer(&token);
+            return Ok(bearer(&token));
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
         Err(error) => return Err(Error::ReadToken(path, error)),
@@ -298,7 +348,7 @@ async fn credential(
     let pairing_token = read_token(token_file)?;
     let mut client = crate::proto::worker_service_client::WorkerServiceClient::new(channel.clone());
     let mut request = tonic::Request::new(crate::proto::PairRequest {
-        pairing_token: pairing_token.to_string(),
+        pairing_token: pairing_token.as_str().to_owned(),
         name: options.name.clone(),
         target: Some(probe.target()),
         hardware: Some(hardware(probe, &options.state_dir).await?),
@@ -309,11 +359,14 @@ async fn credential(
     });
     request.set_timeout(RPC_TIMEOUT);
     let paired = client.pair(request).await.map_err(Error::Pair)?.into_inner();
-    let bearer_token = zeroize::Zeroizing::new(paired.bearer_token);
+    let answered = zeroize::Zeroizing::new(paired.bearer_token);
+    let bearer_token = Token::parse(&answered)
+        .filter(|token| token.as_str() == answered.as_str())
+        .ok_or(Error::PairedToken)?;
     let worker_id = paired.worker.map(|worker| worker.id);
     write_credential(&path, &bearer_token)?;
     tracing::info!(?worker_id, path = %path.display(), "paired, and saved the credential");
-    bearer(&bearer_token)
+    Ok(bearer(&bearer_token))
 }
 
 async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::Status> {
@@ -497,17 +550,51 @@ mod tests {
     }
 
     #[test]
+    fn removes_a_tree_with_read_only_dirs_and_leaves_a_symlinks_target_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = std::env::temp_dir().join(format!("garimpo-worker-tree-{}", std::process::id()));
+        let root = base.join("jobs");
+        let locked = root.join("job-1-lease-1/home/go/pkg/mod/example@v1");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("go.mod"), "module example\n").unwrap();
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("job-1-lease-1/link")).unwrap();
+        for dir in [locked.clone(), locked.parent().unwrap().to_path_buf()] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        if !rustix::process::geteuid().is_root() {
+            assert_eq!(
+                std::fs::remove_dir_all(&root).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+
+        assert!(crate::agent::remove_tree(&root).unwrap());
+        assert!(!root.exists());
+        assert!(!crate::agent::remove_tree(&root).unwrap());
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o500);
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn saves_the_credential_owner_only() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let dir = std::env::temp_dir().join(format!("garimpo-worker-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(crate::agent::CREDENTIAL_FILE);
-        crate::agent::write_credential(&path, "secret").unwrap();
+        let secret = crate::agent::Token::parse("secret").unwrap();
+        crate::agent::write_credential(&path, &secret).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret\n");
-        crate::agent::write_credential(&path, "again").unwrap();
+        let again = crate::agent::Token::parse("again").unwrap();
+        crate::agent::write_credential(&path, &again).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "again\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }

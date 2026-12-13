@@ -62,7 +62,7 @@ export const GET: RequestHandler = ({ params, request }) => {
 
   const followLogs = (jobId: bigint) => {
     const key = jobId.toString();
-    if (followed.has(key) || followed.size >= JOBS_FOLLOWED_MAX) {
+    if (!open || followed.has(key) || followed.size >= JOBS_FOLLOWED_MAX) {
       return;
     }
     followed.add(key);
