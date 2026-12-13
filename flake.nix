@@ -26,6 +26,10 @@
       cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
       inherit (cargoToml.package) version;
 
+      sharedCi = (import ./prototypes/shared-ci/flake.nix).outputs {
+        inherit nixpkgs;
+      };
+
       build =
         system:
         let
@@ -336,13 +340,33 @@
                 nativeBuildInputs = [ pkgs.nixfmt ];
                 src = pkgs.lib.fileset.toSource {
                   root = ./.;
-                  fileset = pkgs.lib.fileset.difference (pkgs.lib.fileset.fileFilter (
-                    file: file.hasExt "nix"
-                  ) ./.) ./prototypes;
+                  fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "nix") ./.;
                 };
               }
               ''
                 find "$src" -name '*.nix' -exec nixfmt --check {} +
+                touch "$out"
+              '';
+
+          shellcheck =
+            pkgs.runCommand "garimpo-shellcheck"
+              {
+                nativeBuildInputs = [
+                  pkgs.findutils
+                  pkgs.shellcheck
+                ];
+                src = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "sh") ./scripts;
+                };
+              }
+              ''
+                mapfile -d "" sh_files < <(find "$src" -type f -name '*.sh' -print0)
+                if [ "''${#sh_files[@]}" -eq 0 ]; then
+                  echo "shellcheck: no .sh files found under scripts/" >&2
+                  exit 1
+                fi
+                shellcheck "''${sh_files[@]}"
                 touch "$out"
               '';
 
@@ -926,6 +950,10 @@
             inherit self nixpkgs pkgs;
           };
 
+          sharedCiChecks = pkgs.lib.mapAttrs' (
+            name: drv: pkgs.lib.nameValuePair "shared-ci-${name}" drv
+          ) sharedCi.checks.${system};
+
           runnerEntrypointBundle = import ./nix/runner-entrypoint.nix {
             inherit pkgs systems;
           };
@@ -972,6 +1000,7 @@
                 fmtNix
                 fmtProto
                 migrations
+                shellcheck
                 webCheck
                 ;
               lineWidth = lineWidthCheck;
@@ -980,7 +1009,8 @@
               test = tested;
               testPostgres = testPostgresCheck;
             }
-            // moduleChecks;
+            // moduleChecks
+            // sharedCiChecks;
 
           formatter = pkgs.writeShellApplication {
             name = "garimpo-fmt";

@@ -57,7 +57,7 @@ in
     RUSTFMT=${rustfmt} cargo fmt --all "''${check[@]}"
 
     declare -a nix_files
-    existing_files nix_files '*.nix' ':(exclude)prototypes'
+    existing_files nix_files '*.nix'
     nixfmt "''${check[@]}" "''${nix_files[@]}"
 
     buf format "''${proto[@]}"

@@ -101,6 +101,7 @@ in
   usage = "[--against <commit>]";
   help = "the rules clippy can't check; --against is the commit they compare with";
   tools = [
+    pkgs.actionlint
     pkgs.ast-grep
     pkgs.buf
     pkgs.coreutils
@@ -109,6 +110,7 @@ in
     pkgs.git
     pkgs.gnugrep
     pkgs.gnutar
+    pkgs.shellcheck
     pkgs.statix
   ];
   text = ''
@@ -170,11 +172,31 @@ in
 
     nix_files() {
       local nix=()
-      files nix '*.nix' ':(exclude)prototypes'
+      files nix '*.nix'
       local status=0
-      statix check --ignore prototypes . || status=1
+      statix check . || status=1
       deadnix --fail "''${nix[@]}" || status=1
       return "$status"
+    }
+
+    shellcheck_scripts() {
+      local scripts=()
+      files scripts 'scripts/*.sh'
+      if [ "''${#scripts[@]}" -eq 0 ]; then
+        echo "dev lint: no .sh files found under scripts/" >&2
+        return 1
+      fi
+      shellcheck "''${scripts[@]}"
+    }
+
+    actionlint_workflows() {
+      local workflows=()
+      files workflows 'prototypes/shared-ci/workflows/*.yml' 'prototypes/shared-ci/examples/*.yml'
+      if [ "''${#workflows[@]}" -eq 0 ]; then
+        echo "dev lint: no workflow files found under prototypes/shared-ci/" >&2
+        return 1
+      fi
+      actionlint "''${workflows[@]}"
     }
 
     proto() {
@@ -483,6 +505,8 @@ in
     }
 
     rule nix nix_files
+    rule shellcheck shellcheck_scripts
+    rule actionlint actionlint_workflows
     rule proto proto
     rule breaking breaking
     rule modules modules
