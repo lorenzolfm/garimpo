@@ -1,7 +1,7 @@
 macro_rules! diesel_ids {
     ($($id:ident($integer:ty) as $sql:ident),+ $(,)?) => {
         $(
-            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
             #[derive(diesel::expression::AsExpression, diesel::deserialize::FromSqlRow)]
             #[diesel(sql_type = diesel::sql_types::$sql)]
             pub struct $id($integer);
@@ -39,6 +39,23 @@ macro_rules! diesel_ids {
     };
 }
 
+macro_rules! positive_ids {
+    ($($id:ident),+ $(,)?) => {
+        $(
+            impl TryFrom<i64> for $id {
+                type Error = crate::types::integer::NotPositive;
+
+                fn try_from(value: i64) -> Result<Self, Self::Error> {
+                    if value < 1 {
+                        return Err(crate::types::integer::NotPositive);
+                    }
+                    Ok(Self(value))
+                }
+            }
+        )+
+    };
+}
+
 diesel_ids!(
     AdminUserId(i32) as Integer,
     AdminSessionId(i64) as BigInt,
@@ -48,4 +65,85 @@ diesel_ids!(
     AdminLogId(i64) as BigInt,
     AdminPermissionId(i64) as BigInt,
     AdminPasskeyId(i32) as Integer,
+    PairingTokenId(i64) as BigInt,
+    WorkerId(i64) as BigInt,
+    ProjectId(i64) as BigInt,
+    ProjectSecretId(i64) as BigInt,
+    TargetId(i64) as BigInt,
+    RunId(i64) as BigInt,
+    JobId(i64) as BigInt,
+    JobArtifactId(i64) as BigInt,
 );
+
+positive_ids!(PairingTokenId, WorkerId, ProjectId, ProjectSecretId, RunId, JobId);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::NonNegativeBigint)]
+pub struct LeaseId(i64);
+
+impl LeaseId {
+    #[must_use]
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+
+    pub fn next(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+}
+
+impl TryFrom<i64> for LeaseId {
+    type Error = crate::types::integer::NotPositive;
+
+    fn try_from(value: i64) -> Result<Self, Self::Error> {
+        if value < 1 {
+            return Err(crate::types::integer::NotPositive);
+        }
+        Ok(Self(value))
+    }
+}
+
+impl std::ops::Deref for LeaseId {
+    type Target = i64;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl diesel::serialize::ToSql<crate::schema::sql_types::NonNegativeBigint, diesel::pg::Pg>
+    for LeaseId
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::BigInt, diesel::pg::Pg>::to_sql(
+            &self.0,
+            &mut out.reborrow(),
+        )
+    }
+}
+
+impl diesel::deserialize::FromSql<crate::schema::sql_types::NonNegativeBigint, diesel::pg::Pg>
+    for LeaseId
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let value: i64 =
+            diesel::deserialize::FromSql::<diesel::sql_types::BigInt, diesel::pg::Pg>::from_sql(
+                bytes,
+            )?;
+        Self::try_from(value).map_err(|error| format!("a lease_id that {error}").into())
+    }
+}

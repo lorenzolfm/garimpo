@@ -13,6 +13,7 @@ Self-hosted Rust + Nix CI, continuous fuzzing and mutation testing for `lorenzol
 ## Documents
 
 - [2026-12-12 Merged CI Audit & Architecture Findings](docs/audit-2026-12-12.md) — empirical data across active repos, root causes (merged from both Antigravity and Claude Code analyses), option comparison, and execution roadmap.
+- [ADR-003: This repo becomes `garimpo` and takes over the standalone `garimpo` project](docs/adr-003-garimpo-takeover.md) — naming, mapping of old `garimpo` concepts to this repo's issues, crate-by-crate port plan, schema merge, and what happens to each open old `garimpo` issue.
 
 ## Execution Order
 

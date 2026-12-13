@@ -7,6 +7,7 @@ repository = "https://github.com/lorenzolfm/ci"
 publish = false
 
 [dependencies]
+artifacts = { workspace = true }
 axum = { workspace = true, features = ["tokio"] }
 blind_index = { workspace = true }
 database = { workspace = true }
@@ -75,6 +76,7 @@ workspace = true
 
 [workspace]
 members = [
+  "artifacts",
   "blind_index",
   "database",
   "database_runtime",
@@ -83,6 +85,9 @@ members = [
   "handlers",
   "keytext",
   "password",
+  "project_config",
+  "runner",
+  "scheduler",
   "seal",
   "stop",
   "telemetry",
@@ -97,12 +102,14 @@ aes-gcm = { version = "0.11.1", features = [
   "getrandom",
   "zeroize",
 ], default-features = false }
+aho-corasick = { version = "1.1.5", features = ["std"], default-features = false }
 arbitrary = { version = "1.5.0", features = ["derive"], default-features = false }
 argon2 = { version = "0.6.0", features = [
   "alloc",
   "password-hash",
   "zeroize",
 ], default-features = false }
+artifacts = { path = "artifacts" }
 async-trait = { version = "0.1.92", default-features = false }
 axum = { version = "0.8.9", features = [
   "http1",
@@ -112,6 +119,7 @@ axum = { version = "0.8.9", features = [
 ], default-features = false }
 base64 = { version = "0.22.1", features = ["alloc"], default-features = false }
 blind_index = { path = "blind_index" }
+bytes = { version = "1.12.1", features = ["std"], default-features = false }
 ciborium = { version = "0.2.2", features = ["std"], default-features = false }
 ctutils = { version = "0.4.8", default-features = false }
 database = { path = "database" }
@@ -140,6 +148,9 @@ heck = { version = "0.5.0", default-features = false }
 hmac = { version = "0.13.0", features = ["zeroize"], default-features = false }
 http = { version = "1.5.0", features = ["std"], default-features = false }
 http-body = { version = "1.1.0", default-features = false }
+http-body-util = { version = "0.1.5", default-features = false }
+hyper = { version = "1.12.0", features = ["client", "http1"], default-features = false }
+hyper-util = { version = "0.1.21", features = ["tokio"], default-features = false }
 indexmap = { version = "2.14.2", features = ["std"], default-features = false }
 keytext = { path = "keytext" }
 libfuzzer-sys = { version = "0.4.13", features = ["link_libfuzzer"], default-features = false }
@@ -169,9 +180,15 @@ opentelemetry-appender-tracing = { version = "0.33.1", default-features = false 
 p256 = { version = "0.14.0", features = ["ecdsa"], default-features = false }
 password = { path = "password" }
 pin-project-lite = { version = "0.2.17", default-features = false }
+project_config = { path = "project_config" }
 prost = { version = "0.14.4", features = ["derive"], default-features = false }
 prost-types = { version = "0.14.4", default-features = false }
 proptest = { version = "1.12.0", features = ["std"], default-features = false }
+runner = { path = "runner" }
+rustix = { version = "1.1.6", features = ["std"], default-features = false }
+rustls = { version = "0.23.49", features = ["ring", "std", "tls12"], default-features = false }
+rustls-pki-types = { version = "1.16.0", features = ["std"], default-features = false }
+scheduler = { path = "scheduler" }
 seal = { path = "seal" }
 serde = { version = "1.0.229", features = ["derive", "std"], default-features = false }
 serde_json = { version = "1.0.154", features = ["std"], default-features = false }
@@ -183,8 +200,10 @@ time = { version = "0.3.55", features = ["std"], default-features = false }
 totp = { path = "totp" }
 tokio = { version = "1.54.1", default-features = false }
 tokio-postgres = { version = "0.7.18", features = ["runtime"], default-features = false }
+tokio-rustls = { version = "0.26.6", features = ["ring", "tls12"], default-features = false }
 tokio-stream = { version = "0.1.19", default-features = false }
 tokio-util = { version = "0.7.20", default-features = false }
+toml = { version = "0.9.12", features = ["parse", "serde"], default-features = false }
 tonic = { version = "0.14.9", features = ["codegen", "router"], default-features = false }
 tonic-health = { version = "0.14.9", default-features = false }
 tonic-prost = { version = "0.14.9", default-features = false }

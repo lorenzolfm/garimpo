@@ -87,8 +87,9 @@ deny = [
     "tonic",
   ], reason = "only handlers and garimpo name HTTP transport types" },
   { crate = "tonic", wrappers = [
-    "handlers",
     "garimpo",
+    "garimpo-worker",
+    "handlers",
     "telemetry",
     "tonic-health",
     "tonic-prost",

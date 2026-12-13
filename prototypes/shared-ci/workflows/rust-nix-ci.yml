@@ -5,10 +5,20 @@
 # - Read-only permissions (`contents: read` only); OCI publishing lives in
 #   `rust-nix-publish.yml` so non-publishing repos never grant `packages: write`.
 # - Self-hosted routing uses an explicit event allowlist (`push`, `workflow_dispatch`,
-#   or same-repo `pull_request` authored and triggered by `inputs.trusted_actor`);
-#   all forks and untrusted events fall back to GitHub-hosted `ubuntu-latest`.
-# - Draft PRs are skipped (`!github.event.pull_request.draft`); callers MUST include
-#   `ready_for_review` in `on.pull_request.types` so un-drafting triggers CI.
+#   or same-repo `pull_request` authored by `inputs.trusted_actor`) and requires
+#   both `github.actor` and `github.triggering_actor` to be `inputs.trusted_actor`;
+#   forks, untrusted events and re-runs by anyone else fall back to GitHub-hosted
+#   `ubuntu-latest`.
+# - Draft PRs run CI unless the caller sets `skip_draft_prs: true`. A skipped job
+#   passes required checks, so a caller that sets it MUST include `ready_for_review`
+#   in `on.pull_request.types`, or un-drafting leaves the PR mergeable without CI.
+# - Attic authentication and cache pushes are gated to trusted pushes to
+#   `refs/heads/main`, keeping pull requests read-only against Attic.
+# - `dev lint` on a push compares with the tip the push moved from, so every
+#   commit a fast-forward brings in is linted. The checkout stays at depth 2 and
+#   only that one commit is fetched, at depth 1, with the job token passed to git
+#   through the environment because `persist-credentials: false` left none.
+#   A base that can't be fetched fails the job; it never falls back to HEAD.
 # - All Nix checks + optional extra outputs run in ONE consolidated job via
 #   `nix-fast-build`, eliminating 8-14x VM fragmentation and sharing one warm
 #   /nix/store + cargoArtifacts.
@@ -43,15 +53,25 @@ on:
         type: number
         default: 4
       attic_cache:
-        description: Optional Attic cache name for nix-fast-build --attic-cache (trusted runs only)
+        description: >-
+          Optional Attic cache name for nix-fast-build --attic-cache
+          (trusted pushes to refs/heads/main only)
         type: string
         default: ""
       attic_endpoint:
-        description: Optional Attic server URL (requires attic_cache; leave empty if runner nix.conf handles Attic)
+        description: >-
+          Optional Attic server URL for trusted pushes to refs/heads/main
+          (requires attic_cache; leave empty if runner sets ATTIC_ENDPOINT or local auth)
         type: string
         default: ""
       skip_cached:
         description: Skip derivations already present in configured binary caches
+        type: boolean
+        default: false
+      skip_draft_prs:
+        description: >-
+          Skip the job on draft pull requests (the caller MUST then include
+          `ready_for_review` in `on.pull_request.types`)
         type: boolean
         default: false
       run_dev_deny:
@@ -59,7 +79,10 @@ on:
         type: boolean
         default: false
       run_dev_lint:
-        description: Run `nix run --no-update-lock-file .#dev -- lint --against HEAD^1`
+        description: >-
+          Run `nix run --no-update-lock-file .#dev -- lint --against <base>`, where
+          <base> is the tip a push moved from (`github.event.before`), or HEAD^1
+          on other events and on a push that creates its ref
         type: boolean
         default: false
       check_migrations_grow:
@@ -88,19 +111,22 @@ on:
         default: 30
     secrets:
       ATTIC_TOKEN:
-        description: Optional Attic push token (only needed if runner does not have local auth)
+        description: >-
+          Optional Attic push token for trusted pushes to refs/heads/main only
+          (only needed if runner does not have local auth)
         required: false
 
 jobs:
   # Defense in depth: the self-hosted runner dispatcher MUST also verify
-  # sender == trusted_actor and non-fork before spawning a runner.
+  # sender/triggering_actor == trusted_actor and non-fork before spawning a runner.
   nix:
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !(inputs.skip_draft_prs && github.event.pull_request.draft) }}
     runs-on: >-
       ${{
         (inputs.self_hosted_runner != ''
          && inputs.trusted_actor != ''
          && github.actor == inputs.trusted_actor
+         && github.triggering_actor == inputs.trusted_actor
          && (github.event_name == 'push'
              || github.event_name == 'workflow_dispatch'
              || (github.event_name == 'pull_request'
@@ -118,6 +144,7 @@ jobs:
           inputs.self_hosted_runner != ''
           && inputs.trusted_actor != ''
           && github.actor == inputs.trusted_actor
+          && github.triggering_actor == inputs.trusted_actor
           && (github.event_name == 'push'
               || github.event_name == 'workflow_dispatch'
               || (github.event_name == 'pull_request'
@@ -137,6 +164,11 @@ jobs:
           MIGRATIONS_EXCLUDE_GLOBS: ${{ inputs.migrations_exclude_globs }}
           IMAGE_SMOKE_OUTPUT: ${{ inputs.image_smoke_output }}
           IMAGE_SMOKE_SCRIPT: ${{ inputs.image_smoke_script }}
+          TRUSTED_ACTOR: ${{ inputs.trusted_actor }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
         run: |
           set -euo pipefail
           if [[ -n "$SELF_HOSTED_RUNNER" ]]; then
@@ -153,9 +185,21 @@ jobs:
             echo "timeout_minutes must be a positive integer, got: $TIMEOUT_MINUTES" >&2
             exit 1
           fi
-          if [[ -n "$ATTIC_ENDPOINT" && -z "$ATTIC_CACHE" ]]; then
-            echo "attic_endpoint is set without attic_cache" >&2
-            exit 1
+          if [[ -n "$ATTIC_CACHE" ]]; then
+            if [[ "$ATTIC_CACHE" =~ [[:space:]] || "$ATTIC_CACHE" == -* ]]; then
+              echo "attic_cache must not contain whitespace or start with '-': $ATTIC_CACHE" >&2
+              exit 1
+            fi
+          fi
+          if [[ -n "$ATTIC_ENDPOINT" ]]; then
+            if [[ -z "$ATTIC_CACHE" ]]; then
+              echo "attic_endpoint is set without attic_cache" >&2
+              exit 1
+            fi
+            if [[ ! "$ATTIC_ENDPOINT" =~ ^https?://[^[:space:]]+$ ]]; then
+              echo "attic_endpoint must be an http(s) URL without whitespace" >&2
+              exit 1
+            fi
           fi
           if [[ -n "$MIGRATIONS_EXCLUDE_GLOBS" && "$CHECK_MIGRATIONS_GROW" != "true" ]]; then
             echo "migrations_exclude_globs is set while check_migrations_grow is false" >&2
@@ -165,6 +209,30 @@ jobs:
             echo "image_smoke_output and image_smoke_script must either both be set or both be empty" >&2
             exit 1
           fi
+          case "$TRUSTED_SELF_HOSTED" in
+            true | false) ;;
+            *)
+              echo "unexpected TRUSTED_SELF_HOSTED value: $TRUSTED_SELF_HOSTED" >&2
+              exit 1
+              ;;
+          esac
+          if [[ "$TRUSTED_SELF_HOSTED" == "true" ]]; then
+            if [[ -z "$SELF_HOSTED_RUNNER" || -z "$TRUSTED_ACTOR" ]]; then
+              echo "invariant violated: TRUSTED_SELF_HOSTED requires runner and trusted_actor" >&2
+              exit 1
+            fi
+          fi
+          trust_mode="github-hosted"
+          if [[ "$TRUSTED_SELF_HOSTED" == "true" ]]; then
+            trust_mode="self-hosted-read-only"
+            if [[ "$EVENT_NAME" == "push" && "$REF" == "refs/heads/main" ]]; then
+              if [[ "${ACTOR,,}" == "${TRUSTED_ACTOR,,}"
+                && "${TRIGGERING_ACTOR,,}" == "${TRUSTED_ACTOR,,}" ]]; then
+                trust_mode="self-hosted-attic-push"
+              fi
+            fi
+          fi
+          echo "trust_mode=$trust_mode" >> "$GITHUB_OUTPUT"
 
       - id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -198,7 +266,7 @@ jobs:
       # Dependency-only Nix store cache for GitHub-hosted fallback runs.
       # Intentionally EXCLUDES '**/*.rs' so source edits never bust the key.
       - name: Cache Nix store (GitHub-hosted fallback)
-        if: ${{ env.TRUSTED_SELF_HOSTED != 'true' }}
+        if: ${{ steps.validate.outputs.trust_mode == 'github-hosted' }}
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
           primary-key: >-
@@ -211,23 +279,33 @@ jobs:
       - name: Authenticate Attic (optional)
         id: attic-auth
         if: >-
-          ${{ env.TRUSTED_SELF_HOSTED == 'true'
-          && inputs.attic_cache != ''
-          && inputs.attic_endpoint != '' }}
+          ${{ steps.validate.outputs.trust_mode == 'self-hosted-attic-push'
+          && inputs.attic_cache != '' }}
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
-          ATTIC_ENDPOINT: ${{ inputs.attic_endpoint }}
+          INPUT_ATTIC_ENDPOINT: ${{ inputs.attic_endpoint }}
         run: |
           set -euo pipefail
+          endpoint="${INPUT_ATTIC_ENDPOINT:-${ATTIC_ENDPOINT:-}}"
           if [[ -z "$ATTIC_TOKEN" ]]; then
-            echo "No ATTIC_TOKEN provided; assuming runner-local Attic auth."
+            if [[ -n "$endpoint" ]]; then
+              echo "No ATTIC_TOKEN provided; assuming runner-local Attic auth."
+            fi
             exit 0
+          fi
+          if [[ -z "$endpoint" ]]; then
+            echo "ATTIC_TOKEN is set without attic_endpoint input or runner ATTIC_ENDPOINT" >&2
+            exit 1
+          fi
+          if [[ ! "$endpoint" =~ ^https?://[^[:space:]]+$ ]]; then
+            echo "attic_endpoint must be an http(s) URL without whitespace, got: $endpoint" >&2
+            exit 1
           fi
           if ! command -v attic >/dev/null 2>&1; then
             echo "attic binary not found on runner PATH" >&2
             exit 1
           fi
-          attic login --set-default ci "$ATTIC_ENDPOINT" "$ATTIC_TOKEN"
+          attic login --set-default -- ci "$endpoint" "$ATTIC_TOKEN"
 
       - name: Migrations only grow
         if: >-
@@ -275,7 +353,9 @@ jobs:
           NIX_CI_FLAKE: ${{ inputs.nix_ci_flake }}
           EXTRA_OUTPUTS: ${{ inputs.extra_outputs }}
           EVAL_WORKERS: ${{ inputs.eval_workers }}
-          ATTIC_CACHE: ${{ env.TRUSTED_SELF_HOSTED == 'true' && inputs.attic_cache || '' }}
+          ATTIC_CACHE: >-
+            ${{ steps.validate.outputs.trust_mode == 'self-hosted-attic-push'
+            && inputs.attic_cache || '' }}
           SKIP_CACHED: ${{ inputs.skip_cached }}
         run: |
           set -euo pipefail
@@ -322,14 +402,59 @@ jobs:
           && inputs.run_dev_deny }}
         run: nix run --no-update-lock-file .#dev -- deny
 
-      - name: Git-aware repo lints (dev lint)
+      - name: Fetch the dev lint base
+        id: lint-base
         if: >-
           ${{ !cancelled()
           && steps.validate.outcome == 'success'
           && steps.checkout.outcome == 'success'
+          && inputs.run_dev_lint }}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BEFORE: ${{ github.event.before }}
+          SERVER_URL: ${{ github.server_url }}
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          against="HEAD^1"
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            if [[ "$BEFORE" =~ ^(0{40}|0{64})$ ]]; then
+              echo "::notice::this push created $REF, so dev lint compares with HEAD^1"
+            elif [[ "$BEFORE" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+              against="$BEFORE"
+              if ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+                basic="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w 0)"
+                echo "::add-mask::$basic"
+                GIT_CONFIG_COUNT=1 \
+                  GIT_CONFIG_KEY_0="http.$SERVER_URL/.extraheader" \
+                  GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic" \
+                  git fetch --no-tags --no-recurse-submodules --depth=1 origin "$BEFORE"
+              fi
+            else
+              echo "the push names no commit it moved $REF from: \"$BEFORE\"" >&2
+              exit 1
+            fi
+          fi
+          if ! commit="$(git rev-parse --verify --quiet "$against^{commit}")"; then
+            echo "dev lint base $against is not in the checkout" >&2
+            exit 1
+          fi
+          if [[ "$commit" == "$(git rev-parse --verify "HEAD^{commit}")" ]]; then
+            echo "dev lint base $against is HEAD, so it would compare nothing" >&2
+            exit 1
+          fi
+          echo "against=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Git-aware repo lints (dev lint)
+        if: >-
+          ${{ !cancelled()
+          && steps.lint-base.outcome == 'success'
           && (steps.nix-check.outputs.installed == 'true' || steps.nix-install.outcome == 'success')
           && inputs.run_dev_lint }}
-        run: nix run --no-update-lock-file .#dev -- lint --against HEAD^1
+        env:
+          AGAINST: ${{ steps.lint-base.outputs.against }}
+        run: nix run --no-update-lock-file .#dev -- lint --against "$AGAINST"
 
       - name: Smoke-test OCI image
         if: >-

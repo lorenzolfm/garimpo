@@ -1,0 +1,1699 @@
+const STREAM_LOGS_CHUNKS_MAX: u16 = 4096;
+const WATCH_BUFFER: usize = 32;
+const JOB_LOG_PAGES_MAX: u32 = 65_537;
+
+#[expect(
+    clippy::as_conversions,
+    reason = "widening positive bounds in const assert where From is not const"
+)]
+const _: () = assert!(
+    (JOB_LOG_PAGES_MAX as u64) * (database::queries::ci_runs::LOG_CHUNKS_PAGE_MAX as u64)
+        > (database::types::ci::JOB_LOG_TOTAL_BYTES_MAX as u64)
+);
+
+pub(crate) struct WorkerGrpc {
+    state: crate::state::AppState,
+}
+
+impl WorkerGrpc {
+    pub(crate) const fn new(state: crate::state::AppState) -> Self {
+        Self { state }
+    }
+}
+
+pub(crate) struct ControlGrpc {
+    state: crate::state::AppState,
+}
+
+impl ControlGrpc {
+    pub(crate) const fn new(state: crate::state::AppState) -> Self {
+        Self { state }
+    }
+}
+
+pub(crate) struct ChannelStream<T> {
+    receiver: tokio::sync::mpsc::Receiver<Result<T, tonic::Status>>,
+}
+
+impl<T> ChannelStream<T> {
+    const fn new(receiver: tokio::sync::mpsc::Receiver<Result<T, tonic::Status>>) -> Self {
+        Self { receiver }
+    }
+}
+
+impl<T> tonic::codegen::tokio_stream::Stream for ChannelStream<T> {
+    type Item = Result<T, tonic::Status>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.receiver.poll_recv(context)
+    }
+}
+
+fn timestamp_of(at: time::OffsetDateTime) -> prost_types::Timestamp {
+    prost_types::Timestamp {
+        seconds: at.unix_timestamp(),
+        nanos: i32::try_from(at.nanosecond())
+            .unwrap_or_else(|_| unreachable!("nanosecond < 1_000_000_000 fits in i32")),
+    }
+}
+
+fn parse_duration(
+    duration: prost_types::Duration,
+    field: &str,
+) -> Result<std::time::Duration, tonic::Status> {
+    if duration.seconds < 0 || duration.nanos < 0 || duration.nanos >= 1_000_000_000 {
+        return Err(tonic::Status::invalid_argument(format!("{field}: invalid duration")));
+    }
+    let seconds = u64::try_from(duration.seconds)
+        .map_err(|_| tonic::Status::invalid_argument(format!("{field}: negative duration")))?;
+    let nanos = u32::try_from(duration.nanos)
+        .map_err(|_| tonic::Status::invalid_argument(format!("{field}: negative nanos")))?;
+    Ok(std::time::Duration::new(seconds, nanos))
+}
+
+fn parse_limit(
+    raw: Option<u32>,
+    default: u16,
+    max: u16,
+) -> Result<std::num::NonZeroU16, tonic::Status> {
+    let value = match raw {
+        None => default,
+        Some(value) => u16::try_from(value)
+            .map_err(|_| tonic::Status::invalid_argument(format!("limit must be in 1..={max}")))?,
+    };
+    if value == 0 || value > max {
+        return Err(tonic::Status::invalid_argument(format!("limit must be in 1..={max}")));
+    }
+    std::num::NonZeroU16::new(value)
+        .ok_or_else(|| tonic::Status::invalid_argument(format!("limit must be in 1..={max}")))
+}
+
+fn extract_bearer_token(metadata: &tonic::metadata::MetadataMap) -> Result<&str, tonic::Status> {
+    let header = metadata
+        .get("authorization")
+        .ok_or_else(|| tonic::Status::unauthenticated("missing authorization header"))?;
+    let text = header
+        .to_str()
+        .map_err(|_| tonic::Status::unauthenticated("non-ASCII authorization header"))?;
+    let token = text
+        .strip_prefix("Bearer ")
+        .ok_or_else(|| tonic::Status::unauthenticated("expected Bearer authorization header"))?;
+    if token.is_empty() || token.len() > database::types::ci::CI_TOKEN_TEXT_BYTES_MAX {
+        return Err(tonic::Status::unauthenticated("invalid bearer token length"));
+    }
+    Ok(token)
+}
+
+async fn authenticate_worker(
+    pool: &database::Pool,
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<database::queries::ci_workers::Worker, tonic::Status> {
+    let token = extract_bearer_token(metadata)?;
+    match features::ci_workers::authenticate_worker(pool, token)
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?
+    {
+        features::ci_workers::AuthenticateWorkerOutcome::Authenticated(worker) => Ok(worker),
+        features::ci_workers::AuthenticateWorkerOutcome::Unauthenticated => {
+            Err(tonic::Status::unauthenticated("invalid or revoked worker bearer token"))
+        },
+    }
+}
+
+fn worker_feature_status(error: &features::ci_workers::Error) -> tonic::Status {
+    match error {
+        features::ci_workers::Error::Database(error) => crate::grpc::database_status(error),
+        features::ci_workers::Error::Random(error) => {
+            tracing::error!(%error, "token randomness error");
+            tonic::Status::internal("internal error")
+        },
+    }
+}
+
+fn secret_feature_status(error: &features::ci_projects::SecretError) -> tonic::Status {
+    match error {
+        features::ci_projects::SecretError::Database(error) => crate::grpc::database_status(error),
+        features::ci_projects::SecretError::Seal(seal::SealError::Empty) => {
+            tonic::Status::invalid_argument("plaintext_value must not be empty")
+        },
+        features::ci_projects::SecretError::Seal(seal::SealError::TooLong) => {
+            tonic::Status::invalid_argument("plaintext_value is too long")
+        },
+        features::ci_projects::SecretError::Seal(error) => {
+            tracing::error!(%error, "secret seal error");
+            tonic::Status::internal("internal error")
+        },
+        features::ci_projects::SecretError::Open(error) => {
+            tracing::error!(%error, "secret open error");
+            tonic::Status::internal("internal error")
+        },
+    }
+}
+
+fn parse_hardware(
+    hardware: &crate::grpc::whole::public::WorkerHardware,
+) -> Result<database::queries::ci_workers::WorkerHardware, tonic::Status> {
+    let cpu_cores = i32::try_from(hardware.cpu_cores)
+        .ok()
+        .and_then(|value| database::types::PositiveInteger::try_from(value).ok())
+        .ok_or_else(|| tonic::Status::invalid_argument("hardware.cpu_cores must be positive"))?;
+    let memory_mib = i32::try_from(hardware.memory_mib)
+        .ok()
+        .and_then(|value| database::types::PositiveInteger::try_from(value).ok())
+        .ok_or_else(|| tonic::Status::invalid_argument("hardware.memory_mib must be positive"))?;
+    let disk_free_mib = i64::try_from(hardware.disk_free_mib)
+        .ok()
+        .and_then(|value| database::types::NonNegativeBigint::try_from(value).ok())
+        .ok_or_else(|| {
+            tonic::Status::invalid_argument("hardware.disk_free_mib must be non-negative")
+        })?;
+    Ok(database::queries::ci_workers::WorkerHardware { cpu_cores, memory_mib, disk_free_mib })
+}
+
+fn parse_capabilities(
+    capabilities: &crate::grpc::whole::public::WorkerCapabilities,
+) -> Result<database::types::ci::WorkerCapabilities, tonic::Status> {
+    let nix = database::types::ci::NixCapability::from_flags(
+        capabilities.nix,
+        capabilities.nix_eval_jobs,
+    )
+    .map_err(|error| tonic::Status::invalid_argument(format!("capabilities: {error}")))?;
+    Ok(database::types::ci::WorkerCapabilities::new(
+        nix,
+        capabilities.podman,
+        capabilities.docker,
+        capabilities.attic,
+    ))
+}
+
+fn parse_target(
+    target: &crate::grpc::whole::public::WorkerTargetInput,
+) -> database::types::ci::WorkerTarget {
+    match target.target {
+        crate::grpc::whole::public::worker_target_input::Target::X8664Linux(()) => {
+            database::types::ci::WorkerTarget::X86_64Linux
+        },
+        crate::grpc::whole::public::worker_target_input::Target::Aarch64Linux(()) => {
+            database::types::ci::WorkerTarget::Aarch64Linux
+        },
+        crate::grpc::whole::public::worker_target_input::Target::I686Linux(()) => {
+            database::types::ci::WorkerTarget::I686Linux
+        },
+        crate::grpc::whole::public::worker_target_input::Target::X8664Darwin(()) => {
+            database::types::ci::WorkerTarget::X86_64Darwin
+        },
+        crate::grpc::whole::public::worker_target_input::Target::Aarch64Darwin(()) => {
+            database::types::ci::WorkerTarget::Aarch64Darwin
+        },
+    }
+}
+
+fn parse_arch(
+    arch: &crate::grpc::whole::public::WorkerArchInput,
+) -> database::types::ci::WorkerArch {
+    match arch.arch {
+        crate::grpc::whole::public::worker_arch_input::Arch::X8664(()) => {
+            database::types::ci::WorkerArch::X86_64
+        },
+        crate::grpc::whole::public::worker_arch_input::Arch::Aarch64(()) => {
+            database::types::ci::WorkerArch::Aarch64
+        },
+        crate::grpc::whole::public::worker_arch_input::Arch::I686(()) => {
+            database::types::ci::WorkerArch::I686
+        },
+    }
+}
+
+fn parse_job_kind(kind: &crate::grpc::whole::public::JobKindInput) -> database::types::ci::JobKind {
+    match kind.kind {
+        crate::grpc::whole::public::job_kind_input::Kind::NixEval(()) => {
+            database::types::ci::JobKind::NixEval
+        },
+        crate::grpc::whole::public::job_kind_input::Kind::NixBuild(()) => {
+            database::types::ci::JobKind::NixBuild
+        },
+        crate::grpc::whole::public::job_kind_input::Kind::Step(()) => {
+            database::types::ci::JobKind::Step
+        },
+    }
+}
+
+fn parse_log_stream(
+    stream: &crate::grpc::whole::public::JobLogStreamInput,
+) -> database::types::ci::JobLogStream {
+    match stream.stream {
+        crate::grpc::whole::public::job_log_stream_input::Stream::Stdout(()) => {
+            database::types::ci::JobLogStream::Stdout
+        },
+        crate::grpc::whole::public::job_log_stream_input::Stream::Stderr(()) => {
+            database::types::ci::JobLogStream::Stderr
+        },
+        crate::grpc::whole::public::job_log_stream_input::Stream::System(()) => {
+            database::types::ci::JobLogStream::System
+        },
+    }
+}
+
+fn parse_new_jobs(
+    jobs: Vec<crate::grpc::whole::public::NewJobInput>,
+) -> Result<Vec<database::queries::ci_runs::NewJobSpec>, tonic::Status> {
+    if jobs.is_empty() || jobs.len() > usize::from(database::queries::ci_runs::RUN_JOBS_MAX) {
+        return Err(tonic::Status::invalid_argument(format!(
+            "jobs must contain 1..={} entries",
+            database::queries::ci_runs::RUN_JOBS_MAX
+        )));
+    }
+    let mut parsed = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let name = database::types::ci::JobName::parse(job.name)
+            .map_err(|error| tonic::Status::invalid_argument(format!("jobs.name: {error}")))?;
+        let depends_on = database::types::ci::JobDependencies::parse(job.depends_on, &name)
+            .map_err(|error| {
+                tonic::Status::invalid_argument(format!("jobs.depends_on: {error}"))
+            })?;
+        let required_labels =
+            database::types::ci::Labels::parse(job.required_labels).map_err(|error| {
+                tonic::Status::invalid_argument(format!("jobs.required_labels: {error}"))
+            })?;
+        let spec_json = database::types::ci::JobSpecJson::parse_str(&job.spec_json)
+            .map_err(|error| tonic::Status::invalid_argument(format!("jobs.spec_json: {error}")))?;
+        let max_attempts = match job.max_attempts {
+            None => database::types::ci::MaxAttempts::DEFAULT,
+            Some(raw) => i16::try_from(raw)
+                .ok()
+                .and_then(|value| database::types::ci::MaxAttempts::try_new(value).ok())
+                .ok_or_else(|| {
+                    tonic::Status::invalid_argument("jobs.max_attempts must be in 1..=100")
+                })?,
+        };
+        parsed.push(database::queries::ci_runs::NewJobSpec {
+            name,
+            kind: parse_job_kind(&job.kind),
+            depends_on,
+            required_arch: parse_arch(&job.required_arch),
+            required_labels,
+            spec_json,
+            max_attempts,
+        });
+    }
+    Ok(parsed)
+}
+
+fn proto_worker(worker: &database::queries::ci_workers::Worker) -> crate::proto::Worker {
+    let (status, paused, accepting_work, revoked_at) = match worker.lifecycle {
+        database::queries::ci_workers::WorkerLifecycle::Online { paused, accepting_work } => {
+            (crate::proto::WorkerStatus::Online, paused, accepting_work, None)
+        },
+        database::queries::ci_workers::WorkerLifecycle::Offline { paused } => {
+            (crate::proto::WorkerStatus::Offline, paused, false, None)
+        },
+        database::queries::ci_workers::WorkerLifecycle::Draining { paused } => {
+            (crate::proto::WorkerStatus::Draining, paused, false, None)
+        },
+        database::queries::ci_workers::WorkerLifecycle::Revoked { paused, revoked_at } => {
+            (crate::proto::WorkerStatus::Revoked, paused, false, Some(timestamp_of(revoked_at)))
+        },
+    };
+    let os = match worker.target.os() {
+        database::types::ci::WorkerOs::Linux => crate::proto::WorkerOs::Linux,
+        database::types::ci::WorkerOs::Darwin => crate::proto::WorkerOs::Darwin,
+    };
+    let arch = proto_arch(worker.target.arch());
+    crate::proto::Worker {
+        id: *worker.id,
+        name: worker.name.as_str().to_owned(),
+        status: status.into(),
+        os: os.into(),
+        arch: arch.into(),
+        hardware: Some(crate::proto::WorkerHardware {
+            cpu_cores: u32::try_from(*worker.hardware.cpu_cores)
+                .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
+            memory_mib: u32::try_from(*worker.hardware.memory_mib)
+                .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
+            disk_free_mib: u64::try_from(*worker.hardware.disk_free_mib)
+                .unwrap_or_else(|_| unreachable!("NonNegativeBigint fits in u64")),
+        }),
+        capabilities: Some(crate::proto::WorkerCapabilities {
+            nix: worker.capabilities.nix(),
+            nix_eval_jobs: worker.capabilities.nix_eval_jobs(),
+            podman: worker.capabilities.podman(),
+            docker: worker.capabilities.docker(),
+            attic: worker.capabilities.attic(),
+        }),
+        labels: worker.labels.to_strings(),
+        max_concurrency: u32::try_from(worker.max_concurrency.get())
+            .unwrap_or_else(|_| unreachable!("MaxConcurrency fits in u32")),
+        paused,
+        accepting_work,
+        created_at: Some(timestamp_of(worker.created_at)),
+        last_heartbeat_at: Some(timestamp_of(worker.last_heartbeat_at)),
+        revoked_at,
+    }
+}
+
+fn proto_arch(arch: database::types::ci::WorkerArch) -> crate::proto::WorkerArch {
+    match arch {
+        database::types::ci::WorkerArch::X86_64 => crate::proto::WorkerArch::X8664,
+        database::types::ci::WorkerArch::Aarch64 => crate::proto::WorkerArch::Aarch64,
+        database::types::ci::WorkerArch::I686 => crate::proto::WorkerArch::I686,
+    }
+}
+
+fn proto_project(project: &database::queries::ci_projects::Project) -> crate::proto::Project {
+    let visibility = match project.visibility {
+        database::types::ci::ProjectVisibility::Public => crate::proto::ProjectVisibility::Public,
+        database::types::ci::ProjectVisibility::Private => crate::proto::ProjectVisibility::Private,
+    };
+    let trust_policy = match &project.trust_policy {
+        database::types::ci::TrustPolicy::TrustedAuthorsOnly { authors, allow_forks } => {
+            crate::proto::TrustPolicy {
+                trusted_authors_only: true,
+                trusted_authors: authors.to_strings(),
+                allow_forks: *allow_forks,
+            }
+        },
+        database::types::ci::TrustPolicy::AnyAuthor => crate::proto::TrustPolicy {
+            trusted_authors_only: false,
+            trusted_authors: Vec::new(),
+            allow_forks: false,
+        },
+    };
+    crate::proto::Project {
+        id: *project.id,
+        slug: project.slug.as_str().to_owned(),
+        github_owner: project.github_owner.as_str().to_owned(),
+        github_repo: project.github_repo.as_str().to_owned(),
+        github_repo_id: *project.github_repo_id,
+        installation_id: *project.installation_id,
+        visibility: visibility.into(),
+        trust_policy: Some(trust_policy),
+        default_labels: project.default_labels.to_strings(),
+        config_override_toml: project
+            .config_override_toml
+            .as_ref()
+            .map(|toml| toml.as_str().to_owned()),
+        enabled: project.enabled,
+        created_at: Some(timestamp_of(project.created_at)),
+        updated_at: Some(timestamp_of(project.updated_at)),
+    }
+}
+
+fn proto_secret_meta(
+    meta: &database::queries::ci_projects::ProjectSecretMeta,
+) -> crate::proto::ProjectSecretMeta {
+    crate::proto::ProjectSecretMeta {
+        id: *meta.id,
+        project_id: *meta.project_id,
+        name: meta.name.as_str().to_owned(),
+        branch_pattern: meta.branch_pattern.as_str().to_owned(),
+        created_at: Some(timestamp_of(meta.created_at)),
+        updated_at: Some(timestamp_of(meta.updated_at)),
+    }
+}
+
+fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
+    let trigger_event = match run.trigger.event() {
+        database::types::ci::RunTriggerEvent::Push => crate::proto::RunTriggerEvent::Push,
+        database::types::ci::RunTriggerEvent::PullRequest => {
+            crate::proto::RunTriggerEvent::PullRequest
+        },
+        database::types::ci::RunTriggerEvent::Manual => crate::proto::RunTriggerEvent::Manual,
+        database::types::ci::RunTriggerEvent::Schedule => crate::proto::RunTriggerEvent::Schedule,
+    };
+    let (state, cancel_reason, started_at, finished_at) = match run.lifecycle {
+        database::queries::ci_runs::RunLifecycle::Pending => {
+            (crate::proto::RunState::Pending, None, None, None)
+        },
+        database::queries::ci_runs::RunLifecycle::Running { started_at } => {
+            (crate::proto::RunState::Running, None, Some(timestamp_of(started_at)), None)
+        },
+        database::queries::ci_runs::RunLifecycle::Succeeded { started_at, finished_at } => (
+            crate::proto::RunState::Succeeded,
+            None,
+            Some(timestamp_of(started_at)),
+            Some(timestamp_of(finished_at)),
+        ),
+        database::queries::ci_runs::RunLifecycle::Failed { started_at, finished_at } => (
+            crate::proto::RunState::Failed,
+            None,
+            Some(timestamp_of(started_at)),
+            Some(timestamp_of(finished_at)),
+        ),
+        database::queries::ci_runs::RunLifecycle::Cancelled { started_at, finished_at, reason } => {
+            let reason = match reason {
+                database::types::ci::RunCancelReason::UserRequested => {
+                    crate::proto::RunCancelReason::UserRequested
+                },
+                database::types::ci::RunCancelReason::Superseded => {
+                    crate::proto::RunCancelReason::Superseded
+                },
+                database::types::ci::RunCancelReason::Timeout => {
+                    crate::proto::RunCancelReason::Timeout
+                },
+                database::types::ci::RunCancelReason::Untrusted => {
+                    crate::proto::RunCancelReason::Untrusted
+                },
+            };
+            (
+                crate::proto::RunState::Cancelled,
+                Some(reason.into()),
+                started_at.map(timestamp_of),
+                Some(timestamp_of(finished_at)),
+            )
+        },
+    };
+    crate::proto::Run {
+        id: *run.id,
+        project_id: *run.project_id,
+        trigger_event: trigger_event.into(),
+        ref_name: run.ref_name.as_str().to_owned(),
+        head_sha: run.head_sha.as_str().to_owned(),
+        base_sha: run.trigger.base_sha().map(|sha| sha.as_str().to_owned()),
+        pr_number: run.trigger.pr_number().map(|number| {
+            u32::try_from(*number).unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32"))
+        }),
+        actor: run.actor.as_str().to_owned(),
+        state: state.into(),
+        cancel_reason,
+        version: *run.version,
+        created_at: Some(timestamp_of(run.created_at)),
+        started_at,
+        finished_at,
+        updated_at: Some(timestamp_of(run.updated_at)),
+    }
+}
+
+fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
+    let kind = match job.kind {
+        database::types::ci::JobKind::NixEval => crate::proto::JobKind::NixEval,
+        database::types::ci::JobKind::NixBuild => crate::proto::JobKind::NixBuild,
+        database::types::ci::JobKind::Step => crate::proto::JobKind::Step,
+    };
+    let (state, worker_id, lease_id, expires_at, started_at, finished_at, summary, exit_code) =
+        match &job.lifecycle {
+            database::queries::ci_runs::JobLifecycle::Queued { last_lease_id } => (
+                crate::proto::JobState::Queued,
+                None,
+                last_lease_id.map_or(0, database::types::LeaseId::get),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            database::queries::ci_runs::JobLifecycle::Leased {
+                worker_id,
+                lease_id,
+                lease_expires_at,
+            } => (
+                crate::proto::JobState::Leased,
+                Some(**worker_id),
+                lease_id.get(),
+                Some(timestamp_of(*lease_expires_at)),
+                None,
+                None,
+                None,
+                None,
+            ),
+            database::queries::ci_runs::JobLifecycle::Running {
+                worker_id,
+                lease_id,
+                lease_expires_at,
+                started_at,
+            } => (
+                crate::proto::JobState::Running,
+                Some(**worker_id),
+                lease_id.get(),
+                Some(timestamp_of(*lease_expires_at)),
+                Some(timestamp_of(*started_at)),
+                None,
+                None,
+                None,
+            ),
+            database::queries::ci_runs::JobLifecycle::Succeeded {
+                worker_id,
+                lease_id,
+                started_at,
+                finished_at,
+                summary_markdown,
+            } => (
+                crate::proto::JobState::Succeeded,
+                Some(**worker_id),
+                lease_id.get(),
+                None,
+                Some(timestamp_of(*started_at)),
+                Some(timestamp_of(*finished_at)),
+                summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
+                Some(0),
+            ),
+            database::queries::ci_runs::JobLifecycle::Failed {
+                worker_id,
+                lease_id,
+                started_at,
+                finished_at,
+                exit_code,
+                summary_markdown,
+            } => (
+                crate::proto::JobState::Failed,
+                Some(**worker_id),
+                lease_id.get(),
+                None,
+                started_at.map(timestamp_of),
+                Some(timestamp_of(*finished_at)),
+                summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
+                exit_code.map(std::num::NonZeroI32::get),
+            ),
+            database::queries::ci_runs::JobLifecycle::Cancelled {
+                leased_by,
+                started_at,
+                finished_at,
+                summary_markdown,
+            } => (
+                crate::proto::JobState::Cancelled,
+                leased_by.map(|(worker_id, _)| *worker_id),
+                leased_by.map_or(0, |(_, lease_id)| lease_id.get()),
+                None,
+                started_at.map(timestamp_of),
+                Some(timestamp_of(*finished_at)),
+                summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
+                None,
+            ),
+            database::queries::ci_runs::JobLifecycle::TimedOut {
+                worker_id,
+                lease_id,
+                started_at,
+                finished_at,
+                summary_markdown,
+            } => (
+                crate::proto::JobState::TimedOut,
+                Some(**worker_id),
+                lease_id.get(),
+                None,
+                started_at.map(timestamp_of),
+                Some(timestamp_of(*finished_at)),
+                summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
+                None,
+            ),
+            database::queries::ci_runs::JobLifecycle::WorkerLost {
+                worker_id,
+                lease_id,
+                started_at,
+                finished_at,
+                summary_markdown,
+            } => (
+                crate::proto::JobState::WorkerLost,
+                Some(**worker_id),
+                lease_id.get(),
+                None,
+                started_at.map(timestamp_of),
+                Some(timestamp_of(*finished_at)),
+                summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
+                None,
+            ),
+        };
+    crate::proto::Job {
+        id: *job.id,
+        run_id: *job.run_id,
+        name: job.name.as_str().to_owned(),
+        kind: kind.into(),
+        depends_on: job.depends_on.to_strings(),
+        required_arch: proto_arch(job.required_arch).into(),
+        required_labels: job.required_labels.to_strings(),
+        spec_json: job.spec_json.as_value().to_string(),
+        state: state.into(),
+        attempt: u32::try_from(*job.attempt)
+            .unwrap_or_else(|_| unreachable!("NonNegativeSmallint fits in u32")),
+        max_attempts: u32::try_from(job.max_attempts.get())
+            .unwrap_or_else(|_| unreachable!("MaxAttempts fits in u32")),
+        worker_id,
+        lease_id,
+        lease_expires_at: expires_at,
+        github_check_run_id: job.github_check_run_id.map(|id| *id),
+        summary_markdown: summary,
+        exit_code,
+        created_at: Some(timestamp_of(job.created_at)),
+        started_at,
+        finished_at,
+        updated_at: Some(timestamp_of(job.updated_at)),
+    }
+}
+
+fn proto_log_chunk(chunk: &database::queries::ci_runs::JobLogChunk) -> crate::proto::JobLogChunk {
+    let stream = match chunk.stream {
+        database::types::ci::JobLogStream::Stdout => crate::proto::JobLogStream::Stdout,
+        database::types::ci::JobLogStream::Stderr => crate::proto::JobLogStream::Stderr,
+        database::types::ci::JobLogStream::System => crate::proto::JobLogStream::System,
+    };
+    crate::proto::JobLogChunk {
+        job_id: *chunk.job_id,
+        seq: *chunk.seq,
+        stream: stream.into(),
+        data: chunk.data.as_bytes().to_vec(),
+        byte_offset: u32::try_from(*chunk.byte_offset)
+            .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32")),
+        created_at: Some(timestamp_of(chunk.created_at)),
+    }
+}
+
+#[tonic::async_trait]
+impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
+    const PAIR_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const HEARTBEAT_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const RENEW_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const STREAM_LOGS_TRANSACTIONS: database::Budget =
+        database::Budget::of(1 + STREAM_LOGS_CHUNKS_MAX);
+    const REPORT_EVAL_JOBS_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const COMPLETE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(2);
+
+    async fn pair(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::PairRequest>,
+    ) -> Result<tonic::Response<crate::proto::PairResponse>, tonic::Status> {
+        let request = request.into_inner();
+        if request.pairing_token.is_empty()
+            || request.pairing_token.len() > database::types::ci::CI_TOKEN_TEXT_BYTES_MAX
+        {
+            return Err(tonic::Status::invalid_argument("pairing_token must be 1..=256 bytes"));
+        }
+        let name = database::types::ci::WorkerName::parse(request.name)
+            .map_err(|error| tonic::Status::invalid_argument(format!("name: {error}")))?;
+        let target = parse_target(&request.target);
+        let hardware = parse_hardware(&request.hardware)?;
+        let capabilities = parse_capabilities(&request.capabilities)?;
+        let labels = database::types::ci::Labels::parse(request.labels)
+            .map_err(|error| tonic::Status::invalid_argument(format!("labels: {error}")))?;
+        let max_concurrency = i16::try_from(request.max_concurrency)
+            .ok()
+            .and_then(|value| database::types::ci::MaxConcurrency::try_new(value).ok())
+            .ok_or_else(|| tonic::Status::invalid_argument("max_concurrency must be in 1..=256"))?;
+        let outcome = features::ci_workers::pair_worker(
+            &self.state.database,
+            &request.pairing_token,
+            name,
+            target,
+            hardware,
+            capabilities,
+            labels,
+            max_concurrency,
+            request.accepting_work,
+        )
+        .await
+        .map_err(|error| worker_feature_status(&error))?;
+        match outcome {
+            features::ci_workers::PairOutcome::Paired { worker, bearer_token } => {
+                Ok(tonic::Response::new(crate::proto::PairResponse {
+                    worker: Some(proto_worker(&worker)),
+                    bearer_token: (*bearer_token).clone(),
+                }))
+            },
+            features::ci_workers::PairOutcome::InvalidToken
+            | features::ci_workers::PairOutcome::TokenExpired
+            | features::ci_workers::PairOutcome::TokenAlreadyConsumed => {
+                Err(tonic::Status::unauthenticated("invalid, expired, or consumed pairing token"))
+            },
+            features::ci_workers::PairOutcome::NameTaken => {
+                Err(tonic::Status::already_exists("an active worker already holds this name"))
+            },
+            features::ci_workers::PairOutcome::TooManyLabels => {
+                Err(tonic::Status::invalid_argument("merged worker labels exceed 32"))
+            },
+        }
+    }
+
+    async fn heartbeat(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::HeartbeatRequest>,
+    ) -> Result<tonic::Response<crate::proto::HeartbeatResponse>, tonic::Status> {
+        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let request = request.into_inner();
+        tracing::debug!(
+            worker_id = *worker.id,
+            active_jobs = request.active_jobs,
+            accepting_work = request.accepting_work,
+            "worker heartbeat"
+        );
+        let hardware = parse_hardware(&request.hardware)?;
+        let capabilities = parse_capabilities(&request.capabilities)?;
+        let outcome = features::ci_workers::heartbeat(
+            &self.state.database,
+            worker.id,
+            hardware,
+            capabilities,
+            request.accepting_work,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            database::queries::ci_workers::HeartbeatOutcome::Recorded(worker) => {
+                let drain_requested = matches!(
+                    worker.lifecycle,
+                    database::queries::ci_workers::WorkerLifecycle::Draining { .. }
+                );
+                Ok(tonic::Response::new(crate::proto::HeartbeatResponse {
+                    worker: Some(proto_worker(&worker)),
+                    drain_requested,
+                }))
+            },
+            database::queries::ci_workers::HeartbeatOutcome::NotFound
+            | database::queries::ci_workers::HeartbeatOutcome::Revoked => {
+                Err(tonic::Status::unauthenticated("worker has been revoked"))
+            },
+        }
+    }
+
+    async fn lease_job(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::LeaseJobRequest>,
+    ) -> Result<tonic::Response<crate::proto::LeaseJobResponse>, tonic::Status> {
+        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let request = request.into_inner();
+        let ttl_duration = match request.lease_ttl {
+            None => database::queries::ci_runs::LEASE_TTL_DEFAULT,
+            Some(duration) => parse_duration(duration, "lease_ttl")?,
+        };
+        let lease_ttl = database::queries::ci_runs::LeaseTtl::try_new(ttl_duration)
+            .map_err(|error| tonic::Status::invalid_argument(format!("lease_ttl: {error}")))?;
+        let outcome = features::ci_runs::lease_job(
+            &self.state.database,
+            std::sync::Arc::clone(&self.state.cipher),
+            worker.id,
+            lease_ttl,
+        )
+        .await
+        .map_err(|error| secret_feature_status(&error))?;
+        let assignment = match outcome {
+            features::ci_runs::LeaseAssignmentOutcome::Assigned { leased, project, secrets } => {
+                Some(crate::proto::LeasedJobAssignment {
+                    project: Some(proto_project(&project)),
+                    job: Some(proto_job(&leased.job)),
+                    run: Some(proto_run(&leased.run)),
+                    lease_id: leased.lease_id.get(),
+                    lease_expires_at: Some(timestamp_of(leased.lease_expires_at)),
+                    secrets: secrets
+                        .into_iter()
+                        .map(|secret| crate::proto::ResolvedSecret {
+                            name: secret.name.as_str().to_owned(),
+                            value: (*secret.value).clone(),
+                        })
+                        .collect(),
+                })
+            },
+            features::ci_runs::LeaseAssignmentOutcome::NoEligibleJob
+            | features::ci_runs::LeaseAssignmentOutcome::WorkerNotEligible
+            | features::ci_runs::LeaseAssignmentOutcome::AtCapacity => None,
+        };
+        Ok(tonic::Response::new(crate::proto::LeaseJobResponse { assignment }))
+    }
+
+    async fn renew_lease(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::RenewLeaseRequest>,
+    ) -> Result<tonic::Response<crate::proto::RenewLeaseResponse>, tonic::Status> {
+        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let request = request.into_inner();
+        let job_id = database::types::JobId::try_from(request.job_id)
+            .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
+        let lease_id = database::types::LeaseId::try_from(request.lease_id)
+            .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
+        let ttl_duration = match request.lease_ttl {
+            None => database::queries::ci_runs::LEASE_TTL_DEFAULT,
+            Some(duration) => parse_duration(duration, "lease_ttl")?,
+        };
+        let lease_ttl = database::queries::ci_runs::LeaseTtl::try_new(ttl_duration)
+            .map_err(|error| tonic::Status::invalid_argument(format!("lease_ttl: {error}")))?;
+        let outcome = features::ci_runs::renew_lease(
+            &self.state.database,
+            worker.id,
+            job_id,
+            lease_id,
+            lease_ttl,
+            request.mark_running,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            database::queries::ci_runs::RenewLeaseOutcome::Renewed { lease_expires_at, .. } => {
+                Ok(tonic::Response::new(crate::proto::RenewLeaseResponse {
+                    lease_expires_at: Some(timestamp_of(lease_expires_at)),
+                    cancel_requested: false,
+                }))
+            },
+            database::queries::ci_runs::RenewLeaseOutcome::Cancelled => {
+                Ok(tonic::Response::new(crate::proto::RenewLeaseResponse {
+                    lease_expires_at: None,
+                    cancel_requested: true,
+                }))
+            },
+            database::queries::ci_runs::RenewLeaseOutcome::StaleLease => {
+                Err(tonic::Status::failed_precondition("stale or expired job lease"))
+            },
+        }
+    }
+
+    async fn stream_logs(
+        &self,
+        request: tonic::Request<crate::grpc::whole::WholeStream<crate::proto::StreamLogsRequest>>,
+    ) -> Result<tonic::Response<crate::proto::StreamLogsResponse>, tonic::Status> {
+        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let mut stream = request.into_inner();
+        let mut bound_lease: Option<(database::types::JobId, database::types::LeaseId)> = None;
+        let mut chunks_accepted = 0_u64;
+        let mut last_seq = None;
+        let mut total_bytes = 0_u32;
+        let mut truncated = false;
+        while let Some(chunk) = stream.message().await? {
+            if chunks_accepted >= u64::from(STREAM_LOGS_CHUNKS_MAX) {
+                return Err(tonic::Status::resource_exhausted(
+                    "stream exceeded maximum chunk count per RPC",
+                ));
+            }
+            let job_id = database::types::JobId::try_from(chunk.job_id)
+                .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
+            let lease_id = database::types::LeaseId::try_from(chunk.lease_id)
+                .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
+            match bound_lease {
+                None => bound_lease = Some((job_id, lease_id)),
+                Some((bound_job, bound_id)) if bound_job != job_id || bound_id != lease_id => {
+                    return Err(tonic::Status::invalid_argument(
+                        "stream_logs chunks must all target the same job_id and lease_id",
+                    ));
+                },
+                Some(_) => {},
+            }
+            let log_stream = parse_log_stream(&chunk.stream);
+            let data = database::types::ci::JobLogChunkData::try_new(chunk.data)
+                .map_err(|error| tonic::Status::invalid_argument(format!("data: {error}")))?;
+            let chunk_len = u32::try_from(data.as_bytes().len())
+                .unwrap_or_else(|_| unreachable!("log chunk max size 65536 fits in u32"));
+            match features::ci_runs::append_log_chunk(
+                &self.state.database,
+                worker.id,
+                job_id,
+                lease_id,
+                log_stream,
+                &data,
+            )
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?
+            {
+                database::queries::ci_runs::AppendLogChunkOutcome::Appended(appended) => {
+                    chunks_accepted += 1;
+                    last_seq = Some(*appended.seq);
+                    total_bytes = u32::try_from(*appended.byte_offset)
+                        .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32"))
+                        .saturating_add(chunk_len);
+                },
+                database::queries::ci_runs::AppendLogChunkOutcome::ByteCapExceeded {
+                    last_seq: cap_seq,
+                    total_bytes: cap_bytes,
+                } => {
+                    last_seq = cap_seq.map(|seq| *seq);
+                    total_bytes = u32::try_from(*cap_bytes)
+                        .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32"));
+                    truncated = true;
+                    break;
+                },
+                database::queries::ci_runs::AppendLogChunkOutcome::StaleLease => {
+                    return Err(tonic::Status::failed_precondition("stale or inactive job lease"));
+                },
+            }
+        }
+        Ok(tonic::Response::new(crate::proto::StreamLogsResponse {
+            chunks_accepted,
+            last_seq,
+            total_bytes,
+            truncated,
+        }))
+    }
+
+    async fn report_eval_jobs(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ReportEvalJobsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ReportEvalJobsResponse>, tonic::Status> {
+        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let request = request.into_inner();
+        let eval_job_id = database::types::JobId::try_from(request.eval_job_id)
+            .map_err(|_| tonic::Status::invalid_argument("eval_job_id must be positive"))?;
+        let lease_id = database::types::LeaseId::try_from(request.lease_id)
+            .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
+        let new_jobs = parse_new_jobs(request.jobs)?;
+        match features::ci_runs::report_eval_jobs(
+            &self.state.database,
+            worker.id,
+            eval_job_id,
+            lease_id,
+            &new_jobs,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            database::queries::ci_runs::ReportEvalJobsOutcome::Inserted(jobs) => {
+                Ok(tonic::Response::new(crate::proto::ReportEvalJobsResponse {
+                    jobs: jobs.iter().map(proto_job).collect(),
+                }))
+            },
+            database::queries::ci_runs::ReportEvalJobsOutcome::StaleLease => {
+                Err(tonic::Status::failed_precondition("stale or inactive eval job lease"))
+            },
+            database::queries::ci_runs::ReportEvalJobsOutcome::NotEvalJob => {
+                Err(tonic::Status::failed_precondition("target job is not a nix_eval job"))
+            },
+            database::queries::ci_runs::ReportEvalJobsOutcome::InvalidDag => {
+                Err(tonic::Status::invalid_argument("reported jobs form an invalid or cyclic DAG"))
+            },
+        }
+    }
+
+    async fn complete_job(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::CompleteJobRequest>,
+    ) -> Result<tonic::Response<crate::proto::CompleteJobResponse>, tonic::Status> {
+        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let request = request.into_inner();
+        let job_id = database::types::JobId::try_from(request.job_id)
+            .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
+        let lease_id = database::types::LeaseId::try_from(request.lease_id)
+            .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
+        let parse_summary = |summary: Option<String>| -> Result<_, tonic::Status> {
+            summary.map(database::types::ci::SummaryMarkdown::parse).transpose().map_err(|error| {
+                tonic::Status::invalid_argument(format!("summary_markdown: {error}"))
+            })
+        };
+        let completion = match request.outcome {
+            crate::grpc::whole::public::complete_job_request::Outcome::Succeeded(succeeded) => {
+                database::queries::ci_runs::JobCompletion::Succeeded {
+                    summary_markdown: parse_summary(succeeded.summary_markdown)?,
+                }
+            },
+            crate::grpc::whole::public::complete_job_request::Outcome::Failed(failed) => {
+                let exit_code = match failed.exit_code {
+                    None => None,
+                    Some(0) => {
+                        return Err(tonic::Status::invalid_argument(
+                            "failed job exit_code must be non-zero",
+                        ));
+                    },
+                    Some(code) => std::num::NonZeroI32::new(code),
+                };
+                database::queries::ci_runs::JobCompletion::Failed {
+                    exit_code,
+                    summary_markdown: parse_summary(failed.summary_markdown)?,
+                }
+            },
+            crate::grpc::whole::public::complete_job_request::Outcome::Cancelled(cancelled) => {
+                database::queries::ci_runs::JobCompletion::Cancelled {
+                    summary_markdown: parse_summary(cancelled.summary_markdown)?,
+                }
+            },
+            crate::grpc::whole::public::complete_job_request::Outcome::TimedOut(timed_out) => {
+                database::queries::ci_runs::JobCompletion::TimedOut {
+                    summary_markdown: parse_summary(timed_out.summary_markdown)?,
+                }
+            },
+        };
+        match features::ci_runs::complete_job(
+            &self.state.database,
+            worker.id,
+            job_id,
+            lease_id,
+            &completion,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            database::queries::ci_runs::CompleteJobOutcome::Completed { job, run } => {
+                Ok(tonic::Response::new(crate::proto::CompleteJobResponse {
+                    job: Some(proto_job(&job)),
+                    run: Some(proto_run(&run)),
+                }))
+            },
+            database::queries::ci_runs::CompleteJobOutcome::StaleLease => {
+                Err(tonic::Status::failed_precondition("stale or inactive job lease"))
+            },
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl crate::grpc::whole::public::ControlService for ControlGrpc {
+    const CREATE_PAIRING_TOKEN_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_WORKERS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const UPDATE_WORKER_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const REVOKE_WORKER_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_PROJECTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const UPSERT_PROJECT_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const UPSERT_PROJECT_SECRET_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_RUNS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const GET_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const TRIGGER_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const CANCEL_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const RERUN_JOB_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const WATCH_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const STREAM_JOB_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+
+    type WatchRunStream = ChannelStream<crate::proto::WatchRunResponse>;
+    type StreamJobLogsStream = ChannelStream<crate::proto::StreamJobLogsResponse>;
+
+    async fn create_pairing_token(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::CreatePairingTokenRequest>,
+    ) -> Result<tonic::Response<crate::proto::CreatePairingTokenResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let labels = database::types::ci::Labels::parse(request.labels)
+            .map_err(|error| tonic::Status::invalid_argument(format!("labels: {error}")))?;
+        let duration = match request.ttl {
+            None => features::ci_workers::PAIRING_TOKEN_TTL_DEFAULT,
+            Some(duration) => parse_duration(duration, "ttl")?,
+        };
+        let ttl = database::queries::ci_workers::PairingTokenTtl::try_new(duration)
+            .map_err(|error| tonic::Status::invalid_argument(format!("ttl: {error}")))?;
+        let issued = features::ci_workers::create_pairing_token(&self.state.database, &labels, ttl)
+            .await
+            .map_err(|error| worker_feature_status(&error))?;
+        Ok(tonic::Response::new(crate::proto::CreatePairingTokenResponse {
+            token_id: *issued.id,
+            token: (*issued.token).clone(),
+            expires_at: Some(timestamp_of(issued.expires_at)),
+        }))
+    }
+
+    async fn list_workers(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListWorkersRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListWorkersResponse>, tonic::Status> {
+        let limit = parse_limit(
+            request.into_inner().limit,
+            features::ci_workers::LIST_LIMIT_DEFAULT,
+            features::ci_workers::LIST_LIMIT_MAX,
+        )?;
+        let workers = features::ci_workers::list_workers(&self.state.database, limit)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        Ok(tonic::Response::new(crate::proto::ListWorkersResponse {
+            workers: workers.iter().map(proto_worker).collect(),
+        }))
+    }
+
+    async fn update_worker(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::UpdateWorkerRequest>,
+    ) -> Result<tonic::Response<crate::proto::UpdateWorkerResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let worker_id = database::types::WorkerId::try_from(request.worker_id)
+            .map_err(|_| tonic::Status::invalid_argument("worker_id must be positive"))?;
+        let max_concurrency = request
+            .max_concurrency
+            .map(|raw| {
+                i16::try_from(raw)
+                    .ok()
+                    .and_then(|value| database::types::ci::MaxConcurrency::try_new(value).ok())
+                    .ok_or_else(|| {
+                        tonic::Status::invalid_argument("max_concurrency must be in 1..=256")
+                    })
+            })
+            .transpose()?;
+        let labels = request
+            .labels
+            .map(|list| database::types::ci::Labels::parse(list.labels))
+            .transpose()
+            .map_err(|error| tonic::Status::invalid_argument(format!("labels: {error}")))?;
+        let patch = database::queries::ci_workers::WorkerUpdate {
+            paused: request.paused,
+            max_concurrency,
+            labels,
+            drain: request.drain,
+        };
+        match features::ci_workers::update_worker(&self.state.database, worker_id, &patch)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            database::queries::ci_workers::UpdateWorkerOutcome::Updated(worker) => {
+                Ok(tonic::Response::new(crate::proto::UpdateWorkerResponse {
+                    worker: Some(proto_worker(&worker)),
+                }))
+            },
+            database::queries::ci_workers::UpdateWorkerOutcome::NotFound => {
+                Err(tonic::Status::not_found("worker not found"))
+            },
+            database::queries::ci_workers::UpdateWorkerOutcome::Revoked => {
+                Err(tonic::Status::failed_precondition("cannot update a revoked worker"))
+            },
+        }
+    }
+
+    async fn revoke_worker(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::RevokeWorkerRequest>,
+    ) -> Result<tonic::Response<crate::proto::RevokeWorkerResponse>, tonic::Status> {
+        let worker_id = database::types::WorkerId::try_from(request.into_inner().worker_id)
+            .map_err(|_| tonic::Status::invalid_argument("worker_id must be positive"))?;
+        match features::ci_workers::revoke_worker(&self.state.database, worker_id)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            database::queries::ci_workers::RevokeWorkerOutcome::Revoked(worker) => {
+                Ok(tonic::Response::new(crate::proto::RevokeWorkerResponse {
+                    worker: Some(proto_worker(&worker)),
+                }))
+            },
+            database::queries::ci_workers::RevokeWorkerOutcome::AlreadyRevoked => {
+                Err(tonic::Status::failed_precondition("worker is already revoked"))
+            },
+            database::queries::ci_workers::RevokeWorkerOutcome::NotFound => {
+                Err(tonic::Status::not_found("worker not found"))
+            },
+        }
+    }
+
+    async fn list_projects(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListProjectsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListProjectsResponse>, tonic::Status> {
+        let limit = parse_limit(
+            request.into_inner().limit,
+            features::ci_projects::LIST_LIMIT_DEFAULT,
+            features::ci_projects::LIST_LIMIT_MAX,
+        )?;
+        let projects = features::ci_projects::list_projects(&self.state.database, limit)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        Ok(tonic::Response::new(crate::proto::ListProjectsResponse {
+            projects: projects.iter().map(proto_project).collect(),
+        }))
+    }
+
+    async fn upsert_project(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::UpsertProjectRequest>,
+    ) -> Result<tonic::Response<crate::proto::UpsertProjectResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let slug = database::types::ci::CiSlug::parse(request.slug)
+            .map_err(|error| tonic::Status::invalid_argument(format!("slug: {error}")))?;
+        let github_owner = database::types::ci::GithubLogin::parse(request.github_owner)
+            .map_err(|error| tonic::Status::invalid_argument(format!("github_owner: {error}")))?;
+        let github_repo = database::types::ci::GithubRepoName::parse(request.github_repo)
+            .map_err(|error| tonic::Status::invalid_argument(format!("github_repo: {error}")))?;
+        let github_repo_id = database::types::PositiveBigint::try_from(request.github_repo_id)
+            .map_err(|_| tonic::Status::invalid_argument("github_repo_id must be positive"))?;
+        let installation_id = database::types::PositiveBigint::try_from(request.installation_id)
+            .map_err(|_| tonic::Status::invalid_argument("installation_id must be positive"))?;
+        let visibility = match request.visibility {
+            crate::grpc::whole::public::upsert_project_request::Visibility::Public(()) => {
+                database::types::ci::ProjectVisibility::Public
+            },
+            crate::grpc::whole::public::upsert_project_request::Visibility::Private(()) => {
+                database::types::ci::ProjectVisibility::Private
+            },
+        };
+        let trust_policy = match request.trust_policy {
+            crate::grpc::whole::public::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                policy,
+            ) => {
+                let authors = database::types::ci::TrustedAuthors::parse(policy.trusted_authors)
+                    .map_err(|error| {
+                        tonic::Status::invalid_argument(format!("trusted_authors: {error}"))
+                    })?;
+                database::types::ci::TrustPolicy::TrustedAuthorsOnly {
+                    authors,
+                    allow_forks: policy.allow_forks,
+                }
+            },
+            crate::grpc::whole::public::upsert_project_request::TrustPolicy::AnyAuthor(()) => {
+                database::types::ci::TrustPolicy::AnyAuthor
+            },
+        };
+        let default_labels = database::types::ci::Labels::parse(request.default_labels)
+            .map_err(|error| tonic::Status::invalid_argument(format!("default_labels: {error}")))?;
+        let config_override_toml = request
+            .config_override_toml
+            .map(database::types::ci::ConfigToml::parse)
+            .transpose()
+            .map_err(|error| {
+                tonic::Status::invalid_argument(format!("config_override_toml: {error}"))
+            })?;
+        let input = database::queries::ci_projects::UpsertProjectInput {
+            slug,
+            github_owner,
+            github_repo,
+            github_repo_id,
+            installation_id,
+            visibility,
+            trust_policy,
+            default_labels,
+            config_override_toml,
+            enabled: request.enabled,
+        };
+        match features::ci_projects::upsert_project(&self.state.database, &input)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            database::queries::ci_projects::UpsertProjectOutcome::Upserted(project) => {
+                Ok(tonic::Response::new(crate::proto::UpsertProjectResponse {
+                    project: Some(proto_project(&project)),
+                }))
+            },
+            database::queries::ci_projects::UpsertProjectOutcome::RepoConflict => {
+                Err(tonic::Status::already_exists(
+                    "another project already uses this GitHub repository",
+                ))
+            },
+        }
+    }
+
+    async fn upsert_project_secret(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::UpsertProjectSecretRequest>,
+    ) -> Result<tonic::Response<crate::proto::UpsertProjectSecretResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let project_id = database::types::ProjectId::try_from(request.project_id)
+            .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
+        let name = database::types::ci::SecretName::parse(request.name)
+            .map_err(|error| tonic::Status::invalid_argument(format!("name: {error}")))?;
+        let branch_pattern = database::types::ci::BranchPattern::parse(request.branch_pattern)
+            .map_err(|error| tonic::Status::invalid_argument(format!("branch_pattern: {error}")))?;
+        let outcome = features::ci_projects::upsert_project_secret(
+            &self.state.database,
+            &self.state.cipher,
+            project_id,
+            &name,
+            &branch_pattern,
+            &request.plaintext_value,
+        )
+        .await
+        .map_err(|error| secret_feature_status(&error))?;
+        match outcome {
+            database::queries::ci_projects::UpsertProjectSecretOutcome::Upserted(meta) => {
+                Ok(tonic::Response::new(crate::proto::UpsertProjectSecretResponse {
+                    secret: Some(proto_secret_meta(&meta)),
+                }))
+            },
+            database::queries::ci_projects::UpsertProjectSecretOutcome::ProjectNotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+            database::queries::ci_projects::UpsertProjectSecretOutcome::LimitReached => {
+                Err(tonic::Status::resource_exhausted("project reached maximum secret count"))
+            },
+        }
+    }
+
+    async fn list_runs(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListRunsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListRunsResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let project_id = request
+            .project_id
+            .map(|id| {
+                database::types::ProjectId::try_from(id)
+                    .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))
+            })
+            .transpose()?;
+        let limit = parse_limit(
+            request.limit,
+            features::ci_runs::LIST_LIMIT_DEFAULT,
+            features::ci_runs::LIST_LIMIT_MAX,
+        )?;
+        let runs = features::ci_runs::list_runs(&self.state.database, project_id, limit)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        Ok(tonic::Response::new(crate::proto::ListRunsResponse {
+            runs: runs.iter().map(proto_run).collect(),
+        }))
+    }
+
+    async fn get_run(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetRunRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetRunResponse>, tonic::Status> {
+        let run_id = database::types::RunId::try_from(request.into_inner().run_id)
+            .map_err(|_| tonic::Status::invalid_argument("run_id must be positive"))?;
+        match features::ci_runs::get_run(&self.state.database, run_id)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            features::ci_runs::GetRunOutcome::Found(found) => {
+                Ok(tonic::Response::new(crate::proto::GetRunResponse {
+                    run: Some(proto_run(&found.run)),
+                    jobs: found.jobs.iter().map(proto_job).collect(),
+                }))
+            },
+            features::ci_runs::GetRunOutcome::NotFound => {
+                Err(tonic::Status::not_found("run not found"))
+            },
+        }
+    }
+
+    async fn trigger_run(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::TriggerRunRequest>,
+    ) -> Result<tonic::Response<crate::proto::TriggerRunResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let project_id = database::types::ProjectId::try_from(request.project_id)
+            .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
+        let parse_opt_sha = |sha: Option<String>| -> Result<_, tonic::Status> {
+            sha.map(database::types::ci::GitCommit::parse)
+                .transpose()
+                .map_err(|error| tonic::Status::invalid_argument(format!("base_sha: {error}")))
+        };
+        let trigger = match request.trigger {
+            crate::grpc::whole::public::trigger_run_request::Trigger::Manual(manual) => {
+                database::queries::ci_runs::RunTrigger::Manual {
+                    base_sha: parse_opt_sha(manual.base_sha)?,
+                }
+            },
+            crate::grpc::whole::public::trigger_run_request::Trigger::Push(push) => {
+                database::queries::ci_runs::RunTrigger::Push {
+                    base_sha: parse_opt_sha(push.base_sha)?,
+                }
+            },
+            crate::grpc::whole::public::trigger_run_request::Trigger::PullRequest(pr) => {
+                let pr_number = i32::try_from(pr.pr_number)
+                    .ok()
+                    .and_then(|value| database::types::PositiveInteger::try_from(value).ok())
+                    .ok_or_else(|| tonic::Status::invalid_argument("pr_number must be positive"))?;
+                let base_sha =
+                    database::types::ci::GitCommit::parse(pr.base_sha).map_err(|error| {
+                        tonic::Status::invalid_argument(format!("base_sha: {error}"))
+                    })?;
+                database::queries::ci_runs::RunTrigger::PullRequest { pr_number, base_sha }
+            },
+            crate::grpc::whole::public::trigger_run_request::Trigger::Schedule(schedule) => {
+                database::queries::ci_runs::RunTrigger::Schedule {
+                    base_sha: parse_opt_sha(schedule.base_sha)?,
+                }
+            },
+        };
+        let ref_name = database::types::ci::GitRefName::parse(request.ref_name)
+            .map_err(|error| tonic::Status::invalid_argument(format!("ref_name: {error}")))?;
+        let head_sha = database::types::ci::GitCommit::parse(request.head_sha)
+            .map_err(|error| tonic::Status::invalid_argument(format!("head_sha: {error}")))?;
+        let actor = database::types::ci::GithubActor::parse(request.actor)
+            .map_err(|error| tonic::Status::invalid_argument(format!("actor: {error}")))?;
+        let jobs = parse_new_jobs(request.jobs)?;
+        let input = database::queries::ci_runs::CreateRunInput {
+            project_id,
+            trigger,
+            ref_name,
+            head_sha,
+            actor,
+            jobs,
+        };
+        match features::ci_runs::trigger_run(&self.state.database, &input)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            database::queries::ci_runs::CreateRunOutcome::Created(created) => {
+                Ok(tonic::Response::new(crate::proto::TriggerRunResponse {
+                    run: Some(proto_run(&created.run)),
+                    jobs: created.jobs.iter().map(proto_job).collect(),
+                }))
+            },
+            database::queries::ci_runs::CreateRunOutcome::ProjectNotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+            database::queries::ci_runs::CreateRunOutcome::ProjectDisabled => {
+                Err(tonic::Status::failed_precondition("project is disabled"))
+            },
+            database::queries::ci_runs::CreateRunOutcome::InvalidTriggerRef => Err(
+                tonic::Status::invalid_argument("pull_request runs must use a refs/pull/ ref_name"),
+            ),
+            database::queries::ci_runs::CreateRunOutcome::InvalidDag => {
+                Err(tonic::Status::invalid_argument("jobs form an invalid or cyclic DAG"))
+            },
+        }
+    }
+
+    async fn cancel_run(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::CancelRunRequest>,
+    ) -> Result<tonic::Response<crate::proto::CancelRunResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let run_id = database::types::RunId::try_from(request.run_id)
+            .map_err(|_| tonic::Status::invalid_argument("run_id must be positive"))?;
+        let reason = match request.reason {
+            crate::grpc::whole::public::cancel_run_request::Reason::UserRequested(()) => {
+                database::types::ci::RunCancelReason::UserRequested
+            },
+            crate::grpc::whole::public::cancel_run_request::Reason::Superseded(()) => {
+                database::types::ci::RunCancelReason::Superseded
+            },
+            crate::grpc::whole::public::cancel_run_request::Reason::Timeout(()) => {
+                database::types::ci::RunCancelReason::Timeout
+            },
+            crate::grpc::whole::public::cancel_run_request::Reason::Untrusted(()) => {
+                database::types::ci::RunCancelReason::Untrusted
+            },
+        };
+        match features::ci_runs::cancel_run(&self.state.database, run_id, reason)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            database::queries::ci_runs::CancelRunOutcome::Cancelled(cancelled) => {
+                Ok(tonic::Response::new(crate::proto::CancelRunResponse {
+                    run: Some(proto_run(&cancelled.run)),
+                    jobs: cancelled.jobs.iter().map(proto_job).collect(),
+                }))
+            },
+            database::queries::ci_runs::CancelRunOutcome::AlreadyTerminal => {
+                Err(tonic::Status::failed_precondition("run is already in a terminal state"))
+            },
+            database::queries::ci_runs::CancelRunOutcome::NotFound => {
+                Err(tonic::Status::not_found("run not found"))
+            },
+        }
+    }
+
+    async fn rerun_job(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::RerunJobRequest>,
+    ) -> Result<tonic::Response<crate::proto::RerunJobResponse>, tonic::Status> {
+        let job_id = database::types::JobId::try_from(request.into_inner().job_id)
+            .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
+        match features::ci_runs::rerun_job(&self.state.database, job_id)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            database::queries::ci_runs::RerunJobOutcome::Requeued { job, run } => {
+                Ok(tonic::Response::new(crate::proto::RerunJobResponse {
+                    job: Some(proto_job(&job)),
+                    run: Some(proto_run(&run)),
+                }))
+            },
+            database::queries::ci_runs::RerunJobOutcome::NotFound => {
+                Err(tonic::Status::not_found("job not found"))
+            },
+            database::queries::ci_runs::RerunJobOutcome::NotRerunnable => Err(
+                tonic::Status::failed_precondition("job cannot be rerun from its current state"),
+            ),
+            database::queries::ci_runs::RerunJobOutcome::BlockedByDependency => {
+                Err(tonic::Status::failed_precondition(
+                    "cannot rerun job while a dependency is failed or cancelled",
+                ))
+            },
+            database::queries::ci_runs::RerunJobOutcome::MaxAttemptsReached => {
+                Err(tonic::Status::failed_precondition("job reached maximum attempt limit"))
+            },
+        }
+    }
+
+    async fn watch_run(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::WatchRunRequest>,
+    ) -> Result<tonic::Response<Self::WatchRunStream>, tonic::Status> {
+        let run_id = database::types::RunId::try_from(request.into_inner().run_id)
+            .map_err(|_| tonic::Status::invalid_argument("run_id must be positive"))?;
+        let opened = self
+            .state
+            .run_watch
+            .open(&self.state.database, run_id)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let (first, mut watcher) = match opened {
+            features::watch::Opened::Watching { first, watcher } => (first, watcher),
+            features::watch::Opened::NotFound => {
+                return Err(tonic::Status::not_found("run not found"));
+            },
+            features::watch::Opened::Refused(features::watch::Refused::Full) => {
+                return Err(tonic::Status::resource_exhausted("watch stream limit reached"));
+            },
+            features::watch::Opened::Refused(features::watch::Refused::Stopping) => {
+                return Err(tonic::Status::unavailable("server is shutting down"));
+            },
+        };
+        let (sender, receiver) = tokio::sync::mpsc::channel(WATCH_BUFFER);
+        let first_response = crate::proto::WatchRunResponse {
+            run: Some(proto_run(&first.run)),
+            jobs: first.jobs.iter().map(proto_job).collect(),
+        };
+        if sender.send(Ok(first_response)).await.is_ok() {
+            tokio::spawn(async move {
+                loop {
+                    let next = tokio::select! {
+                        biased;
+                        () = sender.closed() => break,
+                        next = watcher.next() => next,
+                    };
+                    match next {
+                        Ok(next) => {
+                            let response = crate::proto::WatchRunResponse {
+                                run: Some(proto_run(&next.run)),
+                                jobs: next.jobs.iter().map(proto_job).collect(),
+                            };
+                            if sender.send(Ok(response)).await.is_err() {
+                                break;
+                            }
+                        },
+                        Err(features::watch::End::Stopped) => {
+                            if sender
+                                .send(Err(tonic::Status::unavailable("server is shutting down")))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            break;
+                        },
+                        Err(
+                            features::watch::End::Last
+                            | features::watch::End::Idle
+                            | features::watch::End::Gone,
+                        ) => break,
+                    }
+                }
+            });
+        }
+        Ok(tonic::Response::new(ChannelStream::new(receiver)))
+    }
+
+    async fn stream_job_logs(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::StreamJobLogsRequest>,
+    ) -> Result<tonic::Response<Self::StreamJobLogsStream>, tonic::Status> {
+        let request = request.into_inner();
+        let job_id = database::types::JobId::try_from(request.job_id)
+            .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
+        let mut cursor = request
+            .after_seq
+            .map(|seq| {
+                database::types::NonNegativeBigint::try_from(seq)
+                    .map_err(|_| tonic::Status::invalid_argument("after_seq must be non-negative"))
+            })
+            .transpose()?;
+        let mut watcher = if request.follow {
+            let opened = self
+                .state
+                .job_logs_watch
+                .open(&self.state.database, job_id)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+            match opened {
+                features::watch::Opened::Watching { first: _, watcher } => Some(watcher),
+                features::watch::Opened::NotFound => {
+                    return Err(tonic::Status::not_found("job not found"));
+                },
+                features::watch::Opened::Refused(features::watch::Refused::Full) => {
+                    return Err(tonic::Status::resource_exhausted("log stream limit reached"));
+                },
+                features::watch::Opened::Refused(features::watch::Refused::Stopping) => {
+                    return Err(tonic::Status::unavailable("server is shutting down"));
+                },
+            }
+        } else {
+            match features::ci_runs::check_job_exists(&self.state.database, job_id)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?
+            {
+                features::ci_runs::JobLookupOutcome::Exists => None,
+                features::ci_runs::JobLookupOutcome::NotFound => {
+                    return Err(tonic::Status::not_found("job not found"));
+                },
+            }
+        };
+        let (sender, receiver) = tokio::sync::mpsc::channel(WATCH_BUFFER);
+        let pool = self.state.database.clone();
+        tokio::spawn(async move {
+            if !drain_log_pages(&pool, job_id, &mut cursor, &sender).await {
+                return;
+            }
+            let Some(mut watcher) = watcher.take() else {
+                return;
+            };
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    () = sender.closed() => return,
+                    next = watcher.next() => next,
+                };
+                match next {
+                    Ok(_) => {
+                        if !drain_log_pages(&pool, job_id, &mut cursor, &sender).await {
+                            return;
+                        }
+                    },
+                    Err(features::watch::End::Last) => {
+                        let drained = drain_log_pages(&pool, job_id, &mut cursor, &sender).await;
+                        tracing::debug!(job_id = *job_id, drained, "job log stream finished");
+                        return;
+                    },
+                    Err(features::watch::End::Stopped) => {
+                        if sender
+                            .send(Err(tonic::Status::unavailable("server is shutting down")))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        return;
+                    },
+                    Err(features::watch::End::Idle | features::watch::End::Gone) => return,
+                }
+            }
+        });
+        Ok(tonic::Response::new(ChannelStream::new(receiver)))
+    }
+}
+
+async fn drain_log_pages(
+    pool: &database::Pool,
+    job_id: database::types::JobId,
+    cursor: &mut Option<database::types::NonNegativeBigint>,
+    sender: &tokio::sync::mpsc::Sender<Result<crate::proto::StreamJobLogsResponse, tonic::Status>>,
+) -> bool {
+    let page_limit = std::num::NonZeroU16::new(database::queries::ci_runs::LOG_CHUNKS_PAGE_MAX)
+        .unwrap_or_else(|| unreachable!());
+    for _ in 0..JOB_LOG_PAGES_MAX {
+        let batch = database::within(
+            database::Budget::of(1),
+            features::ci_runs::read_log_chunks(pool, job_id, *cursor, page_limit),
+        )
+        .await;
+        let chunks = match batch {
+            Ok(chunks) => chunks,
+            Err(error) => {
+                if sender.send(Err(crate::grpc::database_status(&error))).await.is_err() {
+                    tracing::debug!(job_id = *job_id, "log stream client closed before error send");
+                }
+                return false;
+            },
+        };
+        let count = chunks.len();
+        for chunk in chunks {
+            if let Some(prev) = *cursor {
+                assert!(*chunk.seq > *prev, "log chunk seq must advance strictly");
+            }
+            *cursor = Some(chunk.seq);
+            let msg = crate::proto::StreamJobLogsResponse { chunk: Some(proto_log_chunk(&chunk)) };
+            if sender.send(Ok(msg)).await.is_err() {
+                return false;
+            }
+        }
+        if count < usize::from(page_limit.get()) {
+            return true;
+        }
+    }
+    true
+}

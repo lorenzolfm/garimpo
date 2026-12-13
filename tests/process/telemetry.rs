@@ -513,7 +513,14 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("RUST_LOG", "trace")];
     let test_database = database::testing::test_database().await;
     let switcher = database::testing::Switcher::new(test_database.url()).await.unwrap();
-    let keys = ["expire-passkey-challenges", "expire-totp-enrolments", "prune-cron-runs"];
+    let keys = [
+        "artifact-retention",
+        "batch-scheduler-tick",
+        "expire-passkey-challenges",
+        "expire-totp-enrolments",
+        "prune-cron-runs",
+        "reap-ci-leases",
+    ];
     switcher.on(&keys).await.unwrap();
     let booted =
         crate::booted::Booted::start("an_idle_server", test_database.url(), &environment).await;

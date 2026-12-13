@@ -32,6 +32,10 @@ macro_rules! integer {
         #[diesel(sql_type = crate::schema::sql_types::$name)]
         pub struct $name($integer);
 
+        impl $name {
+            pub const LEAST: $integer = $least;
+        }
+
         impl std::ops::Deref for $name {
             type Target = $integer;
 
@@ -44,7 +48,7 @@ macro_rules! integer {
             type Error = $error;
 
             fn try_from(value: $integer) -> Result<Self, Self::Error> {
-                if value < $least {
+                if value < Self::LEAST {
                     return Err($error);
                 }
                 Ok(Self(value))
@@ -86,26 +90,9 @@ integer! {
     at least 1 or NotPositive
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct PositiveBigint(i64);
-
-impl std::ops::Deref for PositiveBigint {
-    type Target = i64;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl TryFrom<i64> for PositiveBigint {
-    type Error = NotPositive;
-
-    fn try_from(value: i64) -> Result<Self, Self::Error> {
-        if value < 1 {
-            return Err(NotPositive);
-        }
-        Ok(Self(value))
-    }
+integer! {
+    PositiveBigint(i64) as "positive_bigint" over diesel::sql_types::BigInt,
+    at least 1 or NotPositive
 }
 
 integer! {

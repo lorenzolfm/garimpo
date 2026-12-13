@@ -1,0 +1,254 @@
+syntax = "proto3";
+package garimpo.v1;
+
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+enum WorkerStatus {
+  WORKER_STATUS_UNSPECIFIED = 0;
+  WORKER_STATUS_ONLINE = 1;
+  WORKER_STATUS_OFFLINE = 2;
+  WORKER_STATUS_DRAINING = 3;
+  WORKER_STATUS_REVOKED = 4;
+}
+
+enum WorkerOs {
+  WORKER_OS_UNSPECIFIED = 0;
+  WORKER_OS_LINUX = 1;
+  WORKER_OS_DARWIN = 2;
+}
+
+enum WorkerArch {
+  WORKER_ARCH_UNSPECIFIED = 0;
+  WORKER_ARCH_X86_64 = 1;
+  WORKER_ARCH_AARCH64 = 2;
+  WORKER_ARCH_I686 = 3;
+}
+
+enum ProjectVisibility {
+  PROJECT_VISIBILITY_UNSPECIFIED = 0;
+  PROJECT_VISIBILITY_PUBLIC = 1;
+  PROJECT_VISIBILITY_PRIVATE = 2;
+}
+
+enum RunTriggerEvent {
+  RUN_TRIGGER_EVENT_UNSPECIFIED = 0;
+  RUN_TRIGGER_EVENT_PUSH = 1;
+  RUN_TRIGGER_EVENT_PULL_REQUEST = 2;
+  RUN_TRIGGER_EVENT_MANUAL = 3;
+  RUN_TRIGGER_EVENT_SCHEDULE = 4;
+  RUN_TRIGGER_EVENT_IDLE = 5;
+}
+
+enum RunState {
+  RUN_STATE_UNSPECIFIED = 0;
+  RUN_STATE_PENDING = 1;
+  RUN_STATE_RUNNING = 2;
+  RUN_STATE_SUCCEEDED = 3;
+  RUN_STATE_FAILED = 4;
+  RUN_STATE_CANCELLED = 5;
+}
+
+enum RunCancelReason {
+  RUN_CANCEL_REASON_UNSPECIFIED = 0;
+  RUN_CANCEL_REASON_USER_REQUESTED = 1;
+  RUN_CANCEL_REASON_SUPERSEDED = 2;
+  RUN_CANCEL_REASON_TIMEOUT = 3;
+  RUN_CANCEL_REASON_UNTRUSTED = 4;
+}
+
+enum JobKind {
+  JOB_KIND_UNSPECIFIED = 0;
+  JOB_KIND_NIX_EVAL = 1;
+  JOB_KIND_NIX_BUILD = 2;
+  JOB_KIND_STEP = 3;
+  JOB_KIND_FUZZ = 4;
+  JOB_KIND_MUTATION = 5;
+}
+
+enum JobState {
+  JOB_STATE_UNSPECIFIED = 0;
+  JOB_STATE_QUEUED = 1;
+  JOB_STATE_LEASED = 2;
+  JOB_STATE_RUNNING = 3;
+  JOB_STATE_SUCCEEDED = 4;
+  JOB_STATE_FAILED = 5;
+  JOB_STATE_CANCELLED = 6;
+  JOB_STATE_TIMED_OUT = 7;
+  JOB_STATE_WORKER_LOST = 8;
+  JOB_STATE_STOPPING = 9;
+  JOB_STATE_CRASHED = 10;
+  JOB_STATE_INCOMPLETE = 11;
+  JOB_STATE_PREEMPTED = 12;
+}
+
+enum JobLogStream {
+  JOB_LOG_STREAM_UNSPECIFIED = 0;
+  JOB_LOG_STREAM_STDOUT = 1;
+  JOB_LOG_STREAM_STDERR = 2;
+  JOB_LOG_STREAM_SYSTEM = 3;
+}
+
+enum ArtifactKind {
+  ARTIFACT_KIND_UNSPECIFIED = 0;
+  ARTIFACT_KIND_CRASH = 1;
+  ARTIFACT_KIND_CORPUS_SUMMARY = 2;
+  ARTIFACT_KIND_MUTATION_REPORT = 3;
+}
+
+message WorkerCapabilities {
+  bool nix = 1;
+  bool nix_eval_jobs = 2;
+  bool podman = 3;
+  bool docker = 4;
+  bool attic = 5;
+}
+
+message WorkerHardware {
+  uint32 cpu_cores = 1;
+  uint32 memory_mib = 2;
+  uint64 disk_free_mib = 3;
+}
+
+message WorkerTargetInput {
+  oneof target {
+    google.protobuf.Empty x86_64_linux = 1;
+    google.protobuf.Empty aarch64_linux = 2;
+    google.protobuf.Empty i686_linux = 3;
+    google.protobuf.Empty x86_64_darwin = 4;
+    google.protobuf.Empty aarch64_darwin = 5;
+  }
+}
+
+message WorkerArchInput {
+  oneof arch {
+    google.protobuf.Empty x86_64 = 1;
+    google.protobuf.Empty aarch64 = 2;
+    google.protobuf.Empty i686 = 3;
+  }
+}
+
+message JobKindInput {
+  oneof kind {
+    google.protobuf.Empty nix_eval = 1;
+    google.protobuf.Empty nix_build = 2;
+    google.protobuf.Empty step = 3;
+  }
+}
+
+message JobLogStreamInput {
+  oneof stream {
+    google.protobuf.Empty stdout = 1;
+    google.protobuf.Empty stderr = 2;
+    google.protobuf.Empty system = 3;
+  }
+}
+
+message NewJobInput {
+  string name = 1;
+  JobKindInput kind = 2;
+  repeated string depends_on = 3;
+  WorkerArchInput required_arch = 4;
+  repeated string required_labels = 5;
+  string spec_json = 6;
+  optional uint32 max_attempts = 7;
+}
+
+message Worker {
+  int64 id = 1;
+  string name = 2;
+  WorkerStatus status = 3;
+  WorkerOs os = 4;
+  WorkerArch arch = 5;
+  WorkerHardware hardware = 6;
+  WorkerCapabilities capabilities = 7;
+  repeated string labels = 8;
+  uint32 max_concurrency = 9;
+  bool paused = 10;
+  bool accepting_work = 11;
+  google.protobuf.Timestamp created_at = 12;
+  google.protobuf.Timestamp last_heartbeat_at = 13;
+  optional google.protobuf.Timestamp revoked_at = 14;
+}
+
+message TrustPolicy {
+  bool trusted_authors_only = 1;
+  repeated string trusted_authors = 2;
+  bool allow_forks = 3;
+}
+
+message Project {
+  int64 id = 1;
+  string slug = 2;
+  string github_owner = 3;
+  string github_repo = 4;
+  int64 github_repo_id = 5;
+  int64 installation_id = 6;
+  ProjectVisibility visibility = 7;
+  TrustPolicy trust_policy = 8;
+  repeated string default_labels = 9;
+  optional string config_override_toml = 10;
+  bool enabled = 11;
+  google.protobuf.Timestamp created_at = 12;
+  google.protobuf.Timestamp updated_at = 13;
+}
+
+message ProjectSecretMeta {
+  int64 id = 1;
+  int64 project_id = 2;
+  string name = 3;
+  string branch_pattern = 4;
+  google.protobuf.Timestamp created_at = 5;
+  google.protobuf.Timestamp updated_at = 6;
+}
+
+message Run {
+  int64 id = 1;
+  int64 project_id = 2;
+  RunTriggerEvent trigger_event = 3;
+  string ref_name = 4;
+  string head_sha = 5;
+  optional string base_sha = 6;
+  optional uint32 pr_number = 7;
+  string actor = 8;
+  RunState state = 9;
+  optional RunCancelReason cancel_reason = 10;
+  int64 version = 11;
+  google.protobuf.Timestamp created_at = 12;
+  optional google.protobuf.Timestamp started_at = 13;
+  optional google.protobuf.Timestamp finished_at = 14;
+  google.protobuf.Timestamp updated_at = 15;
+}
+
+message Job {
+  int64 id = 1;
+  int64 run_id = 2;
+  string name = 3;
+  JobKind kind = 4;
+  repeated string depends_on = 5;
+  WorkerArch required_arch = 6;
+  repeated string required_labels = 7;
+  string spec_json = 8;
+  JobState state = 9;
+  uint32 attempt = 10;
+  uint32 max_attempts = 11;
+  optional int64 worker_id = 12;
+  int64 lease_id = 13;
+  optional google.protobuf.Timestamp lease_expires_at = 14;
+  optional int64 github_check_run_id = 15;
+  optional string summary_markdown = 16;
+  optional int32 exit_code = 17;
+  google.protobuf.Timestamp created_at = 18;
+  optional google.protobuf.Timestamp started_at = 19;
+  optional google.protobuf.Timestamp finished_at = 20;
+  google.protobuf.Timestamp updated_at = 21;
+}
+
+message JobLogChunk {
+  int64 job_id = 1;
+  int64 seq = 2;
+  JobLogStream stream = 3;
+  bytes data = 4;
+  uint32 byte_offset = 5;
+  google.protobuf.Timestamp created_at = 6;
+}

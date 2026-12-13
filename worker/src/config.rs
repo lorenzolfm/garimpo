@@ -1,0 +1,1774 @@
+pub const CONFIG_FILE_NAME: &str = "ci.toml";
+pub const FLAKE_FILE_NAME: &str = "flake.nix";
+pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
+pub const DEFAULT_STEP_TIMEOUT_SECS: u32 = 1_800;
+pub const MAX_STEP_TIMEOUT_SECS: u32 = 14_400;
+pub const MAX_STEPS: usize = 256;
+pub const MAX_IDENTIFIER_LEN: usize = 128;
+pub const MAX_LABEL_LEN: usize = 64;
+pub const MAX_ATTR_LEN: usize = 256;
+
+const _: () = assert!(MAX_CONFIG_BYTES > 0);
+const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS > 0);
+const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS <= MAX_STEP_TIMEOUT_SECS);
+const _: () = assert!(MAX_STEPS > 0);
+const _: () = assert!(MAX_IDENTIFIER_LEN > 0);
+const _: () = assert!(MAX_LABEL_LEN > 0);
+const _: () = assert!(MAX_ATTR_LEN > 0);
+
+const RESERVED_ENV_KEYS: [&str; 24] = [
+    "GARIMPO_WORKER_TOKEN",
+    "GARIMPO_PAIRING_TOKEN",
+    "GARIMPO_SANDBOX",
+    "ACTIONS_RUNNER_INPUT_JITCONFIG",
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "NIX_REMOTE",
+    "NIX_CONFIG",
+    "NIX_USER_CONF_FILES",
+    "NIX_CONF_DIR",
+    "NIX_SSL_CERT_FILE",
+    "SSL_CERT_FILE",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "LD_DYNAMIC_WEAK",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "XDG_CONFIG_HOME",
+    "XDG_RUNTIME_DIR",
+    "CONTAINERS_CONF",
+    "CONTAINERS_STORAGE_CONF",
+];
+
+#[must_use]
+pub(crate) fn is_reserved_env_key(key: &str) -> bool {
+    RESERVED_ENV_KEYS.contains(&key)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    Io(String),
+    UnsafeConfigPath { path: String, reason: &'static str },
+    TooLarge { bytes: usize, max_bytes: usize },
+    InvalidToml(String),
+    InvalidEvalLimit { field: &'static str, value: u32, reason: &'static str },
+    TooManySteps { count: usize, max: usize },
+    InvalidStepName { value: String, reason: &'static str },
+    DuplicateStepName(String),
+    InvalidLabel { value: String, reason: &'static str },
+    DuplicateLabel { step: String, label: String },
+    InvalidEnvKey { key: String, reason: &'static str },
+    InvalidSecretName { name: String, reason: &'static str },
+    DuplicateSecret { step: String, secret: String },
+    SecretCollidesWithEnv { step: String, name: String },
+    InvalidFlakeAttr { value: String, reason: &'static str },
+    InvalidInstallable { value: String, reason: &'static str },
+    InvalidBranchPattern { value: String, reason: &'static str },
+    InvalidArch(String),
+    InvalidTimeout { step: String, secs: u32, max_secs: u32 },
+    InvalidAction { step: String, reason: &'static str },
+    InvalidSandbox { step: String, reason: &'static str },
+    SelfDependency(String),
+    DuplicateDependency { step: String, dependency: String },
+    UnknownDependency { step: String, dependency: String },
+    DependencyCycle(Vec<String>),
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(message) => write!(f, "failed to read config: {message}"),
+            Self::UnsafeConfigPath { path, reason } => {
+                write!(f, "refusing to read config path {path:?}: {reason}")
+            },
+            Self::TooLarge { bytes, max_bytes } => {
+                write!(f, "ci.toml size {bytes} bytes exceeds maximum {max_bytes} bytes")
+            },
+            Self::InvalidToml(message) => write!(f, "invalid ci.toml: {message}"),
+            Self::InvalidEvalLimit { field, value, reason } => {
+                write!(f, "invalid nix.{field}={value}: {reason}")
+            },
+            Self::TooManySteps { count, max } => {
+                write!(f, "ci.toml defines {count} steps, exceeding maximum {max}")
+            },
+            Self::InvalidStepName { value, reason } => {
+                write!(f, "invalid step name {value:?}: {reason}")
+            },
+            Self::DuplicateStepName(name) => write!(f, "duplicate step name: {name}"),
+            Self::InvalidLabel { value, reason } => {
+                write!(f, "invalid label {value:?}: {reason}")
+            },
+            Self::DuplicateLabel { step, label } => {
+                write!(f, "step {step:?} repeats label {label:?}")
+            },
+            Self::InvalidEnvKey { key, reason } => {
+                write!(f, "invalid environment variable name {key:?}: {reason}")
+            },
+            Self::InvalidSecretName { name, reason } => {
+                write!(f, "invalid secret name {name:?}: {reason}")
+            },
+            Self::DuplicateSecret { step, secret } => {
+                write!(f, "step {step:?} repeats secret {secret:?}")
+            },
+            Self::SecretCollidesWithEnv { step, name } => {
+                write!(f, "step {step:?} declares {name:?} in both env and secrets")
+            },
+            Self::InvalidFlakeAttr { value, reason } => {
+                write!(f, "invalid flake attribute {value:?}: {reason}")
+            },
+            Self::InvalidInstallable { value, reason } => {
+                write!(f, "invalid nix installable {value:?}: {reason}")
+            },
+            Self::InvalidBranchPattern { value, reason } => {
+                write!(f, "invalid branch pattern {value:?}: {reason}")
+            },
+            Self::InvalidArch(value) => write!(f, "unsupported arch or system: {value:?}"),
+            Self::InvalidTimeout { step, secs, max_secs } => {
+                write!(f, "step {step:?} timeout_secs={secs} must be within 1..={max_secs}")
+            },
+            Self::InvalidAction { step, reason } => {
+                write!(f, "step {step:?} has invalid action: {reason}")
+            },
+            Self::InvalidSandbox { step, reason } => {
+                write!(f, "step {step:?} has invalid sandbox: {reason}")
+            },
+            Self::SelfDependency(step) => write!(f, "step {step:?} cannot depend on itself"),
+            Self::DuplicateDependency { step, dependency } => {
+                write!(f, "step {step:?} lists dependency {dependency:?} more than once")
+            },
+            Self::UnknownDependency { step, dependency } => {
+                write!(f, "step {step:?} depends on unknown target {dependency:?}")
+            },
+            Self::DependencyCycle(nodes) => {
+                write!(f, "dependency cycle detected among steps: {}", nodes.join(" -> "))
+            },
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StepName(String);
+
+impl StepName {
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        if raw.is_empty() || raw.len() > MAX_IDENTIFIER_LEN {
+            return Err(ConfigError::InvalidStepName {
+                value: raw.to_owned(),
+                reason: "must be 1..=128 characters",
+            });
+        }
+        if raw.starts_with('-') || raw.starts_with('.') {
+            return Err(ConfigError::InvalidStepName {
+                value: raw.to_owned(),
+                reason: "must not start with '-' or '.'",
+            });
+        }
+        if !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/'))
+        {
+            return Err(ConfigError::InvalidStepName {
+                value: raw.to_owned(),
+                reason: "must contain only ASCII alphanumeric or ._-:/ characters",
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for StepName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Label(String);
+
+impl Label {
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        if raw.is_empty() || raw.len() > MAX_LABEL_LEN {
+            return Err(ConfigError::InvalidLabel {
+                value: raw.to_owned(),
+                reason: "must be 1..=64 characters",
+            });
+        }
+        if !raw.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        }) {
+            return Err(ConfigError::InvalidLabel {
+                value: raw.to_owned(),
+                reason: "must contain only lowercase ASCII alphanumeric or -_. characters",
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Label {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EnvKey(String);
+
+impl EnvKey {
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        validate_posix_env_name(raw)
+            .map_err(|reason| ConfigError::InvalidEnvKey { key: raw.to_owned(), reason })?;
+        if RESERVED_ENV_KEYS.contains(&raw) {
+            return Err(ConfigError::InvalidEnvKey {
+                key: raw.to_owned(),
+                reason: "reserved worker environment variable cannot be overridden",
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for EnvKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SecretName(String);
+
+impl SecretName {
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        validate_posix_env_name(raw)
+            .map_err(|reason| ConfigError::InvalidSecretName { name: raw.to_owned(), reason })?;
+        if RESERVED_ENV_KEYS.contains(&raw) {
+            return Err(ConfigError::InvalidSecretName {
+                name: raw.to_owned(),
+                reason: "reserved worker environment variable cannot be used as a secret name",
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for SecretName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn validate_posix_env_name(raw: &str) -> Result<(), &'static str> {
+    if raw.is_empty() || raw.len() > MAX_IDENTIFIER_LEN {
+        return Err("must be 1..=128 characters");
+    }
+    let mut bytes = raw.bytes();
+    let Some(first) = bytes.next() else {
+        return Err("must not be empty");
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return Err("must start with an ASCII letter or '_'");
+    }
+    if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err("must contain only ASCII alphanumeric or '_' characters");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FlakeAttr(String);
+
+impl FlakeAttr {
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        if raw.is_empty() || raw.len() > MAX_ATTR_LEN {
+            return Err(ConfigError::InvalidFlakeAttr {
+                value: raw.to_owned(),
+                reason: "must be 1..=256 characters",
+            });
+        }
+        if raw.starts_with('#') || raw.starts_with('.') || raw.ends_with('.') {
+            return Err(ConfigError::InvalidFlakeAttr {
+                value: raw.to_owned(),
+                reason: "must be a bare flake attribute path without leading '#' or '.'",
+            });
+        }
+        if raw.starts_with('-') {
+            return Err(ConfigError::InvalidFlakeAttr {
+                value: raw.to_owned(),
+                reason: "must not start with '-'",
+            });
+        }
+        if raw.contains("..") {
+            return Err(ConfigError::InvalidFlakeAttr {
+                value: raw.to_owned(),
+                reason: "must not contain empty path segments",
+            });
+        }
+        let without_system = raw.replace("{system}", "");
+        if without_system.contains('{') || without_system.contains('}') {
+            return Err(ConfigError::InvalidFlakeAttr {
+                value: raw.to_owned(),
+                reason: "only the {system} placeholder is permitted",
+            });
+        }
+        if !raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'{' | b'}' | b'/')
+        }) {
+            return Err(ConfigError::InvalidFlakeAttr {
+                value: raw.to_owned(),
+                reason: "contains disallowed characters",
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn expand_for_system(&self, system: crate::NixSystem) -> String {
+        self.0.replace("{system}", system.as_str())
+    }
+}
+
+impl std::fmt::Display for FlakeAttr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FlakeInstallable(String);
+
+impl FlakeInstallable {
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        if raw.is_empty() || raw.len() > MAX_ATTR_LEN {
+            return Err(ConfigError::InvalidInstallable {
+                value: raw.to_owned(),
+                reason: "must be 1..=256 characters",
+            });
+        }
+        if raw.starts_with('-') {
+            return Err(ConfigError::InvalidInstallable {
+                value: raw.to_owned(),
+                reason: "must not start with '-'",
+            });
+        }
+        if raw.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+            return Err(ConfigError::InvalidInstallable {
+                value: raw.to_owned(),
+                reason: "must not contain whitespace or control characters",
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for FlakeInstallable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BranchPattern(String);
+
+impl BranchPattern {
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        if raw.is_empty() || raw.len() > MAX_ATTR_LEN {
+            return Err(ConfigError::InvalidBranchPattern {
+                value: raw.to_owned(),
+                reason: "must be 1..=256 characters",
+            });
+        }
+        if raw.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+            return Err(ConfigError::InvalidBranchPattern {
+                value: raw.to_owned(),
+                reason: "must not contain whitespace or control characters",
+            });
+        }
+        if raw.starts_with("refs/pull/") || raw == "refs/pull/*" {
+            return Err(ConfigError::InvalidBranchPattern {
+                value: raw.to_owned(),
+                reason: "pull request refs are not valid branch patterns",
+            });
+        }
+        if raw == "refs/" || raw == "refs/heads/" {
+            return Err(ConfigError::InvalidBranchPattern {
+                value: raw.to_owned(),
+                reason: "ref prefix must include a pattern",
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn matches(&self, ref_name: &str) -> bool {
+        if ref_name.is_empty() || ref_name.starts_with("refs/pull/") {
+            return false;
+        }
+        if self.0.starts_with("refs/") {
+            return glob_matches(&self.0, ref_name);
+        }
+        if let Some(branch) = ref_name.strip_prefix("refs/heads/") {
+            return !branch.is_empty() && glob_matches(&self.0, branch);
+        }
+        if ref_name.starts_with("refs/") {
+            return false;
+        }
+        glob_matches(&self.0, ref_name)
+    }
+}
+
+impl std::fmt::Display for BranchPattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[must_use]
+pub fn glob_matches(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star_pat_idx: Option<usize> = None;
+    let mut star_text_idx = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pat_idx = Some(pi);
+            pi += 1;
+            star_text_idx = ti;
+        } else if let Some(saved_pi) = star_pat_idx {
+            pi = saved_pi + 1;
+            star_text_idx += 1;
+            ti = star_text_idx;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+
+    pi == p.len()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerEvent {
+    Push,
+    PullRequest,
+    Tag,
+    WorkflowDispatch,
+    Schedule,
+}
+
+impl TriggerEvent {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Push => "push",
+            Self::PullRequest => "pull_request",
+            Self::Tag => "tag",
+            Self::WorkflowDispatch => "workflow_dispatch",
+            Self::Schedule => "schedule",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "push" => Some(Self::Push),
+            "pull_request" => Some(Self::PullRequest),
+            "tag" => Some(Self::Tag),
+            "workflow_dispatch" => Some(Self::WorkflowDispatch),
+            "schedule" => Some(Self::Schedule),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for TriggerEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunContext {
+    pub event: TriggerEvent,
+    pub ref_name: String,
+}
+
+impl RunContext {
+    #[must_use]
+    pub fn push(ref_name: impl Into<String>) -> Self {
+        Self { event: TriggerEvent::Push, ref_name: ref_name.into() }
+    }
+
+    #[must_use]
+    pub fn pull_request(ref_name: impl Into<String>) -> Self {
+        Self { event: TriggerEvent::PullRequest, ref_name: ref_name.into() }
+    }
+
+    #[must_use]
+    pub fn branch_name(&self) -> Option<&str> {
+        if self.ref_name.is_empty() {
+            return None;
+        }
+        if let Some(branch) = self.ref_name.strip_prefix("refs/heads/") {
+            return if branch.is_empty() { None } else { Some(branch) };
+        }
+        if self.ref_name.starts_with("refs/") {
+            return None;
+        }
+        Some(&self.ref_name)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepArch {
+    X86_64,
+    Aarch64,
+    I686,
+    System(crate::NixSystem),
+}
+
+impl StepArch {
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        match raw {
+            "x86_64" | "amd64" => Ok(Self::X86_64),
+            "aarch64" | "arm64" => Ok(Self::Aarch64),
+            "i686" | "x86" => Ok(Self::I686),
+            other => crate::NixSystem::from_nix_str(other)
+                .map(Self::System)
+                .ok_or_else(|| ConfigError::InvalidArch(other.to_owned())),
+        }
+    }
+
+    #[must_use]
+    pub const fn matches(self, system: crate::NixSystem) -> bool {
+        match self {
+            Self::X86_64 => {
+                matches!(system, crate::NixSystem::X86_64Linux | crate::NixSystem::X86_64Darwin)
+            },
+            Self::Aarch64 => {
+                matches!(system, crate::NixSystem::Aarch64Linux | crate::NixSystem::Aarch64Darwin)
+            },
+            Self::I686 => matches!(system, crate::NixSystem::I686Linux),
+            Self::System(expected) => matches!(
+                (expected, system),
+                (crate::NixSystem::X86_64Linux, crate::NixSystem::X86_64Linux)
+                    | (crate::NixSystem::Aarch64Linux, crate::NixSystem::Aarch64Linux)
+                    | (crate::NixSystem::I686Linux, crate::NixSystem::I686Linux)
+                    | (crate::NixSystem::X86_64Darwin, crate::NixSystem::X86_64Darwin)
+                    | (crate::NixSystem::Aarch64Darwin, crate::NixSystem::Aarch64Darwin)
+            ),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+            Self::I686 => "i686",
+            Self::System(system) => system.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepTimeout(std::time::Duration);
+
+impl StepTimeout {
+    pub fn from_secs(step: &str, secs: u32) -> Result<Self, ConfigError> {
+        if secs == 0 || secs > MAX_STEP_TIMEOUT_SECS {
+            return Err(ConfigError::InvalidTimeout {
+                step: step.to_owned(),
+                secs,
+                max_secs: MAX_STEP_TIMEOUT_SECS,
+            });
+        }
+        Ok(Self(std::time::Duration::from_secs(u64::from(secs))))
+    }
+
+    #[must_use]
+    pub const fn as_duration(self) -> std::time::Duration {
+        self.0
+    }
+}
+
+impl Default for StepTimeout {
+    fn default() -> Self {
+        Self(std::time::Duration::from_secs(u64::from(DEFAULT_STEP_TIMEOUT_SECS)))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StepCondition {
+    pub branch: Vec<BranchPattern>,
+    pub event: Vec<TriggerEvent>,
+}
+
+impl StepCondition {
+    #[must_use]
+    pub fn matches(&self, context: &RunContext) -> bool {
+        let event_ok = self.event.is_empty() || self.event.contains(&context.event);
+        let branch_ok =
+            self.branch.is_empty() || self.branch.iter().any(|p| p.matches(&context.ref_name));
+        event_ok && branch_ok
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandSpec {
+    Shell(String),
+    Argv { program: String, args: Vec<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NixRunSpec {
+    pub installable: FlakeInstallable,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NixShellEnvironment {
+    DefaultDevShell,
+    DevShell(FlakeInstallable),
+    Packages { first: FlakeInstallable, rest: Vec<FlakeInstallable> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NixShellSpec {
+    pub environment: NixShellEnvironment,
+    pub command: CommandSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepAction {
+    Command(CommandSpec),
+    NixRun(NixRunSpec),
+    NixShell(NixShellSpec),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerNetwork {
+    #[default]
+    None,
+    Default,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerSandbox {
+    pub image: String,
+    pub network: ContainerNetwork,
+    pub read_only_workspace: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SandboxMode {
+    #[default]
+    Default,
+    NetworkNone,
+    ReadOnly,
+    Container(ContainerSandbox),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NixConfig {
+    pub enabled: bool,
+    pub systems: Vec<crate::NixSystem>,
+    pub extra_outputs: Vec<FlakeAttr>,
+    pub rebuild_outputs: Vec<FlakeAttr>,
+    pub attic_push_branches: Vec<BranchPattern>,
+    pub eval_workers: Option<std::num::NonZeroU16>,
+    pub max_memory_size_mib: Option<std::num::NonZeroU32>,
+}
+
+impl Default for NixConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            systems: Vec::new(),
+            extra_outputs: Vec::new(),
+            rebuild_outputs: Vec::new(),
+            attic_push_branches: Vec::new(),
+            eval_workers: None,
+            max_memory_size_mib: None,
+        }
+    }
+}
+
+impl NixConfig {
+    #[must_use]
+    pub fn should_evaluate_system(&self, system: crate::NixSystem) -> bool {
+        self.enabled && (self.systems.is_empty() || self.systems.contains(&system))
+    }
+
+    #[must_use]
+    pub fn allows_attic_push(&self, context: &RunContext) -> bool {
+        if context.event != TriggerEvent::Push {
+            return false;
+        }
+        self.attic_push_branches.iter().any(|pattern| pattern.matches(&context.ref_name))
+    }
+
+    #[must_use]
+    pub fn should_rebuild(&self, attr: &str, system: crate::NixSystem) -> bool {
+        self.rebuild_outputs.iter().any(|configured| {
+            let expanded = configured.expand_for_system(system);
+            expanded == attr
+                || attr
+                    .strip_prefix(&format!("checks.{}.", system.as_str()))
+                    .is_some_and(|short| short == expanded)
+                || attr
+                    .strip_prefix(&format!("packages.{}.", system.as_str()))
+                    .is_some_and(|short| short == expanded)
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepConfig {
+    pub name: StepName,
+    pub needs: Vec<StepName>,
+    pub when: StepCondition,
+    pub arch: Option<StepArch>,
+    pub labels: Vec<Label>,
+    pub timeout: StepTimeout,
+    pub env: std::collections::BTreeMap<EnvKey, String>,
+    pub secrets: Vec<SecretName>,
+    pub action: StepAction,
+    pub sandbox: SandboxMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiConfig {
+    pub nix: NixConfig,
+    pub steps: Vec<StepConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigLoadOutcome {
+    FromFile(CiConfig),
+    ZeroConfigFlake(CiConfig),
+    NoConfig,
+}
+
+impl CiConfig {
+    #[must_use]
+    pub fn zero_config_flake(host_system: crate::NixSystem) -> Self {
+        Self {
+            nix: NixConfig { enabled: true, systems: vec![host_system], ..NixConfig::default() },
+            steps: Vec::new(),
+        }
+    }
+
+    pub fn parse_toml(input: &str) -> Result<Self, ConfigError> {
+        if input.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigError::TooLarge { bytes: input.len(), max_bytes: MAX_CONFIG_BYTES });
+        }
+        let raw: RawCiConfig =
+            toml::from_str(input).map_err(|error| ConfigError::InvalidToml(error.to_string()))?;
+        Self::from_raw(raw)
+    }
+
+    pub fn load_from_file(
+        path: &std::path::Path,
+        reject_symlink: bool,
+    ) -> Result<Self, ConfigError> {
+        use std::io::Read as _;
+
+        let sym_meta =
+            std::fs::symlink_metadata(path).map_err(|error| ConfigError::Io(error.to_string()))?;
+        if reject_symlink && sym_meta.file_type().is_symlink() {
+            return Err(ConfigError::UnsafeConfigPath {
+                path: path.display().to_string(),
+                reason: "ci.toml inside a repository must not be a symbolic link",
+            });
+        }
+        let target_meta = if reject_symlink {
+            sym_meta.clone()
+        } else {
+            std::fs::metadata(path).map_err(|error| ConfigError::Io(error.to_string()))?
+        };
+        if !target_meta.file_type().is_file() {
+            return Err(ConfigError::UnsafeConfigPath {
+                path: path.display().to_string(),
+                reason: "config path must be a regular file",
+            });
+        }
+        let meta_bytes = usize::try_from(target_meta.len()).unwrap_or(usize::MAX);
+        if meta_bytes > MAX_CONFIG_BYTES {
+            return Err(ConfigError::TooLarge { bytes: meta_bytes, max_bytes: MAX_CONFIG_BYTES });
+        }
+
+        let file = std::fs::File::open(path).map_err(|error| ConfigError::Io(error.to_string()))?;
+        let opened_meta = file.metadata().map_err(|error| ConfigError::Io(error.to_string()))?;
+        if !opened_meta.file_type().is_file() {
+            return Err(ConfigError::UnsafeConfigPath {
+                path: path.display().to_string(),
+                reason: "config path must be a regular file",
+            });
+        }
+        #[cfg(unix)]
+        if reject_symlink {
+            use std::os::unix::fs::MetadataExt as _;
+
+            if (sym_meta.dev(), sym_meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+                return Err(ConfigError::UnsafeConfigPath {
+                    path: path.display().to_string(),
+                    reason: "config file changed concurrently while opening",
+                });
+            }
+        }
+
+        let cap = u64::try_from(MAX_CONFIG_BYTES + 1).unwrap_or(u64::MAX);
+        let mut raw_bytes = Vec::with_capacity(meta_bytes.min(MAX_CONFIG_BYTES));
+        file.take(cap)
+            .read_to_end(&mut raw_bytes)
+            .map_err(|error| ConfigError::Io(error.to_string()))?;
+        if raw_bytes.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigError::TooLarge {
+                bytes: raw_bytes.len(),
+                max_bytes: MAX_CONFIG_BYTES,
+            });
+        }
+        let content =
+            String::from_utf8(raw_bytes).map_err(|error| ConfigError::Io(error.to_string()))?;
+        Self::parse_toml(&content)
+    }
+
+    pub fn load_from_repo(
+        repo_dir: &std::path::Path,
+        host_system: crate::NixSystem,
+    ) -> Result<ConfigLoadOutcome, ConfigError> {
+        let config_path = repo_dir.join(CONFIG_FILE_NAME);
+        match std::fs::symlink_metadata(&config_path) {
+            Ok(_) => {
+                let config = Self::load_from_file(&config_path, true)?;
+                return Ok(ConfigLoadOutcome::FromFile(config));
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(ConfigError::Io(error.to_string())),
+        }
+
+        if repo_dir.join(FLAKE_FILE_NAME).is_file() {
+            return Ok(ConfigLoadOutcome::ZeroConfigFlake(Self::zero_config_flake(host_system)));
+        }
+
+        Ok(ConfigLoadOutcome::NoConfig)
+    }
+
+    pub fn topological_order(&self) -> Result<Vec<usize>, ConfigError> {
+        let mut name_to_index = std::collections::BTreeMap::new();
+        for (index, step) in self.steps.iter().enumerate() {
+            name_to_index.insert(step.name.as_str(), index);
+        }
+        assert_eq!(name_to_index.len(), self.steps.len());
+
+        let mut in_degree = vec![0usize; self.steps.len()];
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); self.steps.len()];
+
+        for (index, step) in self.steps.iter().enumerate() {
+            for dep in &step.needs {
+                if let Some(&dep_index) = name_to_index.get(dep.as_str()) {
+                    in_degree[index] += 1;
+                    dependents[dep_index].push(index);
+                }
+            }
+        }
+
+        let mut ready = std::collections::BTreeSet::new();
+        for (index, &degree) in in_degree.iter().enumerate() {
+            if degree == 0 {
+                ready.insert((self.steps[index].name.as_str(), index));
+            }
+        }
+
+        let mut ordered = Vec::with_capacity(self.steps.len());
+        while let Some((_, index)) = ready.pop_first() {
+            ordered.push(index);
+            for &dependent in &dependents[index] {
+                assert!(in_degree[dependent] > 0);
+                in_degree[dependent] -= 1;
+                if in_degree[dependent] == 0 {
+                    ready.insert((self.steps[dependent].name.as_str(), dependent));
+                }
+            }
+        }
+
+        if ordered.len() != self.steps.len() {
+            let cyclic = in_degree
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &deg)| {
+                    if deg > 0 { Some(self.steps[idx].name.as_str().to_owned()) } else { None }
+                })
+                .collect();
+            return Err(ConfigError::DependencyCycle(cyclic));
+        }
+
+        assert_eq!(ordered.len(), self.steps.len());
+        Ok(ordered)
+    }
+
+    pub fn validate_dependencies_against(
+        &self,
+        external_targets: &std::collections::BTreeSet<String>,
+    ) -> Result<(), ConfigError> {
+        let step_names: std::collections::BTreeSet<&str> =
+            self.steps.iter().map(|step| step.name.as_str()).collect();
+        for step in &self.steps {
+            for dep in &step.needs {
+                if !step_names.contains(dep.as_str()) && !external_targets.contains(dep.as_str()) {
+                    return Err(ConfigError::UnknownDependency {
+                        step: step.name.as_str().to_owned(),
+                        dependency: dep.as_str().to_owned(),
+                    });
+                }
+            }
+        }
+        drop(self.topological_order()?);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn matching_steps(&self, context: &RunContext) -> Vec<&StepConfig> {
+        let order = self.topological_order().unwrap_or_else(|_| (0..self.steps.len()).collect());
+        order
+            .into_iter()
+            .filter_map(|index| {
+                let step = &self.steps[index];
+                if step.when.matches(context) { Some(step) } else { None }
+            })
+            .collect()
+    }
+
+    fn from_raw(raw: RawCiConfig) -> Result<Self, ConfigError> {
+        if raw.steps.len() > MAX_STEPS {
+            return Err(ConfigError::TooManySteps { count: raw.steps.len(), max: MAX_STEPS });
+        }
+
+        let nix = match raw.nix {
+            Some(raw_nix) => parse_nix_config(raw_nix)?,
+            None => NixConfig::default(),
+        };
+
+        let mut seen_steps = std::collections::BTreeSet::new();
+        let mut steps = Vec::with_capacity(raw.steps.len());
+
+        for raw_step in raw.steps {
+            let step = parse_step_config(raw_step)?;
+            if !seen_steps.insert(step.name.clone()) {
+                return Err(ConfigError::DuplicateStepName(step.name.as_str().to_owned()));
+            }
+            steps.push(step);
+        }
+
+        let config = Self { nix, steps };
+        if config.nix.enabled {
+            drop(config.topological_order()?);
+        } else {
+            config.validate_dependencies_against(&std::collections::BTreeSet::new())?;
+        }
+        Ok(config)
+    }
+}
+
+fn parse_nix_config(raw: RawNixConfig) -> Result<NixConfig, ConfigError> {
+    if let Some(workers) = raw.eval_workers
+        && workers.get() > crate::nix::MAX_EVAL_WORKERS
+    {
+        return Err(ConfigError::InvalidEvalLimit {
+            field: "eval_workers",
+            value: u32::from(workers.get()),
+            reason: "exceeds maximum allowed eval workers",
+        });
+    }
+    if let Some(mem_mib) = raw.max_memory_size_mib
+        && mem_mib.get() < crate::nix::MIN_WORKER_MEMORY_MIB
+    {
+        return Err(ConfigError::InvalidEvalLimit {
+            field: "max_memory_size_mib",
+            value: mem_mib.get(),
+            reason: "below minimum per-worker memory size",
+        });
+    }
+
+    let mut systems = Vec::with_capacity(raw.systems.len());
+    for system_str in raw.systems {
+        let system = crate::NixSystem::from_nix_str(&system_str)
+            .ok_or(ConfigError::InvalidArch(system_str))?;
+        if !systems.contains(&system) {
+            systems.push(system);
+        }
+    }
+
+    let mut extra_outputs = Vec::with_capacity(raw.extra_outputs.len());
+    for attr in raw.extra_outputs {
+        extra_outputs.push(FlakeAttr::parse(&attr)?);
+    }
+
+    let mut rebuild_outputs = Vec::with_capacity(raw.rebuild_outputs.len());
+    for attr in raw.rebuild_outputs {
+        rebuild_outputs.push(FlakeAttr::parse(&attr)?);
+    }
+
+    let mut attic_push_branches = Vec::with_capacity(raw.attic_push_branches.len());
+    for branch in raw.attic_push_branches {
+        attic_push_branches.push(BranchPattern::parse(&branch)?);
+    }
+
+    Ok(NixConfig {
+        enabled: raw.enabled,
+        systems,
+        extra_outputs,
+        rebuild_outputs,
+        attic_push_branches,
+        eval_workers: raw.eval_workers,
+        max_memory_size_mib: raw.max_memory_size_mib,
+    })
+}
+
+fn parse_step_config(raw: RawStepConfig) -> Result<StepConfig, ConfigError> {
+    let name = StepName::parse(&raw.name)?;
+
+    let mut needs = Vec::with_capacity(raw.needs.len());
+    let mut seen_needs = std::collections::BTreeSet::new();
+    for raw_need in raw.needs {
+        let need = StepName::parse(&raw_need)?;
+        if need == name {
+            return Err(ConfigError::SelfDependency(name.as_str().to_owned()));
+        }
+        if !seen_needs.insert(need.clone()) {
+            return Err(ConfigError::DuplicateDependency {
+                step: name.as_str().to_owned(),
+                dependency: need.as_str().to_owned(),
+            });
+        }
+        needs.push(need);
+    }
+
+    let when = match raw.when {
+        Some(raw_when) => {
+            let mut branch = Vec::with_capacity(raw_when.branch.len());
+            for pattern in raw_when.branch {
+                branch.push(BranchPattern::parse(&pattern)?);
+            }
+            StepCondition { branch, event: raw_when.event }
+        },
+        None => StepCondition::default(),
+    };
+
+    let arch = match raw.arch {
+        Some(raw_arch) => Some(StepArch::parse(&raw_arch)?),
+        None => None,
+    };
+
+    let mut labels = Vec::with_capacity(raw.labels.len());
+    let mut seen_labels = std::collections::BTreeSet::new();
+    for raw_label in raw.labels {
+        let label = Label::parse(&raw_label)?;
+        if !seen_labels.insert(label.clone()) {
+            return Err(ConfigError::DuplicateLabel {
+                step: name.as_str().to_owned(),
+                label: label.as_str().to_owned(),
+            });
+        }
+        labels.push(label);
+    }
+
+    let timeout = match raw.timeout_secs {
+        Some(secs) => StepTimeout::from_secs(name.as_str(), secs)?,
+        None => StepTimeout::default(),
+    };
+
+    let mut env = std::collections::BTreeMap::new();
+    for (k, v) in raw.env {
+        let key = EnvKey::parse(&k)?;
+        env.insert(key, v);
+    }
+
+    let mut secrets = Vec::with_capacity(raw.secrets.len());
+    let mut seen_secrets = std::collections::BTreeSet::new();
+    for raw_secret in raw.secrets {
+        let secret = SecretName::parse(&raw_secret)?;
+        if !seen_secrets.insert(secret.clone()) {
+            return Err(ConfigError::DuplicateSecret {
+                step: name.as_str().to_owned(),
+                secret: secret.as_str().to_owned(),
+            });
+        }
+        if env.keys().any(|env_key| env_key.as_str() == secret.as_str()) {
+            return Err(ConfigError::SecretCollidesWithEnv {
+                step: name.as_str().to_owned(),
+                name: secret.as_str().to_owned(),
+            });
+        }
+        secrets.push(secret);
+    }
+
+    let action = parse_step_action(name.as_str(), raw.command, raw.nix_run, raw.nix_shell)?;
+    let sandbox = parse_sandbox(name.as_str(), raw.sandbox)?;
+
+    Ok(StepConfig { name, needs, when, arch, labels, timeout, env, secrets, action, sandbox })
+}
+
+fn parse_step_action(
+    step: &str,
+    command: Option<RawCommand>,
+    nix_run: Option<RawNixRun>,
+    nix_shell: Option<RawNixShell>,
+) -> Result<StepAction, ConfigError> {
+    match (command, nix_run, nix_shell) {
+        (Some(raw_cmd), None, None) => Ok(StepAction::Command(parse_command_spec(step, raw_cmd)?)),
+        (None, Some(raw_run), None) => Ok(StepAction::NixRun(parse_nix_run_spec(step, raw_run)?)),
+        (None, None, Some(raw_shell)) => {
+            Ok(StepAction::NixShell(parse_nix_shell_spec(step, raw_shell)?))
+        },
+        (None, None, None) => Err(ConfigError::InvalidAction {
+            step: step.to_owned(),
+            reason: "must specify exactly one of command, nix_run, or nix_shell",
+        }),
+        _ => Err(ConfigError::InvalidAction {
+            step: step.to_owned(),
+            reason: "command, nix_run, and nix_shell are mutually exclusive",
+        }),
+    }
+}
+
+fn parse_command_spec(step: &str, raw: RawCommand) -> Result<CommandSpec, ConfigError> {
+    match raw {
+        RawCommand::Shell(script) => {
+            if script.trim().is_empty() {
+                return Err(ConfigError::InvalidAction {
+                    step: step.to_owned(),
+                    reason: "command string must not be empty",
+                });
+            }
+            Ok(CommandSpec::Shell(script))
+        },
+        RawCommand::Argv(argv) => {
+            let mut iter = argv.into_iter();
+            let Some(program) = iter.next() else {
+                return Err(ConfigError::InvalidAction {
+                    step: step.to_owned(),
+                    reason: "command argv must start with a non-empty executable",
+                });
+            };
+            if program.trim().is_empty() {
+                return Err(ConfigError::InvalidAction {
+                    step: step.to_owned(),
+                    reason: "command argv must start with a non-empty executable",
+                });
+            }
+            Ok(CommandSpec::Argv { program, args: iter.collect() })
+        },
+    }
+}
+
+fn parse_nix_run_spec(step: &str, raw: RawNixRun) -> Result<NixRunSpec, ConfigError> {
+    match raw {
+        RawNixRun::Inline(inline) => {
+            let trimmed = inline.trim();
+            if trimmed.is_empty() {
+                return Err(ConfigError::InvalidAction {
+                    step: step.to_owned(),
+                    reason: "nix_run string must not be empty",
+                });
+            }
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            let Some((&first, rest)) = parts.split_first() else {
+                return Err(ConfigError::InvalidAction {
+                    step: step.to_owned(),
+                    reason: "nix_run string must contain an installable",
+                });
+            };
+            let installable = FlakeInstallable::parse(first)?;
+            let args = match rest.split_first() {
+                Some((&"--", tail)) => tail.iter().map(|s| (*s).to_owned()).collect(),
+                Some(_) => rest.iter().map(|s| (*s).to_owned()).collect(),
+                None => Vec::new(),
+            };
+            Ok(NixRunSpec { installable, args })
+        },
+        RawNixRun::Structured(table) => {
+            let installable = FlakeInstallable::parse(&table.installable)?;
+            Ok(NixRunSpec { installable, args: table.args })
+        },
+    }
+}
+
+fn parse_nix_shell_spec(step: &str, raw: RawNixShell) -> Result<NixShellSpec, ConfigError> {
+    match raw {
+        RawNixShell::Command(script) => Ok(NixShellSpec {
+            environment: NixShellEnvironment::DefaultDevShell,
+            command: parse_command_spec(step, RawCommand::Shell(script))?,
+        }),
+        RawNixShell::Structured(table) => {
+            if !table.packages.is_empty() && table.dev_shell.is_some() {
+                return Err(ConfigError::InvalidAction {
+                    step: step.to_owned(),
+                    reason: "nix_shell cannot set both packages and dev_shell",
+                });
+            }
+            let environment = if !table.packages.is_empty() {
+                let mut iter = table.packages.into_iter();
+                let Some(first_raw) = iter.next() else {
+                    return Err(ConfigError::InvalidAction {
+                        step: step.to_owned(),
+                        reason: "nix_shell packages must not be empty",
+                    });
+                };
+                let first = FlakeInstallable::parse(&first_raw)?;
+                let mut rest = Vec::with_capacity(iter.len());
+                for package in iter {
+                    rest.push(FlakeInstallable::parse(&package)?);
+                }
+                NixShellEnvironment::Packages { first, rest }
+            } else if let Some(dev_shell) = table.dev_shell {
+                NixShellEnvironment::DevShell(FlakeInstallable::parse(&dev_shell)?)
+            } else {
+                NixShellEnvironment::DefaultDevShell
+            };
+            let command = parse_command_spec(step, table.command)?;
+            Ok(NixShellSpec { environment, command })
+        },
+    }
+}
+
+fn parse_sandbox(step: &str, raw: Option<RawSandbox>) -> Result<SandboxMode, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(SandboxMode::Default);
+    };
+    match raw {
+        RawSandbox::Mode(mode) => match mode.as_str() {
+            "default" => Ok(SandboxMode::Default),
+            "network_none" | "offline" => Ok(SandboxMode::NetworkNone),
+            "read_only" => Ok(SandboxMode::ReadOnly),
+            _ => Err(ConfigError::InvalidSandbox {
+                step: step.to_owned(),
+                reason: "expected one of default, network_none, offline, or read_only",
+            }),
+        },
+        RawSandbox::Container(container) => {
+            if container.mode != "container" {
+                return Err(ConfigError::InvalidSandbox {
+                    step: step.to_owned(),
+                    reason: "structured sandbox table requires mode = \"container\"",
+                });
+            }
+            let image = container.image.trim();
+            if image.is_empty()
+                || image.starts_with('-')
+                || image.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
+                return Err(ConfigError::InvalidSandbox {
+                    step: step.to_owned(),
+                    reason: "container sandbox requires a valid non-empty image reference",
+                });
+            }
+            Ok(SandboxMode::Container(ContainerSandbox {
+                image: image.to_owned(),
+                network: container.network,
+                read_only_workspace: container.read_only_workspace,
+            }))
+        },
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCiConfig {
+    nix: Option<RawNixConfig>,
+    #[serde(default)]
+    steps: Vec<RawStepConfig>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNixConfig {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    systems: Vec<String>,
+    #[serde(default)]
+    extra_outputs: Vec<String>,
+    #[serde(default)]
+    rebuild_outputs: Vec<String>,
+    #[serde(default)]
+    attic_push_branches: Vec<String>,
+    eval_workers: Option<std::num::NonZeroU16>,
+    max_memory_size_mib: Option<std::num::NonZeroU32>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStepConfig {
+    name: String,
+    #[serde(default)]
+    needs: Vec<String>,
+    when: Option<RawStepCondition>,
+    arch: Option<String>,
+    #[serde(default)]
+    labels: Vec<String>,
+    timeout_secs: Option<u32>,
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    secrets: Vec<String>,
+    command: Option<RawCommand>,
+    nix_run: Option<RawNixRun>,
+    nix_shell: Option<RawNixShell>,
+    sandbox: Option<RawSandbox>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStepCondition {
+    #[serde(default)]
+    branch: Vec<String>,
+    #[serde(default)]
+    event: Vec<TriggerEvent>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RawCommand {
+    Shell(String),
+    Argv(Vec<String>),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RawNixRun {
+    Inline(String),
+    Structured(RawNixRunTable),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNixRunTable {
+    installable: String,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RawNixShell {
+    Command(String),
+    Structured(RawNixShellTable),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNixShellTable {
+    #[serde(default)]
+    packages: Vec<String>,
+    dev_shell: Option<String>,
+    command: RawCommand,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RawSandbox {
+    Mode(String),
+    Container(RawContainerSandbox),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawContainerSandbox {
+    mode: String,
+    image: String,
+    #[serde(default)]
+    network: ContainerNetwork,
+    #[serde(default)]
+    read_only_workspace: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parses_full_nix_and_impure_steps_config() {
+        let toml = r#"
+[nix]
+enabled = true
+systems = ["x86_64-linux", "aarch64-linux"]
+extra_outputs = ["packages.{system}.default", "packages.{system}.image"]
+rebuild_outputs = ["elo", "elo.cargoArtifacts"]
+attic_push_branches = ["main", "release/*"]
+eval_workers = 2
+max_memory_size_mib = 2048
+
+[[steps]]
+name = "deny"
+nix_run = ".#dev -- deny"
+timeout_secs = 300
+labels = ["homelab-2"]
+
+[[steps]]
+name = "lint-history"
+nix_run = { installable = ".#dev", args = ["lint", "--against", "HEAD^1"] }
+when = { event = ["push", "pull_request"] }
+
+[[steps]]
+name = "publish-ghcr"
+needs = ["deny", "lint-history"]
+when = { branch = ["main"], event = ["push"] }
+arch = "x86_64-linux"
+labels = ["homelab-2"]
+timeout_secs = 600
+env = { IMAGE_REPO = "ghcr.io/lorenzolfm/serialmint" }
+secrets = ["GHCR_TOKEN"]
+sandbox = "default"
+[steps.nix_shell]
+packages = ["nixpkgs#skopeo"]
+command = "skopeo copy docker-archive:result docker://$IMAGE_REPO:latest"
+
+[[steps]]
+name = "generic-container-test"
+needs = ["deny"]
+command = ["pytest", "-q"]
+[steps.sandbox]
+mode = "container"
+image = "python:3.13-slim"
+network = "none"
+read_only_workspace = true
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        assert!(config.nix.enabled);
+        assert_eq!(
+            config.nix.systems,
+            vec![crate::NixSystem::X86_64Linux, crate::NixSystem::Aarch64Linux]
+        );
+        assert_eq!(
+            config.nix.extra_outputs[0].expand_for_system(crate::NixSystem::X86_64Linux),
+            "packages.x86_64-linux.default"
+        );
+        assert_eq!(config.steps.len(), 4);
+        assert!(config.nix.should_rebuild("elo", crate::NixSystem::X86_64Linux));
+        assert!(
+            config.nix.should_rebuild("checks.x86_64-linux.elo", crate::NixSystem::X86_64Linux)
+        );
+
+        let order = config.topological_order().unwrap();
+        let names: Vec<&str> = order.iter().map(|&i| config.steps[i].name.as_str()).collect();
+        let deny_pos = names.iter().position(|&n| n == "deny").unwrap();
+        let lint_pos = names.iter().position(|&n| n == "lint-history").unwrap();
+        let publish_pos = names.iter().position(|&n| n == "publish-ghcr").unwrap();
+        let container_pos = names.iter().position(|&n| n == "generic-container-test").unwrap();
+        assert!(deny_pos < publish_pos);
+        assert!(lint_pos < publish_pos);
+        assert!(deny_pos < container_pos);
+
+        let pr_ctx = crate::config::RunContext::pull_request("refs/heads/main");
+        assert!(!config.nix.allows_attic_push(&pr_ctx));
+        let pr_steps: Vec<&str> =
+            config.matching_steps(&pr_ctx).iter().map(|s| s.name.as_str()).collect();
+        assert!(!pr_steps.contains(&"publish-ghcr"));
+        assert!(pr_steps.contains(&"lint-history"));
+
+        let push_main = crate::config::RunContext::push("refs/heads/main");
+        assert!(config.nix.allows_attic_push(&push_main));
+        let push_steps: Vec<&str> =
+            config.matching_steps(&push_main).iter().map(|s| s.name.as_str()).collect();
+        assert!(push_steps.contains(&"publish-ghcr"));
+    }
+
+    #[test]
+    fn rejects_unknown_fields_at_every_level() {
+        let cases = [
+            "mystery = true\n",
+            "[nix]\nunknown_nix_key = 1\n",
+            "[[steps]]\nname = 'a'\ncommand = 'echo hi'\nextra_step_key = 42\n",
+            "[[steps]]\nname = 'a'\ncommand = 'echo hi'\nwhen = { tag_prefix = 'v' }\n",
+            "[[steps]]\nname = 'a'\nnix_run = { installable = '.#dev', bad = 1 }\n",
+            "[[steps]]\nname = 'a'\nnix_shell = { command = 'true', bad = 1 }\n",
+            "[[steps]]\nname = 'a'\ncommand = 'true'\n\
+             sandbox = { mode = 'container', image = 'alpine', bogus = true }\n",
+        ];
+        for raw in cases {
+            let err = crate::config::CiConfig::parse_toml(raw).unwrap_err();
+            assert!(
+                matches!(err, crate::config::ConfigError::InvalidToml(_)),
+                "expected InvalidToml for {raw:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_dag_cycles_and_self_dependencies() {
+        let self_cycle = r#"
+[[steps]]
+name = "a"
+needs = ["a"]
+command = "true"
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(self_cycle),
+            Err(crate::config::ConfigError::SelfDependency(_))
+        ));
+
+        let two_cycle = r#"
+[[steps]]
+name = "a"
+needs = ["b"]
+command = "true"
+
+[[steps]]
+name = "b"
+needs = ["a"]
+command = "true"
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(two_cycle),
+            Err(crate::config::ConfigError::DependencyCycle(nodes)) if nodes.len() == 2
+        ));
+
+        let three_cycle = r#"
+[[steps]]
+name = "a"
+needs = ["c"]
+command = "true"
+
+[[steps]]
+name = "b"
+needs = ["a"]
+command = "true"
+
+[[steps]]
+name = "c"
+needs = ["b"]
+command = "true"
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(three_cycle),
+            Err(crate::config::ConfigError::DependencyCycle(nodes)) if nodes.len() == 3
+        ));
+    }
+
+    #[test]
+    fn validates_external_dependencies_against_discovered_nix_jobs() {
+        let toml = r#"
+[[steps]]
+name = "publish"
+needs = ["image"]
+command = "skopeo --version"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let empty = std::collections::BTreeSet::new();
+        assert!(matches!(
+            config.validate_dependencies_against(&empty),
+            Err(crate::config::ConfigError::UnknownDependency { .. })
+        ));
+        let mut nix_jobs = std::collections::BTreeSet::new();
+        nix_jobs.insert("image".to_owned());
+        assert!(config.validate_dependencies_against(&nix_jobs).is_ok());
+    }
+
+    #[test]
+    fn rejects_mutually_exclusive_or_missing_step_actions() {
+        let missing = "[[steps]]\nname = 'a'\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(missing),
+            Err(crate::config::ConfigError::InvalidAction { .. })
+        ));
+
+        let both = "[[steps]]\nname = 'a'\ncommand = 'true'\nnix_run = '.#dev'\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(both),
+            Err(crate::config::ConfigError::InvalidAction { .. })
+        ));
+
+        let shell_conflict = r#"
+[[steps]]
+name = "a"
+nix_shell = { packages = ["nixpkgs#skopeo"], dev_shell = ".#default", command = "true" }
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(shell_conflict),
+            Err(crate::config::ConfigError::InvalidAction { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_secret_env_collisions_and_pr_branch_patterns() {
+        let collide = r#"
+[[steps]]
+name = "a"
+command = "true"
+env = { TOKEN = "plain" }
+secrets = ["TOKEN"]
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(collide),
+            Err(crate::config::ConfigError::SecretCollidesWithEnv { .. })
+        ));
+
+        let pr_attic = "[nix]\nattic_push_branches = ['refs/pull/*']\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(pr_attic),
+            Err(crate::config::ConfigError::InvalidBranchPattern { .. })
+        ));
+
+        let reserved = r#"
+[[steps]]
+name = "a"
+command = "true"
+env = { GARIMPO_WORKER_TOKEN = "evil" }
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(reserved),
+            Err(crate::config::ConfigError::InvalidEnvKey { .. })
+        ));
+    }
+
+    #[test]
+    fn filters_branches_and_events_accurately() {
+        let main = crate::config::BranchPattern::parse("main").unwrap();
+        assert!(main.matches("main"));
+        assert!(main.matches("refs/heads/main"));
+        assert!(!main.matches("refs/tags/main"));
+        assert!(!main.matches("refs/pull/42/merge"));
+        assert!(!main.matches("main-2"));
+
+        let release = crate::config::BranchPattern::parse("release/*").unwrap();
+        assert!(release.matches("refs/heads/release/1.2"));
+        assert!(release.matches("release/2026"));
+        assert!(!release.matches("refs/heads/feature/release"));
+
+        let tag_ref = crate::config::BranchPattern::parse("refs/tags/v*").unwrap();
+        assert!(tag_ref.matches("refs/tags/v1.0.0"));
+        assert!(!tag_ref.matches("refs/heads/v1.0.0"));
+    }
+
+    #[test]
+    fn loads_zero_config_when_only_flake_exists() {
+        let base =
+            std::env::temp_dir().join(format!("garimpo-worker-cfg-test-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&base));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let empty =
+            crate::config::CiConfig::load_from_repo(&base, crate::NixSystem::X86_64Linux).unwrap();
+        assert_eq!(empty, crate::config::ConfigLoadOutcome::NoConfig);
+
+        std::fs::write(base.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        let flake_only =
+            crate::config::CiConfig::load_from_repo(&base, crate::NixSystem::X86_64Linux).unwrap();
+        assert!(matches!(
+            flake_only,
+            crate::config::ConfigLoadOutcome::ZeroConfigFlake(cfg) if cfg.nix.enabled
+        ));
+
+        std::fs::write(base.join("ci.toml"), "[nix]\nenabled = false\n").unwrap();
+        let explicit =
+            crate::config::CiConfig::load_from_repo(&base, crate::NixSystem::X86_64Linux).unwrap();
+        assert!(
+            matches!(explicit, crate::config::ConfigLoadOutcome::FromFile(cfg) if !cfg.nix.enabled)
+        );
+
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_ci_toml_and_protected_env_or_eval_limits() {
+        let base = crate::nix::TempDirGuard::create("garimpo-cfg-sec").unwrap();
+        let secret_file = base.path().join("host-secret.txt");
+        std::fs::write(&secret_file, "TOP_SECRET_WORKER_TOKEN_XYZ\n").unwrap();
+        std::os::unix::fs::symlink(&secret_file, base.path().join("ci.toml")).unwrap();
+
+        let err =
+            crate::config::CiConfig::load_from_repo(base.path(), crate::NixSystem::X86_64Linux)
+                .unwrap_err();
+        assert!(matches!(err, crate::config::ConfigError::UnsafeConfigPath { .. }));
+        assert!(!err.to_string().contains("TOP_SECRET_WORKER_TOKEN_XYZ"));
+
+        for key in
+            ["PATH", "HOME", "TMPDIR", "DYLD_INSERT_LIBRARIES", "NIX_CONFIG", "XDG_CONFIG_HOME"]
+        {
+            let toml =
+                format!("[[steps]]\nname = 'a'\ncommand = 'true'\nenv = {{ {key} = 'evil' }}\n");
+            assert!(
+                matches!(
+                    crate::config::CiConfig::parse_toml(&toml),
+                    Err(crate::config::ConfigError::InvalidEnvKey { .. })
+                ),
+                "expected reserved env key rejection for {key}"
+            );
+        }
+
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml("[nix]\neval_workers = 100\n"),
+            Err(crate::config::ConfigError::InvalidEvalLimit { field: "eval_workers", .. })
+        ));
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml("[nix]\nmax_memory_size_mib = 64\n"),
+            Err(crate::config::ConfigError::InvalidEvalLimit { field: "max_memory_size_mib", .. })
+        ));
+        let missing_dep =
+            "[nix]\nenabled = false\n[[steps]]\nname = 'a'\nneeds = ['typo']\ncommand = 'true'\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(missing_dep),
+            Err(crate::config::ConfigError::UnknownDependency { .. })
+        ));
+        assert!(crate::config::FlakeAttr::parse("packages.{bogus}.default").is_err());
+        assert!(crate::config::FlakeAttr::parse("-bad").is_err());
+        assert!(!crate::config::BranchPattern::parse("*").unwrap().matches(""));
+        assert_eq!(crate::config::RunContext::push("").branch_name(), None);
+        assert_eq!(crate::config::RunContext::push("refs/notes/commits").branch_name(), None);
+    }
+}

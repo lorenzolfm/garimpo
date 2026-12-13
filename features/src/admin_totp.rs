@@ -461,7 +461,6 @@ pub async fn confirm(
     code: totp::Code,
     client_address: database::queries::admin_user_auth_attempts::ClientAddress,
 ) -> Result<ConfirmOutcome, crate::admin_sessions::Error> {
-    let slot = hasher.slot().map_err(crate::admin_sessions::Error::Busy)?;
     let digest = token.digest();
     let read = database.write(async move |connection| {
         let admin = match crate::admin_sessions::fresh_session(connection, &digest).await? {
@@ -489,6 +488,7 @@ pub async fn confirm(
     if !found.may_sign_in {
         return Ok(ConfirmOutcome::Unconfirmed(Unconfirmed::LockedOut));
     }
+    let slot = hasher.slot().map_err(crate::admin_sessions::Error::Busy)?;
     let (found, verified) =
         crate::admin_sessions::verify(slot, password, found, |found| &found.hash).await?;
     let password = database::queries::admin_user_auth_attempts::PasswordCheck::from(&verified);

@@ -1,0 +1,966 @@
+pub(crate) struct Projects {
+    pub(crate) state: crate::state::AppState,
+}
+
+pub(crate) struct Runs {
+    pub(crate) state: crate::state::AppState,
+}
+
+const TRUSTED_AUTHORS_MAX: usize = 64;
+const LABELS_MAX: usize = 32;
+const LABEL_BYTES_MAX: usize = 64;
+const DEPENDS_ON_MAX: usize = 64;
+const JOB_MAX_ATTEMPTS_LIMIT: i16 = 100;
+
+fn proto_timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
+    let nanos = i32::try_from(at.nanosecond())
+        .unwrap_or_else(|_| unreachable!("nanosecond is strictly below 1_000_000_000"));
+    prost_types::Timestamp { seconds: at.unix_timestamp(), nanos }
+}
+
+fn proto_visibility(value: database::types::ProjectVisibility) -> i32 {
+    match value {
+        database::types::ProjectVisibility::Public => {
+            crate::proto::ProjectVisibility::Public.into()
+        },
+        database::types::ProjectVisibility::Private => {
+            crate::proto::ProjectVisibility::Private.into()
+        },
+    }
+}
+
+fn proto_job_kind(value: database::types::JobKind) -> i32 {
+    match value {
+        database::types::JobKind::NixEval => crate::proto::JobKind::NixEval.into(),
+        database::types::JobKind::NixBuild => crate::proto::JobKind::NixBuild.into(),
+        database::types::JobKind::Step => crate::proto::JobKind::Step.into(),
+        database::types::JobKind::Fuzz => crate::proto::JobKind::Fuzz.into(),
+        database::types::JobKind::Mutation => crate::proto::JobKind::Mutation.into(),
+    }
+}
+
+fn proto_worker_arch(value: database::types::WorkerArch) -> i32 {
+    match value {
+        database::types::WorkerArch::X86_64 => crate::proto::WorkerArch::X8664.into(),
+        database::types::WorkerArch::Aarch64 => crate::proto::WorkerArch::Aarch64.into(),
+        database::types::WorkerArch::I686 => crate::proto::WorkerArch::I686.into(),
+    }
+}
+
+fn proto_trigger_event(value: database::types::RunTriggerEvent) -> i32 {
+    match value {
+        database::types::RunTriggerEvent::Push => crate::proto::RunTriggerEvent::Push.into(),
+        database::types::RunTriggerEvent::PullRequest => {
+            crate::proto::RunTriggerEvent::PullRequest.into()
+        },
+        database::types::RunTriggerEvent::Manual => crate::proto::RunTriggerEvent::Manual.into(),
+        database::types::RunTriggerEvent::Schedule => {
+            crate::proto::RunTriggerEvent::Schedule.into()
+        },
+        database::types::RunTriggerEvent::Idle => crate::proto::RunTriggerEvent::Idle.into(),
+    }
+}
+
+fn proto_run_state(value: database::types::RunState) -> i32 {
+    match value {
+        database::types::RunState::Pending => crate::proto::RunState::Pending.into(),
+        database::types::RunState::Running => crate::proto::RunState::Running.into(),
+        database::types::RunState::Succeeded => crate::proto::RunState::Succeeded.into(),
+        database::types::RunState::Failed => crate::proto::RunState::Failed.into(),
+        database::types::RunState::Cancelled => crate::proto::RunState::Cancelled.into(),
+    }
+}
+
+fn proto_cancel_reason(value: database::types::RunCancelReason) -> i32 {
+    match value {
+        database::types::RunCancelReason::UserRequested => {
+            crate::proto::RunCancelReason::UserRequested.into()
+        },
+        database::types::RunCancelReason::Superseded => {
+            crate::proto::RunCancelReason::Superseded.into()
+        },
+        database::types::RunCancelReason::Timeout => crate::proto::RunCancelReason::Timeout.into(),
+        database::types::RunCancelReason::Untrusted => {
+            crate::proto::RunCancelReason::Untrusted.into()
+        },
+    }
+}
+
+fn proto_job_state(value: database::types::JobState) -> i32 {
+    match value {
+        database::types::JobState::Queued => crate::proto::JobState::Queued.into(),
+        database::types::JobState::Leased => crate::proto::JobState::Leased.into(),
+        database::types::JobState::Running => crate::proto::JobState::Running.into(),
+        database::types::JobState::Stopping => crate::proto::JobState::Stopping.into(),
+        database::types::JobState::Succeeded => crate::proto::JobState::Succeeded.into(),
+        database::types::JobState::Failed => crate::proto::JobState::Failed.into(),
+        database::types::JobState::Cancelled => crate::proto::JobState::Cancelled.into(),
+        database::types::JobState::TimedOut => crate::proto::JobState::TimedOut.into(),
+        database::types::JobState::WorkerLost => crate::proto::JobState::WorkerLost.into(),
+        database::types::JobState::Crashed => crate::proto::JobState::Crashed.into(),
+        database::types::JobState::Incomplete => crate::proto::JobState::Incomplete.into(),
+        database::types::JobState::Preempted => crate::proto::JobState::Preempted.into(),
+    }
+}
+
+fn proto_artifact_kind(value: database::types::ArtifactKind) -> i32 {
+    match value {
+        database::types::ArtifactKind::Crash => crate::proto::ArtifactKind::Crash.into(),
+        database::types::ArtifactKind::CorpusSummary => {
+            crate::proto::ArtifactKind::CorpusSummary.into()
+        },
+        database::types::ArtifactKind::MutationReport => {
+            crate::proto::ArtifactKind::MutationReport.into()
+        },
+    }
+}
+
+fn proto_project(row: &database::queries::projects::ProjectRow) -> crate::proto::DomainProject {
+    crate::proto::DomainProject {
+        id: *row.id,
+        public_id: row.public_id.to_string(),
+        slug: row.slug.clone().into_string(),
+        github_owner: row.github_owner.clone().into_string(),
+        github_repo: row.github_repo.clone().into_string(),
+        github_repo_id: *row.github_repo_id,
+        installation_id: *row.installation_id,
+        default_branch: row.default_branch.clone().into_string(),
+        visibility: proto_visibility(row.visibility),
+        trusted_authors_only: row.trusted_authors_only,
+        trusted_authors: row.trusted_authors.iter().flatten().cloned().collect(),
+        allow_forks: row.allow_forks,
+        default_labels: row.default_labels.iter().flatten().cloned().collect(),
+        synced_config_toml: row.synced_config_toml.as_ref().map(|v| v.clone().into_string()),
+        config_override_toml: row.config_override_toml.as_ref().map(|v| v.clone().into_string()),
+        enabled: row.enabled,
+        created_at: Some(proto_timestamp(row.created_at)),
+        updated_at: Some(proto_timestamp(row.updated_at)),
+    }
+}
+
+fn proto_target(
+    project_public_id: database::types::Uuidv7,
+    row: &database::queries::projects::TargetRow,
+) -> crate::proto::Target {
+    crate::proto::Target {
+        public_id: row.public_id.to_string(),
+        project_public_id: project_public_id.to_string(),
+        name: row.name.clone().into_string(),
+        kind: proto_job_kind(row.kind),
+        image: row.image.as_ref().map(|v| v.clone().into_string()),
+        cpu_millicores: *row.cpu_millicores,
+        memory_mib: *row.memory_mib,
+        default_duration_seconds: *row.default_duration_seconds,
+        enabled: row.enabled,
+        created_at: Some(proto_timestamp(row.created_at)),
+        updated_at: Some(proto_timestamp(row.updated_at)),
+    }
+}
+
+fn proto_run(
+    project_public_id: database::types::Uuidv7,
+    row: &database::queries::runs::RunRow,
+) -> crate::proto::DomainRun {
+    crate::proto::DomainRun {
+        public_id: row.public_id.to_string(),
+        project_public_id: project_public_id.to_string(),
+        trigger_event: proto_trigger_event(row.trigger_event),
+        ref_name: row.ref_name.clone().into_string(),
+        head_sha: row.head_sha.to_string(),
+        base_sha: row.base_sha.map(|sha| sha.to_string()),
+        pr_number: row.pr_number.map(|num| {
+            u32::try_from(*num)
+                .unwrap_or_else(|_| unreachable!("PositiveInteger is positive and fits in u32"))
+        }),
+        actor: row.actor.clone().into_string(),
+        state: proto_run_state(row.state),
+        cancel_reason: row.cancel_reason.map(proto_cancel_reason),
+        version: *row.version,
+        created_at: Some(proto_timestamp(row.created_at)),
+        started_at: row.started_at.map(proto_timestamp),
+        finished_at: row.finished_at.map(proto_timestamp),
+        updated_at: Some(proto_timestamp(row.updated_at)),
+    }
+}
+
+fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::DomainJob {
+    crate::proto::DomainJob {
+        public_id: row.public_id.to_string(),
+        name: row.name.clone().into_string(),
+        kind: proto_job_kind(row.kind),
+        depends_on: row.depends_on.iter().flatten().cloned().collect(),
+        required_arch: proto_worker_arch(row.required_arch),
+        required_labels: row.required_labels.iter().flatten().cloned().collect(),
+        spec_json: row.spec_json.to_string(),
+        state: proto_job_state(row.state),
+        attempt: u32::try_from(*row.attempt)
+            .unwrap_or_else(|_| unreachable!("NonNegativeSmallint fits in u32")),
+        max_attempts: u32::try_from(*row.max_attempts)
+            .unwrap_or_else(|_| unreachable!("PositiveSmallint fits in u32")),
+        lease_id: *row.lease_id,
+        summary_json: row.summary_json.to_string(),
+        exit_code: row.exit_code,
+        created_at: Some(proto_timestamp(row.created_at)),
+        started_at: row.started_at.map(proto_timestamp),
+        stopping_at: row.stopping_at.map(proto_timestamp),
+        finished_at: row.finished_at.map(proto_timestamp),
+        updated_at: Some(proto_timestamp(row.updated_at)),
+    }
+}
+
+fn proto_artifact(
+    job_public_id: &str,
+    row: &database::queries::runs::JobArtifactRow,
+) -> crate::proto::JobArtifact {
+    crate::proto::JobArtifact {
+        public_id: row.public_id.to_string(),
+        job_public_id: job_public_id.to_owned(),
+        kind: proto_artifact_kind(row.kind),
+        relative_path: row.relative_path.clone().into_string(),
+        size_bytes: *row.size_bytes,
+        sha256: row.sha256.as_bytes().to_vec(),
+        metadata_json: row.metadata_json.to_string(),
+        acknowledged_at: row.acknowledged_at.map(proto_timestamp),
+        created_at: Some(proto_timestamp(row.created_at)),
+    }
+}
+
+fn parse_uuid(field: &'static str, raw: &str) -> Result<database::types::Uuidv7, tonic::Status> {
+    raw.parse::<database::types::Uuidv7>()
+        .map_err(|error| tonic::Status::invalid_argument(format!("{field}: {error}")))
+}
+
+fn parse_limit(raw: Option<u32>, max: u16) -> Result<std::num::NonZeroU16, tonic::Status> {
+    let value = match raw {
+        None => max,
+        Some(0) => return Err(tonic::Status::invalid_argument("limit must be at least 1")),
+        Some(n) => {
+            let narrowed = u16::try_from(n).map_err(|_| {
+                tonic::Status::invalid_argument(format!("limit must be at most {max}"))
+            })?;
+            if narrowed > max {
+                return Err(tonic::Status::invalid_argument(format!(
+                    "limit must be at most {max}"
+                )));
+            }
+            narrowed
+        },
+    };
+    Ok(std::num::NonZeroU16::new(value)
+        .unwrap_or_else(|| unreachable!("validated limit is positive")))
+}
+
+fn is_valid_label(label: &str) -> bool {
+    if label.is_empty() || label.len() > LABEL_BYTES_MAX {
+        return false;
+    }
+    let bytes = label.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    if !bytes[bytes.len() - 1].is_ascii_lowercase() && !bytes[bytes.len() - 1].is_ascii_digit() {
+        return false;
+    }
+    let mut prev_sep = false;
+    for &byte in bytes {
+        if byte.is_ascii_lowercase() || byte.is_ascii_digit() {
+            prev_sep = false;
+        } else if matches!(byte, b'.' | b'_' | b'-') {
+            if prev_sep {
+                return false;
+            }
+            prev_sep = true;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_labels(field: &'static str, labels: &[String]) -> Result<(), tonic::Status> {
+    if labels.len() > LABELS_MAX {
+        return Err(tonic::Status::invalid_argument(format!(
+            "{field}: at most {LABELS_MAX} labels allowed"
+        )));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for label in labels {
+        if !is_valid_label(label) {
+            return Err(tonic::Status::invalid_argument(format!("{field}: invalid label")));
+        }
+        if !seen.insert(label.as_str()) {
+            return Err(tonic::Status::invalid_argument(format!("{field}: duplicate label")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_trusted_authors(authors: &[String]) -> Result<(), tonic::Status> {
+    if authors.len() > TRUSTED_AUTHORS_MAX {
+        return Err(tonic::Status::invalid_argument(format!(
+            "trusted_authors: at most {TRUSTED_AUTHORS_MAX} entries allowed"
+        )));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for author in authors {
+        author.parse::<database::types::GithubLogin>().map_err(|error| {
+            tonic::Status::invalid_argument(format!("trusted_authors: {error}"))
+        })?;
+        if !seen.insert(author.as_str()) {
+            return Err(tonic::Status::invalid_argument("trusted_authors: duplicate login"));
+        }
+    }
+    Ok(())
+}
+
+#[tonic::async_trait]
+impl crate::grpc::whole::public::ProjectsService for Projects {
+    const UPSERT_DOMAIN_PROJECT_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const SYNC_PROJECT_CONFIG_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_DOMAIN_PROJECTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const GET_PROJECT_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const SET_PROJECT_ENABLED_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const SET_TARGET_ENABLED_TRANSACTIONS: database::Budget = database::Budget::of(1);
+
+    async fn upsert_domain_project(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::UpsertDomainProjectRequest>,
+    ) -> Result<tonic::Response<crate::proto::UpsertDomainProjectResponse>, tonic::Status> {
+        let req = request.into_inner();
+        let slug = req
+            .slug
+            .parse::<database::types::ProjectSlug>()
+            .map_err(|error| tonic::Status::invalid_argument(format!("slug: {error}")))?;
+        let github_owner = req
+            .github_owner
+            .parse::<database::types::GithubLogin>()
+            .map_err(|error| tonic::Status::invalid_argument(format!("github_owner: {error}")))?;
+        let github_repo = req
+            .github_repo
+            .parse::<database::types::GithubRepoName>()
+            .map_err(|error| tonic::Status::invalid_argument(format!("github_repo: {error}")))?;
+        let github_repo_id = database::types::PositiveBigint::try_from(req.github_repo_id)
+            .map_err(|error| tonic::Status::invalid_argument(format!("github_repo_id: {error}")))?;
+        let installation_id = database::types::PositiveBigint::try_from(req.installation_id)
+            .map_err(|error| {
+                tonic::Status::invalid_argument(format!("installation_id: {error}"))
+            })?;
+        let default_branch = database::types::NonEmptyText::try_from(req.default_branch)
+            .map_err(|error| tonic::Status::invalid_argument(format!("default_branch: {error}")))?;
+        let visibility = match req.visibility.visibility {
+            crate::grpc::whole::public::project_visibility_choice::Visibility::Public(()) => {
+                database::types::ProjectVisibility::Public
+            },
+            crate::grpc::whole::public::project_visibility_choice::Visibility::Private(()) => {
+                database::types::ProjectVisibility::Private
+            },
+        };
+        let (trusted_authors_only, trusted_authors, allow_forks) = match req.trust_policy.policy {
+            crate::grpc::whole::public::trust_policy_choice::Policy::TrustedAuthorsOnly(policy) => {
+                if policy.trusted_authors.is_empty() {
+                    return Err(tonic::Status::invalid_argument(
+                        "trusted_authors_only requires at least one trusted author",
+                    ));
+                }
+                validate_trusted_authors(&policy.trusted_authors)?;
+                (true, policy.trusted_authors, policy.allow_forks)
+            },
+            crate::grpc::whole::public::trust_policy_choice::Policy::AnyAuthor(()) => {
+                (false, Vec::new(), false)
+            },
+        };
+        validate_labels("default_labels", &req.default_labels)?;
+        let config_override_toml = req
+            .config_override_toml
+            .map(|raw| {
+                features::projects::validate_config_toml(&raw).map_err(|error| {
+                    tonic::Status::invalid_argument(format!("config_override_toml: {error}"))
+                })
+            })
+            .transpose()?;
+
+        let input = database::queries::projects::UpsertProject {
+            slug,
+            github_owner,
+            github_repo,
+            github_repo_id,
+            installation_id,
+            default_branch,
+            visibility,
+            trusted_authors_only,
+            trusted_authors,
+            allow_forks,
+            default_labels: req.default_labels,
+            config_override_toml,
+            enabled: req.enabled,
+        };
+        let row = features::projects::upsert(&self.state.database, input)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        Ok(tonic::Response::new(crate::proto::UpsertDomainProjectResponse {
+            project: Some(proto_project(&row)),
+        }))
+    }
+
+    async fn sync_project_config(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::SyncProjectConfigRequest>,
+    ) -> Result<tonic::Response<crate::proto::SyncProjectConfigResponse>, tonic::Status> {
+        let req = request.into_inner();
+        let slug = req
+            .slug
+            .parse::<database::types::ProjectSlug>()
+            .map_err(|error| tonic::Status::invalid_argument(format!("slug: {error}")))?;
+        let outcome = features::projects::sync_config(&self.state.database, slug, &req.config_toml)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::projects::SyncProjectConfigOutcome::Synced { project, targets } => {
+                let project_public_id = project.public_id;
+                Ok(tonic::Response::new(crate::proto::SyncProjectConfigResponse {
+                    project: Some(proto_project(&project)),
+                    targets: targets
+                        .iter()
+                        .map(|target| proto_target(project_public_id, target))
+                        .collect(),
+                }))
+            },
+            features::projects::SyncProjectConfigOutcome::NotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+            features::projects::SyncProjectConfigOutcome::InvalidConfig(message) => {
+                Err(tonic::Status::invalid_argument(message))
+            },
+        }
+    }
+
+    async fn list_domain_projects(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListDomainProjectsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListDomainProjectsResponse>, tonic::Status> {
+        let req = request.into_inner();
+        if let Some(after_id) = req.after
+            && after_id <= 0
+        {
+            return Err(tonic::Status::invalid_argument("after must be positive"));
+        }
+        let limit = parse_limit(req.limit, database::queries::projects::LIST_LIMIT_MAX)?;
+        let page =
+            features::projects::list(&self.state.database, req.include_disabled, req.after, limit)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+        let next_after = page.next_after;
+        let projects = page
+            .projects
+            .iter()
+            .map(|item| {
+                let project_public_id = item.project.public_id;
+                crate::proto::ProjectWithTargets {
+                    project: Some(proto_project(&item.project)),
+                    targets: item
+                        .targets
+                        .iter()
+                        .map(|target| proto_target(project_public_id, target))
+                        .collect(),
+                }
+            })
+            .collect();
+        Ok(tonic::Response::new(crate::proto::ListDomainProjectsResponse { projects, next_after }))
+    }
+
+    async fn get_project(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetProjectRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetProjectResponse>, tonic::Status> {
+        let req = request.into_inner();
+        let outcome = match req.lookup {
+            crate::grpc::whole::public::get_project_request::Lookup::PublicId(raw) => {
+                let public_id = parse_uuid("public_id", &raw)?;
+                features::projects::get_by_public_id(&self.state.database, public_id).await
+            },
+            crate::grpc::whole::public::get_project_request::Lookup::Slug(raw) => {
+                let slug = raw
+                    .parse::<database::types::ProjectSlug>()
+                    .map_err(|error| tonic::Status::invalid_argument(format!("slug: {error}")))?;
+                features::projects::get_by_slug(&self.state.database, slug).await
+            },
+        }
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::projects::GetProjectOutcome::Found { project, targets } => {
+                let project_public_id = project.public_id;
+                Ok(tonic::Response::new(crate::proto::GetProjectResponse {
+                    project: Some(proto_project(&project)),
+                    targets: targets
+                        .iter()
+                        .map(|target| proto_target(project_public_id, target))
+                        .collect(),
+                }))
+            },
+            features::projects::GetProjectOutcome::NotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+        }
+    }
+
+    async fn set_project_enabled(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::SetProjectEnabledRequest>,
+    ) -> Result<tonic::Response<crate::proto::SetProjectEnabledResponse>, tonic::Status> {
+        let req = request.into_inner();
+        let public_id = parse_uuid("public_id", &req.public_id)?;
+        let enabled = match req.switch {
+            crate::grpc::whole::public::set_project_enabled_request::Switch::On(()) => true,
+            crate::grpc::whole::public::set_project_enabled_request::Switch::Off(()) => false,
+        };
+        let outcome =
+            features::projects::set_project_enabled(&self.state.database, public_id, enabled)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::projects::SetProjectEnabledOutcome::Updated(project) => {
+                Ok(tonic::Response::new(crate::proto::SetProjectEnabledResponse {
+                    project: Some(proto_project(&project)),
+                }))
+            },
+            features::projects::SetProjectEnabledOutcome::NotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+        }
+    }
+
+    async fn set_target_enabled(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::SetTargetEnabledRequest>,
+    ) -> Result<tonic::Response<crate::proto::SetTargetEnabledResponse>, tonic::Status> {
+        let req = request.into_inner();
+        let target_public_id = parse_uuid("target_public_id", &req.target_public_id)?;
+        let enabled = match req.switch {
+            crate::grpc::whole::public::set_target_enabled_request::Switch::On(()) => true,
+            crate::grpc::whole::public::set_target_enabled_request::Switch::Off(()) => false,
+        };
+        let outcome =
+            features::projects::set_target_enabled(&self.state.database, target_public_id, enabled)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::projects::SetTargetEnabledOutcome::Updated { project_public_id, target } => {
+                Ok(tonic::Response::new(crate::proto::SetTargetEnabledResponse {
+                    target: Some(proto_target(project_public_id, &target)),
+                }))
+            },
+            features::projects::SetTargetEnabledOutcome::NotFound => {
+                Err(tonic::Status::not_found("target not found"))
+            },
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl crate::grpc::whole::public::RunsService for Runs {
+    const TRIGGER_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const CANCEL_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_RUNS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const GET_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_ARTIFACTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const ACKNOWLEDGE_CRASH_TRANSACTIONS: database::Budget = database::Budget::of(1);
+
+    async fn trigger_run(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::RunsServiceTriggerRunRequest>,
+    ) -> Result<tonic::Response<crate::proto::RunsServiceTriggerRunResponse>, tonic::Status> {
+        let req = request.into_inner();
+        let project_public_id = parse_uuid("project_public_id", &req.project_public_id)?;
+        let trigger_event = match req.trigger_event.event {
+            crate::grpc::whole::public::run_trigger_event_choice::Event::Push(()) => {
+                database::types::RunTriggerEvent::Push
+            },
+            crate::grpc::whole::public::run_trigger_event_choice::Event::PullRequest(()) => {
+                database::types::RunTriggerEvent::PullRequest
+            },
+            crate::grpc::whole::public::run_trigger_event_choice::Event::Manual(()) => {
+                database::types::RunTriggerEvent::Manual
+            },
+            crate::grpc::whole::public::run_trigger_event_choice::Event::Schedule(()) => {
+                database::types::RunTriggerEvent::Schedule
+            },
+            crate::grpc::whole::public::run_trigger_event_choice::Event::Idle(()) => {
+                database::types::RunTriggerEvent::Idle
+            },
+        };
+        let ref_name = req
+            .ref_name
+            .parse::<database::types::GitRefName>()
+            .map_err(|error| tonic::Status::invalid_argument(format!("ref_name: {error}")))?;
+        let head_sha = req
+            .head_sha
+            .parse::<database::types::Commit>()
+            .map_err(|error| tonic::Status::invalid_argument(format!("head_sha: {error}")))?;
+        let base_sha =
+            req.base_sha
+                .map(|raw| raw.parse::<database::types::Commit>())
+                .transpose()
+                .map_err(|error| tonic::Status::invalid_argument(format!("base_sha: {error}")))?;
+        let pr_number = req
+            .pr_number
+            .map(|num| {
+                i32::try_from(num).map_err(|_| "out of range".to_owned()).and_then(|v| {
+                    database::types::PositiveInteger::try_from(v).map_err(|e| e.to_string())
+                })
+            })
+            .transpose()
+            .map_err(|error| tonic::Status::invalid_argument(format!("pr_number: {error}")))?;
+        let actor = req
+            .actor
+            .parse::<database::types::GithubActor>()
+            .map_err(|error| tonic::Status::invalid_argument(format!("actor: {error}")))?;
+        let is_pr = trigger_event == database::types::RunTriggerEvent::PullRequest;
+        if is_pr != pr_number.is_some() {
+            return Err(tonic::Status::invalid_argument(
+                "pr_number must be set if and only if trigger_event is pull_request",
+            ));
+        }
+        if is_pr && base_sha.is_none() {
+            return Err(tonic::Status::invalid_argument(
+                "base_sha is required when trigger_event is pull_request",
+            ));
+        }
+        if req.jobs.is_empty() {
+            return Err(tonic::Status::invalid_argument("jobs must contain at least one job"));
+        }
+        if req.jobs.len() > usize::from(database::queries::runs::JOBS_PER_RUN_MAX) {
+            return Err(tonic::Status::invalid_argument(format!(
+                "jobs exceeds maximum of {}",
+                database::queries::runs::JOBS_PER_RUN_MAX,
+            )));
+        }
+
+        let mut seen_job_names = std::collections::BTreeSet::new();
+        let mut jobs = Vec::with_capacity(req.jobs.len());
+        for job in req.jobs {
+            let name = job
+                .name
+                .parse::<database::types::JobName>()
+                .map_err(|error| tonic::Status::invalid_argument(format!("jobs.name: {error}")))?;
+            if !seen_job_names.insert(name.clone()) {
+                return Err(tonic::Status::invalid_argument(
+                    "jobs.name: duplicate job name in run",
+                ));
+            }
+            let kind = match job.kind.kind {
+                crate::grpc::whole::public::job_kind_choice::Kind::NixEval(()) => {
+                    database::types::JobKind::NixEval
+                },
+                crate::grpc::whole::public::job_kind_choice::Kind::NixBuild(()) => {
+                    database::types::JobKind::NixBuild
+                },
+                crate::grpc::whole::public::job_kind_choice::Kind::Step(()) => {
+                    database::types::JobKind::Step
+                },
+                crate::grpc::whole::public::job_kind_choice::Kind::Fuzz(()) => {
+                    database::types::JobKind::Fuzz
+                },
+                crate::grpc::whole::public::job_kind_choice::Kind::Mutation(()) => {
+                    database::types::JobKind::Mutation
+                },
+            };
+            let target_public_id = job
+                .target_public_id
+                .as_deref()
+                .map(|raw| parse_uuid("jobs.target_public_id", raw))
+                .transpose()?;
+            if target_public_id.is_some() && !kind.is_batch() {
+                return Err(tonic::Status::invalid_argument(
+                    "jobs.target_public_id is only allowed for fuzz or mutation jobs",
+                ));
+            }
+            if job.depends_on.len() > DEPENDS_ON_MAX {
+                return Err(tonic::Status::invalid_argument(format!(
+                    "jobs.depends_on exceeds maximum of {DEPENDS_ON_MAX}"
+                )));
+            }
+            let mut seen_deps = std::collections::BTreeSet::new();
+            for dep in &job.depends_on {
+                let parsed_dep = dep.parse::<database::types::JobName>().map_err(|error| {
+                    tonic::Status::invalid_argument(format!("jobs.depends_on: {error}"))
+                })?;
+                if parsed_dep == name {
+                    return Err(tonic::Status::invalid_argument(
+                        "jobs.depends_on must not reference itself",
+                    ));
+                }
+                if !seen_deps.insert(parsed_dep) {
+                    return Err(tonic::Status::invalid_argument(
+                        "jobs.depends_on contains duplicate dependency",
+                    ));
+                }
+            }
+            validate_labels("jobs.required_labels", &job.required_labels)?;
+            let required_arch = match job.required_arch.arch {
+                crate::grpc::whole::public::worker_arch_choice::Arch::X8664(()) => {
+                    database::types::WorkerArch::X86_64
+                },
+                crate::grpc::whole::public::worker_arch_choice::Arch::Aarch64(()) => {
+                    database::types::WorkerArch::Aarch64
+                },
+                crate::grpc::whole::public::worker_arch_choice::Arch::I686(()) => {
+                    database::types::WorkerArch::I686
+                },
+            };
+            let spec_json: serde_json::Value = serde_json::from_str(&job.spec_json)
+                .map_err(|error| tonic::Status::invalid_argument(format!("spec_json: {error}")))?;
+            if !spec_json.is_object() {
+                return Err(tonic::Status::invalid_argument("spec_json must be a JSON object"));
+            }
+            let max_attempts_raw = i16::try_from(job.max_attempts.unwrap_or(1))
+                .map_err(|_| tonic::Status::invalid_argument("max_attempts out of range"))?;
+            if max_attempts_raw > JOB_MAX_ATTEMPTS_LIMIT {
+                return Err(tonic::Status::invalid_argument(format!(
+                    "max_attempts must be at most {JOB_MAX_ATTEMPTS_LIMIT}"
+                )));
+            }
+            let max_attempts = database::types::PositiveSmallint::try_from(max_attempts_raw)
+                .map_err(|error| {
+                    tonic::Status::invalid_argument(format!("max_attempts: {error}"))
+                })?;
+            jobs.push(features::runs::TriggerJobSpec {
+                name,
+                kind,
+                target_public_id,
+                depends_on: job.depends_on,
+                required_arch,
+                required_labels: job.required_labels,
+                spec_json,
+                max_attempts,
+            });
+        }
+
+        let trigger_request = features::runs::TriggerRunRequest {
+            project_public_id,
+            trigger_event,
+            ref_name,
+            head_sha,
+            base_sha,
+            pr_number,
+            actor,
+            jobs,
+        };
+        let outcome = features::runs::trigger_run(&self.state.database, trigger_request)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::runs::TriggerRunOutcome::Created { project_public_id, run, jobs } => {
+                Ok(tonic::Response::new(crate::proto::RunsServiceTriggerRunResponse {
+                    run: Some(proto_run(project_public_id, &run)),
+                    jobs: jobs.iter().map(proto_job).collect(),
+                }))
+            },
+            features::runs::TriggerRunOutcome::ProjectNotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+            features::runs::TriggerRunOutcome::ProjectDisabled => {
+                Err(tonic::Status::failed_precondition("project is disabled"))
+            },
+            features::runs::TriggerRunOutcome::TargetNotFound(target_id) => {
+                Err(tonic::Status::not_found(format!("target {} not found", *target_id)))
+            },
+            features::runs::TriggerRunOutcome::TargetDisabled(target_id) => Err(
+                tonic::Status::failed_precondition(format!("target {} is disabled", *target_id)),
+            ),
+            features::runs::TriggerRunOutcome::TargetKindMismatch(target_id) => {
+                Err(tonic::Status::invalid_argument(format!(
+                    "target {} kind does not match job kind",
+                    *target_id,
+                )))
+            },
+        }
+    }
+
+    async fn cancel_run(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::RunsServiceCancelRunRequest>,
+    ) -> Result<tonic::Response<crate::proto::RunsServiceCancelRunResponse>, tonic::Status> {
+        let req = request.into_inner();
+        let public_id = parse_uuid("public_id", &req.public_id)?;
+        let reason = match req.reason.reason {
+            crate::grpc::whole::public::run_cancel_reason_choice::Reason::UserRequested(()) => {
+                database::types::RunCancelReason::UserRequested
+            },
+            crate::grpc::whole::public::run_cancel_reason_choice::Reason::Superseded(()) => {
+                database::types::RunCancelReason::Superseded
+            },
+            crate::grpc::whole::public::run_cancel_reason_choice::Reason::Timeout(()) => {
+                database::types::RunCancelReason::Timeout
+            },
+            crate::grpc::whole::public::run_cancel_reason_choice::Reason::Untrusted(()) => {
+                database::types::RunCancelReason::Untrusted
+            },
+        };
+        let outcome = features::runs::cancel_run(&self.state.database, public_id, reason)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::runs::CancelRunOutcome::Cancelled { project_public_id, run, jobs } => {
+                Ok(tonic::Response::new(crate::proto::RunsServiceCancelRunResponse {
+                    run: Some(proto_run(project_public_id, &run)),
+                    jobs: jobs.iter().map(proto_job).collect(),
+                }))
+            },
+            features::runs::CancelRunOutcome::AlreadyTerminal(run) => {
+                Err(tonic::Status::failed_precondition(format!(
+                    "run {} is already terminal ({:?})",
+                    *run.public_id, run.state,
+                )))
+            },
+            features::runs::CancelRunOutcome::NotFound => {
+                Err(tonic::Status::not_found("run not found"))
+            },
+        }
+    }
+
+    async fn list_runs(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::RunsServiceListRunsRequest>,
+    ) -> Result<tonic::Response<crate::proto::RunsServiceListRunsResponse>, tonic::Status> {
+        let req = request.into_inner();
+        let project_public_id = req
+            .project_public_id
+            .as_deref()
+            .map(|raw| parse_uuid("project_public_id", raw))
+            .transpose()?;
+        let state = req.state.map(|choice| match choice.state {
+            crate::grpc::whole::public::run_state_choice::State::Pending(()) => {
+                database::types::RunState::Pending
+            },
+            crate::grpc::whole::public::run_state_choice::State::Running(()) => {
+                database::types::RunState::Running
+            },
+            crate::grpc::whole::public::run_state_choice::State::Succeeded(()) => {
+                database::types::RunState::Succeeded
+            },
+            crate::grpc::whole::public::run_state_choice::State::Failed(()) => {
+                database::types::RunState::Failed
+            },
+            crate::grpc::whole::public::run_state_choice::State::Cancelled(()) => {
+                database::types::RunState::Cancelled
+            },
+        });
+        let limit = parse_limit(req.limit, database::queries::runs::LIST_RUNS_LIMIT_MAX)?;
+        let outcome =
+            features::runs::list_runs(&self.state.database, project_public_id, state, limit)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::runs::ListRunsOutcome::Listed(runs) => {
+                Ok(tonic::Response::new(crate::proto::RunsServiceListRunsResponse {
+                    runs: runs
+                        .iter()
+                        .map(|(project_pid, run)| proto_run(*project_pid, run))
+                        .collect(),
+                }))
+            },
+            features::runs::ListRunsOutcome::ProjectNotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+        }
+    }
+
+    async fn get_run(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::RunsServiceGetRunRequest>,
+    ) -> Result<tonic::Response<crate::proto::RunsServiceGetRunResponse>, tonic::Status> {
+        let req = request.into_inner();
+        let public_id = parse_uuid("public_id", &req.public_id)?;
+        let outcome = features::runs::get_run(&self.state.database, public_id)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::runs::GetRunOutcome::Found { project_public_id, run, jobs, artifacts } => {
+                let job_public_ids: std::collections::BTreeMap<_, _> =
+                    jobs.iter().map(|job| (job.id, job.public_id.to_string())).collect();
+                Ok(tonic::Response::new(crate::proto::RunsServiceGetRunResponse {
+                    run: Some(proto_run(project_public_id, &run)),
+                    jobs: jobs.iter().map(proto_job).collect(),
+                    artifacts: artifacts
+                        .iter()
+                        .map(|artifact| {
+                            let job_pid =
+                                job_public_ids.get(&artifact.job_id).map_or("", String::as_str);
+                            proto_artifact(job_pid, artifact)
+                        })
+                        .collect(),
+                }))
+            },
+            features::runs::GetRunOutcome::NotFound => {
+                Err(tonic::Status::not_found("run not found"))
+            },
+        }
+    }
+
+    async fn list_artifacts(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListArtifactsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListArtifactsResponse>, tonic::Status> {
+        let req = request.into_inner();
+        let run_public_id = parse_uuid("run_public_id", &req.run_public_id)?;
+        let kind = req.kind.map(|choice| match choice.kind {
+            crate::grpc::whole::public::artifact_kind_choice::Kind::Crash(()) => {
+                database::types::ArtifactKind::Crash
+            },
+            crate::grpc::whole::public::artifact_kind_choice::Kind::CorpusSummary(()) => {
+                database::types::ArtifactKind::CorpusSummary
+            },
+            crate::grpc::whole::public::artifact_kind_choice::Kind::MutationReport(()) => {
+                database::types::ArtifactKind::MutationReport
+            },
+        });
+        let outcome = features::runs::list_artifacts(
+            &self.state.database,
+            run_public_id,
+            kind,
+            req.unacknowledged_only,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::runs::ListArtifactsOutcome::Listed { jobs, artifacts } => {
+                let job_public_ids: std::collections::BTreeMap<_, _> =
+                    jobs.iter().map(|job| (job.id, job.public_id.to_string())).collect();
+                Ok(tonic::Response::new(crate::proto::ListArtifactsResponse {
+                    artifacts: artifacts
+                        .iter()
+                        .map(|artifact| {
+                            let job_pid =
+                                job_public_ids.get(&artifact.job_id).map_or("", String::as_str);
+                            proto_artifact(job_pid, artifact)
+                        })
+                        .collect(),
+                }))
+            },
+            features::runs::ListArtifactsOutcome::RunNotFound => {
+                Err(tonic::Status::not_found("run not found"))
+            },
+        }
+    }
+
+    async fn acknowledge_crash(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::AcknowledgeCrashRequest>,
+    ) -> Result<tonic::Response<crate::proto::AcknowledgeCrashResponse>, tonic::Status> {
+        let req = request.into_inner();
+        let artifact_public_id = parse_uuid("artifact_public_id", &req.artifact_public_id)?;
+        let outcome = features::runs::acknowledge_crash(&self.state.database, artifact_public_id)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::runs::AcknowledgeCrashOutcome::Acknowledged { job_public_id, artifact } => {
+                Ok(tonic::Response::new(crate::proto::AcknowledgeCrashResponse {
+                    artifact: Some(proto_artifact(&job_public_id.to_string(), &artifact)),
+                }))
+            },
+            features::runs::AcknowledgeCrashOutcome::NotFound => {
+                Err(tonic::Status::not_found("crash artifact not found"))
+            },
+        }
+    }
+}

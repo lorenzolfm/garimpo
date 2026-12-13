@@ -82,14 +82,14 @@ async fn after_the_signal_health_and_readyz_say_not_ready_before_the_listeners_c
     let channel = booted.channel().await;
     assert_eq!(
         health(channel.clone()).await,
-        [tonic_health::pb::health_check_response::ServingStatus::Serving; 2]
+        [tonic_health::pb::health_check_response::ServingStatus::Serving; 6]
     );
     assert_eq!(readyz(rest_address).await, "HTTP/1.1 200 OK");
 
     let signalled = booted.signal("TERM").await;
     let not_serving = async || {
         health(channel.clone()).await
-            == [tonic_health::pb::health_check_response::ServingStatus::NotServing; 2]
+            == [tonic_health::pb::health_check_response::ServingStatus::NotServing; 6]
     };
     until("gRPC's health not serving", not_serving).await;
     let not_ready = async || readyz(rest_address).await == "HTTP/1.1 503 Service Unavailable";
@@ -128,7 +128,7 @@ async fn each_watch_of_the_health_ends_at_the_stop_and_the_exit_is_0() {
         );
         watches.push((service, watch));
     }
-    assert_eq!(watches.len(), 2);
+    assert_eq!(watches.len(), 6);
 
     let signalled = booted.signal("TERM").await;
     for (service, watch) in &mut watches {
@@ -177,10 +177,17 @@ async fn a_second_signal_during_the_drain_exits_non_zero_at_once() {
 
 #[tokio::test]
 async fn a_second_signal_during_the_wait_exits_non_zero_at_once() {
-    let booted =
+    let mut booted =
         crate::booted::Booted::start_on_its_own("a_second_signal_during_the_wait", &[]).await;
     let (grpc_address, rest_address) = (booted.grpc_address, booted.rest_address);
     let mut silent = tokio::net::TcpStream::connect(grpc_address).await.unwrap();
+    let statuses = health(booted.channel().await).await;
+    assert!(
+        statuses.iter().all(
+            |status| *status == tonic_health::pb::health_check_response::ServingStatus::Serving
+        ),
+        "{statuses:?}"
+    );
 
     let signalled = booted.signal("TERM").await;
     until("gRPC's listener closed", async || refuses(grpc_address).await).await;

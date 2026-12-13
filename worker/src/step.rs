@@ -1,0 +1,724 @@
+const CONTAINER_PIDS_LIMIT: &str = "2048";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepError {
+    MissingSecret { step: String, secret: String },
+    SecretNotAllowedForPullRequest { step: String, secret: String },
+    SecretMasker(crate::secrets::SecretMaskerError),
+    InvalidWorkspacePath(String),
+    Io(String),
+}
+
+impl std::fmt::Display for StepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingSecret { step, secret } => {
+                write!(f, "step {step:?} requires unavailable secret {secret:?}")
+            },
+            Self::SecretNotAllowedForPullRequest { step, secret } => {
+                write!(f, "step {step:?} cannot access secret {secret:?} on pull_request events")
+            },
+            Self::SecretMasker(error) => std::fmt::Display::fmt(error, f),
+            Self::InvalidWorkspacePath(path) => {
+                write!(f, "workspace path {path:?} cannot be safely mounted into container")
+            },
+            Self::Io(message) => write!(f, "step execution I/O error: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for StepError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::SecretMasker(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepSkipReason {
+    ConditionNotMet,
+    ArchMismatch { required: crate::config::StepArch, host: crate::NixSystem },
+    MissingLabel(String),
+    DependencyFailed(String),
+    DependencySkipped(String),
+}
+
+impl std::fmt::Display for StepSkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConditionNotMet => f.write_str("when condition did not match"),
+            Self::ArchMismatch { required, host } => {
+                write!(f, "requires arch {} (host is {host})", required.as_str())
+            },
+            Self::MissingLabel(label) => write!(f, "worker is missing required label {label:?}"),
+            Self::DependencyFailed(dep) => write!(f, "upstream dependency {dep:?} failed"),
+            Self::DependencySkipped(dep) => write!(f, "upstream dependency {dep:?} was skipped"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepStatus {
+    Succeeded,
+    Failed { exit_code: Option<i32> },
+    TimedOut,
+    Skipped(StepSkipReason),
+}
+
+impl StepStatus {
+    #[must_use]
+    pub const fn is_success(&self) -> bool {
+        matches!(self, Self::Succeeded)
+    }
+
+    #[must_use]
+    pub const fn is_skipped(&self) -> bool {
+        matches!(self, Self::Skipped(_))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepOutcome {
+    pub name: String,
+    pub status: StepStatus,
+    pub duration: std::time::Duration,
+    pub log_summary: crate::logs::LogSummary,
+    pub summary_markdown: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepExecutorConfig {
+    pub nix_binary: String,
+    pub shell_binary: String,
+    pub container_binary: String,
+    pub unshare_binary: String,
+    pub host_system: crate::NixSystem,
+    pub worker_labels: Vec<crate::config::Label>,
+    pub enforce_labels: bool,
+    pub runtime_env: crate::secrets::WorkerRuntimeEnv,
+    pub log_budget: crate::logs::LogBudget,
+}
+
+impl StepExecutorConfig {
+    #[must_use]
+    pub fn new(
+        host_system: crate::NixSystem,
+        runtime_env: crate::secrets::WorkerRuntimeEnv,
+    ) -> Self {
+        Self {
+            nix_binary: "nix".to_owned(),
+            shell_binary: "/bin/sh".to_owned(),
+            container_binary: "podman".to_owned(),
+            unshare_binary: "unshare".to_owned(),
+            host_system,
+            worker_labels: Vec::new(),
+            enforce_labels: false,
+            runtime_env,
+            log_budget: crate::logs::LogBudget::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandInvocation {
+    pub program: String,
+    pub args: Vec<String>,
+    pub include_nix_vars: bool,
+}
+
+#[must_use]
+pub fn build_step_invocation(
+    step: &crate::config::StepConfig,
+    repo_dir: &std::path::Path,
+    config: &StepExecutorConfig,
+    forwarded_env_keys: &[String],
+) -> CommandInvocation {
+    let offline = matches!(step.sandbox, crate::config::SandboxMode::NetworkNone);
+    let (inner_program, inner_args, include_nix_vars) = match &step.action {
+        crate::config::StepAction::Command(command) => {
+            let (prog, args) = expand_command_spec(command, &config.shell_binary);
+            (prog, args, false)
+        },
+        crate::config::StepAction::NixRun(nix_run) => {
+            let mut args = vec!["run".to_owned()];
+            if offline {
+                args.push("--option".to_owned());
+                args.push("substitute".to_owned());
+                args.push("false".to_owned());
+            }
+            args.push(nix_run.installable.as_str().to_owned());
+            if !nix_run.args.is_empty() {
+                args.push("--".to_owned());
+                args.extend(nix_run.args.iter().cloned());
+            }
+            (config.nix_binary.clone(), args, true)
+        },
+        crate::config::StepAction::NixShell(nix_shell) => {
+            let (cmd_prog, cmd_args) =
+                expand_command_spec(&nix_shell.command, &config.shell_binary);
+            let mut args = Vec::new();
+            match &nix_shell.environment {
+                crate::config::NixShellEnvironment::DefaultDevShell => {
+                    args.push("develop".to_owned());
+                    if offline {
+                        args.push("--option".to_owned());
+                        args.push("substitute".to_owned());
+                        args.push("false".to_owned());
+                    }
+                    args.push(".".to_owned());
+                },
+                crate::config::NixShellEnvironment::DevShell(shell) => {
+                    args.push("develop".to_owned());
+                    if offline {
+                        args.push("--option".to_owned());
+                        args.push("substitute".to_owned());
+                        args.push("false".to_owned());
+                    }
+                    args.push(shell.as_str().to_owned());
+                },
+                crate::config::NixShellEnvironment::Packages { first, rest } => {
+                    args.push("shell".to_owned());
+                    if offline {
+                        args.push("--option".to_owned());
+                        args.push("substitute".to_owned());
+                        args.push("false".to_owned());
+                    }
+                    args.push(first.as_str().to_owned());
+                    for package in rest {
+                        args.push(package.as_str().to_owned());
+                    }
+                },
+            }
+            args.push("--command".to_owned());
+            args.push(cmd_prog);
+            args.extend(cmd_args);
+            (config.nix_binary.clone(), args, true)
+        },
+    };
+
+    match &step.sandbox {
+        crate::config::SandboxMode::Default | crate::config::SandboxMode::ReadOnly => {
+            CommandInvocation { program: inner_program, args: inner_args, include_nix_vars }
+        },
+        crate::config::SandboxMode::NetworkNone => {
+            let mut args = vec![
+                "--user".to_owned(),
+                "--net".to_owned(),
+                "--map-root-user".to_owned(),
+                "--".to_owned(),
+                inner_program,
+            ];
+            args.extend(inner_args);
+            CommandInvocation { program: config.unshare_binary.clone(), args, include_nix_vars }
+        },
+        crate::config::SandboxMode::Container(container) => {
+            let mount_mode = if container.read_only_workspace { "ro" } else { "rw" };
+            let mut args = vec![
+                "run".to_owned(),
+                "--rm".to_owned(),
+                "--init".to_owned(),
+                "--cap-drop=ALL".to_owned(),
+                "--security-opt=no-new-privileges:true".to_owned(),
+                format!("--pids-limit={CONTAINER_PIDS_LIMIT}"),
+                "--workdir".to_owned(),
+                "/workspace".to_owned(),
+                "--volume".to_owned(),
+                format!("{}:/workspace:{mount_mode}", repo_dir.display()),
+            ];
+            if container.network == crate::config::ContainerNetwork::None {
+                args.push("--network=none".to_owned());
+            }
+            for key in forwarded_env_keys {
+                args.push("--env".to_owned());
+                args.push(key.clone());
+            }
+            args.push(container.image.clone());
+            args.push(inner_program);
+            args.extend(inner_args);
+            CommandInvocation {
+                program: config.container_binary.clone(),
+                args,
+                include_nix_vars: false,
+            }
+        },
+    }
+}
+
+fn expand_command_spec(
+    command: &crate::config::CommandSpec,
+    shell_binary: &str,
+) -> (String, Vec<String>) {
+    match command {
+        crate::config::CommandSpec::Shell(script) => (
+            shell_binary.to_owned(),
+            vec!["-eu".to_owned(), "-c".to_owned(), "--".to_owned(), script.clone()],
+        ),
+        crate::config::CommandSpec::Argv { program, args } => (program.clone(), args.clone()),
+    }
+}
+
+#[must_use]
+pub fn check_step_eligibility(
+    step: &crate::config::StepConfig,
+    context: &crate::config::RunContext,
+    config: &StepExecutorConfig,
+) -> Option<StepSkipReason> {
+    if !step.when.matches(context) {
+        return Some(StepSkipReason::ConditionNotMet);
+    }
+    if let Some(required) = step.arch
+        && !required.matches(config.host_system)
+    {
+        return Some(StepSkipReason::ArchMismatch { required, host: config.host_system });
+    }
+    if config.enforce_labels {
+        for label in &step.labels {
+            if !config.worker_labels.contains(label) {
+                return Some(StepSkipReason::MissingLabel(label.as_str().to_owned()));
+            }
+        }
+    }
+    None
+}
+
+pub async fn execute_step(
+    repo_dir: &std::path::Path,
+    step: &crate::config::StepConfig,
+    context: &crate::config::RunContext,
+    config: &StepExecutorConfig,
+    secret_store: &crate::secrets::SecretStore,
+    log_sink: &dyn crate::logs::LogSink,
+) -> Result<StepOutcome, StepError> {
+    let masker = crate::secrets::SecretMasker::from_secrets(secret_store.all_values())
+        .map_err(StepError::SecretMasker)?;
+    execute_step_with_masker(repo_dir, step, context, config, secret_store, &masker, log_sink).await
+}
+
+pub(crate) async fn execute_step_with_masker(
+    repo_dir: &std::path::Path,
+    step: &crate::config::StepConfig,
+    context: &crate::config::RunContext,
+    config: &StepExecutorConfig,
+    secret_store: &crate::secrets::SecretStore,
+    masker: &crate::secrets::SecretMasker,
+    log_sink: &dyn crate::logs::LogSink,
+) -> Result<StepOutcome, StepError> {
+    if let Some(reason) = check_step_eligibility(step, context, config) {
+        return Ok(skipped_outcome(step.name.as_str(), reason));
+    }
+
+    if context.event == crate::config::TriggerEvent::PullRequest
+        && let Some(secret_name) = step.secrets.first()
+    {
+        return Err(StepError::SecretNotAllowedForPullRequest {
+            step: step.name.as_str().to_owned(),
+            secret: secret_name.as_str().to_owned(),
+        });
+    }
+
+    let mut resolved_secrets = Vec::with_capacity(step.secrets.len());
+    for secret_name in &step.secrets {
+        let Some(value) = secret_store.get(secret_name) else {
+            return Err(StepError::MissingSecret {
+                step: step.name.as_str().to_owned(),
+                secret: secret_name.as_str().to_owned(),
+            });
+        };
+        resolved_secrets.push((secret_name.clone(), value));
+    }
+
+    if matches!(step.sandbox, crate::config::SandboxMode::Container(_)) {
+        let rendered = repo_dir.display().to_string();
+        if rendered.contains(':') || rendered.contains('\0') {
+            return Err(StepError::InvalidWorkspacePath(rendered));
+        }
+    }
+
+    let home_dir = crate::nix::TempDirGuard::create("garimpo-step-home")
+        .map_err(|error| StepError::Io(error.to_string()))?;
+    let tmp_dir = crate::nix::TempDirGuard::create("garimpo-step-tmp")
+        .map_err(|error| StepError::Io(error.to_string()))?;
+
+    let forwarded_env_keys: Vec<String> = step
+        .env
+        .keys()
+        .map(|k| k.as_str().to_owned())
+        .chain(resolved_secrets.iter().map(|(name, _)| name.as_str().to_owned()))
+        .collect();
+
+    let invocation = build_step_invocation(step, repo_dir, config, &forwarded_env_keys);
+    let mut scrubbed = crate::secrets::ScrubbedEnv::build(
+        &config.runtime_env,
+        home_dir.path(),
+        tmp_dir.path(),
+        &step.env,
+        &resolved_secrets,
+        invocation.include_nix_vars,
+    );
+    if matches!(step.sandbox, crate::config::SandboxMode::ReadOnly) {
+        scrubbed.set_worker_var("GARIMPO_SANDBOX", "read_only".to_owned());
+    }
+
+    let recorder = crate::logs::BoundedLogRecorder::new(log_sink, config.log_budget);
+    recorder.push_system_line(masker, &format!("running step {}", step.name));
+
+    let mut command = tokio::process::Command::new(&invocation.program);
+    command
+        .args(&invocation.args)
+        .current_dir(repo_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    scrubbed.apply_to_tokio_command(&mut command);
+
+    let started = std::time::Instant::now();
+    let mut child = command.spawn().map_err(|error| {
+        StepError::Io(format!("failed to spawn {}: {error}", invocation.program))
+    })?;
+
+    let Some(stdout) = child.stdout.take() else {
+        return Err(StepError::Io("step stdout was not piped".to_owned()));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        return Err(StepError::Io("step stderr was not piped".to_owned()));
+    };
+
+    let exit = crate::logs::record_child_output(
+        &mut child,
+        stdout,
+        stderr,
+        masker,
+        &recorder,
+        step.timeout.as_duration(),
+    )
+    .await
+    .map_err(|error| StepError::Io(error.to_string()))?;
+    let status = match exit {
+        crate::logs::ChildExit::Exited(exit_status) => {
+            if exit_status.success() {
+                StepStatus::Succeeded
+            } else {
+                StepStatus::Failed { exit_code: exit_status.code() }
+            }
+        },
+        crate::logs::ChildExit::TimedOut => {
+            recorder.push_system_line(
+                masker,
+                &format!("step timed out after {}s", step.timeout.as_duration().as_secs()),
+            );
+            StepStatus::TimedOut
+        },
+    };
+
+    let duration = started.elapsed();
+    let log_summary = recorder.finish();
+    let summary_markdown =
+        format_step_check_run_summary(step.name.as_str(), &status, duration, &log_summary, masker);
+
+    Ok(StepOutcome {
+        name: step.name.as_str().to_owned(),
+        status,
+        duration,
+        log_summary,
+        summary_markdown,
+    })
+}
+
+#[must_use]
+pub fn skipped_outcome(step_name: &str, reason: StepSkipReason) -> StepOutcome {
+    let empty_logs = crate::logs::LogSummary {
+        chunks_emitted: 0,
+        total_bytes: 0,
+        truncated: false,
+        tail_text: String::new(),
+    };
+    let status = StepStatus::Skipped(reason);
+    let summary_markdown = format_step_check_run_summary(
+        step_name,
+        &status,
+        std::time::Duration::ZERO,
+        &empty_logs,
+        &crate::secrets::SecretMasker::empty(),
+    );
+    StepOutcome {
+        name: step_name.to_owned(),
+        status,
+        duration: std::time::Duration::ZERO,
+        log_summary: empty_logs,
+        summary_markdown,
+    }
+}
+
+fn format_step_check_run_summary(
+    step_name: &str,
+    status: &StepStatus,
+    duration: std::time::Duration,
+    logs: &crate::logs::LogSummary,
+    masker: &crate::secrets::SecretMasker,
+) -> String {
+    let status_text = match status {
+        StepStatus::Succeeded => "succeeded".to_owned(),
+        StepStatus::Failed { exit_code: Some(code) } => format!("failed (exit {code})"),
+        StepStatus::Failed { exit_code: None } => "failed (terminated by signal)".to_owned(),
+        StepStatus::TimedOut => "timed out".to_owned(),
+        StepStatus::Skipped(reason) => format!("skipped ({reason})"),
+    };
+    let mut raw = format!(
+        "### `{step_name}`\n\n- **Status:** {status_text}\n- **Duration:** {:.2}s\n",
+        duration.as_secs_f64(),
+    );
+    if !status.is_success() && !status.is_skipped() && !logs.tail_text.trim().is_empty() {
+        let fence = crate::secrets::markdown_fence_for(&logs.tail_text);
+        raw.push_str("\n#### Failure Logs\n\n");
+        raw.push_str(&fence);
+        raw.push_str("text\n");
+        raw.push_str(&logs.tail_text);
+        if !raw.ends_with('\n') {
+            raw.push('\n');
+        }
+        raw.push_str(&fence);
+        raw.push('\n');
+    }
+    crate::secrets::sanitize_check_run_summary(&raw, masker, crate::secrets::CHECK_RUN_MAX_BYTES)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn builds_invocations_for_nix_run_nix_shell_command_and_container_without_secret_values() {
+        let toml = r#"
+[[steps]]
+name = "deny"
+nix_run = ".#dev -- deny"
+
+[[steps]]
+name = "lint"
+nix_run = { installable = ".#dev", args = ["lint", "--against", "HEAD^1"] }
+
+[[steps]]
+name = "publish"
+secrets = ["GHCR_TOKEN"]
+[steps.nix_shell]
+packages = ["nixpkgs#skopeo"]
+command = "skopeo copy docker-archive:result docker://ghcr.io/lorenzolfm/app:latest"
+
+[[steps]]
+name = "isolated-container"
+env = { FOO = "bar" }
+secrets = ["API_KEY"]
+command = ["pytest", "-q"]
+[steps.sandbox]
+mode = "container"
+image = "python:3.13-slim"
+network = "none"
+read_only_workspace = true
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let exec_cfg = crate::step::StepExecutorConfig::new(
+            crate::NixSystem::X86_64Linux,
+            crate::secrets::WorkerRuntimeEnv::default(),
+        );
+        let repo = std::path::Path::new("/work/repo");
+
+        let deny = crate::step::build_step_invocation(&config.steps[0], repo, &exec_cfg, &[]);
+        assert_eq!(deny.program, "nix");
+        assert_eq!(deny.args, vec!["run", ".#dev", "--", "deny"]);
+
+        let lint = crate::step::build_step_invocation(&config.steps[1], repo, &exec_cfg, &[]);
+        assert_eq!(lint.args, vec!["run", ".#dev", "--", "lint", "--against", "HEAD^1"]);
+
+        let publish = crate::step::build_step_invocation(&config.steps[2], repo, &exec_cfg, &[]);
+        assert_eq!(publish.program, "nix");
+        assert_eq!(
+            publish.args,
+            vec![
+                "shell",
+                "nixpkgs#skopeo",
+                "--command",
+                "/bin/sh",
+                "-eu",
+                "-c",
+                "--",
+                "skopeo copy docker-archive:result docker://ghcr.io/lorenzolfm/app:latest",
+            ]
+        );
+
+        let container = crate::step::build_step_invocation(
+            &config.steps[3],
+            repo,
+            &exec_cfg,
+            &["FOO".to_owned(), "API_KEY".to_owned()],
+        );
+        assert_eq!(container.program, "podman");
+        assert!(container.args.contains(&"--cap-drop=ALL".to_owned()));
+        assert!(container.args.contains(&"--security-opt=no-new-privileges:true".to_owned()));
+        assert!(container.args.contains(&"--pids-limit=2048".to_owned()));
+        assert!(container.args.contains(&"--network=none".to_owned()));
+        assert!(container.args.contains(&"/work/repo:/workspace:ro".to_owned()));
+        assert!(container.args.contains(&"API_KEY".to_owned()));
+        assert!(!container.args.iter().any(|arg| arg.contains("API_KEY=")));
+    }
+
+    #[tokio::test]
+    async fn scrubs_host_environment_and_masks_secrets_in_logs_and_check_run_summary() {
+        let toml = r#"
+[[steps]]
+name = "leak-check"
+env = { ALLOWED_VAR = "visible_value" }
+secrets = ["DEPLOY_SECRET"]
+command = """
+echo ALLOWED=$ALLOWED_VAR
+echo SECRET=$DEPLOY_SECRET
+echo HOST_USER=${USER:-unset}
+echo LEAK_ERR=$DEPLOY_SECRET >&2
+exit 1
+"""
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let exec_cfg = crate::step::StepExecutorConfig::new(
+            crate::NixSystem::X86_64Linux,
+            crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+        );
+        let mut store = crate::secrets::SecretStore::new();
+        let secret_val = "ghp_VerySensitiveDeploySecret998877";
+        store.insert(
+            crate::config::SecretName::parse("DEPLOY_SECRET").unwrap(),
+            crate::secrets::SecretValue::new(secret_val),
+        );
+        let sink = crate::logs::MemoryLogSink::new();
+        let repo = std::env::temp_dir();
+
+        let outcome = crate::step::execute_step(
+            &repo,
+            &config.steps[0],
+            &crate::config::RunContext::push("refs/heads/main"),
+            &exec_cfg,
+            &store,
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.status, crate::step::StepStatus::Failed { exit_code: Some(1) });
+        let stdout = sink.stream_text(crate::logs::LogStream::Stdout);
+        let stderr = sink.stream_text(crate::logs::LogStream::Stderr);
+        let combined = sink.combined_text();
+        assert!(stdout.contains("ALLOWED=visible_value"), "{stdout:?}");
+        assert!(stdout.contains("HOST_USER=unset"), "{stdout:?}");
+        assert!(stdout.contains("SECRET=[REDACTED]"), "{stdout:?}");
+        assert!(stderr.contains("LEAK_ERR=[REDACTED]"), "{stderr:?}");
+        assert!(!combined.contains(secret_val));
+        assert!(!outcome.summary_markdown.contains(secret_val));
+        assert!(outcome.summary_markdown.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn fails_closed_when_required_secret_is_missing() {
+        let toml = r#"
+[[steps]]
+name = "publish"
+secrets = ["GHCR_TOKEN"]
+command = "true"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let exec_cfg = crate::step::StepExecutorConfig::new(
+            crate::NixSystem::X86_64Linux,
+            crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+        );
+        let empty_store = crate::secrets::SecretStore::new();
+        let sink = crate::logs::MemoryLogSink::new();
+
+        let err = crate::step::execute_step(
+            &std::env::temp_dir(),
+            &config.steps[0],
+            &crate::config::RunContext::push("refs/heads/main"),
+            &exec_cfg,
+            &empty_store,
+            &sink,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(
+            err,
+            crate::step::StepError::MissingSecret { ref step, ref secret }
+                if step == "publish" && secret == "GHCR_TOKEN"
+        ));
+    }
+
+    #[tokio::test]
+    async fn times_out_step_and_keeps_the_output_the_masker_held_back() {
+        let toml = r#"
+[[steps]]
+name = "slow"
+timeout_secs = 1
+command = "echo waiting for lock; sleep 30"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let exec_cfg = crate::step::StepExecutorConfig::new(
+            crate::NixSystem::X86_64Linux,
+            crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+        );
+        let mut store = crate::secrets::SecretStore::new();
+        store.insert(
+            crate::config::SecretName::parse("DEPLOY_SECRET").unwrap(),
+            crate::secrets::SecretValue::new("ghp_VerySensitiveDeploySecret998877"),
+        );
+        let sink = crate::logs::MemoryLogSink::new();
+
+        let outcome = crate::step::execute_step(
+            &std::env::temp_dir(),
+            &config.steps[0],
+            &crate::config::RunContext::push("refs/heads/main"),
+            &exec_cfg,
+            &store,
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.status, crate::step::StepStatus::TimedOut);
+        assert_eq!(sink.stream_text(crate::logs::LogStream::Stdout), "waiting for lock\n");
+    }
+
+    #[tokio::test]
+    async fn blocks_secrets_on_pull_requests_even_if_store_is_populated() {
+        let toml = r#"
+[[steps]]
+name = "publish"
+secrets = ["GHCR_TOKEN"]
+command = "true"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let exec_cfg = crate::step::StepExecutorConfig::new(
+            crate::NixSystem::X86_64Linux,
+            crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+        );
+        let mut store = crate::secrets::SecretStore::new();
+        store.insert(
+            crate::config::SecretName::parse("GHCR_TOKEN").unwrap(),
+            crate::secrets::SecretValue::new("ghp_should_never_leak_to_pr"),
+        );
+        let sink = crate::logs::MemoryLogSink::new();
+
+        let err = crate::step::execute_step(
+            &std::env::temp_dir(),
+            &config.steps[0],
+            &crate::config::RunContext::pull_request("refs/heads/main"),
+            &exec_cfg,
+            &store,
+            &sink,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(
+            err,
+            crate::step::StepError::SecretNotAllowedForPullRequest { ref step, ref secret }
+                if step == "publish" && secret == "GHCR_TOKEN"
+        ));
+    }
+}

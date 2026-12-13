@@ -181,7 +181,6 @@ pub async fn sign_in(
     offered: crate::admin_totp::Offered,
     client_address: database::queries::admin_user_auth_attempts::ClientAddress,
 ) -> Result<SignInOutcome, Error> {
-    let slot = hasher.slot().map_err(Error::Busy)?;
     let factor = crate::admin_totp::Factor::blind_indexed(offered, indexes);
     let tag = || email.blind_index(indexes);
     let read_tag = tag();
@@ -208,6 +207,7 @@ pub async fn sign_in(
         })
         .await?;
     let (found, totp) = found;
+    let slot = hasher.slot().map_err(Error::Busy)?;
     let verified = crate::admins::off_the_workers(move || {
         let Some(found) = found else {
             drop(slot.refuse(password));
@@ -438,8 +438,8 @@ pub(crate) async fn look_up(
     connection: &mut database::ReadConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
 ) -> Result<Lookup, database::Error> {
-    let Some(session) =
-        database::queries::admin_sessions::find_by_token(connection, digest).await?
+    let Some((session, admin)) =
+        database::queries::admin_sessions::find_active_by_token(connection, digest).await?
     else {
         return Ok(Lookup::NoSession);
     };
@@ -447,8 +447,6 @@ pub(crate) async fn look_up(
     if let Some(timeout) = session.timed_out(now) {
         return Ok(Lookup::Ends(session.id(), timeout));
     }
-    let admin =
-        database::queries::admin_users::find_active(connection, session.admin_user_id()).await?;
     Ok(Lookup::Open(OpenSession {
         id: session.id(),
         admin,
@@ -655,7 +653,6 @@ pub async fn change_password(
         return Ok(ChangePasswordOutcome::SamePassword);
     }
     let factor = crate::admin_totp::Factor::blind_indexed(offered, indexes);
-    let slot = hasher.slot().map_err(Error::Busy)?;
     let digest = token.digest();
     let found = database.write(async move |connection| {
         let Some(admin) = authenticated(connection, &digest).await? else {
@@ -673,6 +670,7 @@ pub async fn change_password(
     if !found.may_sign_in {
         return Ok(ChangePasswordOutcome::LockedOut);
     }
+    let slot = hasher.slot().map_err(Error::Busy)?;
     let (found, verified, slot) = crate::admins::off_the_workers(move || {
         let (verified, slot) = slot.verify_and_keep(current, found.hash.as_str());
         (found, verified, slot)
@@ -1338,6 +1336,20 @@ pub(crate) mod tests {
 
         assert!(matches!(refused, crate::admin_sessions::ChangePasswordOutcome::NoSession));
         assert_eq!(setup.row().await.2, hash);
+    }
+
+    #[tokio::test]
+    async fn a_password_change_rejected_before_checking_takes_no_hasher_slot() {
+        let setup = setup().await;
+        let token = setup.signed_in(setup.password.expose()).await.token;
+        let out = crate::admin_sessions::sign_out(&setup.database, &token);
+        assert_eq!(out.await.unwrap(), crate::admin_sessions::SignOutOutcome::SignedOut);
+        let held = setup.hasher.slot().unwrap();
+
+        let refused = setup.change(&token, setup.password.expose(), NEW).await;
+
+        assert!(matches!(refused, crate::admin_sessions::ChangePasswordOutcome::NoSession));
+        drop(held);
     }
 
     #[tokio::test]

@@ -92,7 +92,6 @@ pub async fn prepare(
     indexes: &blind_index::Indexes,
     email: &database::queries::admin_users::Email,
 ) -> Result<PrepareOutcome, Error> {
-    let slot = hasher.slot().map_err(Error::Busy)?;
     let tag = email.blind_index(indexes);
     let taken = database
         .read(async |connection| {
@@ -103,6 +102,7 @@ pub async fn prepare(
         return Ok(PrepareOutcome::EmailTaken);
     }
     let password = password::Password::generate().map_err(Error::NoRandomness)?;
+    let slot = hasher.slot().map_err(Error::Busy)?;
     let (password, hash) = off_the_workers(move || {
         let hash = slot.hash(&password);
         (password, hash)
@@ -314,6 +314,19 @@ mod tests {
         drop(held);
         let admin = made(create_with(&database, &hasher, "admin@example.com").await.unwrap());
         assert_eq!(rows(&client).await[0].0, admin.created.public_id.to_string());
+    }
+
+    #[tokio::test]
+    async fn a_taken_email_is_refused_without_taking_a_hasher_slot() {
+        let (_test_database, database, _client) = setup().await;
+        let hasher = hasher();
+        drop(made(create_with(&database, &hasher, "admin@example.com").await.unwrap()));
+        let held = hasher.slot().unwrap();
+
+        let refused = prepare_with(&database, &hasher, "admin@example.com").await.unwrap();
+
+        assert!(matches!(refused, crate::admins::PrepareOutcome::EmailTaken));
+        drop(held);
     }
 
     #[tokio::test]

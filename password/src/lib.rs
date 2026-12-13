@@ -231,7 +231,6 @@ pub struct Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.memory.zeroize();
         let memory = std::mem::replace(&mut self.memory, zeroize::Zeroizing::new(Box::default()));
         assert_eq!(memory.len(), PARAMETERS.block_count());
         let mut free = self.pool.free.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -269,7 +268,6 @@ impl Slot {
         stored: &str,
     ) -> (Result<Verified, VerifyError>, Self) {
         let check = self.check(password.expose().as_bytes(), stored);
-        self.memory.zeroize();
         (check.map(|check| check.verified(password, stored)), self)
     }
 
@@ -319,16 +317,25 @@ impl Slot {
     }
 }
 
+struct Wiping<'memory>(&'memory mut Memory);
+
+impl Drop for Wiping<'_> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 fn argon2id(
-    memory: &mut [argon2::Block],
+    memory: &mut Memory,
     parameters: &argon2::Params,
     password: &[u8],
     salt: &[u8],
 ) -> [u8; HASH_BYTES] {
+    let wiping = Wiping(memory);
     assert!(parameters.m_cost() <= PARAMETERS.m_cost(), "{}", parameters.m_cost());
     assert!(parameters.t_cost() <= PARAMETERS.t_cost(), "{}", parameters.t_cost());
     assert!(parameters.p_cost() <= PARAMETERS.p_cost(), "{}", parameters.p_cost());
-    assert!(parameters.block_count() <= memory.len(), "{}", parameters.block_count());
+    assert!(parameters.block_count() <= wiping.0.len(), "{}", parameters.block_count());
     assert!(password.len() <= BYTES_MAX, "{}", password.len());
     assert_eq!(salt.len(), SALT_BYTES);
     let argon2 = argon2::Argon2::new(
@@ -338,7 +345,7 @@ fn argon2id(
     );
     let mut output = [0_u8; HASH_BYTES];
     argon2
-        .hash_password_into_with_memory(password, salt, &mut output, memory)
+        .hash_password_into_with_memory(password, salt, &mut output, &mut wiping.0[..])
         .unwrap_or_else(|error| unreachable!("Argon2id takes what it was given: {error}"));
     output
 }
@@ -780,5 +787,36 @@ mod tests {
             let refused = check(&hasher, b"password", stored);
             assert_eq!(refused, Err(crate::VerifyError::NotPhc), "{stored}");
         }
+    }
+
+    #[test]
+    fn a_slot_kept_after_a_check_or_a_refused_hash_is_not_wiped_again() {
+        let hasher = hasher();
+        let password = || crate::Password::try_from("password".to_owned()).unwrap();
+
+        let (verified, mut kept) = hasher.slot().unwrap().verify_and_keep(password(), KNOWN);
+        assert!(matches!(verified, Ok(crate::Verified::Current)), "{verified:?}");
+        kept.memory[0].as_mut()[0] = 0xcafe_babe;
+        drop(kept);
+        assert_eq!(hasher.0.free.lock().unwrap()[0][0].as_ref()[0], 0xcafe_babe);
+
+        let (refused, kept) = hasher.slot().unwrap().verify_and_keep(password(), "not a phc");
+        assert_eq!(refused.err(), Some(crate::VerifyError::NotPhc));
+        assert_eq!(kept.memory[0].as_ref()[0], 0xcafe_babe);
+    }
+
+    #[test]
+    fn a_slot_panicking_inside_argon2id_still_comes_back_wiped() {
+        let hasher = hasher();
+        let mut slot = hasher.slot().unwrap();
+        slot.memory[0].as_mut()[0] = 0x1234_5678;
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let too_long = [0_u8; crate::BYTES_MAX + 1];
+            drop(slot.hash_with_salt(&too_long, &[7; crate::SALT_BYTES]));
+        }));
+
+        assert!(panicked.is_err());
+        assert!(wiped(&hasher));
     }
 }

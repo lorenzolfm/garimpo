@@ -1,3 +1,8 @@
+#![expect(
+    clippy::struct_excessive_bools,
+    reason = "generated Whole structs mirror proto/garimpo/v1 request messages"
+)]
+
 pub(crate) trait Whole: Sized {
     type Whole: Send + 'static;
 
@@ -31,6 +36,27 @@ pub(crate) fn request<Q: Whole>(
         tonic::Status::invalid_argument(format!("{path}: {said}"))
     })?;
     Ok(tonic::Request::from_parts(metadata, extensions, message))
+}
+
+pub(crate) struct WholeStream<Q: Whole>(tonic::Streaming<Q>);
+
+impl<Q: Whole> WholeStream<Q> {
+    pub(crate) async fn message(&mut self) -> Result<Option<Q::Whole>, tonic::Status> {
+        let Some(message) = self.0.message().await? else {
+            return Ok(None);
+        };
+        let whole = message.whole().map_err(|Unset { path, said }| {
+            tonic::Status::invalid_argument(format!("{path}: {said}"))
+        })?;
+        Ok(Some(whole))
+    }
+}
+
+pub(crate) fn stream_request<Q: Whole>(
+    request: tonic::Request<tonic::Streaming<Q>>,
+) -> tonic::Request<WholeStream<Q>> {
+    let (metadata, extensions, stream) = request.into_parts();
+    tonic::Request::from_parts(metadata, extensions, WholeStream(stream))
 }
 
 struct Adapted<T>(T);

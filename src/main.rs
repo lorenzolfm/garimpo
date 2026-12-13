@@ -6,6 +6,7 @@ mod leader;
 mod migrate;
 #[cfg(test)]
 #[expect(
+    clippy::pedantic,
     clippy::allow_attributes,
     clippy::allow_attributes_without_reason,
     dead_code,
@@ -33,20 +34,34 @@ const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < crate::shutdown::FL
 
 #[tokio::main]
 async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
-    let command = crate::commands::Command::parse(std::env::args_os().skip(1))?;
-    let settings = crate::environment::Settings::read()?;
+    let command = match crate::commands::Command::parse(std::env::args_os().skip(1)) {
+        Ok(command) => command,
+        Err(error) => {
+            use std::io::Write as _;
+            drop(writeln!(std::io::stderr().lock(), "{error}"));
+            return Ok(std::process::ExitCode::from(2));
+        },
+    };
     match command {
-        crate::commands::Command::Serve => serve(settings).await,
-        crate::commands::Command::AdminCreate => {
-            crate::commands::admin_create(settings).await?;
+        crate::commands::Command::Help => {
+            crate::commands::write_usage(&mut std::io::stdout().lock())?;
             Ok(std::process::ExitCode::SUCCESS)
         },
-        crate::commands::Command::AdminDeactivate => {
-            crate::commands::admin_deactivate(settings).await?;
+        crate::commands::Command::Version => {
+            crate::commands::write_version(&mut std::io::stdout().lock())?;
             Ok(std::process::ExitCode::SUCCESS)
         },
-        crate::commands::Command::AdminRemovePasskeys => {
-            crate::commands::admin_remove_passkeys(settings).await?;
+        crate::commands::Command::Serve => serve(crate::environment::Settings::read()?).await,
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Create) => {
+            crate::commands::admin_create(crate::environment::Settings::read()?).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Deactivate) => {
+            crate::commands::admin_deactivate(crate::environment::Settings::read()?).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::RemovePasskeys) => {
+            crate::commands::admin_remove_passkeys(crate::environment::Settings::read()?).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
     }
@@ -81,7 +96,10 @@ async fn serve(
     drop(database_url);
 
     let telemetry = telemetry::init(telemetry)?;
-    let watches = garimpo::watch::Builder::new().build();
+    let mut watches = garimpo::watch::Builder::new();
+    let run_watch = watches.hub::<features::ci_watch::RunWatch>();
+    let job_logs_watch = watches.hub::<features::ci_watch::JobLogsWatch>();
+    let watches = watches.build();
     let admin = handlers::grpc::admin::AdminState {
         database: databases.admin.pool(),
         cipher: std::sync::Arc::clone(&cipher),
@@ -92,7 +110,13 @@ async fn serve(
         relying_party: std::sync::Arc::new(relying_party),
         schedule: std::sync::Arc::clone(&schedule),
     };
-    let state = handlers::state::AppState { database: databases.public.pool(), cipher, indexes };
+    let state = handlers::state::AppState {
+        database: databases.public.pool(),
+        cipher,
+        indexes,
+        run_watch,
+        job_logs_watch,
+    };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
             stopped(error);

@@ -7,10 +7,15 @@ pub mod admin_user_passwords;
 pub mod admin_user_permissions;
 pub mod admin_user_totps;
 pub mod admin_users;
+pub mod ci_projects;
+pub mod ci_runs;
+pub mod ci_workers;
 pub mod cron_runs;
 pub mod crons;
 pub mod key_checks;
 pub mod outbox;
+pub mod projects;
+pub mod runs;
 
 pub(crate) const fn is_words(text: &str, size_max: usize) -> bool {
     database_runtime::is_words(text, size_max)

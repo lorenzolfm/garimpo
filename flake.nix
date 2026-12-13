@@ -57,6 +57,7 @@
             root = ./.;
             fileset = pkgs.lib.fileset.unions [
               cargoFiles
+              ./examples
               (pkgs.lib.fileset.fileFilter (file: file.name == "clippy.toml") ./.)
             ];
           };
@@ -67,6 +68,7 @@
               cargoFiles
               ./.cargo/config.toml
               ./.config/nextest.toml
+              ./examples
               ./fuzz/corpus
             ];
           };
@@ -251,6 +253,7 @@
           clippyFuzzRun = "-p fuzz --features libfuzzer --lib --bins";
 
           isolatedCrates = [
+            "artifacts"
             "blind_index"
             "garimpo-worker"
             "database"
@@ -259,6 +262,9 @@
             "handlers"
             "keytext"
             "password"
+            "project_config"
+            "runner"
+            "scheduler"
             "seal"
             "stop"
             "totp"
@@ -482,6 +488,7 @@
                       ./frontend/package-lock.json
                       ./prototypes
                       ./scripts
+                      ./site
                     ]
                   );
                 };
@@ -837,6 +844,7 @@
               ./frontend/scripts
               ./frontend/src
               ./frontend/svelte.config.js
+              ./frontend/tests
               ./frontend/tsconfig.json
               ./frontend/vite.config.ts
             ];
@@ -880,6 +888,7 @@
               cp -r ${./proto} ../proto
               npm run check
               npm run format:check
+              npm test
               runHook postBuild
             '';
             installPhase = ''
@@ -913,6 +922,14 @@
             inherit pkgs postgres sandboxTestPostgres;
           };
 
+          moduleChecks = import ./nix/modules/checks.nix {
+            inherit self nixpkgs pkgs;
+          };
+
+          runnerEntrypointBundle = import ./nix/runner-entrypoint.nix {
+            inherit pkgs systems;
+          };
+
           dev = import ./nix/dev {
             inherit
               pkgs
@@ -938,6 +955,7 @@
             garimpo = ciServer;
             garimpo-worker = ciWorker;
             default = ciServer;
+            runnerEntrypoint = runnerEntrypointBundle.package;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             inherit image workerImage webImage;
@@ -958,9 +976,11 @@
                 ;
               lineWidth = lineWidthCheck;
               inherit selectExpressionsAreOneValue testOnlyQueries vulnixWhitelist;
+              runnerEntrypoint = runnerEntrypointBundle.check;
               test = tested;
               testPostgres = testPostgresCheck;
-            };
+            }
+            // moduleChecks;
 
           formatter = pkgs.writeShellApplication {
             name = "garimpo-fmt";
@@ -1008,5 +1028,15 @@
       checks = nixpkgs.lib.mapAttrs (_: built: built.checks) bySystem;
 
       formatter = nixpkgs.lib.mapAttrs (_: built: built.formatter) bySystem;
+
+      nixosModules = {
+        garimpo-worker = import ./nix/modules/nixos-worker.nix { inherit self; };
+        default = self.nixosModules.garimpo-worker;
+      };
+
+      darwinModules = {
+        garimpo-worker = import ./nix/modules/darwin-worker.nix { inherit self; };
+        default = self.darwinModules.garimpo-worker;
+      };
     };
 }
