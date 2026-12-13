@@ -36,7 +36,6 @@
       <div class="flex items-center gap-3">
         <a
           href="/"
-          aria-label="garimpo home"
           class="inline-flex min-h-11 items-center rounded-sm font-mono text-lg font-semibold
                  tracking-tight text-accent transition-colors hover:text-accent-hover"
         >
