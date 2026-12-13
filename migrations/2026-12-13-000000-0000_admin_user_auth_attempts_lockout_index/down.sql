@@ -1,0 +1,1 @@
+DROP INDEX admin_user_auth_attempts_lockout;

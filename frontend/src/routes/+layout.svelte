@@ -17,6 +17,9 @@
   ];
 
   function isActive(href: string): boolean {
+    if (page.error) {
+      return false;
+    }
     if (href === "/") {
       return page.url.pathname === "/";
     }
@@ -32,10 +35,10 @@
   <a
     href="#main-content"
     class="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50
-           focus:inline-flex focus:items-center focus:rounded-md focus:bg-amber-400
+           focus:inline-flex focus:items-center focus:rounded-control focus:bg-accent
            focus:px-3.5 focus:py-2 focus:font-mono focus:text-xs focus:font-semibold
-           focus:text-zinc-950 focus:shadow-lg focus:ring-2 focus:ring-zinc-950
-           focus:outline-2 focus:outline-offset-2 focus:outline-zinc-100"
+           focus:text-canvas focus:shadow-lg focus:ring-2 focus:ring-canvas
+           focus:outline-2 focus:outline-offset-2 focus:outline-fg-primary"
   >
     Skip to main content
   </a>
@@ -43,9 +46,12 @@
   <header class="sticky top-0 z-30 border-b border-outline-variant bg-surface">
     <div class="mx-auto flex h-14 w-full max-w-7xl items-center justify-between px-6 lg:px-8">
       <div class="flex items-center gap-3">
-        <a href="/" class="rounded-sm font-mono text-sm font-bold tracking-tight text-primary"
-          >garimpo</a
+        <a
+          href="/"
+          class="inline-flex min-h-11 items-center rounded-sm font-mono text-sm font-bold tracking-tight text-primary"
         >
+          garimpo
+        </a>
         <span
           class="rounded border border-outline-variant bg-surface-container-low px-2 py-0.5 font-mono text-[11px] font-medium text-on-surface-variant"
         >
@@ -54,19 +60,20 @@
       </div>
 
       <div class="flex items-center gap-6">
-        <nav aria-label="Primary Navigation" class="flex items-center gap-5 sm:gap-7">
+        <nav aria-label="Primary" class="flex items-center gap-5 sm:gap-7">
           {#each navItems as item (item.href)}
             {#if isActive(item.href)}
               <a
                 href={item.href}
-                class="border-b-2 border-primary pb-1 font-mono text-xs font-medium text-primary transition-colors duration-150"
+                aria-current="page"
+                class="inline-flex min-h-11 items-center border-b-2 border-primary font-mono text-xs font-medium text-primary transition-colors duration-150"
               >
                 {item.label}
               </a>
             {:else}
               <a
                 href={item.href}
-                class="rounded px-2 py-1 pb-1 font-mono text-xs font-medium text-on-surface-variant transition-colors duration-150 hover:bg-surface-container-high hover:text-on-surface"
+                class="inline-flex min-h-11 items-center rounded px-2 font-mono text-xs font-medium text-on-surface-variant transition-colors duration-150 hover:bg-surface-container-high hover:text-on-surface"
               >
                 {item.label}
               </a>
@@ -89,7 +96,11 @@
     </div>
   </header>
 
-  <main id="main-content" tabindex="-1" class="mx-auto w-full max-w-7xl flex-1 px-6 py-8 lg:px-8">
+  <main
+    id="main-content"
+    tabindex="-1"
+    class="mx-auto w-full max-w-7xl flex-1 scroll-mt-16 px-6 py-8 lg:px-8"
+  >
     {@render children()}
   </main>
 </div>
