@@ -255,6 +255,21 @@ struct PairingTokenRow {
     consumed_at: Option<time::OffsetDateTime>,
 }
 
+fn map_worker_name_conflict(error: crate::Error) -> crate::Error {
+    match error {
+        crate::Error::Query(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::UniqueViolation,
+            info,
+        )) if info.constraint_name() == Some("workers_name_unique_active") => {
+            crate::Error::Query(diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::SerializationFailure,
+                info,
+            ))
+        },
+        other => other,
+    }
+}
+
 pub async fn pair_worker(
     connection: &mut crate::WriteConnection<'_>,
     input: &PairWorkerInput,
@@ -328,7 +343,8 @@ pub async fn pair_worker(
         ))
         .returning(WorkerRow::as_select())
         .get_one(connection)
-        .await?;
+        .await
+        .map_err(map_worker_name_conflict)?;
     Ok(PairWorkerOutcome::Paired(Worker::from_row(row)?))
 }
 

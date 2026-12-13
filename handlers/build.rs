@@ -24,7 +24,7 @@ struct Package {
     files: &'static [&'static str],
     proto: &'static str,
     module: &'static str,
-    debug: bool,
+    skip_debug: &'static [&'static str],
 }
 
 const GARIMPO_V1_FILES: &[&str] = &[
@@ -32,6 +32,16 @@ const GARIMPO_V1_FILES: &[&str] = &[
     "../proto/garimpo/v1/control.proto",
     "../proto/garimpo/v1/types.proto",
     "../proto/garimpo/v1/worker.proto",
+];
+
+const GARIMPO_V1_SKIP_DEBUG: &[&str] = &[
+    ".garimpo.v1.CreatePairingTokenResponse",
+    ".garimpo.v1.PairRequest",
+    ".garimpo.v1.PairResponse",
+    ".garimpo.v1.UpsertProjectSecretRequest",
+    ".garimpo.v1.ResolvedSecret",
+    ".garimpo.v1.LeasedJobAssignment",
+    ".garimpo.v1.LeaseJobResponse",
 ];
 
 const ADMIN_V1_FILES: &[&str] = &["../proto/garimpo/admin/v1/admin.proto"];
@@ -42,14 +52,14 @@ const PACKAGES: [Package; 2] = [
         files: GARIMPO_V1_FILES,
         proto: "crate::proto",
         module: "public",
-        debug: true,
+        skip_debug: GARIMPO_V1_SKIP_DEBUG,
     },
     Package {
         name: ADMIN_PACKAGE,
         files: ADMIN_V1_FILES,
         proto: "crate::proto::admin",
         module: "admin",
-        debug: false,
+        skip_debug: &["."],
     },
 ];
 
@@ -98,8 +108,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut whole = String::new();
     for package in &PACKAGES {
         let descriptors_path = out_dir.join(format!("{}.bin", package.name));
-        let configured = tonic_prost_build::configure().build_client(false);
-        let configured = if package.debug { configured } else { configured.skip_debug(["."]) };
+        let configured =
+            tonic_prost_build::configure().build_client(false).skip_debug(package.skip_debug);
         configured
             .file_descriptor_set_path(&descriptors_path)
             .compile_protos(package.files, &[PROTO_ROOT])?;

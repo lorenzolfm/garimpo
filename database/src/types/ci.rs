@@ -1238,6 +1238,42 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::PositiveSmallint, di
     }
 }
 
+const JOB_SPEC_JSON_NODES_MAX: usize = 65_536;
+
+fn json_contains_nul(root: &serde_json::Value) -> Result<bool, InvalidValue> {
+    let mut stack = vec![root];
+    let mut visited = 0_usize;
+    while let Some(node) = stack.pop() {
+        visited += 1;
+        if visited > JOB_SPEC_JSON_NODES_MAX {
+            return Err(InvalidValue("spec_json exceeds maximum node count"));
+        }
+        match node {
+            serde_json::Value::String(text) => {
+                if text.contains('\0') {
+                    return Ok(true);
+                }
+            },
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    stack.push(item);
+                }
+            },
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    if key.contains('\0') {
+                        return Ok(true);
+                    }
+                    stack.push(value);
+                }
+            },
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            },
+        }
+    }
+    Ok(false)
+}
+
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
 )]
@@ -1248,6 +1284,9 @@ impl JobSpecJson {
     pub fn try_new(value: serde_json::Value) -> Result<Self, InvalidValue> {
         if !value.is_object() {
             return Err(InvalidValue("spec_json must be a JSON object"));
+        }
+        if json_contains_nul(&value)? {
+            return Err(InvalidValue("spec_json must not contain NUL characters"));
         }
         Ok(Self(value))
     }
@@ -1376,5 +1415,16 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn job_spec_json_rejects_nul_in_keys_and_values() {
+        assert!(crate::types::ci::JobSpecJson::parse_str(r#"{"cmd":"echo ok"}"#).is_ok());
+        assert!(crate::types::ci::JobSpecJson::parse_str(r#"{"cmd":"hi\u0000"}"#).is_err());
+        assert!(crate::types::ci::JobSpecJson::parse_str(r#"{"bad\u0000key":1}"#).is_err());
+        assert!(
+            crate::types::ci::JobSpecJson::parse_str(r#"{"nested":[{"x":"a\u0000b"}]}"#).is_err()
+        );
+        assert!(crate::types::ci::JobSpecJson::parse_str("[]").is_err());
     }
 }

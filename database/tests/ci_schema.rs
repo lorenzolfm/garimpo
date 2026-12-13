@@ -96,7 +96,19 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     ),
     (
         "pairing token with duplicate labels",
-        "UPDATE pairing_tokens SET labels = ARRAY['nix', 'nix'] WHERE consumed_at IS NULL",
+        "INSERT INTO pairing_tokens (token_sha256, labels, created_at, expires_at, consumed_at)
+         VALUES (decode(repeat('44', 32), 'hex'), ARRAY['nix', 'nix'], '2026-12-12 12:00:00+00',
+           '2026-12-12 13:00:00+00', NULL)",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "pairing token labels mutated after creation",
+        "UPDATE pairing_tokens SET labels = ARRAY['other'] WHERE consumed_at IS NULL",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "consumed pairing token mutated",
+        "UPDATE pairing_tokens SET consumed_at = NULL WHERE consumed_at IS NOT NULL",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
@@ -143,8 +155,28 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
     ),
     (
-        "worker with unsupported darwin i686 target",
-        "UPDATE workers SET os = 'darwin', arch = 'i686'",
+        "worker with unsupported darwin i686 target on insert",
+        "UPDATE pairing_tokens SET consumed_at = '2026-12-12 12:06:00+00' WHERE consumed_at IS NULL;
+         INSERT INTO workers (
+           name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores, memory_mib,
+           disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman, cap_docker, cap_attic, labels,
+           max_concurrency, paused, accepting_work, created_at, last_heartbeat_at, revoked_at
+         )
+         SELECT
+           'bad-darwin', max(id), decode(repeat('56', 32), 'hex'), 'online', 'darwin', 'i686', 4,
+           8192, 1024, TRUE, FALSE, FALSE, FALSE, FALSE, ARRAY[]::text[], 2, FALSE, TRUE,
+           '2026-12-12 12:06:00+00', '2026-12-12 12:06:00+00', NULL
+         FROM pairing_tokens",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "worker os and arch mutated after pairing",
+        "UPDATE workers SET os = 'darwin', arch = 'aarch64'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "worker last_heartbeat_at moved backwards",
+        "UPDATE workers SET last_heartbeat_at = created_at - INTERVAL '1 second'",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
@@ -228,8 +260,46 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
-        "job depending on itself",
-        "UPDATE jobs SET depends_on = ARRAY['nix-eval']",
+        "succeeded run mutated in place",
+        "UPDATE runs SET state = 'running', started_at = created_at, version = 2;
+         UPDATE runs SET state = 'succeeded', finished_at = created_at, version = 3;
+         UPDATE runs SET version = 4, updated_at = created_at + INTERVAL '1 second'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "cancelled run cancel_reason rewritten in place",
+        "UPDATE runs SET state = 'cancelled', cancel_reason = 'user_requested',
+           finished_at = created_at, version = 2;
+         UPDATE runs SET cancel_reason = 'timeout', version = 3",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "job depending on itself on insert",
+        "INSERT INTO jobs (
+           run_id, name, kind, depends_on, required_arch, required_labels, spec_json, state,
+           attempt, max_attempts, worker_id, lease_id, lease_expires_at, github_check_run_id,
+           summary_markdown, exit_code, created_at, started_at, finished_at, updated_at
+         )
+         SELECT
+           id, 'self-dep', 'step', ARRAY['self-dep'], 'x86_64', ARRAY[]::text[], '{}'::jsonb,
+           'queued', 0, 1, NULL, 0, NULL, NULL, NULL, NULL, '2026-12-12 12:05:00+00', NULL, NULL,
+           '2026-12-12 12:05:00+00'
+         FROM runs",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "job spec mutated after creation",
+        "UPDATE jobs SET spec_json = '{\"tampered\":true}'::jsonb",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "running job started_at rewritten on lease renewal",
+        "UPDATE jobs SET state = 'leased', attempt = 1, worker_id = (SELECT id FROM workers),
+           lease_id = 1, lease_expires_at = created_at + INTERVAL '1 minute';
+         UPDATE jobs SET state = 'running', started_at = created_at + INTERVAL '1 second',
+           updated_at = created_at + INTERVAL '1 second';
+         UPDATE jobs SET started_at = created_at + INTERVAL '2 seconds',
+           updated_at = created_at + INTERVAL '2 seconds'",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (

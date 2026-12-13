@@ -13,6 +13,7 @@ DROP FUNCTION job_log_chunks_append_only();
 DROP FUNCTION jobs_state_transition();
 DROP FUNCTION runs_state_transition();
 DROP FUNCTION workers_revoked_is_terminal();
+DROP FUNCTION pairing_tokens_immutable();
 DROP FUNCTION ci_job_names_valid(TEXT[]);
 DROP FUNCTION ci_github_logins_valid(TEXT[]);
 DROP FUNCTION ci_labels_valid(TEXT[]);

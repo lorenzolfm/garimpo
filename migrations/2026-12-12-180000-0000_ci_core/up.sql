@@ -190,10 +190,38 @@ CREATE FUNCTION ci_job_names_valid(names TEXT[]) RETURNS BOOLEAN LANGUAGE sql IM
     )
 $$;
 
+CREATE FUNCTION pairing_tokens_immutable() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.token_sha256 <> OLD.token_sha256
+     OR NEW.labels <> OLD.labels
+     OR NEW.created_at <> OLD.created_at
+     OR NEW.expires_at <> OLD.expires_at THEN
+    RAISE EXCEPTION 'pairing token identity and lifetime are immutable'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'pairing_tokens_immutable';
+  END IF;
+  IF OLD.consumed_at IS NOT NULL THEN
+    RAISE EXCEPTION 'a consumed pairing token cannot be changed'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'pairing_tokens_immutable';
+  END IF;
+  RETURN NEW;
+END
+$$;
+
 CREATE FUNCTION workers_revoked_is_terminal() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
   IF OLD.status = 'revoked' THEN
     RAISE EXCEPTION 'a revoked worker cannot be changed'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'workers_revoked_is_terminal';
+  END IF;
+  IF NEW.paired_from_token_id <> OLD.paired_from_token_id
+     OR NEW.os <> OLD.os
+     OR NEW.arch <> OLD.arch
+     OR NEW.created_at <> OLD.created_at THEN
+    RAISE EXCEPTION 'worker identity fields are immutable'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'workers_revoked_is_terminal';
+  END IF;
+  IF NEW.last_heartbeat_at < OLD.last_heartbeat_at THEN
+    RAISE EXCEPTION 'worker last_heartbeat_at never moves backwards'
       USING ERRCODE = 'check_violation', CONSTRAINT = 'workers_revoked_is_terminal';
   END IF;
   RETURN NEW;
@@ -213,8 +241,16 @@ BEGIN
     RAISE EXCEPTION 'a run identity field is immutable'
       USING ERRCODE = 'check_violation', CONSTRAINT = 'runs_state_transition';
   END IF;
+  IF OLD.state = 'succeeded' THEN
+    RAISE EXCEPTION 'a succeeded run is terminal and cannot be changed'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'runs_state_transition';
+  END IF;
   IF NEW.version < OLD.version THEN
     RAISE EXCEPTION 'a run version never decreases'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'runs_state_transition';
+  END IF;
+  IF NEW.updated_at < OLD.updated_at THEN
+    RAISE EXCEPTION 'a run updated_at never moves backwards'
       USING ERRCODE = 'check_violation', CONSTRAINT = 'runs_state_transition';
   END IF;
   IF OLD.started_at IS NOT NULL AND NEW.started_at IS DISTINCT FROM OLD.started_at THEN
@@ -222,6 +258,14 @@ BEGIN
       USING ERRCODE = 'check_violation', CONSTRAINT = 'runs_state_transition';
   END IF;
   IF OLD.state = NEW.state THEN
+    IF OLD.state IN ('failed', 'cancelled')
+       AND (
+         NEW.finished_at IS DISTINCT FROM OLD.finished_at
+         OR NEW.cancel_reason IS DISTINCT FROM OLD.cancel_reason
+       ) THEN
+      RAISE EXCEPTION 'a finished run cannot change finished_at or cancel_reason in place'
+        USING ERRCODE = 'check_violation', CONSTRAINT = 'runs_state_transition';
+    END IF;
     RETURN NEW;
   END IF;
   IF NEW.version <= OLD.version THEN
@@ -245,8 +289,16 @@ BEGIN
   IF NEW.run_id <> OLD.run_id
      OR NEW.name <> OLD.name
      OR NEW.kind <> OLD.kind
+     OR NEW.depends_on <> OLD.depends_on
+     OR NEW.required_arch <> OLD.required_arch
+     OR NEW.required_labels <> OLD.required_labels
+     OR NEW.spec_json <> OLD.spec_json
      OR NEW.created_at <> OLD.created_at THEN
-    RAISE EXCEPTION 'a job identity field is immutable'
+    RAISE EXCEPTION 'a job identity or specification field is immutable'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'jobs_state_transition';
+  END IF;
+  IF NEW.updated_at < OLD.updated_at THEN
+    RAISE EXCEPTION 'a job updated_at never moves backwards'
       USING ERRCODE = 'check_violation', CONSTRAINT = 'jobs_state_transition';
   END IF;
   IF NEW.lease_id < OLD.lease_id THEN
@@ -297,8 +349,9 @@ BEGIN
     IF NEW.lease_id <> OLD.lease_id
        OR NEW.attempt <> OLD.attempt
        OR NEW.worker_id IS DISTINCT FROM OLD.worker_id
+       OR NEW.started_at IS DISTINCT FROM OLD.started_at
        OR NEW.lease_expires_at < OLD.lease_expires_at THEN
-      RAISE EXCEPTION 'renewing a running lease must preserve fence and never shorten expiry'
+      RAISE EXCEPTION 'renewing a running lease must preserve fence, started_at, and expiry'
         USING ERRCODE = 'check_violation', CONSTRAINT = 'jobs_state_transition';
     END IF;
     RETURN NEW;
@@ -314,8 +367,10 @@ BEGIN
      AND NEW.state IN ('succeeded', 'failed', 'cancelled', 'timed_out', 'worker_lost') THEN
     IF NEW.lease_id <> OLD.lease_id
        OR NEW.attempt <> OLD.attempt
-       OR NEW.worker_id IS DISTINCT FROM OLD.worker_id THEN
-      RAISE EXCEPTION 'completing a running job must preserve lease_id, attempt, and worker_id'
+       OR NEW.worker_id IS DISTINCT FROM OLD.worker_id
+       OR NEW.started_at IS DISTINCT FROM OLD.started_at THEN
+      RAISE EXCEPTION
+        'completing a running job must preserve lease_id, attempt, worker_id, and started_at'
         USING ERRCODE = 'check_violation', CONSTRAINT = 'jobs_state_transition';
     END IF;
     RETURN NEW;
@@ -758,6 +813,9 @@ CREATE INDEX jobs_active_leases_by_expiry
 
 CREATE UNIQUE INDEX jobs_github_check_run_id_unique
   ON jobs (github_check_run_id) WHERE github_check_run_id IS NOT NULL;
+
+CREATE TRIGGER pairing_tokens_immutable BEFORE UPDATE ON pairing_tokens
+  FOR EACH ROW EXECUTE FUNCTION pairing_tokens_immutable();
 
 CREATE TRIGGER workers_revoked_is_terminal BEFORE UPDATE ON workers
   FOR EACH ROW EXECUTE FUNCTION workers_revoked_is_terminal();

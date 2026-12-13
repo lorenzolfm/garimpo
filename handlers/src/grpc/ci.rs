@@ -662,7 +662,7 @@ fn proto_log_chunk(chunk: &database::queries::ci_runs::JobLogChunk) -> crate::pr
 impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     const PAIR_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const HEARTBEAT_TRANSACTIONS: database::Budget = database::Budget::of(2);
-    const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const RENEW_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const STREAM_LOGS_TRANSACTIONS: database::Budget =
         database::Budget::of(1 + STREAM_LOGS_CHUNKS_MAX);
@@ -1488,6 +1488,11 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             database::queries::ci_runs::RerunJobOutcome::NotRerunnable => Err(
                 tonic::Status::failed_precondition("job cannot be rerun from its current state"),
             ),
+            database::queries::ci_runs::RerunJobOutcome::BlockedByDependency => {
+                Err(tonic::Status::failed_precondition(
+                    "cannot rerun job while a dependency is failed or cancelled",
+                ))
+            },
             database::queries::ci_runs::RerunJobOutcome::MaxAttemptsReached => {
                 Err(tonic::Status::failed_precondition("job reached maximum attempt limit"))
             },
@@ -1526,7 +1531,12 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         if sender.send(Ok(first_response)).await.is_ok() {
             tokio::spawn(async move {
                 loop {
-                    match watcher.next().await {
+                    let next = tokio::select! {
+                        biased;
+                        () = sender.closed() => break,
+                        next = watcher.next() => next,
+                    };
+                    match next {
                         Ok(next) => {
                             let response = crate::proto::WatchRunResponse {
                                 run: Some(proto_run(&next.run)),
@@ -1572,26 +1582,36 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                     .map_err(|_| tonic::Status::invalid_argument("after_seq must be non-negative"))
             })
             .transpose()?;
-        let opened = self
-            .state
-            .job_logs_watch
-            .open(&self.state.database, job_id)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-        let watcher = match opened {
-            features::watch::Opened::Watching { first: _, watcher } => watcher,
-            features::watch::Opened::NotFound => {
-                return Err(tonic::Status::not_found("job not found"));
-            },
-            features::watch::Opened::Refused(features::watch::Refused::Full) => {
-                return Err(tonic::Status::resource_exhausted("log stream limit reached"));
-            },
-            features::watch::Opened::Refused(features::watch::Refused::Stopping) => {
-                return Err(tonic::Status::unavailable("server is shutting down"));
-            },
+        let mut watcher = if request.follow {
+            let opened = self
+                .state
+                .job_logs_watch
+                .open(&self.state.database, job_id)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+            match opened {
+                features::watch::Opened::Watching { first: _, watcher } => Some(watcher),
+                features::watch::Opened::NotFound => {
+                    return Err(tonic::Status::not_found("job not found"));
+                },
+                features::watch::Opened::Refused(features::watch::Refused::Full) => {
+                    return Err(tonic::Status::resource_exhausted("log stream limit reached"));
+                },
+                features::watch::Opened::Refused(features::watch::Refused::Stopping) => {
+                    return Err(tonic::Status::unavailable("server is shutting down"));
+                },
+            }
+        } else {
+            match features::ci_runs::check_job_exists(&self.state.database, job_id)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?
+            {
+                features::ci_runs::JobLookupOutcome::Exists => None,
+                features::ci_runs::JobLookupOutcome::NotFound => {
+                    return Err(tonic::Status::not_found("job not found"));
+                },
+            }
         };
-        let follow = request.follow;
-        let mut watcher = if follow { Some(watcher) } else { None };
         let (sender, receiver) = tokio::sync::mpsc::channel(WATCH_BUFFER);
         let pool = self.state.database.clone();
         tokio::spawn(async move {
@@ -1602,7 +1622,12 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 return;
             };
             loop {
-                match watcher.next().await {
+                let next = tokio::select! {
+                    biased;
+                    () = sender.closed() => return,
+                    next = watcher.next() => next,
+                };
+                match next {
                     Ok(_) => {
                         if !drain_log_pages(&pool, job_id, &mut cursor, &sender).await {
                             return;
@@ -1648,7 +1673,9 @@ async fn drain_log_pages(
         let chunks = match batch {
             Ok(chunks) => chunks,
             Err(error) => {
-                drop(sender.send(Err(crate::grpc::database_status(&error))).await);
+                if sender.send(Err(crate::grpc::database_status(&error))).await.is_err() {
+                    tracing::debug!(job_id = *job_id, "log stream client closed before error send");
+                }
                 return false;
             },
         };

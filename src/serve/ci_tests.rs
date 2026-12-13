@@ -58,7 +58,9 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
     let bearer = paired.bearer_token;
     assert_eq!(worker.labels, ["homelab-2", "nix"]);
 
-    let replay = worker_client.pair(pair_request()).await.unwrap_err();
+    let Err(replay) = worker_client.pair(pair_request()).await else {
+        panic!("expected replayed pairing token to fail");
+    };
     assert_eq!(replay.code(), tonic::Code::Unauthenticated);
 
     let unauth_hb = worker_client
@@ -143,7 +145,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
         .await
         .unwrap();
 
-    let pr_secret_err = control
+    let Err(pr_secret_err) = control
         .upsert_project_secret(crate::proto::UpsertProjectSecretRequest {
             project_id: project.id,
             name: "BAD_PR_SECRET".to_owned(),
@@ -151,8 +153,37 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
             plaintext_value: b"nope".to_vec(),
         })
         .await
-        .unwrap_err();
+    else {
+        panic!("expected PR-scoped secret to be rejected");
+    };
     assert_eq!(pr_secret_err.code(), tonic::Code::InvalidArgument);
+
+    let nul_spec_err = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "a".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "bad-spec".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: Vec::new(),
+                spec_json: r#"{"cmd":"echo \u0000"}"#.to_owned(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(nul_spec_err.code(), tonic::Code::InvalidArgument);
 
     let main_run = control
         .trigger_run(crate::proto::TriggerRunRequest {
@@ -340,4 +371,114 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
         .await
         .unwrap_err();
     assert_eq!(revoked_hb.code(), tonic::Code::Unauthenticated);
+}
+
+#[tokio::test]
+async fn watch_run_releases_permits_on_client_drop_and_non_follow_logs_skip_watch_cap() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel);
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "watch-ci".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "watch-ci".to_owned(),
+            github_repo_id: 7777,
+            installation_id: 8888,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+            trust_policy: Some(
+                crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                    crate::proto::TrustedAuthorsPolicyInput {
+                        trusted_authors: vec!["lorenzolfm".to_owned()],
+                        allow_forks: false,
+                    },
+                ),
+            ),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let triggered = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "e".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "step-a".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: Vec::new(),
+                spec_json: "{}".to_owned(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let run_id = triggered.run.unwrap().id;
+    let job_id = triggered.jobs[0].id;
+
+    let mut held = Vec::with_capacity(crate::testing::STREAMS_MAX.get());
+    for _ in 0..crate::testing::STREAMS_MAX.get() {
+        let mut stream =
+            control.watch_run(crate::proto::WatchRunRequest { run_id }).await.unwrap().into_inner();
+        assert!(stream.message().await.unwrap().is_some());
+        held.push(stream);
+    }
+
+    let saturated = control.watch_run(crate::proto::WatchRunRequest { run_id }).await.unwrap_err();
+    assert_eq!(saturated.code(), tonic::Code::ResourceExhausted);
+
+    let mut non_follow = control
+        .stream_job_logs(crate::proto::StreamJobLogsRequest {
+            job_id,
+            after_seq: None,
+            follow: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(non_follow.message().await.unwrap().is_none());
+
+    let before_drop = tokio::time::Instant::now();
+    drop(held);
+    let mut reopened = None;
+    for _ in 0..40 {
+        match control.watch_run(crate::proto::WatchRunRequest { run_id }).await {
+            Ok(response) => {
+                reopened = Some(response.into_inner());
+                break;
+            },
+            Err(status) if status.code() == tonic::Code::ResourceExhausted => {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            },
+            Err(status) => panic!("unexpected watch_run status after drop: {status}"),
+        }
+    }
+    assert!(reopened.is_some(), "watch permit was not released promptly after client drop");
+    assert!(
+        before_drop.elapsed() < crate::testing::IDLE_MAX,
+        "watch permit took {:?}, should release well before IDLE_MAX",
+        before_drop.elapsed(),
+    );
 }

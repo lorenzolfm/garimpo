@@ -823,3 +823,223 @@ async fn cancel_worker_lost_and_rerun_preserve_monotonic_lease_ids() {
         .unwrap();
     assert_eq!(renew_after_cancel, database::queries::ci_runs::RenewLeaseOutcome::Cancelled);
 }
+
+#[tokio::test]
+async fn upsert_project_reports_repo_conflict_even_when_two_projects_conflict() {
+    let setup = Setup::new().await;
+    let authors =
+        database::types::ci::TrustedAuthors::parse(vec!["lorenzolfm".to_owned()]).unwrap();
+    let project_a = database::queries::ci_projects::UpsertProjectInput {
+        slug: database::types::ci::CiSlug::parse("repo-a").unwrap(),
+        github_owner: database::types::ci::GithubLogin::parse("lorenzolfm").unwrap(),
+        github_repo: database::types::ci::GithubRepoName::parse("alpha").unwrap(),
+        github_repo_id: database::types::PositiveBigint::try_from(100).unwrap(),
+        installation_id: database::types::PositiveBigint::try_from(1).unwrap(),
+        visibility: database::types::ci::ProjectVisibility::Private,
+        trust_policy: database::types::ci::TrustPolicy::trusted_only(authors.clone()),
+        default_labels: database::types::ci::Labels::empty(),
+        config_override_toml: None,
+        enabled: true,
+    };
+    let project_b = database::queries::ci_projects::UpsertProjectInput {
+        slug: database::types::ci::CiSlug::parse("repo-b").unwrap(),
+        github_owner: database::types::ci::GithubLogin::parse("lorenzolfm").unwrap(),
+        github_repo: database::types::ci::GithubRepoName::parse("beta").unwrap(),
+        github_repo_id: database::types::PositiveBigint::try_from(200).unwrap(),
+        installation_id: database::types::PositiveBigint::try_from(1).unwrap(),
+        visibility: database::types::ci::ProjectVisibility::Private,
+        trust_policy: database::types::ci::TrustPolicy::trusted_only(authors.clone()),
+        default_labels: database::types::ci::Labels::empty(),
+        config_override_toml: None,
+        enabled: true,
+    };
+    let both_conflict = database::queries::ci_projects::UpsertProjectInput {
+        slug: database::types::ci::CiSlug::parse("repo-c").unwrap(),
+        github_owner: database::types::ci::GithubLogin::parse("lorenzolfm").unwrap(),
+        github_repo: database::types::ci::GithubRepoName::parse("beta").unwrap(),
+        github_repo_id: database::types::PositiveBigint::try_from(100).unwrap(),
+        installation_id: database::types::PositiveBigint::try_from(1).unwrap(),
+        visibility: database::types::ci::ProjectVisibility::Private,
+        trust_policy: database::types::ci::TrustPolicy::trusted_only(authors),
+        default_labels: database::types::ci::Labels::empty(),
+        config_override_toml: None,
+        enabled: true,
+    };
+
+    for input in [&project_a, &project_b] {
+        let outcome = setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_projects::upsert_project(connection, input).await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            database::queries::ci_projects::UpsertProjectOutcome::Upserted(_)
+        ));
+    }
+
+    let conflict = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::upsert_project(connection, &both_conflict).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(conflict, database::queries::ci_projects::UpsertProjectOutcome::RepoConflict);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_pairing_with_same_worker_name_yields_name_taken_not_error() {
+    let setup = Setup::new().await;
+    let ttl =
+        database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_mins(5))
+            .unwrap();
+    let token_a = database::types::ci::CiTokenDigest::from_token_bytes(b"pair-race-a");
+    let token_b = database::types::ci::CiTokenDigest::from_token_bytes(b"pair-race-b");
+    let empty_labels = database::types::ci::Labels::empty();
+    for digest in [&token_a, &token_b] {
+        setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_workers::create_pairing_token(
+                    connection,
+                    digest,
+                    &empty_labels,
+                    ttl,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+    }
+
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let attempt = |pairing_token_digest: database::types::ci::CiTokenDigest,
+                   bearer_tag: &'static [u8]| {
+        let pool = setup.database.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
+        tokio::spawn(async move {
+            let input = database::queries::ci_workers::PairWorkerInput {
+                pairing_token_digest,
+                worker_token_digest: database::types::ci::CiTokenDigest::from_token_bytes(
+                    bearer_tag,
+                ),
+                name: database::types::ci::WorkerName::parse("same-worker").unwrap(),
+                target: database::types::ci::WorkerTarget::X86_64Linux,
+                hardware: hardware().unwrap(),
+                capabilities: capabilities(),
+                labels: database::types::ci::Labels::empty(),
+                max_concurrency: database::types::ci::MaxConcurrency::try_new(2).unwrap(),
+                accepting_work: true,
+            };
+            barrier.wait().await;
+            pool.write(async move |connection| {
+                database::queries::ci_workers::pair_worker(connection, &input).await
+            })
+            .await
+            .unwrap()
+        })
+    };
+
+    let (first, second) =
+        tokio::join!(attempt(token_a, b"bearer-a"), attempt(token_b, b"bearer-b"));
+    let outcomes = [first.unwrap(), second.unwrap()];
+    let paired = outcomes
+        .iter()
+        .filter(|outcome| {
+            matches!(outcome, database::queries::ci_workers::PairWorkerOutcome::Paired(_))
+        })
+        .count();
+    let taken = outcomes
+        .iter()
+        .filter(|outcome| {
+            matches!(outcome, database::queries::ci_workers::PairWorkerOutcome::NameTaken)
+        })
+        .count();
+    assert_eq!((paired, taken), (1, 1), "{outcomes:?}");
+}
+
+#[tokio::test]
+async fn rerun_job_refuses_dead_dependency_and_succeeds_after_dependency_is_requeued() {
+    let setup = Setup::new().await;
+    let project = create_sample_project(&setup.database).await.unwrap();
+    let (worker, _) =
+        pair_named_worker(&setup.database, "dag-worker", vec!["nix".to_owned()], 2).await.unwrap();
+    let run_input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+        head_sha: database::types::ci::GitCommit::parse("d".repeat(40)).unwrap(),
+        actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+        jobs: vec![
+            job_spec("eval", database::types::ci::JobKind::NixEval, vec![], 1).unwrap(),
+            job_spec("build", database::types::ci::JobKind::NixBuild, vec!["eval"], 1).unwrap(),
+        ],
+    };
+    let database::queries::ci_runs::CreateRunOutcome::Created(created) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Created");
+    };
+    let eval_id = created.jobs[0].id;
+    let build_id = created.jobs[1].id;
+    let lease_ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30)).unwrap();
+
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(eval_lease) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected eval leased");
+    };
+    let completed = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                eval_id,
+                eval_lease.lease_id,
+                &database::queries::ci_runs::JobCompletion::Failed {
+                    exit_code: std::num::NonZeroI32::new(1),
+                    summary_markdown: None,
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(completed, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+
+    let blocked = setup
+        .database
+        .write(async |connection| database::queries::ci_runs::rerun_job(connection, build_id).await)
+        .await
+        .unwrap();
+    assert_eq!(blocked, database::queries::ci_runs::RerunJobOutcome::BlockedByDependency);
+
+    let rerun_eval = setup
+        .database
+        .write(async |connection| database::queries::ci_runs::rerun_job(connection, eval_id).await)
+        .await
+        .unwrap();
+    assert!(matches!(rerun_eval, database::queries::ci_runs::RerunJobOutcome::Requeued { .. }));
+
+    let rerun_build = setup
+        .database
+        .write(async |connection| database::queries::ci_runs::rerun_job(connection, build_id).await)
+        .await
+        .unwrap();
+    assert!(matches!(rerun_build, database::queries::ci_runs::RerunJobOutcome::Requeued { .. }));
+}

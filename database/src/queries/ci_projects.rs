@@ -116,11 +116,30 @@ pub enum UpsertProjectOutcome {
     RepoConflict,
 }
 
+fn map_project_repo_conflict(error: crate::Error) -> crate::Error {
+    match error {
+        crate::Error::Query(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::UniqueViolation,
+            info,
+        )) if matches!(
+            info.constraint_name(),
+            Some("projects_github_repo_id_unique" | "projects_github_full_name_unique")
+        ) =>
+        {
+            crate::Error::Query(diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::SerializationFailure,
+                info,
+            ))
+        },
+        other => other,
+    }
+}
+
 pub async fn upsert_project(
     connection: &mut crate::WriteConnection<'_>,
     input: &UpsertProjectInput,
 ) -> Result<UpsertProjectOutcome, crate::Error> {
-    let conflicting: Option<crate::types::ProjectId> = crate::schema::projects::table
+    let conflicting: Vec<crate::types::ProjectId> = crate::schema::projects::table
         .filter(crate::schema::projects::slug.ne(&input.slug))
         .filter(
             crate::schema::projects::github_repo_id.eq(input.github_repo_id).or(
@@ -130,9 +149,9 @@ pub async fn upsert_project(
             ),
         )
         .select(crate::schema::projects::id)
-        .load_at_most_one(connection)
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
         .await?;
-    if conflicting.is_some() {
+    if !conflicting.is_empty() {
         return Ok(UpsertProjectOutcome::RepoConflict);
     }
     let now = connection.now();
@@ -174,7 +193,8 @@ pub async fn upsert_project(
         ))
         .returning(ProjectRow::as_select())
         .get_one(connection)
-        .await?;
+        .await
+        .map_err(map_project_repo_conflict)?;
     Ok(UpsertProjectOutcome::Upserted(Box::new(Project::from_row(row)?)))
 }
 

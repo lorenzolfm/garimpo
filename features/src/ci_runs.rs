@@ -81,12 +81,7 @@ pub async fn lease_job(
     worker_id: database::types::WorkerId,
     lease_ttl: database::queries::ci_runs::LeaseTtl,
 ) -> Result<LeaseAssignmentOutcome, crate::ci_projects::SecretError> {
-    let secret_limit = std::num::NonZeroU16::new(crate::ci_projects::SECRETS_PER_PROJECT_MAX)
-        .unwrap_or_else(|| unreachable!());
-    let open_error: std::sync::Arc<std::sync::Mutex<Option<seal::OpenError>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
-    let open_error_write = std::sync::Arc::clone(&open_error);
-    let written = pool
+    let (offline_workers, expired_leases) = pool
         .write(async move |connection| {
             let offline_workers = database::queries::ci_workers::mark_stale_workers_offline(
                 connection,
@@ -96,6 +91,20 @@ pub async fn lease_job(
             .await?;
             let expired_leases =
                 database::queries::ci_runs::expire_stale_leases(connection, REAP_BATCH).await?;
+            Ok((offline_workers, expired_leases))
+        })
+        .await?;
+    if offline_workers > 0 || expired_leases > 0 {
+        tracing::debug!(offline_workers, expired_leases, "reaped stale workers and leases");
+    }
+
+    let secret_limit = std::num::NonZeroU16::new(crate::ci_projects::SECRETS_PER_PROJECT_MAX)
+        .unwrap_or_else(|| unreachable!());
+    let open_error: std::sync::Arc<std::sync::Mutex<Option<seal::OpenError>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let open_error_write = std::sync::Arc::clone(&open_error);
+    let written = pool
+        .write(async move |connection| {
             let leased =
                 database::queries::ci_runs::lease_next_job(connection, worker_id, lease_ttl)
                     .await?;
@@ -143,24 +152,20 @@ pub async fn lease_job(
                     LeaseAssignmentOutcome::AtCapacity
                 },
             };
-            Ok((offline_workers, expired_leases, outcome))
+            Ok(outcome)
         })
         .await;
-    let (offline_workers, expired_leases, outcome) = match written {
-        Ok(result) => result,
+    match written {
+        Ok(outcome) => Ok(outcome),
         Err(error) => {
             if let Some(open_err) =
                 open_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
             {
                 return Err(crate::ci_projects::SecretError::Open(open_err));
             }
-            return Err(crate::ci_projects::SecretError::Database(error));
+            Err(crate::ci_projects::SecretError::Database(error))
         },
-    };
-    if offline_workers > 0 || expired_leases > 0 {
-        tracing::debug!(offline_workers, expired_leases, "reaped stale workers and leases");
     }
-    Ok(outcome)
 }
 
 pub async fn renew_lease(
@@ -243,6 +248,24 @@ pub async fn append_log_chunk(
         .await
     })
     .await
+}
+
+#[must_use]
+pub enum JobLookupOutcome {
+    Exists,
+    NotFound,
+}
+
+pub async fn check_job_exists(
+    pool: &database::Pool,
+    job_id: database::types::JobId,
+) -> Result<JobLookupOutcome, database::Error> {
+    let exists = pool
+        .read(async move |connection| {
+            database::queries::ci_runs::job_exists(connection, job_id).await
+        })
+        .await?;
+    Ok(if exists { JobLookupOutcome::Exists } else { JobLookupOutcome::NotFound })
 }
 
 pub async fn read_log_chunks(
