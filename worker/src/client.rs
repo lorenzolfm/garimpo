@@ -1,15 +1,6 @@
 use std::fmt::Write as _;
 
-#[expect(
-    clippy::allow_attributes,
-    clippy::allow_attributes_without_reason,
-    clippy::pedantic,
-    dead_code,
-    reason = "generated protobuf and tonic client code"
-)]
-pub mod proto {
-    tonic::include_proto!("garimpo.v1");
-}
+pub use crate::proto;
 
 const LOG_TAIL_MAX_BYTES: usize = 16 * 1024;
 
@@ -149,10 +140,7 @@ pub fn load_credentials(path: &std::path::Path) -> Result<Credentials, WorkerErr
     Ok(creds)
 }
 
-fn with_bearer<T>(
-    message: T,
-    credential: &str,
-) -> Result<tonic::Request<T>, WorkerError> {
+fn with_bearer<T>(message: T, credential: &str) -> Result<tonic::Request<T>, WorkerError> {
     let mut request = tonic::Request::new(message);
     let header_value = format!("Bearer {credential}")
         .parse::<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>()
@@ -263,11 +251,8 @@ async fn execute_run(claimed: &proto::ClaimedRun) -> (bool, i32, String) {
     }
 
     let (program, args) = job_command(&run.job_type);
-    let exec_out = tokio::process::Command::new(program)
-        .args(args)
-        .current_dir(&workdir)
-        .output()
-        .await;
+    let exec_out =
+        tokio::process::Command::new(program).args(args).current_dir(&workdir).output().await;
 
     let (succeeded, exit_code) = match exec_out {
         Ok(output) => {
@@ -292,7 +277,7 @@ async fn send_heartbeat(
     credential: &str,
 ) -> Result<(), WorkerError> {
     let req = with_bearer(
-        proto::HeartbeatRequest {
+        proto::MachineHeartbeatRequest {
             os: host.os().to_owned(),
             arch: host.arch().to_owned(),
             nix_system: host.nix_system().as_str().to_owned(),

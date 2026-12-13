@@ -482,6 +482,7 @@
                       ./frontend/package-lock.json
                       ./prototypes
                       ./scripts
+                      ./site
                     ]
                   );
                 };
@@ -913,6 +914,10 @@
             inherit pkgs postgres sandboxTestPostgres;
           };
 
+          moduleChecks = import ./nix/modules/checks.nix {
+            inherit self nixpkgs pkgs;
+          };
+
           dev = import ./nix/dev {
             inherit
               pkgs
@@ -960,7 +965,8 @@
               inherit selectExpressionsAreOneValue testOnlyQueries vulnixWhitelist;
               test = tested;
               testPostgres = testPostgresCheck;
-            };
+            }
+            // moduleChecks;
 
           formatter = pkgs.writeShellApplication {
             name = "garimpo-fmt";
@@ -1008,5 +1014,15 @@
       checks = nixpkgs.lib.mapAttrs (_: built: built.checks) bySystem;
 
       formatter = nixpkgs.lib.mapAttrs (_: built: built.formatter) bySystem;
+
+      nixosModules = {
+        garimpo-worker = import ./nix/modules/nixos-worker.nix { inherit self; };
+        default = self.nixosModules.garimpo-worker;
+      };
+
+      darwinModules = {
+        garimpo-worker = import ./nix/modules/darwin-worker.nix { inherit self; };
+        default = self.darwinModules.garimpo-worker;
+      };
     };
 }

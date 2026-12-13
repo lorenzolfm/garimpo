@@ -40,6 +40,7 @@ let
       "fuzz/corpus"
       "prototypes"
       "scripts"
+      "site"
     ];
   };
   patterns =

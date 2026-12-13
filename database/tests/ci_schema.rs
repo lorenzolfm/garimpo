@@ -1,0 +1,450 @@
+#![expect(clippy::disallowed_types, reason = "schema tests inspect Postgres constraints directly")]
+
+async fn setup()
+-> Result<(database::testing::TestDatabase, tokio_postgres::Client), tokio_postgres::Error> {
+    let test_database = database::testing::test_database().await;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    client.batch_execute(FIXTURES).await?;
+    Ok((test_database, client))
+}
+
+const FIXTURES: &str = "
+    INSERT INTO pairing_tokens (token_sha256, labels, created_at, expires_at, consumed_at)
+    VALUES
+      (
+        decode(repeat('11', 32), 'hex'),
+        ARRAY['homelab-2', 'nix'],
+        '2026-12-12 12:00:00+00',
+        '2026-12-12 13:00:00+00',
+        '2026-12-12 12:05:00+00'
+      ),
+      (
+        decode(repeat('22', 32), 'hex'),
+        ARRAY[]::text[],
+        '2026-12-12 12:00:00+00',
+        '2026-12-12 13:00:00+00',
+        NULL
+      );
+    INSERT INTO workers (
+      name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores, memory_mib,
+      disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman, cap_docker, cap_attic, labels,
+      max_concurrency, paused, accepting_work, created_at, last_heartbeat_at, revoked_at
+    )
+    SELECT
+      'homelab-2', id, decode(repeat('33', 32), 'hex'), 'online', 'linux', 'x86_64', 8, 16384,
+      102400, TRUE, TRUE, TRUE, FALSE, TRUE, ARRAY['homelab-2', 'nix'], 4, FALSE, TRUE,
+      '2026-12-12 12:05:00+00', '2026-12-12 12:05:00+00', NULL
+    FROM pairing_tokens WHERE consumed_at IS NOT NULL;
+    INSERT INTO projects (
+      slug, github_owner, github_repo, github_repo_id, installation_id, visibility,
+      trusted_authors_only, trusted_authors, allow_forks, default_labels, config_override_toml,
+      enabled, created_at, updated_at
+    ) VALUES (
+      'ci', 'lorenzolfm', 'ci', 1001, 2002, 'private', TRUE, ARRAY['lorenzolfm'], FALSE,
+      ARRAY['nix'], NULL, TRUE, '2026-12-12 12:00:00+00', '2026-12-12 12:00:00+00'
+    );
+    INSERT INTO project_secrets (
+      project_id, name, branch_pattern, ciphertext, created_at, updated_at
+    )
+    SELECT
+      id, 'ATTIC_TOKEN', 'refs/heads/main', decode(rpad('0001', 66, '0'), 'hex'),
+      '2026-12-12 12:00:00+00', '2026-12-12 12:00:00+00'
+    FROM projects;
+    INSERT INTO runs (
+      project_id, trigger_event, ref_name, head_sha, base_sha, pr_number, actor, state,
+      cancel_reason, version, created_at, started_at, finished_at, updated_at
+    )
+    SELECT
+      id, 'push', 'refs/heads/main', repeat('a', 40), NULL, NULL, 'lorenzolfm', 'pending',
+      NULL, 1, '2026-12-12 12:05:00+00', NULL, NULL, '2026-12-12 12:05:00+00'
+    FROM projects;
+    INSERT INTO jobs (
+      run_id, name, kind, depends_on, required_arch, required_labels, spec_json, state,
+      attempt, max_attempts, worker_id, lease_id, lease_expires_at, github_check_run_id,
+      summary_markdown, exit_code, created_at, started_at, finished_at, updated_at
+    )
+    SELECT
+      id, 'nix-eval', 'nix_eval', ARRAY[]::text[], 'x86_64', ARRAY['nix'], '{}'::jsonb,
+      'queued', 0, 3, NULL, 0, NULL, NULL, NULL, NULL, '2026-12-12 12:05:00+00', NULL, NULL,
+      '2026-12-12 12:05:00+00'
+    FROM runs;
+    INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at)
+    SELECT id, 0, 'stdout', convert_to('hello', 'UTF8'), 0, '2026-12-12 12:05:01+00'
+    FROM jobs";
+
+const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
+    (
+        "pairing token expiring at creation",
+        "INSERT INTO pairing_tokens (token_sha256, labels, created_at, expires_at, consumed_at)
+         VALUES (decode(repeat('44', 32), 'hex'), ARRAY[]::text[], '2026-12-12 12:00:00+00',
+           '2026-12-12 12:00:00+00', NULL)",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "pairing token living longer than 24 hours",
+        "INSERT INTO pairing_tokens (token_sha256, labels, created_at, expires_at, consumed_at)
+         VALUES (decode(repeat('44', 32), 'hex'), ARRAY[]::text[], '2026-12-12 12:00:00+00',
+           '2026-12-13 12:00:01+00', NULL)",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "pairing token consumed after expiry",
+        "UPDATE pairing_tokens SET consumed_at = expires_at WHERE consumed_at IS NULL",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "pairing token with duplicate labels",
+        "INSERT INTO pairing_tokens (token_sha256, labels, created_at, expires_at, consumed_at)
+         VALUES (decode(repeat('44', 32), 'hex'), ARRAY['nix', 'nix'], '2026-12-12 12:00:00+00',
+           '2026-12-12 13:00:00+00', NULL)",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "pairing token labels mutated after creation",
+        "UPDATE pairing_tokens SET labels = ARRAY['other'] WHERE consumed_at IS NULL",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "consumed pairing token mutated",
+        "UPDATE pairing_tokens SET consumed_at = NULL WHERE consumed_at IS NOT NULL",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "worker paired from unconsumed pairing token",
+        "INSERT INTO workers (
+           name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores, memory_mib,
+           disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman, cap_docker, cap_attic, labels,
+           max_concurrency, paused, accepting_work, created_at, last_heartbeat_at, revoked_at
+         )
+         SELECT
+           'second-worker', id, decode(repeat('55', 32), 'hex'), 'online', 'linux', 'x86_64', 4,
+           8192, 1024, TRUE, FALSE, FALSE, FALSE, FALSE, ARRAY[]::text[], 2, FALSE, TRUE,
+           '2026-12-12 12:05:00+00', '2026-12-12 12:05:00+00', NULL
+         FROM pairing_tokens WHERE consumed_at IS NULL",
+        tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
+    ),
+    (
+        "second worker reusing already consumed pairing token",
+        "INSERT INTO workers (
+           name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores, memory_mib,
+           disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman, cap_docker, cap_attic, labels,
+           max_concurrency, paused, accepting_work, created_at, last_heartbeat_at, revoked_at
+         )
+         SELECT
+           'second-worker', id, decode(repeat('55', 32), 'hex'), 'online', 'linux', 'x86_64', 4,
+           8192, 1024, TRUE, FALSE, FALSE, FALSE, FALSE, ARRAY[]::text[], 2, FALSE, TRUE,
+           '2026-12-12 12:05:00+00', '2026-12-12 12:05:00+00', NULL
+         FROM pairing_tokens WHERE consumed_at IS NOT NULL",
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+    ),
+    (
+        "duplicate active worker name",
+        "UPDATE pairing_tokens SET consumed_at = '2026-12-12 12:06:00+00' WHERE consumed_at IS NULL;
+         INSERT INTO workers (
+           name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores, memory_mib,
+           disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman, cap_docker, cap_attic, labels,
+           max_concurrency, paused, accepting_work, created_at, last_heartbeat_at, revoked_at
+         )
+         SELECT
+           'homelab-2', max(id), decode(repeat('55', 32), 'hex'), 'online', 'linux', 'x86_64', 4,
+           8192, 1024, TRUE, FALSE, FALSE, FALSE, FALSE, ARRAY[]::text[], 2, FALSE, TRUE,
+           '2026-12-12 12:06:00+00', '2026-12-12 12:06:00+00', NULL
+         FROM pairing_tokens",
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+    ),
+    (
+        "worker with unsupported darwin i686 target on insert",
+        "UPDATE pairing_tokens SET consumed_at = '2026-12-12 12:06:00+00' WHERE consumed_at IS NULL;
+         INSERT INTO workers (
+           name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores, memory_mib,
+           disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman, cap_docker, cap_attic, labels,
+           max_concurrency, paused, accepting_work, created_at, last_heartbeat_at, revoked_at
+         )
+         SELECT
+           'bad-darwin', max(id), decode(repeat('56', 32), 'hex'), 'online', 'darwin', 'i686', 4,
+           8192, 1024, TRUE, FALSE, FALSE, FALSE, FALSE, ARRAY[]::text[], 2, FALSE, TRUE,
+           '2026-12-12 12:06:00+00', '2026-12-12 12:06:00+00', NULL
+         FROM pairing_tokens",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "worker os and arch mutated after pairing",
+        "UPDATE workers SET os = 'darwin', arch = 'aarch64'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "worker last_heartbeat_at moved backwards",
+        "UPDATE workers SET last_heartbeat_at = created_at - INTERVAL '1 second'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "worker with nix_eval_jobs without nix",
+        "UPDATE workers SET cap_nix = FALSE, cap_nix_eval_jobs = TRUE",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "offline worker still accepting work",
+        "UPDATE workers SET status = 'offline', accepting_work = TRUE",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "draining worker still accepting work",
+        "UPDATE workers SET status = 'draining', accepting_work = TRUE",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "revoked worker keeping bearer token",
+        "UPDATE workers SET status = 'revoked', accepting_work = FALSE,
+           revoked_at = last_heartbeat_at",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "revoked worker mutated back to online",
+        "UPDATE workers SET status = 'revoked', token_sha256 = NULL, accepting_work = FALSE,
+           revoked_at = last_heartbeat_at;
+         UPDATE workers SET status = 'online', token_sha256 = decode(repeat('99', 32), 'hex'),
+           revoked_at = NULL",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "project trusted_authors_only without trusted_authors",
+        "UPDATE projects SET trusted_authors_only = TRUE, trusted_authors = ARRAY[]::text[]",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "project allow_forks without trusted_authors_only",
+        "UPDATE projects SET trusted_authors_only = FALSE, trusted_authors = ARRAY[]::text[],
+           allow_forks = TRUE",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "project secret scoped to pull request ref",
+        "UPDATE project_secrets SET branch_pattern = 'refs/pull/42/head'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "project secret with plaintext bytes instead of sealed_sensitive",
+        "UPDATE project_secrets
+            SET ciphertext = convert_to('super-secret-plaintext-token', 'UTF8')",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "project secret sealed with wrong cipher class",
+        "UPDATE project_secrets SET ciphertext = decode(rpad('0002', 66, '0'), 'hex')",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "pull request run missing pr_number",
+        "INSERT INTO runs (
+           project_id, trigger_event, ref_name, head_sha, base_sha, pr_number, actor, state,
+           cancel_reason, version, created_at, started_at, finished_at, updated_at
+         )
+         SELECT id, 'pull_request', 'refs/pull/1/head', repeat('b', 40), repeat('c', 40), NULL,
+           'lorenzolfm', 'pending', NULL, 1, '2026-12-12 12:05:00+00', NULL, NULL,
+           '2026-12-12 12:05:00+00'
+         FROM projects",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "run skipping directly from pending to succeeded",
+        "UPDATE runs SET state = 'succeeded', started_at = created_at, finished_at = created_at",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "succeeded run transitioning back to running",
+        "UPDATE runs SET state = 'running', started_at = created_at, version = 2;
+         UPDATE runs SET state = 'succeeded', finished_at = created_at, version = 3;
+         UPDATE runs SET state = 'running', finished_at = NULL, version = 4",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "succeeded run mutated in place",
+        "UPDATE runs SET state = 'running', started_at = created_at, version = 2;
+         UPDATE runs SET state = 'succeeded', finished_at = created_at, version = 3;
+         UPDATE runs SET version = 4, updated_at = created_at + INTERVAL '1 second'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "cancelled run cancel_reason rewritten in place",
+        "UPDATE runs SET state = 'cancelled', cancel_reason = 'user_requested',
+           finished_at = created_at, version = 2;
+         UPDATE runs SET cancel_reason = 'timeout', version = 3",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "job depending on itself on insert",
+        "INSERT INTO jobs (
+           run_id, name, kind, depends_on, required_arch, required_labels, spec_json, state,
+           attempt, max_attempts, worker_id, lease_id, lease_expires_at, github_check_run_id,
+           summary_markdown, exit_code, created_at, started_at, finished_at, updated_at
+         )
+         SELECT
+           id, 'self-dep', 'step', ARRAY['self-dep'], 'x86_64', ARRAY[]::text[], '{}'::jsonb,
+           'queued', 0, 1, NULL, 0, NULL, NULL, NULL, NULL, '2026-12-12 12:05:00+00', NULL, NULL,
+           '2026-12-12 12:05:00+00'
+         FROM runs",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "job spec mutated after creation",
+        "UPDATE jobs SET spec_json = '{\"tampered\":true}'::jsonb",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "running job started_at rewritten on lease renewal",
+        "UPDATE jobs SET state = 'leased', attempt = 1, worker_id = (SELECT id FROM workers),
+           lease_id = 1, lease_expires_at = created_at + INTERVAL '1 minute';
+         UPDATE jobs SET state = 'running', started_at = created_at + INTERVAL '1 second',
+           updated_at = created_at + INTERVAL '1 second';
+         UPDATE jobs SET started_at = created_at + INTERVAL '2 seconds',
+           updated_at = created_at + INTERVAL '2 seconds'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "job skipping directly from queued to running",
+        "UPDATE jobs SET state = 'running', attempt = 1, worker_id = (SELECT id FROM workers),
+           lease_id = 1, lease_expires_at = created_at + INTERVAL '1 minute',
+           started_at = created_at",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "job leasing without incrementing lease_id by 1",
+        "UPDATE jobs SET state = 'leased', attempt = 1, worker_id = (SELECT id FROM workers),
+           lease_id = 2, lease_expires_at = created_at + INTERVAL '1 minute'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "job succeeding directly from leased without running",
+        "UPDATE jobs SET state = 'leased', attempt = 1, worker_id = (SELECT id FROM workers),
+           lease_id = 1, lease_expires_at = created_at + INTERVAL '1 minute';
+         UPDATE jobs SET state = 'succeeded', lease_expires_at = NULL, started_at = created_at,
+           finished_at = created_at, exit_code = 0",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "failed job with exit_code zero",
+        "UPDATE jobs SET state = 'leased', attempt = 1, worker_id = (SELECT id FROM workers),
+           lease_id = 1, lease_expires_at = created_at + INTERVAL '1 minute';
+         UPDATE jobs SET state = 'failed', lease_expires_at = NULL, finished_at = created_at,
+           exit_code = 0",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "succeeded job reset back to queued",
+        "UPDATE jobs SET state = 'leased', attempt = 1, worker_id = (SELECT id FROM workers),
+           lease_id = 1, lease_expires_at = created_at + INTERVAL '1 minute';
+         UPDATE jobs SET state = 'running', started_at = created_at;
+         UPDATE jobs SET state = 'succeeded', lease_expires_at = NULL, finished_at = created_at,
+           exit_code = 0;
+         UPDATE jobs SET state = 'queued', worker_id = NULL, started_at = NULL, finished_at = NULL,
+           exit_code = NULL",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "job log chunk with non-contiguous seq",
+        "INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at)
+         SELECT id, 2, 'stdout', convert_to('world', 'UTF8'), 5, '2026-12-12 12:05:02+00'
+         FROM jobs",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "job log chunk with wrong byte_offset",
+        "INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at)
+         SELECT id, 1, 'stdout', convert_to('world', 'UTF8'), 4, '2026-12-12 12:05:02+00'
+         FROM jobs",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "job log chunk update rejected by append-only trigger",
+        "UPDATE job_log_chunks SET data = convert_to('tampered', 'UTF8')",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "job log chunk delete rejected by append-only trigger",
+        "DELETE FROM job_log_chunks",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+];
+
+#[tokio::test]
+async fn postgres_constraints_and_triggers_refuse_every_illegal_ci_state() {
+    let (_test_database, client) = setup().await.unwrap();
+    for &(name, statement, ref expected_state) in REFUSALS {
+        client.batch_execute("BEGIN").await.unwrap();
+        let outcome = client.batch_execute(statement).await;
+        client.batch_execute("ROLLBACK").await.unwrap();
+        let error = outcome.expect_err(&format!("{name}: expected Postgres refusal"));
+        assert_eq!(error.code(), Some(expected_state), "{name}: got {error}");
+    }
+}
+
+#[tokio::test]
+async fn revoked_worker_name_can_be_reused_by_a_new_paired_worker() {
+    let (_test_database, client) = setup().await.unwrap();
+    client
+        .batch_execute(
+            "UPDATE workers
+                SET status = 'revoked', token_sha256 = NULL, accepting_work = FALSE,
+                    revoked_at = last_heartbeat_at;
+             UPDATE pairing_tokens
+                SET consumed_at = '2026-12-12 12:06:00+00'
+              WHERE consumed_at IS NULL;
+             INSERT INTO workers (
+               name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores, memory_mib,
+               disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman, cap_docker, cap_attic,
+               labels, max_concurrency, paused, accepting_work, created_at, last_heartbeat_at,
+               revoked_at
+             )
+             SELECT
+               'homelab-2', max(id), decode(repeat('66', 32), 'hex'), 'online', 'linux', 'x86_64',
+               8, 16384, 102400, TRUE, TRUE, FALSE, FALSE, TRUE, ARRAY['homelab-2'], 4, FALSE,
+               TRUE, '2026-12-12 12:06:00+00', '2026-12-12 12:06:00+00', NULL
+             FROM pairing_tokens",
+        )
+        .await
+        .unwrap();
+    let count: i64 = client
+        .query_one("SELECT count(*) FROM workers WHERE name = 'homelab-2'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 2);
+}
+
+#[tokio::test]
+async fn job_log_chunk_insert_emits_watch_notify_only_on_commit() {
+    let (test_database, client) = setup().await.unwrap();
+    let (sessions, _close) = database_runtime::Sessions::new(test_database.database_url());
+    let mut listener = sessions.listen(database::listen::Channel::Watch).await.unwrap();
+
+    let job_id: i64 = client.query_one("SELECT id FROM jobs", &[]).await.unwrap().get(0);
+
+    client
+        .batch_execute(
+            "BEGIN;
+             INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at)
+             SELECT id, 1, 'stderr', convert_to('rolled back', 'UTF8'), 5, '2026-12-12 12:05:02+00'
+             FROM jobs;
+             ROLLBACK;",
+        )
+        .await
+        .unwrap();
+
+    client
+        .batch_execute(
+            "INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at)
+             SELECT id, 1, 'stdout', convert_to('committed', 'UTF8'), 5, '2026-12-12 12:05:03+00'
+             FROM jobs",
+        )
+        .await
+        .unwrap();
+
+    let payload = tokio::time::timeout(std::time::Duration::from_secs(5), listener.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(payload, format!("job-logs {job_id}"));
+    assert!(listener.try_next().is_none());
+}

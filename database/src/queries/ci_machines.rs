@@ -101,8 +101,8 @@ pub async fn list(
     connection: &mut crate::ReadConnection<'_>,
     limit: u16,
 ) -> Result<Vec<Machine>, crate::Error> {
-    let limit = std::num::NonZeroU16::new(limit.min(LIST_LIMIT_MAX))
-        .unwrap_or(std::num::NonZeroU16::MIN);
+    let limit =
+        std::num::NonZeroU16::new(limit.min(LIST_LIMIT_MAX)).unwrap_or(std::num::NonZeroU16::MIN);
     crate::schema::ci_machines::table
         .order_by((
             crate::schema::ci_machines::last_heartbeat_at.desc(),

@@ -69,7 +69,8 @@ in
       ':(exclude)fuzz/corpus' \
       ':(exclude)frontend/package-lock.json' \
       ':(exclude)prototypes' \
-      ':(exclude)scripts'
+      ':(exclude)scripts' \
+      ':(exclude)site'
     line-width "''${tracked_files[@]}"
   '';
 }

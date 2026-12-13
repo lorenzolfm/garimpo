@@ -1,0 +1,1079 @@
+{
+  self,
+  nixpkgs,
+  pkgs,
+}:
+let
+  inherit (pkgs) lib;
+
+  fakeWorker = pkgs.writeShellApplication {
+    name = "garimpo-worker";
+    runtimeInputs = [ pkgs.coreutils ];
+    text = ''
+      printf 'ARGV:'
+      for arg in "$@"; do
+        printf ' [%s]' "$arg"
+      done
+      printf '\n'
+      env | LC_ALL=C sort | grep '^GARIMPO_WORKER_' || true
+    '';
+  };
+
+  failedAssertions =
+    eval: map (item: item.message) (builtins.filter (item: !item.assertion) eval.config.assertions);
+
+  assertAllPassed =
+    label: eval:
+    let
+      failures = failedAssertions eval;
+    in
+    assert lib.assertMsg (failures == [ ]) (
+      "${label}: unexpected assertion failures: ${lib.concatStringsSep "; " failures}"
+    );
+    eval;
+
+  assertSomeFailed =
+    label: eval:
+    let
+      failures = failedAssertions eval;
+    in
+    assert lib.assertMsg (failures != [ ]) "${label}: expected an assertion failure, got none";
+    true;
+
+  # Lightweight nix-darwin stub so darwinModules.garimpo-worker is evaluated and
+  # plist-validated on every system, including x86_64-linux CI.
+  darwinStubModule =
+    { lib, ... }:
+    {
+      options = {
+        assertions = lib.mkOption {
+          type = lib.types.listOf lib.types.unspecified;
+          default = [ ];
+        };
+        networking.hostName = lib.mkOption {
+          type = lib.types.str;
+          default = "macbook-test";
+        };
+        nix.package = lib.mkOption {
+          type = lib.types.package;
+          default = pkgs.nix;
+        };
+        system.activationScripts.postActivation.text = lib.mkOption {
+          type = lib.types.lines;
+          default = "";
+        };
+        launchd.user.agents = lib.mkOption {
+          type = lib.types.attrsOf (
+            lib.types.submodule {
+              options.serviceConfig = lib.mkOption {
+                type = lib.types.attrsOf lib.types.anything;
+                default = { };
+              };
+            }
+          );
+          default = { };
+        };
+        launchd.daemons = lib.mkOption {
+          type = lib.types.attrsOf (
+            lib.types.submodule {
+              options.serviceConfig = lib.mkOption {
+                type = lib.types.attrsOf lib.types.anything;
+                default = { };
+              };
+            }
+          );
+          default = { };
+        };
+      };
+    };
+
+  evalDarwin =
+    module:
+    lib.evalModules {
+      specialArgs = { inherit pkgs; };
+      modules = [
+        darwinStubModule
+        self.darwinModules.garimpo-worker
+        module
+      ];
+    };
+
+  darwinDefaultPkgEval = assertAllPassed "darwin-default-pkg" (evalDarwin {
+    services.garimpo-worker = {
+      enable = true;
+      serverUrl = "https://garimpo.tail174781.ts.net";
+    };
+  });
+
+  darwinAgentEval = assertAllPassed "darwin-agent" (evalDarwin {
+    services.garimpo-worker = {
+      enable = true;
+      package = fakeWorker;
+      serverUrl = "https://garimpo.tail174781.ts.net";
+      labels = [
+        "nix"
+        "aarch64-darwin"
+      ];
+      tokenFile = "/etc/garimpo-worker/token";
+      availabilityGate.enable = true;
+    };
+  });
+
+  darwinDaemonEval = assertAllPassed "darwin-daemon" (evalDarwin {
+    services.garimpo-worker = {
+      enable = true;
+      package = fakeWorker;
+      mode = "daemon";
+      user = "_garimpo-worker";
+      group = "_garimpo-worker";
+      serverUrl = "https://garimpo.tail174781.ts.net";
+      name = "mac-mini-1";
+      stateDir = "/var/lib/garimpo-worker";
+      logFile = "/var/log/garimpo-worker.out.log";
+      errorLogFile = "/var/log/garimpo-worker.err.log";
+      tokenFile = "/etc/garimpo-worker/token";
+      extraPackages = [ pkgs.jq ];
+    };
+  });
+
+  darwinNegativeChecks = [
+    (assertSomeFailed "darwin-missing-server-url" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+      };
+    }))
+    (assertSomeFailed "darwin-daemon-no-user" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        mode = "daemon";
+        serverUrl = "https://garimpo.tail174781.ts.net";
+      };
+    }))
+    (assertSomeFailed "darwin-daemon-root-user" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        mode = "daemon";
+        user = "root";
+        serverUrl = "https://garimpo.tail174781.ts.net";
+      };
+    }))
+    (assertSomeFailed "darwin-daemon-uid-zero-user" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        mode = "daemon";
+        user = "0";
+        serverUrl = "https://garimpo.tail174781.ts.net";
+      };
+    }))
+    (assertSomeFailed "darwin-daemon-wheel-group" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        mode = "daemon";
+        user = "_garimpo-worker";
+        group = "wheel";
+        serverUrl = "https://garimpo.tail174781.ts.net";
+      };
+    }))
+    (assertSomeFailed "darwin-agent-with-user" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        mode = "agent";
+        user = "lorenzo";
+        serverUrl = "https://garimpo.tail174781.ts.net";
+      };
+    }))
+    (assertSomeFailed "darwin-store-token" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.tail174781.ts.net";
+        tokenFile = "${builtins.storeDir}/secret";
+      };
+    }))
+    (assertSomeFailed "darwin-double-slash-store-token" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.tail174781.ts.net";
+        tokenFile = "/${builtins.storeDir}/secret";
+      };
+    }))
+    (assertSomeFailed "darwin-traversal-store-token" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.tail174781.ts.net";
+        tokenFile = "/etc/..${builtins.storeDir}/secret";
+      };
+    }))
+    (assertSomeFailed "darwin-tilde-statedir" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.tail174781.ts.net";
+        stateDir = "~/garimpo-worker";
+      };
+    }))
+    (assertSomeFailed "darwin-root-statedir" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.tail174781.ts.net";
+        stateDir = "/";
+      };
+    }))
+    (assertSomeFailed "darwin-clobber-path" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.tail174781.ts.net";
+        environment.PATH = "/custom/bin";
+      };
+    }))
+    (assertSomeFailed "darwin-clobber-nix-config" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.tail174781.ts.net";
+        environment.NIX_CONFIG = "cores = 16";
+      };
+    }))
+  ];
+
+  darwinAgentCfg = darwinAgentEval.config;
+  darwinAgentSvc = darwinAgentCfg.launchd.user.agents.garimpo-worker.serviceConfig;
+  darwinDaemonCfg = darwinDaemonEval.config;
+  darwinDaemonSvc = darwinDaemonCfg.launchd.daemons.garimpo-worker.serviceConfig;
+
+  darwinDefaultPkgName = darwinDefaultPkgEval.config.services.garimpo-worker.package.pname;
+
+  darwinStaticAssertions =
+    assert lib.assertMsg (
+      darwinDefaultPkgName == "garimpo-worker"
+    ) "darwin default package must be garimpo-worker";
+    assert lib.assertMsg (
+      darwinAgentCfg.launchd.daemons == { }
+    ) "agent mode must not define launchd.daemons";
+    assert lib.assertMsg (
+      darwinAgentSvc.Label == "org.garimpo.worker"
+    ) "launchd Label must be org.garimpo.worker";
+    assert lib.assertMsg (
+      darwinAgentSvc.ProcessType == "Background"
+    ) "launchd ProcessType must default to Background";
+    assert lib.assertMsg (darwinAgentSvc.Nice == 19) "launchd Nice must default to 19";
+    assert lib.assertMsg (darwinAgentSvc.LowPriorityIO == true) "LowPriorityIO must be true";
+    assert lib.assertMsg (
+      darwinAgentSvc.LowPriorityBackgroundIO == true
+    ) "LowPriorityBackgroundIO must be true";
+    assert lib.assertMsg (
+      darwinAgentSvc.KeepAlive == { SuccessfulExit = false; }
+    ) "gated agent KeepAlive must only restart on non-zero exit";
+    assert lib.assertMsg (
+      darwinAgentSvc.StartInterval == 300
+    ) "gated agent StartInterval must default to 300";
+    assert lib.assertMsg (
+      darwinAgentSvc.SoftResourceLimits.NumberOfFiles == 65536
+    ) "NumberOfFiles must be raised to 65536";
+    assert lib.assertMsg (
+      lib.hasInfix "cores = 4" darwinAgentSvc.EnvironmentVariables.NIX_CONFIG
+      && lib.hasInfix "max-jobs = 1" darwinAgentSvc.EnvironmentVariables.NIX_CONFIG
+    ) "NIX_CONFIG must bound nix-daemon cores and max-jobs";
+    assert lib.assertMsg (
+      darwinDaemonCfg.launchd.user.agents == { }
+    ) "daemon mode must not define launchd.user.agents";
+    assert lib.assertMsg (
+      darwinDaemonSvc.UserName == "_garimpo-worker"
+    ) "daemon UserName must match configured user";
+    assert lib.assertMsg (
+      !(darwinDaemonSvc ? WorkingDirectory)
+    ) "launchd plist must not set WorkingDirectory before stateDir creation";
+    assert lib.assertMsg
+      (lib.hasInfix (builtins.unsafeDiscardStringContext "${lib.getBin pkgs.jq}/bin") (
+        builtins.unsafeDiscardStringContext darwinDaemonSvc.EnvironmentVariables.PATH
+      ))
+      "darwin service PATH must resolve multi-output package bin outputs";
+    assert lib.assertMsg (
+      let
+        act = darwinDaemonCfg.system.activationScripts.postActivation.text;
+        hasDir = lib.hasInfix "/var/lib/garimpo-worker" act;
+        hasOwner = lib.hasInfix "_garimpo-worker:_garimpo-worker" act;
+      in
+      hasDir && hasOwner
+    ) "daemon mode must provision and chown stateDir during postActivation";
+    assert lib.assertMsg (
+      darwinDaemonCfg.services.garimpo-worker.availabilityGate.inhibitFile
+      == "/var/run/garimpo-worker/inhibit"
+    ) "daemon mode inhibitFile must default outside world-writable /tmp";
+    assert lib.assertMsg (darwinDaemonSvc.KeepAlive == true) "daemon must set KeepAlive = true";
+    assert lib.assertMsg (
+      !(darwinDaemonSvc ? StartInterval)
+    ) "ungated daemon must not set StartInterval";
+    assert lib.assertMsg (lib.all lib.id darwinNegativeChecks) "negative Darwin checks must fail";
+    true;
+
+  agentPlist = pkgs.writeText "org.garimpo.worker.agent.plist" (
+    lib.generators.toPlist { escape = true; } darwinAgentSvc
+  );
+  daemonPlist = pkgs.writeText "org.garimpo.worker.daemon.plist" (
+    lib.generators.toPlist { escape = true; } darwinDaemonSvc
+  );
+
+  mockPmset = pkgs.writeShellScript "mock-pmset" ''
+    if [ -e "$GARIMPO_TEST_DIR/pmset.fail" ]; then
+      exit 1
+    fi
+    cat "$GARIMPO_TEST_DIR/pmset.out"
+  '';
+
+  mockIoreg = pkgs.writeShellScript "mock-ioreg" ''
+    if [ -e "$GARIMPO_TEST_DIR/ioreg.fail" ]; then
+      exit 1
+    fi
+    cat "$GARIMPO_TEST_DIR/ioreg.out"
+  '';
+
+  mockDarwinCustomGate = pkgs.writeShellScript "mock-darwin-custom" ''
+    exit "$(cat "$GARIMPO_TEST_DIR/custom.rc")"
+  '';
+
+  darwinGateHarnessEval = assertAllPassed "darwin-gate-behavior" (evalDarwin {
+    services.garimpo-worker = {
+      enable = true;
+      package = fakeWorker;
+      serverUrl = "https://garimpo.tail174781.ts.net";
+      availabilityGate = {
+        enable = true;
+        inhibitFile = null;
+        pmsetPath = toString mockPmset;
+        ioregPath = toString mockIoreg;
+        command = mockDarwinCustomGate;
+        minIdleSeconds = 600;
+        maxRootDiskPercent = null;
+      };
+    };
+  });
+
+  darwinGateLauncher = builtins.head (
+    darwinGateHarnessEval.config.launchd.user.agents.garimpo-worker.serviceConfig.ProgramArguments
+  );
+
+  darwinModuleCheck =
+    assert darwinStaticAssertions;
+    pkgs.runCommand "garimpo-darwin-module-check"
+      {
+        nativeBuildInputs = [
+          pkgs.gnugrep
+          pkgs.libxml2
+        ];
+      }
+      ''
+        # 1. Validate generated launchd plists are well-formed XML with required keys.
+        xmllint --noout ${agentPlist}
+        xmllint --noout ${daemonPlist}
+        grep -qF '<string>org.garimpo.worker</string>' ${agentPlist}
+        grep -qF '<string>Background</string>' ${agentPlist}
+        grep -qF '<key>StartInterval</key>' ${agentPlist}
+        grep -qF '<key>UserName</key>' ${daemonPlist}
+        grep -qF '<string>_garimpo-worker</string>' ${daemonPlist}
+
+        # 2. Verify Darwin launcher & availability gate behavior.
+        test_dir="$TMPDIR/darwin-gate"
+        fake_home="$TMPDIR/home"
+        mkdir -p "$test_dir" "$fake_home"
+        printf '0\n' > "$test_dir/custom.rc"
+
+        # Battery power: launcher exits 0 cleanly without starting worker,
+        # even if another line mentions "AC Power".
+        printf "Now drawing from 'Battery Power'\nAC Power adapter: none\n" > "$test_dir/pmset.out"
+        printf '    "HIDIdleTime" = 900000000000\n' > "$test_dir/ioreg.out"
+        result="$(GARIMPO_TEST_DIR="$test_dir" HOME="$fake_home" ${darwinGateLauncher})"
+        if [ -n "$result" ]; then
+          echo "expected battery veto to skip worker launch, got: $result" >&2
+          exit 1
+        fi
+
+        # AC power with corrupted HIDIdleTime fails closed (never coerces to 0).
+        printf "Now drawing from 'AC Power'\n" > "$test_dir/pmset.out"
+        printf '    "HIDIdleTime" = garbage\n' > "$test_dir/ioreg.out"
+        result="$(GARIMPO_TEST_DIR="$test_dir" HOME="$fake_home" ${darwinGateLauncher})"
+        if [ -n "$result" ]; then
+          echo "expected corrupted HIDIdleTime to fail closed, got: $result" >&2
+          exit 1
+        fi
+
+        # AC power but active user (120s idle < 600s): skips worker cleanly.
+        printf "Now drawing from 'AC Power'\n" > "$test_dir/pmset.out"
+        printf '    "HIDIdleTime" = 120000000000\n' > "$test_dir/ioreg.out"
+        result="$(GARIMPO_TEST_DIR="$test_dir" HOME="$fake_home" ${darwinGateLauncher})"
+        if [ -n "$result" ]; then
+          echo "expected active-user veto to skip worker launch, got: $result" >&2
+          exit 1
+        fi
+
+        # pmset failure fails closed.
+        printf '    "HIDIdleTime" = 900000000000\n' > "$test_dir/ioreg.out"
+        touch "$test_dir/pmset.fail"
+        result="$(GARIMPO_TEST_DIR="$test_dir" HOME="$fake_home" ${darwinGateLauncher})"
+        if [ -n "$result" ]; then
+          echo "expected pmset failure to fail closed, got: $result" >&2
+          exit 1
+        fi
+        rm -f "$test_dir/pmset.fail"
+
+        # Custom hook veto propagates.
+        printf '1\n' > "$test_dir/custom.rc"
+        result="$(GARIMPO_TEST_DIR="$test_dir" HOME="$fake_home" ${darwinGateLauncher})"
+        if [ -n "$result" ]; then
+          echo "expected custom gate hook veto to skip worker launch, got: $result" >&2
+          exit 1
+        fi
+        printf '0\n' > "$test_dir/custom.rc"
+
+        # AC power + realistic multi-line ioreg output (IOHIDParameters dict
+        # preceding top-level HIDIdleTime >= 600s) launches worker.
+        {
+          printf '  |   "IOHIDParameters" = {"HIDIdleTime"=0, "HIDKeyRepeat"=33333333}\n'
+          printf '  |   "HIDIdleTime" = 900000000000\n'
+        } > "$test_dir/ioreg.out"
+        result="$(GARIMPO_TEST_DIR="$test_dir" HOME="$fake_home" ${darwinGateLauncher})"
+        grep -qF -- '--server] [https://garimpo.tail174781.ts.net]' <<<"$result"
+        grep -qF -- '--gate-cmd]' <<<"$result"
+        grep -qF -- 'GARIMPO_WORKER_NIX_CORES=4' <<<"$result"
+        grep -qF -- 'GARIMPO_WORKER_NIX_MAX_JOBS=1' <<<"$result"
+        test -d "$fake_home/Library/Application Support/garimpo-worker"
+
+        touch "$out"
+      '';
+
+  # Linux-only NixOS module evaluation and behavioral checks.
+  nixosChecks =
+    let
+      evalNixos =
+        module:
+        nixpkgs.lib.nixosSystem {
+          inherit (pkgs.stdenv.hostPlatform) system;
+          modules = [
+            self.nixosModules.garimpo-worker
+            (
+              { lib, ... }:
+              {
+                networking.hostName = "test-host";
+                fileSystems."/" = {
+                  device = "/dev/null";
+                  fsType = "ext4";
+                };
+                boot.loader.grub.enable = false;
+                system.stateVersion = lib.trivial.release;
+              }
+            )
+            module
+          ];
+        };
+
+      nixosDefaultPkgEval = assertAllPassed "nixos-default-pkg" (evalNixos {
+        services.garimpo-worker = {
+          enable = true;
+          serverUrl = "https://garimpo.tail174781.ts.net";
+        };
+      });
+
+      nixosAlwaysOnEval = assertAllPassed "nixos-always-on" (evalNixos {
+        services.garimpo-worker = {
+          enable = true;
+          package = fakeWorker;
+          serverUrl = "https://garimpo.tail174781.ts.net";
+          labels = [
+            "nix"
+            "x86_64-linux"
+          ];
+          tokenFile = "/run/secrets/garimpo-worker-token";
+          maxConcurrency = 2;
+          attic = {
+            endpoint = "https://attic.tail174781.ts.net";
+            cache = "main";
+            tokenFile = "/run/secrets/attic-push-token";
+          };
+        };
+      });
+
+      nixosDesktopEval = assertAllPassed "nixos-desktop" (evalNixos {
+        services.garimpo-worker = {
+          enable = true;
+          package = fakeWorker;
+          serverUrl = "https://garimpo.tail174781.ts.net";
+          name = "nixos-offhours-1";
+          tokenFile = "/run/secrets/garimpo-worker-token";
+          rootlessPodman.enable = true;
+          resources = {
+            cpuWeight = 10;
+            cpuQuota = "1600%";
+            ioSchedulingClass = "idle";
+            memoryHigh = "24G";
+            memoryMax = "32G";
+            memorySwapMax = "0";
+            oomScoreAdjust = 500;
+          };
+          availabilityGate = {
+            enable = true;
+            conflictUnits = [ "borgmatic.service" ];
+            timeWindow = {
+              enable = true;
+              timezone = "America/Sao_Paulo";
+              start = "00:30";
+              end = "06:55";
+            };
+            vetoProcesses = {
+              exact = [
+                "obs"
+                "reaper"
+              ];
+              pattern = [
+                "steamwebhelper"
+                "gamescope"
+              ];
+            };
+            nvidia.enable = true;
+            minAvailableMemoryGiB = 16;
+            maxRootDiskPercent = 75;
+          };
+          schedule.enable = true;
+        };
+      });
+
+      nixosNegativeChecks = [
+        (assertSomeFailed "nixos-missing-server-url" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+          };
+        }))
+        (assertSomeFailed "nixos-store-token" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            tokenFile = "${builtins.storeDir}/leaked-secret";
+          };
+        }))
+        (assertSomeFailed "nixos-double-slash-store-token" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            tokenFile = "/${builtins.storeDir}/leaked-secret";
+          };
+        }))
+        (assertSomeFailed "nixos-traversal-store-token" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            tokenFile = "/run/..${builtins.storeDir}/leaked-secret";
+          };
+        }))
+        (assertSomeFailed "nixos-bad-url" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "ftp://garimpo.invalid";
+          };
+        }))
+        (assertSomeFailed "nixos-root-user" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            user = "root";
+          };
+        }))
+        (assertSomeFailed "nixos-uid-zero-user" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            user = "0";
+          };
+        }))
+        (assertSomeFailed "nixos-gid-zero-group" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            group = "0";
+          };
+        }))
+        (assertSomeFailed "nixos-root-statedir" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            stateDir = "/";
+          };
+        }))
+        (assertSomeFailed "nixos-home-statedir" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            stateDir = "/home/garimpo-worker";
+          };
+        }))
+        (assertSomeFailed "nixos-tmp-inhibit" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            availabilityGate = {
+              enable = true;
+              inhibitFile = "/tmp/garimpo-inhibit";
+            };
+          };
+        }))
+        (assertSomeFailed "nixos-mem-high-above-max" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            resources.memoryHigh = "24G";
+          };
+        }))
+        (assertSomeFailed "nixos-low-subuid" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            rootlessPodman = {
+              enable = true;
+              subUidStart = 1000;
+            };
+          };
+        }))
+        (assertSomeFailed "nixos-small-subuid-count" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            rootlessPodman = {
+              enable = true;
+              subUidCount = 1024;
+            };
+          };
+        }))
+        (assertSomeFailed "nixos-bad-cpu-quota" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            resources.cpuQuota = "16cores";
+          };
+        }))
+        (assertSomeFailed "nixos-empty-window" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            availabilityGate = {
+              enable = true;
+              timeWindow = {
+                enable = true;
+                start = "06:00";
+                end = "06:00";
+              };
+            };
+          };
+        }))
+        (assertSomeFailed "nixos-exact-proc-too-long" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            availabilityGate = {
+              enable = true;
+              vetoProcesses.exact = [ "sixteen-char-nam" ];
+            };
+          };
+        }))
+        (assertSomeFailed "nixos-empty-inhibit-pattern" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            availabilityGate = {
+              enable = true;
+              inhibitPattern = "";
+            };
+          };
+        }))
+        (assertSomeFailed "nixos-bad-nvidia-device" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            availabilityGate = {
+              enable = true;
+              nvidia = {
+                enable = true;
+                devices = [ "/dev/" ];
+              };
+            };
+          };
+        }))
+        (assertSomeFailed "nixos-empty-on-calendar" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            schedule = {
+              enable = true;
+              onCalendar = [ "" ];
+            };
+          };
+        }))
+        (assertSomeFailed "nixos-clobber-rust-log" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            environment.RUST_LOG = "debug";
+          };
+        }))
+        (assertSomeFailed "nixos-clobber-xdg-runtime-dir" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            rootlessPodman.enable = true;
+            environment.XDG_RUNTIME_DIR = "/var/run/custom";
+          };
+        }))
+      ];
+
+      nixosAlwaysOnCfg = nixosAlwaysOnEval.config;
+      nixosAlwaysOnSvc = nixosAlwaysOnCfg.systemd.services.garimpo-worker;
+      nixosAlwaysOnSlice = nixosAlwaysOnCfg.systemd.slices.garimpo-worker.sliceConfig;
+
+      nixosDesktopCfg = nixosDesktopEval.config;
+      nixosDesktopSvc = nixosDesktopCfg.systemd.services.garimpo-worker;
+      nixosDesktopSlice = nixosDesktopCfg.systemd.slices.garimpo-worker.sliceConfig;
+
+      nixosDefaultPkgName = nixosDefaultPkgEval.config.services.garimpo-worker.package.pname;
+
+      nixosStaticAssertions =
+        assert lib.assertMsg (
+          nixosDefaultPkgName == "garimpo-worker"
+        ) "default package must be garimpo-worker";
+        assert lib.assertMsg (nixosAlwaysOnCfg.users.users.garimpo-worker.isSystemUser
+        ) "worker user must be a system user";
+        assert lib.assertMsg (nixosAlwaysOnSlice.CPUWeight == 10) "CPUWeight must default to 10";
+        assert lib.assertMsg (nixosAlwaysOnSlice.MemoryHigh == "8G") "MemoryHigh must be 8G";
+        assert lib.assertMsg (nixosAlwaysOnSlice.MemoryMax == "12G") "MemoryMax must be 12G";
+        assert lib.assertMsg (nixosAlwaysOnSlice.MemorySwapMax == "0") "MemorySwapMax must be 0";
+        assert lib.assertMsg (
+          nixosAlwaysOnSvc.serviceConfig.IOSchedulingClass == "idle"
+        ) "IOSchedulingClass must be idle";
+        assert lib.assertMsg (
+          nixosAlwaysOnSvc.serviceConfig.OOMScoreAdjust == 500
+        ) "OOMScoreAdjust must be 500";
+        assert lib.assertMsg (
+          nixosAlwaysOnSvc.serviceConfig.NoNewPrivileges == true
+        ) "NoNewPrivileges must be true without rootlessPodman";
+        assert lib.assertMsg (
+          nixosAlwaysOnSvc.serviceConfig.ProtectHome == true
+        ) "ProtectHome must be true";
+        assert lib.assertMsg (
+          nixosAlwaysOnSvc.serviceConfig.ProtectSystem == "strict"
+        ) "ProtectSystem must be strict";
+        assert lib.assertMsg (
+          nixosAlwaysOnSvc.serviceConfig.PrivateDevices == true
+        ) "PrivateDevices must be true without nvidia gate";
+        assert lib.assertMsg (
+          nixosAlwaysOnSvc.serviceConfig.DevicePolicy == "closed"
+        ) "DevicePolicy must be closed";
+        assert lib.assertMsg (
+          nixosAlwaysOnSvc.serviceConfig.ProtectControlGroups == true
+        ) "ProtectControlGroups must be true without rootlessPodman";
+        assert lib.assertMsg (
+          nixosAlwaysOnSvc.serviceConfig.LoadCredential == [
+            "token:/run/secrets/garimpo-worker-token"
+            "attic-token:/run/secrets/attic-push-token"
+          ]
+        ) "LoadCredential must wire both token and attic-token";
+        assert lib.assertMsg (
+          nixosAlwaysOnSvc.wantedBy == [ "multi-user.target" ]
+        ) "always-on worker must be wantedBy multi-user.target";
+        assert lib.assertMsg (
+          !(nixosAlwaysOnCfg.systemd.timers ? garimpo-worker)
+        ) "always-on worker must not define a timer";
+        assert lib.assertMsg (nixosDesktopSlice.CPUQuota == "1600%") "desktop CPUQuota is 1600%";
+        assert lib.assertMsg (nixosDesktopSlice.MemoryHigh == "24G") "desktop MemoryHigh is 24G";
+        assert lib.assertMsg (nixosDesktopSlice.MemoryMax == "32G") "desktop MemoryMax is 32G";
+        assert lib.assertMsg (
+          nixosDesktopSvc.serviceConfig.NoNewPrivileges == false
+        ) "rootlessPodman must relax outer NoNewPrivileges for newuidmap";
+        assert lib.assertMsg (
+          nixosDesktopSvc.serviceConfig.Delegate == true
+        ) "rootlessPodman must enable Delegate";
+        assert lib.assertMsg (
+          nixosDesktopSvc.serviceConfig.PrivateDevices == false
+        ) "nvidia gate must disable PrivateDevices while keeping DevicePolicy=closed";
+        assert lib.assertMsg (
+          nixosDesktopSvc.serviceConfig.DeviceAllow == [
+            "/dev/nvidiactl rw"
+            "/dev/nvidia0 rw"
+          ]
+        ) "nvidia gate must allow only configured GPU devices";
+        assert lib.assertMsg (
+          builtins.head nixosDesktopSvc.path == "/run/wrappers"
+        ) "rootlessPodman must put /run/wrappers first on PATH";
+        assert lib.assertMsg (
+          nixosDesktopSvc.wantedBy == [ ]
+        ) "scheduled desktop worker must not start at boot";
+        assert lib.assertMsg (
+          nixosDesktopSvc.restartIfChanged == false
+        ) "scheduled desktop worker must set restartIfChanged = false";
+        assert lib.assertMsg (
+          nixosDesktopSvc.serviceConfig ? ExecCondition
+        ) "enabled availability gate must set ExecCondition";
+        assert lib.assertMsg
+          (builtins.elem "AF_NETLINK" nixosDesktopSvc.serviceConfig.RestrictAddressFamilies)
+          "rootlessPodman must allow AF_NETLINK";
+        assert lib.assertMsg (
+          nixosDesktopCfg.systemd.timers.garimpo-worker.timerConfig.Persistent == false
+        ) "off-hours start timer must set Persistent = false";
+        assert lib.assertMsg (
+          nixosDesktopCfg.systemd.timers.garimpo-worker-stop.timerConfig.Persistent == false
+        ) "off-hours stop timer must set Persistent = false";
+        assert lib.assertMsg (
+          nixosDesktopCfg.systemd.timers.garimpo-worker-stop.timerConfig.AccuracySec == "1s"
+        ) "off-hours stop timer must bound AccuracySec to 1s";
+        assert lib.assertMsg (
+          gateHarnessEval.config.systemd.timers ? garimpo-worker
+          && gateHarnessEval.config.systemd.timers.garimpo-worker.timerConfig.Persistent == false
+        ) "gated always-on worker must define a non-persistent retry timer";
+        assert lib.assertMsg (lib.all lib.id nixosNegativeChecks) "negative NixOS checks must fail";
+        true;
+
+      mockNvidiaSmi = pkgs.writeShellScript "mock-nvidia-smi" ''
+        case "$1" in
+          --query-gpu=utilization.gpu) cat "$GARIMPO_TEST_DIR/gpu.util" ;;
+          --query-compute-apps=pid) cat "$GARIMPO_TEST_DIR/gpu.compute" ;;
+          pmon) cat "$GARIMPO_TEST_DIR/gpu.pmon" ;;
+          *) exit 1 ;;
+        esac
+      '';
+
+      mockNixosCustom = pkgs.writeShellScript "mock-nixos-custom" ''
+        exit "$(cat "$GARIMPO_TEST_DIR/custom.rc")"
+      '';
+
+      gateHarnessEval = assertAllPassed "nixos-gate-behavior" (evalNixos {
+        services.garimpo-worker = {
+          enable = true;
+          package = fakeWorker;
+          serverUrl = "https://garimpo.tail174781.ts.net";
+          availabilityGate = {
+            enable = true;
+            inhibitFile = "/build/garimpo-test-inhibit";
+            checkSystemdInhibit = false;
+            command = mockNixosCustom;
+            nvidia = {
+              enable = true;
+              nvidiaSmiPath = toString mockNvidiaSmi;
+              maxUtilizationPercent = 15;
+              ignoredClients = [
+                "Hyprland"
+                "Xorg"
+                "foo.bar"
+              ];
+            };
+          };
+        };
+      });
+
+      invalidTzGateEval = assertAllPassed "nixos-gate-invalid-tz" (evalNixos {
+        services.garimpo-worker = {
+          enable = true;
+          package = fakeWorker;
+          serverUrl = "https://garimpo.tail174781.ts.net";
+          availabilityGate = {
+            enable = true;
+            inhibitFile = null;
+            checkSystemdInhibit = false;
+            timeWindow = {
+              enable = true;
+              timezone = "America/Sao_Paul";
+              start = "00:00";
+              end = "23:59";
+            };
+          };
+        };
+      });
+
+      missingNvidiaGateEval = assertAllPassed "nixos-gate-missing-nvidia" (evalNixos {
+        services.garimpo-worker = {
+          enable = true;
+          package = fakeWorker;
+          serverUrl = "https://garimpo.tail174781.ts.net";
+          availabilityGate = {
+            enable = true;
+            inhibitFile = null;
+            checkSystemdInhibit = false;
+            nvidia = {
+              enable = true;
+              nvidiaSmiPath = "/nonexistent/nvidia-smi";
+            };
+          };
+        };
+      });
+
+      gateCond =
+        e:
+        let
+          svc = e.config.systemd.services.garimpo-worker;
+        in
+        svc.serviceConfig.ExecCondition;
+      nixosGate = gateCond gateHarnessEval;
+      invalidTzGate = gateCond invalidTzGateEval;
+      missingNvidiaGate = gateCond missingNvidiaGateEval;
+      desktopGate = gateCond nixosDesktopEval;
+    in
+    {
+      nixosModule =
+        assert nixosStaticAssertions;
+        pkgs.runCommand "garimpo-nixos-module-check"
+          {
+            nativeBuildInputs = [ pkgs.gnugrep ];
+          }
+          ''
+            # 1. Launcher fails closed without CREDENTIALS_DIRECTORY or on empty token.
+            if ${nixosAlwaysOnSvc.serviceConfig.ExecStart} >/dev/null 2>&1; then
+              echo "expected launcher to fail without CREDENTIALS_DIRECTORY" >&2
+              exit 1
+            fi
+
+            creds="$TMPDIR/creds"
+            mkdir -p "$creds"
+            : > "$creds/token"
+            printf 'secret-attic-token' > "$creds/attic-token"
+            if CREDENTIALS_DIRECTORY="$creds" \
+              ${nixosAlwaysOnSvc.serviceConfig.ExecStart} >/dev/null 2>&1; then
+              echo "expected launcher to fail on empty token credential" >&2
+              exit 1
+            fi
+
+            # 2. Launcher passes expected args & env with systemd credentials.
+            printf 'secret-worker-token' > "$creds/token"
+            result="$(CREDENTIALS_DIRECTORY="$creds" ${nixosAlwaysOnSvc.serviceConfig.ExecStart})"
+            grep -qF -- '--server] [https://garimpo.tail174781.ts.net]' <<<"$result"
+            grep -qF -- "--token-file] [$creds/token]" <<<"$result"
+            grep -qF -- '--attic-endpoint] [https://attic.tail174781.ts.net]' <<<"$result"
+            grep -qF -- '--attic-cache] [main]' <<<"$result"
+            grep -qF -- "--attic-token-file] [$creds/attic-token]" <<<"$result"
+            grep -qF -- 'GARIMPO_WORKER_LABELS=nix,x86_64-linux' <<<"$result"
+            grep -qF -- "GARIMPO_WORKER_TOKEN_FILE=$creds/token" <<<"$result"
+
+            # 3. Missing nvidia-smi and invalid timezone fail closed.
+            if ${missingNvidiaGate}; then
+              echo "expected gate to fail closed when nvidia-smi is missing" >&2
+              exit 1
+            fi
+            if ${invalidTzGate}; then
+              echo "expected gate to fail closed on invalid IANA timezone" >&2
+              exit 1
+            fi
+            grep -qF -- 'systemctl show --property=ActiveState --value' ${desktopGate}
+
+            # 4. Gate behavioral checks: idle GPU, inhibit, util, 3D client, parse error, hook.
+            test_dir="$TMPDIR/nixos-gate"
+            inhibit="/build/garimpo-test-inhibit"
+            mkdir -p "$test_dir"
+            trap 'rm -f "$inhibit"' EXIT
+
+            printf '4\n' > "$test_dir/gpu.util"
+            : > "$test_dir/gpu.compute"
+            printf '# gpu pid type sm mem enc dec jpg ofa command\n' > "$test_dir/gpu.pmon"
+            printf '0 1234 G 1 2 - - - - Hyprland\n' >> "$test_dir/gpu.pmon"
+            printf '0 1235 G 1 2 - - - - foo.bar\n' >> "$test_dir/gpu.pmon"
+            printf '0\n' > "$test_dir/custom.rc"
+
+            GARIMPO_TEST_DIR="$test_dir" ${nixosGate}
+
+            # Literal dot in ignoredClients must not match arbitrary characters.
+            printf '# gpu pid type sm mem enc dec jpg ofa command\n' > "$test_dir/gpu.pmon"
+            printf '0 1236 G 1 2 - - - - fooXbar\n' >> "$test_dir/gpu.pmon"
+            if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
+              echo "expected fooXbar not to match literal ignoredClient foo.bar" >&2
+              exit 1
+            fi
+
+            # Process name with space ending in an ignored client name must still veto.
+            printf '# gpu pid type sm mem enc dec jpg ofa command\n' > "$test_dir/gpu.pmon"
+            printf '0 1237 G 1 2 - - - - Game Xorg\n' >> "$test_dir/gpu.pmon"
+            if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
+              echo "expected spaced process name 'Game Xorg' to veto" >&2
+              exit 1
+            fi
+
+            # Missing pmon header must fail closed.
+            : > "$test_dir/gpu.pmon"
+            if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
+              echo "expected empty nvidia-smi pmon output to fail closed" >&2
+              exit 1
+            fi
+            printf '# gpu pid type sm mem enc dec jpg ofa command\n' > "$test_dir/gpu.pmon"
+            printf '0 1234 G 1 2 - - - - Hyprland\n' >> "$test_dir/gpu.pmon"
+
+            # Manual inhibit vetoes.
+            touch "$inhibit"
+            if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
+              echo "expected gate to veto when inhibit file exists" >&2
+              exit 1
+            fi
+            rm -f "$inhibit"
+
+            # High GPU utilization vetoes.
+            printf '42\n' > "$test_dir/gpu.util"
+            if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
+              echo "expected gate to veto when GPU utilization > 15%" >&2
+              exit 1
+            fi
+
+            # Non-compositor graphics client (game on pause screen) vetoes even at 2% util.
+            printf '2\n' > "$test_dir/gpu.util"
+            printf '# gpu pid type sm mem enc dec jpg ofa command\n' > "$test_dir/gpu.pmon"
+            printf '0 9999 G 2 10 - - - - wine64-preloader\n' >> "$test_dir/gpu.pmon"
+            if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
+              echo "expected gate to veto on non-compositor 3D client" >&2
+              exit 1
+            fi
+
+            # Non-numeric GPU output fails closed.
+            printf 'NVML version mismatch\n' > "$test_dir/gpu.util"
+            printf '# gpu pid type sm mem enc dec jpg ofa command\n' > "$test_dir/gpu.pmon"
+            if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
+              echo "expected gate to fail closed on unparseable nvidia-smi output" >&2
+              exit 1
+            fi
+
+            # Custom hook veto propagates.
+            printf '0\n' > "$test_dir/gpu.util"
+            printf '1\n' > "$test_dir/custom.rc"
+            if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
+              echo "expected custom gate hook veto to fail gate" >&2
+              exit 1
+            fi
+
+            touch "$out"
+          '';
+    };
+in
+{
+  darwinModule = darwinModuleCheck;
+}
+// lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux nixosChecks

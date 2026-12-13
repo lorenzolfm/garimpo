@@ -1,6 +1,7 @@
 import { env } from "$env/dynamic/private";
 import { AdminServiceClient } from "$lib/proto/garimpo/admin/v1/admin.grpc-client";
-import type { Machine, Project, Run } from "$lib/proto/garimpo/v1/garimpo";
+import { ControlServiceClient } from "$lib/proto/garimpo/v1/control.grpc-client";
+import type { FleetProject, FleetRun, Machine } from "$lib/proto/garimpo/v1/garimpo";
 import { GarimpoServiceClient } from "$lib/proto/garimpo/v1/garimpo.grpc-client";
 import type { Timestamp } from "$lib/proto/google/protobuf/timestamp";
 import {
@@ -26,6 +27,7 @@ const DEV_GARIMPO_GRPC_TARGET = "127.0.0.1:50051";
 const DEV_GARIMPO_ADMIN_GRPC_TARGET = "127.0.0.1:50052";
 
 let ciClient: GarimpoServiceClient | undefined;
+let controlClient: ControlServiceClient | undefined;
 let adminClient: AdminServiceClient | undefined;
 
 export interface MachineDto {
@@ -108,6 +110,17 @@ export function ci(): GarimpoServiceClient {
   return ciClient;
 }
 
+export function control(): ControlServiceClient {
+  if (!controlClient) {
+    controlClient = new ControlServiceClient(
+      parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
+      credentials.createInsecure(),
+      CHANNEL_OPTIONS,
+    );
+  }
+  return controlClient;
+}
+
 export function admin(): AdminServiceClient {
   if (!adminClient) {
     adminClient = new AdminServiceClient(
@@ -184,7 +197,7 @@ function mapMachine(m: Machine): MachineDto {
   };
 }
 
-function mapProject(p: Project): ProjectDto {
+function mapProject(p: FleetProject): ProjectDto {
   return {
     id: p.id,
     name: p.name,
@@ -195,7 +208,7 @@ function mapProject(p: Project): ProjectDto {
   };
 }
 
-function mapRun(r: Run): RunDto {
+function mapRun(r: FleetRun): RunDto {
   return {
     id: r.id,
     projectId: r.projectId,

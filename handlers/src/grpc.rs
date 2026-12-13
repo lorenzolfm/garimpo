@@ -1,4 +1,5 @@
 pub mod admin;
+mod ci;
 mod whole;
 
 struct Ci {
@@ -26,8 +27,10 @@ fn machine_proto(machine: features::ci::MachineSummary) -> crate::proto::Machine
     }
 }
 
-fn project_proto(project: database::queries::ci_projects::Project) -> crate::proto::Project {
-    crate::proto::Project {
+fn project_proto(
+    project: database::queries::ci_fleet_projects::Project,
+) -> crate::proto::FleetProject {
+    crate::proto::FleetProject {
         id: project.public_id.to_string(),
         name: project.name,
         repo_url: project.repo_url,
@@ -37,8 +40,8 @@ fn project_proto(project: database::queries::ci_projects::Project) -> crate::pro
     }
 }
 
-fn run_proto(run: features::ci::RunSummary) -> crate::proto::Run {
-    crate::proto::Run {
+fn run_proto(run: features::ci::RunSummary) -> crate::proto::FleetRun {
+    crate::proto::FleetRun {
         id: run.public_id.to_string(),
         project_id: run.project_public_id.to_string(),
         project_name: run.project_name,
@@ -140,8 +143,9 @@ impl crate::grpc::whole::public::GarimpoService for Ci {
         &self,
         _: tonic::Request<crate::grpc::whole::public::GetOverviewRequest>,
     ) -> Result<tonic::Response<crate::proto::GetOverviewResponse>, tonic::Status> {
-        let overview =
-            features::ci::get_overview(&self.state.database).await.map_err(|err| ci_status(&err))?;
+        let overview = features::ci::get_overview(&self.state.database)
+            .await
+            .map_err(|err| ci_status(&err))?;
         Ok(tonic::Response::new(crate::proto::GetOverviewResponse {
             server_time: Some(timestamp(overview.server_time)),
             machines: overview.machines.into_iter().map(machine_proto).collect(),
@@ -152,8 +156,8 @@ impl crate::grpc::whole::public::GarimpoService for Ci {
 
     async fn create_pairing_token(
         &self,
-        request: tonic::Request<crate::grpc::whole::public::CreatePairingTokenRequest>,
-    ) -> Result<tonic::Response<crate::proto::CreatePairingTokenResponse>, tonic::Status> {
+        request: tonic::Request<crate::grpc::whole::public::CreateFleetPairingTokenRequest>,
+    ) -> Result<tonic::Response<crate::proto::CreateFleetPairingTokenResponse>, tonic::Status> {
         let token = admin_token(request.metadata())?;
         let label = request.into_inner().label;
         let created = features::ci::create_pairing_token(
@@ -165,7 +169,7 @@ impl crate::grpc::whole::public::GarimpoService for Ci {
         )
         .await
         .map_err(|err| ci_status(&err))?;
-        Ok(tonic::Response::new(crate::proto::CreatePairingTokenResponse {
+        Ok(tonic::Response::new(crate::proto::CreateFleetPairingTokenResponse {
             token: created.token.as_str().to_owned(),
             expires_at: Some(timestamp(created.expires_at)),
         }))
@@ -204,23 +208,22 @@ impl crate::grpc::whole::public::GarimpoService for Ci {
 
     async fn heartbeat(
         &self,
-        request: tonic::Request<crate::grpc::whole::public::HeartbeatRequest>,
-    ) -> Result<tonic::Response<crate::proto::HeartbeatResponse>, tonic::Status> {
+        request: tonic::Request<crate::grpc::whole::public::MachineHeartbeatRequest>,
+    ) -> Result<tonic::Response<crate::proto::MachineHeartbeatResponse>, tonic::Status> {
         let credential = worker_token(request.metadata())?;
-        let crate::grpc::whole::public::HeartbeatRequest { os, arch, nix_system, cpu_cores } =
-            request.into_inner();
+        let body = request.into_inner();
         let machine = features::ci::heartbeat(
             &self.state.database,
             &self.state.indexes,
             &credential,
-            &os,
-            &arch,
-            &nix_system,
-            cpu_cores,
+            &body.os,
+            &body.arch,
+            &body.nix_system,
+            body.cpu_cores,
         )
         .await
         .map_err(|err| ci_status(&err))?;
-        Ok(tonic::Response::new(crate::proto::HeartbeatResponse {
+        Ok(tonic::Response::new(crate::proto::MachineHeartbeatResponse {
             machine: Some(machine_proto(machine)),
         }))
     }
@@ -265,12 +268,12 @@ impl crate::grpc::whole::public::GarimpoService for Ci {
 
     async fn list_projects(
         &self,
-        _: tonic::Request<crate::grpc::whole::public::ListProjectsRequest>,
-    ) -> Result<tonic::Response<crate::proto::ListProjectsResponse>, tonic::Status> {
+        _: tonic::Request<crate::grpc::whole::public::ListFleetProjectsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListFleetProjectsResponse>, tonic::Status> {
         let projects = features::ci::list_projects(&self.state.database)
             .await
             .map_err(|err| ci_status(&err))?;
-        Ok(tonic::Response::new(crate::proto::ListProjectsResponse {
+        Ok(tonic::Response::new(crate::proto::ListFleetProjectsResponse {
             projects: projects.into_iter().map(project_proto).collect(),
         }))
     }
@@ -283,7 +286,8 @@ impl crate::grpc::whole::public::GarimpoService for Ci {
         let crate::grpc::whole::public::DispatchRunRequest { project_id, git_ref, job_type } =
             request.into_inner();
         let project_public_id = parse_uuidv7("project_id", &project_id)?;
-        let Some(job_type) = database::queries::ci_runs::JobType::parse(job_type.trim()) else {
+        let Some(job_type) = database::queries::ci_fleet_runs::JobType::parse(job_type.trim())
+        else {
             return Err(tonic::Status::invalid_argument(
                 "job_type: must be nix_build, cargo_test, fuzz, or mutants",
             ));
@@ -302,9 +306,9 @@ impl crate::grpc::whole::public::GarimpoService for Ci {
 
     async fn list_runs(
         &self,
-        request: tonic::Request<crate::grpc::whole::public::ListRunsRequest>,
-    ) -> Result<tonic::Response<crate::proto::ListRunsResponse>, tonic::Status> {
-        let crate::grpc::whole::public::ListRunsRequest { project_id, status } =
+        request: tonic::Request<crate::grpc::whole::public::ListFleetRunsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListFleetRunsResponse>, tonic::Status> {
+        let crate::grpc::whole::public::ListFleetRunsRequest { project_id, status } =
             request.into_inner();
         let project_public_id = project_id
             .as_deref()
@@ -313,18 +317,20 @@ impl crate::grpc::whole::public::GarimpoService for Ci {
             .transpose()?;
         let parsed_status = match status.as_deref().filter(|text| !text.trim().is_empty()) {
             None => None,
-            Some(text) => Some(database::queries::ci_runs::RunStatus::parse(text.trim()).ok_or_else(
-                || {
-                    tonic::Status::invalid_argument(
-                        "status: must be queued, running, succeeded, or failed",
-                    )
-                },
-            )?),
+            Some(text) => {
+                Some(database::queries::ci_fleet_runs::RunStatus::parse(text.trim()).ok_or_else(
+                    || {
+                        tonic::Status::invalid_argument(
+                            "status: must be queued, running, succeeded, or failed",
+                        )
+                    },
+                )?)
+            },
         };
         let runs = features::ci::list_runs(&self.state.database, project_public_id, parsed_status)
             .await
             .map_err(|err| ci_status(&err))?;
-        Ok(tonic::Response::new(crate::proto::ListRunsResponse {
+        Ok(tonic::Response::new(crate::proto::ListFleetRunsResponse {
             runs: runs.into_iter().map(run_proto).collect(),
         }))
     }
@@ -334,9 +340,10 @@ impl crate::grpc::whole::public::GarimpoService for Ci {
         request: tonic::Request<crate::grpc::whole::public::ClaimRunRequest>,
     ) -> Result<tonic::Response<crate::proto::ClaimRunResponse>, tonic::Status> {
         let credential = worker_token(request.metadata())?;
-        let claimed = features::ci::claim_run(&self.state.database, &self.state.indexes, &credential)
-            .await
-            .map_err(|err| ci_status(&err))?;
+        let claimed =
+            features::ci::claim_run(&self.state.database, &self.state.indexes, &credential)
+                .await
+                .map_err(|err| ci_status(&err))?;
         Ok(tonic::Response::new(crate::proto::ClaimRunResponse {
             claimed: claimed.map(|item| crate::proto::ClaimedRun {
                 run: Some(run_proto(item.run)),
@@ -357,7 +364,7 @@ impl crate::grpc::whole::public::GarimpoService for Ci {
             log_tail,
         } = request.into_inner();
         let run_public_id = parse_uuidv7("run_id", &run_id)?;
-        let Some(status) = database::queries::ci_runs::RunStatus::parse(status.trim()) else {
+        let Some(status) = database::queries::ci_fleet_runs::RunStatus::parse(status.trim()) else {
             return Err(tonic::Status::invalid_argument(
                 "status: must be running, succeeded, or failed",
             ));
@@ -399,7 +406,9 @@ fn database_status(error: &database::Error) -> tonic::Status {
 
 #[must_use]
 pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
-    crate::grpc::whole::public::routes(Ci { state })
+    let worker = crate::grpc::ci::WorkerGrpc::new(state.clone());
+    let control = crate::grpc::ci::ControlGrpc::new(state.clone());
+    crate::grpc::whole::public::routes(Ci { state }, control, worker)
 }
 
 #[cfg(test)]

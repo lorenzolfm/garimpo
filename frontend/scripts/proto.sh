@@ -7,4 +7,7 @@ exec protoc \
   --ts_opt client_grpc1,long_type_bigint \
   --proto_path ../proto \
   ../proto/garimpo/v1/garimpo.proto \
+  ../proto/garimpo/v1/types.proto \
+  ../proto/garimpo/v1/worker.proto \
+  ../proto/garimpo/v1/control.proto \
   ../proto/garimpo/admin/v1/admin.proto

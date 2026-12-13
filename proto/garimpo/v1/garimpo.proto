@@ -6,14 +6,14 @@ import "google/protobuf/timestamp.proto";
 service GarimpoService {
   rpc Ping(PingRequest) returns (PingResponse);
   rpc GetOverview(GetOverviewRequest) returns (GetOverviewResponse);
-  rpc CreatePairingToken(CreatePairingTokenRequest) returns (CreatePairingTokenResponse);
+  rpc CreatePairingToken(CreateFleetPairingTokenRequest) returns (CreateFleetPairingTokenResponse);
   rpc RegisterMachine(RegisterMachineRequest) returns (RegisterMachineResponse);
-  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  rpc Heartbeat(MachineHeartbeatRequest) returns (MachineHeartbeatResponse);
   rpc ListMachines(ListMachinesRequest) returns (ListMachinesResponse);
   rpc RegisterProject(RegisterProjectRequest) returns (RegisterProjectResponse);
-  rpc ListProjects(ListProjectsRequest) returns (ListProjectsResponse);
+  rpc ListProjects(ListFleetProjectsRequest) returns (ListFleetProjectsResponse);
   rpc DispatchRun(DispatchRunRequest) returns (DispatchRunResponse);
-  rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
+  rpc ListRuns(ListFleetRunsRequest) returns (ListFleetRunsResponse);
   rpc ClaimRun(ClaimRunRequest) returns (ClaimRunResponse);
   rpc ReportRunOutcome(ReportRunOutcomeRequest) returns (ReportRunOutcomeResponse);
 }
@@ -36,7 +36,7 @@ message Machine {
   google.protobuf.Timestamp created_at = 9;
 }
 
-message Project {
+message FleetProject {
   string id = 1;
   string name = 2;
   string repo_url = 3;
@@ -45,7 +45,7 @@ message Project {
   google.protobuf.Timestamp created_at = 6;
 }
 
-message Run {
+message FleetRun {
   string id = 1;
   string project_id = 2;
   string project_name = 3;
@@ -67,15 +67,15 @@ message GetOverviewRequest {}
 message GetOverviewResponse {
   google.protobuf.Timestamp server_time = 1;
   repeated Machine machines = 2;
-  repeated Project projects = 3;
-  repeated Run runs = 4;
+  repeated FleetProject projects = 3;
+  repeated FleetRun runs = 4;
 }
 
-message CreatePairingTokenRequest {
+message CreateFleetPairingTokenRequest {
   string label = 1;
 }
 
-message CreatePairingTokenResponse {
+message CreateFleetPairingTokenResponse {
   string token = 1;
   google.protobuf.Timestamp expires_at = 2;
 }
@@ -94,14 +94,14 @@ message RegisterMachineResponse {
   string worker_credential = 2;
 }
 
-message HeartbeatRequest {
+message MachineHeartbeatRequest {
   string os = 1;
   string arch = 2;
   string nix_system = 3;
   uint32 cpu_cores = 4;
 }
 
-message HeartbeatResponse {
+message MachineHeartbeatResponse {
   Machine machine = 1;
 }
 
@@ -119,13 +119,13 @@ message RegisterProjectRequest {
 }
 
 message RegisterProjectResponse {
-  Project project = 1;
+  FleetProject project = 1;
 }
 
-message ListProjectsRequest {}
+message ListFleetProjectsRequest {}
 
-message ListProjectsResponse {
-  repeated Project projects = 1;
+message ListFleetProjectsResponse {
+  repeated FleetProject projects = 1;
 }
 
 message DispatchRunRequest {
@@ -135,22 +135,22 @@ message DispatchRunRequest {
 }
 
 message DispatchRunResponse {
-  Run run = 1;
+  FleetRun run = 1;
 }
 
-message ListRunsRequest {
+message ListFleetRunsRequest {
   optional string project_id = 1;
   optional string status = 2;
 }
 
-message ListRunsResponse {
-  repeated Run runs = 1;
+message ListFleetRunsResponse {
+  repeated FleetRun runs = 1;
 }
 
 message ClaimRunRequest {}
 
 message ClaimedRun {
-  Run run = 1;
+  FleetRun run = 1;
   string repo_url = 2;
 }
 
@@ -166,5 +166,5 @@ message ReportRunOutcomeRequest {
 }
 
 message ReportRunOutcomeResponse {
-  Run run = 1;
+  FleetRun run = 1;
 }

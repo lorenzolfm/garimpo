@@ -108,9 +108,9 @@ pub struct RunSummary {
     pub machine_public_id: Option<database::types::Uuidv7>,
     pub machine_name: Option<String>,
     pub git_ref: String,
-    pub job_type: database::queries::ci_runs::JobType,
+    pub job_type: database::queries::ci_fleet_runs::JobType,
     pub target_nix_system: String,
-    pub status: database::queries::ci_runs::RunStatus,
+    pub status: database::queries::ci_fleet_runs::RunStatus,
     pub exit_code: Option<i32>,
     pub log_tail: String,
     pub created_at: time::OffsetDateTime,
@@ -122,7 +122,7 @@ pub struct RunSummary {
 pub struct Overview {
     pub server_time: time::OffsetDateTime,
     pub machines: Vec<MachineSummary>,
-    pub projects: Vec<database::queries::ci_projects::Project>,
+    pub projects: Vec<database::queries::ci_fleet_projects::Project>,
     pub runs: Vec<RunSummary>,
 }
 
@@ -148,11 +148,7 @@ fn generate_secret_text() -> Result<zeroize::Zeroizing<String>, getrandom::Error
     Ok(zeroize::Zeroizing::new(encoded))
 }
 
-fn validate_text(
-    field: &'static str,
-    raw: &str,
-    max_chars: usize,
-) -> Result<String, Error> {
+fn validate_text(field: &'static str, raw: &str, max_chars: usize) -> Result<String, Error> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(Error::InvalidArgument { field, message: "must not be empty" });
@@ -203,7 +199,10 @@ fn validate_repo_url(raw: &str) -> Result<String, Error> {
 fn validate_git_ref(raw: &str) -> Result<String, Error> {
     let git_ref = validate_text("git_ref", raw, 256)?;
     if git_ref.chars().any(char::is_whitespace) {
-        return Err(Error::InvalidArgument { field: "git_ref", message: "must not contain whitespace" });
+        return Err(Error::InvalidArgument {
+            field: "git_ref",
+            message: "must not contain whitespace",
+        });
     }
     Ok(git_ref)
 }
@@ -236,8 +235,8 @@ async fn require_operator_session(
 }
 
 fn enrich_runs(
-    runs: Vec<database::queries::ci_runs::RunRow>,
-    projects: &[database::queries::ci_projects::Project],
+    runs: Vec<database::queries::ci_fleet_runs::RunRow>,
+    projects: &[database::queries::ci_fleet_projects::Project],
     machines: &[database::queries::ci_machines::Machine],
 ) -> Vec<RunSummary> {
     let project_map: HashMap<i64, (database::types::Uuidv7, &str)> =
@@ -276,20 +275,24 @@ pub async fn get_overview(database: &database::Pool) -> Result<Overview, Error> 
     let overview = database
         .read(async move |connection| {
             let now = connection.now().get();
-            let machines_raw =
-                database::queries::ci_machines::list(connection, database::queries::ci_machines::LIST_LIMIT_MAX)
-                    .await?;
-            let projects =
-                database::queries::ci_projects::list(connection, database::queries::ci_projects::LIST_LIMIT_MAX)
-                    .await?;
-            let runs_raw =
-                database::queries::ci_runs::list_recent(connection, database::queries::ci_runs::LIST_LIMIT_MAX)
-                    .await?;
+            let machines_raw = database::queries::ci_machines::list(
+                connection,
+                database::queries::ci_machines::LIST_LIMIT_MAX,
+            )
+            .await?;
+            let projects = database::queries::ci_fleet_projects::list(
+                connection,
+                database::queries::ci_fleet_projects::LIST_LIMIT_MAX,
+            )
+            .await?;
+            let runs_raw = database::queries::ci_fleet_runs::list_recent(
+                connection,
+                database::queries::ci_fleet_runs::LIST_LIMIT_MAX,
+            )
+            .await?;
             let runs = enrich_runs(runs_raw, &projects, &machines_raw);
-            let machines = machines_raw
-                .into_iter()
-                .map(|row| MachineSummary::from_row(row, now))
-                .collect();
+            let machines =
+                machines_raw.into_iter().map(|row| MachineSummary::from_row(row, now)).collect();
             Ok(Overview { server_time: now, machines, projects, runs })
         })
         .await?;
@@ -300,9 +303,11 @@ pub async fn list_machines(database: &database::Pool) -> Result<Vec<MachineSumma
     let machines = database
         .read(async move |connection| {
             let now = connection.now().get();
-            let rows =
-                database::queries::ci_machines::list(connection, database::queries::ci_machines::LIST_LIMIT_MAX)
-                    .await?;
+            let rows = database::queries::ci_machines::list(
+                connection,
+                database::queries::ci_machines::LIST_LIMIT_MAX,
+            )
+            .await?;
             Ok(rows.into_iter().map(|row| MachineSummary::from_row(row, now)).collect())
         })
         .await?;
@@ -311,10 +316,14 @@ pub async fn list_machines(database: &database::Pool) -> Result<Vec<MachineSumma
 
 pub async fn list_projects(
     database: &database::Pool,
-) -> Result<Vec<database::queries::ci_projects::Project>, Error> {
+) -> Result<Vec<database::queries::ci_fleet_projects::Project>, Error> {
     let projects = database
         .read(async move |connection| {
-            database::queries::ci_projects::list(connection, database::queries::ci_projects::LIST_LIMIT_MAX).await
+            database::queries::ci_fleet_projects::list(
+                connection,
+                database::queries::ci_fleet_projects::LIST_LIMIT_MAX,
+            )
+            .await
         })
         .await?;
     Ok(projects)
@@ -323,19 +332,25 @@ pub async fn list_projects(
 pub async fn list_runs(
     database: &database::Pool,
     project_public_id: Option<database::types::Uuidv7>,
-    status: Option<database::queries::ci_runs::RunStatus>,
+    status: Option<database::queries::ci_fleet_runs::RunStatus>,
 ) -> Result<Vec<RunSummary>, Error> {
     let runs = database
         .read(async move |connection| {
-            let machines =
-                database::queries::ci_machines::list(connection, database::queries::ci_machines::LIST_LIMIT_MAX)
-                    .await?;
-            let projects =
-                database::queries::ci_projects::list(connection, database::queries::ci_projects::LIST_LIMIT_MAX)
-                    .await?;
-            let runs_raw =
-                database::queries::ci_runs::list_recent(connection, database::queries::ci_runs::LIST_LIMIT_MAX)
-                    .await?;
+            let machines = database::queries::ci_machines::list(
+                connection,
+                database::queries::ci_machines::LIST_LIMIT_MAX,
+            )
+            .await?;
+            let projects = database::queries::ci_fleet_projects::list(
+                connection,
+                database::queries::ci_fleet_projects::LIST_LIMIT_MAX,
+            )
+            .await?;
+            let runs_raw = database::queries::ci_fleet_runs::list_recent(
+                connection,
+                database::queries::ci_fleet_runs::LIST_LIMIT_MAX,
+            )
+            .await?;
             let mut runs = enrich_runs(runs_raw, &projects, &machines);
             if let Some(pid) = project_public_id {
                 runs.retain(|r| r.project_public_id == pid);
@@ -420,8 +435,7 @@ pub async fn register_machine(
     let cred_tag =
         blind_index::WorkerCredentialBlindIndex::generate(indexes, worker_credential.as_bytes());
     let cred_blind_idx = database::types::BlindIndex::from(&cred_tag);
-    let cred_sealed: seal::Ciphertext<seal::Sensitive> =
-        cipher.seal(worker_credential.as_str())?;
+    let cred_sealed: seal::Ciphertext<seal::Sensitive> = cipher.seal(worker_credential.as_str())?;
     let cred_sealed_bytea = database::types::SealedBytea::from(&cred_sealed);
 
     let result = database
@@ -515,7 +529,7 @@ pub async fn register_project(
     repo_url: &str,
     default_branch: &str,
     target_nix_system: &str,
-) -> Result<database::queries::ci_projects::Project, Error> {
+) -> Result<database::queries::ci_fleet_projects::Project, Error> {
     let name = validate_text("name", name, 128)?;
     let repo_url = validate_repo_url(repo_url)?;
     let default_branch = validate_git_ref(default_branch)?;
@@ -528,12 +542,15 @@ pub async fn register_project(
                 Ok(admin) => admin,
                 Err(err) => return Ok(Err(err)),
             };
-            if database::queries::ci_projects::find_by_name(connection, &name).await?.is_some() {
+            if database::queries::ci_fleet_projects::find_by_name(connection, &name)
+                .await?
+                .is_some()
+            {
                 return Ok(Err(Error::AlreadyExists { entity: "project" }));
             }
-            let project = database::queries::ci_projects::create(
+            let project = database::queries::ci_fleet_projects::create(
                 connection,
-                database::queries::ci_projects::NewProject {
+                database::queries::ci_fleet_projects::NewProject {
                     name: &name,
                     repo_url: &repo_url,
                     default_branch: &default_branch,
@@ -551,7 +568,7 @@ pub async fn dispatch_run(
     admin_token: &crate::admin_sessions::Token,
     project_public_id: database::types::Uuidv7,
     git_ref: &str,
-    job_type: database::queries::ci_runs::JobType,
+    job_type: database::queries::ci_fleet_runs::JobType,
 ) -> Result<RunSummary, Error> {
     let git_ref = validate_git_ref(git_ref)?;
 
@@ -562,13 +579,15 @@ pub async fn dispatch_run(
                 Ok(admin) => admin,
                 Err(err) => return Ok(Err(err)),
             };
-            let Some(project) =
-                database::queries::ci_projects::find_by_public_id(connection, project_public_id)
-                    .await?
+            let Some(project) = database::queries::ci_fleet_projects::find_by_public_id(
+                connection,
+                project_public_id,
+            )
+            .await?
             else {
                 return Ok(Err(Error::NotFound { entity: "project" }));
             };
-            let run = database::queries::ci_runs::create(
+            let run = database::queries::ci_fleet_runs::create(
                 connection,
                 project.id,
                 &git_ref,
@@ -616,7 +635,7 @@ pub async fn claim_run(
             else {
                 return Ok(Err(Error::Unauthenticated));
             };
-            let Some(run) = database::queries::ci_runs::claim_next_for_system(
+            let Some(run) = database::queries::ci_fleet_runs::claim_next_for_system(
                 connection,
                 machine.id,
                 &machine.nix_system,
@@ -626,7 +645,8 @@ pub async fn claim_run(
                 return Ok(Ok(None));
             };
             let Some(project) =
-                database::queries::ci_projects::find_by_id(connection, run.project_id).await?
+                database::queries::ci_fleet_projects::find_by_id(connection, run.project_id)
+                    .await?
             else {
                 return Ok(Err(Error::NotFound { entity: "project" }));
             };
@@ -658,14 +678,14 @@ pub async fn report_run_outcome(
     indexes: &blind_index::Indexes,
     worker_credential: &str,
     run_public_id: database::types::Uuidv7,
-    status: database::queries::ci_runs::RunStatus,
+    status: database::queries::ci_fleet_runs::RunStatus,
     exit_code: Option<i32>,
     log_tail: &str,
 ) -> Result<RunSummary, Error> {
     if worker_credential.trim().is_empty() {
         return Err(Error::Unauthenticated);
     }
-    if status == database::queries::ci_runs::RunStatus::Queued {
+    if status == database::queries::ci_fleet_runs::RunStatus::Queued {
         return Err(Error::InvalidArgument {
             field: "status",
             message: "must be running, succeeded, or failed",
@@ -685,14 +705,15 @@ pub async fn report_run_outcome(
                 return Ok(Err(Error::Unauthenticated));
             };
             let Some(existing) =
-                database::queries::ci_runs::find_by_public_id(connection, run_public_id).await?
+                database::queries::ci_fleet_runs::find_by_public_id(connection, run_public_id)
+                    .await?
             else {
                 return Ok(Err(Error::NotFound { entity: "run" }));
             };
             if existing.machine_id != Some(machine.id) {
                 return Ok(Err(Error::PermissionDenied("run is not assigned to this worker")));
             }
-            let updated = database::queries::ci_runs::update_outcome(
+            let updated = database::queries::ci_fleet_runs::update_outcome(
                 connection,
                 existing.id,
                 machine.id,
@@ -702,7 +723,8 @@ pub async fn report_run_outcome(
             )
             .await?;
             let Some(project) =
-                database::queries::ci_projects::find_by_id(connection, updated.project_id).await?
+                database::queries::ci_fleet_projects::find_by_id(connection, updated.project_id)
+                    .await?
             else {
                 return Ok(Err(Error::NotFound { entity: "project" }));
             };

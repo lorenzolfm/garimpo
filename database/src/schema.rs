@@ -54,12 +54,32 @@ pub mod sql_types {
     pub struct Argon2idHash;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "branch_pattern"))]
+    pub struct BranchPattern;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "ci_config_toml"))]
+    pub struct CiConfigToml;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "ci_job_type"))]
     pub struct CiJobType;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "ci_run_status"))]
     pub struct CiRunStatus;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "ci_slug"))]
+    pub struct CiSlug;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "ci_summary_markdown"))]
+    pub struct CiSummaryMarkdown;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "ci_worker_name"))]
+    pub struct CiWorkerName;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "client_address"))]
@@ -82,12 +102,48 @@ pub mod sql_types {
     pub struct GitCommit;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "git_ref_name"))]
+    pub struct GitRefName;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "github_actor"))]
+    pub struct GithubActor;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "github_login"))]
+    pub struct GithubLogin;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "github_repo_name"))]
+    pub struct GithubRepoName;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "grpc_code"))]
     pub struct GrpcCode;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "hostname"))]
     pub struct Hostname;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "job_kind"))]
+    pub struct JobKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "job_log_chunk_data"))]
+    pub struct JobLogChunkData;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "job_log_stream"))]
+    pub struct JobLogStream;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "job_name"))]
+    pub struct JobName;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "job_state"))]
+    pub struct JobState;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "key_check_blind_index"))]
@@ -126,12 +182,32 @@ pub mod sql_types {
     pub struct PairingTokenBlindIndex;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "positive_bigint"))]
+    pub struct PositiveBigint;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "positive_integer"))]
     pub struct PositiveInteger;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "positive_smallint"))]
     pub struct PositiveSmallint;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "project_visibility"))]
+    pub struct ProjectVisibility;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "run_cancel_reason"))]
+    pub struct RunCancelReason;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "run_state"))]
+    pub struct RunState;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "run_trigger_event"))]
+    pub struct RunTriggerEvent;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "sealed_admin_log"))]
@@ -148,6 +224,10 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "sealed_totp"))]
     pub struct SealedTotp;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "secret_name"))]
+    pub struct SecretName;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "sha256"))]
@@ -184,6 +264,18 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "webauthn_public_key"))]
     pub struct WebauthnPublicKey;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "worker_arch"))]
+    pub struct WorkerArch;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "worker_os"))]
+    pub struct WorkerOs;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "worker_status"))]
+    pub struct WorkerStatus;
 }
 
 diesel::table! {
@@ -422,6 +514,60 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::NonNegativeBigint;
+    use super::sql_types::JobLogStream;
+    use super::sql_types::JobLogChunkData;
+    use super::sql_types::NonNegativeInteger;
+
+    job_log_chunks (job_id, seq) {
+        job_id -> Int8,
+        seq -> NonNegativeBigint,
+        stream -> JobLogStream,
+        data -> JobLogChunkData,
+        byte_offset -> NonNegativeInteger,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::JobName;
+    use super::sql_types::JobKind;
+    use super::sql_types::WorkerArch;
+    use super::sql_types::JobState;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::PositiveSmallint;
+    use super::sql_types::NonNegativeBigint;
+    use super::sql_types::PositiveBigint;
+    use super::sql_types::CiSummaryMarkdown;
+
+    jobs (id) {
+        id -> Int8,
+        run_id -> Int8,
+        name -> JobName,
+        kind -> JobKind,
+        depends_on -> Array<Nullable<Text>>,
+        required_arch -> WorkerArch,
+        required_labels -> Array<Nullable<Text>>,
+        spec_json -> Jsonb,
+        state -> JobState,
+        attempt -> NonNegativeSmallint,
+        max_attempts -> PositiveSmallint,
+        worker_id -> Nullable<Int8>,
+        lease_id -> NonNegativeBigint,
+        lease_expires_at -> Nullable<Timestamptz>,
+        github_check_run_id -> Nullable<PositiveBigint>,
+        summary_markdown -> Nullable<CiSummaryMarkdown>,
+        exit_code -> Nullable<Int4>,
+        created_at -> Timestamptz,
+        started_at -> Nullable<Timestamptz>,
+        finished_at -> Nullable<Timestamptz>,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Tautology;
     use super::sql_types::SealedSensitive;
     use super::sql_types::SealedRegular;
@@ -550,6 +696,136 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Sha256;
+    use super::sql_types::Tautology;
+
+    pairing_tokens (id) {
+        id -> Int8,
+        token_sha256 -> Sha256,
+        labels -> Array<Nullable<Text>>,
+        created_at -> Timestamptz,
+        expires_at -> Timestamptz,
+        consumed_at -> Nullable<Timestamptz>,
+        consumed -> Nullable<Tautology>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::SecretName;
+    use super::sql_types::BranchPattern;
+    use super::sql_types::SealedSensitive;
+
+    project_secrets (id) {
+        id -> Int8,
+        project_id -> Int8,
+        name -> SecretName,
+        branch_pattern -> BranchPattern,
+        ciphertext -> SealedSensitive,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::CiSlug;
+    use super::sql_types::GithubLogin;
+    use super::sql_types::GithubRepoName;
+    use super::sql_types::PositiveBigint;
+    use super::sql_types::ProjectVisibility;
+    use super::sql_types::CiConfigToml;
+
+    projects (id) {
+        id -> Int8,
+        slug -> CiSlug,
+        github_owner -> GithubLogin,
+        github_repo -> GithubRepoName,
+        github_repo_id -> PositiveBigint,
+        installation_id -> PositiveBigint,
+        visibility -> ProjectVisibility,
+        trusted_authors_only -> Bool,
+        trusted_authors -> Array<Nullable<Text>>,
+        allow_forks -> Bool,
+        default_labels -> Array<Nullable<Text>>,
+        config_override_toml -> Nullable<CiConfigToml>,
+        enabled -> Bool,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::RunTriggerEvent;
+    use super::sql_types::GitRefName;
+    use super::sql_types::GitCommit;
+    use super::sql_types::PositiveInteger;
+    use super::sql_types::GithubActor;
+    use super::sql_types::RunState;
+    use super::sql_types::RunCancelReason;
+    use super::sql_types::PositiveBigint;
+
+    runs (id) {
+        id -> Int8,
+        project_id -> Int8,
+        trigger_event -> RunTriggerEvent,
+        ref_name -> GitRefName,
+        head_sha -> GitCommit,
+        base_sha -> Nullable<GitCommit>,
+        pr_number -> Nullable<PositiveInteger>,
+        actor -> GithubActor,
+        state -> RunState,
+        cancel_reason -> Nullable<RunCancelReason>,
+        version -> PositiveBigint,
+        created_at -> Timestamptz,
+        started_at -> Nullable<Timestamptz>,
+        finished_at -> Nullable<Timestamptz>,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::CiWorkerName;
+    use super::sql_types::Tautology;
+    use super::sql_types::Sha256;
+    use super::sql_types::WorkerStatus;
+    use super::sql_types::WorkerOs;
+    use super::sql_types::WorkerArch;
+    use super::sql_types::PositiveInteger;
+    use super::sql_types::NonNegativeBigint;
+    use super::sql_types::PositiveSmallint;
+
+    workers (id) {
+        id -> Int8,
+        name -> CiWorkerName,
+        paired_from_token_id -> Int8,
+        token_consumed -> Tautology,
+        token_sha256 -> Nullable<Sha256>,
+        status -> WorkerStatus,
+        os -> WorkerOs,
+        arch -> WorkerArch,
+        cpu_cores -> PositiveInteger,
+        memory_mib -> PositiveInteger,
+        disk_free_mib -> NonNegativeBigint,
+        cap_nix -> Bool,
+        cap_nix_eval_jobs -> Bool,
+        cap_podman -> Bool,
+        cap_docker -> Bool,
+        cap_attic -> Bool,
+        labels -> Array<Nullable<Text>>,
+        max_concurrency -> PositiveSmallint,
+        paused -> Bool,
+        accepting_work -> Bool,
+        created_at -> Timestamptz,
+        last_heartbeat_at -> Timestamptz,
+        revoked_at -> Nullable<Timestamptz>,
+    }
+}
+
 diesel::joinable!(admin_log_answers -> admin_logs (admin_log_id));
 diesel::joinable!(admin_logs -> admin_sessions (admin_session_id));
 diesel::joinable!(admin_passkey_challenges -> admin_users (admin_user_id));
@@ -566,3 +842,8 @@ diesel::joinable!(ci_runs -> ci_machines (machine_id));
 diesel::joinable!(ci_runs -> ci_projects (project_id));
 diesel::joinable!(cron_runs -> crons (key));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
+diesel::joinable!(job_log_chunks -> jobs (job_id));
+diesel::joinable!(jobs -> runs (run_id));
+diesel::joinable!(jobs -> workers (worker_id));
+diesel::joinable!(project_secrets -> projects (project_id));
+diesel::joinable!(runs -> projects (project_id));

@@ -54,7 +54,10 @@ impl Served {
         let (sessions, _close_sessions) =
             database_runtime::Sessions::new(test_database.database_url());
         let cipher = std::sync::Arc::new(seal::testing::cipher());
-        let watches = garimpo::watch::Builder::bounded(STREAMS_MAX, IDLE_MAX).build();
+        let mut watches = garimpo::watch::Builder::bounded(STREAMS_MAX, IDLE_MAX);
+        let run_watch = watches.hub::<features::ci_watch::RunWatch>();
+        let job_logs_watch = watches.hub::<features::ci_watch::JobLogsWatch>();
+        let watches = watches.build();
         let indexes = std::sync::Arc::new(blind_index::testing::indexes());
         let schedule = std::sync::Arc::new(garimpo::cron::Schedule::new(garimpo::crons::CRONS)?);
         let admin = handlers::grpc::admin::AdminState {
@@ -67,7 +70,13 @@ impl Served {
             relying_party: std::sync::Arc::new(crate::testing::relying_party()),
             schedule,
         };
-        let state = handlers::state::AppState { database: pool, cipher, indexes };
+        let state = handlers::state::AppState {
+            database: pool,
+            cipher,
+            indexes,
+            run_watch,
+            job_logs_watch,
+        };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address: std::net::SocketAddr = listener.local_addr()?;
