@@ -1,12 +1,170 @@
 syntax = "proto3";
 package garimpo.v1;
 
+import "google/protobuf/timestamp.proto";
+
 service GarimpoService {
   rpc Ping(PingRequest) returns (PingResponse);
+  rpc GetOverview(GetOverviewRequest) returns (GetOverviewResponse);
+  rpc IssuePairingToken(IssuePairingTokenRequest) returns (IssuePairingTokenResponse);
+  rpc RegisterMachine(RegisterMachineRequest) returns (RegisterMachineResponse);
+  rpc MachineHeartbeat(MachineHeartbeatRequest) returns (MachineHeartbeatResponse);
+  rpc ListMachines(ListMachinesRequest) returns (ListMachinesResponse);
+  rpc RegisterProject(RegisterProjectRequest) returns (RegisterProjectResponse);
+  rpc ListFleetProjects(ListFleetProjectsRequest) returns (ListFleetProjectsResponse);
+  rpc DispatchRun(DispatchRunRequest) returns (DispatchRunResponse);
+  rpc ListFleetRuns(ListFleetRunsRequest) returns (ListFleetRunsResponse);
+  rpc ClaimRun(ClaimRunRequest) returns (ClaimRunResponse);
+  rpc ReportRunOutcome(ReportRunOutcomeRequest) returns (ReportRunOutcomeResponse);
 }
 
 message PingRequest {}
 
 message PingResponse {
   string message = 1;
+}
+
+message Machine {
+  string id = 1;
+  string name = 2;
+  string os = 3;
+  string arch = 4;
+  string nix_system = 5;
+  uint32 cpu_cores = 6;
+  bool online = 7;
+  google.protobuf.Timestamp last_heartbeat_at = 8;
+  google.protobuf.Timestamp created_at = 9;
+}
+
+message FleetProject {
+  string id = 1;
+  string name = 2;
+  string repo_url = 3;
+  string default_branch = 4;
+  string target_nix_system = 5;
+  google.protobuf.Timestamp created_at = 6;
+}
+
+message FleetRun {
+  string id = 1;
+  string project_id = 2;
+  string project_name = 3;
+  string machine_id = 4;
+  string machine_name = 5;
+  string git_ref = 6;
+  string job_type = 7;
+  string target_nix_system = 8;
+  string status = 9;
+  optional int32 exit_code = 10;
+  string log_tail = 11;
+  google.protobuf.Timestamp created_at = 12;
+  google.protobuf.Timestamp started_at = 13;
+  google.protobuf.Timestamp finished_at = 14;
+}
+
+message GetOverviewRequest {}
+
+message GetOverviewResponse {
+  google.protobuf.Timestamp server_time = 1;
+  repeated Machine machines = 2;
+  repeated FleetProject projects = 3;
+  repeated FleetRun runs = 4;
+}
+
+message IssuePairingTokenRequest {
+  string label = 1;
+}
+
+message IssuePairingTokenResponse {
+  string token = 1;
+  google.protobuf.Timestamp expires_at = 2;
+}
+
+message RegisterMachineRequest {
+  string pairing_token = 1;
+  string name = 2;
+  string os = 3;
+  string arch = 4;
+  string nix_system = 5;
+  uint32 cpu_cores = 6;
+}
+
+message RegisterMachineResponse {
+  Machine machine = 1;
+  string worker_credential = 2;
+}
+
+message MachineHeartbeatRequest {
+  string os = 1;
+  string arch = 2;
+  string nix_system = 3;
+  uint32 cpu_cores = 4;
+}
+
+message MachineHeartbeatResponse {
+  Machine machine = 1;
+}
+
+message ListMachinesRequest {}
+
+message ListMachinesResponse {
+  repeated Machine machines = 1;
+}
+
+message RegisterProjectRequest {
+  string name = 1;
+  string repo_url = 2;
+  string default_branch = 3;
+  string target_nix_system = 4;
+}
+
+message RegisterProjectResponse {
+  FleetProject project = 1;
+}
+
+message ListFleetProjectsRequest {}
+
+message ListFleetProjectsResponse {
+  repeated FleetProject projects = 1;
+}
+
+message DispatchRunRequest {
+  string project_id = 1;
+  string git_ref = 2;
+  string job_type = 3;
+}
+
+message DispatchRunResponse {
+  FleetRun run = 1;
+}
+
+message ListFleetRunsRequest {
+  optional string project_id = 1;
+  optional string status = 2;
+}
+
+message ListFleetRunsResponse {
+  repeated FleetRun runs = 1;
+}
+
+message ClaimRunRequest {}
+
+message ClaimedRun {
+  FleetRun run = 1;
+  string repo_url = 2;
+}
+
+message ClaimRunResponse {
+  optional ClaimedRun claimed = 1;
+}
+
+message ReportRunOutcomeRequest {
+  string run_id = 1;
+  string status = 2;
+  optional int32 exit_code = 3;
+  string log_tail = 4;
+}
+
+message ReportRunOutcomeResponse {
+  FleetRun run = 1;
 }

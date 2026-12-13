@@ -37,7 +37,10 @@ const GARIMPO_V1_FILES: &[&str] = &[
 ];
 
 const GARIMPO_V1_SKIP_DEBUG: &[&str] = &[
+    ".garimpo.v1.CreateFleetPairingTokenResponse",
     ".garimpo.v1.CreatePairingTokenResponse",
+    ".garimpo.v1.RegisterMachineRequest",
+    ".garimpo.v1.RegisterMachineResponse",
     ".garimpo.v1.PairRequest",
     ".garimpo.v1.PairResponse",
     ".garimpo.v1.UpsertProjectSecretRequest",

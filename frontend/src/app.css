@@ -1,8 +1,30 @@
 @import "tailwindcss";
 
 @theme {
+  --color-surface: #111317;
+  --color-surface-dim: #111317;
+  --color-surface-container-lowest: #0c0e11;
+  --color-surface-container-low: #1a1c1f;
+  --color-surface-container: #1e2023;
+  --color-surface-container-high: #282a2d;
+  --color-surface-container-highest: #333538;
+  --color-surface-bright: #37393d;
+  --color-on-surface: #e2e2e6;
+  --color-on-surface-variant: #d8c3ad;
+  --color-outline: #a08e7a;
+  --color-outline-variant: #534434;
+  --color-primary: #ffc174;
+  --color-primary-container: #f59e0b;
+  --color-on-primary: #2a1700;
+  --color-on-primary-fixed: #2a1700;
+  --color-secondary: #4edea3;
+  --color-tertiary: #ffbbbe;
+  --color-error: #ffb4ab;
+  --color-error-container: #93000a;
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
   --color-canvas: #090a0d;
-  --color-surface: #111318;
   --color-surface-header: #0d0f14;
   --color-surface-elevated: #151820;
   --color-surface-subtle: rgb(255 255 255 / 0.03);
@@ -35,6 +57,10 @@
 
   --radius-control: 0.375rem;
   --radius-card: 1rem;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
 @layer base {

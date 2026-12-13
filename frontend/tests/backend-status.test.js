@@ -58,6 +58,6 @@ describe("overview page", () => {
   it("server-renders a checking status without blocking on the backend", () => {
     const { body } = render(page, { props: { data: { backend: new Promise(() => {}) } } });
     assert.match(body, /role="status"[^>]*>[\s\S]*Checking control plane…/);
-    assert.doesNotMatch(body, /<button/);
+    assert.doesNotMatch(body, /Retry/);
   });
 });

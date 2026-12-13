@@ -1,4 +1,5 @@
 pub mod batch;
+pub mod client;
 pub mod config;
 pub mod logs;
 pub mod nix;
@@ -29,7 +30,9 @@ usage: garimpo-worker <command> [options]
 
 commands:
   info                        show detected machine capabilities and nix system
+  pair [options]              pair this machine with a garimpo server (--server, --token)
   run [options]               pair with garimpo, then lease and run jobs until SIGTERM
+  run-fleet [options]         run the fleet worker daemon (--config, --poll-interval, --once)
   validate-config [path]      parse and validate a ci.toml file
   eval-nix <repo> [options]   stream ReportEvalJobs JSON for a flake repository
   run-local <repo> [options]  execute Nix checks and ci.toml steps locally
@@ -78,6 +81,28 @@ const _: () =
     assert!(NixSystem::from_rust_target(std::env::consts::ARCH, std::env::consts::OS).is_some());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairOptions {
+    pub server: String,
+    pub token: String,
+    pub name: Option<String>,
+    pub config: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonOptions {
+    pub config: Option<std::path::PathBuf>,
+    pub poll_interval_secs: u64,
+    pub heartbeat_interval_secs: u64,
+    pub once: bool,
+}
+
+impl Default for DaemonOptions {
+    fn default() -> Self {
+        Self { config: None, poll_interval_secs: 5, heartbeat_interval_secs: 20, once: false }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalNixArgs {
     pub repo_path: std::path::PathBuf,
     pub flake_ref: Option<String>,
@@ -103,6 +128,8 @@ pub struct RunLocalArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Info,
+    Pair(PairOptions),
+    RunFleet(DaemonOptions),
     ValidateConfig {
         path: std::path::PathBuf,
     },
@@ -125,6 +152,7 @@ pub enum UsageError {
     UnknownCommand(String),
     UnexpectedArgument(String),
     MissingOptionValue(&'static str),
+    MissingRequiredOption(&'static str),
     InvalidOptionValue { option: &'static str, value: String },
     InvalidOption(String),
     Run(crate::options::OptionError),
@@ -142,6 +170,9 @@ impl std::fmt::Display for UsageError {
             Self::MissingOptionValue(option) => {
                 write!(f, "missing value for {option}\n\n{USAGE}")
             },
+            Self::MissingRequiredOption(option) => {
+                write!(f, "missing required option {option}\n\n{USAGE}")
+            },
             Self::InvalidOptionValue { option, value } => {
                 write!(f, "invalid value {value:?} for {option}\n\n{USAGE}")
             },
@@ -152,6 +183,96 @@ impl std::fmt::Display for UsageError {
 }
 
 impl std::error::Error for UsageError {}
+
+fn next_optional_utf8<I, S>(iter: &mut I) -> Result<Option<String>, UsageError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    match iter.next() {
+        None => Ok(None),
+        Some(value) => value
+            .as_ref()
+            .to_str()
+            .map(|text| Some(text.to_owned()))
+            .ok_or(UsageError::NonUtf8Argument),
+    }
+}
+
+fn parse_pair<I, S>(iter: &mut I) -> Result<PairOptions, UsageError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut server = None;
+    let mut token = None;
+    let mut name = None;
+    let mut config = None;
+
+    while let Some(arg) = next_optional_utf8(iter)? {
+        match arg.as_str() {
+            "--server" => {
+                let value = next_utf8(iter, "--server")?;
+                server = Some(value);
+            },
+            "--token" => {
+                let value = next_utf8(iter, "--token")?;
+                token = Some(value);
+            },
+            "--name" => {
+                let value = next_utf8(iter, "--name")?;
+                name = Some(value);
+            },
+            "--config" => {
+                let value = next_utf8(iter, "--config")?;
+                config = Some(std::path::PathBuf::from(value));
+            },
+            _ => return Err(UsageError::UnexpectedArgument(arg)),
+        }
+    }
+
+    let server = server.ok_or(UsageError::MissingRequiredOption("--server"))?;
+    let token = token.ok_or(UsageError::MissingRequiredOption("--token"))?;
+    Ok(PairOptions { server, token, name, config })
+}
+
+fn parse_run_fleet<I, S>(iter: &mut I) -> Result<DaemonOptions, UsageError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut options = DaemonOptions::default();
+
+    while let Some(arg) = next_optional_utf8(iter)? {
+        match arg.as_str() {
+            "--config" => {
+                let value = next_utf8(iter, "--config")?;
+                options.config = Some(std::path::PathBuf::from(value));
+            },
+            "--poll-interval" => {
+                let value = next_utf8(iter, "--poll-interval")?;
+                let secs =
+                    value.parse::<u64>().ok().filter(|&n| n > 0).ok_or(
+                        UsageError::InvalidOptionValue { option: "--poll-interval", value },
+                    )?;
+                options.poll_interval_secs = secs;
+            },
+            "--heartbeat-interval" => {
+                let value = next_utf8(iter, "--heartbeat-interval")?;
+                let secs = value.parse::<u64>().ok().filter(|&n| n > 0).ok_or(
+                    UsageError::InvalidOptionValue { option: "--heartbeat-interval", value },
+                )?;
+                options.heartbeat_interval_secs = secs;
+            },
+            "--once" => {
+                options.once = true;
+            },
+            _ => return Err(UsageError::UnexpectedArgument(arg)),
+        }
+    }
+
+    Ok(options)
+}
 
 impl Command {
     pub fn parse<I, S>(args: I) -> Result<Self, UsageError>
@@ -167,6 +288,8 @@ impl Command {
             return Err(UsageError::NonUtf8Argument);
         };
         match first {
+            "pair" => parse_pair(&mut iter).map(Self::Pair),
+            "run-fleet" => parse_run_fleet(&mut iter).map(Self::RunFleet),
             "run" => parse_run(iter),
             "info" => {
                 reject_extra(iter)?;
@@ -214,6 +337,11 @@ where
             return Err(UsageError::NonUtf8Argument);
         };
         rest.push(argument.to_owned());
+    }
+    if rest.iter().any(|arg| {
+        matches!(arg.as_str(), "--config" | "--poll-interval" | "--heartbeat-interval" | "--once")
+    }) {
+        return parse_run_fleet(&mut rest.into_iter()).map(Command::RunFleet);
     }
     let options = crate::options::RunOptions::parse(rest).map_err(UsageError::Run)?;
     Ok(Command::Run(Box::new(options)))
@@ -702,6 +830,7 @@ pub enum RunError {
     Batch(crate::batch::BatchError),
     Serialize(serde_json::Error),
     Write(std::io::Error),
+    Worker(client::WorkerError),
     Config(crate::config::ConfigError),
     Nix(crate::nix::NixError),
     Pipeline(crate::pipeline::PipelineError),
@@ -717,6 +846,7 @@ impl std::fmt::Display for RunError {
             Self::Batch(error) => std::fmt::Display::fmt(error, f),
             Self::Serialize(error) => write!(f, "failed to serialize batch report: {error}"),
             Self::Write(error) => std::fmt::Display::fmt(error, f),
+            Self::Worker(error) => std::fmt::Display::fmt(error, f),
             Self::Config(error) => std::fmt::Display::fmt(error, f),
             Self::Nix(error) => std::fmt::Display::fmt(error, f),
             Self::Pipeline(error) => std::fmt::Display::fmt(error, f),
@@ -734,6 +864,7 @@ impl std::error::Error for RunError {
             Self::Batch(error) => Some(error),
             Self::Serialize(error) => Some(error),
             Self::Write(error) | Self::Runtime(error) => Some(error),
+            Self::Worker(error) => Some(error),
             Self::Config(error) => Some(error),
             Self::Nix(error) => Some(error),
             Self::Pipeline(error) => Some(error),
@@ -752,6 +883,7 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
             writeln!(out, "arch: {}", host.arch()).map_err(RunError::Write)?;
             writeln!(out, "nix_system: {}", host.nix_system()).map_err(RunError::Write)?;
             writeln!(out, "cpu_cores: {}", host.cpu_cores()).map_err(RunError::Write)?;
+            out.flush().map_err(RunError::Write)?;
         },
         Command::ValidateConfig { path } => {
             let config =
@@ -878,9 +1010,19 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
         },
         Command::Version => {
             writeln!(out, "garimpo-worker {VERSION}").map_err(RunError::Write)?;
+            out.flush().map_err(RunError::Write)?;
         },
         Command::Help => {
             writeln!(out, "{USAGE}").map_err(RunError::Write)?;
+            out.flush().map_err(RunError::Write)?;
+        },
+        Command::Pair(options) => {
+            let runtime = tokio::runtime::Runtime::new().map_err(RunError::Write)?;
+            runtime.block_on(client::pair_machine(options, out)).map_err(RunError::Worker)?;
+        },
+        Command::RunFleet(options) => {
+            let runtime = tokio::runtime::Runtime::new().map_err(RunError::Write)?;
+            runtime.block_on(client::run_daemon(options, out)).map_err(RunError::Worker)?;
         },
         Command::Run(options) => {
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -892,7 +1034,6 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
                 .map_err(RunError::Agent)?;
         },
     }
-    out.flush().map_err(RunError::Write)?;
     Ok(())
 }
 
@@ -974,6 +1115,41 @@ mod tests {
         assert_eq!(crate::Command::parse(["-h"]), Ok(crate::Command::Help));
         assert_eq!(crate::Command::parse(["help"]), Ok(crate::Command::Help));
         assert_eq!(
+            crate::Command::parse([
+                "pair",
+                "--server",
+                "127.0.0.1:50051",
+                "--token",
+                "secret-token",
+                "--name",
+                "homelab-2",
+            ]),
+            Ok(crate::Command::Pair(crate::PairOptions {
+                server: "127.0.0.1:50051".to_owned(),
+                token: "secret-token".to_owned(),
+                name: Some("homelab-2".to_owned()),
+                config: None,
+            }))
+        );
+        assert_eq!(
+            crate::Command::parse(["run", "--once", "--poll-interval", "2"]),
+            Ok(crate::Command::RunFleet(crate::DaemonOptions {
+                config: None,
+                poll_interval_secs: 2,
+                heartbeat_interval_secs: 20,
+                once: true,
+            }))
+        );
+        assert_eq!(
+            crate::Command::parse(["run-fleet", "--once", "--poll-interval", "2"]),
+            Ok(crate::Command::RunFleet(crate::DaemonOptions {
+                config: None,
+                poll_interval_secs: 2,
+                heartbeat_interval_secs: 20,
+                once: true,
+            }))
+        );
+        assert_eq!(
             crate::Command::parse(["validate-config", "ci.toml"]),
             Ok(crate::Command::ValidateConfig { path: std::path::PathBuf::from("ci.toml") })
         );
@@ -1021,6 +1197,10 @@ mod tests {
         assert_eq!(
             crate::Command::parse(["info", "extra"]),
             Err(crate::UsageError::UnexpectedArgument("extra".to_owned()))
+        );
+        assert_eq!(
+            crate::Command::parse(["pair", "--server", "127.0.0.1:50051"]),
+            Err(crate::UsageError::MissingRequiredOption("--token"))
         );
         assert!(matches!(
             crate::Command::parse(["eval-nix", "/tmp/repo", "--extra-output", "#bad"]),
