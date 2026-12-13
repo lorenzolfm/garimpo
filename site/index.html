@@ -531,6 +531,7 @@ nix build .#image .#workerImage .#webImage</code></pre>
 # macOS exports: garimpo.darwinModules.garimpo-worker
 services.garimpo-worker = {
   enable = true;
+  serverUrl = "https://garimpo.example.internal";
   availabilityGate.enable = true;
 };</code></pre>
               </div>

@@ -17,13 +17,17 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
 
     steps:
       - name: Checkout garimpo
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
@@ -35,6 +39,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push site image
+        id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
           context: site
@@ -53,20 +58,47 @@ jobs:
           path: homelab
 
       - name: Update image tag in homelab
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
+          set -euo pipefail
           cd homelab
           manifest="apps/garimpo-site/app.yaml"
-          prefix="image: docker.io/lorenzolfm/garimpo-site:"
-          if ! grep -q "$prefix" "$manifest"; then
-            echo "::error::no garimpo-site image line in $manifest"
+          if [ ! -f "$manifest" ]; then
+            echo "::error::missing homelab manifest $manifest"
             exit 1
           fi
-          sed -i "s|${prefix}.*|${prefix}${GITHUB_SHA}|" "$manifest"
+          if [[ ! "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::invalid GITHUB_SHA: $GITHUB_SHA"
+            exit 1
+          fi
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::invalid image digest: $IMAGE_DIGEST"
+            exit 1
+          fi
+          repo="docker.io/lorenzolfm/garimpo-site"
+          re="^([[:space:]]*)image:[[:space:]]+docker\.io/lorenzolfm/garimpo-site:"
+          re="${re}[^[:space:]]+[[:space:]]*$"
+          matches="$(grep -Ec "$re" "$manifest" || true)"
+          if [ "$matches" -ne 1 ]; then
+            echo "::error::expected 1 garimpo-site image line in $manifest, found $matches"
+            exit 1
+          fi
+          target="image: ${repo}:${GITHUB_SHA}@${IMAGE_DIGEST}"
+          sed -Ei "s|${re}|\1${target}|" "$manifest"
+          verify="^([[:space:]]*)image: docker\.io/lorenzolfm/garimpo-site:"
+          verify="${verify}${GITHUB_SHA}@${IMAGE_DIGEST}$"
+          updated="$(grep -Ec "$verify" "$manifest" || true)"
+          if [ "$updated" -ne 1 ]; then
+            echo "::error::postcondition failed: expected 1 updated line in $manifest"
+            exit 1
+          fi
 
       - name: Commit and push to homelab
         run: |
+          set -euo pipefail
           cd homelab
-          if git diff --quiet; then
+          if git diff --quiet -- apps/garimpo-site/app.yaml; then
             echo "image tag already up to date"
             exit 0
           fi
@@ -74,4 +106,14 @@ jobs:
           git config user.email "actions@github.com"
           git add apps/garimpo-site/app.yaml
           git commit -m "Update garimpo-site image to ${GITHUB_SHA}"
-          git push
+          attempts_max=3
+          for attempt in $(seq 1 "$attempts_max"); do
+            if git push; then
+              exit 0
+            fi
+            if [ "$attempt" -eq "$attempts_max" ]; then
+              echo "::error::git push failed after $attempts_max attempts"
+              exit 1
+            fi
+            git pull --rebase
+          done
