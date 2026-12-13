@@ -208,13 +208,35 @@ async fn admin_create_refuses_keys_other_than_the_databases() {
 #[tokio::test]
 async fn arguments_that_name_no_command_are_refused_with_the_usage() {
     let directory = crate::directory("arguments_that_name_no_command");
-    let arguments = [&["admin"][..], &["admin", "create", "admin@example.com"], &["serve"]];
+    let arguments = [
+        &["admin"][..],
+        &["admin", "create", "admin@example.com"],
+        &["admin", "admin@example.com"],
+        &["serve", "now"],
+    ];
     for arguments in arguments {
         let refused = crate::binary(&directory, &[]).args(arguments).output().await.unwrap();
 
-        assert_eq!(refused.status.code(), Some(1), "{arguments:?}");
+        assert_eq!(refused.status.code(), Some(2), "{arguments:?}");
+        assert_eq!(String::from_utf8(refused.stdout).unwrap(), "", "{arguments:?}");
         let stderr = String::from_utf8(refused.stderr).unwrap();
         assert!(stderr.contains("usage: garimpo"), "{arguments:?}: {stderr}");
+        assert!(!stderr.contains("admin@example.com"), "{arguments:?}: {stderr}");
+    }
+}
+
+#[tokio::test]
+async fn help_and_version_answer_on_stdout_with_no_settings() {
+    let directory = crate::directory("help_and_version_answer_with_no_settings");
+    let version = format!("garimpo {}\n", env!("CARGO_PKG_VERSION"));
+    let answers = [("--help", "usage: garimpo"), ("-h", "usage: garimpo"), ("-V", &version)];
+    for (argument, said) in answers {
+        let answered = crate::binary(&directory, &[]).arg(argument).output().await.unwrap();
+
+        assert_eq!(answered.status.code(), Some(0), "{argument}: {answered:?}");
+        assert_eq!(String::from_utf8(answered.stderr).unwrap(), "", "{argument}");
+        let stdout = String::from_utf8(answered.stdout).unwrap();
+        assert!(stdout.starts_with(said), "{argument}: {stdout}");
     }
 }
 

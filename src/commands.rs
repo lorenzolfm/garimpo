@@ -1,38 +1,136 @@
 use std::io::BufRead as _;
 
-const USAGE: &str = "usage: garimpo, to serve, or garimpo admin create, garimpo admin \
-                     deactivate or garimpo admin remove-passkeys, with the email on stdin";
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[derive(Debug, PartialEq)]
+const USAGE: &str = "\
+usage: garimpo [command]
+
+commands:
+  serve                  run the server (default when no command is given)
+  admin create           create an admin user (reads email from stdin)
+  admin deactivate       deactivate an admin user (reads email from stdin)
+  admin remove-passkeys  remove all passkeys for an admin user (reads email from stdin)
+  --version              print garimpo version
+  --help                 show this help message";
+
+const _: () = assert!(matches!(VERSION.as_bytes(), [_, ..]));
+const _: () = assert!(matches!(USAGE.as_bytes(), [_, ..]));
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Command {
     Serve,
-    AdminCreate,
-    AdminDeactivate,
-    AdminRemovePasskeys,
+    Admin(AdminCommand),
+    Version,
+    Help,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdminCommand {
+    Create,
+    Deactivate,
+    RemovePasskeys,
+}
+
+impl AdminCommand {
+    fn parse(word: &str) -> Option<Self> {
+        match word {
+            "create" => Some(Self::Create),
+            "deactivate" => Some(Self::Deactivate),
+            "remove-passkeys" => Some(Self::RemovePasskeys),
+            _ => None,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Deactivate => "deactivate",
+            Self::RemovePasskeys => "remove-passkeys",
+        }
+    }
+}
+
+/// A refusal of the command line. No variant carries an argument: an operator who puts the
+/// email in the wrong place (`garimpo admin admin@example.com`) must not see it echoed to
+/// stderr, which a service manager may keep in its journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsageError {
+    NonUtf8Argument,
+    UnknownCommand,
+    MissingAdminSubcommand,
+    UnknownAdminSubcommand,
+    UnexpectedArgument,
+    UnexpectedAdminArgument(AdminCommand),
+}
+
+impl std::fmt::Display for UsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonUtf8Argument => write!(f, "argument is not valid UTF-8\n\n{USAGE}"),
+            Self::UnknownCommand => write!(f, "unknown command\n\n{USAGE}"),
+            Self::MissingAdminSubcommand => write!(f, "missing admin subcommand\n\n{USAGE}"),
+            Self::UnknownAdminSubcommand => write!(f, "unknown admin subcommand\n\n{USAGE}"),
+            Self::UnexpectedArgument => {
+                write!(f, "unexpected argument after the command\n\n{USAGE}")
+            },
+            Self::UnexpectedAdminArgument(admin) => write!(
+                f,
+                "unexpected argument for 'admin {}': pipe the email on stdin instead of passing \
+                 it as a command-line argument\n\n{USAGE}",
+                admin.name()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for UsageError {}
 
 impl Command {
     pub(crate) fn parse(
         arguments: impl IntoIterator<Item = std::ffi::OsString>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, UsageError> {
         let arguments: Vec<std::ffi::OsString> = arguments.into_iter().collect();
         let mut words = Vec::with_capacity(arguments.len());
         for argument in arguments {
-            let word = argument.into_string().map_err(|_| format!("not UTF-8: {USAGE}"))?;
+            let word = argument.into_string().map_err(|_| UsageError::NonUtf8Argument)?;
             words.push(word);
         }
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
         match words.as_slice() {
             [] => Ok(Self::Serve),
-            [admin, create] if admin == "admin" && create == "create" => Ok(Self::AdminCreate),
-            [admin, deactivate] if admin == "admin" && deactivate == "deactivate" => {
-                Ok(Self::AdminDeactivate)
+            ["admin"] => Err(UsageError::MissingAdminSubcommand),
+            ["admin", subcommand, rest @ ..] => {
+                let admin =
+                    AdminCommand::parse(subcommand).ok_or(UsageError::UnknownAdminSubcommand)?;
+                match rest {
+                    [] => Ok(Self::Admin(admin)),
+                    [_, ..] => Err(UsageError::UnexpectedAdminArgument(admin)),
+                }
             },
-            [admin, remove] if admin == "admin" && remove == "remove-passkeys" => {
-                Ok(Self::AdminRemovePasskeys)
+            [command, rest @ ..] => {
+                let command = match *command {
+                    "serve" => Self::Serve,
+                    "--version" | "-V" | "version" => Self::Version,
+                    "--help" | "-h" | "help" => Self::Help,
+                    _ => return Err(UsageError::UnknownCommand),
+                };
+                match rest {
+                    [] => Ok(command),
+                    [_, ..] => Err(UsageError::UnexpectedArgument),
+                }
             },
-            _ => Err(USAGE.to_owned()),
         }
     }
+}
+
+pub(crate) fn write_usage(out: &mut impl std::io::Write) -> std::io::Result<()> {
+    writeln!(out, "{USAGE}")?;
+    out.flush()
+}
+
+pub(crate) fn write_version(out: &mut impl std::io::Write) -> std::io::Result<()> {
+    writeln!(out, "garimpo {VERSION}")?;
+    out.flush()
 }
 
 pub(crate) async fn admin_create(settings: crate::environment::Settings) -> Result<(), String> {
@@ -460,38 +558,83 @@ mod tests {
         assert_eq!(format!("{host}\n"), read);
     }
 
-    fn parse(arguments: &[&str]) -> Result<crate::commands::Command, String> {
+    fn parse(arguments: &[&str]) -> Result<crate::commands::Command, crate::commands::UsageError> {
         crate::commands::Command::parse(arguments.iter().map(std::ffi::OsString::from))
     }
 
     #[test]
-    fn no_arguments_serve_and_each_admin_command_takes_none() {
-        assert_eq!(parse(&[]), Ok(crate::commands::Command::Serve));
-        assert_eq!(parse(&["admin", "create"]), Ok(crate::commands::Command::AdminCreate));
-        assert_eq!(parse(&["admin", "deactivate"]), Ok(crate::commands::Command::AdminDeactivate));
+    fn parses_known_commands_and_help_and_version_flags() {
+        use crate::commands::AdminCommand;
+        use crate::commands::Command;
+
+        assert_eq!(parse(&[]), Ok(Command::Serve));
+        assert_eq!(parse(&["serve"]), Ok(Command::Serve));
+        assert_eq!(parse(&["admin", "create"]), Ok(Command::Admin(AdminCommand::Create)));
+        assert_eq!(parse(&["admin", "deactivate"]), Ok(Command::Admin(AdminCommand::Deactivate)));
         assert_eq!(
             parse(&["admin", "remove-passkeys"]),
-            Ok(crate::commands::Command::AdminRemovePasskeys)
+            Ok(Command::Admin(AdminCommand::RemovePasskeys))
         );
+        for help in ["--help", "-h", "help"] {
+            assert_eq!(parse(&[help]), Ok(Command::Help), "{help}");
+        }
+        for version in ["--version", "-V", "version"] {
+            assert_eq!(parse(&[version]), Ok(Command::Version), "{version}");
+        }
     }
 
     #[test]
-    fn any_other_arguments_are_refused_with_the_usage() {
+    fn refuses_other_arguments_naming_what_was_wrong_without_echoing_them() {
+        use crate::commands::AdminCommand;
+        use crate::commands::UsageError;
+
+        let email = "admin@example.com";
         let refused = [
-            &["serve"][..],
-            &["admin"],
-            &["admin", "create", "admin@example.com"],
-            &["admin", "create", "a@b", "c@d"],
-            &["admin", "delete"],
-            &["admin", "deactivate", "admin@example.com"],
-            &["admin", "remove-passkeys", "admin@example.com"],
-            &["admin", "remove_passkeys"],
-            &["Admin", "create"],
-            &["admin", "Deactivate"],
-            &["--help"],
+            (&["admin"][..], UsageError::MissingAdminSubcommand),
+            (&["admin", "delete"], UsageError::UnknownAdminSubcommand),
+            (&["admin", "remove_passkeys"], UsageError::UnknownAdminSubcommand),
+            (&["admin", "Deactivate"], UsageError::UnknownAdminSubcommand),
+            (&["admin", email], UsageError::UnknownAdminSubcommand),
+            (&["admin", email, "create"], UsageError::UnknownAdminSubcommand),
+            (&["Admin", "create"], UsageError::UnknownCommand),
+            (&[email], UsageError::UnknownCommand),
+            (&["serve", email], UsageError::UnexpectedArgument),
+            (&["--help", email], UsageError::UnexpectedArgument),
+            (&["--version", email], UsageError::UnexpectedArgument),
+            (
+                &["admin", "create", email],
+                UsageError::UnexpectedAdminArgument(AdminCommand::Create),
+            ),
+            (
+                &["admin", "create", "a@b", "c@d"],
+                UsageError::UnexpectedAdminArgument(AdminCommand::Create),
+            ),
+            (
+                &["admin", "deactivate", email],
+                UsageError::UnexpectedAdminArgument(AdminCommand::Deactivate),
+            ),
+            (
+                &["admin", "remove-passkeys", email],
+                UsageError::UnexpectedAdminArgument(AdminCommand::RemovePasskeys),
+            ),
         ];
-        for arguments in refused {
-            assert_eq!(parse(arguments), Err(crate::commands::USAGE.to_owned()), "{arguments:?}");
+        for (arguments, expected) in refused {
+            let error = parse(arguments).unwrap_err();
+            assert_eq!(error, expected, "{arguments:?}");
+            let message = error.to_string();
+            assert!(message.ends_with(crate::commands::USAGE), "{message}");
+            assert!(!message.contains(email), "{message}");
+        }
+
+        let admin_arguments = [
+            (AdminCommand::Create, "admin create"),
+            (AdminCommand::Deactivate, "admin deactivate"),
+            (AdminCommand::RemovePasskeys, "admin remove-passkeys"),
+        ];
+        for (admin, named) in admin_arguments {
+            let message = UsageError::UnexpectedAdminArgument(admin).to_string();
+            assert!(message.contains(&format!("'{named}'")), "{message}");
+            assert!(message.contains("stdin"), "{message}");
         }
     }
 
@@ -546,9 +689,8 @@ mod tests {
 
         let arguments =
             [std::ffi::OsString::from("admin"), std::ffi::OsString::from_vec(vec![0xff])];
-        assert_eq!(
-            crate::commands::Command::parse(arguments),
-            Err(format!("not UTF-8: {}", crate::commands::USAGE))
-        );
+        let error = crate::commands::Command::parse(arguments).unwrap_err();
+        assert_eq!(error, crate::commands::UsageError::NonUtf8Argument);
+        assert!(error.to_string().contains(crate::commands::USAGE));
     }
 }
