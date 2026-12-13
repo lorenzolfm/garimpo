@@ -3,10 +3,12 @@ use tokio::io::AsyncReadExt as _;
 pub const DEFAULT_LOG_BYTE_CAP: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_TAIL_BUFFER_BYTES: usize = 64 * 1024;
 const READ_CHUNK_SIZE: usize = 8 * 1024;
+const PARTIAL_LINE_MAX_BYTES: usize = 8 * 1024;
 
 const _: () = assert!(DEFAULT_LOG_BYTE_CAP > 0);
 const _: () = assert!(DEFAULT_TAIL_BUFFER_BYTES > 0);
 const _: () = assert!(READ_CHUNK_SIZE > 0);
+const _: () = assert!(PARTIAL_LINE_MAX_BYTES > 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -229,32 +231,95 @@ fn append_tail(tail: &mut std::collections::VecDeque<u8>, data: &[u8], limit: us
     assert!(tail.len() <= limit);
 }
 
-pub async fn pump_masked_reader<R>(
-    mut reader: R,
-    stream: LogStream,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildExit {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+}
+
+pub async fn record_child_output<O, E>(
+    child: &mut tokio::process::Child,
+    stdout: O,
+    stderr: E,
     masker: &crate::secrets::SecretMasker,
     recorder: &BoundedLogRecorder<'_>,
-) -> std::io::Result<()>
+    timeout: std::time::Duration,
+) -> std::io::Result<ChildExit>
 where
-    R: tokio::io::AsyncRead + Unpin,
+    O: tokio::io::AsyncRead + Unpin,
+    E: tokio::io::AsyncRead + Unpin,
 {
-    let mut stream_masker = masker.new_stream();
-    let mut buffer = vec![0u8; READ_CHUNK_SIZE];
-    loop {
-        let read = reader.read(&mut buffer).await?;
-        if read == 0 {
-            break;
-        }
-        let redacted = stream_masker.push(&buffer[..read]);
-        if !redacted.is_empty() {
-            recorder.push_masked(stream, redacted);
+    let mut stdout_log = MaskedLogStream::new(LogStream::Stdout, masker);
+    let mut stderr_log = MaskedLogStream::new(LogStream::Stderr, masker);
+    let finished = tokio::time::timeout(timeout, async {
+        let (stdout_res, stderr_res, wait_res) = tokio::join!(
+            stdout_log.record_until_eof(stdout, recorder),
+            stderr_log.record_until_eof(stderr, recorder),
+            child.wait(),
+        );
+        stdout_res?;
+        stderr_res?;
+        wait_res
+    })
+    .await;
+    stdout_log.finish(recorder);
+    stderr_log.finish(recorder);
+    if let Ok(exited) = finished {
+        return exited.map(ChildExit::Exited);
+    }
+    drop(child.kill().await);
+    drop(child.wait().await);
+    Ok(ChildExit::TimedOut)
+}
+
+struct MaskedLogStream<'m> {
+    stream: LogStream,
+    masker: crate::secrets::StreamMasker<'m>,
+    partial_line: Vec<u8>,
+}
+
+impl<'m> MaskedLogStream<'m> {
+    #[must_use]
+    fn new(stream: LogStream, masker: &'m crate::secrets::SecretMasker) -> Self {
+        Self { stream, masker: masker.new_stream(), partial_line: Vec::new() }
+    }
+
+    async fn record_until_eof<R>(
+        &mut self,
+        mut reader: R,
+        recorder: &BoundedLogRecorder<'_>,
+    ) -> std::io::Result<()>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        let mut buffer = vec![0u8; READ_CHUNK_SIZE];
+        loop {
+            let read = reader.read(&mut buffer).await?;
+            if read == 0 {
+                return Ok(());
+            }
+            let redacted = self.masker.push(&buffer[..read]);
+            self.push_whole_lines(recorder, &redacted);
         }
     }
-    let trailing = stream_masker.finish();
-    if !trailing.is_empty() {
-        recorder.push_masked(stream, trailing);
+
+    fn finish(mut self, recorder: &BoundedLogRecorder<'_>) {
+        self.partial_line.extend_from_slice(&self.masker.finish());
+        recorder.push_masked(self.stream, self.partial_line);
     }
-    Ok(())
+
+    fn push_whole_lines(&mut self, recorder: &BoundedLogRecorder<'_>, redacted: &[u8]) {
+        self.partial_line.extend_from_slice(redacted);
+        if let Some(last_newline) = self.partial_line.iter().rposition(|&byte| byte == b'\n') {
+            let rest = self.partial_line.split_off(last_newline + 1);
+            recorder.push_masked(self.stream, std::mem::replace(&mut self.partial_line, rest));
+        }
+        if self.partial_line.len() >= PARTIAL_LINE_MAX_BYTES {
+            recorder.push_masked(self.stream, std::mem::take(&mut self.partial_line));
+        }
+        assert!(self.partial_line.len() < PARTIAL_LINE_MAX_BYTES);
+        assert!(!self.partial_line.contains(&b'\n'));
+    }
 }
 
 #[cfg(test)]
@@ -268,10 +333,9 @@ mod tests {
             crate::logs::BoundedLogRecorder::new(&sink, crate::logs::LogBudget::new(32, 24));
 
         let payload = b"prefix top_secret_value_12345 middle suffix_tail_end\n";
-        let cursor = std::io::Cursor::new(&payload[..]);
-        crate::logs::pump_masked_reader(cursor, crate::logs::LogStream::Stdout, &masker, &recorder)
-            .await
-            .unwrap();
+        let mut stdout = crate::logs::MaskedLogStream::new(crate::logs::LogStream::Stdout, &masker);
+        stdout.record_until_eof(&payload[..], &recorder).await.unwrap();
+        stdout.finish(&recorder);
 
         let summary = recorder.finish();
         assert!(summary.truncated);
@@ -281,5 +345,48 @@ mod tests {
         assert!(!streamed.contains(secret.expose()));
         assert!(!summary.tail_text.contains(secret.expose()));
         assert!(summary.tail_text.ends_with("suffix_tail_end\n"));
+    }
+
+    #[tokio::test]
+    async fn keeps_masked_lines_whole_when_the_other_stream_finishes_while_one_holds_back() {
+        let secret = crate::secrets::SecretValue::new("ghp_VerySensitiveDeploySecret998877");
+        let masker = crate::secrets::SecretMasker::from_secrets([&secret]).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let sink = crate::logs::ChannelLogSink::new(sender);
+        let recorder =
+            crate::logs::BoundedLogRecorder::new(&sink, crate::logs::LogBudget::default());
+        let stdout_payload =
+            format!("ALLOWED=visible_value\nSECRET={}\nHOST_USER=unset\n", secret.expose());
+        let stderr_payload = format!("LEAK_ERR={}\n", secret.expose());
+        let (mut stdout_writer, stdout_reader) = tokio::io::duplex(1024);
+        let mut stdout = crate::logs::MaskedLogStream::new(crate::logs::LogStream::Stdout, &masker);
+
+        let stderr_runs_while_stdout_holds_back = async {
+            tokio::io::AsyncWriteExt::write_all(&mut stdout_writer, stdout_payload.as_bytes())
+                .await
+                .unwrap();
+            let first_stdout_chunk = receiver.recv().await.unwrap();
+            let mut stderr =
+                crate::logs::MaskedLogStream::new(crate::logs::LogStream::Stderr, &masker);
+            stderr.record_until_eof(stderr_payload.as_bytes(), &recorder).await.unwrap();
+            stderr.finish(&recorder);
+            tokio::io::AsyncWriteExt::shutdown(&mut stdout_writer).await.unwrap();
+            first_stdout_chunk
+        };
+        let (stdout_result, first_stdout_chunk) = tokio::join!(
+            stdout.record_until_eof(stdout_reader, &recorder),
+            stderr_runs_while_stdout_holds_back,
+        );
+        stdout_result.unwrap();
+        stdout.finish(&recorder);
+
+        let mut combined = first_stdout_chunk.data;
+        while let Ok(chunk) = receiver.try_recv() {
+            combined.extend_from_slice(&chunk.data);
+        }
+        assert_eq!(
+            String::from_utf8(combined).unwrap(),
+            "ALLOWED=visible_value\nLEAK_ERR=[REDACTED]\nSECRET=[REDACTED]\nHOST_USER=unset\n",
+        );
     }
 }
