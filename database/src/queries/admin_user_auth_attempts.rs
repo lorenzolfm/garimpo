@@ -1,6 +1,5 @@
 use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
-use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 use std::io::Write as _;
@@ -469,18 +468,9 @@ pub async fn locked_until(
     let Some(admin_user_id) = admin_user_id else {
         return Ok(None);
     };
-    let succeeded =
-        crate::schema::admin_user_auth_attempts::outcome.eq(sealed::StoredOutcome::Succeeded);
-    let failed = crate::schema::admin_user_auth_attempts::outcome.eq_any([
-        sealed::StoredOutcome::WrongPassword,
-        sealed::StoredOutcome::WrongSecondFactor,
-        sealed::StoredOutcome::MissingSecondFactor,
-    ]);
-    let without_a_passkey =
-        crate::schema::admin_user_auth_attempts::method.ne(StoredMethod::Passkey);
     let counted = crate::schema::admin_user_auth_attempts::table
         .filter(crate::schema::admin_user_auth_attempts::admin_user_id.eq(admin_user_id))
-        .filter(failed.or(succeeded.and(without_a_passkey)))
+        .filter(crate::schema::admin_user_auth_attempts::counts_toward_lockout.is_not_null())
         .order(crate::schema::admin_user_auth_attempts::id.desc())
         .select(Counted::as_select());
     let latest: crate::Page<Counted> = counted.load_page(connection, FAILURES_READ_MAX).await?;

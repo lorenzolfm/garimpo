@@ -886,7 +886,7 @@ async fn a_session_that_timed_out_ends_for_its_timeout_whatever_the_reason_given
 }
 
 #[tokio::test]
-async fn the_lockout_read_walks_its_admin_s_newest_attempts_and_no_other_admin_s() {
+async fn the_lockout_read_walks_its_admin_s_counted_attempts_alone_even_on_a_generic_plan() {
     let setup = setup().await.unwrap();
     let admin = setup.admin("admin@example.com").await.unwrap();
     for other in 1..20 {
@@ -899,33 +899,51 @@ async fn the_lockout_read_walks_its_admin_s_newest_attempts_and_no_other_admin_s
                admin_user_id, kind, method, outcome, client_address, at
              )
              SELECT admin_users.id, 'sign_in', 'password', 'succeeded', '203.0.113.7',
-               TIMESTAMPTZ '2025-11-08 12:00:00+00' + n * INTERVAL '1 second'
+               TIMESTAMPTZ '2025-11-08 10:00:00+00' + n * INTERVAL '1 second'
              FROM generate_series(1, 100) AS n, admin_users
              ORDER BY n, admin_users.id",
         )
         .await
         .unwrap();
+    for _ in 1..=5 {
+        setup.fail(admin.id).await.unwrap();
+    }
+    let flood = "INSERT INTO admin_user_auth_attempts (
+                   admin_user_id, kind, method, outcome, client_address, at
+                 )
+                 SELECT $1, 'sign_in', 'password', 'locked_out', '203.0.113.7',
+                   TIMESTAMPTZ '2025-11-08 12:00:00+00'
+                 FROM generate_series(1, 2000)";
+    client.execute(flood, &[&*admin.id]).await.unwrap();
     client.batch_execute("VACUUM ANALYZE admin_user_auth_attempts").await.unwrap();
 
     let plan = client
-        .query(
-            "EXPLAIN SELECT outcome = 'succeeded', at FROM admin_user_auth_attempts
-             WHERE admin_user_id = $1
-               AND (
-                 outcome IN ('wrong_password', 'wrong_second_factor', 'missing_second_factor')
-                 OR (outcome = 'succeeded' AND method <> 'passkey')
-               )
+        .simple_query(
+            "EXPLAIN (GENERIC_PLAN) SELECT outcome = 'succeeded', at
+             FROM admin_user_auth_attempts
+             WHERE admin_user_id = $1 AND counts_toward_lockout IS NOT NULL
              ORDER BY id DESC
-             LIMIT 12",
-            &[&*admin.id],
+             LIMIT $2",
         )
         .await
         .unwrap();
-    let plan: Vec<String> = plan.iter().map(|row| row.get(0)).collect();
+    let plan: Vec<&str> = plan
+        .iter()
+        .filter_map(|message| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0),
+            _ => None,
+        })
+        .collect();
+    let shown = plan.join("\n");
     assert!(
-        plan.iter()
-            .any(|line| line.contains("Index Only Scan using admin_user_auth_attempts_lockout")),
-        "expected admin_user_auth_attempts_lockout in:\n{}",
-        plan.join("\n")
+        plan.iter().any(|line| {
+            line.contains("Index Only Scan using admin_user_auth_attempts_counted_toward_lockout")
+        }),
+        "expected admin_user_auth_attempts_counted_toward_lockout in:\n{shown}"
+    );
+    assert!(!plan.iter().any(|line| line.contains("Filter")), "expected no filter in:\n{shown}");
+    assert_eq!(
+        setup.locked_until(admin.id).await.unwrap(),
+        Some(start() + std::time::Duration::from_mins(1))
     );
 }

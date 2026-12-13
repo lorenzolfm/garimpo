@@ -699,14 +699,15 @@ async fn a_passkey_attempt_is_stored_by_passkey_with_its_outcome_and_steps_up_on
             .await
             .unwrap_or_else(|error| unreachable!("{error}"));
     tokio::spawn(connection);
-    let select = "SELECT concat_ws(' ', kind, method, outcome, passkey_id)
+    let select = "SELECT concat_ws(' ', kind, method, outcome, passkey_id,
+                    CASE WHEN counts_toward_lockout THEN 'counted' END)
                   FROM admin_user_auth_attempts ORDER BY id";
     let rows = client.query(select, &[]).await.unwrap_or_else(|error| unreachable!("{error}"));
     let attempts: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
     assert_eq!(
         attempts,
         [
-            "add_passkey password succeeded",
+            "add_passkey password succeeded counted",
             "add_passkey passkey succeeded 1",
             "sign_in passkey wrong_passkey",
             "sign_in passkey wrong_passkey 1",
