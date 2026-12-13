@@ -60,7 +60,8 @@ impl Token {
         text
     }
 
-    pub(crate) fn digest(&self) -> database::queries::admin_sessions::TokenDigest {
+    #[must_use]
+    pub fn digest(&self) -> database::queries::admin_sessions::TokenDigest {
         database::queries::admin_sessions::TokenDigest::digest(&self.0)
     }
 }
@@ -125,9 +126,9 @@ pub enum SignInOutcome {
     Refused,
 }
 
-pub(crate) fn password_must_change(
-    password: &database::queries::admin_user_passwords::Password,
-) -> bool {
+#[doc(hidden)]
+#[must_use]
+pub fn password_must_change(password: &database::queries::admin_user_passwords::Password) -> bool {
     password.source == database::queries::admin_user_passwords::Source::Issued
 }
 
@@ -169,6 +170,134 @@ impl Checked {
 
 fn wants_rehash(verified: &password::Verified, may_sign_in: bool) -> bool {
     may_sign_in && matches!(verified, password::Verified::Weaker(_))
+}
+
+pub struct SignInPrepared {
+    found: Option<SignInFound>,
+    totp: Option<database::queries::admin_user_totps::Totp>,
+    expected_tag: database::types::BlindIndex<database::queries::admin_users::EmailBlindIndex>,
+}
+
+pub struct SignInVerified {
+    checked: Checked,
+    method: database::queries::admin_user_auth_attempts::Method,
+    digest: database::queries::admin_sessions::TokenDigest,
+}
+
+pub async fn sign_in_read_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    tag: &database::queries::admin_users::EmailBlindIndex,
+) -> Result<SignInPrepared, database::Error> {
+    let expected_tag = database::types::BlindIndex::from(tag);
+    let found =
+        database::queries::admin_user_auth_attempts::find_for_sign_in(connection, tag).await?;
+    let now = connection.now();
+    let admin = found.admin.map(|admin| {
+        let gate =
+            database::queries::admin_user_auth_attempts::gate(&admin, found.locked_until, now);
+        let open = database::queries::admin_user_auth_attempts::ActiveGate::Open;
+        let may_sign_in = gate == database::queries::admin_user_auth_attempts::Gate::Active(open);
+        SignInFound { email: admin.email, hash: admin.password.hash, may_sign_in }
+    });
+    Ok(SignInPrepared { found: admin, totp: found.totp, expected_tag })
+}
+
+pub async fn sign_in_verify(
+    hasher: &password::Hasher,
+    slot: password::Slot,
+    cipher: &impl seal::Open,
+    indexes: &blind_index::Indexes,
+    prepared: SignInPrepared,
+    password: password::Password,
+    offered: crate::admin_totp::Offered,
+) -> Result<(Token, SignInVerified), Error> {
+    let SignInPrepared { found, totp, expected_tag } = prepared;
+    let factor = crate::admin_totp::Factor::blind_indexed(offered, indexes);
+    let verified = crate::admins::off_the_workers(move || {
+        let Some(found) = found else {
+            drop(slot.refuse(password));
+            return Ok(None);
+        };
+        let verified = slot.verify(password, found.hash.as_str());
+        verified.map(|verified| Some((found, verified)))
+    })
+    .await
+    .map_err(hash_cancelled)?;
+    let verified = verified.map_err(Error::Verify)?;
+    if let Some((found, _)) = &verified {
+        assert!(
+            found.email.email_blind_index == expected_tag,
+            "a found admin has the email's blind index"
+        );
+        drop(crate::admins::open_email(cipher, indexes, &found.email)?);
+    }
+    let method = match factor {
+        crate::admin_totp::Factor::Nothing => {
+            database::queries::admin_user_auth_attempts::Method::Password
+        },
+        crate::admin_totp::Factor::Totp(_) => {
+            database::queries::admin_user_auth_attempts::Method::PasswordAndTotp
+        },
+        crate::admin_totp::Factor::RecoveryCode(_) => {
+            database::queries::admin_user_auth_attempts::Method::PasswordAndRecoveryCode
+        },
+    };
+    let checked = match verified {
+        None => {
+            let wrong = database::queries::admin_user_auth_attempts::PasswordCheck::Wrong;
+            let second = crate::admin_totp::open_for(cipher, totp.as_ref(), factor, wrong)
+                .map_err(Error::Open)?;
+            Checked::NoAdmin { second }
+        },
+        Some((found, password::Verified::Wrong)) => {
+            let wrong = database::queries::admin_user_auth_attempts::PasswordCheck::Wrong;
+            let second = crate::admin_totp::open_for(cipher, totp.as_ref(), factor, wrong)
+                .map_err(Error::Open)?;
+            Checked::Wrong { hash: found.hash, second }
+        },
+        Some((found, verified)) => {
+            let matches = database::queries::admin_user_auth_attempts::PasswordCheck::Matches;
+            let second = crate::admin_totp::open_for(cipher, totp.as_ref(), factor, matches)
+                .map_err(Error::Open)?;
+            let rehashed = if wants_rehash(&verified, found.may_sign_in) {
+                let password::Verified::Weaker(weaker) = verified else {
+                    unreachable!("only a password that matched a weaker hash is hashed again");
+                };
+                match hasher.slot() {
+                    Ok(slot) => {
+                        let made = crate::admins::off_the_workers(move || slot.rehash(weaker))
+                            .await
+                            .map_err(hash_cancelled)?;
+                        Some(made.map_err(Error::Hash)?)
+                    },
+                    Err(password::Busy) => None,
+                }
+            } else {
+                None
+            };
+            Checked::Matches { hash: found.hash, rehashed, second }
+        },
+    };
+    let token = Token::generate().map_err(Error::NoRandomness)?;
+    let digest = token.digest();
+    Ok((token, SignInVerified { checked, method, digest }))
+}
+
+pub async fn sign_in_write_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    tag: &database::queries::admin_users::EmailBlindIndex,
+    verified: &SignInVerified,
+    client_address: database::queries::admin_user_auth_attempts::ClientAddress,
+) -> Result<std::ops::ControlFlow<(), bool>, database::Error> {
+    record_sign_in(
+        connection,
+        tag,
+        &verified.checked,
+        verified.method,
+        &verified.digest,
+        client_address,
+    )
+    .await
 }
 
 pub async fn sign_in(
@@ -395,7 +524,7 @@ pub enum AuthenticateOutcome {
 }
 
 impl AuthenticateOutcome {
-    fn from_admin(admin: &database::queries::admin_users::ActiveAdmin) -> Self {
+    pub fn from_admin(admin: &database::queries::admin_users::ActiveAdmin) -> Self {
         if password_must_change(admin.password()) {
             Self::MustChangePassword
         } else {
@@ -404,14 +533,17 @@ impl AuthenticateOutcome {
     }
 }
 
-pub(crate) struct OpenSession {
+#[doc(hidden)]
+pub struct OpenSession {
     id: database::types::AdminSessionId,
     admin: database::queries::admin_users::ActiveAdmin,
     last_seen_due: bool,
 }
 
 impl OpenSession {
-    pub(crate) const fn id(&self) -> database::types::AdminSessionId {
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn id(&self) -> database::types::AdminSessionId {
         self.id
     }
 
@@ -423,7 +555,9 @@ impl OpenSession {
         self.last_seen_due
     }
 
-    pub(crate) fn into_admin(self) -> database::queries::admin_users::ActiveAdmin {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn into_admin(self) -> database::queries::admin_users::ActiveAdmin {
         self.admin
     }
 }
@@ -438,8 +572,8 @@ pub(crate) async fn look_up(
     connection: &mut database::ReadConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
 ) -> Result<Lookup, database::Error> {
-    let Some(session) =
-        database::queries::admin_sessions::find_by_token(connection, digest).await?
+    let Some((session, admin)) =
+        database::queries::admin_sessions::find_active_by_token(connection, digest).await?
     else {
         return Ok(Lookup::NoSession);
     };
@@ -447,8 +581,6 @@ pub(crate) async fn look_up(
     if let Some(timeout) = session.timed_out(now) {
         return Ok(Lookup::Ends(session.id(), timeout));
     }
-    let admin =
-        database::queries::admin_users::find_active(connection, session.admin_user_id()).await?;
     Ok(Lookup::Open(OpenSession {
         id: session.id(),
         admin,
@@ -456,13 +588,15 @@ pub(crate) async fn look_up(
     }))
 }
 
-pub(crate) enum Seen {
+#[doc(hidden)]
+pub enum Seen {
     NoSession,
     Ended(database::types::AdminSessionId),
     Open(OpenSession),
 }
 
-pub(crate) async fn seen(
+#[doc(hidden)]
+pub async fn seen(
     connection: &mut database::WriteConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
 ) -> Result<Seen, database::Error> {
@@ -594,26 +728,35 @@ pub enum SignOutOutcome {
     NoSession,
 }
 
+pub async fn sign_out_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    digest: &database::queries::admin_sessions::TokenDigest,
+) -> Result<(Option<database::types::AdminSessionId>, SignOutOutcome), database::Error> {
+    match look_up(connection, digest).await? {
+        Lookup::NoSession => Ok((None, SignOutOutcome::NoSession)),
+        Lookup::Ends(session_id, timeout) => {
+            database::queries::admin_sessions::end(connection, session_id, timeout.into()).await?;
+            let found = database::queries::admin_sessions::find_by_token(connection, digest);
+            assert!(found.await?.is_none(), "an ended session's token finds nothing");
+            Ok((Some(session_id), SignOutOutcome::NoSession))
+        },
+        Lookup::Open(open) => {
+            let session_id = open.id();
+            let end = database::queries::admin_sessions::End::SignedOut;
+            database::queries::admin_sessions::end(connection, session_id, end).await?;
+            let found = database::queries::admin_sessions::find_by_token(connection, digest);
+            assert!(found.await?.is_none(), "a signed-out session's token finds nothing");
+            Ok((Some(session_id), SignOutOutcome::SignedOut))
+        },
+    }
+}
+
 pub async fn sign_out(database: &database::Pool, token: &Token) -> Result<SignOutOutcome, Error> {
     let digest = token.digest();
-    let signed_out =
-        database.write(async move |connection| match look_up(connection, &digest).await? {
-            Lookup::NoSession => Ok(SignOutOutcome::NoSession),
-            Lookup::Ends(session_id, timeout) => {
-                database::queries::admin_sessions::end(connection, session_id, timeout.into())
-                    .await?;
-                let found = database::queries::admin_sessions::find_by_token(connection, &digest);
-                assert!(found.await?.is_none(), "an ended session's token finds nothing");
-                Ok(SignOutOutcome::NoSession)
-            },
-            Lookup::Open(open) => {
-                let end = database::queries::admin_sessions::End::SignedOut;
-                database::queries::admin_sessions::end(connection, open.id(), end).await?;
-                let found = database::queries::admin_sessions::find_by_token(connection, &digest);
-                assert!(found.await?.is_none(), "a signed-out session's token finds nothing");
-                Ok(SignOutOutcome::SignedOut)
-            },
-        });
+    let signed_out = database.write(async move |connection| {
+        let (_, outcome) = sign_out_in_tx(connection, &digest).await?;
+        Ok(outcome)
+    });
     Ok(signed_out.await?)
 }
 
@@ -638,6 +781,91 @@ impl Change {
             Self::WrongCurrent { second } | Self::To { second, .. } => second,
         }
     }
+}
+
+pub struct ChangePasswordPrepared {
+    found: Found,
+    totp: Option<database::queries::admin_user_totps::Totp>,
+}
+
+pub enum ChangePasswordPre {
+    NoSession(Option<database::types::AdminSessionId>),
+    LockedOut(database::types::AdminSessionId),
+    Ready { session_id: database::types::AdminSessionId, prepared: ChangePasswordPrepared },
+}
+
+pub struct ChangePasswordVerified {
+    hash_read: database::queries::admin_user_passwords::StoredHash,
+    change: Change,
+}
+
+pub async fn change_password_read_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    digest: &database::queries::admin_sessions::TokenDigest,
+) -> Result<ChangePasswordPre, database::Error> {
+    let open = match seen(connection, digest).await? {
+        Seen::NoSession => return Ok(ChangePasswordPre::NoSession(None)),
+        Seen::Ended(session_id) => return Ok(ChangePasswordPre::NoSession(Some(session_id))),
+        Seen::Open(open) => open,
+    };
+    let session_id = open.id();
+    let admin = open.into_admin();
+    let may_sign_in = may_sign_in(connection, &admin).await?;
+    if !may_sign_in {
+        return Ok(ChangePasswordPre::LockedOut(session_id));
+    }
+    let totp = database::queries::admin_user_totps::find_on(connection, Some(admin.id())).await?;
+    let found = Found { hash: admin.into_password().hash, may_sign_in };
+    Ok(ChangePasswordPre::Ready { session_id, prepared: ChangePasswordPrepared { found, totp } })
+}
+
+pub async fn change_password_verify(
+    slot: password::Slot,
+    cipher: &impl seal::Open,
+    indexes: &blind_index::Indexes,
+    prepared: ChangePasswordPrepared,
+    current: password::Password,
+    offered: crate::admin_totp::Offered,
+    new: password::Chosen,
+) -> Result<ChangePasswordVerified, Error> {
+    let ChangePasswordPrepared { found, totp } = prepared;
+    let factor = crate::admin_totp::Factor::blind_indexed(offered, indexes);
+    let (found, verified, slot) = crate::admins::off_the_workers(move || {
+        let (verified, slot) = slot.verify_and_keep(current, found.hash.as_str());
+        (found, verified, slot)
+    })
+    .await
+    .map_err(hash_cancelled)?;
+    let verified = verified.map_err(Error::Verify)?;
+    let change = match verified {
+        password::Verified::Current | password::Verified::Weaker(_) => {
+            let matches = database::queries::admin_user_auth_attempts::PasswordCheck::Matches;
+            let second = crate::admin_totp::open_for(cipher, totp.as_ref(), factor, matches)
+                .map_err(Error::Open)?;
+            let made = crate::admins::off_the_workers(move || slot.hash(&new))
+                .await
+                .map_err(hash_cancelled)?;
+            Change::To { hash: made.map_err(Error::Hash)?, second }
+        },
+        password::Verified::Wrong => {
+            drop(slot);
+            let wrong = database::queries::admin_user_auth_attempts::PasswordCheck::Wrong;
+            let second = crate::admin_totp::open_for(cipher, totp.as_ref(), factor, wrong)
+                .map_err(Error::Open)?;
+            Change::WrongCurrent { second }
+        },
+    };
+    Ok(ChangePasswordVerified { hash_read: found.hash, change })
+}
+
+pub async fn change_password_write_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    digest: &database::queries::admin_sessions::TokenDigest,
+    verified: &ChangePasswordVerified,
+    client_address: database::queries::admin_user_auth_attempts::ClientAddress,
+) -> Result<ChangePasswordOutcome, database::Error> {
+    let changing = Changing { hash_read: &verified.hash_read, change: &verified.change };
+    record_change(connection, digest, changing, client_address).await
 }
 
 pub async fn change_password(

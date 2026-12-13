@@ -1719,3 +1719,155 @@ async fn a_connection_holds_no_more_errors_at_once_than_its_streams_allow() {
     }
     assert!(queued >= 2 * floor.get(), "{queued:?}");
 }
+
+#[tokio::test]
+async fn non_hashing_rpcs_and_pre_hash_rejections_use_one_transaction() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let password = admin_of(&served, EMAIL).await;
+    let mut client = client(&served.admin_url).await;
+    let token = sign_in(&mut client, EMAIL, &password).await.unwrap().session_token;
+    let change = crate::proto::admin::ChangePasswordRequest {
+        current_password: password,
+        new_password: NEW.to_owned(),
+        second_factor: NO_FACTOR_TO_CHANGE,
+    };
+    client.change_password(with_token(change, &token)).await.unwrap();
+    let look = served.look().await.unwrap();
+
+    // Read the next PostgreSQL XID synchronously without allocating one. Every write
+    // transaction that touches any table (including admin_logs) advances xmax by 1.
+    let next_xid = async || -> i64 {
+        let row = look
+            .query_one("SELECT pg_snapshot_xmax(pg_current_snapshot())::text::bigint", &[])
+            .await
+            .unwrap();
+        row.get(0)
+    };
+
+    let before = next_xid().await;
+    let me = client
+        .who_am_i(with_token(crate::proto::admin::WhoAmIRequest {}, &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(me.public_id, "");
+    let after = next_xid().await;
+    assert_eq!(after - before, 1, "WhoAmI must run in 1 transaction");
+
+    let before = next_xid().await;
+    let listed = client
+        .list_passkeys(with_token(crate::proto::admin::ListPasskeysRequest {}, &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(listed.passkeys.is_empty());
+    let after = next_xid().await;
+    assert_eq!(after - before, 1, "ListPasskeys must run in 1 transaction");
+
+    let before = next_xid().await;
+    client.sign_out(with_token(crate::proto::admin::SignOutRequest {}, &token)).await.unwrap();
+    let after = next_xid().await;
+    assert_eq!(after - before, 1, "SignOut must run in 1 transaction");
+
+    // Pre-hash rejection on ChangePassword with an ended session must write both
+    // admin_logs and admin_log_answers in Tx 1 and skip Tx 2.
+    let before = next_xid().await;
+    let change_ended = crate::proto::admin::ChangePasswordRequest {
+        current_password: NEW.to_owned(),
+        new_password: "another-long-password-123".to_owned(),
+        second_factor: NO_FACTOR_TO_CHANGE,
+    };
+    let Err(rejected) = client.change_password(with_token(change_ended, &token)).await else {
+        panic!("ended session should be rejected");
+    };
+    assert_eq!(rejected.code(), tonic::Code::Unauthenticated);
+    let after = next_xid().await;
+    assert_eq!(after - before, 1, "pre-hash rejection must run in 1 transaction");
+}
+
+#[tokio::test]
+async fn rejected_rpcs_commit_both_admin_logs_and_admin_log_answers() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let password = admin_of(&served, EMAIL).await;
+    let mut client = client(&served.admin_url).await;
+
+    // 1. Missing bearer token -> Unauthenticated.
+    let Err(err) = client.who_am_i(crate::proto::admin::WhoAmIRequest {}).await else {
+        panic!("missing token should be rejected");
+    };
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+    // Sign in with issued password (password_must_change = true).
+    let issued_token = sign_in(&mut client, EMAIL, &password).await.unwrap().session_token;
+
+    // 2. MustChangePassword -> PermissionDenied.
+    let Err(err) =
+        client.who_am_i(with_token(crate::proto::admin::WhoAmIRequest {}, &issued_token)).await
+    else {
+        panic!("must-change-password session should be rejected");
+    };
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+    // Change password so session is fresh.
+    let change = crate::proto::admin::ChangePasswordRequest {
+        current_password: password,
+        new_password: NEW.to_owned(),
+        second_factor: NO_FACTOR_TO_CHANGE,
+    };
+    client.change_password(with_token(change, &issued_token)).await.unwrap();
+
+    // 3. Forbidden on permissioned RPC -> PermissionDenied.
+    let Err(err) = client
+        .list_crons(with_token(crate::proto::admin::ListCronsRequest {}, &issued_token))
+        .await
+    else {
+        panic!("unpermitted admin should be forbidden");
+    };
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+    // 4. FailedPrecondition on BeginPasskeyStepUp with no passkey -> FailedPrecondition.
+    let Err(err) = client
+        .begin_passkey_step_up(with_token(
+            crate::proto::admin::BeginPasskeyStepUpRequest {},
+            &issued_token,
+        ))
+        .await
+    else {
+        panic!("admin with no passkey should get FailedPrecondition");
+    };
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+    // 5. Sign out, then reuse ended token -> Unauthenticated.
+    client
+        .sign_out(with_token(crate::proto::admin::SignOutRequest {}, &issued_token))
+        .await
+        .unwrap();
+    let Err(err) =
+        client.who_am_i(with_token(crate::proto::admin::WhoAmIRequest {}, &issued_token)).await
+    else {
+        panic!("ended token should be rejected");
+    };
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+    // Every single call (including every rejection) must have both an admin_logs row
+    // and a matching answered code in admin_log_answers.
+    let recorded = logs(&served).await;
+    assert_eq!(recorded.len(), 8, "{recorded:?}");
+    for (session, method, code) in &recorded {
+        assert!(code.is_some(), "missing admin_log_answers row for {method} (session={session:?})");
+    }
+    let codes: Vec<i16> = recorded.iter().map(|(_, _, code)| code.unwrap()).collect();
+    assert_eq!(
+        codes,
+        [
+            16, // WhoAmI missing token -> Unauthenticated
+            0,  // SignIn -> Ok
+            7,  // WhoAmI must change password -> PermissionDenied
+            0,  // ChangePassword -> Ok
+            7,  // ListCrons forbidden -> PermissionDenied
+            9,  // BeginPasskeyStepUp no passkey -> FailedPrecondition
+            0,  // SignOut -> Ok
+            16, // WhoAmI ended token -> Unauthenticated
+        ]
+    );
+}

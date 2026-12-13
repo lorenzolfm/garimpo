@@ -34,7 +34,7 @@ pub enum Refused {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum TotpStopped {
+pub enum TotpStopped {
     Refused(Refused),
     TotpOff,
 }
@@ -45,12 +45,16 @@ struct Found<Totp> {
     totp: Totp,
 }
 
-pub(crate) struct Fresh {
+pub struct PasswordFound(Found<Option<database::queries::admin_user_totps::Totp>>);
+
+pub struct PasswordWithTotpFound(Found<database::queries::admin_user_totps::Totp>);
+
+pub struct Fresh {
     client_address: database::queries::admin_user_auth_attempts::ClientAddress,
     by: By,
 }
 
-pub(crate) struct FreshWithTotp {
+pub struct FreshWithTotp {
     client_address: database::queries::admin_user_auth_attempts::ClientAddress,
     by: ByWithTotp,
 }
@@ -214,6 +218,90 @@ enum RecheckedBy<'fresh> {
 impl Rechecked<'_> {
     pub(crate) const fn admin(&self) -> &database::queries::admin_users::ActiveAdmin {
         &self.admin
+    }
+}
+
+pub async fn find_for_password_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    admin: database::queries::admin_users::ActiveAdmin,
+) -> Result<std::ops::ControlFlow<Refused, PasswordFound>, database::Error> {
+    let totp = database::queries::admin_user_totps::find_on(connection, Some(admin.id())).await?;
+    let gate = crate::admin_sessions::gate(connection, &admin).await?;
+    if gate == database::queries::admin_user_auth_attempts::ActiveGate::LockedOut {
+        return Ok(std::ops::ControlFlow::Break(Refused::LockedOut));
+    }
+    Ok(std::ops::ControlFlow::Continue(PasswordFound(Found {
+        admin_id: admin.id(),
+        hash: admin.into_password().hash,
+        totp,
+    })))
+}
+
+pub async fn find_for_password_with_totp_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    admin: database::queries::admin_users::ActiveAdmin,
+) -> Result<std::ops::ControlFlow<TotpStopped, PasswordWithTotpFound>, database::Error> {
+    let Some(totp) =
+        database::queries::admin_user_totps::find_on(connection, Some(admin.id())).await?
+    else {
+        return Ok(std::ops::ControlFlow::Break(TotpStopped::TotpOff));
+    };
+    let gate = crate::admin_sessions::gate(connection, &admin).await?;
+    if gate == database::queries::admin_user_auth_attempts::ActiveGate::LockedOut {
+        return Ok(std::ops::ControlFlow::Break(TotpStopped::Refused(Refused::LockedOut)));
+    }
+    Ok(std::ops::ControlFlow::Continue(PasswordWithTotpFound(Found {
+        admin_id: admin.id(),
+        hash: admin.into_password().hash,
+        totp,
+    })))
+}
+
+pub async fn verify_password(
+    keys: &Keys<'_, impl seal::Open>,
+    slot: password::Slot,
+    found: PasswordFound,
+    credentials: Credentials,
+) -> Result<Fresh, SessionError> {
+    let Credentials { password, offered, client_address } = credentials;
+    let factor = crate::admin_totp::Factor::blind_indexed(offered, keys.indexes);
+    let (found, verified) =
+        crate::admin_sessions::verify(slot, password, found.0, |found| &found.hash).await?;
+    let password = database::queries::admin_user_auth_attempts::PasswordCheck::from(&verified);
+    let Found { admin_id, hash, totp } = found;
+    let second = crate::admin_totp::open_for(keys.cipher, totp.as_ref(), factor, password)
+        .map_err(crate::admin_sessions::Error::Open)?;
+    let by = By::Password { admin_id, hash, second };
+    Ok(Fresh { client_address, by })
+}
+
+pub async fn verify_password_with_totp(
+    keys: &Keys<'_, impl seal::Open>,
+    slot: password::Slot,
+    found: PasswordWithTotpFound,
+    credentials: Credentials,
+) -> Result<FreshWithTotp, SessionError> {
+    let Credentials { password, offered, client_address } = credentials;
+    let factor = crate::admin_totp::Factor::blind_indexed(offered, keys.indexes);
+    let (found, verified) =
+        crate::admin_sessions::verify(slot, password, found.0, |found| &found.hash).await?;
+    let password = database::queries::admin_user_auth_attempts::PasswordCheck::from(&verified);
+    let Found { admin_id, hash, totp } = found;
+    let second = crate::admin_totp::open_on(keys.cipher, &totp, factor, password)
+        .map_err(crate::admin_sessions::Error::Open)?;
+    let by = ByWithTotp::Password { admin_id, hash, second };
+    Ok(FreshWithTotp { client_address, by })
+}
+
+pub(crate) const fn rechecked_passkey<'fresh>(
+    admin: database::queries::admin_users::ActiveAdmin,
+    proof: &'fresh PasskeyProof,
+    relying_party: &'fresh webauthn::RelyingParty,
+) -> Rechecked<'fresh> {
+    Rechecked {
+        admin,
+        by: RecheckedBy::Passkey { asserted: &proof.asserted, relying_party },
+        client_address: proof.client_address,
     }
 }
 

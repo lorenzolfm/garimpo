@@ -380,6 +380,7 @@ fn unconfirmed_status(unconfirmed: &features::admin_totp::Unconfirmed) -> tonic:
     }
 }
 
+#[cfg(test)]
 fn list_permissions_answer(
     outcome: features::admin_permissions::ListOutcome,
 ) -> Result<features::admin_permissions::Page, tonic::Status> {
@@ -471,35 +472,76 @@ fn log_error(error: features::admin_logs::Error) -> tonic::Status {
     }
 }
 
+struct SessionCall {
+    token: features::admin_sessions::Token,
+    call: features::admin_logs::SealedCall,
+}
+
 impl<S: features::cron::Schedule> Admin<S> {
-    async fn open_log<Q: kept::Kept>(
+    fn seal_call<Q: kept::Kept>(
         &self,
         request: &tonic::Request<Q>,
-        token: Option<&features::admin_sessions::Token>,
-    ) -> Result<features::admin_logs::Opened, tonic::Status> {
+        trace_id: Option<database::queries::admin_logs::TraceId>,
+    ) -> Result<features::admin_logs::SealedCall, tonic::Status> {
         let method = const { Q::RPC.method() };
         let body = request.get_ref().kept().encode_to_vec();
-        let trace_id = telemetry::trace_id().and_then(database::queries::admin_logs::TraceId::new);
-        let AdminState { database, cipher, .. } = &self.0;
-        let call = features::admin_logs::Call { token, method, body: &body, trace_id };
-        features::admin_logs::open(database, &**cipher, call).await.map_err(log_error)
+        let AdminState { cipher, .. } = &self.0;
+        features::admin_logs::SealedCall::seal(&**cipher, method, &body, trace_id)
+            .map_err(log_error)
     }
 
-    async fn open_permissioned_log<Q: kept::Kept>(
+    async fn finish_anonymous_error(
         &self,
-        request: &tonic::Request<Q>,
-        token: Option<&features::admin_sessions::Token>,
+        call: features::admin_logs::SealedCall,
+        status: tonic::Status,
+    ) -> tonic::Status {
+        let code = logged_code(status.code());
+        match features::admin_logs::log_answer(&self.0.database, call, None, code).await {
+            Ok(()) => status,
+            Err(error) => crate::grpc::database_status(&error),
+        }
+    }
+
+    async fn finish_self_service_error(
+        &self,
+        call: features::admin_logs::SealedCall,
+        token: &features::admin_sessions::Token,
+        status: tonic::Status,
+    ) -> tonic::Status {
+        let code = logged_code(status.code());
+        match features::admin_logs::log_with_token(&self.0.database, call, token, code).await {
+            Ok(()) => status,
+            Err(error) => crate::grpc::database_status(&error),
+        }
+    }
+
+    async fn finish_permissioned_error(
+        &self,
+        call: features::admin_logs::SealedCall,
+        token: &features::admin_sessions::Token,
         permission: features::admin_permissions::Permission,
-    ) -> Result<(features::admin_logs::Opened, features::admin_permissions::Check), tonic::Status>
-    {
-        let method = const { Q::RPC.method() };
-        let body = request.get_ref().kept().encode_to_vec();
-        let trace_id = telemetry::trace_id().and_then(database::queries::admin_logs::TraceId::new);
-        let AdminState { database, cipher, .. } = &self.0;
-        let call = features::admin_logs::Call { token, method, body: &body, trace_id };
-        features::admin_logs::open_permissioned(database, &**cipher, call, permission)
-            .await
-            .map_err(log_error)
+        status: tonic::Status,
+    ) -> tonic::Status {
+        let code = logged_code(status.code());
+        match features::admin_logs::log_permissioned_error(
+            &self.0.database,
+            call,
+            token,
+            permission,
+            code,
+        )
+        .await
+        {
+            Ok(features::admin_logs::PermissionedOutcome::Permitted(())) => status,
+            Ok(features::admin_logs::PermissionedOutcome::NoSession) => no_session(),
+            Ok(features::admin_logs::PermissionedOutcome::MustChangePassword) => {
+                tonic::Status::permission_denied(MUST_CHANGE)
+            },
+            Ok(features::admin_logs::PermissionedOutcome::Forbidden) => {
+                tonic::Status::permission_denied(FORBIDDEN)
+            },
+            Err(error) => crate::grpc::database_status(&error),
+        }
     }
 
     async fn answer_log<R>(
@@ -539,40 +581,69 @@ const fn logged_code(code: tonic::Code) -> database::queries::admin_logs::Code {
     }
 }
 
-const TRANSACTIONS_LOGGED: u16 = 2;
+const TRANSACTIONS_LOGGED: u16 = 1;
 
 const TRANSACTIONS_AROUND_HASH: u16 = 2;
 
-const TRANSACTIONS_READ_THEN_WRITE: u16 = 2;
-
 const TRANSACTIONS_PASSKEY_STEP_UP: u16 = 1;
 
-const TRANSACTIONS_UNSET_PROOF: u16 = 0;
+const TRANSACTIONS_UNSET_PROOF: u16 = 1;
 
-const fn logged_transactions(handled: u16) -> u16 {
-    TRANSACTIONS_LOGGED + handled
-}
-
-const TRANSACTIONS_MAX: u16 = logged_transactions(TRANSACTIONS_AROUND_HASH);
+const TRANSACTIONS_MAX: u16 = TRANSACTIONS_AROUND_HASH;
 
 const _: () = {
     assert!(
-        logged_transactions(TRANSACTIONS_PASSKEY_STEP_UP) <= TRANSACTIONS_MAX,
+        TRANSACTIONS_PASSKEY_STEP_UP <= TRANSACTIONS_MAX,
         "a passkey step-up fits within the max budget"
     );
     assert!(
-        logged_transactions(TRANSACTIONS_AROUND_HASH) <= TRANSACTIONS_MAX,
+        TRANSACTIONS_AROUND_HASH <= TRANSACTIONS_MAX,
         "a password step-up fits within the max budget"
+    );
+    assert!(
+        TRANSACTIONS_UNSET_PROOF <= TRANSACTIONS_MAX,
+        "an unset proof fits within the max budget"
     );
 };
 
 fn step_up_budget(proof: Option<&crate::proto::admin::StepUpProof>) -> database::Budget {
-    let handled = match proof.and_then(|proof| proof.by.as_ref()) {
+    let transactions = match proof.and_then(|proof| proof.by.as_ref()) {
         Some(crate::proto::admin::step_up_proof::By::Password(_)) => TRANSACTIONS_AROUND_HASH,
         Some(crate::proto::admin::step_up_proof::By::Passkey(_)) => TRANSACTIONS_PASSKEY_STEP_UP,
         None => TRANSACTIONS_UNSET_PROOF,
     };
-    database::Budget::of(logged_transactions(handled))
+    database::Budget::of(transactions)
+}
+
+fn status_code<T>(result: &Result<T, tonic::Status>) -> database::queries::admin_logs::Code {
+    logged_code(result.as_ref().map_or_else(tonic::Status::code, |_| tonic::Code::Ok))
+}
+
+fn fresh_outcome<T>(
+    outcome: features::admin_logs::FreshOutcome<Result<T, tonic::Status>>,
+) -> Result<T, tonic::Status> {
+    match outcome {
+        features::admin_logs::FreshOutcome::NoSession => Err(no_session()),
+        features::admin_logs::FreshOutcome::MustChangePassword => {
+            Err(tonic::Status::permission_denied(MUST_CHANGE))
+        },
+        features::admin_logs::FreshOutcome::Ran(result) => result,
+    }
+}
+
+fn permissioned_outcome<T>(
+    outcome: features::admin_logs::PermissionedOutcome<Result<T, tonic::Status>>,
+) -> Result<T, tonic::Status> {
+    match outcome {
+        features::admin_logs::PermissionedOutcome::NoSession => Err(no_session()),
+        features::admin_logs::PermissionedOutcome::MustChangePassword => {
+            Err(tonic::Status::permission_denied(MUST_CHANGE))
+        },
+        features::admin_logs::PermissionedOutcome::Forbidden => {
+            Err(tonic::Status::permission_denied(FORBIDDEN))
+        },
+        features::admin_logs::PermissionedOutcome::Permitted(result) => result,
+    }
 }
 
 struct Logged<S: features::cron::Schedule, H> {
@@ -614,19 +685,24 @@ impl<S: features::cron::Schedule + 'static, H> Logged<S, H> {
     where
         Q: kept::Kept + crate::grpc::whole::Whole + 'static,
         R: Send + 'static,
-        Handler: FnOnce(std::sync::Arc<Admin<S>>, (), tonic::Request<Q::Whole>) -> Handled
+        Handler: FnOnce(
+                std::sync::Arc<Admin<S>>,
+                features::admin_logs::SealedCall,
+                tonic::Request<Q::Whole>,
+            ) -> Handled
             + Send
             + 'static,
         Handled: Future<Output = Result<R, tonic::Status>> + Send,
     {
         let admin = std::sync::Arc::clone(&self.admin);
+        let trace_id = telemetry::trace_id().and_then(database::queries::admin_logs::TraceId::new);
         self.run(budget, async move {
-            let opened = admin.open_log(&request, None).await?;
-            let answer = match crate::grpc::whole::request(request) {
-                Ok(request) => handler(std::sync::Arc::clone(&admin), (), request).await,
-                Err(status) => Err(status),
+            let call = admin.seal_call(&request, trace_id)?;
+            let request = match crate::grpc::whole::request(request) {
+                Ok(request) => request,
+                Err(status) => return Err(admin.finish_anonymous_error(call, status).await),
             };
-            admin.answer_log(opened, answer).await
+            handler(admin, call, request).await
         })
         .await
     }
@@ -640,16 +716,13 @@ impl<S: features::cron::Schedule + 'static, H> Logged<S, H> {
     where
         Q: kept::Kept + crate::grpc::whole::Whole + 'static,
         R: Send + 'static,
-        Handler: FnOnce(
-                std::sync::Arc<Admin<S>>,
-                features::admin_sessions::Token,
-                tonic::Request<Q::Whole>,
-            ) -> Handled
+        Handler: FnOnce(std::sync::Arc<Admin<S>>, SessionCall, tonic::Request<Q::Whole>) -> Handled
             + Send
             + 'static,
         Handled: Future<Output = Result<R, tonic::Status>> + Send,
     {
         let admin = std::sync::Arc::clone(&self.admin);
+        let trace_id = telemetry::trace_id().and_then(database::queries::admin_logs::TraceId::new);
         self.run(budget, async move {
             let token = request
                 .metadata()
@@ -658,34 +731,27 @@ impl<S: features::cron::Schedule + 'static, H> Logged<S, H> {
                 .and_then(|text| text.strip_prefix(BEARER))
                 .and_then(|token| features::admin_sessions::Token::from_text(token).ok())
                 .ok_or_else(no_session);
-            let (opened, permitted) =
-                match const { features::admin_permissions::Permission::from_rpc(Q::RPC) } {
-                    None => (admin.open_log(&request, token.as_ref().ok()).await?, Ok(())),
-                    Some(permission) => {
-                        let (opened, check) = admin
-                            .open_permissioned_log(&request, token.as_ref().ok(), permission)
-                            .await?;
-                        let permitted = match check {
-                            features::admin_permissions::Check::Permitted => Ok(()),
-                            features::admin_permissions::Check::Forbidden => {
-                                Err(tonic::Status::permission_denied(FORBIDDEN))
-                            },
-                            features::admin_permissions::Check::NoSession => Err(no_session()),
-                            features::admin_permissions::Check::MustChangePassword => {
-                                Err(tonic::Status::permission_denied(MUST_CHANGE))
-                            },
-                        };
-                        (opened, permitted)
-                    },
-                };
-            let answer = async {
-                let token = token?;
-                permitted?;
-                let request = crate::grpc::whole::request(request)?;
-                handler(std::sync::Arc::clone(&admin), token, request).await
+            let call = admin.seal_call(&request, trace_id)?;
+            let token = match token {
+                Ok(token) => token,
+                Err(status) => return Err(admin.finish_anonymous_error(call, status).await),
             };
-            let answer = answer.await;
-            admin.answer_log(opened, answer).await
+            let request = match crate::grpc::whole::request(request) {
+                Ok(request) => request,
+                Err(status) => {
+                    return Err(
+                        match const { features::admin_permissions::Permission::from_rpc(Q::RPC) } {
+                            None => admin.finish_self_service_error(call, &token, status).await,
+                            Some(permission) => {
+                                admin
+                                    .finish_permissioned_error(call, &token, permission, status)
+                                    .await
+                            },
+                        },
+                    );
+                },
+            };
+            handler(admin, SessionCall { token, call }, request).await
         })
         .await
     }
@@ -697,7 +763,7 @@ impl<const TRANSACTIONS: u16, Q> SessionMode<Q> for Anonymous<TRANSACTIONS>
 where
     Q: kept::Kept + FixedBudget + crate::grpc::whole::Whole + 'static,
 {
-    type Session = ();
+    type Session = features::admin_logs::SealedCall;
 
     fn call<S, H, R, Handler, Handled>(
         logged: &Logged<S, H>,
@@ -707,7 +773,11 @@ where
     where
         S: features::cron::Schedule + 'static,
         R: Send + 'static,
-        Handler: FnOnce(std::sync::Arc<Admin<S>>, (), tonic::Request<Q::Whole>) -> Handled
+        Handler: FnOnce(
+                std::sync::Arc<Admin<S>>,
+                features::admin_logs::SealedCall,
+                tonic::Request<Q::Whole>,
+            ) -> Handled
             + Send
             + 'static,
         Handled: Future<Output = Result<R, tonic::Status>> + Send,
@@ -734,7 +804,7 @@ impl<const TRANSACTIONS: u16, Q> SessionMode<Q> for SignedIn<TRANSACTIONS>
 where
     Q: kept::Kept + FixedBudget + crate::grpc::whole::Whole + 'static,
 {
-    type Session = features::admin_sessions::Token;
+    type Session = SessionCall;
 
     fn call<S, H, R, Handler, Handled>(
         logged: &Logged<S, H>,
@@ -744,11 +814,7 @@ where
     where
         S: features::cron::Schedule + 'static,
         R: Send + 'static,
-        Handler: FnOnce(
-                std::sync::Arc<Admin<S>>,
-                features::admin_sessions::Token,
-                tonic::Request<Q::Whole>,
-            ) -> Handled
+        Handler: FnOnce(std::sync::Arc<Admin<S>>, SessionCall, tonic::Request<Q::Whole>) -> Handled
             + Send
             + 'static,
         Handled: Future<Output = Result<R, tonic::Status>> + Send,
@@ -771,7 +837,7 @@ impl<Q> SessionMode<Q> for StepUp
 where
     Q: kept::Kept + SteppedUp + crate::grpc::whole::Whole + 'static,
 {
-    type Session = features::admin_sessions::Token;
+    type Session = SessionCall;
 
     fn call<S, H, R, Handler, Handled>(
         logged: &Logged<S, H>,
@@ -781,11 +847,7 @@ where
     where
         S: features::cron::Schedule + 'static,
         R: Send + 'static,
-        Handler: FnOnce(
-                std::sync::Arc<Admin<S>>,
-                features::admin_sessions::Token,
-                tonic::Request<Q::Whole>,
-            ) -> Handled
+        Handler: FnOnce(std::sync::Arc<Admin<S>>, SessionCall, tonic::Request<Q::Whole>) -> Handled
             + Send
             + 'static,
         Handled: Future<Output = Result<R, tonic::Status>> + Send,
@@ -804,58 +866,106 @@ where
 struct Handlers;
 
 impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
-    type SignInMode = Anonymous<{ logged_transactions(TRANSACTIONS_AROUND_HASH) }>;
+    type SignInMode = Anonymous<{ TRANSACTIONS_AROUND_HASH }>;
 
     async fn sign_in(
         admin: std::sync::Arc<Admin<S>>,
-        (): (),
+        call: features::admin_logs::SealedCall,
         request: tonic::Request<crate::grpc::whole::admin::SignInRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::SignInResponse>, tonic::Status> {
         let AdminState { database, cipher, indexes, hasher, trusted_proxies, .. } = &admin.0;
-        let client_address = client_address(&request, trusted_proxies)?;
-        let crate::grpc::whole::admin::SignInRequest { email, password, second_factor } =
-            request.into_inner();
-        let password = password_of("password", password)?;
-        let email =
-            features::admins::Email::try_from(email).map_err(|error| invalid("email", &error))?;
-        let offered = offered(second_factor.into())?;
-        let outcome = features::admin_sessions::sign_in(
-            database,
-            hasher,
-            &**cipher,
-            indexes,
-            &email,
-            password,
-            offered,
-            client_address,
+        let parsed = (|| {
+            let client_address = client_address(&request, trusted_proxies)?;
+            let crate::grpc::whole::admin::SignInRequest { email, password, second_factor } =
+                request.into_inner();
+            let password = password_of("password", password)?;
+            let email = features::admins::Email::try_from(email)
+                .map_err(|error| invalid("email", &error))?;
+            let offered = offered(second_factor.into())?;
+            let slot = hasher
+                .slot()
+                .map_err(|error| session_status(&features::admin_sessions::Error::Busy(error)))?;
+            Ok((client_address, password, email, offered, slot))
+        })();
+        let (client_address, password, email, offered, slot) = match parsed {
+            Ok(parsed) => parsed,
+            Err(status) => return Err(admin.finish_anonymous_error(call, status).await),
+        };
+        let read_tag = email.blind_index(indexes);
+        let pre = features::admin_logs::pre_hash_tx!(database, call, |connection| {
+            let prepared =
+                features::admin_sessions::sign_in_read_in_tx(connection, &read_tag).await?;
+            Ok(features::admin_logs::PreHash::<(), _>::Continue {
+                session_id: None,
+                state: prepared,
+            })
+        })
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        let std::ops::ControlFlow::Continue((opened, prepared)) = pre else {
+            unreachable!("sign_in_read_in_tx always continues to verify");
+        };
+        let (session_token, verified) = match features::admin_sessions::sign_in_verify(
+            hasher, slot, &**cipher, indexes, prepared, password, offered,
         )
         .await
-        .map_err(|error| session_status(&error))?;
-        match outcome {
-            features::admin_sessions::SignInOutcome::SignedIn(signed_in) => {
-                let features::admin_sessions::SignedIn { token, password_must_change } = signed_in;
-                Ok(tonic::Response::new(crate::proto::admin::SignInResponse {
-                    session_token: token.to_text().as_str().to_owned(),
-                    password_must_change,
-                }))
-            },
-            features::admin_sessions::SignInOutcome::Refused => {
-                Err(tonic::Status::unauthenticated(REFUSED))
-            },
-        }
+        {
+            Ok(verified) => verified,
+            Err(error) => return admin.answer_log(opened, Err(session_status(&error))).await,
+        };
+        let write_tag = email.blind_index(indexes);
+        let password_must_change =
+            match features::admin_logs::post_hash_tx!(database, opened, |connection| {
+                let outcome = features::admin_sessions::sign_in_write_in_tx(
+                    connection,
+                    &write_tag,
+                    &verified,
+                    client_address,
+                )
+                .await?;
+                let code = match outcome {
+                    std::ops::ControlFlow::Continue(_) => database::queries::admin_logs::Code::Ok,
+                    std::ops::ControlFlow::Break(()) => {
+                        database::queries::admin_logs::Code::Unauthenticated
+                    },
+                };
+                Ok((code, outcome))
+            })
+            .map_err(|error| crate::grpc::database_status(&error))?
+            {
+                std::ops::ControlFlow::Continue(password_must_change) => password_must_change,
+                std::ops::ControlFlow::Break(()) => {
+                    return Err(tonic::Status::unauthenticated(REFUSED));
+                },
+            };
+        Ok(tonic::Response::new(crate::proto::admin::SignInResponse {
+            session_token: session_token.to_text().as_str().to_owned(),
+            password_must_change,
+        }))
     }
 
-    type SignOutMode = SignedIn<{ logged_transactions(1) }>;
+    type SignOutMode = SignedIn<{ TRANSACTIONS_LOGGED }>;
 
     async fn sign_out(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        SessionCall { token, call }: SessionCall,
         _: tonic::Request<crate::grpc::whole::admin::SignOutRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::SignOutResponse>, tonic::Status> {
         let AdminState { database, .. } = &admin.0;
-        let outcome = features::admin_sessions::sign_out(database, &token)
-            .await
-            .map_err(|error| session_status(&error))?;
+        let digest = token.digest();
+        let outcome = features::admin_logs::logged_tx!(database, call, |connection| {
+            let (session_id, outcome) =
+                features::admin_sessions::sign_out_in_tx(connection, &digest).await?;
+            let code = match outcome {
+                features::admin_sessions::SignOutOutcome::SignedOut => {
+                    database::queries::admin_logs::Code::Ok
+                },
+                features::admin_sessions::SignOutOutcome::NoSession => {
+                    database::queries::admin_logs::Code::Unauthenticated
+                },
+            };
+            Ok((session_id, code, outcome))
+        })
+        .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {
             features::admin_sessions::SignOutOutcome::SignedOut => {
                 Ok(tonic::Response::new(crate::proto::admin::SignOutResponse {}))
@@ -864,285 +974,618 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         }
     }
 
-    type ChangePasswordMode = SignedIn<{ logged_transactions(TRANSACTIONS_AROUND_HASH) }>;
+    type ChangePasswordMode = SignedIn<{ TRANSACTIONS_AROUND_HASH }>;
 
     async fn change_password(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        SessionCall { token, call }: SessionCall,
         request: tonic::Request<crate::grpc::whole::admin::ChangePasswordRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::ChangePasswordResponse>, tonic::Status> {
         let AdminState { database, cipher, indexes, hasher, trusted_proxies, .. } = &admin.0;
-        let client_address = client_address(&request, trusted_proxies)?;
-        let crate::grpc::whole::admin::ChangePasswordRequest {
-            current_password,
-            new_password,
-            second_factor,
-        } = request.into_inner();
-        let current = password_of("current_password", current_password)?;
-        let new = password::Password::chosen(new_password)
-            .map_err(|error| invalid("new_password", &error))?;
-        let offered = offered(second_factor.into())?;
-        let outcome = features::admin_sessions::change_password(
-            database,
-            hasher,
-            &**cipher,
-            indexes,
-            &token,
-            current,
-            offered,
-            new,
-            client_address,
+        let parsed = (|| {
+            let client_address = client_address(&request, trusted_proxies)?;
+            let crate::grpc::whole::admin::ChangePasswordRequest {
+                current_password,
+                new_password,
+                second_factor,
+            } = request.into_inner();
+            let current = password_of("current_password", current_password)?;
+            let new = password::Password::chosen(new_password)
+                .map_err(|error| invalid("new_password", &error))?;
+            let offered = offered(second_factor.into())?;
+            if new.is(&current) {
+                return Err(tonic::Status::invalid_argument("new_password: the current password"));
+            }
+            let slot = hasher
+                .slot()
+                .map_err(|error| session_status(&features::admin_sessions::Error::Busy(error)))?;
+            Ok((client_address, current, new, offered, slot))
+        })();
+        let (client_address, current, new, offered, slot) = match parsed {
+            Ok(parsed) => parsed,
+            Err(status) => return Err(admin.finish_self_service_error(call, &token, status).await),
+        };
+        let read_digest = token.digest();
+        let pre = features::admin_logs::pre_hash_tx!(database, call, |connection| {
+            match features::admin_sessions::change_password_read_in_tx(connection, &read_digest)
+                .await?
+            {
+                features::admin_sessions::ChangePasswordPre::NoSession(session_id) => {
+                    Ok(features::admin_logs::PreHash::Rejected {
+                        session_id,
+                        code: database::queries::admin_logs::Code::Unauthenticated,
+                        outcome: no_session(),
+                    })
+                },
+                features::admin_sessions::ChangePasswordPre::LockedOut(session_id) => {
+                    Ok(features::admin_logs::PreHash::Rejected {
+                        session_id: Some(session_id),
+                        code: database::queries::admin_logs::Code::PermissionDenied,
+                        outcome: tonic::Status::permission_denied(LOCKED_OUT),
+                    })
+                },
+                features::admin_sessions::ChangePasswordPre::Ready { session_id, prepared } => {
+                    Ok(features::admin_logs::PreHash::Continue {
+                        session_id: Some(session_id),
+                        state: prepared,
+                    })
+                },
+            }
+        })
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        let (opened, prepared) = match pre {
+            std::ops::ControlFlow::Continue(ready) => ready,
+            std::ops::ControlFlow::Break(status) => return Err(status),
+        };
+        let verified = match features::admin_sessions::change_password_verify(
+            slot, &**cipher, indexes, prepared, current, offered, new,
         )
         .await
-        .map_err(|error| session_status(&error))?;
-        change_password_answer(&outcome)?;
+        {
+            Ok(verified) => verified,
+            Err(error) => return admin.answer_log(opened, Err(session_status(&error))).await,
+        };
+        let write_digest = token.digest();
+        let outcome = features::admin_logs::post_hash_tx!(database, opened, |connection| {
+            let outcome = features::admin_sessions::change_password_write_in_tx(
+                connection,
+                &write_digest,
+                &verified,
+                client_address,
+            )
+            .await?;
+            let answer = change_password_answer(&outcome);
+            Ok((status_code(&answer), answer))
+        })
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        outcome?;
         Ok(tonic::Response::new(crate::proto::admin::ChangePasswordResponse {}))
     }
 
-    type WhoAmIMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
+    type WhoAmIMode = SignedIn<{ TRANSACTIONS_LOGGED }>;
 
     async fn who_am_i(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        SessionCall { token, call }: SessionCall,
         _: tonic::Request<crate::grpc::whole::admin::WhoAmIRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::WhoAmIResponse>, tonic::Status> {
         let AdminState { database, .. } = &admin.0;
-        let outcome = features::admin_sessions::authenticate(database, &token)
-            .await
-            .map_err(|error| session_status(&error))?;
-        let session = match outcome {
-            features::admin_sessions::AuthenticateOutcome::Full(session) => session,
-            features::admin_sessions::AuthenticateOutcome::MustChangePassword => {
-                return Err(tonic::Status::permission_denied(MUST_CHANGE));
-            },
-            features::admin_sessions::AuthenticateOutcome::NoSession => {
-                return Err(no_session());
-            },
-        };
+        let outcome = features::admin_logs::fresh_session_tx!(
+            database,
+            call,
+            &token,
+            |_connection, active| {
+                Ok((database::queries::admin_logs::Code::Ok, Ok(active.public_id())))
+            }
+        )
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        let public_id = fresh_outcome(outcome)?;
         Ok(tonic::Response::new(crate::proto::admin::WhoAmIResponse {
-            public_id: session.public_id().to_string(),
+            public_id: public_id.to_string(),
         }))
     }
 
-    type EnrolTotpMode = SignedIn<{ logged_transactions(1) }>;
+    type EnrolTotpMode = SignedIn<{ TRANSACTIONS_LOGGED }>;
 
     async fn enrol_totp(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        SessionCall { token, call }: SessionCall,
         _: tonic::Request<crate::grpc::whole::admin::EnrolTotpRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::EnrolTotpResponse>, tonic::Status> {
         let AdminState { database, cipher, indexes, .. } = &admin.0;
-        let outcome = features::admin_totp::enrol(
+        let prepared = match features::admin_totp::prepare_enrol(&**cipher) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return Err(admin
+                    .finish_self_service_error(call, &token, session_status(&error))
+                    .await);
+            },
+        };
+        let tx_cipher = std::sync::Arc::clone(cipher);
+        let tx_indexes = std::sync::Arc::clone(indexes);
+        let outcome = features::admin_logs::fresh_session_tx!(
             database,
-            std::sync::Arc::clone(cipher),
-            std::sync::Arc::clone(indexes),
+            call,
             &token,
+            |connection, active| {
+                let result = match features::admin_totp::enrol_in_tx(
+                    connection,
+                    &*tx_cipher,
+                    &tx_indexes,
+                    &active,
+                    &prepared,
+                )
+                .await?
+                {
+                    Ok(features::admin_totp::EnrolOutcome::Enrolled(enrolled)) => Ok(enrolled),
+                    Ok(features::admin_totp::EnrolOutcome::TotpOn) => {
+                        Err(tonic::Status::failed_precondition(TOTP_ON))
+                    },
+                    Ok(features::admin_totp::EnrolOutcome::NoSession) => Err(no_session()),
+                    Ok(features::admin_totp::EnrolOutcome::MustChangePassword) => {
+                        Err(tonic::Status::permission_denied(MUST_CHANGE))
+                    },
+                    Err(error) => Err(session_status(&error)),
+                };
+                Ok((status_code(&result), result))
+            }
         )
-        .await
-        .map_err(|error| session_status(&error))?;
-        match outcome {
-            features::admin_totp::EnrolOutcome::Enrolled(enrolled) => {
-                Ok(tonic::Response::new(crate::proto::admin::EnrolTotpResponse {
-                    otpauth_uri: enrolled.uri.as_str().to_owned(),
-                }))
-            },
-            features::admin_totp::EnrolOutcome::NoSession => Err(no_session()),
-            features::admin_totp::EnrolOutcome::MustChangePassword => {
-                Err(tonic::Status::permission_denied(MUST_CHANGE))
-            },
-            features::admin_totp::EnrolOutcome::TotpOn => {
-                Err(tonic::Status::failed_precondition(TOTP_ON))
-            },
-        }
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        let enrolled = fresh_outcome(outcome)?;
+        Ok(tonic::Response::new(crate::proto::admin::EnrolTotpResponse {
+            otpauth_uri: enrolled.uri.as_str().to_owned(),
+        }))
     }
 
-    type ConfirmTotpMode = SignedIn<{ logged_transactions(TRANSACTIONS_AROUND_HASH) }>;
+    type ConfirmTotpMode = SignedIn<{ TRANSACTIONS_AROUND_HASH }>;
 
     async fn confirm_totp(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        SessionCall { token, call }: SessionCall,
         request: tonic::Request<crate::grpc::whole::admin::ConfirmTotpRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::ConfirmTotpResponse>, tonic::Status> {
         let AdminState { database, cipher, indexes, hasher, trusted_proxies, .. } = &admin.0;
-        let client_address = client_address(&request, trusted_proxies)?;
-        let crate::grpc::whole::admin::ConfirmTotpRequest { password, totp_code: code } =
-            request.into_inner();
-        let password = password_of("password", password)?;
-        let code = totp_code(code)?;
-        let outcome = features::admin_totp::confirm(
-            database,
-            hasher,
-            &**cipher,
-            indexes,
-            &token,
-            password,
-            code,
-            client_address,
+        let parsed = (|| {
+            let client_address = client_address(&request, trusted_proxies)?;
+            let crate::grpc::whole::admin::ConfirmTotpRequest { password, totp_code: code } =
+                request.into_inner();
+            let password = password_of("password", password)?;
+            let code = totp_code(code)?;
+            let slot = hasher
+                .slot()
+                .map_err(|error| session_status(&features::admin_sessions::Error::Busy(error)))?;
+            Ok((client_address, password, code, slot))
+        })();
+        let (client_address, password, code, slot) = match parsed {
+            Ok(parsed) => parsed,
+            Err(status) => return Err(admin.finish_self_service_error(call, &token, status).await),
+        };
+        let read_digest = token.digest();
+        let pre = features::admin_logs::pre_hash_tx!(database, call, |connection| {
+            match features::admin_totp::confirm_read_in_tx(connection, &read_digest).await? {
+                features::admin_totp::ConfirmPre::Stopped { session_id, unconfirmed } => {
+                    let status = unconfirmed_status(&unconfirmed);
+                    Ok(features::admin_logs::PreHash::Rejected {
+                        session_id,
+                        code: logged_code(status.code()),
+                        outcome: status,
+                    })
+                },
+                features::admin_totp::ConfirmPre::Ready { session_id, prepared } => {
+                    Ok(features::admin_logs::PreHash::Continue {
+                        session_id: Some(session_id),
+                        state: prepared,
+                    })
+                },
+            }
+        })
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        let (opened, prepared) = match pre {
+            std::ops::ControlFlow::Continue(ready) => ready,
+            std::ops::ControlFlow::Break(status) => return Err(status),
+        };
+        let verified = match features::admin_totp::confirm_verify(
+            slot, &**cipher, indexes, prepared, password, code,
         )
         .await
-        .map_err(|error| session_status(&error))?;
-        match outcome {
-            features::admin_totp::ConfirmOutcome::Confirmed(confirmed) => {
-                let recovery_codes =
-                    confirmed.recovery_codes.iter().map(|code| code.as_str().to_owned()).collect();
-                Ok(tonic::Response::new(crate::proto::admin::ConfirmTotpResponse {
-                    recovery_codes,
-                }))
-            },
-            features::admin_totp::ConfirmOutcome::Unconfirmed(unconfirmed) => {
-                Err(unconfirmed_status(&unconfirmed))
-            },
-        }
+        {
+            Ok(verified) => verified,
+            Err(error) => return admin.answer_log(opened, Err(session_status(&error))).await,
+        };
+        let confirmed = verified.confirmed();
+        let write_digest = token.digest();
+        let outcome = features::admin_logs::post_hash_tx!(database, opened, |connection| {
+            let result = match features::admin_totp::confirm_write_in_tx(
+                connection,
+                &write_digest,
+                &verified,
+                client_address,
+            )
+            .await?
+            {
+                std::ops::ControlFlow::Continue(()) => Ok(()),
+                std::ops::ControlFlow::Break(unconfirmed) => Err(unconfirmed_status(&unconfirmed)),
+            };
+            Ok((status_code(&result), result))
+        })
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        outcome?;
+        let recovery_codes =
+            confirmed.recovery_codes.iter().map(|code| code.as_str().to_owned()).collect();
+        Ok(tonic::Response::new(crate::proto::admin::ConfirmTotpResponse { recovery_codes }))
     }
 
     type RemoveTotpMode = StepUp;
 
     async fn remove_totp(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        SessionCall { token, call }: SessionCall,
         request: tonic::Request<crate::grpc::whole::admin::RemoveTotpRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::RemoveTotpResponse>, tonic::Status> {
         let AdminState {
             database, cipher, indexes, hasher, trusted_proxies, relying_party, ..
         } = &admin.0;
-        let client_address = client_address(&request, trusted_proxies)?;
-        let crate::grpc::whole::admin::RemoveTotpRequest { proof } = request.into_inner();
-        let keys =
-            features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes, relying_party };
-        let credentials = proof_of(proof, client_address)?;
-        let outcome = features::admin_totp::remove(database, &keys, &token, credentials)
-            .await
-            .map_err(|error| session_status(&error))?;
-        match outcome {
-            features::admin_totp::RemoveOutcome::Removed => {
-                Ok(tonic::Response::new(crate::proto::admin::RemoveTotpResponse {}))
+        let parsed = (|| {
+            let client_address = client_address(&request, trusted_proxies)?;
+            let crate::grpc::whole::admin::RemoveTotpRequest { proof } = request.into_inner();
+            proof_of(proof, client_address)
+        })();
+        let proof = match parsed {
+            Ok(proof) => proof,
+            Err(status) => return Err(admin.finish_self_service_error(call, &token, status).await),
+        };
+        let outcome = match proof {
+            features::admin_step_up::Proof::Passkey(passkey) => {
+                let tx_relying_party = std::sync::Arc::clone(relying_party);
+                let outcome = features::admin_logs::fresh_session_tx!(
+                    database,
+                    call,
+                    &token,
+                    |connection, active| {
+                        let result = remove_totp_answer(
+                            &features::admin_totp::remove_passkey_in_tx(
+                                connection,
+                                active,
+                                &passkey,
+                                &tx_relying_party,
+                            )
+                            .await?,
+                        );
+                        Ok((status_code(&result), result))
+                    }
+                )
+                .map_err(|error| crate::grpc::database_status(&error))?;
+                fresh_outcome(outcome)
             },
-            features::admin_totp::RemoveOutcome::TotpOff => {
-                Err(tonic::Status::failed_precondition(TOTP_OFF))
+            features::admin_step_up::Proof::Password(credentials) => {
+                let slot = match hasher.slot() {
+                    Ok(slot) => slot,
+                    Err(error) => {
+                        let status = session_status(&features::admin_sessions::Error::Busy(error));
+                        return Err(admin.finish_self_service_error(call, &token, status).await);
+                    },
+                };
+                let pre =
+                    features::admin_logs::run_step_up_with_totp_pre_hash(database, call, &token)
+                        .await
+                        .map_err(|error| crate::grpc::database_status(&error))?;
+                let (opened, found) = match pre {
+                    std::ops::ControlFlow::Continue(ready) => ready,
+                    std::ops::ControlFlow::Break(features::admin_step_up::TotpStopped::TotpOff) => {
+                        return Err(tonic::Status::failed_precondition(TOTP_OFF));
+                    },
+                    std::ops::ControlFlow::Break(
+                        features::admin_step_up::TotpStopped::Refused(refused),
+                    ) => {
+                        return Err(refused_status(refused));
+                    },
+                };
+                let keys = features::admin_step_up::Keys {
+                    hasher,
+                    cipher: &**cipher,
+                    indexes,
+                    relying_party,
+                };
+                let fresh = match features::admin_step_up::verify_password_with_totp(
+                    &keys,
+                    slot,
+                    found,
+                    credentials,
+                )
+                .await
+                {
+                    Ok(fresh) => fresh,
+                    Err(error) => {
+                        return admin.answer_log(opened, Err(session_status(&error))).await;
+                    },
+                };
+                let digest = token.digest();
+                features::admin_logs::post_hash_tx!(database, opened, |connection| {
+                    let result = remove_totp_answer(
+                        &features::admin_totp::remove_password_in_tx(connection, &digest, &fresh)
+                            .await?,
+                    );
+                    Ok::<_, database::Error>((status_code(&result), result))
+                })
+                .map_err(|error| crate::grpc::database_status(&error))?
             },
-            features::admin_totp::RemoveOutcome::Refused(refused) => Err(refused_status(refused)),
-        }
+        };
+        outcome?;
+        Ok(tonic::Response::new(crate::proto::admin::RemoveTotpResponse {}))
     }
 
     type GrantPermissionMode = StepUp;
 
     async fn grant_permission(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        SessionCall { token, call }: SessionCall,
         request: tonic::Request<crate::grpc::whole::admin::GrantPermissionRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::GrantPermissionResponse>, tonic::Status> {
         let AdminState {
             database, cipher, indexes, hasher, trusted_proxies, relying_party, ..
         } = &admin.0;
-        let client_address = client_address(&request, trusted_proxies)?;
-        let crate::grpc::whole::admin::GrantPermissionRequest { public_id, method, expiry, proof } =
-            request.into_inner();
-        let grantee = crate::parse::parse!(public_id)?;
-        let permission = permission_of(&method)?;
-        let expiry = match expiry {
-            crate::grpc::whole::admin::grant_permission_request::Expiry::Never(()) => {
-                database::queries::admin_user_permissions::Expiry::Never
-            },
-            crate::grpc::whole::admin::grant_permission_request::Expiry::ExpiresAt(
-                prost_types::Timestamp { seconds, nanos },
-            ) => {
-                let nanos = u32::try_from(nanos)
-                    .ok()
-                    .filter(|nanos| *nanos < NANOSECONDS_PER_SECOND)
-                    .ok_or_else(|| {
-                        tonic::Status::invalid_argument("expires_at: nanos is from 0 to 999999999")
-                    })?;
-                let nanos = nanos - nanos % NANOSECONDS_PER_MICROSECOND;
-                let at = time::OffsetDateTime::from_unix_timestamp(seconds)
-                    .and_then(|at| at.replace_nanosecond(nanos))
-                    .map_err(|error| invalid("expires_at", &error))?;
-                database::queries::admin_user_permissions::Expiry::At(at)
+        let required = features::admin_permissions::Permission::GRANT;
+        let parsed = (|| {
+            let client_address = client_address(&request, trusted_proxies)?;
+            let crate::grpc::whole::admin::GrantPermissionRequest {
+                public_id,
+                method,
+                expiry,
+                proof,
+            } = request.into_inner();
+            let grantee = crate::parse::parse!(public_id)?;
+            let permission = permission_of(&method)?;
+            let expiry = match expiry {
+                crate::grpc::whole::admin::grant_permission_request::Expiry::Never(()) => {
+                    database::queries::admin_user_permissions::Expiry::Never
+                },
+                crate::grpc::whole::admin::grant_permission_request::Expiry::ExpiresAt(
+                    prost_types::Timestamp { seconds, nanos },
+                ) => {
+                    let nanos = u32::try_from(nanos)
+                        .ok()
+                        .filter(|nanos| *nanos < NANOSECONDS_PER_SECOND)
+                        .ok_or_else(|| {
+                            tonic::Status::invalid_argument(
+                                "expires_at: nanos is from 0 to 999999999",
+                            )
+                        })?;
+                    let nanos = nanos - nanos % NANOSECONDS_PER_MICROSECOND;
+                    let at = time::OffsetDateTime::from_unix_timestamp(seconds)
+                        .and_then(|at| at.replace_nanosecond(nanos))
+                        .map_err(|error| invalid("expires_at", &error))?;
+                    database::queries::admin_user_permissions::Expiry::At(at)
+                },
+            };
+            let proof = proof_of(proof, client_address)?;
+            let grant = features::admin_permissions::Grant { admin: grantee, permission, expiry };
+            Ok((proof, grant))
+        })();
+        let (proof, grant) = match parsed {
+            Ok(parsed) => parsed,
+            Err(status) => {
+                return Err(admin.finish_permissioned_error(call, &token, required, status).await);
             },
         };
-        let keys =
-            features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes, relying_party };
-        let credentials = proof_of(proof, client_address)?;
-        let grant = features::admin_permissions::Grant { admin: grantee, permission, expiry };
-        let outcome =
-            features::admin_permissions::grant(database, &keys, &token, credentials, grant)
+        let outcome = match proof {
+            features::admin_step_up::Proof::Passkey(passkey) => {
+                let tx_relying_party = std::sync::Arc::clone(relying_party);
+                let outcome = features::admin_logs::permissioned_tx!(
+                    database,
+                    call,
+                    &token,
+                    required,
+                    |connection, active| {
+                        let result = grant_permission_answer(
+                            features::admin_permissions::grant_passkey_in_tx(
+                                connection,
+                                active,
+                                &passkey,
+                                &tx_relying_party,
+                                grant,
+                            )
+                            .await?,
+                        );
+                        Ok((status_code(&result), result))
+                    }
+                )
+                .map_err(|error| crate::grpc::database_status(&error))?;
+                permissioned_outcome(outcome)
+            },
+            features::admin_step_up::Proof::Password(credentials) => {
+                let slot = match hasher.slot() {
+                    Ok(slot) => slot,
+                    Err(error) => {
+                        let status = session_status(&features::admin_sessions::Error::Busy(error));
+                        return Err(admin
+                            .finish_permissioned_error(call, &token, required, status)
+                            .await);
+                    },
+                };
+                let pre = features::admin_logs::run_permissioned_step_up_pre_hash(
+                    database, call, &token, required,
+                )
                 .await
-                .map_err(|error| session_status(&error))?;
-        match outcome {
-            features::admin_permissions::GrantOutcome::Granted => {
-                Ok(tonic::Response::new(crate::proto::admin::GrantPermissionResponse {}))
+                .map_err(|error| crate::grpc::database_status(&error))?;
+                let (opened, found) = match pre {
+                    std::ops::ControlFlow::Continue(ready) => ready,
+                    std::ops::ControlFlow::Break(refused) => {
+                        return Err(permission_refused_status(refused));
+                    },
+                };
+                let keys = features::admin_step_up::Keys {
+                    hasher,
+                    cipher: &**cipher,
+                    indexes,
+                    relying_party,
+                };
+                let fresh =
+                    match features::admin_step_up::verify_password(&keys, slot, found, credentials)
+                        .await
+                    {
+                        Ok(fresh) => fresh,
+                        Err(error) => {
+                            return admin.answer_log(opened, Err(session_status(&error))).await;
+                        },
+                    };
+                let digest = token.digest();
+                features::admin_logs::post_hash_tx!(database, opened, |connection| {
+                    let result = grant_permission_answer(
+                        features::admin_permissions::grant_password_in_tx(
+                            connection, &digest, &fresh, grant,
+                        )
+                        .await?,
+                    );
+                    Ok::<_, database::Error>((status_code(&result), result))
+                })
+                .map_err(|error| crate::grpc::database_status(&error))?
             },
-            features::admin_permissions::GrantOutcome::Refused(refused) => {
-                Err(permission_refused_status(refused))
-            },
-            features::admin_permissions::GrantOutcome::NoAdmin => {
-                Err(tonic::Status::not_found(NO_ACTIVE_ADMIN))
-            },
-            features::admin_permissions::GrantOutcome::ToOneself => {
-                Err(tonic::Status::invalid_argument(TO_ONESELF))
-            },
-            features::admin_permissions::GrantOutcome::AlreadyGranted => {
-                Err(tonic::Status::already_exists(ALREADY_GRANTED))
-            },
-            features::admin_permissions::GrantOutcome::Expiry(error) => {
-                Err(invalid("expires_at", &error))
-            },
-        }
+        };
+        outcome?;
+        Ok(tonic::Response::new(crate::proto::admin::GrantPermissionResponse {}))
     }
 
     type RevokePermissionMode = StepUp;
 
     async fn revoke_permission(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        SessionCall { token, call }: SessionCall,
         request: tonic::Request<crate::grpc::whole::admin::RevokePermissionRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::RevokePermissionResponse>, tonic::Status> {
         let AdminState {
             database, cipher, indexes, hasher, trusted_proxies, relying_party, ..
         } = &admin.0;
-        let client_address = client_address(&request, trusted_proxies)?;
-        let crate::grpc::whole::admin::RevokePermissionRequest { public_id, method, proof } =
-            request.into_inner();
-        let grantee = crate::parse::parse!(public_id)?;
-        let permission = permission_of(&method)?;
-        let keys =
-            features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes, relying_party };
-        let credentials = proof_of(proof, client_address)?;
-        let revoke = features::admin_permissions::Revoke { admin: grantee, permission };
-        let outcome =
-            features::admin_permissions::revoke(database, &keys, &token, credentials, revoke)
+        let required = features::admin_permissions::Permission::REVOKE;
+        let parsed = (|| {
+            let client_address = client_address(&request, trusted_proxies)?;
+            let crate::grpc::whole::admin::RevokePermissionRequest { public_id, method, proof } =
+                request.into_inner();
+            let grantee = crate::parse::parse!(public_id)?;
+            let permission = permission_of(&method)?;
+            let proof = proof_of(proof, client_address)?;
+            let revoke = features::admin_permissions::Revoke { admin: grantee, permission };
+            Ok((proof, revoke))
+        })();
+        let (proof, revoke) = match parsed {
+            Ok(parsed) => parsed,
+            Err(status) => {
+                return Err(admin.finish_permissioned_error(call, &token, required, status).await);
+            },
+        };
+        let outcome = match proof {
+            features::admin_step_up::Proof::Passkey(passkey) => {
+                let tx_relying_party = std::sync::Arc::clone(relying_party);
+                let outcome = features::admin_logs::permissioned_tx!(
+                    database,
+                    call,
+                    &token,
+                    required,
+                    |connection, active| {
+                        let result = revoke_permission_answer(
+                            features::admin_permissions::revoke_passkey_in_tx(
+                                connection,
+                                active,
+                                &passkey,
+                                &tx_relying_party,
+                                revoke,
+                            )
+                            .await?,
+                        );
+                        Ok((status_code(&result), result))
+                    }
+                )
+                .map_err(|error| crate::grpc::database_status(&error))?;
+                permissioned_outcome(outcome)
+            },
+            features::admin_step_up::Proof::Password(credentials) => {
+                let slot = match hasher.slot() {
+                    Ok(slot) => slot,
+                    Err(error) => {
+                        let status = session_status(&features::admin_sessions::Error::Busy(error));
+                        return Err(admin
+                            .finish_permissioned_error(call, &token, required, status)
+                            .await);
+                    },
+                };
+                let pre = features::admin_logs::run_permissioned_step_up_pre_hash(
+                    database, call, &token, required,
+                )
                 .await
-                .map_err(|error| session_status(&error))?;
-        match outcome {
-            features::admin_permissions::RevokeOutcome::Revoked => {
-                Ok(tonic::Response::new(crate::proto::admin::RevokePermissionResponse {}))
+                .map_err(|error| crate::grpc::database_status(&error))?;
+                let (opened, found) = match pre {
+                    std::ops::ControlFlow::Continue(ready) => ready,
+                    std::ops::ControlFlow::Break(refused) => {
+                        return Err(permission_refused_status(refused));
+                    },
+                };
+                let keys = features::admin_step_up::Keys {
+                    hasher,
+                    cipher: &**cipher,
+                    indexes,
+                    relying_party,
+                };
+                let fresh =
+                    match features::admin_step_up::verify_password(&keys, slot, found, credentials)
+                        .await
+                    {
+                        Ok(fresh) => fresh,
+                        Err(error) => {
+                            return admin.answer_log(opened, Err(session_status(&error))).await;
+                        },
+                    };
+                let digest = token.digest();
+                features::admin_logs::post_hash_tx!(database, opened, |connection| {
+                    let result = revoke_permission_answer(
+                        features::admin_permissions::revoke_password_in_tx(
+                            connection, &digest, &fresh, revoke,
+                        )
+                        .await?,
+                    );
+                    Ok::<_, database::Error>((status_code(&result), result))
+                })
+                .map_err(|error| crate::grpc::database_status(&error))?
             },
-            features::admin_permissions::RevokeOutcome::Refused(refused) => {
-                Err(permission_refused_status(refused))
-            },
-            features::admin_permissions::RevokeOutcome::NoAdmin => {
-                Err(tonic::Status::not_found(NO_ACTIVE_ADMIN))
-            },
-            features::admin_permissions::RevokeOutcome::NoLiveGrant => {
-                Err(tonic::Status::not_found(NO_LIVE_GRANT))
-            },
-        }
+        };
+        outcome?;
+        Ok(tonic::Response::new(crate::proto::admin::RevokePermissionResponse {}))
     }
 
-    type ListPermissionsMode = SignedIn<{ logged_transactions(1) }>;
+    type ListPermissionsMode = SignedIn<{ TRANSACTIONS_LOGGED }>;
 
     async fn list_permissions(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        SessionCall { token, call }: SessionCall,
         request: tonic::Request<crate::grpc::whole::admin::ListPermissionsRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::ListPermissionsResponse>, tonic::Status> {
         let AdminState { database, .. } = &admin.0;
+        let required = features::admin_permissions::Permission::LIST;
         let crate::grpc::whole::admin::ListPermissionsRequest { public_id, after } =
             request.into_inner();
-        let holder = crate::parse::parse!(public_id)?;
-        let listed = features::admin_permissions::list(database, &token, holder, after)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-        let page = list_permissions_answer(listed)?;
+        let holder = match crate::parse::parse!(public_id) {
+            Ok(holder) => holder,
+            Err(status) => {
+                return Err(admin
+                    .finish_permissioned_error(call, &token, required, status.into())
+                    .await);
+            },
+        };
+        let outcome = features::admin_logs::permissioned_tx!(
+            database,
+            call,
+            &token,
+            required,
+            |connection, _active| {
+                let result =
+                    match features::admin_permissions::list_in_tx(connection, holder, after).await?
+                    {
+                        Some(page) => Ok(page),
+                        None => Err(tonic::Status::not_found(NO_ADMIN)),
+                    };
+                Ok((status_code(&result), result))
+            }
+        )
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        let page = permissioned_outcome(outcome)?;
         let features::admin_permissions::Page { grants, next_after } = page;
         let permissions = grants
             .into_iter()
@@ -1191,64 +1634,73 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         }))
     }
 
-    type SetCronEnabledMode = SignedIn<{ logged_transactions(1) }>;
+    type SetCronEnabledMode = SignedIn<{ TRANSACTIONS_LOGGED }>;
 
     async fn set_cron_enabled(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        SessionCall { token, call }: SessionCall,
         request: tonic::Request<crate::grpc::whole::admin::SetCronEnabledRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::SetCronEnabledResponse>, tonic::Status> {
         let AdminState { database, schedule, .. } = &admin.0;
-        let crate::grpc::whole::admin::SetCronEnabledRequest { key, switch } = request.into_inner();
-        let Some(key) = database::queries::cron_runs::KeyName::parse(&key) else {
-            return Err(tonic::Status::invalid_argument(NOT_A_CRON_KEY));
-        };
-        let enabled = match switch {
-            crate::grpc::whole::admin::set_cron_enabled_request::Switch::On(()) => true,
-            crate::grpc::whole::admin::set_cron_enabled_request::Switch::Off(()) => false,
-        };
-        let Some(cron) = features::cron::find(schedule.as_ref(), key) else {
-            return Err(tonic::Status::not_found(NO_CRON));
-        };
-        let set = features::crons::SetEnabled { cron, enabled };
-        let outcome = features::crons::set(database, &token, set)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-        match outcome {
-            features::crons::SetOutcome::Set => {
-                Ok(tonic::Response::new(crate::proto::admin::SetCronEnabledResponse {}))
+        let required = features::admin_permissions::Permission::SET_CRON_ENABLED;
+        let parsed = (|| {
+            let crate::grpc::whole::admin::SetCronEnabledRequest { key, switch } =
+                request.into_inner();
+            let Some(key) = database::queries::cron_runs::KeyName::parse(&key) else {
+                return Err(tonic::Status::invalid_argument(NOT_A_CRON_KEY));
+            };
+            let enabled = match switch {
+                crate::grpc::whole::admin::set_cron_enabled_request::Switch::On(()) => true,
+                crate::grpc::whole::admin::set_cron_enabled_request::Switch::Off(()) => false,
+            };
+            let Some(cron) = features::cron::find(schedule.as_ref(), key) else {
+                return Err(tonic::Status::not_found(NO_CRON));
+            };
+            Ok(features::crons::SetEnabled { cron, enabled })
+        })();
+        let set = match parsed {
+            Ok(set) => set,
+            Err(status) => {
+                return Err(admin.finish_permissioned_error(call, &token, required, status).await);
             },
-            features::crons::SetOutcome::NoSession => Err(no_session()),
-            features::crons::SetOutcome::MustChangePassword => {
-                Err(tonic::Status::permission_denied(MUST_CHANGE))
-            },
-            features::crons::SetOutcome::Forbidden => {
-                Err(tonic::Status::permission_denied(FORBIDDEN))
-            },
-        }
+        };
+        let outcome = features::admin_logs::permissioned_tx!(
+            database,
+            call,
+            &token,
+            required,
+            |connection, active| {
+                features::crons::set_in_tx(connection, &active, set).await?;
+                Ok((database::queries::admin_logs::Code::Ok, Ok(())))
+            }
+        )
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        permissioned_outcome(outcome)?;
+        Ok(tonic::Response::new(crate::proto::admin::SetCronEnabledResponse {}))
     }
 
-    type ListCronsMode = SignedIn<{ logged_transactions(1) }>;
+    type ListCronsMode = SignedIn<{ TRANSACTIONS_LOGGED }>;
 
     async fn list_crons(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        SessionCall { token, call }: SessionCall,
         _: tonic::Request<crate::grpc::whole::admin::ListCronsRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::ListCronsResponse>, tonic::Status> {
         let AdminState { database, schedule, .. } = &admin.0;
-        let listed = features::crons::list(database, &token, schedule.as_ref())
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-        let listed = match listed {
-            features::crons::ListOutcome::Listed(listed) => listed,
-            features::crons::ListOutcome::NoSession => return Err(no_session()),
-            features::crons::ListOutcome::MustChangePassword => {
-                return Err(tonic::Status::permission_denied(MUST_CHANGE));
-            },
-            features::crons::ListOutcome::Forbidden => {
-                return Err(tonic::Status::permission_denied(FORBIDDEN));
-            },
-        };
+        let required = features::admin_permissions::Permission::LIST_CRONS;
+        let tx_schedule = std::sync::Arc::clone(schedule);
+        let outcome = features::admin_logs::permissioned_tx!(
+            database,
+            call,
+            &token,
+            required,
+            |connection, _active| {
+                let listed = features::crons::list_in_tx(connection, tx_schedule.as_ref()).await?;
+                Ok((database::queries::admin_logs::Code::Ok, Ok(listed)))
+            }
+        )
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        let listed = permissioned_outcome(outcome)?;
         let crons = listed
             .into_iter()
             .map(|listed| {
@@ -1290,23 +1742,46 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         Ok(tonic::Response::new(crate::proto::admin::ListCronsResponse { crons }))
     }
 
-    type BeginAddPasskeyMode = SignedIn<{ logged_transactions(1) }>;
+    type BeginAddPasskeyMode = SignedIn<{ TRANSACTIONS_LOGGED }>;
 
     async fn begin_add_passkey(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        SessionCall { token, call }: SessionCall,
         _: tonic::Request<crate::grpc::whole::admin::BeginAddPasskeyRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::BeginAddPasskeyResponse>, tonic::Status> {
         let AdminState { database, cipher, indexes, relying_party, .. } = &admin.0;
-        let outcome = features::admin_passkeys::begin_add(
+        let challenge = match features::admin_passkeys::generate_challenge() {
+            Ok(challenge) => challenge,
+            Err(error) => {
+                return Err(admin
+                    .finish_self_service_error(call, &token, session_status(&error))
+                    .await);
+            },
+        };
+        let tx_cipher = std::sync::Arc::clone(cipher);
+        let tx_indexes = std::sync::Arc::clone(indexes);
+        let outcome = features::admin_logs::fresh_session_tx!(
             database,
-            std::sync::Arc::clone(cipher),
-            std::sync::Arc::clone(indexes),
+            call,
             &token,
+            |connection, active| {
+                let result = match features::admin_passkeys::begin_add_in_tx(
+                    connection,
+                    &*tx_cipher,
+                    &tx_indexes,
+                    &active,
+                    &challenge,
+                )
+                .await?
+                {
+                    Ok(outcome) => begin_add_passkey_answer(outcome),
+                    Err(error) => Err(session_status(&error)),
+                };
+                Ok((status_code(&result), result))
+            }
         )
-        .await
-        .map_err(|error| session_status(&error))?;
-        let begun = begin_add_passkey_answer(outcome)?;
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        let begun = fresh_outcome(outcome)?;
         let features::admin_passkeys::Begun { challenge, user_handle, user_name, excluded } = begun;
         Ok(tonic::Response::new(crate::proto::admin::BeginAddPasskeyResponse {
             challenge: challenge.expose().to_vec(),
@@ -1324,61 +1799,137 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
 
     async fn finish_add_passkey(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        SessionCall { token, call }: SessionCall,
         request: tonic::Request<crate::grpc::whole::admin::FinishAddPasskeyRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::FinishAddPasskeyResponse>, tonic::Status> {
         let AdminState {
             database, cipher, indexes, hasher, trusted_proxies, relying_party, ..
         } = &admin.0;
-        let client_address = client_address(&request, trusted_proxies)?;
-        let crate::grpc::whole::admin::FinishAddPasskeyRequest {
-            name,
-            challenge,
-            client_data_json,
-            attestation_object,
-            proof,
-        } = request.into_inner();
-        let name = database::queries::admin_user_passkeys::Name::try_from(name)
-            .map_err(|error| invalid("name", &error))?;
-        let challenge = webauthn::Challenge::from_bytes(&challenge)
-            .map_err(|error| invalid("challenge", &error))?;
-        let keys =
-            features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes, relying_party };
-        let credentials = proof_of(proof, client_address)?;
-        let adding = features::admin_passkeys::Adding {
-            name,
-            challenge,
-            client_data_json,
-            attestation_object,
+        let parsed = (|| {
+            let client_address = client_address(&request, trusted_proxies)?;
+            let crate::grpc::whole::admin::FinishAddPasskeyRequest {
+                name,
+                challenge,
+                client_data_json,
+                attestation_object,
+                proof,
+            } = request.into_inner();
+            let name = database::queries::admin_user_passkeys::Name::try_from(name)
+                .map_err(|error| invalid("name", &error))?;
+            let challenge = webauthn::Challenge::from_bytes(&challenge)
+                .map_err(|error| invalid("challenge", &error))?;
+            let proof = proof_of(proof, client_address)?;
+            let adding = features::admin_passkeys::Adding {
+                name,
+                challenge,
+                client_data_json,
+                attestation_object,
+            };
+            let credential = features::admin_passkeys::verify_registration(relying_party, &adding)
+                .map_err(|refused| invalid("registration", &refused))?;
+            Ok((proof, adding.name, adding.challenge, credential))
+        })();
+        let (proof, name, challenge, credential) = match parsed {
+            Ok(parsed) => parsed,
+            Err(status) => return Err(admin.finish_self_service_error(call, &token, status).await),
         };
-        let outcome =
-            features::admin_passkeys::finish_add(database, &keys, &token, credentials, adding)
-                .await
-                .map_err(|error| session_status(&error))?;
-        finish_add_passkey_answer(outcome)?;
+        let outcome = match proof {
+            features::admin_step_up::Proof::Passkey(passkey) => {
+                let tx_relying_party = std::sync::Arc::clone(relying_party);
+                let outcome = features::admin_logs::fresh_session_tx!(
+                    database,
+                    call,
+                    &token,
+                    |connection, active| {
+                        let result = finish_add_passkey_answer(
+                            features::admin_passkeys::finish_add_passkey_in_tx(
+                                connection,
+                                active,
+                                &passkey,
+                                &tx_relying_party,
+                                &challenge,
+                                &name,
+                                &credential,
+                            )
+                            .await?,
+                        );
+                        Ok((status_code(&result), result))
+                    }
+                )
+                .map_err(|error| crate::grpc::database_status(&error))?;
+                fresh_outcome(outcome)
+            },
+            features::admin_step_up::Proof::Password(credentials) => {
+                let slot = match hasher.slot() {
+                    Ok(slot) => slot,
+                    Err(error) => {
+                        let status = session_status(&features::admin_sessions::Error::Busy(error));
+                        return Err(admin.finish_self_service_error(call, &token, status).await);
+                    },
+                };
+                let pre = features::admin_logs::run_step_up_pre_hash(database, call, &token)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                let (opened, found) = match pre {
+                    std::ops::ControlFlow::Continue(ready) => ready,
+                    std::ops::ControlFlow::Break(refused) => return Err(refused_status(refused)),
+                };
+                let keys = features::admin_step_up::Keys {
+                    hasher,
+                    cipher: &**cipher,
+                    indexes,
+                    relying_party,
+                };
+                let fresh =
+                    match features::admin_step_up::verify_password(&keys, slot, found, credentials)
+                        .await
+                    {
+                        Ok(fresh) => fresh,
+                        Err(error) => {
+                            return admin.answer_log(opened, Err(session_status(&error))).await;
+                        },
+                    };
+                let digest = token.digest();
+                features::admin_logs::post_hash_tx!(database, opened, |connection| {
+                    let result = finish_add_passkey_answer(
+                        features::admin_passkeys::finish_add_password_in_tx(
+                            connection,
+                            &digest,
+                            &fresh,
+                            &challenge,
+                            &name,
+                            &credential,
+                        )
+                        .await?,
+                    );
+                    Ok::<_, database::Error>((status_code(&result), result))
+                })
+                .map_err(|error| crate::grpc::database_status(&error))?
+            },
+        };
+        outcome?;
         Ok(tonic::Response::new(crate::proto::admin::FinishAddPasskeyResponse {}))
     }
 
-    type ListPasskeysMode = SignedIn<{ logged_transactions(1) }>;
+    type ListPasskeysMode = SignedIn<{ TRANSACTIONS_LOGGED }>;
 
     async fn list_passkeys(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        SessionCall { token, call }: SessionCall,
         _: tonic::Request<crate::grpc::whole::admin::ListPasskeysRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::ListPasskeysResponse>, tonic::Status> {
         let AdminState { database, .. } = &admin.0;
-        let outcome = features::admin_passkeys::list(database, &token)
-            .await
-            .map_err(|error| session_status(&error))?;
-        let listed = match outcome {
-            features::admin_passkeys::ListOutcome::Listed(listed) => listed,
-            features::admin_passkeys::ListOutcome::NoSession => {
-                return Err(no_session());
-            },
-            features::admin_passkeys::ListOutcome::MustChangePassword => {
-                return Err(tonic::Status::permission_denied(MUST_CHANGE));
-            },
-        };
+        let outcome = features::admin_logs::fresh_session_tx!(
+            database,
+            call,
+            &token,
+            |connection, active| {
+                let listed = features::admin_passkeys::list_in_tx(connection, &active).await?;
+                Ok((database::queries::admin_logs::Code::Ok, Ok(listed)))
+            }
+        )
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        let listed = fresh_outcome(outcome)?;
         let passkeys = listed
             .into_iter()
             .map(|listed| {
@@ -1397,50 +1948,107 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
 
     async fn remove_passkey(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        SessionCall { token, call }: SessionCall,
         request: tonic::Request<crate::grpc::whole::admin::RemovePasskeyRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::RemovePasskeyResponse>, tonic::Status> {
         let AdminState {
             database, cipher, indexes, hasher, trusted_proxies, relying_party, ..
         } = &admin.0;
-        let client_address = client_address(&request, trusted_proxies)?;
-        let crate::grpc::whole::admin::RemovePasskeyRequest { credential_id, proof } =
-            request.into_inner();
-        let credential_id = webauthn::CredentialId::from_bytes(&credential_id)
-            .map_err(|error| invalid("credential_id", &error))?;
-        let keys =
-            features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes, relying_party };
-        let credentials = proof_of(proof, client_address)?;
-        let outcome =
-            features::admin_passkeys::remove(database, &keys, &token, credentials, credential_id)
-                .await
-                .map_err(|error| session_status(&error))?;
-        match outcome {
-            features::admin_passkeys::RemoveOutcome::Removed => {
-                Ok(tonic::Response::new(crate::proto::admin::RemovePasskeyResponse {}))
+        let parsed = (|| {
+            let client_address = client_address(&request, trusted_proxies)?;
+            let crate::grpc::whole::admin::RemovePasskeyRequest { credential_id, proof } =
+                request.into_inner();
+            let credential_id = webauthn::CredentialId::from_bytes(&credential_id)
+                .map_err(|error| invalid("credential_id", &error))?;
+            let proof = proof_of(proof, client_address)?;
+            Ok((credential_id, proof))
+        })();
+        let (credential_id, proof) = match parsed {
+            Ok(parsed) => parsed,
+            Err(status) => return Err(admin.finish_self_service_error(call, &token, status).await),
+        };
+        let outcome = match proof {
+            features::admin_step_up::Proof::Passkey(passkey) => {
+                let tx_relying_party = std::sync::Arc::clone(relying_party);
+                let outcome = features::admin_logs::fresh_session_tx!(
+                    database,
+                    call,
+                    &token,
+                    |connection, active| {
+                        let result = remove_passkey_answer(
+                            features::admin_passkeys::remove_passkey_in_tx(
+                                connection,
+                                active,
+                                &passkey,
+                                &tx_relying_party,
+                                &credential_id,
+                            )
+                            .await?,
+                        );
+                        Ok((status_code(&result), result))
+                    }
+                )
+                .map_err(|error| crate::grpc::database_status(&error))?;
+                fresh_outcome(outcome)
             },
-            features::admin_passkeys::RemoveOutcome::Refused(refused) => {
-                Err(refused_status(refused))
+            features::admin_step_up::Proof::Password(credentials) => {
+                let slot = match hasher.slot() {
+                    Ok(slot) => slot,
+                    Err(error) => {
+                        let status = session_status(&features::admin_sessions::Error::Busy(error));
+                        return Err(admin.finish_self_service_error(call, &token, status).await);
+                    },
+                };
+                let pre = features::admin_logs::run_step_up_pre_hash(database, call, &token)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                let (opened, found) = match pre {
+                    std::ops::ControlFlow::Continue(ready) => ready,
+                    std::ops::ControlFlow::Break(refused) => return Err(refused_status(refused)),
+                };
+                let keys = features::admin_step_up::Keys {
+                    hasher,
+                    cipher: &**cipher,
+                    indexes,
+                    relying_party,
+                };
+                let fresh =
+                    match features::admin_step_up::verify_password(&keys, slot, found, credentials)
+                        .await
+                    {
+                        Ok(fresh) => fresh,
+                        Err(error) => {
+                            return admin.answer_log(opened, Err(session_status(&error))).await;
+                        },
+                    };
+                let digest = token.digest();
+                features::admin_logs::post_hash_tx!(database, opened, |connection| {
+                    let result = remove_passkey_answer(
+                        features::admin_passkeys::remove_password_in_tx(
+                            connection,
+                            &digest,
+                            &fresh,
+                            &credential_id,
+                        )
+                        .await?,
+                    );
+                    Ok::<_, database::Error>((status_code(&result), result))
+                })
+                .map_err(|error| crate::grpc::database_status(&error))?
             },
-            features::admin_passkeys::RemoveOutcome::NoPasskey => {
-                Err(tonic::Status::not_found(NO_PASSKEY))
-            },
-        }
+        };
+        outcome?;
+        Ok(tonic::Response::new(crate::proto::admin::RemovePasskeyResponse {}))
     }
 
-    type BeginPasskeySignInMode = Anonymous<{ logged_transactions(0) }>;
+    type BeginPasskeySignInMode = Anonymous<{ TRANSACTIONS_LOGGED }>;
 
-    fn begin_passkey_sign_in(
+    async fn begin_passkey_sign_in(
         admin: std::sync::Arc<Admin<S>>,
-        (): (),
+        call: features::admin_logs::SealedCall,
         request: tonic::Request<crate::grpc::whole::admin::BeginPasskeySignInRequest>,
-    ) -> impl Future<
-        Output = Result<
-            tonic::Response<crate::proto::admin::BeginPasskeySignInResponse>,
-            tonic::Status,
-        >,
-    > + Send
-    + 'static {
+    ) -> Result<tonic::Response<crate::proto::admin::BeginPasskeySignInResponse>, tonic::Status>
+    {
         let AdminState { database, indexes, relying_party, .. } = &admin.0;
         let crate::grpc::whole::admin::BeginPasskeySignInRequest {} = request.into_inner();
         let response = features::admin_passkey_sign_in::begin(database, indexes)
@@ -1452,65 +2060,101 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                     timeout_milliseconds: CHALLENGE_TIMEOUT_MILLISECONDS,
                 })
             });
-        std::future::ready(response)
+        features::admin_logs::log_answer(database, call, None, status_code(&response))
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        response
     }
 
-    type FinishPasskeySignInMode = Anonymous<{ logged_transactions(1) }>;
+    type FinishPasskeySignInMode = Anonymous<{ TRANSACTIONS_LOGGED }>;
 
     async fn finish_passkey_sign_in(
         admin: std::sync::Arc<Admin<S>>,
-        (): (),
+        call: features::admin_logs::SealedCall,
         request: tonic::Request<crate::grpc::whole::admin::FinishPasskeySignInRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::FinishPasskeySignInResponse>, tonic::Status>
     {
         let AdminState { database, indexes, trusted_proxies, relying_party, .. } = &admin.0;
-        let client_address = client_address(&request, trusted_proxies)?;
-        let crate::grpc::whole::admin::FinishPasskeySignInRequest { assertion } =
-            request.into_inner();
-        let asserted = asserted_of(assertion)?;
-        let signing_in = features::admin_passkey_sign_in::SigningIn { asserted, client_address };
-        let outcome =
-            features::admin_passkey_sign_in::finish(database, indexes, relying_party, signing_in)
-                .await
-                .map_err(|error| session_status(&error))?;
-        match outcome {
-            features::admin_sessions::SignInOutcome::SignedIn(signed_in) => {
-                let features::admin_sessions::SignedIn { token, password_must_change } = signed_in;
-                Ok(tonic::Response::new(crate::proto::admin::FinishPasskeySignInResponse {
-                    session_token: token.to_text().as_str().to_owned(),
-                    password_must_change,
-                }))
-            },
-            features::admin_sessions::SignInOutcome::Refused => {
-                Err(tonic::Status::unauthenticated(PASSKEY_REFUSED))
-            },
-        }
+        let parsed = (|| {
+            let client_address = client_address(&request, trusted_proxies)?;
+            let crate::grpc::whole::admin::FinishPasskeySignInRequest { assertion } =
+                request.into_inner();
+            let asserted = asserted_of(assertion)?;
+            let signing_in =
+                features::admin_passkey_sign_in::SigningIn { asserted, client_address };
+            features::admin_passkey_sign_in::prepare_finish(indexes, signing_in)
+                .map_err(|error| session_status(&error))?
+                .ok_or_else(|| tonic::Status::unauthenticated(PASSKEY_REFUSED))
+        })();
+        let (session_token, prepared) = match parsed {
+            Ok(prepared) => prepared,
+            Err(status) => return Err(admin.finish_anonymous_error(call, status).await),
+        };
+        let tx_relying_party = std::sync::Arc::clone(relying_party);
+        let outcome = features::admin_logs::logged_tx!(database, call, |connection| {
+            let password_must_change = features::admin_passkey_sign_in::finish_in_tx(
+                connection,
+                &tx_relying_party,
+                &prepared,
+            )
+            .await?;
+            let code = match password_must_change {
+                Some(_) => database::queries::admin_logs::Code::Ok,
+                None => database::queries::admin_logs::Code::Unauthenticated,
+            };
+            Ok((None, code, password_must_change))
+        })
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        let Some(password_must_change) = outcome else {
+            return Err(tonic::Status::unauthenticated(PASSKEY_REFUSED));
+        };
+        Ok(tonic::Response::new(crate::proto::admin::FinishPasskeySignInResponse {
+            session_token: session_token.to_text().as_str().to_owned(),
+            password_must_change,
+        }))
     }
 
-    type BeginPasskeyStepUpMode = SignedIn<{ logged_transactions(1) }>;
+    type BeginPasskeyStepUpMode = SignedIn<{ TRANSACTIONS_LOGGED }>;
 
     async fn begin_passkey_step_up(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        SessionCall { token, call }: SessionCall,
         _: tonic::Request<crate::grpc::whole::admin::BeginPasskeyStepUpRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::BeginPasskeyStepUpResponse>, tonic::Status>
     {
         let AdminState { database, relying_party, .. } = &admin.0;
-        let outcome = features::admin_passkeys::begin_step_up(database, &token)
-            .await
-            .map_err(|error| session_status(&error))?;
-        let begun = match outcome {
-            features::admin_passkeys::BeginStepUpOutcome::Begun(begun) => begun,
-            features::admin_passkeys::BeginStepUpOutcome::NoSession => {
-                return Err(no_session());
-            },
-            features::admin_passkeys::BeginStepUpOutcome::MustChangePassword => {
-                return Err(tonic::Status::permission_denied(MUST_CHANGE));
-            },
-            features::admin_passkeys::BeginStepUpOutcome::NoPasskey => {
-                return Err(tonic::Status::failed_precondition(NO_LIVE_PASSKEY));
+        let challenge = match features::admin_passkeys::generate_challenge() {
+            Ok(challenge) => challenge,
+            Err(error) => {
+                return Err(admin
+                    .finish_self_service_error(call, &token, session_status(&error))
+                    .await);
             },
         };
+        let outcome = features::admin_logs::fresh_session_tx!(
+            database,
+            call,
+            &token,
+            |connection, active| {
+                let result = match features::admin_passkeys::begin_step_up_in_tx(
+                    connection, &active, &challenge,
+                )
+                .await?
+                {
+                    features::admin_passkeys::BeginStepUpOutcome::Begun(begun) => Ok(begun),
+                    features::admin_passkeys::BeginStepUpOutcome::NoSession => Err(no_session()),
+                    features::admin_passkeys::BeginStepUpOutcome::MustChangePassword => {
+                        Err(tonic::Status::permission_denied(MUST_CHANGE))
+                    },
+                    features::admin_passkeys::BeginStepUpOutcome::NoPasskey => {
+                        Err(tonic::Status::failed_precondition(NO_LIVE_PASSKEY))
+                    },
+                };
+                Ok((status_code(&result), result))
+            }
+        )
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        let begun = fresh_outcome(outcome)?;
         let features::admin_passkeys::StepUpBegun { challenge, allowed } = begun;
         Ok(tonic::Response::new(crate::proto::admin::BeginPasskeyStepUpResponse {
             challenge: challenge.expose().to_vec(),
@@ -1518,6 +2162,68 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             allowed_credential_ids: allowed.iter().map(|id| id.expose().to_vec()).collect(),
             timeout_milliseconds: CHALLENGE_TIMEOUT_MILLISECONDS,
         }))
+    }
+}
+
+fn remove_totp_answer(outcome: &features::admin_totp::RemoveOutcome) -> Result<(), tonic::Status> {
+    match outcome {
+        features::admin_totp::RemoveOutcome::Removed => Ok(()),
+        features::admin_totp::RemoveOutcome::TotpOff => {
+            Err(tonic::Status::failed_precondition(TOTP_OFF))
+        },
+        features::admin_totp::RemoveOutcome::Refused(refused) => Err(refused_status(*refused)),
+    }
+}
+
+fn grant_permission_answer(
+    outcome: features::admin_permissions::GrantOutcome,
+) -> Result<(), tonic::Status> {
+    match outcome {
+        features::admin_permissions::GrantOutcome::Granted => Ok(()),
+        features::admin_permissions::GrantOutcome::Refused(refused) => {
+            Err(permission_refused_status(refused))
+        },
+        features::admin_permissions::GrantOutcome::NoAdmin => {
+            Err(tonic::Status::not_found(NO_ACTIVE_ADMIN))
+        },
+        features::admin_permissions::GrantOutcome::ToOneself => {
+            Err(tonic::Status::invalid_argument(TO_ONESELF))
+        },
+        features::admin_permissions::GrantOutcome::AlreadyGranted => {
+            Err(tonic::Status::already_exists(ALREADY_GRANTED))
+        },
+        features::admin_permissions::GrantOutcome::Expiry(error) => {
+            Err(invalid("expires_at", &error))
+        },
+    }
+}
+
+fn revoke_permission_answer(
+    outcome: features::admin_permissions::RevokeOutcome,
+) -> Result<(), tonic::Status> {
+    match outcome {
+        features::admin_permissions::RevokeOutcome::Revoked => Ok(()),
+        features::admin_permissions::RevokeOutcome::Refused(refused) => {
+            Err(permission_refused_status(refused))
+        },
+        features::admin_permissions::RevokeOutcome::NoAdmin => {
+            Err(tonic::Status::not_found(NO_ACTIVE_ADMIN))
+        },
+        features::admin_permissions::RevokeOutcome::NoLiveGrant => {
+            Err(tonic::Status::not_found(NO_LIVE_GRANT))
+        },
+    }
+}
+
+fn remove_passkey_answer(
+    outcome: features::admin_passkeys::RemoveOutcome,
+) -> Result<(), tonic::Status> {
+    match outcome {
+        features::admin_passkeys::RemoveOutcome::Removed => Ok(()),
+        features::admin_passkeys::RemoveOutcome::Refused(refused) => Err(refused_status(refused)),
+        features::admin_passkeys::RemoveOutcome::NoPasskey => {
+            Err(tonic::Status::not_found(NO_PASSKEY))
+        },
     }
 }
 

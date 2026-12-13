@@ -28,6 +28,19 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+pub fn record_unanswered() {
+    static UNANSWERED: std::sync::OnceLock<opentelemetry::metrics::Counter<u64>> =
+        std::sync::OnceLock::new();
+    let unanswered = UNANSWERED.get_or_init(|| {
+        opentelemetry::global::meter(crate::SERVICE_NAME)
+            .u64_counter("admin.logs.unanswered")
+            .with_description("Admin requests whose code their log doesn't hold")
+            .with_unit("{request}")
+            .build()
+    });
+    unanswered.add(1, &[]);
+}
+
 #[derive(Debug)]
 #[must_use = "a log is answered once its handler returns"]
 pub struct Opened {
@@ -35,21 +48,535 @@ pub struct Opened {
     answered: bool,
 }
 
+impl Opened {
+    #[must_use]
+    pub const fn id(&self) -> database::types::AdminLogId {
+        self.id
+    }
+
+    const fn from_id(id: database::types::AdminLogId) -> Self {
+        Self { id, answered: false }
+    }
+
+    pub const fn mark_answered(&mut self) {
+        self.answered = true;
+    }
+}
+
 impl Drop for Opened {
     fn drop(&mut self) {
         if !self.answered {
-            static UNANSWERED: std::sync::OnceLock<opentelemetry::metrics::Counter<u64>> =
-                std::sync::OnceLock::new();
-            let unanswered = UNANSWERED.get_or_init(|| {
-                opentelemetry::global::meter(crate::SERVICE_NAME)
-                    .u64_counter("admin.logs.unanswered")
-                    .with_description("Admin requests whose code their log doesn't hold")
-                    .with_unit("{request}")
-                    .build()
-            });
-            unanswered.add(1, &[]);
+            record_unanswered();
         }
     }
+}
+
+pub struct SealedCall {
+    method: database::queries::admin_logs::Method,
+    body: Option<seal::Ciphertext<database::queries::admin_logs::BodyClass>>,
+    trace_id: Option<database::queries::admin_logs::TraceId>,
+}
+
+impl SealedCall {
+    pub fn seal(
+        cipher: &impl seal::Seal,
+        method: database::queries::admin_logs::Method,
+        body: &[u8],
+        trace_id: Option<database::queries::admin_logs::TraceId>,
+    ) -> Result<Self, Error> {
+        assert!(body.len() <= BODY_BYTES_MAX, "{}: an admin's request is bounded", body.len());
+        let body =
+            if body.is_empty() { None } else { Some(cipher.seal(body).map_err(Error::Seal)?) };
+        Ok(Self { method, body, trace_id })
+    }
+}
+
+pub async fn create_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    call: &SealedCall,
+    admin_session_id: Option<database::types::AdminSessionId>,
+) -> Result<database::types::AdminLogId, database::Error> {
+    let log = database::queries::admin_logs::NewLog {
+        admin_session_id,
+        method: call.method,
+        body: call.body.as_ref(),
+        commit: COMMIT,
+        trace_id: call.trace_id,
+    };
+    database::queries::admin_logs::create(connection, log).await
+}
+
+pub async fn answer_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    id: database::types::AdminLogId,
+    code: database::queries::admin_logs::Code,
+) -> Result<(), database::Error> {
+    database::queries::admin_logs::answer(connection, id, code).await
+}
+
+pub async fn write_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    call: &SealedCall,
+    admin_session_id: Option<database::types::AdminSessionId>,
+    code: database::queries::admin_logs::Code,
+) -> Result<(), database::Error> {
+    let id = create_in_tx(connection, call, admin_session_id).await?;
+    answer_in_tx(connection, id, code).await
+}
+
+#[doc(hidden)]
+pub use database::Error as __DbError;
+
+#[doc(hidden)]
+pub use database::queries::admin_logs::Code as __LogCode;
+
+#[doc(hidden)]
+pub fn __finish_write<T>(result: Result<T, database::Error>) -> Result<T, database::Error> {
+    if result.is_err() {
+        record_unanswered();
+    }
+    result
+}
+
+#[doc(hidden)]
+pub fn __finish_pre_hash<Rejected, Continue>(
+    result: Result<
+        std::ops::ControlFlow<Rejected, (database::types::AdminLogId, Continue)>,
+        database::Error,
+    >,
+) -> Result<std::ops::ControlFlow<Rejected, (Opened, Continue)>, database::Error> {
+    match result {
+        Ok(std::ops::ControlFlow::Break(outcome)) => Ok(std::ops::ControlFlow::Break(outcome)),
+        Ok(std::ops::ControlFlow::Continue((id, state))) => {
+            Ok(std::ops::ControlFlow::Continue((Opened::from_id(id), state)))
+        },
+        Err(error) => {
+            record_unanswered();
+            Err(error)
+        },
+    }
+}
+
+#[macro_export]
+macro_rules! logged_tx {
+    ($database:expr, $call:expr, |$connection:ident| $body:block) => {{
+        let __database = $database;
+        let __call: $crate::admin_logs::SealedCall = $call;
+        $crate::admin_logs::__finish_write(
+            __database
+                .write(async move |$connection| {
+                    let __res: Result<_, $crate::admin_logs::__DbError> = { $body };
+                    let (__admin_session_id, __code, __out) = __res?;
+                    $crate::admin_logs::write_in_tx(
+                        $connection,
+                        &__call,
+                        __admin_session_id,
+                        __code,
+                    )
+                    .await?;
+                    Ok(__out)
+                })
+                .await,
+        )
+    }};
+}
+
+#[macro_export]
+macro_rules! fresh_session_tx {
+    ($database:expr, $call:expr, $token:expr, |$connection:ident, $active:ident| $body:block) => {{
+        let __digest = $token.digest();
+        $crate::logged_tx!($database, $call, |$connection| {
+            match $crate::admin_sessions::seen($connection, &__digest).await? {
+                $crate::admin_sessions::Seen::NoSession => Ok((
+                    None,
+                    $crate::admin_logs::__LogCode::Unauthenticated,
+                    $crate::admin_logs::FreshOutcome::NoSession,
+                )),
+                $crate::admin_sessions::Seen::Ended(__session_id) => Ok((
+                    Some(__session_id),
+                    $crate::admin_logs::__LogCode::Unauthenticated,
+                    $crate::admin_logs::FreshOutcome::NoSession,
+                )),
+                $crate::admin_sessions::Seen::Open(__open) => {
+                    let __session_id = __open.id();
+                    let $active = __open.into_admin();
+                    if $crate::admin_sessions::password_must_change($active.password()) {
+                        Ok((
+                            Some(__session_id),
+                            $crate::admin_logs::__LogCode::PermissionDenied,
+                            $crate::admin_logs::FreshOutcome::MustChangePassword,
+                        ))
+                    } else {
+                        let __res: Result<_, $crate::admin_logs::__DbError> = { $body };
+                        let (__code, __out) = __res?;
+                        Ok((
+                            Some(__session_id),
+                            __code,
+                            $crate::admin_logs::FreshOutcome::Ran(__out),
+                        ))
+                    }
+                },
+            }
+        })
+    }};
+}
+
+#[macro_export]
+macro_rules! permissioned_tx {
+    (
+        $database:expr,
+        $call:expr,
+        $token:expr,
+        $permission:expr,
+        |$connection:ident, $active:ident| $body:block
+    ) => {{
+        let __digest = $token.digest();
+        let __permission = $permission;
+        $crate::logged_tx!($database, $call, |$connection| {
+            match $crate::admin_permissions::gate($connection, &__digest, __permission).await? {
+                $crate::admin_permissions::Gated::NoSession => Ok((
+                    None,
+                    $crate::admin_logs::__LogCode::Unauthenticated,
+                    $crate::admin_logs::PermissionedOutcome::NoSession,
+                )),
+                $crate::admin_permissions::Gated::Ended(__session_id) => Ok((
+                    Some(__session_id),
+                    $crate::admin_logs::__LogCode::Unauthenticated,
+                    $crate::admin_logs::PermissionedOutcome::NoSession,
+                )),
+                $crate::admin_permissions::Gated::Forbidden(__session_id) => Ok((
+                    Some(__session_id),
+                    $crate::admin_logs::__LogCode::PermissionDenied,
+                    $crate::admin_logs::PermissionedOutcome::Forbidden,
+                )),
+                $crate::admin_permissions::Gated::MustChangePassword(__session_id) => Ok((
+                    Some(__session_id),
+                    $crate::admin_logs::__LogCode::PermissionDenied,
+                    $crate::admin_logs::PermissionedOutcome::MustChangePassword,
+                )),
+                $crate::admin_permissions::Gated::Permitted {
+                    session_id: __session_id,
+                    admin: $active,
+                } => {
+                    let __res: Result<_, $crate::admin_logs::__DbError> = { $body };
+                    let (__code, __out) = __res?;
+                    Ok((
+                        Some(__session_id),
+                        __code,
+                        $crate::admin_logs::PermissionedOutcome::Permitted(__out),
+                    ))
+                },
+            }
+        })
+    }};
+}
+
+#[macro_export]
+macro_rules! pre_hash_tx {
+    ($database:expr, $call:expr, |$connection:ident| $body:block) => {{
+        let __database = $database;
+        let __call: $crate::admin_logs::SealedCall = $call;
+        $crate::admin_logs::__finish_pre_hash(
+            __database
+                .write(async move |$connection| {
+                    let __res: Result<_, $crate::admin_logs::__DbError> = { $body };
+                    match __res? {
+                        $crate::admin_logs::PreHash::Rejected { session_id, code, outcome } => {
+                            $crate::admin_logs::write_in_tx($connection, &__call, session_id, code)
+                                .await?;
+                            Ok(std::ops::ControlFlow::Break(outcome))
+                        },
+                        $crate::admin_logs::PreHash::Continue { session_id, state } => {
+                            let __id =
+                                $crate::admin_logs::create_in_tx($connection, &__call, session_id)
+                                    .await?;
+                            Ok(std::ops::ControlFlow::Continue((__id, state)))
+                        },
+                    }
+                })
+                .await,
+        )
+    }};
+}
+
+#[macro_export]
+macro_rules! post_hash_tx {
+    ($database:expr, $opened:expr, |$connection:ident| $body:block) => {{
+        let __database = $database;
+        let mut __opened: $crate::admin_logs::Opened = $opened;
+        let __id = __opened.id();
+        let __result = __database
+            .write(async move |$connection| {
+                let __res: Result<_, $crate::admin_logs::__DbError> = { $body };
+                let (__code, __out) = __res?;
+                let __answered = match $connection
+                    .try_savepoint(async |savepoint| {
+                        $crate::admin_logs::answer_in_tx(savepoint, __id, __code).await
+                    })
+                    .await?
+                {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::error!(%error, "an admin's request ran and its log has no code");
+                        false
+                    },
+                };
+                Ok((__answered, __out))
+            })
+            .await;
+        match __result {
+            Ok((__answered, __out)) => {
+                if __answered {
+                    __opened.mark_answered();
+                }
+                Ok(__out)
+            },
+            Err(error) => Err(error),
+        }
+    }};
+}
+
+pub use crate::{fresh_session_tx, logged_tx, permissioned_tx, post_hash_tx, pre_hash_tx};
+
+pub async fn log_answer(
+    database: &database::Pool,
+    call: SealedCall,
+    admin_session_id: Option<database::types::AdminSessionId>,
+    code: database::queries::admin_logs::Code,
+) -> Result<(), database::Error> {
+    logged_tx!(database, call, |_connection| { Ok((admin_session_id, code, ())) })
+}
+
+pub async fn log_with_token(
+    database: &database::Pool,
+    call: SealedCall,
+    token: &crate::admin_sessions::Token,
+    code: database::queries::admin_logs::Code,
+) -> Result<(), database::Error> {
+    let digest = token.digest();
+    logged_tx!(database, call, |connection| {
+        let admin_session_id =
+            database::queries::admin_sessions::find_by_token(connection, &digest)
+                .await?
+                .map(|session| session.id());
+        Ok((admin_session_id, code, ()))
+    })
+}
+
+pub async fn log_permissioned_error(
+    database: &database::Pool,
+    call: SealedCall,
+    token: &crate::admin_sessions::Token,
+    permission: crate::admin_permissions::Permission,
+    code: database::queries::admin_logs::Code,
+) -> Result<PermissionedOutcome<()>, database::Error> {
+    permissioned_tx!(database, call, token, permission, |_connection, _active| { Ok((code, ())) })
+}
+
+#[must_use]
+pub enum FreshOutcome<T> {
+    NoSession,
+    MustChangePassword,
+    Ran(T),
+}
+
+#[must_use]
+pub enum PermissionedOutcome<T> {
+    NoSession,
+    MustChangePassword,
+    Forbidden,
+    Permitted(T),
+}
+
+pub enum PreHash<Rejected, Continue> {
+    Rejected {
+        session_id: Option<database::types::AdminSessionId>,
+        code: database::queries::admin_logs::Code,
+        outcome: Rejected,
+    },
+    Continue {
+        session_id: Option<database::types::AdminSessionId>,
+        state: Continue,
+    },
+}
+
+pub async fn run_step_up_pre_hash(
+    database: &database::Pool,
+    call: SealedCall,
+    token: &crate::admin_sessions::Token,
+) -> Result<
+    std::ops::ControlFlow<
+        crate::admin_step_up::Refused,
+        (Opened, crate::admin_step_up::PasswordFound),
+    >,
+    database::Error,
+> {
+    let digest = token.digest();
+    pre_hash_tx!(database, call, |connection| {
+        match crate::admin_sessions::seen(connection, &digest).await? {
+            crate::admin_sessions::Seen::NoSession => Ok::<_, database::Error>(PreHash::Rejected {
+                session_id: None,
+                code: database::queries::admin_logs::Code::Unauthenticated,
+                outcome: crate::admin_step_up::Refused::NoSession,
+            }),
+            crate::admin_sessions::Seen::Ended(session_id) => Ok(PreHash::Rejected {
+                session_id: Some(session_id),
+                code: database::queries::admin_logs::Code::Unauthenticated,
+                outcome: crate::admin_step_up::Refused::NoSession,
+            }),
+            crate::admin_sessions::Seen::Open(open) => {
+                let session_id = open.id();
+                let admin = open.into_admin();
+                if crate::admin_sessions::password_must_change(admin.password()) {
+                    Ok(PreHash::Rejected {
+                        session_id: Some(session_id),
+                        code: database::queries::admin_logs::Code::PermissionDenied,
+                        outcome: crate::admin_step_up::Refused::MustChangePassword,
+                    })
+                } else {
+                    match crate::admin_step_up::find_for_password_in_tx(connection, admin).await? {
+                        std::ops::ControlFlow::Continue(found) => {
+                            Ok(PreHash::Continue { session_id: Some(session_id), state: found })
+                        },
+                        std::ops::ControlFlow::Break(refused) => Ok(PreHash::Rejected {
+                            session_id: Some(session_id),
+                            code: database::queries::admin_logs::Code::PermissionDenied,
+                            outcome: refused,
+                        }),
+                    }
+                }
+            },
+        }
+    })
+}
+
+pub async fn run_step_up_with_totp_pre_hash(
+    database: &database::Pool,
+    call: SealedCall,
+    token: &crate::admin_sessions::Token,
+) -> Result<
+    std::ops::ControlFlow<
+        crate::admin_step_up::TotpStopped,
+        (Opened, crate::admin_step_up::PasswordWithTotpFound),
+    >,
+    database::Error,
+> {
+    let digest = token.digest();
+    pre_hash_tx!(database, call, |connection| {
+        match crate::admin_sessions::seen(connection, &digest).await? {
+            crate::admin_sessions::Seen::NoSession => Ok::<_, database::Error>(PreHash::Rejected {
+                session_id: None,
+                code: database::queries::admin_logs::Code::Unauthenticated,
+                outcome: crate::admin_step_up::TotpStopped::Refused(
+                    crate::admin_step_up::Refused::NoSession,
+                ),
+            }),
+            crate::admin_sessions::Seen::Ended(session_id) => Ok(PreHash::Rejected {
+                session_id: Some(session_id),
+                code: database::queries::admin_logs::Code::Unauthenticated,
+                outcome: crate::admin_step_up::TotpStopped::Refused(
+                    crate::admin_step_up::Refused::NoSession,
+                ),
+            }),
+            crate::admin_sessions::Seen::Open(open) => {
+                let session_id = open.id();
+                let admin = open.into_admin();
+                if crate::admin_sessions::password_must_change(admin.password()) {
+                    Ok(PreHash::Rejected {
+                        session_id: Some(session_id),
+                        code: database::queries::admin_logs::Code::PermissionDenied,
+                        outcome: crate::admin_step_up::TotpStopped::Refused(
+                            crate::admin_step_up::Refused::MustChangePassword,
+                        ),
+                    })
+                } else {
+                    match crate::admin_step_up::find_for_password_with_totp_in_tx(connection, admin)
+                        .await?
+                    {
+                        std::ops::ControlFlow::Continue(found) => {
+                            Ok(PreHash::Continue { session_id: Some(session_id), state: found })
+                        },
+                        std::ops::ControlFlow::Break(stopped) => {
+                            let code = match stopped {
+                                crate::admin_step_up::TotpStopped::TotpOff => {
+                                    database::queries::admin_logs::Code::FailedPrecondition
+                                },
+                                crate::admin_step_up::TotpStopped::Refused(_) => {
+                                    database::queries::admin_logs::Code::PermissionDenied
+                                },
+                            };
+                            Ok(PreHash::Rejected {
+                                session_id: Some(session_id),
+                                code,
+                                outcome: stopped,
+                            })
+                        },
+                    }
+                }
+            },
+        }
+    })
+}
+
+pub async fn run_permissioned_step_up_pre_hash(
+    database: &database::Pool,
+    call: SealedCall,
+    token: &crate::admin_sessions::Token,
+    permission: crate::admin_permissions::Permission,
+) -> Result<
+    std::ops::ControlFlow<
+        crate::admin_permissions::Refused,
+        (Opened, crate::admin_step_up::PasswordFound),
+    >,
+    database::Error,
+> {
+    let digest = token.digest();
+    pre_hash_tx!(database, call, |connection| {
+        match crate::admin_permissions::gate(connection, &digest, permission).await? {
+            crate::admin_permissions::Gated::NoSession => {
+                Ok::<_, database::Error>(PreHash::Rejected {
+                    session_id: None,
+                    code: database::queries::admin_logs::Code::Unauthenticated,
+                    outcome: crate::admin_permissions::Refused::StepUp(
+                        crate::admin_step_up::Refused::NoSession,
+                    ),
+                })
+            },
+            crate::admin_permissions::Gated::Ended(session_id) => Ok(PreHash::Rejected {
+                session_id: Some(session_id),
+                code: database::queries::admin_logs::Code::Unauthenticated,
+                outcome: crate::admin_permissions::Refused::StepUp(
+                    crate::admin_step_up::Refused::NoSession,
+                ),
+            }),
+            crate::admin_permissions::Gated::Forbidden(session_id) => Ok(PreHash::Rejected {
+                session_id: Some(session_id),
+                code: database::queries::admin_logs::Code::PermissionDenied,
+                outcome: crate::admin_permissions::Refused::Forbidden,
+            }),
+            crate::admin_permissions::Gated::MustChangePassword(session_id) => {
+                Ok(PreHash::Rejected {
+                    session_id: Some(session_id),
+                    code: database::queries::admin_logs::Code::PermissionDenied,
+                    outcome: crate::admin_permissions::Refused::StepUp(
+                        crate::admin_step_up::Refused::MustChangePassword,
+                    ),
+                })
+            },
+            crate::admin_permissions::Gated::Permitted { session_id, admin } => {
+                match crate::admin_step_up::find_for_password_in_tx(connection, admin).await? {
+                    std::ops::ControlFlow::Continue(found) => {
+                        Ok(PreHash::Continue { session_id: Some(session_id), state: found })
+                    },
+                    std::ops::ControlFlow::Break(refused) => Ok(PreHash::Rejected {
+                        session_id: Some(session_id),
+                        code: database::queries::admin_logs::Code::PermissionDenied,
+                        outcome: crate::admin_permissions::Refused::StepUp(refused),
+                    }),
+                }
+            },
+        }
+    })
 }
 
 pub struct Call<'a> {
@@ -72,24 +599,15 @@ where
     ) -> Result<(Option<database::types::AdminSessionId>, T), database::Error>,
 {
     let Call { token, method, body, trace_id } = call;
-    assert!(body.len() <= BODY_BYTES_MAX, "{}: an admin's request is bounded", body.len());
     let digest = token.map(crate::admin_sessions::Token::digest);
-    let body: Option<seal::Ciphertext<database::queries::admin_logs::BodyClass>> =
-        if body.is_empty() { None } else { Some(cipher.seal(body).map_err(Error::Seal)?) };
-    let created = database.write(async move |connection| {
+    let sealed = SealedCall::seal(cipher, method, body, trace_id)?;
+    let created = database.write(async |connection| {
         let (admin_session_id, out) = gate(connection, digest.as_ref()).await?;
-        let log = database::queries::admin_logs::NewLog {
-            admin_session_id,
-            method,
-            body: body.as_ref(),
-            commit: COMMIT,
-            trace_id,
-        };
-        let id = database::queries::admin_logs::create(connection, log).await?;
+        let id = create_in_tx(connection, &sealed, admin_session_id).await?;
         Ok((id, out))
     });
     let (id, out) = created.await.map_err(Error::Database)?;
-    Ok((Opened { id, answered: false }, out))
+    Ok((Opened::from_id(id), out))
 }
 
 pub async fn open(
@@ -128,8 +646,14 @@ pub async fn open_permissioned(
             crate::admin_permissions::Gated::Ended(session_id) => {
                 (Some(session_id), crate::admin_permissions::Check::NoSession)
             },
-            crate::admin_permissions::Gated::Checked { session_id, checked } => {
-                (Some(session_id), checked.into())
+            crate::admin_permissions::Gated::Forbidden(session_id) => {
+                (Some(session_id), crate::admin_permissions::Check::Forbidden)
+            },
+            crate::admin_permissions::Gated::MustChangePassword(session_id) => {
+                (Some(session_id), crate::admin_permissions::Check::MustChangePassword)
+            },
+            crate::admin_permissions::Gated::Permitted { session_id, admin: _ } => {
+                (Some(session_id), crate::admin_permissions::Check::Permitted)
             },
         })
     })

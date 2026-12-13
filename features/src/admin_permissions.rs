@@ -212,13 +212,20 @@ impl From<Checked> for Check {
     }
 }
 
-pub(crate) enum Gated {
+#[doc(hidden)]
+pub enum Gated {
     NoSession,
     Ended(database::types::AdminSessionId),
-    Checked { session_id: database::types::AdminSessionId, checked: Checked },
+    Forbidden(database::types::AdminSessionId),
+    MustChangePassword(database::types::AdminSessionId),
+    Permitted {
+        session_id: database::types::AdminSessionId,
+        admin: database::queries::admin_users::ActiveAdmin,
+    },
 }
 
-pub(crate) async fn gate(
+#[doc(hidden)]
+pub async fn gate(
     connection: &mut database::WriteConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
     permission: Permission,
@@ -227,8 +234,13 @@ pub(crate) async fn gate(
         crate::admin_sessions::Seen::NoSession => Ok(Gated::NoSession),
         crate::admin_sessions::Seen::Ended(session_id) => Ok(Gated::Ended(session_id)),
         crate::admin_sessions::Seen::Open(open) => {
-            let checked = checked(connection, open.admin(), permission).await?;
-            Ok(Gated::Checked { session_id: open.id(), checked })
+            let session_id = open.id();
+            let admin = open.into_admin();
+            match checked(connection, &admin, permission).await? {
+                Checked::Permitted => Ok(Gated::Permitted { session_id, admin }),
+                Checked::Forbidden => Ok(Gated::Forbidden(session_id)),
+                Checked::MustChangePassword => Ok(Gated::MustChangePassword(session_id)),
+            }
         },
     }
 }
@@ -317,19 +329,47 @@ pub async fn grant(
     Ok(granted.await?)
 }
 
+pub async fn grant_password_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    digest: &database::queries::admin_sessions::TokenDigest,
+    fresh: &crate::admin_step_up::Fresh,
+    grant: Grant,
+) -> Result<GrantOutcome, database::Error> {
+    record_grant(connection, digest, fresh, grant).await
+}
+
+pub async fn grant_passkey_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    admin: database::queries::admin_users::ActiveAdmin,
+    proof: &crate::admin_step_up::PasskeyProof,
+    relying_party: &webauthn::RelyingParty,
+    grant: Grant,
+) -> Result<GrantOutcome, database::Error> {
+    let granting = crate::admin_step_up::rechecked_passkey(admin, proof, relying_party);
+    record_grant_rechecked(connection, &granting, grant).await
+}
+
 async fn record_grant(
     connection: &mut database::WriteConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
     fresh: &crate::admin_step_up::Fresh,
     grant: Grant,
 ) -> Result<GrantOutcome, database::Error> {
-    let Grant { admin, permission, expiry } = grant;
     let granting = match fresh_admin(connection, digest, fresh, Permission::GRANT).await? {
         std::ops::ControlFlow::Continue(granting) => granting,
         std::ops::ControlFlow::Break(refused) => return Ok(GrantOutcome::Refused(refused)),
     };
+    record_grant_rechecked(connection, &granting, grant).await
+}
+
+async fn record_grant_rechecked(
+    connection: &mut database::WriteConnection<'_>,
+    granting: &crate::admin_step_up::Rechecked<'_>,
+    grant: Grant,
+) -> Result<GrantOutcome, database::Error> {
+    let Grant { admin, permission, expiry } = grant;
     let step_up = database::queries::admin_user_auth_attempts::StepUp::GrantPermission;
-    let judged = crate::admin_step_up::judge(connection, &granting, step_up);
+    let judged = crate::admin_step_up::judge(connection, granting, step_up);
     let passed = match judged.await? {
         std::ops::ControlFlow::Continue(passed) => passed,
         std::ops::ControlFlow::Break(refused) => {
@@ -401,19 +441,47 @@ pub async fn revoke(
     Ok(revoked.await?)
 }
 
+pub async fn revoke_password_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    digest: &database::queries::admin_sessions::TokenDigest,
+    fresh: &crate::admin_step_up::Fresh,
+    revoke: Revoke,
+) -> Result<RevokeOutcome, database::Error> {
+    record_revoke(connection, digest, fresh, revoke).await
+}
+
+pub async fn revoke_passkey_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    admin: database::queries::admin_users::ActiveAdmin,
+    proof: &crate::admin_step_up::PasskeyProof,
+    relying_party: &webauthn::RelyingParty,
+    revoke: Revoke,
+) -> Result<RevokeOutcome, database::Error> {
+    let revoking = crate::admin_step_up::rechecked_passkey(admin, proof, relying_party);
+    record_revoke_rechecked(connection, &revoking, revoke).await
+}
+
 async fn record_revoke(
     connection: &mut database::WriteConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
     fresh: &crate::admin_step_up::Fresh,
     revoke: Revoke,
 ) -> Result<RevokeOutcome, database::Error> {
-    let Revoke { admin, permission } = revoke;
     let revoking = match fresh_admin(connection, digest, fresh, Permission::REVOKE).await? {
         std::ops::ControlFlow::Continue(revoking) => revoking,
         std::ops::ControlFlow::Break(refused) => return Ok(RevokeOutcome::Refused(refused)),
     };
+    record_revoke_rechecked(connection, &revoking, revoke).await
+}
+
+async fn record_revoke_rechecked(
+    connection: &mut database::WriteConnection<'_>,
+    revoking: &crate::admin_step_up::Rechecked<'_>,
+    revoke: Revoke,
+) -> Result<RevokeOutcome, database::Error> {
+    let Revoke { admin, permission } = revoke;
     let step_up = database::queries::admin_user_auth_attempts::StepUp::RevokePermission;
-    let judged = crate::admin_step_up::judge(connection, &revoking, step_up);
+    let judged = crate::admin_step_up::judge(connection, revoking, step_up);
     let passed = match judged.await? {
         std::ops::ControlFlow::Continue(passed) => passed,
         std::ops::ControlFlow::Break(refused) => {
@@ -462,6 +530,75 @@ pub enum ListOutcome {
     NoAdmin,
 }
 
+pub async fn list_in_tx(
+    connection: &mut database::ReadConnection<'_>,
+    admin: database::types::Uuidv7,
+    after: Option<i64>,
+) -> Result<Option<Page>, database::Error> {
+    let found = database::queries::admin_users::find_by_public_id(connection, admin).await?;
+    let Some(holder) = found else {
+        return Ok(None);
+    };
+    let page =
+        database::queries::admin_user_permissions::list_granted_to(connection, holder.id, after);
+    let page = page.await?;
+    let next_after = page.more_after().map(|grant| *grant.id);
+    let mut admin_user_ids: Vec<database::types::AdminUserId> = page
+        .rows()
+        .iter()
+        .flat_map(|grant| {
+            let granter = match grant.granter {
+                database::queries::admin_user_permissions::Granter::AtCreation => None,
+                database::queries::admin_user_permissions::Granter::Admin { by, .. } => Some(by),
+            };
+            [granter, grant.revocation.map(|revocation| revocation.by)]
+        })
+        .flatten()
+        .collect();
+    admin_user_ids.sort_unstable_by_key(|id| **id);
+    admin_user_ids.dedup();
+    let named = database::queries::admin_users::public_ids(connection, &admin_user_ids);
+    let named = named.await?;
+    let public_id = |id: database::types::AdminUserId| {
+        let found = named.iter().find(|named| named.id == id);
+        found.map_or_else(
+            || unreachable!("{}: a grant's admin exists", *id),
+            |named| named.public_id,
+        )
+    };
+    let grants = page
+        .into_rows()
+        .into_iter()
+        .map(|grant| {
+            let database::queries::admin_user_permissions::Grant {
+                id: _,
+                method,
+                granted_at,
+                granter,
+                revocation,
+            } = grant;
+            let granter = match granter {
+                database::queries::admin_user_permissions::Granter::AtCreation => {
+                    database::queries::admin_user_permissions::Granter::AtCreation
+                },
+                database::queries::admin_user_permissions::Granter::Admin { by, expiry } => {
+                    let by = public_id(by);
+                    database::queries::admin_user_permissions::Granter::Admin { by, expiry }
+                },
+            };
+            let revocation = revocation.map(|revocation| {
+                database::queries::admin_user_permissions::Revocation {
+                    at: revocation.at,
+                    by: public_id(revocation.by),
+                }
+            });
+            let permission = Permission(method);
+            Listed { permission, granted_at, granter, revocation }
+        })
+        .collect();
+    Ok(Some(Page { grants, next_after }))
+}
+
 pub async fn list(
     database: &database::Pool,
     token: &crate::admin_sessions::Token,
@@ -478,71 +615,10 @@ pub async fn list(
             Checked::Forbidden => return Ok(ListOutcome::Forbidden),
             Checked::MustChangePassword => return Ok(ListOutcome::MustChangePassword),
         }
-        let found = database::queries::admin_users::find_by_public_id(connection, admin).await?;
-        let Some(holder) = found else {
-            return Ok(ListOutcome::NoAdmin);
-        };
-        let page = database::queries::admin_user_permissions::list_granted_to(
-            connection, holder.id, after,
-        );
-        let page = page.await?;
-        let next_after = page.more_after().map(|grant| *grant.id);
-        let mut admin_user_ids: Vec<database::types::AdminUserId> = page
-            .rows()
-            .iter()
-            .flat_map(|grant| {
-                let granter = match grant.granter {
-                    database::queries::admin_user_permissions::Granter::AtCreation => None,
-                    database::queries::admin_user_permissions::Granter::Admin { by, .. } => {
-                        Some(by)
-                    },
-                };
-                [granter, grant.revocation.map(|revocation| revocation.by)]
-            })
-            .flatten()
-            .collect();
-        admin_user_ids.sort_unstable_by_key(|id| **id);
-        admin_user_ids.dedup();
-        let named = database::queries::admin_users::public_ids(connection, &admin_user_ids);
-        let named = named.await?;
-        let public_id = |id: database::types::AdminUserId| {
-            let found = named.iter().find(|named| named.id == id);
-            found.map_or_else(
-                || unreachable!("{}: a grant's admin exists", *id),
-                |named| named.public_id,
-            )
-        };
-        let grants = page
-            .into_rows()
-            .into_iter()
-            .map(|grant| {
-                let database::queries::admin_user_permissions::Grant {
-                    id: _,
-                    method,
-                    granted_at,
-                    granter,
-                    revocation,
-                } = grant;
-                let granter = match granter {
-                    database::queries::admin_user_permissions::Granter::AtCreation => {
-                        database::queries::admin_user_permissions::Granter::AtCreation
-                    },
-                    database::queries::admin_user_permissions::Granter::Admin { by, expiry } => {
-                        let by = public_id(by);
-                        database::queries::admin_user_permissions::Granter::Admin { by, expiry }
-                    },
-                };
-                let revocation = revocation.map(|revocation| {
-                    database::queries::admin_user_permissions::Revocation {
-                        at: revocation.at,
-                        by: public_id(revocation.by),
-                    }
-                });
-                let permission = Permission(method);
-                Listed { permission, granted_at, granter, revocation }
-            })
-            .collect();
-        Ok(ListOutcome::Listed(Page { grants, next_after }))
+        Ok(match list_in_tx(connection, admin, after).await? {
+            Some(page) => ListOutcome::Listed(page),
+            None => ListOutcome::NoAdmin,
+        })
     });
     listed.await
 }
