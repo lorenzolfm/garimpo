@@ -43,9 +43,10 @@ jobs:
       ${{
         (inputs.self_hosted_runner != ''
          && inputs.trusted_actor != ''
+         && github.actor == inputs.trusted_actor
+         && github.triggering_actor == inputs.trusted_actor
          && (github.event_name == 'schedule'
-             || (github.event_name == 'workflow_dispatch'
-                 && github.actor == inputs.trusted_actor)))
+             || github.event_name == 'workflow_dispatch'))
         && fromJSON(inputs.self_hosted_runner)
         || 'ubuntu-latest'
       }}
@@ -128,9 +129,10 @@ jobs:
       ${{
         (inputs.self_hosted_runner != ''
          && inputs.trusted_actor != ''
+         && github.actor == inputs.trusted_actor
+         && github.triggering_actor == inputs.trusted_actor
          && (github.event_name == 'schedule'
-             || (github.event_name == 'workflow_dispatch'
-                 && github.actor == inputs.trusted_actor)))
+             || github.event_name == 'workflow_dispatch'))
         && fromJSON(inputs.self_hosted_runner)
         || 'ubuntu-latest'
       }}
