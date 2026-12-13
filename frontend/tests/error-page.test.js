@@ -42,3 +42,39 @@ describe("error page", () => {
     assert.match(body, /<a href="\/"[^>]*>\s*Back to Overview\s*<\/a>/);
   });
 });
+
+describe("primary navigation", () => {
+  /** @param {string} body */
+  const overviewLink = (body) => {
+    const nav = body.match(/<nav aria-label="Primary"[\s\S]*?<\/nav>/);
+    assert.ok(nav, "the layout renders the primary navigation");
+    const link = nav[0].match(/<a href="\/"[^>]*>\s*Overview\s*<\/a>/);
+    assert.ok(link, "the primary navigation links to the overview");
+    return link[0];
+  };
+
+  it("marks Overview as the current page on /", async () => {
+    // The overview streams its backend check, so read only up to the header instead of
+    // waiting for a control plane the test does not run.
+    const response = await fetch(`${origin}/`);
+    assert.equal(response.status, 200);
+    assert.ok(response.body);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let head = "";
+    while (!head.includes("</nav>")) {
+      const { done, value } = await reader.read();
+      assert.equal(done, false, "the response ended before the primary navigation");
+      head += decoder.decode(value, { stream: true });
+    }
+    await reader.cancel();
+    assert.match(overviewLink(head), /aria-current="page"/);
+  });
+
+  it("does not mark Overview as current on an unknown route", async () => {
+    const response = await fetch(`${origin}/no-such-page`);
+    const body = await response.text();
+    assert.equal(response.status, 404);
+    assert.doesNotMatch(overviewLink(body), /aria-current/);
+  });
+});

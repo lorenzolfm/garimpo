@@ -5,7 +5,9 @@
 
   let { children } = $props();
 
-  const onOverview = $derived(page.url.pathname === "/");
+  // The matched route, not the raw pathname: the router has already parsed the URL, and an
+  // unknown path (route id null) can never be mistaken for the overview.
+  const isOverview = $derived(page.route.id === "/");
   const resolvedTitle = $derived(
     page.error ? formatErrorPageTitle(page.status) : formatPageTitle(page.data.pageTitle),
   );
@@ -49,7 +51,7 @@
       <nav aria-label="Primary" class="flex items-center gap-6 text-sm font-medium">
         <a
           href="/"
-          aria-current={onOverview ? "page" : undefined}
+          aria-current={isOverview ? "page" : undefined}
           class="relative -mx-3 inline-flex h-16 items-center rounded-sm px-3 text-fg-secondary
                  transition-colors hover:text-fg-primary focus-visible:-outline-offset-2
                  aria-[current=page]:text-fg-primary aria-[current=page]:after:absolute
