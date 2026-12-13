@@ -209,7 +209,7 @@ impl Hasher {
             return Err(Busy);
         };
         assert_eq!(memory.len(), PARAMETERS.block_count());
-        Ok(Slot { memory, pool: std::sync::Arc::clone(&self.0) })
+        Ok(Slot { memory, pool: std::sync::Arc::clone(&self.0), dirty: false })
     }
 }
 
@@ -227,11 +227,14 @@ impl std::error::Error for Busy {}
 pub struct Slot {
     memory: Memory,
     pool: std::sync::Arc<Pool>,
+    dirty: bool,
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.memory.zeroize();
+        if self.dirty {
+            self.memory.zeroize();
+        }
         let memory = std::mem::replace(&mut self.memory, zeroize::Zeroizing::new(Box::default()));
         assert_eq!(memory.len(), PARAMETERS.block_count());
         let mut free = self.pool.free.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -269,7 +272,10 @@ impl Slot {
         stored: &str,
     ) -> (Result<Verified, VerifyError>, Self) {
         let check = self.check(password.expose().as_bytes(), stored);
-        self.memory.zeroize();
+        if self.dirty {
+            self.memory.zeroize();
+            self.dirty = false;
+        }
         (check.map(|check| check.verified(password, stored)), self)
     }
 
@@ -287,6 +293,7 @@ impl Slot {
     }
 
     fn hash_with_salt(mut self, password: &[u8], salt: &[u8; SALT_BYTES]) -> Hash {
+        self.dirty = true;
         let output = argon2id(&mut self.memory, &PARAMETERS, password, salt);
         let parameters = argon2::password_hash::phc::ParamsString::try_from(&PARAMETERS)
             .unwrap_or_else(|error| unreachable!("the parameters encode: {error}"));
@@ -308,6 +315,7 @@ impl Slot {
     fn check(&mut self, password: &[u8], stored: &str) -> Result<Check, VerifyError> {
         let parsed = argon2::PasswordHash::new(stored).map_err(|_| VerifyError::NotPhc)?;
         let Stored { standing, parameters, salt, expected } = stored_of(&parsed)?;
+        self.dirty = true;
         let output = argon2id(&mut self.memory, &parameters, password, salt);
         let output = argon2::password_hash::phc::Output::new(&output)
             .unwrap_or_else(|error| unreachable!("a hash encodes: {error}"));
@@ -780,5 +788,36 @@ mod tests {
             let refused = check(&hasher, b"password", stored);
             assert_eq!(refused, Err(crate::VerifyError::NotPhc), "{stored}");
         }
+    }
+
+    #[test]
+    fn a_slot_kept_after_a_check_or_a_refused_hash_is_not_wiped_again() {
+        let hasher = hasher();
+        let password = || crate::Password::try_from("password".to_owned()).unwrap();
+
+        let (verified, mut kept) = hasher.slot().unwrap().verify_and_keep(password(), KNOWN);
+        assert!(matches!(verified, Ok(crate::Verified::Current)), "{verified:?}");
+        kept.memory[0].as_mut()[0] = 0xcafe_babe;
+        drop(kept);
+        assert_eq!(hasher.0.free.lock().unwrap()[0][0].as_ref()[0], 0xcafe_babe);
+
+        let (refused, kept) = hasher.slot().unwrap().verify_and_keep(password(), "not a phc");
+        assert_eq!(refused.err(), Some(crate::VerifyError::NotPhc));
+        assert_eq!(kept.memory[0].as_ref()[0], 0xcafe_babe);
+    }
+
+    #[test]
+    fn a_slot_panicking_inside_argon2id_still_comes_back_wiped() {
+        let hasher = hasher();
+        let mut slot = hasher.slot().unwrap();
+        slot.memory[0].as_mut()[0] = 0x1234_5678;
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let too_long = [0_u8; crate::BYTES_MAX + 1];
+            drop(slot.hash_with_salt(&too_long, &[7; crate::SALT_BYTES]));
+        }));
+
+        assert!(panicked.is_err());
+        assert!(wiped(&hasher));
     }
 }
