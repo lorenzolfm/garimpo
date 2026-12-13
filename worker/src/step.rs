@@ -386,20 +386,12 @@ pub(crate) async fn execute_step_with_masker(
         return Err(StepError::Io("step stderr was not piped".to_owned()));
     };
 
+    let mut stdout_log = crate::logs::MaskedLogStream::new(crate::logs::LogStream::Stdout, masker);
+    let mut stderr_log = crate::logs::MaskedLogStream::new(crate::logs::LogStream::Stderr, masker);
     let run_future = async {
         let (stdout_res, stderr_res, wait_res) = tokio::join!(
-            crate::logs::pump_masked_reader(
-                stdout,
-                crate::logs::LogStream::Stdout,
-                masker,
-                &recorder,
-            ),
-            crate::logs::pump_masked_reader(
-                stderr,
-                crate::logs::LogStream::Stderr,
-                masker,
-                &recorder,
-            ),
+            stdout_log.record_until_eof(stdout, &recorder),
+            stderr_log.record_until_eof(stderr, &recorder),
             child.wait(),
         );
         stdout_res.map_err(|error| StepError::Io(error.to_string()))?;
@@ -407,7 +399,10 @@ pub(crate) async fn execute_step_with_masker(
         wait_res.map_err(|error| StepError::Io(error.to_string()))
     };
 
-    let status = match tokio::time::timeout(step.timeout.as_duration(), run_future).await {
+    let finished = tokio::time::timeout(step.timeout.as_duration(), run_future).await;
+    stdout_log.finish(&recorder);
+    stderr_log.finish(&recorder);
+    let status = match finished {
         Ok(Ok(exit_status)) => {
             if exit_status.success() {
                 StepStatus::Succeeded
@@ -664,17 +659,22 @@ command = "true"
     }
 
     #[tokio::test]
-    async fn enforces_step_timeout_cleanly() {
+    async fn times_out_step_and_keeps_the_output_the_masker_held_back() {
         let toml = r#"
 [[steps]]
 name = "slow"
 timeout_secs = 1
-command = "sleep 30"
+command = "echo waiting for lock; sleep 30"
 "#;
         let config = crate::config::CiConfig::parse_toml(toml).unwrap();
         let exec_cfg = crate::step::StepExecutorConfig::new(
             crate::NixSystem::X86_64Linux,
             crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+        );
+        let mut store = crate::secrets::SecretStore::new();
+        store.insert(
+            crate::config::SecretName::parse("DEPLOY_SECRET").unwrap(),
+            crate::secrets::SecretValue::new("ghp_VerySensitiveDeploySecret998877"),
         );
         let sink = crate::logs::MemoryLogSink::new();
 
@@ -683,13 +683,14 @@ command = "sleep 30"
             &config.steps[0],
             &crate::config::RunContext::push("refs/heads/main"),
             &exec_cfg,
-            &crate::secrets::SecretStore::new(),
+            &store,
             &sink,
         )
         .await
         .unwrap();
 
         assert_eq!(outcome.status, crate::step::StepStatus::TimedOut);
+        assert_eq!(sink.stream_text(crate::logs::LogStream::Stdout), "waiting for lock\n");
     }
 
     #[tokio::test]

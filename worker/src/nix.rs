@@ -1051,20 +1051,12 @@ pub async fn build_derivation(
         return Err(NixError::Io("nix build stderr was not piped".to_owned()));
     };
 
+    let mut stdout_log = crate::logs::MaskedLogStream::new(crate::logs::LogStream::Stdout, masker);
+    let mut stderr_log = crate::logs::MaskedLogStream::new(crate::logs::LogStream::Stderr, masker);
     let build_future = async {
         let (stdout_res, stderr_res, wait_res) = tokio::join!(
-            crate::logs::pump_masked_reader(
-                stdout,
-                crate::logs::LogStream::Stdout,
-                masker,
-                &recorder,
-            ),
-            crate::logs::pump_masked_reader(
-                stderr,
-                crate::logs::LogStream::Stderr,
-                masker,
-                &recorder,
-            ),
+            stdout_log.record_until_eof(stdout, &recorder),
+            stderr_log.record_until_eof(stderr, &recorder),
             child.wait(),
         );
         stdout_res.map_err(|error| NixError::Io(error.to_string()))?;
@@ -1072,7 +1064,10 @@ pub async fn build_derivation(
         wait_res.map_err(|error| NixError::Io(error.to_string()))
     };
 
-    let status = match tokio::time::timeout(executor_config.build_timeout, build_future).await {
+    let finished = tokio::time::timeout(executor_config.build_timeout, build_future).await;
+    stdout_log.finish(&recorder);
+    stderr_log.finish(&recorder);
+    let status = match finished {
         Ok(Ok(exit_status)) => {
             if exit_status.success() {
                 let cached = !job.rebuild
@@ -1213,20 +1208,12 @@ pub async fn push_to_attic(
         return Err(NixError::Io("attic stderr was not piped".to_owned()));
     };
 
+    let mut stdout_log = crate::logs::MaskedLogStream::new(crate::logs::LogStream::Stdout, &masker);
+    let mut stderr_log = crate::logs::MaskedLogStream::new(crate::logs::LogStream::Stderr, &masker);
     let push_future = async {
         let (stdout_res, stderr_res, wait_res) = tokio::join!(
-            crate::logs::pump_masked_reader(
-                stdout,
-                crate::logs::LogStream::Stdout,
-                &masker,
-                &recorder,
-            ),
-            crate::logs::pump_masked_reader(
-                stderr,
-                crate::logs::LogStream::Stderr,
-                &masker,
-                &recorder,
-            ),
+            stdout_log.record_until_eof(stdout, &recorder),
+            stderr_log.record_until_eof(stderr, &recorder),
             child.wait(),
         );
         stdout_res.map_err(|error| NixError::Io(error.to_string()))?;
@@ -1234,7 +1221,10 @@ pub async fn push_to_attic(
         wait_res.map_err(|error| NixError::Io(error.to_string()))
     };
 
-    let outcome = match tokio::time::timeout(attic.timeout, push_future).await {
+    let finished = tokio::time::timeout(attic.timeout, push_future).await;
+    stdout_log.finish(&recorder);
+    stderr_log.finish(&recorder);
+    let outcome = match finished {
         Ok(Ok(exit_status)) if exit_status.success() => AtticPushOutcome::Pushed {
             store_paths: store_paths.to_vec(),
             duration: started.elapsed(),
