@@ -482,6 +482,7 @@
                       ./frontend/package-lock.json
                       ./prototypes
                       ./scripts
+                      ./site
                     ]
                   );
                 };

@@ -1,0 +1,77 @@
+name: Deploy Site
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - site/**
+      - .github/workflows/site.yml
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: site-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout garimpo
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push site image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: site
+          file: site/Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: |
+            docker.io/lorenzolfm/garimpo-site:${{ github.sha }}
+            docker.io/lorenzolfm/garimpo-site:latest
+
+      - name: Checkout homelab
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: lorenzolfm/homelab
+          token: ${{ secrets.HOMELAB_REPO_TOKEN }}
+          path: homelab
+
+      - name: Update image tag in homelab
+        run: |
+          cd homelab
+          manifest="apps/garimpo-site/app.yaml"
+          prefix="image: docker.io/lorenzolfm/garimpo-site:"
+          if ! grep -q "$prefix" "$manifest"; then
+            echo "::error::no garimpo-site image line in $manifest"
+            exit 1
+          fi
+          sed -i "s|${prefix}.*|${prefix}${GITHUB_SHA}|" "$manifest"
+
+      - name: Commit and push to homelab
+        run: |
+          cd homelab
+          if git diff --quiet; then
+            echo "image tag already up to date"
+            exit 0
+          fi
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          git add apps/garimpo-site/app.yaml
+          git commit -m "Update garimpo-site image to ${GITHUB_SHA}"
+          git push
