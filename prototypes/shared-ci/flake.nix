@@ -603,6 +603,10 @@
                 work_dir="$(mktemp --directory)"
                 umask "$old_umask"
                 trap 'rm -rf -- "$work_dir"' EXIT
+                # skopeo ignores TMPDIR and stages decompressed archives in /var/tmp,
+                # which is absent in the Nix sandbox and on some rootless runners.
+                # Every `skopeo copy` passes --tmpdir "$work_dir" so the EXIT trap
+                # removes those files too.
 
                 repo_lower="''${repository,,}"
 
@@ -655,13 +659,13 @@
 
                   if [[ -n "$dest_dir" ]]; then
                     mkdir -p "$dest_dir/$i"
-                    skopeo copy \
+                    skopeo --tmpdir "$work_dir" copy \
                       --policy "$policy" \
                       --digestfile "$digest_file" \
                       "docker-archive:$archive" \
                       "dir:$dest_dir/$i"
                   else
-                    skopeo copy \
+                    skopeo --tmpdir "$work_dir" copy \
                       --policy "$policy" \
                       --retry-times 3 \
                       --dest-authfile "$authfile" \
@@ -676,12 +680,16 @@
                     exit 1
                   fi
 
+                  # Retag by digest from the registry, not by re-pushing the archive:
+                  # --preserve-digests fails the copy unless the extra tag resolves to
+                  # exactly the digest recorded (and attested) for sha-<sha>.
                   if [[ -z "$dest_dir" && -n "$tag_latest" ]]; then
-                    skopeo copy \
+                    skopeo --tmpdir "$work_dir" copy \
                       --policy "$policy" \
                       --retry-times 3 \
                       --src-authfile "$authfile" \
                       --dest-authfile "$authfile" \
+                      --preserve-digests \
                       "docker://''${target}@''${digest}" \
                       "docker://''${target}:''${tag_latest}"
                   fi
@@ -812,79 +820,78 @@
               touch "$out"
             '';
 
-            nix-ci-publish-cli =
-              pkgs.runCommand "nix-ci-publish-cli" { nativeBuildInputs = [ pkgs.jq ]; } ''
-                set -euo pipefail
-                bin=${pkgs.lib.getExe nixCiPublish}
-                test_bin=${pkgs.lib.getExe nixCiPublishTest}
+            nix-ci-publish-cli = pkgs.runCommand "nix-ci-publish-cli" { nativeBuildInputs = [ pkgs.jq ]; } ''
+              set -euo pipefail
+              bin=${pkgs.lib.getExe nixCiPublish}
+              test_bin=${pkgs.lib.getExe nixCiPublishTest}
 
-                "$bin" --help > /dev/null
+              "$bin" --help > /dev/null
 
-                assert_rejects() {
-                  local status=0
-                  "$bin" "$@" >/dev/null 2>&1 || status=$?
-                  if [[ "$status" -ne 2 ]]; then
-                    echo "expected exit 2 for: $*, got $status" >&2
-                    exit 1
-                  fi
-                }
+              assert_rejects() {
+                local status=0
+                "$bin" "$@" >/dev/null 2>&1 || status=$?
+                if [[ "$status" -ne 2 ]]; then
+                  echo "expected exit 2 for: $*, got $status" >&2
+                  exit 1
+                fi
+              }
 
-                assert_rejects
-                assert_rejects --images-json '[]' --repository owner/repo --sha abcdef1 --dest-dir /tmp
-                assert_rejects --images-json '[{"attr":""}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp
-                assert_rejects --images-json '[{"attr":"pkg","suffix":"BAD_UPPER"}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp
-                assert_rejects --images-json '[{"attr":"pkg","extra":1}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp
-                assert_rejects --images-json '[{"attr":"pkg"}]' --repository owner/repo --sha not-a-sha --dest-dir /tmp
-                assert_rejects --images-json '[{"attr":"pkg"}]' --repository owner/repo --sha abcdef1
-                assert_rejects --images-json '[{"attr":"pkg"}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp --digest-manifest
-                assert_rejects --images-json '[{"attr":"pkg"}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp --digest-manifest ""
+              assert_rejects
+              assert_rejects --images-json '[]' --repository owner/repo --sha abcdef1 --dest-dir /tmp
+              assert_rejects --images-json '[{"attr":""}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp
+              assert_rejects --images-json '[{"attr":"pkg","suffix":"BAD_UPPER"}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp
+              assert_rejects --images-json '[{"attr":"pkg","extra":1}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp
+              assert_rejects --images-json '[{"attr":"pkg"}]' --repository owner/repo --sha not-a-sha --dest-dir /tmp
+              assert_rejects --images-json '[{"attr":"pkg"}]' --repository owner/repo --sha abcdef1
+              assert_rejects --images-json '[{"attr":"pkg"}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp --digest-manifest
+              assert_rejects --images-json '[{"attr":"pkg"}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp --digest-manifest ""
 
-                dest_single="$TMPDIR/dest-single"
-                manifest_single="$TMPDIR/out/single-digests.json"
-                "$test_bin" \
-                  --images-json '[{"attr":"packages.x86_64-linux.image","suffix":""}]' \
-                  --repository Owner/Repo \
-                  --sha abcdef1 \
-                  --dest-dir "$dest_single" \
-                  --digest-manifest "$manifest_single"
+              dest_single="$TMPDIR/dest-single"
+              manifest_single="$TMPDIR/out/single-digests.json"
+              "$test_bin" \
+                --images-json '[{"attr":"packages.x86_64-linux.image","suffix":""}]' \
+                --repository Owner/Repo \
+                --sha abcdef1 \
+                --dest-dir "$dest_single" \
+                --digest-manifest "$manifest_single"
 
-                test -f "$dest_single/0/manifest.json"
-                jq -e '
-                  type == "array"
-                  and length == 1
-                  and .[0].attr == "packages.x86_64-linux.image"
-                  and .[0].image == "ghcr.io/owner/repo"
-                  and (.[0].digest | test("^sha256:[0-9a-f]{64}$"))
-                  and .[0].tags == ["sha-abcdef1"]
-                ' "$manifest_single" > /dev/null
+              test -f "$dest_single/0/manifest.json"
+              jq -e '
+                type == "array"
+                and length == 1
+                and .[0].attr == "packages.x86_64-linux.image"
+                and .[0].image == "ghcr.io/owner/repo"
+                and (.[0].digest | test("^sha256:[0-9a-f]{64}$"))
+                and .[0].tags == ["sha-abcdef1"]
+              ' "$manifest_single" > /dev/null
 
-                dest_multi="$TMPDIR/dest-multi"
-                manifest_multi="$TMPDIR/out/multi-digests.json"
-                "$test_bin" \
-                  --images-json '[{"attr":"packages.x86_64-linux.image","suffix":""},{"attr":"packages.x86_64-linux.fuzz-image","suffix":"-fuzz"}]' \
-                  --repository Owner/Repo \
-                  --sha abcdef1 \
-                  --tag-latest main \
-                  --dest-dir "$dest_multi" \
-                  --digest-manifest "$manifest_multi"
+              dest_multi="$TMPDIR/dest-multi"
+              manifest_multi="$TMPDIR/out/multi-digests.json"
+              "$test_bin" \
+                --images-json '[{"attr":"packages.x86_64-linux.image","suffix":""},{"attr":"packages.x86_64-linux.fuzz-image","suffix":"-fuzz"}]' \
+                --repository Owner/Repo \
+                --sha abcdef1 \
+                --tag-latest main \
+                --dest-dir "$dest_multi" \
+                --digest-manifest "$manifest_multi"
 
-                test -f "$dest_multi/0/manifest.json"
-                test -f "$dest_multi/1/manifest.json"
-                jq -e '
-                  type == "array"
-                  and length == 2
-                  and .[0].attr == "packages.x86_64-linux.image"
-                  and .[0].image == "ghcr.io/owner/repo"
-                  and (.[0].digest | test("^sha256:[0-9a-f]{64}$"))
-                  and .[0].tags == ["sha-abcdef1", "main"]
-                  and .[1].attr == "packages.x86_64-linux.fuzz-image"
-                  and .[1].image == "ghcr.io/owner/repo-fuzz"
-                  and (.[1].digest | test("^sha256:[0-9a-f]{64}$"))
-                  and .[1].tags == ["sha-abcdef1", "main"]
-                ' "$manifest_multi" > /dev/null
+              test -f "$dest_multi/0/manifest.json"
+              test -f "$dest_multi/1/manifest.json"
+              jq -e '
+                type == "array"
+                and length == 2
+                and .[0].attr == "packages.x86_64-linux.image"
+                and .[0].image == "ghcr.io/owner/repo"
+                and (.[0].digest | test("^sha256:[0-9a-f]{64}$"))
+                and .[0].tags == ["sha-abcdef1", "main"]
+                and .[1].attr == "packages.x86_64-linux.fuzz-image"
+                and .[1].image == "ghcr.io/owner/repo-fuzz"
+                and (.[1].digest | test("^sha256:[0-9a-f]{64}$"))
+                and .[1].tags == ["sha-abcdef1", "main"]
+              ' "$manifest_multi" > /dev/null
 
-                touch "$out"
-              '';
+              touch "$out"
+            '';
 
             checked-image-valid = ciLib.mkCheckedImage {
               pname = "synthetic-valid";

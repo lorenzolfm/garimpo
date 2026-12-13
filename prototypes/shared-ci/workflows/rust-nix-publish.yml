@@ -15,6 +15,11 @@
 #     packages: write
 #     id-token: write
 #     attestations: write
+#
+# Only the `attest` job receives `id-token: write` and `attestations: write`.
+# The `publish` job builds caller-controlled flake outputs and runs third-party
+# setup actions, so it must not be able to mint the OIDC token that signs
+# provenance; it hands the digests to `attest` through a job output instead.
 
 name: rust-nix-publish
 
@@ -68,8 +73,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-      id-token: write
-      attestations: write
     outputs:
       digests_json: ${{ steps.publish.outputs.digests_json }}
     concurrency:
@@ -163,7 +166,6 @@ jobs:
           set -euo pipefail
           tip="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
           manifest="$RUNNER_TEMP/digest-manifest.json"
-          checksums="$RUNNER_TEMP/subject-checksums.txt"
           args=(
             --images-json "$IMAGES_JSON"
             --repository "$GITHUB_REPOSITORY"
@@ -189,12 +191,8 @@ jobs:
             exit 1
           fi
 
-          jq -r '.[] | "\(.digest | sub("^sha256:"; ""))  \(.image)"' "$manifest" > "$checksums"
           digests_json="$(jq -c '.' "$manifest")"
-          {
-            echo "digests_json=$digests_json"
-            echo "checksums_file=$checksums"
-          } >> "$GITHUB_OUTPUT"
+          echo "digests_json=$digests_json" >> "$GITHUB_OUTPUT"
 
           {
             printf '### Published OCI Images\n\n'
@@ -210,7 +208,38 @@ jobs:
             ' "$manifest"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  attest:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Write attestation subjects
+        id: subjects
+        env:
+          DIGESTS_JSON: ${{ needs.publish.outputs.digests_json }}
+        run: |
+          set -euo pipefail
+          # Re-parse at this job's boundary: the subjects file is what gets signed.
+          if ! jq -e '
+            type == "array"
+            and length > 0
+            and all(.[];
+              (.image | type == "string" and test("^[a-z0-9][-a-z0-9._:/]*$"))
+              and (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$"))
+            )
+          ' >/dev/null <<< "$DIGESTS_JSON"; then
+            echo "publish job output digests_json is missing or malformed" >&2
+            exit 1
+          fi
+          checksums="$RUNNER_TEMP/subject-checksums.txt"
+          jq -r '.[] | "\(.digest | sub("^sha256:"; ""))  \(.image)"' <<< "$DIGESTS_JSON" > "$checksums"
+          echo "checksums_file=$checksums" >> "$GITHUB_OUTPUT"
+
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-checksums: ${{ steps.publish.outputs.checksums_file }}
+          subject-checksums: ${{ steps.subjects.outputs.checksums_file }}
