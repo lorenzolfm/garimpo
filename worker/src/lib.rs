@@ -42,7 +42,8 @@ options (run):
   --name <name>               the name this worker pairs under (required)
   --state-dir <dir>           holds the credential (0600) and the job scratch dirs (required)
   --token-file <file>         a pairing token, exchanged once for the credential
-  --github-token-file <file>  a token git sends to the --git-base-url host to clone
+  --github-token-file <file>  a token git sends to the --git-base-url host to clone when
+                              a lease carries no clone token from garimpo's GitHub App
   --max-concurrency <n>       jobs run at once, 1..=256 (default: 1)
   --label <label>             a label to pair with (repeatable)
   --command <args>            what each job runs in its checkout, split on whitespace with

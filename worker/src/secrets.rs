@@ -620,11 +620,17 @@ impl GitCloneAuth {
     }
 
     pub fn apply_to_git_command(&self, command: &mut tokio::process::Command) {
-        command
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", &self.config_key)
-            .env("GIT_CONFIG_VALUE_0", self.header_value.as_str());
+        command.envs(self.git_env());
+    }
+
+    #[must_use]
+    pub fn git_env(&self) -> [(&'static str, &str); 4] {
+        [
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", &self.config_key),
+            ("GIT_CONFIG_VALUE_0", self.header_value.as_str()),
+        ]
     }
 
     #[must_use]

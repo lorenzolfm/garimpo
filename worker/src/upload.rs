@@ -107,14 +107,22 @@ pub struct Uploaded {
     pub dropped_bytes: u64,
 }
 
+pub type Receiver = tokio::sync::mpsc::Receiver<(Stream, Vec<u8>)>;
+
+#[must_use]
+pub fn channel() -> (Sender, Receiver) {
+    let (sender, receiver) = tokio::sync::mpsc::channel(QUEUE_PIECES);
+    (Sender(sender), receiver)
+}
+
 pub fn start(
     client: crate::agent::Client,
     job_id: i64,
     lease_id: i64,
 ) -> (Sender, tokio::task::JoinHandle<Uploaded>) {
-    let (sender, receiver) = tokio::sync::mpsc::channel(QUEUE_PIECES);
+    let (sender, receiver) = channel();
     let task = tokio::spawn(pump(client, job_id, lease_id, receiver));
-    (Sender(sender), task)
+    (sender, task)
 }
 
 struct Upload {
@@ -182,7 +190,7 @@ async fn pump(
     client: crate::agent::Client,
     job_id: i64,
     lease_id: i64,
-    mut receiver: tokio::sync::mpsc::Receiver<(Stream, Vec<u8>)>,
+    mut receiver: Receiver,
 ) -> Uploaded {
     let mut upload = Upload {
         client,

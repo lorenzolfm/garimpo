@@ -1,4 +1,3 @@
-use base64::Engine as _;
 use std::os::unix::process::ExitStatusExt as _;
 use tracing::Instrument as _;
 
@@ -117,14 +116,55 @@ async fn keep_lease(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Credential {
+    LeaseCloneToken,
+    GithubTokenFile,
+}
+
+impl Credential {
+    const fn describe(self) -> &'static str {
+        match self {
+            Self::LeaseCloneToken => "the lease's GitHub App clone token",
+            Self::GithubTokenFile => "--github-token-file",
+        }
+    }
+}
+
+struct CloneAuth {
+    credential: Credential,
+    git: crate::secrets::GitCloneAuth,
+}
+
+fn clone_auth(
+    git_base_url: &str,
+    clone_token: Option<crate::secrets::SecretValue>,
+    github_token: Option<&str>,
+) -> Result<Option<CloneAuth>, &'static str> {
+    if !git_base_url.starts_with("https://") && !git_base_url.starts_with("http://") {
+        return Ok(None);
+    }
+    let (credential, token) = match (clone_token, github_token) {
+        (Some(token), _) => (Credential::LeaseCloneToken, token),
+        (None, Some(token)) => {
+            (Credential::GithubTokenFile, crate::secrets::SecretValue::new(token))
+        },
+        (None, None) => return Ok(None),
+    };
+    let git = crate::secrets::GitCloneAuth::for_github_token(git_base_url, token)?;
+    Ok(Some(CloneAuth { credential, git }))
+}
+
 struct Checkout<'a> {
     url: String,
     sha: &'a str,
+    parent: &'a std::path::Path,
     dir: &'a std::path::Path,
     env: &'a [(String, String)],
+    auth: Option<&'a crate::secrets::GitCloneAuth>,
 }
 
-fn job_env(context: &crate::agent::Context, scratch: &std::path::Path) -> Vec<(String, String)> {
+fn job_env(state_dir: &std::path::Path, scratch: &std::path::Path) -> Vec<(String, String)> {
     let scrubbed = crate::secrets::ScrubbedEnv::build(
         &crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
         &scratch.join("home"),
@@ -135,42 +175,46 @@ fn job_env(context: &crate::agent::Context, scratch: &std::path::Path) -> Vec<(S
     );
     let mut env: Vec<(String, String)> =
         scrubbed.vars().iter().map(|(key, value)| (key.clone(), value.clone())).collect();
-    let cache = context.options.state_dir.join(crate::agent::CACHE_DIR);
+    let cache = state_dir.join(crate::agent::CACHE_DIR);
     env.push(("XDG_CACHE_HOME".to_owned(), cache.to_string_lossy().into_owned()));
     env
 }
 
-fn git_env(context: &crate::agent::Context, job_env: &[(String, String)]) -> Vec<(String, String)> {
-    let mut env = job_env.to_vec();
-    env.push(("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()));
-    if let Some(token) = context.github_token.as_ref() {
-        let basic = base64::engine::general_purpose::STANDARD
-            .encode(format!("x-access-token:{}", token.as_str()));
-        env.extend([
-            ("GIT_CONFIG_COUNT".to_owned(), "1".to_owned()),
-            (
-                "GIT_CONFIG_KEY_0".to_owned(),
-                format!("http.{}/.extraheader", context.options.git_base_url),
-            ),
-            ("GIT_CONFIG_VALUE_0".to_owned(), format!("AUTHORIZATION: basic {basic}")),
-        ]);
+fn git_env(
+    job_env: &[(String, String)],
+    auth: Option<&crate::secrets::GitCloneAuth>,
+) -> zeroize::Zeroizing<Vec<(String, String)>> {
+    let mut env = zeroize::Zeroizing::new(Vec::with_capacity(job_env.len() + 4));
+    env.extend_from_slice(job_env);
+    match auth {
+        Some(auth) => {
+            env.extend(auth.git_env().map(|(key, value)| (key.to_owned(), value.to_owned())));
+        },
+        None => env.push(("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned())),
     }
     env
 }
 
 async fn check_out(
-    context: &crate::agent::Context,
     checkout: &Checkout<'_>,
     logs: &crate::upload::Sender,
     stopper: &mut crate::process::Stopper,
+    job_timeout: std::time::Duration,
 ) -> Option<Ending> {
-    let env = git_env(context, checkout.env);
+    let masker = match checkout.auth {
+        Some(auth) => crate::secrets::SecretMasker::from_secrets(auth.mask_secrets().iter()),
+        None => Ok(crate::secrets::SecretMasker::empty()),
+    };
+    let masker = match masker {
+        Ok(masker) => std::sync::Arc::new(masker),
+        Err(error) => {
+            return Some(failed(None, format!("Could not mask the clone token: {error}.")));
+        },
+    };
+    let env = git_env(checkout.env, checkout.auth);
     let dir = checkout.dir.to_string_lossy().into_owned();
     let steps: [(Vec<String>, &std::path::Path); 3] = [
-        (
-            vec!["git".to_owned(), "init".to_owned(), "--quiet".to_owned(), dir],
-            context.jobs_dir.as_path(),
-        ),
+        (vec!["git".to_owned(), "init".to_owned(), "--quiet".to_owned(), dir], checkout.parent),
         (
             vec![
                 "git".to_owned(),
@@ -200,6 +244,7 @@ async fn check_out(
             env: &env,
             stdout: crate::upload::Stream::System,
             stderr: crate::upload::Stream::System,
+            masker: &masker,
         };
         let text = argv[..2].join(" ");
         match crate::process::run(&step, logs, stopper).await {
@@ -214,7 +259,7 @@ async fn check_out(
                 return Some(failed(None, format!("Lost track of `{text}`: {error}.")));
             },
             crate::process::StepEnd::Stopped(cause) => {
-                return Some(stopped(cause, context.options.job_timeout));
+                return Some(stopped(cause, job_timeout));
             },
         }
     }
@@ -224,6 +269,7 @@ async fn check_out(
 async fn execute(
     context: &crate::agent::Context,
     assignment: &crate::proto::LeasedJobAssignment,
+    clone_token: Option<crate::secrets::SecretValue>,
     job: &crate::proto::Job,
     scratch: &std::path::Path,
     logs: &crate::upload::Sender,
@@ -272,16 +318,30 @@ async fn execute(
             return failed(None, format!("Could not create {}: {error}.", dir.display()));
         }
     }
-    let env = job_env(context, scratch);
+    let auth = match clone_auth(
+        &context.options.git_base_url,
+        clone_token,
+        context.github_token.as_ref().map(crate::agent::Token::as_str),
+    ) {
+        Ok(auth) => auth,
+        Err(reason) => return failed(None, format!("Could not use the clone token: {reason}.")),
+    };
+    let env = job_env(&context.options.state_dir, scratch);
     let source = scratch.join("src");
     let checkout = Checkout {
         url: clone_url(&context.options.git_base_url, &project.github_owner, &project.github_repo),
         sha: &run.head_sha,
+        parent: &context.jobs_dir,
         dir: &source,
         env: &env,
+        auth: auth.as_ref().map(|auth| &auth.git),
     };
-    logs.system(&format!("fetching {} at {}", checkout.url, checkout.sha)).await;
-    if let Some(ending) = check_out(context, &checkout, logs, stopper).await {
+    let with = auth.as_ref().map_or("no credential", |auth| auth.credential.describe());
+    logs.system(&format!("fetching {} at {} with {with}", checkout.url, checkout.sha)).await;
+    let fetched = check_out(&checkout, logs, stopper, context.options.job_timeout).await;
+    drop(checkout);
+    drop(auth);
+    if let Some(ending) = fetched {
         return ending;
     }
     let command = context.options.command.join(" ");
@@ -293,6 +353,7 @@ async fn execute(
         env: &env,
         stdout: crate::upload::Stream::Stdout,
         stderr: crate::upload::Stream::Stderr,
+        masker: &std::sync::Arc::new(crate::secrets::SecretMasker::empty()),
     };
     let end = crate::process::run(&step, logs, stopper).await;
     let elapsed = elapsed_text(started.elapsed());
@@ -361,7 +422,11 @@ async fn complete(
     tracing::error!("gave up reporting the job's outcome; its lease will expire into worker_lost");
 }
 
-pub async fn run(context: &crate::agent::Context, assignment: crate::proto::LeasedJobAssignment) {
+pub async fn run(
+    context: &crate::agent::Context,
+    mut assignment: crate::proto::LeasedJobAssignment,
+) {
+    let clone_token = assignment.clone_token.take().map(crate::secrets::SecretValue::new);
     let lease_id = assignment.lease_id;
     let Some(job) = assignment.job.clone() else {
         tracing::error!(lease_id, "garimpo leased a job without the job; leaving it to expire");
@@ -383,7 +448,8 @@ pub async fn run(context: &crate::agent::Context, assignment: crate::proto::Leas
             tokio::time::Instant::now() + context.options.job_timeout,
             keeper,
         );
-        let ending = execute(context, &assignment, &job, &scratch, &logs, &mut stopper).await;
+        let ending =
+            execute(context, &assignment, clone_token, &job, &scratch, &logs, &mut stopper).await;
         drop(assignment);
         let line = ending_line(&ending);
         tracing::info!(ending = line, "the job ended");
@@ -488,6 +554,311 @@ mod tests {
         assert_eq!(
             crate::job::clone_url("https://github.com", "lorenzolfm", "ci"),
             "https://github.com/lorenzolfm/ci.git"
+        );
+    }
+    const CLONE_TOKEN: &str = "ghs_LeaseCloneToken0123456789abcdefABCDEF";
+    const FILE_TOKEN: &str = "ghp_FileTokenTheServerDoesNotAccept012345";
+
+    fn git(cwd: &std::path::Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(["-c", "user.name=garimpo", "-c", "user.email=garimpo@example.invalid"])
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", cwd)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    struct Request {
+        method: String,
+        path: String,
+        query: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    fn read_request(stream: &std::net::TcpStream) -> Request {
+        use std::io::{BufRead as _, Read as _};
+        let mut reader = std::io::BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let mut parts = line.split_whitespace();
+        let method = parts.next().unwrap().to_owned();
+        let target = parts.next().unwrap();
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let (path, query) = (path.to_owned(), query.to_owned());
+        let mut headers = Vec::new();
+        loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let header = line.trim_end();
+            if header.is_empty() {
+                break;
+            }
+            let (name, value) = header.split_once(':').unwrap();
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+        }
+        let length = headers
+            .iter()
+            .find(|(name, _)| name == "content-length")
+            .map_or(0, |(_, value)| value.parse().unwrap());
+        assert!(!headers.iter().any(|(name, _)| name == "transfer-encoding"));
+        let mut body = vec![0_u8; length];
+        reader.read_exact(&mut body).unwrap();
+        Request { method, path, query, headers, body }
+    }
+
+    fn serve_git(root: &std::path::Path, request: &Request) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut command = std::process::Command::new("git");
+        command
+            .arg("http-backend")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_PROJECT_ROOT", root)
+            .env("GIT_HTTP_EXPORT_ALL", "1")
+            .env("REQUEST_METHOD", &request.method)
+            .env("PATH_INFO", &request.path)
+            .env("QUERY_STRING", &request.query)
+            .env("CONTENT_LENGTH", request.body.len().to_string())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        for (name, value) in &request.headers {
+            match name.as_str() {
+                "content-type" => command.env("CONTENT_TYPE", value),
+                other => {
+                    command.env(format!("HTTP_{}", other.replace('-', "_").to_uppercase()), value)
+                },
+            };
+        }
+        let mut child = command.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(&request.body).unwrap();
+        let output = child.wait_with_output().unwrap();
+        let split = output.stdout.windows(4).position(|window| window == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8(output.stdout[..split].to_vec()).unwrap();
+        let mut status = "200 OK".to_owned();
+        let mut response = Vec::new();
+        for header in head.split("\r\n") {
+            match header.strip_prefix("Status: ") {
+                Some(value) => value.clone_into(&mut status),
+                None => response.extend_from_slice(format!("{header}\r\n").as_bytes()),
+            }
+        }
+        let mut whole = format!("HTTP/1.1 {status}\r\n").into_bytes();
+        whole.append(&mut response);
+        whole.extend_from_slice(b"Connection: close\r\n\r\n");
+        whole.extend_from_slice(&output.stdout[split + 4..]);
+        whole
+    }
+
+    fn private_git_server(root: std::path::PathBuf) -> String {
+        use base64::Engine as _;
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let expected = format!(
+            "basic {}",
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("x-access-token:{CLONE_TOKEN}"))
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let request = read_request(&stream);
+                let authorization = request
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name == "authorization")
+                    .map(|(_, value)| value.clone());
+                let response =
+                    if authorization.is_some_and(|value| value.eq_ignore_ascii_case(&expected)) {
+                        serve_git(&root, &request)
+                    } else {
+                        b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"git\"\r\n\
+                      Content-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    };
+                stream.write_all(&response).unwrap();
+            }
+        });
+        base
+    }
+
+    async fn logged(
+        run: impl AsyncFnOnce(
+            &crate::upload::Sender,
+            &mut crate::process::Stopper,
+        ) -> Option<crate::job::Ending>,
+    ) -> (Option<crate::job::Ending>, String) {
+        let (logs, mut receiver) = crate::upload::channel();
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let ending = run(&logs, &mut stopper).await;
+        drop(logs);
+        let mut log = Vec::new();
+        while let Some((_, bytes)) = receiver.recv().await {
+            log.extend_from_slice(&bytes);
+        }
+        (ending, String::from_utf8(log).unwrap())
+    }
+
+    async fn check_out_into(
+        scratch: &std::path::Path,
+        base: &str,
+        sha: &str,
+        auth: Option<&crate::secrets::GitCloneAuth>,
+    ) -> (Option<crate::job::Ending>, String) {
+        let dir = scratch.join("src");
+        let env = crate::job::job_env(scratch, scratch);
+        let checkout = crate::job::Checkout {
+            url: crate::job::clone_url(base, "lorenzolfm", "private"),
+            sha,
+            parent: scratch,
+            dir: &dir,
+            env: &env,
+            auth,
+        };
+        let timeout = std::time::Duration::from_mins(1);
+        logged(async |logs, stopper| crate::job::check_out(&checkout, logs, stopper, timeout).await)
+            .await
+    }
+
+    async fn job_step(scratch: &std::path::Path, argv: &[&str]) -> String {
+        let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+        let env = crate::job::job_env(scratch, scratch);
+        let masker = std::sync::Arc::new(crate::secrets::SecretMasker::empty());
+        let step = crate::process::Step {
+            argv: &argv,
+            cwd: &scratch.join("src"),
+            env: &env,
+            stdout: crate::upload::Stream::Stdout,
+            stderr: crate::upload::Stream::Stderr,
+            masker: &masker,
+        };
+        let (ending, log) = logged(async |logs, stopper| {
+            let end = crate::process::run(&step, logs, stopper).await;
+            assert!(matches!(end, crate::process::StepEnd::Exited(status) if status.success()));
+            None
+        })
+        .await;
+        assert_eq!(ending, None);
+        log
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn checks_out_a_private_repo_with_the_lease_clone_token_and_leaves_no_trace() {
+        let scratch = std::env::temp_dir().join(format!("garimpo-job-{}", uuid::Uuid::new_v4()));
+        let author = scratch.join("author");
+        let root = scratch.join("root");
+        std::fs::create_dir_all(&author).unwrap();
+        std::fs::create_dir_all(root.join("lorenzolfm")).unwrap();
+        git(&author, &["init", "--quiet", "--initial-branch=main"]);
+        std::fs::write(author.join("README"), "private\n").unwrap();
+        git(&author, &["add", "README"]);
+        git(&author, &["commit", "--quiet", "-m", "private"]);
+        let sha = git(&author, &["rev-parse", "HEAD"]);
+        let served = root.join("lorenzolfm/private.git");
+        git(
+            &scratch,
+            &["clone", "--quiet", "--bare", &author.to_string_lossy(), &served.to_string_lossy()],
+        );
+        git(&served, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let base = private_git_server(root);
+
+        let anonymous = scratch.join("anonymous");
+        std::fs::create_dir(&anonymous).unwrap();
+        assert!(crate::job::clone_auth(&base, None, None).unwrap().is_none());
+        let (ending, log) = check_out_into(&anonymous, &base, &sha, None).await;
+        assert!(
+            matches!(
+                ending,
+                Some(crate::job::Ending::Complete(
+                    crate::proto::complete_job_request::Outcome::Failed(_)
+                ))
+            ),
+            "{ending:?}"
+        );
+        assert!(log.contains("could not read Username"), "{log}");
+
+        let leased = scratch.join("leased");
+        std::fs::create_dir(&leased).unwrap();
+        let auth = crate::job::clone_auth(
+            &base,
+            Some(crate::secrets::SecretValue::new(CLONE_TOKEN)),
+            Some(FILE_TOKEN),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(auth.credential, crate::job::Credential::LeaseCloneToken);
+        let (ending, log) = check_out_into(&leased, &base, &sha, Some(&auth.git)).await;
+        assert_eq!(ending, None, "{log}");
+        let source = leased.join("src");
+        assert_eq!(std::fs::read_to_string(source.join("README")).unwrap(), "private\n");
+        assert_eq!(git(&source, &["rev-parse", "HEAD"]), sha);
+
+        let secrets = auth.git.mask_secrets();
+        let [token, encoded] = secrets.each_ref().map(crate::secrets::SecretValue::expose);
+        let step_log = job_step(
+            &leased,
+            &[
+                "sh",
+                "-c",
+                "env; git config --list --show-origin; grep -r -F -l -e \"$1\" -e \"$2\" . || \
+                 echo no token on disk",
+                "sh",
+                token,
+                encoded,
+            ],
+        )
+        .await;
+        assert!(step_log.contains("HOME="), "{step_log}");
+        assert!(step_log.contains("no token on disk"), "{step_log}");
+        for leak in [token, encoded, FILE_TOKEN] {
+            assert!(!log.contains(leak), "{log}");
+            assert!(!step_log.contains(leak), "{step_log}");
+        }
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[test]
+    fn prefers_the_lease_clone_token_and_falls_back_to_the_token_file() {
+        let leased = crate::job::clone_auth(
+            "https://github.com",
+            Some(crate::secrets::SecretValue::new(CLONE_TOKEN)),
+            Some(FILE_TOKEN),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(leased.credential, crate::job::Credential::LeaseCloneToken);
+        assert_eq!(leased.git.token_secret().expose(), CLONE_TOKEN);
+
+        let file =
+            crate::job::clone_auth("https://github.com", None, Some(FILE_TOKEN)).unwrap().unwrap();
+        assert_eq!(file.credential, crate::job::Credential::GithubTokenFile);
+        assert_eq!(file.git.token_secret().expose(), FILE_TOKEN);
+
+        assert!(crate::job::clone_auth("https://github.com", None, None).unwrap().is_none());
+        assert!(
+            crate::job::clone_auth(
+                "file:///srv/git",
+                Some(crate::secrets::SecretValue::new(CLONE_TOKEN)),
+                Some(FILE_TOKEN),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            crate::job::clone_auth(
+                "https://github.com",
+                Some(crate::secrets::SecretValue::new("ghs_bad token")),
+                None,
+            )
+            .is_err()
         );
     }
 }
