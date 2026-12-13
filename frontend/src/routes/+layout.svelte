@@ -7,7 +7,11 @@
 <div class="min-h-screen bg-zinc-950 text-zinc-100">
   <a
     href="#main-content"
-    class="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50 focus:inline-flex focus:items-center focus:rounded-md focus:bg-amber-400 focus:px-3.5 focus:py-2 focus:font-mono focus:text-xs focus:font-semibold focus:text-zinc-950 focus:shadow-lg focus:ring-2 focus:ring-zinc-100 focus:ring-offset-2 focus:ring-offset-zinc-950 focus:outline-none"
+    class="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50
+           focus:inline-flex focus:items-center focus:rounded-md focus:bg-amber-400
+           focus:px-3.5 focus:py-2 focus:font-mono focus:text-xs focus:font-semibold
+           focus:text-zinc-950 focus:shadow-lg focus:ring-2 focus:ring-zinc-950
+           focus:outline-2 focus:outline-offset-2 focus:outline-zinc-100"
   >
     Skip to main content
   </a>
