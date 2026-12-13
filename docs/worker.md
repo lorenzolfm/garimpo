@@ -16,6 +16,7 @@ Every file shipped by the image lives outside `/nix/store` (`includeStorePaths =
 - `/etc/nix/nix.conf` — regular file setting `experimental-features = nix-command flakes`, because `garimpo-worker` clears child job environments (`ScrubbedEnv`) and does not forward `NIX_CONFIG`.
 - Default `User`: `65532:65532` (non-root). Deployments override this when the Nix daemon's `allowed-users` requires a specific UID (such as `1001` on `homelab-2`).
 - Default `Env`:
+  - `HOME=/var/lib/garimpo-worker`
   - `PATH=/nix/var/nix/profiles/default/bin:/usr/bin:/bin`
   - `SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt`
   - `NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt`
@@ -25,7 +26,7 @@ Every file shipped by the image lives outside `/nix/store` (`includeStorePaths =
 
 The `nix` client binary itself is not baked into the image; it comes from the shared Nix daemon's `/nix/var/nix/profiles/default/bin` mounted alongside `/nix/store` (read-only), matching the daemon's Nix protocol version.
 
-`checks.<system>.workerImage` enforces an exact allowlist of image files, verifies that all binaries are statically linked (no `PT_INTERP`), checks that zero `/nix/store/...` entries or store-targeting symlinks exist, and negatively tests that injecting an unexpected `/nix/store/...` path or extra binary fails verification.
+`checks.<system>.workerImage` enforces an exact allowlist of image files, verifies that all binaries are statically linked (no `PT_INTERP`), checks that zero `/nix/store/...` entries or store-targeting symlinks exist, verifies that `garimpo-worker` probes `nix --version` with a UID-owned `HOME` even when `HOME` is unset, and negatively tests that injecting an unexpected `/nix/store/...` path or extra binary fails verification.
 
 ## Kubernetes pod shape (`homelab-2`)
 
@@ -175,7 +176,7 @@ docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   -v "$empty_store:/nix/store:ro" \
   garimpo-worker:local --version
 
-# For private repos (lorenzolfm/ci), pass a token via GIT_CONFIG_* just as garimpo-worker does:
+# For private repos (lorenzolfm/garimpo), pass a token via GIT_CONFIG_* just as garimpo-worker does:
 basic="$(printf 'x-access-token:%s' "$(gh auth token)" | base64 -w0)"
 docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   -e GIT_TERMINAL_PROMPT=0 \
@@ -184,7 +185,7 @@ docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   -e "GIT_CONFIG_VALUE_0=AUTHORIZATION: basic $basic" \
   -v "$empty_store:/nix/store:ro" \
   --entrypoint /usr/bin/git \
-  garimpo-worker:local ls-remote https://github.com/lorenzolfm/ci HEAD
+  garimpo-worker:local ls-remote https://github.com/lorenzolfm/garimpo HEAD
 rm -rf "$empty_store"
 ```
 
@@ -221,7 +222,7 @@ docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   -v "$work:/var/lib/garimpo-worker:rw" \
   -w /var/lib/garimpo-worker/src \
   --entrypoint /usr/bin/git \
-  garimpo-worker:local fetch --no-tags --quiet https://github.com/lorenzolfm/ci.git "$sha"
+  garimpo-worker:local fetch --no-tags --quiet https://github.com/lorenzolfm/garimpo.git "$sha"
 
 docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   --user "$(id -u):$(id -g)" \

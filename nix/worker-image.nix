@@ -119,6 +119,7 @@ let
       Env = [
         "SERVICE_VERSION=${revision}"
         "RUST_LOG=info"
+        "HOME=/var/lib/garimpo-worker"
         "PATH=/nix/var/nix/profiles/default/bin:/usr/bin:/bin"
         "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
         "NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
@@ -179,6 +180,7 @@ let
       fi
 
       for expected_env in \
+        'HOME=/var/lib/garimpo-worker' \
         'PATH=/nix/var/nix/profiles/default/bin:/usr/bin:/bin' \
         'SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt' \
         'NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt' \
@@ -251,6 +253,18 @@ let
     ln -s ${uncheckedWorkerImage} "$out"
   '';
 
+  nixProbeStub = pkgs.writeShellScript "nix" ''
+    if [ "''${1:-}" != "--version" ]; then
+      exit 2
+    fi
+    if [ -z "''${HOME:-}" ] || [ ! -d "$HOME" ] || [ ! -O "$HOME" ]; then
+      exit 1
+    fi
+    if [ -n "''${GARIMPO_PROBE_MARKER:-}" ]; then
+      : > "$GARIMPO_PROBE_MARKER"
+    fi
+  '';
+
   check =
     pkgs.runCommand "garimpo-worker-image-check"
       {
@@ -276,6 +290,36 @@ let
 
         version_out="$(env -i "$rootfs/usr/bin/garimpo-worker" --version)"
         grep -q '^garimpo-worker ' <<<"$version_out"
+
+        probe_bin="$TMPDIR/probe-bin"
+        probe_state="$TMPDIR/probe-state"
+        probe_marker="$TMPDIR/nix-probed"
+        mkdir -p "$probe_bin"
+        ln -s ${nixProbeStub} "$probe_bin/nix"
+        if env -i PATH="$probe_bin:$rootfs/usr/bin" GARIMPO_PROBE_MARKER="$probe_marker" \
+          "$rootfs/usr/bin/garimpo-worker" run \
+            --server http://127.0.0.1:1 \
+            --name probe \
+            --state-dir "$probe_state" 2>"$TMPDIR/probe.err"
+        then
+          echo "garimpo-worker run unexpectedly succeeded without credentials" >&2
+          exit 1
+        fi
+        if [ ! -f "$probe_marker" ]; then
+          cat "$TMPDIR/probe.err" >&2
+          echo "garimpo-worker did not probe nix --version with a UID-owned HOME" >&2
+          exit 1
+        fi
+        if grep -q 'pairing without the nix capability' "$TMPDIR/probe.err"; then
+          cat "$TMPDIR/probe.err" >&2
+          echo "garimpo-worker failed its nix probe when HOME was unset" >&2
+          exit 1
+        fi
+        if ! grep -q 'no credential at' "$TMPDIR/probe.err"; then
+          cat "$TMPDIR/probe.err" >&2
+          echo "garimpo-worker failed before reaching credential check" >&2
+          exit 1
+        fi
 
         exec_path="$(env -i PATH="$rootfs/usr/bin" "$rootfs/usr/bin/git" --exec-path)"
         if [ "$exec_path" != "$rootfs/usr/libexec/git-core" ]; then
