@@ -5,7 +5,7 @@
 
   let { children } = $props();
 
-  const onOverview = $derived(page.url.pathname === "/");
+  const isOverview = $derived((page.url.pathname.replace(/\/+$/, "") || "/") === "/");
   const resolvedTitle = $derived(
     page.error ? formatErrorPageTitle(page.status) : formatPageTitle(page.data.pageTitle),
   );
@@ -34,6 +34,7 @@
       <div class="flex items-center gap-3">
         <a
           href="/"
+          aria-label="garimpo home"
           class="inline-flex min-h-11 items-center rounded-sm font-mono text-lg font-semibold
                  tracking-tight text-accent transition-colors hover:text-accent-hover"
         >
@@ -49,7 +50,7 @@
       <nav aria-label="Primary" class="flex items-center gap-6 text-sm font-medium">
         <a
           href="/"
-          aria-current={onOverview ? "page" : undefined}
+          aria-current={isOverview ? "page" : undefined}
           class="relative -mx-3 inline-flex h-16 items-center rounded-sm px-3 text-fg-secondary
                  transition-colors hover:text-fg-primary focus-visible:-outline-offset-2
                  aria-[current=page]:text-fg-primary aria-[current=page]:after:absolute
