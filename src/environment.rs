@@ -18,7 +18,7 @@ pub(crate) struct WebhookSettings {
 
 pub(crate) struct GithubAppSettings {
     pub(crate) app_id: database::types::PositiveBigint,
-    pub(crate) private_key: garimpo::github::AppPrivateKey,
+    pub(crate) private_key: Secret<garimpo::github::AppPrivateKey>,
     pub(crate) api_base_url: garimpo::github::ApiBaseUrl,
     pub(crate) details_base_url: garimpo::github::DetailsBaseUrl,
     pub(crate) ca_cert_file: Option<std::path::PathBuf>,
@@ -172,47 +172,54 @@ impl Public for handlers::grpc::admin::floor::ErrorFloor {}
 impl Public for features::github::TrustedSenders {}
 impl Public for garimpo::github::ApiBaseUrl {}
 impl Public for garimpo::github::DetailsBaseUrl {}
-impl Public for std::path::PathBuf {}
 
 pub(crate) struct Secret<T>(T);
 
 impl<T: zeroize::ZeroizeOnDrop> zeroize::ZeroizeOnDrop for Secret<T> {}
 
-const _: fn(&Settings, &Entry, &WebhookSettings) = |settings, entry, webhook| {
-    let Settings {
-        grpc_socket: _,
-        rest_socket: _,
-        admin_grpc_socket: _,
-        webhook: _,
-        github_app: _,
-        admin_hasher_slots: _,
-        admin_error_floor: _,
-        trusted_proxies: _,
-        relying_party: _,
-        database_url,
-        cipher,
-        indexes,
-        drain_window: _,
-        migrate_wait: _,
-        telemetry:
-            telemetry::Settings {
-                service_name: _,
-                service_version: _,
-                stdout: _,
-                protocol: _,
-                endpoints: _,
-                headers: _,
-                resource: _,
-            },
-    } = settings;
-    let WebhookSettings { socket: _, secret: webhook_secret, trusted_senders: _ } = webhook;
-    let Entry { value, file: _ } = entry;
-    wipes(database_url);
-    wipes(cipher);
-    wipes(indexes);
-    wipes(value);
-    wipes(webhook_secret);
-};
+const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
+    |settings, entry, webhook, github_app| {
+        let Settings {
+            grpc_socket: _,
+            rest_socket: _,
+            admin_grpc_socket: _,
+            webhook: _,
+            github_app: _,
+            admin_hasher_slots: _,
+            admin_error_floor: _,
+            trusted_proxies: _,
+            relying_party: _,
+            database_url,
+            cipher,
+            indexes,
+            drain_window: _,
+            migrate_wait: _,
+            telemetry:
+                telemetry::Settings {
+                    service_name: _,
+                    service_version: _,
+                    stdout: _,
+                    protocol: _,
+                    endpoints: _,
+                    headers: _,
+                    resource: _,
+                },
+        } = settings;
+        let WebhookSettings { socket: _, secret: webhook_secret, trusted_senders: _ } = webhook;
+        let GithubAppSettings {
+            app_id: _,
+            private_key: _,
+            api_base_url: _,
+            details_base_url: _,
+            ca_cert_file: _,
+        } = github_app;
+        let Entry { value, file: _ } = entry;
+        wipes(database_url);
+        wipes(cipher);
+        wipes(indexes);
+        wipes(value);
+        wipes(webhook_secret);
+    };
 
 const fn wipes<T: zeroize::ZeroizeOnDrop>(_: &T) {}
 
@@ -362,13 +369,18 @@ impl<P: Process> Sources<P> {
 
     fn github_app(&mut self, default_origin: &str) -> Result<Option<GithubAppSettings>, String> {
         let raw_app_id = self.maybe_take("GITHUB_APP_ID")?;
-        let raw_private_key = self.maybe_take("GITHUB_APP_PRIVATE_KEY")?;
+        let private_key =
+            self.maybe_secret::<garimpo::github::AppPrivateKey>("GITHUB_APP_PRIVATE_KEY")?;
         let api_base_url =
             self.maybe_parse::<garimpo::github::ApiBaseUrl>("GITHUB_API_BASE_URL")?;
         let details_base_url =
             self.maybe_parse::<garimpo::github::DetailsBaseUrl>("GITHUB_DETAILS_BASE_URL")?;
-        let ca_cert_file = self.maybe_parse::<std::path::PathBuf>("SSL_CERT_FILE")?;
-        match (raw_app_id, raw_private_key) {
+        let ca_cert_file = self
+            .lookup("SSL_CERT_FILE")?
+            .map(|(value, _)| value)
+            .filter(|value| !value.is_empty())
+            .map(|value| std::path::PathBuf::from(value.as_str()));
+        match (raw_app_id, private_key) {
             (None, None) => {
                 if api_base_url.is_some() {
                     return Err("GITHUB_API_BASE_URL: set, and GITHUB_APP_ID is not set".to_owned());
@@ -386,7 +398,7 @@ impl<P: Process> Sources<P> {
             (None, Some(_)) => {
                 Err("GITHUB_APP_ID: required when GITHUB_APP_PRIVATE_KEY is set".to_owned())
             },
-            (Some(raw_app_id), Some(raw_private_key)) => {
+            (Some(raw_app_id), Some(private_key)) => {
                 let parsed_id: i64 = raw_app_id.as_str().parse().map_err(|_| {
                     format!("GITHUB_APP_ID={}: must be a positive integer", raw_app_id.as_str())
                 })?;
@@ -394,9 +406,6 @@ impl<P: Process> Sources<P> {
                     database::types::PositiveBigint::try_from(parsed_id).map_err(|_| {
                         format!("GITHUB_APP_ID={}: must be positive", raw_app_id.as_str())
                     })?;
-                let private_key =
-                    garimpo::github::AppPrivateKey::parse_pem_or_base64(raw_private_key.as_str())
-                        .map_err(|error| format!("GITHUB_APP_PRIVATE_KEY: {error}"))?;
                 let details_base_url = match details_base_url {
                     Some(url) => url,
                     None => default_origin
@@ -1107,5 +1116,13 @@ D=postgres://host/db?options=-c%20x=y
         .unwrap();
         assert!(bad_key.starts_with("GITHUB_APP_PRIVATE_KEY: "), "{bad_key}");
         assert!(!bad_key.contains("not-a-valid-pem-secret-material"), "{bad_key}");
+
+        let empty_ssl_cert =
+            crate::environment::Settings::from_sources(crate::environment::Sources {
+                files: files(base),
+                process: process(&[db, ("SSL_CERT_FILE", "")]),
+            })
+            .unwrap();
+        assert!(empty_ssl_cert.github_app.is_none());
     }
 }

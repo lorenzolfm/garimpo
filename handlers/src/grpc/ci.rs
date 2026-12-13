@@ -662,7 +662,7 @@ fn proto_log_chunk(chunk: &database::queries::ci_runs::JobLogChunk) -> crate::pr
 impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     const PAIR_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const HEARTBEAT_TRANSACTIONS: database::Budget = database::Budget::of(2);
-    const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(4);
     const RENEW_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const STREAM_LOGS_TRANSACTIONS: database::Budget =
         database::Budget::of(1 + STREAM_LOGS_CHUNKS_MAX);
@@ -788,21 +788,38 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         let assignment = match outcome {
             features::ci_runs::LeaseAssignmentOutcome::Assigned { leased, project, secrets } => {
                 let clone_token = if let Some(minter) = self.state.clone_token_minter.as_ref() {
-                    let minted = minter
-                        .mint_clone_token(project.installation_id, project.github_repo.as_str())
+                    match minter
+                        .mint_clone_token(project.installation_id, &project.github_repo)
                         .await
-                        .map_err(|error| {
+                    {
+                        Ok(minted) => Some((*minted).clone()),
+                        Err(error) => {
                             tracing::error!(
                                 job_id = *leased.job.id,
                                 project_id = *project.id,
                                 %error,
                                 "failed to mint short-lived GitHub clone token"
                             );
-                            tonic::Status::unavailable(
-                                "failed to mint short-lived GitHub clone token",
+                            if let Err(release_error) = features::ci_runs::release_unstarted_lease(
+                                &self.state.database,
+                                worker.id,
+                                leased.job.id,
+                                leased.lease_id,
                             )
-                        })?;
-                    Some((*minted).clone())
+                            .await
+                            {
+                                tracing::error!(
+                                    job_id = *leased.job.id,
+                                    lease_id = leased.lease_id.get(),
+                                    error = %release_error,
+                                    "failed to release unstarted lease after clone token error"
+                                );
+                            }
+                            return Err(tonic::Status::unavailable(
+                                "failed to mint short-lived GitHub clone token",
+                            ));
+                        },
+                    }
                 } else {
                     None
                 };
@@ -1045,7 +1062,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         .await
         .map_err(|error| crate::grpc::database_status(&error))?
         {
-            database::queries::ci_runs::CompleteJobOutcome::Completed { job, run } => {
+            database::queries::ci_runs::CompleteJobOutcome::Completed { job, run, .. } => {
                 Ok(tonic::Response::new(crate::proto::CompleteJobResponse {
                     job: Some(proto_job(&job)),
                     run: Some(proto_run(&run)),

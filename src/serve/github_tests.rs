@@ -118,6 +118,8 @@ struct RecordedRequest {
 struct MockGithubState {
     requests: tokio::sync::Mutex<Vec<RecordedRequest>>,
     fail_first_check_run_create: std::sync::atomic::AtomicBool,
+    fail_first_clone_token: std::sync::atomic::AtomicBool,
+    fail_first_in_progress: std::sync::atomic::AtomicBool,
     next_check_run_id: std::sync::atomic::AtomicI64,
     verifier: ring::signature::UnparsedPublicKey<Vec<u8>>,
 }
@@ -133,6 +135,8 @@ impl MockGithubState {
         std::sync::Arc::new(Self {
             requests: tokio::sync::Mutex::new(Vec::new()),
             fail_first_check_run_create: std::sync::atomic::AtomicBool::new(fail_first_create),
+            fail_first_clone_token: std::sync::atomic::AtomicBool::new(false),
+            fail_first_in_progress: std::sync::atomic::AtomicBool::new(false),
             next_check_run_id: std::sync::atomic::AtomicI64::new(9000),
             verifier,
         })
@@ -186,6 +190,14 @@ async fn mock_github_handler(
 
     if method == axum::http::Method::POST && path.ends_with("/access_tokens") {
         state.verify_jwt(&auth);
+        if parsed.get("repositories").is_some()
+            && state.fail_first_clone_token.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return (
+                axum::http::StatusCode::BAD_GATEWAY,
+                axum::Json(serde_json::json!({ "message": "transient clone token 502" })),
+            );
+        }
         let token = if parsed.get("repositories").is_some() {
             "ghs_short_lived_clone_token_ci_read_only"
         } else {
@@ -211,6 +223,14 @@ async fn mock_github_handler(
 
     if method == axum::http::Method::PATCH && path.contains("/check-runs/") {
         assert_eq!(auth, "Bearer ghs_installation_checks_write_token");
+        if parsed.get("status").and_then(serde_json::Value::as_str) == Some("in_progress")
+            && state.fail_first_in_progress.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return (
+                axum::http::StatusCode::BAD_GATEWAY,
+                axum::Json(serde_json::json!({ "message": "transient in_progress 502" })),
+            );
+        }
         let id: i64 = path.rsplit('/').next().unwrap().parse().unwrap();
         return (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "id": id })));
     }
@@ -471,6 +491,37 @@ async fn webhook_listener_enforces_route_isolation_hmac_dedup_and_fail_closed_tr
     )
     .await;
     assert_eq!(status, http::StatusCode::UNAUTHORIZED);
+    assert_eq!(harness.count_runs(&mut control, project_id).await, 0);
+
+    let (status, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-dup-sig"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &valid_push)),
+            ("x-hub-signature-256", &sign_webhook("wrong-secret", &valid_push)),
+        ],
+        valid_push.clone(),
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::UNAUTHORIZED);
+
+    let (status, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-dup-a"),
+            ("x-github-delivery", "del-dup-b"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &valid_push)),
+        ],
+        valid_push.clone(),
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::BAD_REQUEST);
     assert_eq!(harness.count_runs(&mut control, project_id).await, 0);
 
     let untrusted_push = push_payload(REPO_ID, "throwaway-attacker", "main", sha_a);
@@ -927,6 +978,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
     .await;
     assert_eq!(status, http::StatusCode::ACCEPTED);
     let fail_json: serde_json::Value = serde_json::from_slice(&fail_accepted).unwrap();
+    let fail_run_id = fail_json["run_id"].as_i64().unwrap();
     let fail_job_id = fail_json["job_id"].as_i64().unwrap();
 
     let leased_fail = worker
@@ -977,12 +1029,282 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
             .unwrap(),
     );
 
-    let failed_check = wait_for_check_event(
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let run = control
+                .get_run(crate::proto::GetRunRequest { run_id: fail_run_id })
+                .await
+                .unwrap()
+                .into_inner();
+            if run.jobs.first().and_then(|job| job.github_check_run_id) == Some(9001) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("completed failing job stores github_check_run_id=9001");
+
+    let failed_check = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let found = harness.mock_state.recorded().await.into_iter().find(|req| {
+                req.body.get("status").and_then(serde_json::Value::as_str) == Some("completed")
+                    && ((req.method == "POST"
+                        && req.path == "/repos/lorenzolfm/ci/check-runs"
+                        && req.body.get("head_sha").and_then(serde_json::Value::as_str)
+                            == Some(failing_sha))
+                        || (req.method == "PATCH"
+                            && req.path == "/repos/lorenzolfm/ci/check-runs/9001"))
+            });
+            if let Some(req) = found {
+                return req;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("completed failure check run reported for failing job");
+    assert_eq!(failed_check.body["conclusion"], "failure");
+}
+
+#[tokio::test]
+async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_check_run() {
+    let harness = WalkingHarness::start(false).await;
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker = WorkerClient::new(channel);
+    let project_id = harness.register_ci_project(&mut control).await;
+    assert!(project_id > 0);
+
+    let pairing = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["homelab-2".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker
+        .pair(crate::proto::PairRequest {
+            pairing_token: pairing.token,
+            name: "homelab-2-rollback".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 8,
+                memory_mib: 16_384,
+                disk_free_mib: 100_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: false,
+                podman: false,
+                docker: false,
+                attic: false,
+            }),
+            labels: vec!["homelab-2".to_owned()],
+            max_concurrency: 1,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let worker_id = paired.worker.unwrap().id;
+    let bearer = paired.bearer_token;
+
+    let sha_a = "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111";
+    let body_a = push_payload(REPO_ID, "lorenzolfm", "feat/rollback", sha_a);
+    let (status, resp_a) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-rollback-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &body_a)),
+        ],
+        body_a,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let json_a: serde_json::Value = serde_json::from_slice(&resp_a).unwrap();
+    let job_a = json_a["job_id"].as_i64().unwrap();
+
+    harness.mock_state.fail_first_clone_token.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .err()
+        .expect("lease_job must fail when clone token minting fails");
+    assert_eq!(err.code(), tonic::Code::Unavailable);
+
+    let leased_a = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("requeued job must be immediately leasable after clone token failure");
+    assert_eq!(leased_a.job.as_ref().unwrap().id, job_a);
+    assert_eq!(leased_a.clone_token.as_deref(), Some("ghs_short_lived_clone_token_ci_read_only"));
+
+    let queued_a = wait_for_check_event(
+        &harness.mock_state,
+        "POST",
+        "queued",
+        "/repos/lorenzolfm/ci/check-runs",
+    )
+    .await;
+    assert_eq!(queued_a.body["head_sha"], sha_a);
+
+    harness.mock_state.fail_first_in_progress.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(
+        worker
+            .renew_lease(bearer_request(
+                crate::proto::RenewLeaseRequest {
+                    job_id: job_a,
+                    lease_id: leased_a.lease_id,
+                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                    mark_running: true,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let saw_failed_in_progress = harness.mock_state.recorded().await.iter().any(|req| {
+                req.method == "PATCH"
+                    && req.path == "/repos/lorenzolfm/ci/check-runs/9000"
+                    && req.body.get("status").and_then(serde_json::Value::as_str)
+                        == Some("in_progress")
+            });
+            if saw_failed_in_progress {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("first in_progress attempt hit mock 502 and entered retry backoff");
+
+    drop(
+        worker
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: job_a,
+                    lease_id: leased_a.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                        crate::proto::JobSucceededInput { summary_markdown: None },
+                    )),
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+
+    let completed_a = wait_for_check_event(
+        &harness.mock_state,
+        "PATCH",
+        "completed",
+        "/repos/lorenzolfm/ci/check-runs/9000",
+    )
+    .await;
+    assert_eq!(completed_a.body["conclusion"], "success");
+
+    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+    let patches_a: Vec<String> = harness
+        .mock_state
+        .recorded()
+        .await
+        .into_iter()
+        .filter(|req| req.method == "PATCH" && req.path == "/repos/lorenzolfm/ci/check-runs/9000")
+        .filter_map(|req| {
+            req.body.get("status").and_then(serde_json::Value::as_str).map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(patches_a.last().map(String::as_str), Some("completed"), "{patches_a:?}");
+
+    let sha_b = "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222";
+    let body_b = push_payload(REPO_ID, "lorenzolfm", "feat/revoke", sha_b);
+    let (status, resp_b) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-revoke-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &body_b)),
+        ],
+        body_b,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let json_b: serde_json::Value = serde_json::from_slice(&resp_b).unwrap();
+    let job_b = json_b["job_id"].as_i64().unwrap();
+
+    let leased_b = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("leased job before worker revocation");
+    assert_eq!(leased_b.job.as_ref().unwrap().id, job_b);
+    drop(
+        worker
+            .renew_lease(bearer_request(
+                crate::proto::RenewLeaseRequest {
+                    job_id: job_b,
+                    lease_id: leased_b.lease_id,
+                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                    mark_running: true,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    let in_progress_b = wait_for_check_event(
+        &harness.mock_state,
+        "PATCH",
+        "in_progress",
+        "/repos/lorenzolfm/ci/check-runs/9001",
+    )
+    .await;
+    assert_eq!(in_progress_b.body["status"], "in_progress");
+
+    drop(control.revoke_worker(crate::proto::RevokeWorkerRequest { worker_id }).await.unwrap());
+
+    let revoked_check = wait_for_check_event(
         &harness.mock_state,
         "PATCH",
         "completed",
         "/repos/lorenzolfm/ci/check-runs/9001",
     )
     .await;
-    assert_eq!(failed_check.body["conclusion"], "failure");
+    assert_eq!(revoked_check.body["conclusion"], "failure");
 }

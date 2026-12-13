@@ -91,7 +91,7 @@ async fn serve(
         Some(app) => Some(std::sync::Arc::new(
             garimpo::github::Client::new(
                 app.app_id,
-                app.private_key,
+                app.private_key.into_exposed(),
                 app.api_base_url,
                 app.details_base_url,
                 app.ca_cert_file.as_deref(),

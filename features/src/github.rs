@@ -13,6 +13,7 @@ const _: () = assert!(CHECK_RUN_OUTPUT_BYTES_MAX == 65_535);
 const _: () = assert!(CHECK_RUN_LOG_TAIL_READ_BYTES >= CHECK_RUN_OUTPUT_BYTES_MAX);
 const _: () = assert!(TRUNCATION_NOTICE.len() < CHECK_RUN_OUTPUT_BYTES_MAX);
 const _: () = assert!(WEBHOOK_SECRET_BYTES_MAX > 0);
+const _: () = assert!(TRUSTED_SENDERS_MAX <= database::types::ci::TRUSTED_AUTHORS_COUNT_MAX);
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct WebhookSecret(zeroize::Zeroizing<Vec<u8>>);
@@ -138,7 +139,13 @@ impl std::str::FromStr for TrustedSenders {
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         let mut logins = Vec::new();
-        for part in raw.split(',') {
+        for (index, part) in raw.split(',').enumerate() {
+            if index >= TRUSTED_SENDERS_MAX {
+                return Err(TrustedSendersError::TooMany {
+                    count: index + 1,
+                    max: TRUSTED_SENDERS_MAX,
+                });
+            }
             let trimmed = part.trim();
             if trimmed.is_empty() {
                 return Err(TrustedSendersError::Empty);
@@ -177,7 +184,7 @@ pub trait CloneTokenMinter: Send + Sync + 'static {
     fn mint_clone_token<'a>(
         &'a self,
         installation_id: database::types::PositiveBigint,
-        repository: &'a str,
+        repository: &'a database::types::ci::GithubRepoName,
     ) -> std::pin::Pin<
         Box<dyn Future<Output = Result<zeroize::Zeroizing<String>, CloneTokenError>> + Send + 'a>,
     >;
@@ -191,26 +198,67 @@ pub enum CheckRunStage {
     Completed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReportCheckRunWire {
+    job_id: i64,
+    stage: CheckRunStage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReportCheckRun {
-    pub job_id: i64,
-    pub stage: CheckRunStage,
+    job_id: database::types::JobId,
+    stage: CheckRunStage,
 }
 
 impl ReportCheckRun {
     #[must_use]
-    pub fn queued(job_id: database::types::JobId) -> Self {
-        Self { job_id: *job_id, stage: CheckRunStage::Queued }
+    pub const fn new(job_id: database::types::JobId, stage: CheckRunStage) -> Self {
+        Self { job_id, stage }
     }
 
     #[must_use]
-    pub fn in_progress(job_id: database::types::JobId) -> Self {
-        Self { job_id: *job_id, stage: CheckRunStage::InProgress }
+    pub const fn queued(job_id: database::types::JobId) -> Self {
+        Self { job_id, stage: CheckRunStage::Queued }
     }
 
     #[must_use]
-    pub fn completed(job_id: database::types::JobId) -> Self {
-        Self { job_id: *job_id, stage: CheckRunStage::Completed }
+    pub const fn in_progress(job_id: database::types::JobId) -> Self {
+        Self { job_id, stage: CheckRunStage::InProgress }
+    }
+
+    #[must_use]
+    pub const fn completed(job_id: database::types::JobId) -> Self {
+        Self { job_id, stage: CheckRunStage::Completed }
+    }
+
+    #[must_use]
+    pub const fn job_id(&self) -> database::types::JobId {
+        self.job_id
+    }
+
+    #[must_use]
+    pub const fn stage(&self) -> CheckRunStage {
+        self.stage
+    }
+}
+
+impl serde::Serialize for ReportCheckRun {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = ReportCheckRunWire { job_id: *self.job_id, stage: self.stage };
+        serde::Serialize::serialize(&wire, serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ReportCheckRun {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = <ReportCheckRunWire as serde::Deserialize>::deserialize(deserializer)?;
+        let job_id = database::types::JobId::try_from(wire.job_id).map_err(|error| {
+            <D::Error as serde::de::Error>::custom(format!(
+                "invalid job_id {}: {error}",
+                wire.job_id
+            ))
+        })?;
+        Ok(Self { job_id, stage: wire.stage })
     }
 }
 
@@ -234,7 +282,7 @@ pub(crate) async fn enqueue_check_run_report(
     job_id: database::types::JobId,
     stage: CheckRunStage,
 ) -> Result<(), database::Error> {
-    let message = ReportCheckRun { job_id: *job_id, stage };
+    let message = ReportCheckRun::new(job_id, stage);
     let outgoing = crate::outbox::Outgoing::new(&message)
         .unwrap_or_else(|error| unreachable!("ReportCheckRun is a tiny JSON payload: {error}"));
     let message_id = crate::outbox::send(connection, &outgoing).await?;
@@ -242,7 +290,8 @@ pub(crate) async fn enqueue_check_run_report(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CheckRunConclusion {
     Success,
     Failure,
@@ -424,6 +473,9 @@ pub fn strip_ansi(input: &str) -> String {
                             index += 1;
                             break;
                         }
+                        if bytes[index] == b'\n' {
+                            break;
+                        }
                         if bytes[index] == 0x1b
                             && index + 1 < bytes.len()
                             && bytes[index + 1] == b'\\'
@@ -445,7 +497,7 @@ pub fn strip_ansi(input: &str) -> String {
                 out.push(b'\n');
                 index += 1;
             }
-        } else if byte == b'\n' || byte == b'\t' || byte >= 0x20 {
+        } else if byte == b'\n' || byte == b'\t' || (byte >= 0x20 && byte != 0x7f) {
             out.push(byte);
             index += 1;
         } else {
@@ -472,33 +524,44 @@ pub fn format_log_tail_markdown(
         return truncate_prefix_utf8("No log output captured.", max_bytes);
     }
 
-    let fence = markdown_fence_for(trimmed);
-    let fence_overhead = fence.len() + "text\n".len() + "\n".len() + fence.len();
-    let notice_overhead = TRUNCATION_NOTICE.len();
-    if max_bytes <= fence_overhead + 1 {
+    if !truncated_before_read {
+        let full_fence = markdown_fence_for(trimmed);
+        let full_overhead = fence_overhead(full_fence.len());
+        if trimmed.len().saturating_add(full_overhead) <= max_bytes {
+            let mut out = String::with_capacity(trimmed.len() + full_overhead);
+            out.push_str(&full_fence);
+            out.push_str("text\n");
+            out.push_str(trimmed);
+            out.push('\n');
+            out.push_str(&full_fence);
+            assert!(out.len() <= max_bytes);
+            return out;
+        }
+    }
+
+    let min_fence_overhead = fence_overhead(3);
+    if max_bytes <= min_fence_overhead + 1 {
         return tail_utf8(trimmed, max_bytes).0.to_owned();
     }
 
-    let fits_without_truncation =
-        !truncated_before_read && trimmed.len() + fence_overhead <= max_bytes;
-    if fits_without_truncation {
-        let mut out = String::with_capacity(trimmed.len() + fence_overhead);
-        out.push_str(&fence);
-        out.push_str("text\n");
-        out.push_str(trimmed);
-        out.push('\n');
-        out.push_str(&fence);
-        assert!(out.len() <= max_bytes);
-        return out;
+    let notice_overhead = TRUNCATION_NOTICE.len();
+    let initial_use_notice = max_bytes > min_fence_overhead + notice_overhead + 1;
+    let initial_budget = if initial_use_notice {
+        max_bytes - min_fence_overhead - notice_overhead
+    } else {
+        max_bytes - min_fence_overhead
+    };
+    let (initial_tail, _) = tail_utf8(trimmed, initial_budget);
+    let fence = markdown_fence_for(initial_tail);
+    let overhead = fence_overhead(fence.len());
+    if max_bytes <= overhead + 1 {
+        return tail_utf8(initial_tail, max_bytes).0.to_owned();
     }
 
-    let use_notice = max_bytes > fence_overhead + notice_overhead + 1;
-    let body_budget = if use_notice {
-        max_bytes - fence_overhead - notice_overhead
-    } else {
-        max_bytes - fence_overhead
-    };
-    let (tail, _) = tail_utf8(trimmed, body_budget);
+    let use_notice = max_bytes > overhead + notice_overhead + 1;
+    let body_budget =
+        if use_notice { max_bytes - overhead - notice_overhead } else { max_bytes - overhead };
+    let (tail, _) = tail_utf8(initial_tail, body_budget);
     let snapped_tail = snap_tail_to_newline(tail);
     let mut out = String::with_capacity(max_bytes);
     if use_notice {
@@ -511,6 +574,10 @@ pub fn format_log_tail_markdown(
     out.push_str(&fence);
     assert!(out.len() <= max_bytes);
     out
+}
+
+const fn fence_overhead(fence_len: usize) -> usize {
+    fence_len.saturating_mul(2).saturating_add("text\n".len() + "\n".len())
 }
 
 fn markdown_fence_for(content: &str) -> String {
@@ -927,9 +994,60 @@ mod tests {
     fn strip_ansi_removes_sgr_osc_and_control_bytes() {
         let input = concat!(
             "\x1b[31merror:\x1b[0m build failed\r\n",
-            "\x1b]8;;https://example.com\x07link\x1b]8;;\x1b\\\x00\tok\n",
+            "\x1b]8;;https://example.com\x07link\x1b]8;;\x1b\\\x00\x7f\tok\n",
+            "\x1b]0;unterminated title\nnext line survives\n",
         );
-        assert_eq!(crate::github::strip_ansi(input), "error: build failed\nlink\tok\n");
+        assert_eq!(
+            crate::github::strip_ansi(input),
+            "error: build failed\nlink\tok\n\nnext line survives\n"
+        );
+    }
+
+    #[test]
+    fn format_log_tail_ignores_backticks_in_discarded_prefix() {
+        let mut raw = vec![b'`'; 40_000];
+        raw.push(b'\n');
+        for index in 0..4_000 {
+            raw.extend_from_slice(format!("clean tail line {index:04}\n").as_bytes());
+        }
+        let formatted = crate::github::format_log_tail_markdown(
+            &raw,
+            false,
+            crate::github::CHECK_RUN_OUTPUT_BYTES_MAX,
+        );
+        assert!(formatted.len() <= crate::github::CHECK_RUN_OUTPUT_BYTES_MAX);
+        assert!(formatted.starts_with(crate::github::TRUNCATION_NOTICE));
+        assert!(formatted.contains("```text\n"));
+        assert!(!formatted.contains("````text\n"));
+        assert!(formatted.ends_with("\n```"));
+        assert!(formatted.contains("clean tail line 3999"));
+    }
+
+    #[test]
+    fn report_check_run_rejects_non_positive_job_id_on_deserialize() {
+        let valid =
+            crate::github::ReportCheckRun::queued(database::types::JobId::try_from(7).unwrap());
+        let json = serde_json::to_value(valid).unwrap();
+        assert_eq!(json, serde_json::json!({ "job_id": 7, "stage": "queued" }));
+        let round_trip: crate::github::ReportCheckRun = serde_json::from_value(json).unwrap();
+        assert_eq!(round_trip, valid);
+
+        let invalid = serde_json::from_value::<crate::github::ReportCheckRun>(
+            serde_json::json!({ "job_id": 0, "stage": "queued" }),
+        );
+        assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn trusted_senders_rejects_over_limit() {
+        let over: String = (0..=crate::github::TRUSTED_SENDERS_MAX)
+            .map(|index| format!("user{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(matches!(
+            over.parse::<crate::github::TrustedSenders>(),
+            Err(crate::github::TrustedSendersError::TooMany { .. })
+        ));
     }
 
     #[test]

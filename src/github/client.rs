@@ -3,9 +3,12 @@ use rustls_pki_types::pem::PemObject as _;
 
 pub const DEFAULT_API_BASE_URL: &str = "https://api.github.com";
 
-const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2_500);
 const TOKEN_CACHE_TTL: std::time::Duration = std::time::Duration::from_mins(50);
+const TOKEN_CACHE_ENTRIES_MAX: usize = 64;
+const ACCESS_TOKEN_BYTES_MAX: usize = 4_096;
 const RESPONSE_BODY_MAX_BYTES: usize = 1024 * 1024;
+const RESPONSE_FRAMES_MAX: usize = 4_096;
 const ERROR_BODY_SNIPPET_MAX_BYTES: usize = 512;
 const CA_CERT_PEM_BYTES_MAX: usize = 4 * 1024 * 1024;
 const CA_BUNDLE_CANDIDATES: &[&str] = &[
@@ -19,9 +22,12 @@ const GITHUB_API_VERSION: &str = "2022-11-28";
 const GITHUB_ACCEPT: &str = "application/vnd.github+json";
 
 const _: () =
-    assert!(REQUEST_TIMEOUT.as_secs() * 2 < database::queries::outbox::HANDLING_MAX.as_secs());
+    assert!(REQUEST_TIMEOUT.as_millis() * 3 < database::queries::outbox::HANDLING_MAX.as_millis());
 const _: () = assert!(RESPONSE_BODY_MAX_BYTES > 0);
+const _: () = assert!(RESPONSE_FRAMES_MAX > 0);
 const _: () = assert!(TOKEN_CACHE_TTL.as_secs() > 0);
+const _: () = assert!(TOKEN_CACHE_ENTRIES_MAX > 0);
+const _: () = assert!(ACCESS_TOKEN_BYTES_MAX > 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scheme {
@@ -91,6 +97,9 @@ impl std::str::FromStr for ApiBaseUrl {
         } else {
             return Err("must start with https:// or http://".to_owned());
         };
+        if !rest.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err("must contain only printable ASCII characters".to_owned());
+        }
         if rest.contains('?') || rest.contains('#') || rest.contains('@') {
             return Err("must not contain query, fragment, or userinfo".to_owned());
         }
@@ -108,7 +117,17 @@ impl std::str::FromStr for ApiBaseUrl {
         if http::header::HeaderValue::from_str(&canonical_authority).is_err() {
             return Err("invalid Host header".to_owned());
         }
-        Ok(Self { scheme, host, port, base_path, authority: canonical_authority })
+        let parsed = Self { scheme, host, port, base_path, authority: canonical_authority };
+        if http::Uri::try_from(parsed.full_path("/")).is_err() {
+            return Err("invalid base path".to_owned());
+        }
+        if parsed.scheme == Scheme::Https {
+            let server_host = parsed.host.trim_start_matches('[').trim_end_matches(']').to_owned();
+            if rustls_pki_types::ServerName::try_from(server_host).is_err() {
+                return Err("invalid TLS server name".to_owned());
+            }
+        }
+        Ok(parsed)
     }
 }
 
@@ -218,32 +237,38 @@ pub struct CheckRunOutput {
     pub text: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CheckRunState {
+    Queued,
+    InProgress {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        started_at: Option<String>,
+    },
+    Completed {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        started_at: Option<String>,
+        completed_at: String,
+        conclusion: features::github::CheckRunConclusion,
+    },
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CreateCheckRunRequest {
     pub name: String,
     pub head_sha: String,
     pub external_id: String,
     pub details_url: String,
-    pub status: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub completed_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub conclusion: Option<&'static str>,
+    #[serde(flatten)]
+    pub state: CheckRunState,
     pub output: CheckRunOutput,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct UpdateCheckRunRequest {
     pub details_url: String,
-    pub status: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub completed_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub conclusion: Option<&'static str>,
+    #[serde(flatten)]
+    pub state: CheckRunState,
     pub output: CheckRunOutput,
 }
 
@@ -325,35 +350,29 @@ impl Client {
     pub async fn mint_clone_token(
         &self,
         installation_id: database::types::PositiveBigint,
-        repository: &str,
+        repository: &database::types::ci::GithubRepoName,
     ) -> Result<zeroize::Zeroizing<String>, GithubError> {
         let jwt = self.private_key.sign_jwt_now(self.app_id)?;
         let path = format!("/app/installations/{}/access_tokens", *installation_id);
         let body = serde_json::json!({
-            "repositories": [repository],
+            "repositories": [repository.as_str()],
             "permissions": {
                 "contents": "read"
             }
         });
         let response: AccessTokenResponse =
             self.send_json(http::Method::POST, &path, jwt.as_str(), &body).await?;
-        let token = zeroize::Zeroizing::new(response.token);
-        if token.is_empty() {
-            return Err(GithubError::InvalidResponse(
-                "installation access token response had empty token".to_owned(),
-            ));
-        }
-        Ok(token)
+        parse_access_token(response.token)
     }
 
     pub async fn create_check_run(
         &self,
         installation_id: database::types::PositiveBigint,
-        owner: &str,
-        repo: &str,
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
         payload: &CreateCheckRunRequest,
     ) -> Result<database::types::PositiveBigint, GithubError> {
-        let path = format!("/repos/{owner}/{repo}/check-runs");
+        let path = format!("/repos/{}/{}/check-runs", owner.as_str(), repo.as_str());
         let response: CheckRunResponse = self
             .send_with_installation_token(installation_id, http::Method::POST, &path, payload)
             .await?;
@@ -365,12 +384,13 @@ impl Client {
     pub async fn update_check_run(
         &self,
         installation_id: database::types::PositiveBigint,
-        owner: &str,
-        repo: &str,
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
         check_run_id: database::types::PositiveBigint,
         payload: &UpdateCheckRunRequest,
     ) -> Result<(), GithubError> {
-        let path = format!("/repos/{owner}/{repo}/check-runs/{}", *check_run_id);
+        let path =
+            format!("/repos/{}/{}/check-runs/{}", owner.as_str(), repo.as_str(), *check_run_id);
         let updated: CheckRunResponse = self
             .send_with_installation_token(installation_id, http::Method::PATCH, &path, payload)
             .await?;
@@ -394,12 +414,12 @@ impl Client {
         Req: serde::Serialize,
         Resp: serde::de::DeserializeOwned,
     {
-        let token = self.get_or_mint_checks_token(installation_id).await?;
+        let (token, from_cache) = self.get_or_mint_checks_token(installation_id).await?;
         match self.send_json(method.clone(), path, token.as_str(), payload).await {
             Ok(response) => Ok(response),
-            Err(GithubError::HttpStatus { status: 401, .. }) => {
+            Err(GithubError::HttpStatus { status: 401, .. }) if from_cache => {
                 self.evict_cached_token(installation_id).await;
-                let fresh = self.get_or_mint_checks_token(installation_id).await?;
+                let (fresh, _) = self.get_or_mint_checks_token(installation_id).await?;
                 self.send_json(method, path, fresh.as_str(), payload).await
             },
             Err(error) => Err(error),
@@ -409,14 +429,14 @@ impl Client {
     async fn get_or_mint_checks_token(
         &self,
         installation_id: database::types::PositiveBigint,
-    ) -> Result<zeroize::Zeroizing<String>, GithubError> {
+    ) -> Result<(zeroize::Zeroizing<String>, bool), GithubError> {
         let now = tokio::time::Instant::now();
         {
             let guard = self.check_tokens.lock().await;
             if let Some(entry) = guard.get(&*installation_id)
                 && entry.expires_at > now
             {
-                return Ok(entry.token.clone());
+                return Ok((entry.token.clone(), true));
             }
         }
         let jwt = self.private_key.sign_jwt_now(self.app_id)?;
@@ -428,18 +448,21 @@ impl Client {
         });
         let response: AccessTokenResponse =
             self.send_json(http::Method::POST, &path, jwt.as_str(), &body).await?;
-        let token = zeroize::Zeroizing::new(response.token);
-        if token.is_empty() {
-            return Err(GithubError::InvalidResponse(
-                "installation access token response had empty token".to_owned(),
-            ));
-        }
+        let token = parse_access_token(response.token)?;
         let mut guard = self.check_tokens.lock().await;
+        guard.retain(|_, entry| entry.expires_at > now);
+        if !guard.contains_key(&*installation_id)
+            && guard.len() >= TOKEN_CACHE_ENTRIES_MAX
+            && let Some((&oldest_key, _)) = guard.iter().min_by_key(|(_, entry)| entry.expires_at)
+        {
+            drop(guard.remove(&oldest_key));
+        }
         guard.insert(
             *installation_id,
             CachedToken { token: token.clone(), expires_at: now + TOKEN_CACHE_TTL },
         );
-        Ok(token)
+        assert!(guard.len() <= TOKEN_CACHE_ENTRIES_MAX);
+        Ok((token, false))
     }
 
     async fn evict_cached_token(&self, installation_id: database::types::PositiveBigint) {
@@ -537,12 +560,19 @@ impl Client {
         let status = response.status();
         let mut body = Vec::new();
         let mut incoming = response.into_body();
+        let mut frames: usize = 0;
         while let Some(frame) = incoming
             .frame()
             .await
             .transpose()
             .map_err(|error| GithubError::Transport(format!("body read: {error}")))?
         {
+            frames += 1;
+            if frames > RESPONSE_FRAMES_MAX {
+                return Err(GithubError::InvalidResponse(format!(
+                    "response exceeded {RESPONSE_FRAMES_MAX} HTTP frames"
+                )));
+            }
             if let Some(chunk) = frame.data_ref() {
                 if body.len().saturating_add(chunk.len()) > RESPONSE_BODY_MAX_BYTES {
                     return Err(GithubError::InvalidResponse(format!(
@@ -557,11 +587,31 @@ impl Client {
     }
 }
 
+fn parse_access_token(raw: String) -> Result<zeroize::Zeroizing<String>, GithubError> {
+    let token = zeroize::Zeroizing::new(raw);
+    if token.is_empty() {
+        return Err(GithubError::InvalidResponse(
+            "installation access token response had empty token".to_owned(),
+        ));
+    }
+    if token.len() > ACCESS_TOKEN_BYTES_MAX {
+        return Err(GithubError::InvalidResponse(format!(
+            "installation access token exceeded {ACCESS_TOKEN_BYTES_MAX} bytes"
+        )));
+    }
+    if !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(GithubError::InvalidResponse(
+            "installation access token contained non-ASCII or control bytes".to_owned(),
+        ));
+    }
+    Ok(token)
+}
+
 impl features::github::CloneTokenMinter for Client {
     fn mint_clone_token<'a>(
         &'a self,
         installation_id: database::types::PositiveBigint,
-        repository: &'a str,
+        repository: &'a database::types::ci::GithubRepoName,
     ) -> std::pin::Pin<
         Box<
             dyn Future<
@@ -662,4 +712,55 @@ fn truncate_snippet(bytes: &[u8], max_bytes: usize) -> String {
         end -= 1;
     }
     text[..end].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn api_base_url_rejects_whitespace_control_and_invalid_tls_host() {
+        assert!("https://api.github.com".parse::<crate::github::client::ApiBaseUrl>().is_ok());
+        assert!(
+            "https://api.github.com/v1 bad".parse::<crate::github::client::ApiBaseUrl>().is_err()
+        );
+        assert!(
+            "https://api.github.com/v1\r\nX-Inject: 1"
+                .parse::<crate::github::client::ApiBaseUrl>()
+                .is_err()
+        );
+        assert!("https://bad..host".parse::<crate::github::client::ApiBaseUrl>().is_err());
+    }
+
+    #[test]
+    fn check_run_state_serializes_github_wire_shape() {
+        let queued = serde_json::to_value(&crate::github::client::CheckRunState::Queued).unwrap();
+        assert_eq!(queued, serde_json::json!({ "status": "queued" }));
+
+        let in_progress = serde_json::to_value(&crate::github::client::CheckRunState::InProgress {
+            started_at: Some("2026-12-13T12:00:00Z".to_owned()),
+        })
+        .unwrap();
+        assert_eq!(
+            in_progress,
+            serde_json::json!({
+                "status": "in_progress",
+                "started_at": "2026-12-13T12:00:00Z"
+            })
+        );
+
+        let completed = serde_json::to_value(&crate::github::client::CheckRunState::Completed {
+            started_at: Some("2026-12-13T12:00:00Z".to_owned()),
+            completed_at: "2026-12-13T12:01:00Z".to_owned(),
+            conclusion: features::github::CheckRunConclusion::Success,
+        })
+        .unwrap();
+        assert_eq!(
+            completed,
+            serde_json::json!({
+                "status": "completed",
+                "started_at": "2026-12-13T12:00:00Z",
+                "completed_at": "2026-12-13T12:01:00Z",
+                "conclusion": "success"
+            })
+        );
+    }
 }

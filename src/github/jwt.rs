@@ -1,4 +1,5 @@
 use base64::Engine as _;
+use zeroize::Zeroize as _;
 
 const PEM_BYTES_MAX: usize = 64 * 1024;
 const JWT_ISSUED_AT_BACKDATE_SECS: i64 = 60;
@@ -72,13 +73,17 @@ impl AppPrivateKey {
             let compact: zeroize::Zeroizing<String> = zeroize::Zeroizing::new(
                 trimmed.chars().filter(|ch| !ch.is_ascii_whitespace()).collect(),
             );
-            let decoded = zeroize::Zeroizing::new(
+            let mut decoded = zeroize::Zeroizing::new(
                 base64::engine::general_purpose::STANDARD
                     .decode(compact.as_bytes())
                     .map_err(|_| JwtError::InvalidPem("not PEM or valid base64".to_owned()))?,
             );
-            let text = String::from_utf8(decoded.to_vec())
-                .map_err(|_| JwtError::InvalidPem("base64 payload is not UTF-8".to_owned()))?;
+            let raw_bytes = std::mem::take(&mut *decoded);
+            let text = String::from_utf8(raw_bytes).map_err(|error| {
+                let mut bytes = error.into_bytes();
+                bytes.zeroize();
+                JwtError::InvalidPem("base64 payload is not UTF-8".to_owned())
+            })?;
             zeroize::Zeroizing::new(text)
         };
         Self::from_pem(&pem)
@@ -130,9 +135,10 @@ impl AppPrivateKey {
                 signature.as_mut_slice(),
             )
             .map_err(|_| JwtError::SignFailed)?;
-        let encoded_sig =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature.as_slice());
-        Ok(zeroize::Zeroizing::new(format!("{signing_input}.{encoded_sig}")))
+        let encoded_sig = zeroize::Zeroizing::new(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature.as_slice()),
+        );
+        Ok(zeroize::Zeroizing::new(format!("{signing_input}.{}", encoded_sig.as_str())))
     }
 
     pub fn sign_jwt_now(
@@ -140,6 +146,14 @@ impl AppPrivateKey {
         app_id: database::types::PositiveBigint,
     ) -> Result<zeroize::Zeroizing<String>, JwtError> {
         self.sign_jwt(app_id, now_unix_seconds()?)
+    }
+}
+
+impl std::str::FromStr for AppPrivateKey {
+    type Err = JwtError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse_pem_or_base64(raw)
     }
 }
 

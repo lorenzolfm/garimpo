@@ -29,20 +29,34 @@ pub fn router_with<C: crate::rest::InService + Clone>(
     .with_state(state)
 }
 
-fn header_str<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
-    headers.get(name)?.to_str().ok()
+enum HeaderLookup<'a> {
+    Missing,
+    Present(&'a str),
+    Duplicate,
+    NotAscii,
+}
+
+fn single_header_str<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> HeaderLookup<'a> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return HeaderLookup::Missing;
+    };
+    if values.next().is_some() {
+        return HeaderLookup::Duplicate;
+    }
+    match first.to_str() {
+        Ok(value) => HeaderLookup::Present(value),
+        Err(_) => HeaderLookup::NotAscii,
+    }
 }
 
 #[derive(serde::Serialize)]
-struct WebhookStatusBody {
-    status: &'static str,
-    delivery_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    run_id: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    job_id: Option<i64>,
+#[serde(tag = "status", rename_all = "snake_case")]
+enum WebhookStatusBody {
+    Duplicate { delivery_id: String },
+    Ignored { delivery_id: String, reason: String },
+    Rejected { delivery_id: String, reason: String },
+    Accepted { delivery_id: String, run_id: i64, job_id: i64 },
 }
 
 async fn handle_github_webhook(
@@ -52,9 +66,48 @@ async fn handle_github_webhook(
 ) -> Result<axum::response::Response, crate::rest::Refusal> {
     use axum::response::IntoResponse as _;
 
-    let delivery = header_str(&headers, "x-github-delivery");
-    let event = header_str(&headers, "x-github-event");
-    let signature = header_str(&headers, "x-hub-signature-256");
+    let signature = match single_header_str(&headers, "x-hub-signature-256") {
+        HeaderLookup::Present(value) => Some(value),
+        HeaderLookup::Missing => None,
+        HeaderLookup::Duplicate | HeaderLookup::NotAscii => {
+            return Err(crate::rest::Refusal::new(
+                axum::http::StatusCode::UNAUTHORIZED,
+                "invalid webhook signature",
+            ));
+        },
+    };
+    let delivery = match single_header_str(&headers, "x-github-delivery") {
+        HeaderLookup::Present(value) => Some(value),
+        HeaderLookup::Missing => None,
+        HeaderLookup::Duplicate => {
+            return Err(crate::rest::Refusal::new(
+                axum::http::StatusCode::BAD_REQUEST,
+                "duplicate X-GitHub-Delivery header",
+            ));
+        },
+        HeaderLookup::NotAscii => {
+            return Err(crate::rest::Refusal::new(
+                axum::http::StatusCode::BAD_REQUEST,
+                "X-GitHub-Delivery: must be valid ASCII",
+            ));
+        },
+    };
+    let event = match single_header_str(&headers, "x-github-event") {
+        HeaderLookup::Present(value) => Some(value),
+        HeaderLookup::Missing => None,
+        HeaderLookup::Duplicate => {
+            return Err(crate::rest::Refusal::new(
+                axum::http::StatusCode::BAD_REQUEST,
+                "duplicate X-GitHub-Event header",
+            ));
+        },
+        HeaderLookup::NotAscii => {
+            return Err(crate::rest::Refusal::new(
+                axum::http::StatusCode::BAD_REQUEST,
+                "X-GitHub-Event: must be valid ASCII",
+            ));
+        },
+    };
 
     let outcome = features::github::ingest_github_webhook(
         &state.database,
@@ -80,35 +133,17 @@ async fn handle_github_webhook(
         },
         features::github::IngestWebhookOutcome::Duplicate { delivery_id } => Ok((
             axum::http::StatusCode::OK,
-            axum::Json(WebhookStatusBody {
-                status: "duplicate",
-                delivery_id,
-                reason: None,
-                run_id: None,
-                job_id: None,
-            }),
+            axum::Json(WebhookStatusBody::Duplicate { delivery_id }),
         )
             .into_response()),
         features::github::IngestWebhookOutcome::Ignored { delivery_id, reason } => Ok((
             axum::http::StatusCode::OK,
-            axum::Json(WebhookStatusBody {
-                status: "ignored",
-                delivery_id,
-                reason: Some(reason),
-                run_id: None,
-                job_id: None,
-            }),
+            axum::Json(WebhookStatusBody::Ignored { delivery_id, reason }),
         )
             .into_response()),
         features::github::IngestWebhookOutcome::Rejected { delivery_id, reason } => Ok((
             axum::http::StatusCode::FORBIDDEN,
-            axum::Json(WebhookStatusBody {
-                status: "rejected",
-                delivery_id,
-                reason: Some(reason),
-                run_id: None,
-                job_id: None,
-            }),
+            axum::Json(WebhookStatusBody::Rejected { delivery_id, reason }),
         )
             .into_response()),
         features::github::IngestWebhookOutcome::Accepted(features::github::AcceptedWebhook {
@@ -117,12 +152,10 @@ async fn handle_github_webhook(
             job_id,
         }) => Ok((
             axum::http::StatusCode::ACCEPTED,
-            axum::Json(WebhookStatusBody {
-                status: "accepted",
+            axum::Json(WebhookStatusBody::Accepted {
                 delivery_id,
-                reason: None,
-                run_id: Some(*run_id),
-                job_id: Some(*job_id),
+                run_id: *run_id,
+                job_id: *job_id,
             }),
         )
             .into_response()),
