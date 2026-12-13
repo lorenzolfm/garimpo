@@ -1558,3 +1558,295 @@ async fn a_closed_pool_ends_its_connections_and_takes_no_more() {
         "{read:?}"
     );
 }
+
+fn unix_socket_path(url: &str) -> Result<(String, String, std::path::PathBuf), String> {
+    let config: tokio_postgres::Config = url.parse().map_err(|error| format!("{error}"))?;
+    let (Some(user), Some(dbname), [tokio_postgres::config::Host::Unix(directory)], [port]) =
+        (config.get_user(), config.get_dbname(), config.get_hosts(), config.get_ports())
+    else {
+        return Err(format!("not one socket: {url}"));
+    };
+    Ok((user.to_owned(), dbname.to_owned(), directory.join(format!(".s.PGSQL.{port}"))))
+}
+
+fn parse_wire_round_trips(bytes: &[u8]) -> Result<Vec<(u8, String)>, String> {
+    let mut round_trips = Vec::new();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let Some(&tag) = bytes.get(offset) else {
+            return Err("missing tag".to_owned());
+        };
+        let Some(length_bytes) = bytes.get(offset + 1..offset + 5) else {
+            return Err("truncated length".to_owned());
+        };
+        let length = usize::try_from(u32::from_be_bytes([
+            length_bytes[0],
+            length_bytes[1],
+            length_bytes[2],
+            length_bytes[3],
+        ]))
+        .map_err(|error| format!("{error}"))?;
+        let end = offset + 1 + length;
+        let Some(body) = bytes.get(offset + 5..end) else {
+            return Err("truncated body".to_owned());
+        };
+        match tag {
+            b'Q' => {
+                let text = body.strip_suffix(&[0]).unwrap_or(body);
+                let sql = String::from_utf8_lossy(text).into_owned();
+                round_trips.push((tag, sql));
+            },
+            b'S' => {
+                round_trips.push((tag, String::new()));
+            },
+            _ => {},
+        }
+        offset = end;
+    }
+    Ok(round_trips)
+}
+
+#[tokio::test]
+async fn a_recycled_transaction_sends_begin_query_and_commit_with_no_ping() {
+    let (test_database, _client) = setup().await.unwrap();
+    let (user, dbname, socket) = unix_socket_path(test_database.url()).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url: database_runtime::Url =
+        format!("postgres://{user}@127.0.0.1:{port}/{dbname}").parse().unwrap();
+    let recording = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let proxy_recording = std::sync::Arc::clone(&recording);
+    let proxy_recorded = std::sync::Arc::clone(&recorded);
+    std::thread::spawn(move || -> std::io::Result<()> {
+        let (client, _) = listener.accept()?;
+        let server = std::os::unix::net::UnixStream::connect(socket)?;
+        let (mut from_server, mut to_client) = (server.try_clone()?, client.try_clone()?);
+        std::thread::spawn(move || std::io::copy(&mut from_server, &mut to_client));
+
+        let (mut from_client, mut to_server) = (client, server);
+        let mut buffer = [0; 8192];
+        loop {
+            let read = from_client.read(&mut buffer)?;
+            if read == 0 {
+                return Ok(());
+            }
+            if proxy_recording.load(std::sync::atomic::Ordering::SeqCst)
+                && let Ok(mut guard) = proxy_recorded.lock()
+            {
+                guard.extend_from_slice(&buffer[..read]);
+            }
+            to_server.write_all(&buffer[..read])?;
+        }
+    });
+
+    let (database, close) = database_runtime::Database::build_with_budgeting(
+        &url,
+        database_runtime::PoolOptions::new("test", ONE, CONNECTION_WAIT_MAX),
+        database::Budgeting::WhenScoped,
+    );
+    let warmup_pid: i32 = database
+        .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
+        .await
+        .unwrap();
+
+    recording.store(true, std::sync::atomic::Ordering::SeqCst);
+    let read_pid: i32 = database
+        .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
+        .await
+        .unwrap();
+    let read_bytes = std::mem::take(&mut *recorded.lock().unwrap());
+
+    let write_pid: i32 = database
+        .write(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
+        .await
+        .unwrap();
+    let write_bytes = std::mem::take(&mut *recorded.lock().unwrap());
+    close.close();
+
+    assert_eq!(read_pid, warmup_pid);
+    assert_eq!(write_pid, warmup_pid);
+
+    let read_trips = parse_wire_round_trips(&read_bytes).unwrap();
+    assert_eq!(
+        read_trips,
+        vec![
+            (
+                b'Q',
+                "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY NOT DEFERRABLE"
+                    .to_owned()
+            ),
+            (b'S', String::new()),
+            (b'Q', "COMMIT".to_owned()),
+        ]
+    );
+    let write_trips = parse_wire_round_trips(&write_bytes).unwrap();
+    assert_eq!(
+        write_trips,
+        vec![
+            (
+                b'Q',
+                "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE NOT DEFERRABLE"
+                    .to_owned()
+            ),
+            (b'S', String::new()),
+            (b'Q', "COMMIT".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_terminated_idle_connection_is_replaced_before_begin_on_a_single_budget() {
+    let (test_database, client) = setup().await.unwrap();
+    let (database, close) = database_runtime::Database::build(
+        test_database.database_url(),
+        database_runtime::PoolOptions::new("test", ONE, CONNECTION_WAIT_MAX),
+    );
+    let one = database::Budget::of(1);
+    let first_pid: i32 = database::within(
+        one,
+        database
+            .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await),
+    )
+    .await
+    .unwrap();
+
+    let killed =
+        client.query_one("SELECT pg_terminate_backend($1, 10000)", &[&first_pid]).await.unwrap();
+    assert!(killed.get::<_, bool>(0), "{first_pid} didn't end");
+
+    let read_bodies = std::sync::atomic::AtomicU8::new(0);
+    let read_pid: i32 = database::within(
+        one,
+        database.read(async |connection| {
+            next(&read_bodies);
+            diesel::select(pg_backend_pid()).load_one(connection).await
+        }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(read_pid, first_pid);
+    assert_eq!(read_bodies.into_inner(), 1);
+
+    let killed =
+        client.query_one("SELECT pg_terminate_backend($1, 10000)", &[&read_pid]).await.unwrap();
+    assert!(killed.get::<_, bool>(0), "{read_pid} didn't end");
+
+    let write_bodies = std::sync::atomic::AtomicU8::new(0);
+    let write_pid: i32 = database::within(
+        one,
+        database.write(async |connection| {
+            next(&write_bodies);
+            diesel::select(pg_backend_pid()).load_one(connection).await
+        }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(write_pid, read_pid);
+    assert_eq!(write_bodies.into_inner(), 1);
+    close.close();
+}
+
+#[tokio::test]
+async fn a_silently_dropped_idle_connection_is_replaced_when_begin_fails() {
+    let (test_database, _client) = setup().await.unwrap();
+    let (user, dbname, socket) = unix_socket_path(test_database.url()).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url: database_runtime::Url =
+        format!("postgres://{user}@127.0.0.1:{port}/{dbname}").parse().unwrap();
+    let drop_next_begin = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let proxy_drop = std::sync::Arc::clone(&drop_next_begin);
+    let proxy_dropped = std::sync::Arc::clone(&dropped);
+    std::thread::spawn(move || {
+        while let Ok((client, _)) = listener.accept() {
+            let Ok(server) = std::os::unix::net::UnixStream::connect(&socket) else {
+                break;
+            };
+            let (Ok(mut from_server), Ok(mut to_client)) = (server.try_clone(), client.try_clone())
+            else {
+                break;
+            };
+            std::thread::spawn(move || std::io::copy(&mut from_server, &mut to_client));
+            let proxy_drop = std::sync::Arc::clone(&proxy_drop);
+            let proxy_dropped = std::sync::Arc::clone(&proxy_dropped);
+            std::thread::spawn(move || -> std::io::Result<()> {
+                let (mut from_client, mut to_server) = (client, server);
+                let mut buffer = [0; 8192];
+                loop {
+                    let read = from_client.read(&mut buffer)?;
+                    if read == 0 {
+                        return Ok(());
+                    }
+                    if proxy_drop.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        proxy_dropped.store(true, std::sync::atomic::Ordering::SeqCst);
+                        drop(from_client.shutdown(std::net::Shutdown::Both));
+                        drop(to_server.shutdown(std::net::Shutdown::Both));
+                        return Ok(());
+                    }
+                    to_server.write_all(&buffer[..read])?;
+                }
+            });
+        }
+    });
+
+    let (database, close) = database_runtime::Database::build(
+        &url,
+        database_runtime::PoolOptions::new("test", ONE, CONNECTION_WAIT_MAX),
+    );
+    let one = database::Budget::of(1);
+    let first_pid: i32 = database::within(
+        one,
+        database
+            .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await),
+    )
+    .await
+    .unwrap();
+
+    drop_next_begin.store(true, std::sync::atomic::Ordering::SeqCst);
+    let bodies = std::sync::atomic::AtomicU8::new(0);
+    let second_pid: i32 = database::within(
+        one,
+        database.write(async |connection| {
+            next(&bodies);
+            diesel::select(pg_backend_pid()).load_one(connection).await
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    assert_ne!(second_pid, first_pid);
+    assert_eq!(bodies.into_inner(), 1);
+    close.close();
+}
+
+#[tokio::test]
+async fn an_unreachable_server_after_idle_death_fails_within_checkout_timeout() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let url: database_runtime::Url =
+        format!("postgres://postgres@127.0.0.1:{port}/garimpo").parse().unwrap();
+    let (database, close) = database_runtime::Database::build_with_budgeting(
+        &url,
+        database_runtime::PoolOptions::new("test", TWO, WAIT_SHORT),
+        database::Budgeting::WhenScoped,
+    );
+    let bound = WAIT_SHORT.checkout_max() + std::time::Duration::from_secs(1);
+
+    let began = tokio::time::Instant::now();
+    let read = database.read(async |_connection| Ok(())).await;
+    let read_took = began.elapsed();
+
+    let began = tokio::time::Instant::now();
+    let write = database.write(async |_connection| Ok(())).await;
+    let write_took = began.elapsed();
+
+    assert!(matches!(read, Err(database::Error::Pool(_))), "{read:?}");
+    assert!(matches!(write, Err(database::Error::Pool(_))), "{write:?}");
+    assert!(read_took < bound, "{read_took:?}");
+    assert!(write_took < bound, "{write_took:?}");
+    close.close();
+}
