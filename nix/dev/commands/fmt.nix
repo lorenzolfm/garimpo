@@ -12,13 +12,15 @@ in
 {
   name = "fmt";
   usage = "[--check]";
-  help = "format the rust, nix and proto, and check each line's width; --check changes nothing";
+  help = "format rust, nix, proto and frontend, and check line width; --check changes nothing";
   tools = [
     toolchain
-    pkgs.diffutils
+    pkgs.bash
     pkgs.buf
+    pkgs.diffutils
     pkgs.git
     pkgs.nixfmt
+    pkgs.nodejs_24
     lineWidth
   ];
   text = ''
@@ -26,10 +28,12 @@ in
       0:)
         check=()
         proto=(--write)
+        web_script=format
         ;;
       1:--check)
         check=(--check)
         proto=(--diff --exit-code)
+        web_script=format:check
         ;;
       *)
         echo "usage: dev fmt [--check]" >&2
@@ -61,6 +65,12 @@ in
     nixfmt "''${check[@]}" "''${nix_files[@]}"
 
     buf format "''${proto[@]}"
+
+    if [ ! -d frontend/node_modules ]; then
+      echo "dev fmt: frontend/node_modules is missing; run 'npm --prefix frontend ci'" >&2
+      exit 1
+    fi
+    npm --prefix frontend run "$web_script"
 
     declare -a tracked_files
     existing_files tracked_files \

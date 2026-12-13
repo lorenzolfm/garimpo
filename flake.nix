@@ -948,6 +948,14 @@
               ;
             testTools = common.nativeCheckInputs;
           };
+
+          preCommitHook = pkgs.writeShellApplication {
+            name = "pre-commit";
+            text = ''
+              ${pkgs.lib.getExe dev} fmt --check
+              ${pkgs.lib.getExe dev} lint
+            '';
+          };
         in
         {
           packages = {
@@ -1012,6 +1020,9 @@
             ];
 
             shellHook = ''
+              if ${pkgs.lib.getExe pkgs.git} rev-parse --git-dir >/dev/null 2>&1; then
+                ${pkgs.lib.getExe pkgs.git} config --local core.hooksPath ${preCommitHook}/bin
+              fi
               rust="$(rustc --version | cut -d' ' -f2)"
               echo "garimpo: rust $rust; run 'dev help' for the command set" >&2
             '';
