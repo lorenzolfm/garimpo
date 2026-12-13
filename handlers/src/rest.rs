@@ -348,7 +348,13 @@ mod tests {
             std::sync::Arc::new(seal::testing::cipher()),
             std::sync::Arc::new(blind_index::testing::indexes()),
         );
-        let state = crate::state::AppState { database: database.unwrap(), cipher, indexes };
+        let state = crate::state::AppState {
+            database: database.unwrap(),
+            cipher,
+            indexes,
+            run_watch: features::watch::Hub::stopped(),
+            job_logs_watch: features::watch::Hub::stopped(),
+        };
         let router = crate::rest::router(state, draining);
         let readyz =
             || axum::http::Request::get("/readyz").body(axum::body::Body::empty()).unwrap();

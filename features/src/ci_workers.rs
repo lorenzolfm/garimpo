@@ -1,0 +1,197 @@
+use base64::Engine as _;
+
+pub const LIST_LIMIT_DEFAULT: u16 = 100;
+pub const LIST_LIMIT_MAX: u16 = 500;
+pub const PAIRING_TOKEN_TTL_DEFAULT: std::time::Duration = std::time::Duration::from_mins(15);
+
+#[derive(Debug)]
+pub enum Error {
+    Database(database::Error),
+    Random(getrandom::Error),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => std::fmt::Display::fmt(error, formatter),
+            Self::Random(error) => write!(formatter, "failed to generate random token: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<database::Error> for Error {
+    fn from(error: database::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+fn generate_token()
+-> Result<(zeroize::Zeroizing<String>, database::types::ci::CiTokenDigest), Error> {
+    let mut raw = zeroize::Zeroizing::new([0_u8; database::types::ci::CI_TOKEN_BYTES]);
+    getrandom::fill(&mut *raw).map_err(Error::Random)?;
+    let encoded =
+        zeroize::Zeroizing::new(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(*raw));
+    let digest = database::types::ci::CiTokenDigest::from_token_bytes(encoded.as_bytes());
+    Ok((encoded, digest))
+}
+
+#[must_use]
+pub struct IssuedPairingToken {
+    pub id: database::types::PairingTokenId,
+    pub token: zeroize::Zeroizing<String>,
+    pub expires_at: time::OffsetDateTime,
+}
+
+pub async fn create_pairing_token(
+    pool: &database::Pool,
+    labels: &database::types::ci::Labels,
+    ttl: database::queries::ci_workers::PairingTokenTtl,
+) -> Result<IssuedPairingToken, Error> {
+    let (token, digest) = generate_token()?;
+    let labels = labels.clone();
+    let created = pool
+        .write(async move |connection| {
+            database::queries::ci_workers::create_pairing_token(connection, &digest, &labels, ttl)
+                .await
+        })
+        .await?;
+    Ok(IssuedPairingToken { id: created.id, token, expires_at: created.expires_at })
+}
+
+#[must_use]
+pub enum PairOutcome {
+    Paired {
+        worker: database::queries::ci_workers::Worker,
+        bearer_token: zeroize::Zeroizing<String>,
+    },
+    InvalidToken,
+    TokenExpired,
+    TokenAlreadyConsumed,
+    NameTaken,
+    TooManyLabels,
+}
+
+pub async fn pair_worker(
+    pool: &database::Pool,
+    pairing_token: &str,
+    name: database::types::ci::WorkerName,
+    target: database::types::ci::WorkerTarget,
+    hardware: database::queries::ci_workers::WorkerHardware,
+    capabilities: database::types::ci::WorkerCapabilities,
+    labels: database::types::ci::Labels,
+    max_concurrency: database::types::ci::MaxConcurrency,
+    accepting_work: bool,
+) -> Result<PairOutcome, Error> {
+    let (bearer_token, worker_token_digest) = generate_token()?;
+    let pairing_token_digest =
+        database::types::ci::CiTokenDigest::from_token_bytes(pairing_token.as_bytes());
+    let input = database::queries::ci_workers::PairWorkerInput {
+        pairing_token_digest,
+        worker_token_digest,
+        name,
+        target,
+        hardware,
+        capabilities,
+        labels,
+        max_concurrency,
+        accepting_work,
+    };
+    let paired = pool
+        .write(async move |connection| {
+            database::queries::ci_workers::pair_worker(connection, &input).await
+        })
+        .await?;
+    Ok(match paired {
+        database::queries::ci_workers::PairWorkerOutcome::Paired(worker) => {
+            PairOutcome::Paired { worker, bearer_token }
+        },
+        database::queries::ci_workers::PairWorkerOutcome::InvalidToken => PairOutcome::InvalidToken,
+        database::queries::ci_workers::PairWorkerOutcome::TokenExpired => PairOutcome::TokenExpired,
+        database::queries::ci_workers::PairWorkerOutcome::TokenAlreadyConsumed => {
+            PairOutcome::TokenAlreadyConsumed
+        },
+        database::queries::ci_workers::PairWorkerOutcome::NameTaken => PairOutcome::NameTaken,
+        database::queries::ci_workers::PairWorkerOutcome::TooManyLabels => {
+            PairOutcome::TooManyLabels
+        },
+    })
+}
+
+#[must_use]
+pub enum AuthenticateWorkerOutcome {
+    Authenticated(database::queries::ci_workers::Worker),
+    Unauthenticated,
+}
+
+pub async fn authenticate_worker(
+    pool: &database::Pool,
+    bearer_token: &str,
+) -> Result<AuthenticateWorkerOutcome, database::Error> {
+    if bearer_token.is_empty() {
+        return Ok(AuthenticateWorkerOutcome::Unauthenticated);
+    }
+    let digest = database::types::ci::CiTokenDigest::from_token_bytes(bearer_token.as_bytes());
+    let found = pool
+        .read(async move |connection| {
+            database::queries::ci_workers::authenticate_worker(connection, &digest).await
+        })
+        .await?;
+    Ok(match found {
+        Some(worker) => AuthenticateWorkerOutcome::Authenticated(worker),
+        None => AuthenticateWorkerOutcome::Unauthenticated,
+    })
+}
+
+pub async fn heartbeat(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    hardware: database::queries::ci_workers::WorkerHardware,
+    capabilities: database::types::ci::WorkerCapabilities,
+    accepting_work: bool,
+) -> Result<database::queries::ci_workers::HeartbeatOutcome, database::Error> {
+    pool.write(async move |connection| {
+        database::queries::ci_workers::heartbeat(
+            connection,
+            worker_id,
+            hardware,
+            capabilities,
+            accepting_work,
+        )
+        .await
+    })
+    .await
+}
+
+pub async fn list_workers(
+    pool: &database::Pool,
+    limit: std::num::NonZeroU16,
+) -> Result<Vec<database::queries::ci_workers::Worker>, database::Error> {
+    pool.read(async move |connection| {
+        database::queries::ci_workers::list_workers(connection, limit).await
+    })
+    .await
+}
+
+pub async fn update_worker(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    patch: &database::queries::ci_workers::WorkerUpdate,
+) -> Result<database::queries::ci_workers::UpdateWorkerOutcome, database::Error> {
+    let patch = patch.clone();
+    pool.write(async move |connection| {
+        database::queries::ci_workers::update_worker(connection, worker_id, &patch).await
+    })
+    .await
+}
+
+pub async fn revoke_worker(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+) -> Result<database::queries::ci_workers::RevokeWorkerOutcome, database::Error> {
+    pool.write(async move |connection| {
+        database::queries::ci_workers::revoke_worker(connection, worker_id).await
+    })
+    .await
+}

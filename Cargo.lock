@@ -975,10 +975,15 @@ version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "base64",
+ "prost",
+ "prost-types",
  "serde",
  "serde_json",
  "tokio",
  "toml",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
  "zeroize",
 ]
 

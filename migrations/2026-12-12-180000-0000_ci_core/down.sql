@@ -1,0 +1,42 @@
+DROP TABLE job_log_chunks;
+DROP TABLE jobs;
+DROP TABLE runs;
+DROP TABLE project_secrets;
+DROP TABLE projects;
+DROP TABLE workers;
+DROP TABLE pairing_tokens;
+
+DROP FUNCTION jobs_notify_log_watch();
+DROP FUNCTION job_log_chunks_notify();
+DROP FUNCTION job_log_chunks_sequence();
+DROP FUNCTION job_log_chunks_append_only();
+DROP FUNCTION jobs_state_transition();
+DROP FUNCTION runs_state_transition();
+DROP FUNCTION workers_revoked_is_terminal();
+DROP FUNCTION ci_job_names_valid(TEXT[]);
+DROP FUNCTION ci_github_logins_valid(TEXT[]);
+DROP FUNCTION ci_labels_valid(TEXT[]);
+
+DROP DOMAIN ci_config_toml;
+DROP DOMAIN ci_summary_markdown;
+DROP DOMAIN job_log_chunk_data;
+DROP DOMAIN job_name;
+DROP DOMAIN branch_pattern;
+DROP DOMAIN secret_name;
+DROP DOMAIN git_ref_name;
+DROP DOMAIN github_repo_name;
+DROP DOMAIN github_actor;
+DROP DOMAIN github_login;
+DROP DOMAIN ci_worker_name;
+DROP DOMAIN ci_slug;
+
+DROP TYPE job_log_stream;
+DROP TYPE job_state;
+DROP TYPE job_kind;
+DROP TYPE run_cancel_reason;
+DROP TYPE run_state;
+DROP TYPE run_trigger_event;
+DROP TYPE project_visibility;
+DROP TYPE worker_arch;
+DROP TYPE worker_os;
+DROP TYPE worker_status;

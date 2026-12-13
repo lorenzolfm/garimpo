@@ -1,0 +1,334 @@
+use crate::Run as _;
+use diesel::expression::SelectableHelper as _;
+use diesel::expression_methods::BoolExpressionMethods as _;
+use diesel::expression_methods::ExpressionMethods as _;
+use diesel::query_dsl::QueryDsl as _;
+
+pub const SECRETS_PER_PROJECT_MAX: u16 = 128;
+
+#[must_use]
+pub fn sealed_secret_open_error(message: String) -> crate::Error {
+    crate::Error::Query(diesel::result::Error::DeserializationError(message.into()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Project {
+    pub id: crate::types::ProjectId,
+    pub slug: crate::types::ci::CiSlug,
+    pub github_owner: crate::types::ci::GithubLogin,
+    pub github_repo: crate::types::ci::GithubRepoName,
+    pub github_repo_id: crate::types::PositiveBigint,
+    pub installation_id: crate::types::PositiveBigint,
+    pub visibility: crate::types::ci::ProjectVisibility,
+    pub trust_policy: crate::types::ci::TrustPolicy,
+    pub default_labels: crate::types::ci::Labels,
+    pub config_override_toml: Option<crate::types::ci::ConfigToml>,
+    pub enabled: bool,
+    pub created_at: time::OffsetDateTime,
+    pub updated_at: time::OffsetDateTime,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+struct ProjectRow {
+    id: crate::types::ProjectId,
+    slug: crate::types::ci::CiSlug,
+    github_owner: crate::types::ci::GithubLogin,
+    github_repo: crate::types::ci::GithubRepoName,
+    github_repo_id: crate::types::PositiveBigint,
+    installation_id: crate::types::PositiveBigint,
+    visibility: crate::types::ci::ProjectVisibility,
+    trusted_authors_only: bool,
+    trusted_authors: Vec<Option<String>>,
+    allow_forks: bool,
+    default_labels: crate::types::ci::Labels,
+    config_override_toml: Option<crate::types::ci::ConfigToml>,
+    enabled: bool,
+    created_at: time::OffsetDateTime,
+    updated_at: time::OffsetDateTime,
+}
+
+impl Project {
+    fn from_row(row: ProjectRow) -> Result<Self, crate::Error> {
+        let ProjectRow {
+            id,
+            slug,
+            github_owner,
+            github_repo,
+            github_repo_id,
+            installation_id,
+            visibility,
+            trusted_authors_only,
+            trusted_authors,
+            allow_forks,
+            default_labels,
+            config_override_toml,
+            enabled,
+            created_at,
+            updated_at,
+        } = row;
+        let trust_policy = crate::types::ci::TrustPolicy::from_stored(
+            trusted_authors_only,
+            trusted_authors,
+            allow_forks,
+        )
+        .map_err(|error| {
+            crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!("project {}: {error}", *id).into(),
+            ))
+        })?;
+        Ok(Self {
+            id,
+            slug,
+            github_owner,
+            github_repo,
+            github_repo_id,
+            installation_id,
+            visibility,
+            trust_policy,
+            default_labels,
+            config_override_toml,
+            enabled,
+            created_at,
+            updated_at,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpsertProjectInput {
+    pub slug: crate::types::ci::CiSlug,
+    pub github_owner: crate::types::ci::GithubLogin,
+    pub github_repo: crate::types::ci::GithubRepoName,
+    pub github_repo_id: crate::types::PositiveBigint,
+    pub installation_id: crate::types::PositiveBigint,
+    pub visibility: crate::types::ci::ProjectVisibility,
+    pub trust_policy: crate::types::ci::TrustPolicy,
+    pub default_labels: crate::types::ci::Labels,
+    pub config_override_toml: Option<crate::types::ci::ConfigToml>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum UpsertProjectOutcome {
+    Upserted(Box<Project>),
+    RepoConflict,
+}
+
+pub async fn upsert_project(
+    connection: &mut crate::WriteConnection<'_>,
+    input: &UpsertProjectInput,
+) -> Result<UpsertProjectOutcome, crate::Error> {
+    let conflicting: Option<crate::types::ProjectId> = crate::schema::projects::table
+        .filter(crate::schema::projects::slug.ne(&input.slug))
+        .filter(
+            crate::schema::projects::github_repo_id.eq(input.github_repo_id).or(
+                crate::schema::projects::github_owner
+                    .eq(&input.github_owner)
+                    .and(crate::schema::projects::github_repo.eq(&input.github_repo)),
+            ),
+        )
+        .select(crate::schema::projects::id)
+        .load_at_most_one(connection)
+        .await?;
+    if conflicting.is_some() {
+        return Ok(UpsertProjectOutcome::RepoConflict);
+    }
+    let now = connection.now();
+    let trusted_authors_only = input.trust_policy.trusted_authors_only();
+    let trusted_authors = input.trust_policy.stored_authors();
+    let allow_forks = input.trust_policy.allow_forks();
+    let row: ProjectRow = diesel::insert_into(crate::schema::projects::table)
+        .values((
+            crate::schema::projects::slug.eq(&input.slug),
+            crate::schema::projects::github_owner.eq(&input.github_owner),
+            crate::schema::projects::github_repo.eq(&input.github_repo),
+            crate::schema::projects::github_repo_id.eq(input.github_repo_id),
+            crate::schema::projects::installation_id.eq(input.installation_id),
+            crate::schema::projects::visibility.eq(input.visibility),
+            crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
+            crate::schema::projects::trusted_authors.eq(&trusted_authors),
+            crate::schema::projects::allow_forks.eq(allow_forks),
+            crate::schema::projects::default_labels.eq(&input.default_labels),
+            crate::schema::projects::config_override_toml.eq(input.config_override_toml.as_ref()),
+            crate::schema::projects::enabled.eq(input.enabled),
+            crate::schema::projects::created_at.eq(now),
+            crate::schema::projects::updated_at.eq(now),
+        ))
+        .on_conflict(crate::schema::projects::slug)
+        .do_update()
+        .set((
+            crate::schema::projects::github_owner.eq(&input.github_owner),
+            crate::schema::projects::github_repo.eq(&input.github_repo),
+            crate::schema::projects::github_repo_id.eq(input.github_repo_id),
+            crate::schema::projects::installation_id.eq(input.installation_id),
+            crate::schema::projects::visibility.eq(input.visibility),
+            crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
+            crate::schema::projects::trusted_authors.eq(&trusted_authors),
+            crate::schema::projects::allow_forks.eq(allow_forks),
+            crate::schema::projects::default_labels.eq(&input.default_labels),
+            crate::schema::projects::config_override_toml.eq(input.config_override_toml.as_ref()),
+            crate::schema::projects::enabled.eq(input.enabled),
+            crate::schema::projects::updated_at.eq(now),
+        ))
+        .returning(ProjectRow::as_select())
+        .get_one(connection)
+        .await?;
+    Ok(UpsertProjectOutcome::Upserted(Box::new(Project::from_row(row)?)))
+}
+
+pub async fn list_projects(
+    connection: &mut crate::ReadConnection<'_>,
+    limit: std::num::NonZeroU16,
+) -> Result<Vec<Project>, crate::Error> {
+    let rows: Vec<ProjectRow> = crate::schema::projects::table
+        .select(ProjectRow::as_select())
+        .order(crate::schema::projects::id.asc())
+        .load_up_to(connection, limit)
+        .await?;
+    rows.into_iter().map(Project::from_row).collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectSecretMeta {
+    pub id: crate::types::ProjectSecretId,
+    pub project_id: crate::types::ProjectId,
+    pub name: crate::types::ci::SecretName,
+    pub branch_pattern: crate::types::ci::BranchPattern,
+    pub created_at: time::OffsetDateTime,
+    pub updated_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredProjectSecret {
+    pub meta: ProjectSecretMeta,
+    pub ciphertext: crate::types::SealedBytea<seal::Sensitive>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::project_secrets, check_for_backend(diesel::pg::Pg))]
+struct ProjectSecretRow {
+    id: crate::types::ProjectSecretId,
+    project_id: crate::types::ProjectId,
+    name: crate::types::ci::SecretName,
+    branch_pattern: crate::types::ci::BranchPattern,
+    ciphertext: crate::types::SealedBytea<seal::Sensitive>,
+    created_at: time::OffsetDateTime,
+    updated_at: time::OffsetDateTime,
+}
+
+impl From<ProjectSecretRow> for StoredProjectSecret {
+    fn from(row: ProjectSecretRow) -> Self {
+        Self {
+            meta: ProjectSecretMeta {
+                id: row.id,
+                project_id: row.project_id,
+                name: row.name,
+                branch_pattern: row.branch_pattern,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            },
+            ciphertext: row.ciphertext,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum UpsertProjectSecretOutcome {
+    Upserted(ProjectSecretMeta),
+    ProjectNotFound,
+    LimitReached,
+}
+
+pub async fn upsert_project_secret(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    name: &crate::types::ci::SecretName,
+    branch_pattern: &crate::types::ci::BranchPattern,
+    ciphertext: &crate::types::SealedBytea<seal::Sensitive>,
+) -> Result<UpsertProjectSecretOutcome, crate::Error> {
+    let exists: Option<crate::types::ProjectId> = crate::schema::projects::table
+        .filter(crate::schema::projects::id.eq(project_id))
+        .select(crate::schema::projects::id)
+        .load_at_most_one(connection)
+        .await?;
+    if exists.is_none() {
+        return Ok(UpsertProjectSecretOutcome::ProjectNotFound);
+    }
+    let existing_secret: Option<crate::types::ProjectSecretId> =
+        crate::schema::project_secrets::table
+            .filter(crate::schema::project_secrets::project_id.eq(project_id))
+            .filter(crate::schema::project_secrets::name.eq(name))
+            .filter(crate::schema::project_secrets::branch_pattern.eq(branch_pattern))
+            .select(crate::schema::project_secrets::id)
+            .load_at_most_one(connection)
+            .await?;
+    if existing_secret.is_none() {
+        let count: i64 = crate::schema::project_secrets::table
+            .filter(crate::schema::project_secrets::project_id.eq(project_id))
+            .count()
+            .load_one(connection)
+            .await?;
+        if count >= i64::from(SECRETS_PER_PROJECT_MAX) {
+            return Ok(UpsertProjectSecretOutcome::LimitReached);
+        }
+    }
+    let now = connection.now();
+    let row: ProjectSecretRow = diesel::insert_into(crate::schema::project_secrets::table)
+        .values((
+            crate::schema::project_secrets::project_id.eq(project_id),
+            crate::schema::project_secrets::name.eq(name),
+            crate::schema::project_secrets::branch_pattern.eq(branch_pattern),
+            crate::schema::project_secrets::ciphertext.eq(ciphertext),
+            crate::schema::project_secrets::created_at.eq(now),
+            crate::schema::project_secrets::updated_at.eq(now),
+        ))
+        .on_conflict((
+            crate::schema::project_secrets::project_id,
+            crate::schema::project_secrets::name,
+            crate::schema::project_secrets::branch_pattern,
+        ))
+        .do_update()
+        .set((
+            crate::schema::project_secrets::ciphertext.eq(ciphertext),
+            crate::schema::project_secrets::updated_at.eq(now),
+        ))
+        .returning(ProjectSecretRow::as_select())
+        .get_one(connection)
+        .await?;
+    Ok(UpsertProjectSecretOutcome::Upserted(StoredProjectSecret::from(row).meta))
+}
+
+pub async fn list_project_secrets_for_deploy_ref(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    deploy_ref: &crate::types::ci::DeployRef,
+    limit: std::num::NonZeroU16,
+) -> Result<Vec<StoredProjectSecret>, crate::Error> {
+    let rows: Vec<ProjectSecretRow> = crate::schema::project_secrets::table
+        .filter(crate::schema::project_secrets::project_id.eq(project_id))
+        .select(ProjectSecretRow::as_select())
+        .order(crate::schema::project_secrets::id.asc())
+        .load_up_to(connection, limit)
+        .await?;
+    let mut best_by_name: std::collections::BTreeMap<
+        crate::types::ci::SecretName,
+        StoredProjectSecret,
+    > = std::collections::BTreeMap::new();
+    for secret in rows.into_iter().map(StoredProjectSecret::from) {
+        if !secret.meta.branch_pattern.matches_deploy_ref(deploy_ref) {
+            continue;
+        }
+        let candidate_rank = (secret.meta.branch_pattern.specificity(), secret.meta.id);
+        let replace = best_by_name.get(&secret.meta.name).is_none_or(|existing| {
+            let existing_rank = (existing.meta.branch_pattern.specificity(), existing.meta.id);
+            candidate_rank > existing_rank
+        });
+        if replace {
+            best_by_name.insert(secret.meta.name.clone(), secret);
+        }
+    }
+    Ok(best_by_name.into_values().collect())
+}

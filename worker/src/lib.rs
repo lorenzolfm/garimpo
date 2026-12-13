@@ -5,6 +5,16 @@ pub mod pipeline;
 pub mod secrets;
 pub mod step;
 
+#[expect(
+    clippy::pedantic,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason,
+    reason = "it is generated from proto/garimpo/v1, so there is nothing here to change"
+)]
+pub mod proto {
+    tonic::include_proto!("garimpo.v1");
+}
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "\

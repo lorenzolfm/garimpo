@@ -21,23 +21,32 @@ const PROTO_FILES_MAX: usize = 64;
 
 struct Package {
     name: &'static str,
-    file: &'static str,
+    files: &'static [&'static str],
     proto: &'static str,
     module: &'static str,
     debug: bool,
 }
 
+const GARIMPO_V1_FILES: &[&str] = &[
+    "../proto/garimpo/v1/garimpo.proto",
+    "../proto/garimpo/v1/control.proto",
+    "../proto/garimpo/v1/types.proto",
+    "../proto/garimpo/v1/worker.proto",
+];
+
+const ADMIN_V1_FILES: &[&str] = &["../proto/garimpo/admin/v1/admin.proto"];
+
 const PACKAGES: [Package; 2] = [
     Package {
         name: "garimpo.v1",
-        file: "../proto/garimpo/v1/garimpo.proto",
+        files: GARIMPO_V1_FILES,
         proto: "crate::proto",
         module: "public",
         debug: true,
     },
     Package {
         name: ADMIN_PACKAGE,
-        file: "../proto/garimpo/admin/v1/admin.proto",
+        files: ADMIN_V1_FILES,
         proto: "crate::proto::admin",
         module: "admin",
         debug: false,
@@ -68,7 +77,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     found.sort();
-    let mut listed: Vec<String> = PACKAGES.iter().map(|package| package.file.to_owned()).collect();
+    let mut listed: Vec<String> = PACKAGES
+        .iter()
+        .flat_map(|package| package.files.iter().copied())
+        .map(str::to_owned)
+        .collect();
     listed.sort();
     if found != listed {
         let unlisted: Vec<&str> =
@@ -89,7 +102,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let configured = if package.debug { configured } else { configured.skip_debug(["."]) };
         configured
             .file_descriptor_set_path(&descriptors_path)
-            .compile_protos(&[package.file], &[PROTO_ROOT])?;
+            .compile_protos(package.files, &[PROTO_ROOT])?;
 
         let descriptors = std::fs::read(&descriptors_path)?;
         whole_package(&mut whole, package, &descriptors)?;
@@ -294,11 +307,14 @@ const HELPERS: &str = "crate::grpc::whole";
 
 const MESSAGE_DEPTH_MAX: usize = 32;
 
-const MESSAGES_COUNT_MAX: usize = 32;
+const MESSAGES_COUNT_MAX: usize = 128;
 
 const EMPTY: &str = ".google.protobuf.Empty";
 
-const WELL_KNOWN: [(&str, &str); 1] = [(".google.protobuf.Timestamp", "prost_types::Timestamp")];
+const WELL_KNOWN: [(&str, &str); 2] = [
+    (".google.protobuf.Duration", "prost_types::Duration"),
+    (".google.protobuf.Timestamp", "prost_types::Timestamp"),
+];
 
 type Messages = std::collections::BTreeMap<String, prost_types::DescriptorProto>;
 
@@ -361,10 +377,6 @@ fn whole_package(
     for service in &services {
         served(&paths, service)?;
         for method in &service.method {
-            let named = format!("{}.{}/{}", package.name, service.name(), method.name());
-            if method.client_streaming() {
-                return Err(format!("{named}: a request is one message, not a stream").into());
-            }
             let mut path: Vec<Entered<'_>> = Vec::with_capacity(MESSAGE_DEPTH_MAX);
             enter(&messages, &paths, method.input_type(), &mut path, &reached)?;
             while let Some(on) = path.last_mut() {
@@ -701,6 +713,7 @@ struct Method<'service> {
     function: String,
     request: &'service str,
     response: String,
+    client_streamed: bool,
     streamed: bool,
 }
 
@@ -722,6 +735,7 @@ fn served<'service>(
             function: method.name().to_snake_case(),
             request,
             response: format!("{}::{response}", paths.proto),
+            client_streamed: method.client_streaming(),
             streamed: method.server_streaming(),
         });
     }
@@ -740,6 +754,7 @@ fn service_trait(
     service: &prost_types::ServiceDescriptorProto,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let whole = &paths.whole;
+    let proto = paths.proto;
     writeln!(out, "#[tonic::async_trait]")?;
     writeln!(out, "pub(crate) trait {}: Send + Sync + 'static {{", service.name())?;
     for rpc in served(paths, service)? {
@@ -750,7 +765,11 @@ fn service_trait(
             let stream = format!("tonic::codegen::tokio_stream::Stream<Item = {item}>");
             writeln!(out, "    type {}Stream: {stream} + Send + 'static;", rpc.name)?;
         }
-        let request = format!("tonic::Request<{whole}::{}>", rpc.request);
+        let request = if rpc.client_streamed {
+            format!("tonic::Request<{HELPERS}::WholeStream<{proto}::{}>>", rpc.request)
+        } else {
+            format!("tonic::Request<{whole}::{}>", rpc.request)
+        };
         writeln!(
             out,
             "    async fn {}(&self, request: {request}) -> {};",
@@ -778,7 +797,11 @@ fn service_adapter(
             let stream = format!("{}Stream", rpc.name);
             writeln!(out, "    type {stream} = <T as {whole}::{name}>::{stream};")?;
         }
-        let request = format!("tonic::Request<{proto}::{}>", rpc.request);
+        let request = if rpc.client_streamed {
+            format!("tonic::Request<tonic::Streaming<{proto}::{}>>", rpc.request)
+        } else {
+            format!("tonic::Request<{proto}::{}>", rpc.request)
+        };
         writeln!(
             out,
             "    async fn {}(&self, request: {request}) -> {} {{",
@@ -786,7 +809,11 @@ fn service_adapter(
             answered(&rpc)
         )?;
         writeln!(out, "        let Self(service) = self;")?;
-        let made = format!("{HELPERS}::request(request)?");
+        let made = if rpc.client_streamed {
+            format!("{HELPERS}::stream_request(request)")
+        } else {
+            format!("{HELPERS}::request(request)?")
+        };
         let transactions = format!("{}_TRANSACTIONS", rpc.function.to_uppercase());
         let budget = format!("<T as {whole}::{name}>::{transactions}");
         let call = format!("{whole}::{name}::{}(service, {made})", rpc.function);
