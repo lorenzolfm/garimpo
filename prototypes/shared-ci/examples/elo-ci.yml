@@ -28,7 +28,9 @@ jobs:
       image_smoke_output: packages.x86_64-linux.elo-image
       image_smoke_script: scripts/ci/smoke-elo.sh
     secrets:
-      ATTIC_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.ATTIC_TOKEN || '' }}
+      ATTIC_TOKEN: >-
+        ${{ github.event_name == 'push' && github.ref == 'refs/heads/main'
+        && secrets.ATTIC_TOKEN || '' }}
 
   publish:
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}

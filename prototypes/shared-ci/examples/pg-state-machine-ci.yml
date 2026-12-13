@@ -24,4 +24,6 @@ jobs:
       attic_cache: ${{ vars.ATTIC_CACHE }}
       run_dev_deny: true
     secrets:
-      ATTIC_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.ATTIC_TOKEN || '' }}
+      ATTIC_TOKEN: >-
+        ${{ github.event_name == 'push' && github.ref == 'refs/heads/main'
+        && secrets.ATTIC_TOKEN || '' }}
