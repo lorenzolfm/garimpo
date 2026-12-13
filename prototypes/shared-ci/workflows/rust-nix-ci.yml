@@ -419,7 +419,7 @@ jobs:
           set -euo pipefail
           against="HEAD^1"
           if [[ "$EVENT_NAME" == "push" ]]; then
-            if [[ "$BEFORE" =~ ^0+$ ]]; then
+            if [[ "$BEFORE" =~ ^(0{40}|0{64})$ ]]; then
               echo "::notice::this push created $REF, so dev lint compares with HEAD^1"
             elif [[ "$BEFORE" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
               against="$BEFORE"
@@ -438,6 +438,10 @@ jobs:
           fi
           if ! commit="$(git rev-parse --verify --quiet "$against^{commit}")"; then
             echo "dev lint base $against is not in the checkout" >&2
+            exit 1
+          fi
+          if [[ "$commit" == "$(git rev-parse --verify "HEAD^{commit}")" ]]; then
+            echo "dev lint base $against is HEAD, so it would compare nothing" >&2
             exit 1
           fi
           echo "against=$commit" >> "$GITHUB_OUTPUT"
