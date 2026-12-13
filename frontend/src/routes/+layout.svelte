@@ -1,8 +1,18 @@
 <script lang="ts">
+  import { page } from "$app/state";
+  import { formatErrorPageTitle, formatPageTitle } from "$lib/page-title";
   import "../app.css";
 
   let { children } = $props();
+
+  const resolvedTitle = $derived(
+    page.error ? formatErrorPageTitle(page.status) : formatPageTitle(page.data.pageTitle),
+  );
 </script>
+
+<svelte:head>
+  <title>{resolvedTitle}</title>
+</svelte:head>
 
 <div class="min-h-screen bg-zinc-950 text-zinc-100">
   <a
