@@ -519,6 +519,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "expire-passkey-challenges",
         "expire-totp-enrolments",
         "prune-cron-runs",
+        "reap-ci-leases",
     ];
     switcher.on(&keys).await.unwrap();
     let booted =

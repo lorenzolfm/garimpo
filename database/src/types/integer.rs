@@ -32,6 +32,10 @@ macro_rules! integer {
         #[diesel(sql_type = crate::schema::sql_types::$name)]
         pub struct $name($integer);
 
+        impl $name {
+            pub const LEAST: $integer = $least;
+        }
+
         impl std::ops::Deref for $name {
             type Target = $integer;
 
@@ -44,7 +48,7 @@ macro_rules! integer {
             type Error = $error;
 
             fn try_from(value: $integer) -> Result<Self, Self::Error> {
-                if value < $least {
+                if value < Self::LEAST {
                     return Err($error);
                 }
                 Ok(Self(value))

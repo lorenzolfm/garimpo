@@ -1,1 +1,3 @@
-migrations = []
+migrations = [
+  "2026-12-13-120000-0000_admin_user_auth_attempts_counts_toward_lockout",
+]

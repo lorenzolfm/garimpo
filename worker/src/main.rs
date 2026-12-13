@@ -10,6 +10,15 @@ fn main() -> std::process::ExitCode {
         },
     };
 
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::builder()
+                .with_default_directive(tracing::level_filters::LevelFilter::INFO.into())
+                .from_env_lossy(),
+        )
+        .init();
+
     if let Err(error) = garimpo_worker::run(&command, &mut std::io::stdout().lock()) {
         drop(writeln!(std::io::stderr().lock(), "garimpo-worker: {error}"));
         return std::process::ExitCode::FAILURE;

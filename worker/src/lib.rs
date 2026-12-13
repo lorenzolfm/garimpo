@@ -17,6 +17,12 @@ pub mod proto {
     tonic::include_proto!("garimpo.v1");
 }
 
+pub mod agent;
+mod job;
+pub mod options;
+mod process;
+mod upload;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "\
@@ -25,13 +31,28 @@ usage: garimpo-worker <command> [options]
 commands:
   info                        show detected machine capabilities and nix system
   pair [options]              pair this machine with a garimpo server (--server, --token)
-  run [options]               run the worker daemon (--config, --poll-interval, --once)
+  run [options]               pair with garimpo, then lease and run jobs until SIGTERM
+  run-fleet [options]         run the fleet worker daemon (--config, --poll-interval, --once)
   validate-config [path]      parse and validate a ci.toml file
   eval-nix <repo> [options]   stream ReportEvalJobs JSON for a flake repository
   run-local <repo> [options]  execute Nix checks and ci.toml steps locally
   run-batch [options]         execute a batch RunSpec via k8s, podman (--network=none), or local
   --version                   print garimpo-worker version
   --help                      show this help message
+
+options (run):
+  --server <url>              garimpo's gRPC endpoint, as http://garimpo:50051 (required)
+  --name <name>               the name this worker pairs under (required)
+  --state-dir <dir>           holds the credential (0600) and the job scratch dirs (required)
+  --token-file <file>         a pairing token, exchanged once for the credential
+  --github-token-file <file>  a token git sends to the --git-base-url host to clone
+  --max-concurrency <n>       jobs run at once, 1..=256 (default: 1)
+  --label <label>             a label to pair with (repeatable)
+  --command <args>            what each job runs in its checkout, split on whitespace with
+                              no shell (default: \"nix flake check -L\")
+  --git-base-url <url>        clones <url>/<owner>/<repo>.git (default: https://github.com)
+  --lease-ttl-secs <n>        each lease's life, renewed at a third of it (default: 30)
+  --job-timeout-secs <n>      a job's time before it is killed as timed out (default: 10800)
 
 options (eval-nix / run-local):
   --flake-ref <ref>           override flake reference (default: .)
@@ -108,7 +129,7 @@ pub struct RunLocalArgs {
 pub enum Command {
     Info,
     Pair(PairOptions),
-    Run(DaemonOptions),
+    RunFleet(DaemonOptions),
     ValidateConfig {
         path: std::path::PathBuf,
     },
@@ -121,6 +142,7 @@ pub enum Command {
     },
     Version,
     Help,
+    Run(Box<crate::options::RunOptions>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +155,7 @@ pub enum UsageError {
     MissingRequiredOption(&'static str),
     InvalidOptionValue { option: &'static str, value: String },
     InvalidOption(String),
+    Run(crate::options::OptionError),
 }
 
 impl std::fmt::Display for UsageError {
@@ -154,6 +177,7 @@ impl std::fmt::Display for UsageError {
                 write!(f, "invalid value {value:?} for {option}\n\n{USAGE}")
             },
             Self::InvalidOption(message) => write!(f, "{message}\n\n{USAGE}"),
+            Self::Run(error) => write!(f, "{error}\n\n{USAGE}"),
         }
     }
 }
@@ -212,7 +236,7 @@ where
     Ok(PairOptions { server, token, name, config })
 }
 
-fn parse_run<I, S>(iter: &mut I) -> Result<DaemonOptions, UsageError>
+fn parse_run_fleet<I, S>(iter: &mut I) -> Result<DaemonOptions, UsageError>
 where
     I: Iterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
@@ -265,7 +289,8 @@ impl Command {
         };
         match first {
             "pair" => parse_pair(&mut iter).map(Self::Pair),
-            "run" => parse_run(&mut iter).map(Self::Run),
+            "run-fleet" => parse_run_fleet(&mut iter).map(Self::RunFleet),
+            "run" => parse_run(iter),
             "info" => {
                 reject_extra(iter)?;
                 Ok(Self::Info)
@@ -299,6 +324,27 @@ where
         return Err(UsageError::UnexpectedArgument(extra.to_owned()));
     }
     Ok(())
+}
+
+fn parse_run<I, S>(iter: I) -> Result<Command, UsageError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut rest = Vec::new();
+    for argument in iter {
+        let Some(argument) = argument.as_ref().to_str() else {
+            return Err(UsageError::NonUtf8Argument);
+        };
+        rest.push(argument.to_owned());
+    }
+    if rest.iter().any(|arg| {
+        matches!(arg.as_str(), "--config" | "--poll-interval" | "--heartbeat-interval" | "--once")
+    }) {
+        return parse_run_fleet(&mut rest.into_iter()).map(Command::RunFleet);
+    }
+    let options = crate::options::RunOptions::parse(rest).map_err(UsageError::Run)?;
+    Ok(Command::Run(Box::new(options)))
 }
 
 fn next_utf8<I, S>(iter: &mut I, option: &'static str) -> Result<String, UsageError>
@@ -790,6 +836,7 @@ pub enum RunError {
     Pipeline(crate::pipeline::PipelineError),
     Runtime(std::io::Error),
     PipelineFailed,
+    Agent(crate::agent::Error),
 }
 
 impl std::fmt::Display for RunError {
@@ -805,6 +852,7 @@ impl std::fmt::Display for RunError {
             Self::Pipeline(error) => std::fmt::Display::fmt(error, f),
             Self::Runtime(error) => write!(f, "failed to initialize async runtime: {error}"),
             Self::PipelineFailed => f.write_str("one or more checks or steps failed"),
+            Self::Agent(error) => std::fmt::Display::fmt(error, f),
         }
     }
 }
@@ -821,6 +869,7 @@ impl std::error::Error for RunError {
             Self::Nix(error) => Some(error),
             Self::Pipeline(error) => Some(error),
             Self::PipelineFailed => None,
+            Self::Agent(error) => Some(error),
         }
     }
 }
@@ -971,9 +1020,18 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
             let runtime = tokio::runtime::Runtime::new().map_err(RunError::Write)?;
             runtime.block_on(client::pair_machine(options, out)).map_err(RunError::Worker)?;
         },
-        Command::Run(options) => {
+        Command::RunFleet(options) => {
             let runtime = tokio::runtime::Runtime::new().map_err(RunError::Write)?;
             runtime.block_on(client::run_daemon(options, out)).map_err(RunError::Worker)?;
+        },
+        Command::Run(options) => {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(RunError::Runtime)?;
+            runtime
+                .block_on(crate::agent::serve(options.as_ref().clone()))
+                .map_err(RunError::Agent)?;
         },
     }
     Ok(())
@@ -1075,7 +1133,16 @@ mod tests {
         );
         assert_eq!(
             crate::Command::parse(["run", "--once", "--poll-interval", "2"]),
-            Ok(crate::Command::Run(crate::DaemonOptions {
+            Ok(crate::Command::RunFleet(crate::DaemonOptions {
+                config: None,
+                poll_interval_secs: 2,
+                heartbeat_interval_secs: 20,
+                once: true,
+            }))
+        );
+        assert_eq!(
+            crate::Command::parse(["run-fleet", "--once", "--poll-interval", "2"]),
+            Ok(crate::Command::RunFleet(crate::DaemonOptions {
                 config: None,
                 poll_interval_secs: 2,
                 heartbeat_interval_secs: 20,
