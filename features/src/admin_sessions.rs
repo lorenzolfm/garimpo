@@ -438,8 +438,8 @@ pub(crate) async fn look_up(
     connection: &mut database::ReadConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
 ) -> Result<Lookup, database::Error> {
-    let Some(session) =
-        database::queries::admin_sessions::find_by_token(connection, digest).await?
+    let Some((session, admin)) =
+        database::queries::admin_sessions::find_active_by_token(connection, digest).await?
     else {
         return Ok(Lookup::NoSession);
     };
@@ -447,8 +447,6 @@ pub(crate) async fn look_up(
     if let Some(timeout) = session.timed_out(now) {
         return Ok(Lookup::Ends(session.id(), timeout));
     }
-    let admin =
-        database::queries::admin_users::find_active(connection, session.admin_user_id()).await?;
     Ok(Lookup::Open(OpenSession {
         id: session.id(),
         admin,
