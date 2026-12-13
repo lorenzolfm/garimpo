@@ -57,12 +57,12 @@ from_wire! {
 }
 
 macro_rules! from_wire_smallint {
-    ($($type:ty: from $least:literal),+ $(,)?) => {
+    ($($type:ty),+ $(,)?) => {
         $(
             impl FromWire<i32> for $type {
                 fn from_wire(wire: i32) -> Result<Self, String> {
                     let value = i16::try_from(wire)
-                        .map_err(|_| format!("is from {} to {}", $least, i16::MAX))?;
+                        .map_err(|_| format!("is from {} to {}", <$type>::LEAST, i16::MAX))?;
                     Self::try_from(value).map_err(|error| error.to_string())
                 }
             }
@@ -70,10 +70,7 @@ macro_rules! from_wire_smallint {
     };
 }
 
-from_wire_smallint! {
-    database::types::PositiveSmallint: from 1,
-    database::types::NonNegativeSmallint: from 0,
-}
+from_wire_smallint!(database::types::PositiveSmallint, database::types::NonNegativeSmallint);
 
 impl FromWire<String> for database::types::Uuidv7 {
     fn from_wire(wire: String) -> Result<Self, String> {
