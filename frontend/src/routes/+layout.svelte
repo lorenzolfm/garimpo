@@ -20,6 +20,17 @@
 </script>
 
 <div class="min-h-screen bg-surface text-on-surface flex flex-col">
+  <a
+    href="#main-content"
+    class="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50
+           focus:inline-flex focus:items-center focus:rounded-md focus:bg-amber-400
+           focus:px-3.5 focus:py-2 focus:font-mono focus:text-xs focus:font-semibold
+           focus:text-zinc-950 focus:shadow-lg focus:ring-2 focus:ring-zinc-950
+           focus:outline-2 focus:outline-offset-2 focus:outline-zinc-100"
+  >
+    Skip to main content
+  </a>
+
   <header class="sticky top-0 z-30 border-b border-outline-variant bg-surface">
     <div class="mx-auto flex h-14 w-full max-w-7xl items-center justify-between px-6 lg:px-8">
       <div class="flex items-center gap-3">
@@ -67,7 +78,7 @@
     </div>
   </header>
 
-  <main class="mx-auto w-full max-w-7xl flex-1 px-6 py-8 lg:px-8">
+  <main id="main-content" tabindex="-1" class="mx-auto w-full max-w-7xl flex-1 px-6 py-8 lg:px-8">
     {@render children()}
   </main>
 </div>
