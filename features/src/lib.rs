@@ -16,6 +16,7 @@ pub mod ci_workers;
 pub mod cron;
 pub mod crons;
 pub mod forwarded;
+pub mod github;
 pub mod outbox;
 pub mod ping;
 pub mod projects;

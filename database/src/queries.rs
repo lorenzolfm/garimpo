@@ -12,6 +12,7 @@ pub mod ci_runs;
 pub mod ci_workers;
 pub mod cron_runs;
 pub mod crons;
+pub mod github_webhook_deliveries;
 pub mod key_checks;
 pub mod outbox;
 pub mod projects;

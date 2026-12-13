@@ -190,8 +190,35 @@ pub async fn revoke_worker(
     pool: &database::Pool,
     worker_id: database::types::WorkerId,
 ) -> Result<database::queries::ci_workers::RevokeWorkerOutcome, database::Error> {
-    pool.write(async move |connection| {
-        database::queries::ci_workers::revoke_worker(connection, worker_id).await
+    pool.write(async move |connection| match database::queries::ci_workers::revoke_worker_detailed(
+        connection, worker_id,
+    )
+    .await?
+    {
+        database::queries::ci_workers::RevokeWorkerDetailedOutcome::Revoked {
+            worker,
+            terminated_jobs,
+        } => {
+            for job in &terminated_jobs {
+                if crate::github::is_github_triggered(job.trigger_event)
+                    || job.github_check_run_id.is_some()
+                {
+                    crate::github::enqueue_check_run_report(
+                        connection,
+                        job.job_id,
+                        crate::github::CheckRunStage::Completed,
+                    )
+                    .await?;
+                }
+            }
+            Ok(database::queries::ci_workers::RevokeWorkerOutcome::Revoked(worker))
+        },
+        database::queries::ci_workers::RevokeWorkerDetailedOutcome::AlreadyRevoked => {
+            Ok(database::queries::ci_workers::RevokeWorkerOutcome::AlreadyRevoked)
+        },
+        database::queries::ci_workers::RevokeWorkerDetailedOutcome::NotFound => {
+            Ok(database::queries::ci_workers::RevokeWorkerOutcome::NotFound)
+        },
     })
     .await
 }

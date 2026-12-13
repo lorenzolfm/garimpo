@@ -1,0 +1,1089 @@
+pub const CHECK_RUN_OUTPUT_BYTES_MAX: usize = 65_535;
+pub const CHECK_RUN_LOG_TAIL_READ_BYTES: usize = 131_072;
+pub const DEFAULT_JOB_NAME: &str = "nix-flake-check";
+pub const DEFAULT_CHECK_RUN_NAME: &str = "garimpo / nix flake check";
+pub const WEBHOOK_PAYLOAD_BYTES_MAX: usize = project_config::WEBHOOK_PAYLOAD_BYTES_MAX;
+pub const WEBHOOK_SECRET_BYTES_MAX: usize = 4_096;
+pub const TRUSTED_SENDERS_MAX: usize = 64;
+
+const TRUNCATION_NOTICE: &str = "… (showing tail of output)\n\n";
+const NEWLINE_SNAP_WINDOW_BYTES: usize = 256;
+
+const _: () = assert!(CHECK_RUN_OUTPUT_BYTES_MAX == 65_535);
+const _: () = assert!(CHECK_RUN_LOG_TAIL_READ_BYTES >= CHECK_RUN_OUTPUT_BYTES_MAX);
+const _: () = assert!(TRUNCATION_NOTICE.len() < CHECK_RUN_OUTPUT_BYTES_MAX);
+const _: () = assert!(WEBHOOK_SECRET_BYTES_MAX > 0);
+const _: () = assert!(TRUSTED_SENDERS_MAX <= database::types::ci::TRUSTED_AUTHORS_COUNT_MAX);
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct WebhookSecret(zeroize::Zeroizing<Vec<u8>>);
+
+impl zeroize::ZeroizeOnDrop for WebhookSecret {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebhookSecretError {
+    Empty,
+    TooLong { bytes: usize, max: usize },
+}
+
+impl std::fmt::Display for WebhookSecretError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => formatter.write_str("webhook secret must not be empty"),
+            Self::TooLong { bytes, max } => {
+                write!(formatter, "webhook secret is {bytes} bytes, exceeding maximum {max}")
+            },
+        }
+    }
+}
+
+impl std::error::Error for WebhookSecretError {}
+
+impl WebhookSecret {
+    pub fn try_new(bytes: Vec<u8>) -> Result<Self, WebhookSecretError> {
+        let wrapped = zeroize::Zeroizing::new(bytes);
+        if wrapped.is_empty() {
+            return Err(WebhookSecretError::Empty);
+        }
+        if wrapped.len() > WEBHOOK_SECRET_BYTES_MAX {
+            return Err(WebhookSecretError::TooLong {
+                bytes: wrapped.len(),
+                max: WEBHOOK_SECRET_BYTES_MAX,
+            });
+        }
+        Ok(Self(wrapped))
+    }
+
+    #[must_use]
+    pub fn expose(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl std::str::FromStr for WebhookSecret {
+    type Err = WebhookSecretError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::try_new(raw.as_bytes().to_vec())
+    }
+}
+
+impl std::fmt::Debug for WebhookSecret {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("WebhookSecret([REDACTED])")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedSenders(Vec<database::types::ci::GithubLogin>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustedSendersError {
+    Empty,
+    TooMany { count: usize, max: usize },
+    InvalidLogin(String),
+}
+
+impl std::fmt::Display for TrustedSendersError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => {
+                formatter.write_str("trusted senders must name at least one GitHub login")
+            },
+            Self::TooMany { count, max } => {
+                write!(formatter, "{count} trusted senders exceeds maximum {max}")
+            },
+            Self::InvalidLogin(message) => write!(formatter, "invalid GitHub login: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for TrustedSendersError {}
+
+impl TrustedSenders {
+    #[must_use]
+    pub fn default_owner() -> Self {
+        let owner = database::types::ci::GithubLogin::parse("lorenzolfm".to_owned())
+            .unwrap_or_else(|_| unreachable!("lorenzolfm is a valid GitHub login"));
+        Self(vec![owner])
+    }
+
+    pub fn try_new(
+        logins: Vec<database::types::ci::GithubLogin>,
+    ) -> Result<Self, TrustedSendersError> {
+        if logins.is_empty() {
+            return Err(TrustedSendersError::Empty);
+        }
+        if logins.len() > TRUSTED_SENDERS_MAX {
+            return Err(TrustedSendersError::TooMany {
+                count: logins.len(),
+                max: TRUSTED_SENDERS_MAX,
+            });
+        }
+        Ok(Self(logins))
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[database::types::ci::GithubLogin] {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn contains_login(&self, candidate: &str) -> bool {
+        self.0.iter().any(|allowed| allowed.as_str().eq_ignore_ascii_case(candidate))
+    }
+}
+
+impl std::str::FromStr for TrustedSenders {
+    type Err = TrustedSendersError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let mut logins = Vec::new();
+        for (index, part) in raw.split(',').enumerate() {
+            if index >= TRUSTED_SENDERS_MAX {
+                return Err(TrustedSendersError::TooMany {
+                    count: index + 1,
+                    max: TRUSTED_SENDERS_MAX,
+                });
+            }
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                return Err(TrustedSendersError::Empty);
+            }
+            let login = database::types::ci::GithubLogin::parse(trimmed.to_owned())
+                .map_err(|error| TrustedSendersError::InvalidLogin(error.to_string()))?;
+            if !logins.iter().any(|existing: &database::types::ci::GithubLogin| {
+                existing.as_str().eq_ignore_ascii_case(login.as_str())
+            }) {
+                logins.push(login);
+            }
+        }
+        Self::try_new(logins)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneTokenError(String);
+
+impl CloneTokenError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl std::fmt::Display for CloneTokenError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CloneTokenError {}
+
+pub trait CloneTokenMinter: Send + Sync + 'static {
+    fn mint_clone_token<'a>(
+        &'a self,
+        installation_id: database::types::PositiveBigint,
+        repository: &'a database::types::ci::GithubRepoName,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<zeroize::Zeroizing<String>, CloneTokenError>> + Send + 'a>,
+    >;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckRunStage {
+    Queued,
+    InProgress,
+    Completed,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReportCheckRunWire {
+    job_id: i64,
+    stage: CheckRunStage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReportCheckRun {
+    job_id: database::types::JobId,
+    stage: CheckRunStage,
+}
+
+impl ReportCheckRun {
+    #[must_use]
+    pub const fn new(job_id: database::types::JobId, stage: CheckRunStage) -> Self {
+        Self { job_id, stage }
+    }
+
+    #[must_use]
+    pub const fn queued(job_id: database::types::JobId) -> Self {
+        Self { job_id, stage: CheckRunStage::Queued }
+    }
+
+    #[must_use]
+    pub const fn in_progress(job_id: database::types::JobId) -> Self {
+        Self { job_id, stage: CheckRunStage::InProgress }
+    }
+
+    #[must_use]
+    pub const fn completed(job_id: database::types::JobId) -> Self {
+        Self { job_id, stage: CheckRunStage::Completed }
+    }
+
+    #[must_use]
+    pub const fn job_id(&self) -> database::types::JobId {
+        self.job_id
+    }
+
+    #[must_use]
+    pub const fn stage(&self) -> CheckRunStage {
+        self.stage
+    }
+}
+
+impl serde::Serialize for ReportCheckRun {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = ReportCheckRunWire { job_id: *self.job_id, stage: self.stage };
+        serde::Serialize::serialize(&wire, serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ReportCheckRun {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = <ReportCheckRunWire as serde::Deserialize>::deserialize(deserializer)?;
+        let job_id = database::types::JobId::try_from(wire.job_id).map_err(|error| {
+            <D::Error as serde::de::Error>::custom(format!(
+                "invalid job_id {}: {error}",
+                wire.job_id
+            ))
+        })?;
+        Ok(Self { job_id, stage: wire.stage })
+    }
+}
+
+impl crate::outbox::Message for ReportCheckRun {
+    const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("github-check-run");
+    const KIND: crate::outbox::Kind = crate::outbox::Kind::Lasting;
+    const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::Serial;
+}
+
+#[must_use]
+pub const fn is_github_triggered(event: database::types::ci::RunTriggerEvent) -> bool {
+    matches!(
+        event,
+        database::types::ci::RunTriggerEvent::Push
+            | database::types::ci::RunTriggerEvent::PullRequest
+    )
+}
+
+pub(crate) async fn enqueue_check_run_report(
+    connection: &mut database::WriteConnection<'_>,
+    job_id: database::types::JobId,
+    stage: CheckRunStage,
+) -> Result<(), database::Error> {
+    let message = ReportCheckRun::new(job_id, stage);
+    let outgoing = crate::outbox::Outgoing::new(&message)
+        .unwrap_or_else(|error| unreachable!("ReportCheckRun is a tiny JSON payload: {error}"));
+    let message_id = crate::outbox::send(connection, &outgoing).await?;
+    tracing::debug!(job_id = *job_id, ?stage, outbox_id = *message_id, "enqueued check run report");
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckRunConclusion {
+    Success,
+    Failure,
+    Cancelled,
+    TimedOut,
+}
+
+impl CheckRunConclusion {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failure => "failure",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
+#[must_use]
+pub const fn conclusion_for(
+    lifecycle: &database::queries::ci_runs::JobLifecycle,
+) -> Option<CheckRunConclusion> {
+    match lifecycle {
+        database::queries::ci_runs::JobLifecycle::Queued { .. }
+        | database::queries::ci_runs::JobLifecycle::Leased { .. }
+        | database::queries::ci_runs::JobLifecycle::Running { .. } => None,
+        database::queries::ci_runs::JobLifecycle::Succeeded { .. } => {
+            Some(CheckRunConclusion::Success)
+        },
+        database::queries::ci_runs::JobLifecycle::Failed { .. }
+        | database::queries::ci_runs::JobLifecycle::WorkerLost { .. } => {
+            Some(CheckRunConclusion::Failure)
+        },
+        database::queries::ci_runs::JobLifecycle::Cancelled { .. } => {
+            Some(CheckRunConclusion::Cancelled)
+        },
+        database::queries::ci_runs::JobLifecycle::TimedOut { .. } => {
+            Some(CheckRunConclusion::TimedOut)
+        },
+    }
+}
+
+#[must_use]
+pub fn check_run_name(job_name: &database::types::ci::JobName) -> String {
+    match job_name.as_str() {
+        DEFAULT_JOB_NAME | "flake-check" => DEFAULT_CHECK_RUN_NAME.to_owned(),
+        other => format!("garimpo / {other}"),
+    }
+}
+
+#[must_use]
+pub fn details_url(base_url: &str, run_id: database::types::RunId) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    format!("{trimmed}/runs/{}", *run_id)
+}
+
+#[must_use]
+pub fn check_run_output_header(
+    context: &database::queries::ci_runs::JobCheckContext,
+) -> (String, String) {
+    let name = check_run_name(&context.job.name);
+    let (title, fallback_summary) = match &context.job.lifecycle {
+        database::queries::ci_runs::JobLifecycle::Queued { .. } => (
+            format!("{name}: queued"),
+            format!("Run #{} queued for `{}`.", *context.run.id, context.run.ref_name.as_str()),
+        ),
+        database::queries::ci_runs::JobLifecycle::Leased { .. }
+        | database::queries::ci_runs::JobLifecycle::Running { .. } => (
+            format!("{name}: in progress"),
+            format!("Run #{} running on `{}`.", *context.run.id, context.run.ref_name.as_str()),
+        ),
+        database::queries::ci_runs::JobLifecycle::Succeeded { summary_markdown, .. } => (
+            format!("{name}: passed"),
+            summary_markdown.as_ref().map_or_else(
+                || {
+                    format!(
+                        "Run #{} succeeded on `{}`.",
+                        *context.run.id,
+                        context.run.ref_name.as_str()
+                    )
+                },
+                |summary| summary.as_str().to_owned(),
+            ),
+        ),
+        database::queries::ci_runs::JobLifecycle::Failed {
+            exit_code, summary_markdown, ..
+        } => {
+            let title = match exit_code {
+                Some(code) => format!("{name}: failed (exit code {})", code.get()),
+                None => format!("{name}: failed"),
+            };
+            let summary = summary_markdown.as_ref().map_or_else(
+                || {
+                    format!(
+                        "Run #{} failed on `{}`.",
+                        *context.run.id,
+                        context.run.ref_name.as_str()
+                    )
+                },
+                |summary| summary.as_str().to_owned(),
+            );
+            (title, summary)
+        },
+        database::queries::ci_runs::JobLifecycle::Cancelled { summary_markdown, .. } => (
+            format!("{name}: cancelled"),
+            summary_markdown.as_ref().map_or_else(
+                || {
+                    format!(
+                        "Run #{} was cancelled on `{}`.",
+                        *context.run.id,
+                        context.run.ref_name.as_str()
+                    )
+                },
+                |summary| summary.as_str().to_owned(),
+            ),
+        ),
+        database::queries::ci_runs::JobLifecycle::TimedOut { summary_markdown, .. } => (
+            format!("{name}: timed out"),
+            summary_markdown.as_ref().map_or_else(
+                || {
+                    format!(
+                        "Run #{} timed out on `{}`.",
+                        *context.run.id,
+                        context.run.ref_name.as_str()
+                    )
+                },
+                |summary| summary.as_str().to_owned(),
+            ),
+        ),
+        database::queries::ci_runs::JobLifecycle::WorkerLost { summary_markdown, .. } => (
+            format!("{name}: worker lost"),
+            summary_markdown.as_ref().map_or_else(
+                || {
+                    format!(
+                        "Run #{} lost its worker lease on `{}`.",
+                        *context.run.id,
+                        context.run.ref_name.as_str()
+                    )
+                },
+                |summary| summary.as_str().to_owned(),
+            ),
+        ),
+    };
+    let clean_summary = strip_ansi(&fallback_summary);
+    let bounded_summary = truncate_prefix_utf8(&clean_summary, CHECK_RUN_OUTPUT_BYTES_MAX);
+    assert!(bounded_summary.len() <= CHECK_RUN_OUTPUT_BYTES_MAX);
+    (title, bounded_summary)
+}
+
+#[must_use]
+pub fn strip_ansi(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == 0x1b {
+            index += 1;
+            if index >= bytes.len() {
+                break;
+            }
+            match bytes[index] {
+                b'[' => {
+                    index += 1;
+                    while index < bytes.len() {
+                        let csi = bytes[index];
+                        index += 1;
+                        if (0x40..=0x7e).contains(&csi) {
+                            break;
+                        }
+                    }
+                },
+                b']' => {
+                    index += 1;
+                    while index < bytes.len() {
+                        if bytes[index] == 0x07 {
+                            index += 1;
+                            break;
+                        }
+                        if bytes[index] == b'\n' {
+                            break;
+                        }
+                        if bytes[index] == 0x1b
+                            && index + 1 < bytes.len()
+                            && bytes[index + 1] == b'\\'
+                        {
+                            index += 2;
+                            break;
+                        }
+                        index += 1;
+                    }
+                },
+                _ => {
+                    index += 1;
+                },
+            }
+        } else if byte == b'\r' {
+            if index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
+                index += 1;
+            } else {
+                out.push(b'\n');
+                index += 1;
+            }
+        } else if byte == b'\n' || byte == b'\t' || (byte >= 0x20 && byte != 0x7f) {
+            out.push(byte);
+            index += 1;
+        } else {
+            index += 1;
+        }
+    }
+
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[must_use]
+pub fn format_log_tail_markdown(
+    raw_bytes: &[u8],
+    truncated_before_read: bool,
+    max_bytes: usize,
+) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let decoded = String::from_utf8_lossy(raw_bytes);
+    let cleaned = strip_ansi(&decoded);
+    let trimmed = cleaned.trim_end_matches('\n');
+    if trimmed.is_empty() {
+        return truncate_prefix_utf8("No log output captured.", max_bytes);
+    }
+
+    if !truncated_before_read {
+        let full_fence = markdown_fence_for(trimmed);
+        let full_overhead = fence_overhead(full_fence.len());
+        if trimmed.len().saturating_add(full_overhead) <= max_bytes {
+            let mut out = String::with_capacity(trimmed.len() + full_overhead);
+            out.push_str(&full_fence);
+            out.push_str("text\n");
+            out.push_str(trimmed);
+            out.push('\n');
+            out.push_str(&full_fence);
+            assert!(out.len() <= max_bytes);
+            return out;
+        }
+    }
+
+    let min_fence_overhead = fence_overhead(3);
+    if max_bytes <= min_fence_overhead + 1 {
+        return tail_utf8(trimmed, max_bytes).0.to_owned();
+    }
+
+    let notice_overhead = TRUNCATION_NOTICE.len();
+    let initial_use_notice = max_bytes > min_fence_overhead + notice_overhead + 1;
+    let initial_budget = if initial_use_notice {
+        max_bytes - min_fence_overhead - notice_overhead
+    } else {
+        max_bytes - min_fence_overhead
+    };
+    let (initial_tail, _) = tail_utf8(trimmed, initial_budget);
+    let fence = markdown_fence_for(initial_tail);
+    let overhead = fence_overhead(fence.len());
+    if max_bytes <= overhead + 1 {
+        return tail_utf8(initial_tail, max_bytes).0.to_owned();
+    }
+
+    let use_notice = max_bytes > overhead + notice_overhead + 1;
+    let body_budget =
+        if use_notice { max_bytes - overhead - notice_overhead } else { max_bytes - overhead };
+    let (tail, _) = tail_utf8(initial_tail, body_budget);
+    let snapped_tail = snap_tail_to_newline(tail);
+    let mut out = String::with_capacity(max_bytes);
+    if use_notice {
+        out.push_str(TRUNCATION_NOTICE);
+    }
+    out.push_str(&fence);
+    out.push_str("text\n");
+    out.push_str(snapped_tail);
+    out.push('\n');
+    out.push_str(&fence);
+    assert!(out.len() <= max_bytes);
+    out
+}
+
+const fn fence_overhead(fence_len: usize) -> usize {
+    fence_len.saturating_mul(2).saturating_add("text\n".len() + "\n".len())
+}
+
+fn markdown_fence_for(content: &str) -> String {
+    let mut max_run: usize = 0;
+    let mut current: usize = 0;
+    for byte in content.bytes() {
+        if byte == b'`' {
+            current += 1;
+            if current > max_run {
+                max_run = current;
+            }
+        } else {
+            current = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
+}
+
+fn truncate_prefix_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+fn tail_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    (&text[start..], true)
+}
+
+fn snap_tail_to_newline(tail: &str) -> &str {
+    let window_end = tail.len().min(NEWLINE_SNAP_WINDOW_BYTES);
+    let mut safe_end = window_end;
+    while safe_end > 0 && !tail.is_char_boundary(safe_end) {
+        safe_end -= 1;
+    }
+    if let Some(newline_pos) = tail[..safe_end].find('\n') {
+        let after = &tail[newline_pos + 1..];
+        if !after.is_empty() {
+            return after;
+        }
+    }
+    tail
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedWebhook {
+    pub delivery_id: String,
+    pub run_id: database::types::RunId,
+    pub job_id: database::types::JobId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum IngestWebhookOutcome {
+    InvalidSignature(project_config::SignatureCheck),
+    BadRequest(String),
+    Duplicate { delivery_id: String },
+    Ignored { delivery_id: String, reason: String },
+    Rejected { delivery_id: String, reason: String },
+    Accepted(AcceptedWebhook),
+}
+
+pub async fn ingest_github_webhook(
+    pool: &database::Pool,
+    secret: &WebhookSecret,
+    trusted_senders: &TrustedSenders,
+    delivery_header: Option<&str>,
+    event_header: Option<&str>,
+    signature_header: Option<&str>,
+    payload: &[u8],
+) -> Result<IngestWebhookOutcome, database::Error> {
+    let Some(signature) = signature_header else {
+        tracing::warn!("rejected GitHub webhook: missing X-Hub-Signature-256 header");
+        return Ok(IngestWebhookOutcome::InvalidSignature(
+            project_config::SignatureCheck::MalformedHeader,
+        ));
+    };
+    let check = project_config::verify_github_signature(secret.expose(), payload, signature);
+    if check != project_config::SignatureCheck::Valid {
+        tracing::warn!(reason = %check, "rejected GitHub webhook: invalid signature");
+        return Ok(IngestWebhookOutcome::InvalidSignature(check));
+    }
+
+    let Some(raw_delivery) = delivery_header else {
+        return Ok(IngestWebhookOutcome::BadRequest("missing X-GitHub-Delivery header".to_owned()));
+    };
+    let delivery_id = match database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
+        raw_delivery.to_owned(),
+    ) {
+        Ok(id) => id,
+        Err(error) => {
+            return Ok(IngestWebhookOutcome::BadRequest(format!("X-GitHub-Delivery: {error}")));
+        },
+    };
+    let Some(raw_event) = event_header else {
+        return Ok(IngestWebhookOutcome::BadRequest("missing X-GitHub-Event header".to_owned()));
+    };
+    let event_name = match database::queries::github_webhook_deliveries::WebhookEventName::parse(
+        raw_event.to_owned(),
+    ) {
+        Ok(name) => name,
+        Err(error) => {
+            return Ok(IngestWebhookOutcome::BadRequest(format!("X-GitHub-Event: {error}")));
+        },
+    };
+
+    let parsed = match project_config::parse_github_webhook(event_name.as_str(), payload) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            tracing::warn!(
+                delivery_id = delivery_id.as_str(),
+                event = event_name.as_str(),
+                %error,
+                "rejected malformed GitHub webhook payload"
+            );
+            return Ok(IngestWebhookOutcome::BadRequest(error.to_string()));
+        },
+    };
+
+    let shared = std::sync::Arc::new((delivery_id, event_name, parsed, trusted_senders.clone()));
+    pool.write(async move |connection| {
+        let shared = std::sync::Arc::clone(&shared);
+        let (delivery_id_ref, event_name_ref, parsed_ref, trusted_senders) = &*shared;
+        let recorded = database::queries::github_webhook_deliveries::record_delivery(
+            connection,
+            delivery_id_ref,
+            event_name_ref,
+        )
+        .await?;
+        if recorded
+            == database::queries::github_webhook_deliveries::RecordDeliveryOutcome::Duplicate
+        {
+            tracing::info!(
+                delivery_id = delivery_id_ref.as_str(),
+                event = event_name_ref.as_str(),
+                "ignored duplicate GitHub webhook delivery"
+            );
+            return Ok(IngestWebhookOutcome::Duplicate {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+            });
+        }
+
+        let event = match parsed_ref {
+            project_config::ParsedWebhookEvent::Ignored(reason) => {
+                tracing::info!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    %reason,
+                    "ignored GitHub webhook event"
+                );
+                return Ok(IngestWebhookOutcome::Ignored {
+                    delivery_id: delivery_id_ref.as_str().to_owned(),
+                    reason: reason.to_string(),
+                });
+            },
+            project_config::ParsedWebhookEvent::Event(event) => event,
+        };
+
+        let Some(raw_repo_id) = event.repository_id() else {
+            let reason = "webhook payload is missing repository.id".to_owned();
+            tracing::warn!(
+                delivery_id = delivery_id_ref.as_str(),
+                event = event_name_ref.as_str(),
+                %reason,
+                "rejected GitHub webhook"
+            );
+            return Ok(IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason,
+            });
+        };
+        let Ok(repo_id_i64) = i64::try_from(raw_repo_id.get()) else {
+            let reason = "repository.id exceeds positive bigint range".to_owned();
+            tracing::warn!(
+                delivery_id = delivery_id_ref.as_str(),
+                event = event_name_ref.as_str(),
+                %reason,
+                "rejected GitHub webhook"
+            );
+            return Ok(IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason,
+            });
+        };
+        let Ok(repo_id) = database::types::PositiveBigint::try_from(repo_id_i64) else {
+            let reason = "repository.id must be positive".to_owned();
+            return Ok(IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason,
+            });
+        };
+
+        let Some(project) =
+            database::queries::ci_projects::find_project_by_github_repo_id(connection, repo_id)
+                .await?
+        else {
+            let reason = format!("repository id {} is not registered", raw_repo_id.get());
+            tracing::warn!(
+                delivery_id = delivery_id_ref.as_str(),
+                event = event_name_ref.as_str(),
+                repo_id = raw_repo_id.get(),
+                "rejected GitHub webhook for unregistered repository"
+            );
+            return Ok(IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason,
+            });
+        };
+        if !project.enabled {
+            let reason = format!("project '{}' is disabled", project.slug.as_str());
+            tracing::warn!(
+                delivery_id = delivery_id_ref.as_str(),
+                event = event_name_ref.as_str(),
+                project_id = *project.id,
+                "rejected GitHub webhook for disabled project"
+            );
+            return Ok(IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason,
+            });
+        }
+
+        let expected_repo_url = format!(
+            "https://github.com/{}/{}",
+            project.github_owner.as_str(),
+            project.github_repo.as_str()
+        );
+        if !event.repo_url().eq_ignore_ascii_case(&expected_repo_url) {
+            let reason = "webhook repository URL does not match registered project".to_owned();
+            tracing::warn!(
+                delivery_id = delivery_id_ref.as_str(),
+                event = event_name_ref.as_str(),
+                project_id = *project.id,
+                webhook_url = event.repo_url(),
+                "rejected GitHub webhook: repository URL mismatch"
+            );
+            return Ok(IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason,
+            });
+        }
+
+        let effective_trusted: Vec<&str> = match &project.trust_policy {
+            database::types::ci::TrustPolicy::TrustedAuthorsOnly { authors, .. } => authors
+                .as_slice()
+                .iter()
+                .map(database::types::ci::GithubLogin::as_str)
+                .filter(|login| trusted_senders.contains_login(login))
+                .collect(),
+            database::types::ci::TrustPolicy::AnyAuthor => Vec::new(),
+        };
+        if effective_trusted.is_empty() {
+            let reason = "project has no sender in the trusted allowlist".to_owned();
+            tracing::warn!(
+                delivery_id = delivery_id_ref.as_str(),
+                event = event_name_ref.as_str(),
+                project_id = *project.id,
+                "rejected GitHub webhook: empty effective trusted allowlist"
+            );
+            return Ok(IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason,
+            });
+        }
+
+        let trust = project_config::evaluate_webhook_trust(event, &effective_trusted, false);
+        if trust != project_config::TrustCheck::Trusted {
+            let reason = trust.to_string();
+            tracing::warn!(
+                delivery_id = delivery_id_ref.as_str(),
+                event = event_name_ref.as_str(),
+                project_id = *project.id,
+                %reason,
+                "rejected untrusted GitHub webhook"
+            );
+            return Ok(IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason,
+            });
+        }
+
+        let create_input = match build_create_run_input(&project, event) {
+            Ok(input) => input,
+            Err(reason) => {
+                tracing::warn!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    project_id = *project.id,
+                    %reason,
+                    "rejected GitHub webhook: invalid run fields"
+                );
+                return Ok(IngestWebhookOutcome::Rejected {
+                    delivery_id: delivery_id_ref.as_str().to_owned(),
+                    reason,
+                });
+            },
+        };
+
+        let created = database::queries::ci_runs::create_run(connection, &create_input).await?;
+        let run_with_jobs = match created {
+            database::queries::ci_runs::CreateRunOutcome::Created(run_with_jobs) => run_with_jobs,
+            database::queries::ci_runs::CreateRunOutcome::ProjectNotFound
+            | database::queries::ci_runs::CreateRunOutcome::ProjectDisabled
+            | database::queries::ci_runs::CreateRunOutcome::InvalidTriggerRef
+            | database::queries::ci_runs::CreateRunOutcome::InvalidDag => {
+                let reason = format!("unable to create run: {created:?}");
+                return Ok(IngestWebhookOutcome::Rejected {
+                    delivery_id: delivery_id_ref.as_str().to_owned(),
+                    reason,
+                });
+            },
+        };
+        let Some(job) = run_with_jobs.jobs.first() else {
+            unreachable!("webhook run creates exactly one job");
+        };
+        enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
+        tracing::info!(
+            delivery_id = delivery_id_ref.as_str(),
+            event = event_name_ref.as_str(),
+            project_id = *project.id,
+            run_id = *run_with_jobs.run.id,
+            job_id = *job.id,
+            head_sha = run_with_jobs.run.head_sha.as_str(),
+            "accepted GitHub webhook and queued run"
+        );
+        Ok(IngestWebhookOutcome::Accepted(AcceptedWebhook {
+            delivery_id: delivery_id_ref.as_str().to_owned(),
+            run_id: run_with_jobs.run.id,
+            job_id: job.id,
+        }))
+    })
+    .await
+}
+
+fn build_create_run_input(
+    project: &database::queries::ci_projects::Project,
+    event: &project_config::WebhookEvent,
+) -> Result<database::queries::ci_runs::CreateRunInput, String> {
+    let sender =
+        event.sender_login().ok_or_else(|| "webhook payload is missing sender.login".to_owned())?;
+    let actor = database::types::ci::GithubActor::parse(sender.to_owned())
+        .map_err(|error| format!("invalid actor: {error}"))?;
+    let head_sha = database::types::ci::GitCommit::parse(event.commit_sha().to_owned())
+        .map_err(|error| format!("invalid head_sha: {error}"))?;
+
+    let (trigger, ref_name) = match event {
+        project_config::WebhookEvent::Push(push) => {
+            let ref_name =
+                database::types::ci::GitRefName::parse(format!("refs/heads/{}", push.branch()))
+                    .map_err(|error| format!("invalid ref_name: {error}"))?;
+            (database::queries::ci_runs::RunTrigger::Push { base_sha: None }, ref_name)
+        },
+        project_config::WebhookEvent::PullRequest(pull_request) => {
+            let raw_base_sha = pull_request.base_sha().ok_or_else(|| {
+                "pull_request payload is missing pull_request.base.sha".to_owned()
+            })?;
+            let base_sha = database::types::ci::GitCommit::parse(raw_base_sha.to_owned())
+                .map_err(|error| format!("invalid base_sha: {error}"))?;
+            let raw_number = i32::try_from(pull_request.number().get())
+                .map_err(|_| "pull_request number exceeds positive integer range".to_owned())?;
+            let pr_number = database::types::PositiveInteger::try_from(raw_number)
+                .map_err(|error| format!("invalid pr_number: {error}"))?;
+            let ref_name = database::types::ci::GitRefName::parse(format!(
+                "refs/pull/{}/head",
+                pull_request.number()
+            ))
+            .map_err(|error| format!("invalid ref_name: {error}"))?;
+            (database::queries::ci_runs::RunTrigger::PullRequest { base_sha, pr_number }, ref_name)
+        },
+    };
+
+    let job_name = database::types::ci::JobName::parse(DEFAULT_JOB_NAME.to_owned())
+        .unwrap_or_else(|_| unreachable!("DEFAULT_JOB_NAME is a valid JobName"));
+    let depends_on = database::types::ci::JobDependencies::parse(Vec::new(), &job_name)
+        .unwrap_or_else(|_| unreachable!("empty job dependencies are valid"));
+    let spec_json =
+        database::types::ci::JobSpecJson::parse_str(r#"{"command":["nix","flake","check","-L"]}"#)
+            .unwrap_or_else(|_| unreachable!("static job spec JSON is a valid object"));
+    let max_attempts = database::types::ci::MaxAttempts::try_new(1)
+        .unwrap_or_else(|_| unreachable!("1 is within MaxAttempts bounds"));
+
+    Ok(database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger,
+        ref_name,
+        head_sha,
+        actor,
+        jobs: vec![database::queries::ci_runs::NewJobSpec {
+            name: job_name,
+            kind: database::types::ci::JobKind::Step,
+            depends_on,
+            required_arch: database::types::ci::WorkerArch::X86_64,
+            required_labels: project.default_labels.clone(),
+            spec_json,
+            max_attempts,
+        }],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn strip_ansi_removes_sgr_osc_and_control_bytes() {
+        let input = concat!(
+            "\x1b[31merror:\x1b[0m build failed\r\n",
+            "\x1b]8;;https://example.com\x07link\x1b]8;;\x1b\\\x00\x7f\tok\n",
+            "\x1b]0;unterminated title\nnext line survives\n",
+        );
+        assert_eq!(
+            crate::github::strip_ansi(input),
+            "error: build failed\nlink\tok\n\nnext line survives\n"
+        );
+    }
+
+    #[test]
+    fn format_log_tail_ignores_backticks_in_discarded_prefix() {
+        let mut raw = vec![b'`'; 40_000];
+        raw.push(b'\n');
+        for index in 0..4_000 {
+            raw.extend_from_slice(format!("clean tail line {index:04}\n").as_bytes());
+        }
+        let formatted = crate::github::format_log_tail_markdown(
+            &raw,
+            false,
+            crate::github::CHECK_RUN_OUTPUT_BYTES_MAX,
+        );
+        assert!(formatted.len() <= crate::github::CHECK_RUN_OUTPUT_BYTES_MAX);
+        assert!(formatted.starts_with(crate::github::TRUNCATION_NOTICE));
+        assert!(formatted.contains("```text\n"));
+        assert!(!formatted.contains("````text\n"));
+        assert!(formatted.ends_with("\n```"));
+        assert!(formatted.contains("clean tail line 3999"));
+    }
+
+    #[test]
+    fn report_check_run_rejects_non_positive_job_id_on_deserialize() {
+        let valid =
+            crate::github::ReportCheckRun::queued(database::types::JobId::try_from(7).unwrap());
+        let json = serde_json::to_value(valid).unwrap();
+        assert_eq!(json, serde_json::json!({ "job_id": 7, "stage": "queued" }));
+        let round_trip: crate::github::ReportCheckRun = serde_json::from_value(json).unwrap();
+        assert_eq!(round_trip, valid);
+
+        let invalid = serde_json::from_value::<crate::github::ReportCheckRun>(
+            serde_json::json!({ "job_id": 0, "stage": "queued" }),
+        );
+        assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn trusted_senders_rejects_over_limit() {
+        let over: String = (0..=crate::github::TRUSTED_SENDERS_MAX)
+            .map(|index| format!("user{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(matches!(
+            over.parse::<crate::github::TrustedSenders>(),
+            Err(crate::github::TrustedSendersError::TooMany { .. })
+        ));
+    }
+
+    #[test]
+    fn format_log_tail_stays_under_65535_bytes_with_multibyte_utf8_and_backticks() {
+        let mut raw = Vec::new();
+        for index in 0..4_000 {
+            raw.extend_from_slice(
+                format!("\x1b[32mline {index:04}: 🦀 ```nested fence``` trailing\x1b[0m\n")
+                    .as_bytes(),
+            );
+        }
+        let formatted = crate::github::format_log_tail_markdown(
+            &raw,
+            false,
+            crate::github::CHECK_RUN_OUTPUT_BYTES_MAX,
+        );
+        assert!(formatted.len() <= crate::github::CHECK_RUN_OUTPUT_BYTES_MAX);
+        assert!(formatted.starts_with(crate::github::TRUNCATION_NOTICE));
+        assert!(formatted.contains("````text\n"));
+        assert!(formatted.ends_with("\n````"));
+        assert!(!formatted.contains("\x1b["));
+        assert!(formatted.contains("line 3999"));
+    }
+
+    #[test]
+    fn check_run_name_and_details_url_match_walking_skeleton() {
+        let default_name =
+            database::types::ci::JobName::parse(crate::github::DEFAULT_JOB_NAME.to_owned())
+                .unwrap();
+        assert_eq!(crate::github::check_run_name(&default_name), "garimpo / nix flake check");
+        let custom = database::types::ci::JobName::parse("clippy".to_owned()).unwrap();
+        assert_eq!(crate::github::check_run_name(&custom), "garimpo / clippy");
+        let run_id = database::types::RunId::try_from(42).unwrap();
+        assert_eq!(
+            crate::github::details_url("https://garimpo.tail174781.ts.net/", run_id),
+            "https://garimpo.tail174781.ts.net/runs/42"
+        );
+    }
+}

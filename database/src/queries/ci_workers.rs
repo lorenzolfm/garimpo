@@ -508,10 +508,30 @@ pub enum RevokeWorkerOutcome {
     NotFound,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum RevokeWorkerDetailedOutcome {
+    Revoked { worker: Worker, terminated_jobs: Vec<crate::queries::ci_runs::TerminatedJobRef> },
+    AlreadyRevoked,
+    NotFound,
+}
+
+#[cfg(feature = "testing")]
 pub async fn revoke_worker(
     connection: &mut crate::WriteConnection<'_>,
     worker_id: crate::types::WorkerId,
 ) -> Result<RevokeWorkerOutcome, crate::Error> {
+    Ok(match revoke_worker_detailed(connection, worker_id).await? {
+        RevokeWorkerDetailedOutcome::Revoked { worker, .. } => RevokeWorkerOutcome::Revoked(worker),
+        RevokeWorkerDetailedOutcome::AlreadyRevoked => RevokeWorkerOutcome::AlreadyRevoked,
+        RevokeWorkerDetailedOutcome::NotFound => RevokeWorkerOutcome::NotFound,
+    })
+}
+
+pub async fn revoke_worker_detailed(
+    connection: &mut crate::WriteConnection<'_>,
+    worker_id: crate::types::WorkerId,
+) -> Result<RevokeWorkerDetailedOutcome, crate::Error> {
     let now = connection.now();
     let current: Option<crate::types::ci::WorkerStatus> = crate::schema::workers::table
         .filter(crate::schema::workers::id.eq(worker_id))
@@ -520,9 +540,9 @@ pub async fn revoke_worker(
         .load_at_most_one(connection)
         .await?;
     match current {
-        None => return Ok(RevokeWorkerOutcome::NotFound),
+        None => return Ok(RevokeWorkerDetailedOutcome::NotFound),
         Some(crate::types::ci::WorkerStatus::Revoked) => {
-            return Ok(RevokeWorkerOutcome::AlreadyRevoked);
+            return Ok(RevokeWorkerDetailedOutcome::AlreadyRevoked);
         },
         Some(
             crate::types::ci::WorkerStatus::Online
@@ -544,8 +564,9 @@ pub async fn revoke_worker(
     .returning(WorkerRow::as_select())
     .get_one(connection)
     .await?;
-    crate::queries::ci_runs::release_worker_leases(connection, worker_id).await?;
-    Ok(RevokeWorkerOutcome::Revoked(Worker::from_row(row)?))
+    let terminated_jobs =
+        crate::queries::ci_runs::release_worker_leases(connection, worker_id).await?;
+    Ok(RevokeWorkerDetailedOutcome::Revoked { worker: Worker::from_row(row)?, terminated_jobs })
 }
 
 pub async fn mark_stale_workers_offline(

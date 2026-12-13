@@ -1,5 +1,7 @@
 use axum::extract::FromRequest as _;
 
+pub mod webhook;
+
 const BODY_MAX: usize = 64 * 1024;
 
 pub trait InService: Send + Sync + 'static {
@@ -112,8 +114,15 @@ fn with_fallbacks<S: Clone + Send + Sync + 'static>(
 }
 
 fn outer_layers<S: Clone + Send + Sync + 'static>(routes: axum::Router<S>) -> axum::Router<S> {
+    outer_layers_with_limit(routes, BODY_MAX)
+}
+
+fn outer_layers_with_limit<S: Clone + Send + Sync + 'static>(
+    routes: axum::Router<S>,
+    body_max: usize,
+) -> axum::Router<S> {
     routes
-        .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX))
+        .layer(axum::extract::DefaultBodyLimit::max(body_max))
         .layer(telemetry::Requests::http(&telemetry::meter(), matched_route))
 }
 
@@ -132,8 +141,18 @@ pub fn router_with<C: InService + Clone>(
 pub fn served<S: Clone + Send + Sync + 'static, C: InService + Clone>(
     routes: budgeted::BudgetedRouter<S>,
 ) -> Served<C, S> {
+    served_with_limit(routes, BODY_MAX)
+}
+
+fn served_with_limit<S: Clone + Send + Sync + 'static, C: InService + Clone>(
+    routes: budgeted::BudgetedRouter<S>,
+    body_max: usize,
+) -> Served<C, S> {
     let routes = with_fallbacks(routes).layer(axum::middleware::from_fn(in_service::<C>));
-    Served { router: outer_layers(routes), _connection: std::marker::PhantomData }
+    Served {
+        router: outer_layers_with_limit(routes, body_max),
+        _connection: std::marker::PhantomData,
+    }
 }
 
 fn matched_route(extensions: &axum::http::Extensions) -> Option<&str> {
@@ -242,7 +261,6 @@ impl From<axum::extract::rejection::PathRejection> for Refusal {
     }
 }
 
-#[cfg(test)]
 fn database_refusal(error: &database::Error) -> Refusal {
     tracing::error!(%error, "database error");
     let failure = crate::failure::DatabaseFailure::classify(error);
@@ -354,6 +372,7 @@ mod tests {
             indexes,
             run_watch: features::watch::Hub::stopped(),
             job_logs_watch: features::watch::Hub::stopped(),
+            clone_token_minter: None,
         };
         let router = crate::rest::router(state, draining);
         let readyz =

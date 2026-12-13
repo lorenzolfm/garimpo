@@ -5,6 +5,8 @@ const KEY_CHECK: &str = "key check";
 
 const CRON_SLOT: &str = "cron slot";
 
+const OUTBOX_CLAIM: &str = "outbox claim";
+
 fn traces_of(
     spans: &[(
         opentelemetry_proto::tonic::resource::v1::Resource,
@@ -22,7 +24,9 @@ fn background_traces(
         opentelemetry_proto::tonic::trace::v1::Span,
     )],
 ) -> std::collections::BTreeSet<Vec<u8>> {
-    traces_of(spans, CRON_SLOT)
+    let mut traces = traces_of(spans, CRON_SLOT);
+    traces.extend(traces_of(spans, OUTBOX_CLAIM));
+    traces
 }
 
 fn without_background(
