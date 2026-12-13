@@ -23,13 +23,29 @@ const STATUS_CHECK_TIMEOUT_MS = 2_000;
 const DEV_GARIMPO_GRPC_TARGET = "127.0.0.1:50051";
 const DEV_GARIMPO_ADMIN_GRPC_TARGET = "127.0.0.1:50052";
 
+export type BackendErrorReason = "unreachable" | "timeout" | "configuration" | "invalid_response";
+
 export type BackendStatus =
-  { state: "connected" } | { state: "error"; label: string; guidance: string };
+  | { state: "connected"; message: string; checkedAt: string }
+  | {
+      state: "error";
+      reasonCode: BackendErrorReason;
+      label: string;
+      guidance: string;
+      checkedAt: string;
+    };
 
 export class EndpointConfigError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "EndpointConfigError";
+  }
+}
+
+export class InvalidResponseError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidResponseError";
   }
 }
 
@@ -120,7 +136,7 @@ export function unary<Client, Req, Res>(
       if (err) {
         reject(err);
       } else if (res === undefined) {
-        reject(new Error("gRPC call returned no response"));
+        reject(new InvalidResponseError("gRPC call returned no response"));
       } else {
         resolve(res);
       }
@@ -132,37 +148,57 @@ export async function ping(timeoutMs: number): Promise<string> {
   const client = ci();
   const response = await unary(client, client.ping, {}, { timeoutMs });
   if (response.message.length === 0) {
-    throw new Error("gRPC Ping returned an empty message");
+    throw new InvalidResponseError("gRPC Ping returned an empty message");
   }
   return response.message;
 }
 
-export function classifyBackendError(error: unknown): Extract<BackendStatus, { state: "error" }> {
+export function classifyBackendError(
+  error: unknown,
+  checkedAt: string = new Date().toISOString(),
+): Extract<BackendStatus, { state: "error" }> {
   if (error instanceof EndpointConfigError) {
     return {
       state: "error",
+      reasonCode: "configuration",
       label: "Backend configuration error",
       guidance: "Check the GARIMPO_GRPC_URL configuration on the server, then try again.",
+      checkedAt,
     };
   }
   if ((error as Partial<ServiceError> | null)?.code === grpcStatus.DEADLINE_EXCEEDED) {
     return {
       state: "error",
+      reasonCode: "timeout",
       label: "Connection timed out",
       guidance: "The control plane did not respond in time. Try again or inspect server logs.",
+      checkedAt,
+    };
+  }
+  if (error instanceof InvalidResponseError) {
+    return {
+      state: "error",
+      reasonCode: "invalid_response",
+      label: "Invalid backend response",
+      guidance:
+        "The control plane returned an empty or invalid response. Inspect server logs, then retry.",
+      checkedAt,
     };
   }
   return {
     state: "error",
+    reasonCode: "unreachable",
     label: "Control plane unreachable",
-    guidance: "Verify the backend service is running, then try again.",
+    guidance:
+      "Could not reach the gRPC backend. Verify the control plane service is running, then retry.",
+    checkedAt,
   };
 }
 
 export async function checkBackendStatus(): Promise<BackendStatus> {
   try {
-    await ping(STATUS_CHECK_TIMEOUT_MS);
-    return { state: "connected" };
+    const message = await ping(STATUS_CHECK_TIMEOUT_MS);
+    return { state: "connected", message, checkedAt: new Date().toISOString() };
   } catch (error) {
     console.error("Control plane status check failed:", error);
     return classifyBackendError(error);
