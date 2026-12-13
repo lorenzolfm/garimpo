@@ -286,7 +286,7 @@ export async function listMachines(): Promise<MachineDto[]> {
 
 export async function listProjects(): Promise<ProjectDto[]> {
   const client = ci();
-  const response = await unary(client, client.listProjects, {});
+  const response = await unary(client, client.listFleetProjects, {});
   return response.projects.map(mapProject);
 }
 
@@ -295,7 +295,7 @@ export async function listRuns(filter?: {
   status?: string;
 }): Promise<RunDto[]> {
   const client = ci();
-  const response = await unary(client, client.listRuns, {
+  const response = await unary(client, client.listFleetRuns, {
     projectId: filter?.projectId,
     status: filter?.status,
   });
@@ -309,7 +309,7 @@ export async function createPairingToken(
   const client = ci();
   const response = await unary(
     client,
-    client.createPairingToken,
+    client.issuePairingToken,
     { label },
     { metadata: bearerMetadata(sessionToken) },
   );

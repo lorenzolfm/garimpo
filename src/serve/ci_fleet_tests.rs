@@ -77,12 +77,11 @@ async fn unauthenticated_operator_rpcs_are_rejected() {
     let mut ci = CiClient::connect(served.grpc_url.clone()).await.unwrap();
 
     let pair_err = ci
-        .create_pairing_token(crate::proto::CreateFleetPairingTokenRequest {
+        .issue_pairing_token(crate::proto::IssuePairingTokenRequest {
             label: "builder-01".to_owned(),
         })
         .await
-        .err()
-        .expect("unauthenticated create_pairing_token must fail");
+        .expect_err("unauthenticated issue_pairing_token must fail");
     assert_eq!(pair_err.code(), tonic::Code::Unauthenticated);
 
     let project_err = ci
@@ -114,8 +113,8 @@ async fn pairing_token_is_single_use_and_respects_expiry() {
     let mut ci = CiClient::connect(served.grpc_url.clone()).await.unwrap();
 
     let created = ci
-        .create_pairing_token(with_bearer(
-            crate::proto::CreateFleetPairingTokenRequest { label: "linux-box".to_owned() },
+        .issue_pairing_token(with_bearer(
+            crate::proto::IssuePairingTokenRequest { label: "linux-box".to_owned() },
             &operator_token,
         ))
         .await
@@ -138,7 +137,6 @@ async fn pairing_token_is_single_use_and_respects_expiry() {
     assert_ne!(registered.worker_credential, "");
     assert_eq!(registered.machine.as_ref().unwrap().name, "linux-box");
 
-    // Second redemption of the same token must fail.
     let reused = ci
         .register_machine(crate::proto::RegisterMachineRequest {
             pairing_token: created.token,
@@ -156,10 +154,9 @@ async fn pairing_token_is_single_use_and_respects_expiry() {
         "unexpected error code for reused pairing token: {reused:?}"
     );
 
-    // Expired pairing token must be rejected.
     let expired_token = ci
-        .create_pairing_token(with_bearer(
-            crate::proto::CreateFleetPairingTokenRequest { label: "expired-box".to_owned() },
+        .issue_pairing_token(with_bearer(
+            crate::proto::IssuePairingTokenRequest { label: "expired-box".to_owned() },
             &operator_token,
         ))
         .await
@@ -204,10 +201,9 @@ async fn worker_heartbeat_claim_matches_nix_system_and_reports_outcome() {
     let operator_token = signed_in_operator_token(&served).await;
     let mut ci = CiClient::connect(served.grpc_url.clone()).await.unwrap();
 
-    // Pair an x86_64-linux worker.
     let pairing = ci
-        .create_pairing_token(with_bearer(
-            crate::proto::CreateFleetPairingTokenRequest { label: "builder-x86-01".to_owned() },
+        .issue_pairing_token(with_bearer(
+            crate::proto::IssuePairingTokenRequest { label: "builder-x86-01".to_owned() },
             &operator_token,
         ))
         .await
@@ -228,9 +224,8 @@ async fn worker_heartbeat_claim_matches_nix_system_and_reports_outcome() {
     let worker_cred = registered.worker_credential;
     let machine_id = registered.machine.unwrap().id;
 
-    // Invalid credential fails heartbeat.
     let bad_hb = ci
-        .heartbeat(with_bearer(
+        .machine_heartbeat(with_bearer(
             crate::proto::MachineHeartbeatRequest {
                 os: "linux".to_owned(),
                 arch: "x86_64".to_owned(),
@@ -243,8 +238,7 @@ async fn worker_heartbeat_claim_matches_nix_system_and_reports_outcome() {
         .unwrap_err();
     assert_eq!(bad_hb.code(), tonic::Code::Unauthenticated);
 
-    // Valid credential succeeds heartbeat.
-    ci.heartbeat(with_bearer(
+    ci.machine_heartbeat(with_bearer(
         crate::proto::MachineHeartbeatRequest {
             os: "linux".to_owned(),
             arch: "x86_64".to_owned(),
@@ -256,7 +250,6 @@ async fn worker_heartbeat_claim_matches_nix_system_and_reports_outcome() {
     .await
     .unwrap();
 
-    // Register two projects: one aarch64-linux, one x86_64-linux.
     let arm_project = ci
         .register_project(with_bearer(
             crate::proto::RegisterProjectRequest {
@@ -289,8 +282,7 @@ async fn worker_heartbeat_claim_matches_nix_system_and_reports_outcome() {
         .project
         .unwrap();
 
-    // Dispatch one run for each project.
-    let _arm_run = ci
+    let arm_run = ci
         .dispatch_run(with_bearer(
             crate::proto::DispatchRunRequest {
                 project_id: arm_project.id.clone(),
@@ -304,6 +296,7 @@ async fn worker_heartbeat_claim_matches_nix_system_and_reports_outcome() {
         .into_inner()
         .run
         .unwrap();
+    assert_eq!(arm_run.target_nix_system, "aarch64-linux");
 
     let x86_run = ci
         .dispatch_run(with_bearer(
@@ -335,7 +328,6 @@ async fn worker_heartbeat_claim_matches_nix_system_and_reports_outcome() {
         .run
         .unwrap();
 
-    // x86_64-linux worker claims the oldest matching x86_64-linux run first (FIFO).
     let claimed = ci
         .claim_run(with_bearer(crate::proto::ClaimRunRequest {}, &worker_cred))
         .await
@@ -348,7 +340,6 @@ async fn worker_heartbeat_claim_matches_nix_system_and_reports_outcome() {
     assert_eq!(claimed_run.job_type, "cargo_test");
     assert_eq!(job.repo_url, "https://example.com/x86-service.git");
 
-    // Second claim picks up the second queued x86_64-linux run.
     let second_claim = ci
         .claim_run(with_bearer(crate::proto::ClaimRunRequest {}, &worker_cred))
         .await
@@ -356,7 +347,6 @@ async fn worker_heartbeat_claim_matches_nix_system_and_reports_outcome() {
         .into_inner();
     assert_eq!(second_claim.claimed.unwrap().run.unwrap().id, x86_run_second.id);
 
-    // Third claim returns None (arm run is skipped due to NixSystem mismatch).
     let third_claim = ci
         .claim_run(with_bearer(crate::proto::ClaimRunRequest {}, &worker_cred))
         .await
@@ -364,7 +354,6 @@ async fn worker_heartbeat_claim_matches_nix_system_and_reports_outcome() {
         .into_inner();
     assert!(third_claim.claimed.is_none());
 
-    // Report succeeded outcome + log tail.
     let reported = ci
         .report_run_outcome(with_bearer(
             crate::proto::ReportRunOutcomeRequest {
@@ -385,7 +374,6 @@ async fn worker_heartbeat_claim_matches_nix_system_and_reports_outcome() {
     assert_eq!(reported.machine_id, machine_id);
     assert!(reported.log_tail.contains("12 passed"));
 
-    // Overview reflects live fleet, projects, and runs.
     let overview = ci.get_overview(crate::proto::GetOverviewRequest {}).await.unwrap().into_inner();
     assert_eq!(overview.machines.len(), 1);
     assert!(overview.machines[0].online);

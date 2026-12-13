@@ -24,8 +24,8 @@ usage: garimpo-worker <command> [options]
 
 commands:
   info                        show detected machine capabilities and nix system
-  pair                        pair this machine with a garimpo server (--server <target> --token <token> [--name <name>] [--config <path>])
-  run                         run the worker daemon ([--config <path>] [--poll-interval <secs>] [--heartbeat-interval <secs>] [--once])
+  pair [options]              pair this machine with a garimpo server (--server, --token)
+  run [options]               run the worker daemon (--config, --poll-interval, --once)
   validate-config [path]      parse and validate a ci.toml file
   eval-nix <repo> [options]   stream ReportEvalJobs JSON for a flake repository
   run-local <repo> [options]  execute Nix checks and ci.toml steps locally

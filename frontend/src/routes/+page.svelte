@@ -125,7 +125,8 @@
 
 <!-- Main Content Header -->
 <div
-  class="flex flex-col justify-between gap-4 border-b border-outline-variant/60 pb-8 md:flex-row md:items-end"
+  class="flex flex-col justify-between gap-4 border-b border-outline-variant/60 pb-8 md:flex-row
+         md:items-end"
 >
   <div>
     <h1 class="text-2xl font-semibold tracking-tight text-on-surface sm:text-[32px] sm:leading-10">
@@ -139,7 +140,8 @@
   <div class="flex flex-wrap items-center gap-3 shrink-0">
     <div
       role="status"
-      class="flex items-center gap-2 rounded border border-outline-variant bg-surface-container-low px-3 py-1.5 font-mono text-[11px] font-medium"
+      class="flex items-center gap-2 rounded border border-outline-variant bg-surface-container-low
+             px-3 py-1.5 font-mono text-[11px] font-medium"
     >
       {#if settled === undefined || checking}
         <span
@@ -159,7 +161,9 @@
     <button
       type="button"
       onclick={openPairModal}
-      class="rounded border border-outline-variant bg-surface-container-low px-3.5 py-1.5 text-[13px] font-medium text-on-surface transition-colors duration-150 hover:bg-surface-container-high"
+      class="rounded border border-outline-variant bg-surface-container-low px-3.5 py-1.5
+             text-[13px] font-medium text-on-surface transition-colors duration-150
+             hover:bg-surface-container-high"
     >
       Pair Machine
     </button>
@@ -167,7 +171,8 @@
     <button
       type="button"
       onclick={() => openDispatchModal()}
-      class="rounded bg-primary-container px-4 py-1.5 text-[13px] font-semibold text-on-primary-fixed transition-colors duration-150 hover:bg-primary"
+      class="rounded bg-primary-container px-4 py-1.5 text-[13px] font-semibold
+             text-on-primary-fixed transition-colors duration-150 hover:bg-primary"
     >
       Dispatch Run
     </button>
@@ -176,7 +181,8 @@
 
 {#if settled?.status.state === "error"}
   <div
-    class="mt-6 flex flex-col gap-3 rounded-lg border border-tertiary/30 bg-tertiary/10 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+    class="mt-6 flex flex-col gap-3 rounded-lg border border-tertiary/30 bg-tertiary/10 px-5 py-3.5
+           sm:flex-row sm:items-center sm:justify-between"
   >
     <div class="space-y-0.5">
       <p class="text-sm font-medium text-on-surface">{settled.status.label}</p>
@@ -186,7 +192,10 @@
       type="button"
       onclick={retry}
       aria-disabled={checking}
-      class="shrink-0 self-start rounded border border-outline-variant bg-surface-container-low px-3 py-1.5 text-xs font-medium text-on-surface transition-colors duration-150 hover:bg-surface-container-high aria-disabled:cursor-wait aria-disabled:opacity-70 sm:self-auto"
+      class="shrink-0 self-start rounded border border-outline-variant bg-surface-container-low
+             px-3 py-1.5 text-xs font-medium text-on-surface transition-colors duration-150
+             hover:bg-surface-container-high aria-disabled:cursor-wait aria-disabled:opacity-70
+             sm:self-auto"
     >
       {checking ? "Retrying…" : "Retry"}
     </button>
@@ -195,14 +204,16 @@
 
 {#if form && "error" in form && form.error && activeModal === null}
   <div
-    class="mt-6 flex items-center justify-between gap-4 rounded border border-tertiary/40 bg-tertiary/10 px-4 py-3 text-sm text-tertiary"
+    class="mt-6 flex items-center justify-between gap-4 rounded border border-tertiary/40
+           bg-tertiary/10 px-4 py-3 text-sm text-tertiary"
   >
     <span>{form.error}</span>
     {#if "unauthenticated" in form && form.unauthenticated}
       <button
         type="button"
         onclick={() => (activeModal = "signIn")}
-        class="rounded border border-tertiary/40 bg-surface-container-low px-3 py-1 font-mono text-xs text-on-surface hover:bg-surface-container-high"
+        class="rounded border border-tertiary/40 bg-surface-container-low px-3 py-1 font-mono
+               text-xs text-on-surface hover:bg-surface-container-high"
       >
         Sign In
       </button>
@@ -214,7 +225,8 @@
 <div class="mt-8 grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
   <!-- Left Column: Recent & Active Runs (8 of 12 cols) -->
   <section
-    class="overflow-hidden rounded-lg border border-outline-variant bg-surface-container-low lg:col-span-8"
+    class="overflow-hidden rounded-lg border border-outline-variant bg-surface-container-low
+           lg:col-span-8"
   >
     <div class="flex items-center justify-between border-b border-outline-variant px-5 py-4">
       <h2 class="text-base font-semibold text-on-surface">Recent &amp; Active Runs</h2>
@@ -232,7 +244,8 @@
             <button
               type="button"
               onclick={() => openDispatchModal()}
-              class="rounded bg-primary-container px-4 py-1.5 text-[13px] font-semibold text-on-primary-fixed transition-colors duration-150 hover:bg-primary"
+              class="rounded bg-primary-container px-4 py-1.5 text-[13px] font-semibold
+                     text-on-primary-fixed transition-colors duration-150 hover:bg-primary"
             >
               Dispatch Run
             </button>
@@ -240,7 +253,8 @@
             <button
               type="button"
               onclick={() => (activeModal = "register")}
-              class="rounded bg-primary-container px-4 py-1.5 text-[13px] font-semibold text-on-primary-fixed transition-colors duration-150 hover:bg-primary"
+              class="rounded bg-primary-container px-4 py-1.5 text-[13px] font-semibold
+                     text-on-primary-fixed transition-colors duration-150 hover:bg-primary"
             >
               Register Project
             </button>
@@ -280,7 +294,8 @@
                   {formatRunDuration(run.startedAtMs, run.finishedAtMs, serverTimeMs)}
                 </span>
                 <span
-                  class={`inline-flex items-center gap-1.5 rounded px-2.5 py-0.5 font-mono text-[11px] font-medium ${statusBadgeClasses(run.status)}`}
+                  class="inline-flex items-center gap-1.5 rounded px-2.5 py-0.5 font-mono
+                         text-[11px] font-medium {statusBadgeClasses(run.status)}"
                 >
                   <span class={`h-1.5 w-1.5 rounded-full ${statusDotClasses(run.status)}`}></span>
                   {formatStatusLabel(run.status)}
@@ -290,7 +305,8 @@
 
             {#if selected}
               <div
-                class="overflow-x-auto border-t border-outline-variant bg-surface-container-lowest px-5 py-3.5 font-mono text-[11px] leading-relaxed"
+                class="overflow-x-auto border-t border-outline-variant bg-surface-container-lowest
+                       px-5 py-3.5 font-mono text-[11px] leading-relaxed"
               >
                 {#if lines.length === 0}
                   <div class="text-on-surface-variant/70">
@@ -335,7 +351,9 @@
         <button
           type="button"
           onclick={openPairModal}
-          class="rounded border border-outline-variant bg-surface-container px-2 py-1 font-mono text-[11px] font-medium text-on-surface-variant transition-colors duration-150 hover:bg-surface-container-high hover:text-on-surface"
+          class="rounded border border-outline-variant bg-surface-container px-2 py-1 font-mono
+                 text-[11px] font-medium text-on-surface-variant transition-colors duration-150
+                 hover:bg-surface-container-high hover:text-on-surface"
         >
           + Pair
         </button>
@@ -347,7 +365,8 @@
           <button
             type="button"
             onclick={openPairModal}
-            class="mt-3 rounded bg-primary-container px-3.5 py-1.5 text-[13px] font-semibold text-on-primary-fixed transition-colors duration-150 hover:bg-primary"
+            class="mt-3 rounded bg-primary-container px-3.5 py-1.5 text-[13px] font-semibold
+                   text-on-primary-fixed transition-colors duration-150 hover:bg-primary"
           >
             Pair Machine
           </button>
@@ -362,14 +381,16 @@
                 <span class="text-sm font-medium text-on-surface">{machine.name}</span>
                 {#if machine.online}
                   <span
-                    class="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-secondary"
+                    class="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium
+                           text-secondary"
                   >
                     <span class="h-1.5 w-1.5 rounded-full bg-secondary"></span>
                     Online
                   </span>
                 {:else}
                   <span
-                    class="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-tertiary"
+                    class="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium
+                           text-tertiary"
                   >
                     <span class="h-1.5 w-1.5 rounded-full bg-tertiary"></span>
                     Offline
@@ -397,7 +418,9 @@
         <button
           type="button"
           onclick={() => (activeModal = "register")}
-          class="rounded border border-outline-variant bg-surface-container px-2 py-1 font-mono text-[11px] font-medium text-on-surface-variant transition-colors duration-150 hover:bg-surface-container-high hover:text-on-surface"
+          class="rounded border border-outline-variant bg-surface-container px-2 py-1 font-mono
+                 text-[11px] font-medium text-on-surface-variant transition-colors duration-150
+                 hover:bg-surface-container-high hover:text-on-surface"
         >
           + Register
         </button>
@@ -409,7 +432,8 @@
           <button
             type="button"
             onclick={() => (activeModal = "register")}
-            class="mt-3 rounded bg-primary-container px-3.5 py-1.5 text-[13px] font-semibold text-on-primary-fixed transition-colors duration-150 hover:bg-primary"
+            class="mt-3 rounded bg-primary-container px-3.5 py-1.5 text-[13px] font-semibold
+                   text-on-primary-fixed transition-colors duration-150 hover:bg-primary"
           >
             Register Project
           </button>
@@ -418,13 +442,16 @@
         <div class="divide-y divide-outline-variant">
           {#each projects as project (project.id)}
             <div
-              class="flex items-center justify-between px-5 py-3 transition-colors duration-150 hover:bg-surface-container-high/40"
+              class="flex items-center justify-between px-5 py-3 transition-colors duration-150
+                     hover:bg-surface-container-high/40"
             >
               <span class="font-mono text-xs font-medium text-on-surface">{project.name}</span>
               <button
                 type="button"
                 onclick={() => openDispatchModal(project.id, project.defaultBranch)}
-                class="rounded border border-outline-variant bg-surface-container px-2.5 py-1 font-mono text-[11px] font-medium text-on-surface-variant transition-colors duration-150 hover:bg-surface-container-high hover:text-on-surface"
+                class="rounded border border-outline-variant bg-surface-container px-2.5 py-1
+                       font-mono text-[11px] font-medium text-on-surface-variant transition-colors
+                       duration-150 hover:bg-surface-container-high hover:text-on-surface"
               >
                 Run
               </button>
@@ -444,7 +471,8 @@
     aria-modal="true"
   >
     <div
-      class="w-full max-w-lg rounded-lg border border-outline-variant bg-surface-container-low shadow-2xl"
+      class="w-full max-w-lg rounded-lg border border-outline-variant bg-surface-container-low
+             shadow-2xl"
     >
       {#if activeModal === "pair"}
         <div class="flex items-center justify-between border-b border-outline-variant px-5 py-4">
@@ -469,19 +497,23 @@
                 Token generated · expires in 15 minutes · single use
               </div>
               <pre
-                class="overflow-x-auto rounded border border-outline-variant bg-surface-container-lowest p-3 font-mono text-xs text-primary">{form.command}</pre>
+                class="overflow-x-auto rounded border border-outline-variant
+                       bg-surface-container-lowest p-3 font-mono text-xs text-primary">
+{form.command}</pre>
               <div class="flex justify-end gap-2">
                 <button
                   type="button"
                   onclick={() => copyPairingCommand(form.command)}
-                  class="rounded border border-outline-variant bg-surface-container px-3 py-1.5 font-mono text-xs text-on-surface hover:bg-surface-container-high"
+                  class="rounded border border-outline-variant bg-surface-container px-3 py-1.5
+                         font-mono text-xs text-on-surface hover:bg-surface-container-high"
                 >
                   {copiedCommand ? "Copied!" : "Copy Command"}
                 </button>
                 <button
                   type="button"
                   onclick={() => (activeModal = null)}
-                  class="rounded bg-primary-container px-3.5 py-1.5 text-xs font-semibold text-on-primary-fixed hover:bg-primary"
+                  class="rounded bg-primary-container px-3.5 py-1.5 text-xs font-semibold
+                         text-on-primary-fixed hover:bg-primary"
                 >
                   Done
                 </button>
@@ -490,7 +522,8 @@
           {:else}
             {#if form?.action === "pair" && "error" in form && form.error}
               <div
-                class="rounded border border-tertiary/40 bg-tertiary/10 px-3 py-2 text-xs text-tertiary"
+                class="rounded border border-tertiary/40 bg-tertiary/10 px-3 py-2 text-xs
+                       text-tertiary"
               >
                 {form.error}
               </div>
@@ -505,20 +538,24 @@
                   name="label"
                   type="text"
                   placeholder="homelab-2"
-                  class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest px-3 py-2 font-mono text-sm text-on-surface focus:border-primary focus:outline-none"
+                  class="mt-1.5 w-full rounded border border-outline-variant
+                         bg-surface-container-lowest px-3 py-2 font-mono text-sm text-on-surface
+                         focus:border-primary focus:outline-none"
                 />
               </div>
               <div class="flex justify-end gap-2">
                 <button
                   type="button"
                   onclick={() => (activeModal = null)}
-                  class="rounded border border-outline-variant bg-surface-container px-3.5 py-1.5 text-xs text-on-surface-variant hover:text-on-surface"
+                  class="rounded border border-outline-variant bg-surface-container px-3.5 py-1.5
+                         text-xs text-on-surface-variant hover:text-on-surface"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  class="rounded bg-primary-container px-4 py-1.5 text-xs font-semibold text-on-primary-fixed hover:bg-primary"
+                  class="rounded bg-primary-container px-4 py-1.5 text-xs font-semibold
+                         text-on-primary-fixed hover:bg-primary"
                 >
                   Generate Token
                 </button>
@@ -540,7 +577,8 @@
         <form method="POST" action="?/registerProject" use:enhance class="space-y-4 p-5">
           {#if form?.action === "registerProject" && "error" in form && form.error}
             <div
-              class="rounded border border-tertiary/40 bg-tertiary/10 px-3 py-2 text-xs text-tertiary"
+              class="rounded border border-tertiary/40 bg-tertiary/10 px-3 py-2 text-xs
+                     text-tertiary"
             >
               {form.error}
             </div>
@@ -555,7 +593,9 @@
               type="text"
               required
               placeholder="elo"
-              class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest px-3 py-2 font-mono text-sm text-on-surface focus:border-primary focus:outline-none"
+              class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest
+                     px-3 py-2 font-mono text-sm text-on-surface focus:border-primary
+                     focus:outline-none"
             />
           </div>
           <div>
@@ -568,7 +608,9 @@
               type="text"
               required
               placeholder="https://github.com/lorenzolfm/elo.git"
-              class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest px-3 py-2 font-mono text-sm text-on-surface focus:border-primary focus:outline-none"
+              class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest
+                     px-3 py-2 font-mono text-sm text-on-surface focus:border-primary
+                     focus:outline-none"
             />
           </div>
           <div class="grid grid-cols-2 gap-3">
@@ -582,7 +624,9 @@
                 type="text"
                 value="main"
                 required
-                class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest px-3 py-2 font-mono text-sm text-on-surface focus:border-primary focus:outline-none"
+                class="mt-1.5 w-full rounded border border-outline-variant
+                       bg-surface-container-lowest px-3 py-2 font-mono text-sm text-on-surface
+                       focus:border-primary focus:outline-none"
               />
             </div>
             <div>
@@ -592,7 +636,9 @@
               <select
                 id="proj-system"
                 name="targetNixSystem"
-                class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest px-3 py-2 font-mono text-sm text-on-surface focus:border-primary focus:outline-none"
+                class="mt-1.5 w-full rounded border border-outline-variant
+                       bg-surface-container-lowest px-3 py-2 font-mono text-sm text-on-surface
+                       focus:border-primary focus:outline-none"
               >
                 {#each NIX_SYSTEMS as sys (sys)}
                   <option value={sys}>{sys}</option>
@@ -604,13 +650,15 @@
             <button
               type="button"
               onclick={() => (activeModal = null)}
-              class="rounded border border-outline-variant bg-surface-container px-3.5 py-1.5 text-xs text-on-surface-variant hover:text-on-surface"
+              class="rounded border border-outline-variant bg-surface-container px-3.5 py-1.5
+                     text-xs text-on-surface-variant hover:text-on-surface"
             >
               Cancel
             </button>
             <button
               type="submit"
-              class="rounded bg-primary-container px-4 py-1.5 text-xs font-semibold text-on-primary-fixed hover:bg-primary"
+              class="rounded bg-primary-container px-4 py-1.5 text-xs font-semibold
+                     text-on-primary-fixed hover:bg-primary"
             >
               Register Project
             </button>
@@ -630,7 +678,8 @@
         <form method="POST" action="?/dispatchRun" use:enhance class="space-y-4 p-5">
           {#if form?.action === "dispatchRun" && "error" in form && form.error}
             <div
-              class="rounded border border-tertiary/40 bg-tertiary/10 px-3 py-2 text-xs text-tertiary"
+              class="rounded border border-tertiary/40 bg-tertiary/10 px-3 py-2 text-xs
+                     text-tertiary"
             >
               {form.error}
             </div>
@@ -643,7 +692,8 @@
               <button
                 type="button"
                 onclick={() => (activeModal = "register")}
-                class="rounded bg-primary-container px-4 py-1.5 text-xs font-semibold text-on-primary-fixed hover:bg-primary"
+                class="rounded bg-primary-container px-4 py-1.5 text-xs font-semibold
+                       text-on-primary-fixed hover:bg-primary"
               >
                 Register Project
               </button>
@@ -657,7 +707,9 @@
                 id="run-project"
                 name="projectId"
                 bind:value={dispatchProjectId}
-                class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest px-3 py-2 font-mono text-sm text-on-surface focus:border-primary focus:outline-none"
+                class="mt-1.5 w-full rounded border border-outline-variant
+                       bg-surface-container-lowest px-3 py-2 font-mono text-sm text-on-surface
+                       focus:border-primary focus:outline-none"
               >
                 {#each projects as project (project.id)}
                   <option value={project.id}>{project.name} ({project.targetNixSystem})</option>
@@ -675,7 +727,9 @@
                   type="text"
                   bind:value={dispatchGitRef}
                   required
-                  class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest px-3 py-2 font-mono text-sm text-on-surface focus:border-primary focus:outline-none"
+                  class="mt-1.5 w-full rounded border border-outline-variant
+                         bg-surface-container-lowest px-3 py-2 font-mono text-sm text-on-surface
+                         focus:border-primary focus:outline-none"
                 />
               </div>
               <div>
@@ -686,7 +740,9 @@
                   id="run-job"
                   name="jobType"
                   bind:value={dispatchJobType}
-                  class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest px-3 py-2 font-mono text-sm text-on-surface focus:border-primary focus:outline-none"
+                  class="mt-1.5 w-full rounded border border-outline-variant
+                         bg-surface-container-lowest px-3 py-2 font-mono text-sm text-on-surface
+                         focus:border-primary focus:outline-none"
                 >
                   <option value="nix_build">Nix build</option>
                   <option value="cargo_test">Cargo test</option>
@@ -699,13 +755,15 @@
               <button
                 type="button"
                 onclick={() => (activeModal = null)}
-                class="rounded border border-outline-variant bg-surface-container px-3.5 py-1.5 text-xs text-on-surface-variant hover:text-on-surface"
+                class="rounded border border-outline-variant bg-surface-container px-3.5 py-1.5
+                       text-xs text-on-surface-variant hover:text-on-surface"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                class="rounded bg-primary-container px-4 py-1.5 text-xs font-semibold text-on-primary-fixed hover:bg-primary"
+                class="rounded bg-primary-container px-4 py-1.5 text-xs font-semibold
+                       text-on-primary-fixed hover:bg-primary"
               >
                 Dispatch Run
               </button>
@@ -730,7 +788,8 @@
           </p>
           {#if form?.action === "signIn" && "error" in form && form.error}
             <div
-              class="rounded border border-tertiary/40 bg-tertiary/10 px-3 py-2 text-xs text-tertiary"
+              class="rounded border border-tertiary/40 bg-tertiary/10 px-3 py-2 text-xs
+                     text-tertiary"
             >
               {form.error}
             </div>
@@ -745,7 +804,9 @@
               type="email"
               required
               autocomplete="username"
-              class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest px-3 py-2 font-mono text-sm text-on-surface focus:border-primary focus:outline-none"
+              class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest
+                     px-3 py-2 font-mono text-sm text-on-surface focus:border-primary
+                     focus:outline-none"
             />
           </div>
           <div>
@@ -758,7 +819,9 @@
               type="password"
               required
               autocomplete="current-password"
-              class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest px-3 py-2 font-mono text-sm text-on-surface focus:border-primary focus:outline-none"
+              class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest
+                     px-3 py-2 font-mono text-sm text-on-surface focus:border-primary
+                     focus:outline-none"
             />
           </div>
           <div>
@@ -771,20 +834,24 @@
               type="text"
               inputmode="numeric"
               placeholder="Optional"
-              class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest px-3 py-2 font-mono text-sm text-on-surface focus:border-primary focus:outline-none"
+              class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest
+                     px-3 py-2 font-mono text-sm text-on-surface focus:border-primary
+                     focus:outline-none"
             />
           </div>
           <div class="flex justify-end gap-2 pt-2">
             <button
               type="button"
               onclick={() => (activeModal = null)}
-              class="rounded border border-outline-variant bg-surface-container px-3.5 py-1.5 text-xs text-on-surface-variant hover:text-on-surface"
+              class="rounded border border-outline-variant bg-surface-container px-3.5 py-1.5
+                     text-xs text-on-surface-variant hover:text-on-surface"
             >
               Cancel
             </button>
             <button
               type="submit"
-              class="rounded bg-primary-container px-4 py-1.5 text-xs font-semibold text-on-primary-fixed hover:bg-primary"
+              class="rounded bg-primary-container px-4 py-1.5 text-xs font-semibold
+                     text-on-primary-fixed hover:bg-primary"
             >
               Sign In
             </button>

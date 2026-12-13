@@ -120,14 +120,14 @@ fn ci_status(error: &features::ci::Error) -> tonic::Status {
 impl crate::grpc::whole::public::GarimpoService for Ci {
     const PING_TRANSACTIONS: database::Budget = database::Budget::of(0);
     const GET_OVERVIEW_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const CREATE_PAIRING_TOKEN_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const ISSUE_PAIRING_TOKEN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const REGISTER_MACHINE_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const HEARTBEAT_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const MACHINE_HEARTBEAT_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_MACHINES_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const REGISTER_PROJECT_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const LIST_PROJECTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_FLEET_PROJECTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const DISPATCH_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const LIST_RUNS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_FLEET_RUNS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const CLAIM_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const REPORT_RUN_OUTCOME_TRANSACTIONS: database::Budget = database::Budget::of(1);
 
@@ -155,10 +155,10 @@ impl crate::grpc::whole::public::GarimpoService for Ci {
         }))
     }
 
-    async fn create_pairing_token(
+    async fn issue_pairing_token(
         &self,
-        request: tonic::Request<crate::grpc::whole::public::CreateFleetPairingTokenRequest>,
-    ) -> Result<tonic::Response<crate::proto::CreateFleetPairingTokenResponse>, tonic::Status> {
+        request: tonic::Request<crate::grpc::whole::public::IssuePairingTokenRequest>,
+    ) -> Result<tonic::Response<crate::proto::IssuePairingTokenResponse>, tonic::Status> {
         let token = admin_token(request.metadata())?;
         let label = request.into_inner().label;
         let created = features::ci::create_pairing_token(
@@ -170,7 +170,7 @@ impl crate::grpc::whole::public::GarimpoService for Ci {
         )
         .await
         .map_err(|err| ci_status(&err))?;
-        Ok(tonic::Response::new(crate::proto::CreateFleetPairingTokenResponse {
+        Ok(tonic::Response::new(crate::proto::IssuePairingTokenResponse {
             token: created.token.as_str().to_owned(),
             expires_at: Some(timestamp(created.expires_at)),
         }))
@@ -207,7 +207,7 @@ impl crate::grpc::whole::public::GarimpoService for Ci {
         }))
     }
 
-    async fn heartbeat(
+    async fn machine_heartbeat(
         &self,
         request: tonic::Request<crate::grpc::whole::public::MachineHeartbeatRequest>,
     ) -> Result<tonic::Response<crate::proto::MachineHeartbeatResponse>, tonic::Status> {
@@ -267,7 +267,7 @@ impl crate::grpc::whole::public::GarimpoService for Ci {
         }))
     }
 
-    async fn list_projects(
+    async fn list_fleet_projects(
         &self,
         _: tonic::Request<crate::grpc::whole::public::ListFleetProjectsRequest>,
     ) -> Result<tonic::Response<crate::proto::ListFleetProjectsResponse>, tonic::Status> {
@@ -305,7 +305,7 @@ impl crate::grpc::whole::public::GarimpoService for Ci {
         Ok(tonic::Response::new(crate::proto::DispatchRunResponse { run: Some(run_proto(run)) }))
     }
 
-    async fn list_runs(
+    async fn list_fleet_runs(
         &self,
         request: tonic::Request<crate::grpc::whole::public::ListFleetRunsRequest>,
     ) -> Result<tonic::Response<crate::proto::ListFleetRunsResponse>, tonic::Status> {
@@ -341,16 +341,18 @@ impl crate::grpc::whole::public::GarimpoService for Ci {
         request: tonic::Request<crate::grpc::whole::public::ClaimRunRequest>,
     ) -> Result<tonic::Response<crate::proto::ClaimRunResponse>, tonic::Status> {
         let credential = worker_token(request.metadata())?;
-        let claimed =
+        let outcome =
             features::ci::claim_run(&self.state.database, &self.state.indexes, &credential)
                 .await
                 .map_err(|err| ci_status(&err))?;
-        Ok(tonic::Response::new(crate::proto::ClaimRunResponse {
-            claimed: claimed.map(|item| crate::proto::ClaimedRun {
+        let claimed = match outcome {
+            features::ci::ClaimRunOutcome::Claimed(item) => Some(crate::proto::ClaimedRun {
                 run: Some(run_proto(item.run)),
                 repo_url: item.repo_url,
             }),
-        }))
+            features::ci::ClaimRunOutcome::NoneAvailable => None,
+        };
+        Ok(tonic::Response::new(crate::proto::ClaimRunResponse { claimed }))
     }
 
     async fn report_run_outcome(

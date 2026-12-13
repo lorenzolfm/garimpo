@@ -13,7 +13,8 @@
 
 <div class="space-y-6">
   <div
-    class="flex flex-col gap-4 border-b border-outline-variant pb-5 sm:flex-row sm:items-end sm:justify-between"
+    class="flex flex-col gap-4 border-b border-outline-variant pb-5 sm:flex-row sm:items-end
+           sm:justify-between"
   >
     <div>
       <h1 class="text-xl font-semibold tracking-tight text-on-surface">Registered Projects</h1>
@@ -25,7 +26,8 @@
     <button
       type="button"
       onclick={() => (showRegisterForm = !showRegisterForm)}
-      class="rounded bg-primary px-3.5 py-2 font-mono text-xs font-semibold text-on-primary transition-colors duration-150 hover:bg-primary/90"
+      class="rounded bg-primary px-3.5 py-2 font-mono text-xs font-semibold text-on-primary
+             transition-colors duration-150 hover:bg-primary/90"
     >
       + Register Project
     </button>
@@ -33,7 +35,8 @@
 
   {#if !data.backendOk}
     <div
-      class="rounded border border-error/40 bg-error-container/20 px-4 py-3 font-mono text-xs text-error"
+      class="rounded border border-error/40 bg-error-container/20 px-4 py-3 font-mono text-xs
+             text-error"
     >
       Unable to reach garimpo gRPC control plane at {data.grpcTarget}.
     </div>
@@ -41,7 +44,8 @@
 
   {#if form?.error}
     <div
-      class="rounded border border-error/40 bg-error-container/20 px-4 py-3 font-mono text-xs text-error"
+      class="rounded border border-error/40 bg-error-container/20 px-4 py-3 font-mono text-xs
+             text-error"
     >
       {form.error}
       {#if form.unauthenticated}
@@ -52,7 +56,8 @@
 
   {#if form?.ok && form.action === "dispatchRun" && form.run}
     <div
-      class="rounded border border-secondary/40 bg-secondary/10 px-4 py-3 font-mono text-xs text-secondary flex items-center justify-between"
+      class="rounded border border-secondary/40 bg-secondary/10 px-4 py-3 font-mono text-xs
+             text-secondary flex items-center justify-between"
     >
       <span>Queued {form.run.jobType} for {form.run.projectName} ({form.run.gitRef})</span>
       <a href="/runs" class="underline text-primary">View in Runs →</a>
@@ -98,7 +103,9 @@
             type="text"
             required
             placeholder="garimpo-core"
-            class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest px-3 py-2 font-mono text-xs text-on-surface focus:border-primary focus:outline-none"
+            class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest
+                   px-3 py-2 font-mono text-xs text-on-surface focus:border-primary
+                   focus:outline-none"
           />
         </div>
 
@@ -115,7 +122,9 @@
             type="text"
             value="main"
             required
-            class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest px-3 py-2 font-mono text-xs text-on-surface focus:border-primary focus:outline-none"
+            class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest
+                   px-3 py-2 font-mono text-xs text-on-surface focus:border-primary
+                   focus:outline-none"
           />
         </div>
 
@@ -132,7 +141,9 @@
             type="text"
             required
             placeholder="https://github.com/org/repo.git"
-            class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest px-3 py-2 font-mono text-xs text-on-surface focus:border-primary focus:outline-none"
+            class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest
+                   px-3 py-2 font-mono text-xs text-on-surface focus:border-primary
+                   focus:outline-none"
           />
         </div>
 
@@ -146,7 +157,9 @@
           <select
             id="proj-system"
             name="targetNixSystem"
-            class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest px-3 py-2 font-mono text-xs text-on-surface focus:border-primary focus:outline-none"
+            class="mt-1.5 w-full rounded border border-outline-variant bg-surface-container-lowest
+                   px-3 py-2 font-mono text-xs text-on-surface focus:border-primary
+                   focus:outline-none"
           >
             {#each NIX_SYSTEMS as sys (sys)}
               <option value={sys}>{sys}</option>
@@ -157,7 +170,8 @@
         <div class="flex items-end justify-end">
           <button
             type="submit"
-            class="rounded bg-primary px-4 py-2 font-mono text-xs font-semibold text-on-primary hover:bg-primary/90"
+            class="rounded bg-primary px-4 py-2 font-mono text-xs font-semibold text-on-primary
+                   hover:bg-primary/90"
           >
             Save Project
           </button>
@@ -178,13 +192,15 @@
       <div class="divide-y divide-outline-variant/60">
         {#each data.projects as project (project.id)}
           <div
-            class="flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-center sm:justify-between hover:bg-surface-container-high/30 transition-colors duration-100"
+            class="flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-center sm:justify-between
+                   hover:bg-surface-container-high/30 transition-colors duration-100"
           >
             <div class="min-w-0 space-y-1">
               <div class="flex items-center gap-2.5">
                 <span class="font-mono text-sm font-semibold text-on-surface">{project.name}</span>
                 <span
-                  class="rounded border border-outline-variant bg-surface-container-lowest px-2 py-0.5 font-mono text-[11px] text-on-surface-variant"
+                  class="rounded border border-outline-variant bg-surface-container-lowest px-2
+                         py-0.5 font-mono text-[11px] text-on-surface-variant"
                 >
                   {project.targetNixSystem}
                 </span>
@@ -206,7 +222,9 @@
               <select
                 name="jobType"
                 aria-label="Job type for {project.name}"
-                class="rounded border border-outline-variant bg-surface-container-lowest px-2.5 py-1.5 font-mono text-xs text-on-surface focus:border-primary focus:outline-none"
+                class="rounded border border-outline-variant bg-surface-container-lowest px-2.5
+                       py-1.5 font-mono text-xs text-on-surface focus:border-primary
+                       focus:outline-none"
               >
                 <option value="nix_build">nix build</option>
                 <option value="cargo_test">cargo test</option>
@@ -215,7 +233,8 @@
               </select>
               <button
                 type="submit"
-                class="rounded border border-primary/40 bg-primary/10 px-3 py-1.5 font-mono text-xs font-medium text-primary hover:bg-primary/20 transition-colors duration-150"
+                class="rounded border border-primary/40 bg-primary/10 px-3 py-1.5 font-mono text-xs
+                       font-medium text-primary hover:bg-primary/20 transition-colors duration-150"
               >
                 Dispatch
               </button>

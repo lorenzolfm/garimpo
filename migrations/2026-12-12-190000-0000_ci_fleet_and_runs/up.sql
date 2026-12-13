@@ -40,7 +40,7 @@ CREATE TABLE ci_pairing_tokens (
   id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   token_blind_index pairing_token_blind_index NOT NULL UNIQUE,
   token_sealed sealed_sensitive NOT NULL,
-  label TEXT NOT NULL DEFAULT '' CHECK (char_length(label) <= 128),
+  label TEXT NOT NULL CHECK (char_length(label) <= 128),
   expires_at TIMESTAMPTZ NOT NULL,
   used_at TIMESTAMPTZ,
   used_by_machine_id BIGINT REFERENCES ci_machines(id) ON DELETE SET NULL,
@@ -54,8 +54,10 @@ CREATE TABLE ci_projects (
   public_id uuidv7 NOT NULL UNIQUE,
   name TEXT NOT NULL UNIQUE CHECK (length(name) > 0 AND char_length(name) <= 128),
   repo_url TEXT NOT NULL CHECK (length(repo_url) > 0 AND char_length(repo_url) <= 512),
-  default_branch TEXT NOT NULL CHECK (length(default_branch) > 0 AND char_length(default_branch) <= 128),
-  target_nix_system TEXT NOT NULL CHECK (length(target_nix_system) > 0 AND char_length(target_nix_system) <= 64),
+  default_branch TEXT NOT NULL
+    CHECK (length(default_branch) > 0 AND char_length(default_branch) <= 128),
+  target_nix_system TEXT NOT NULL
+    CHECK (length(target_nix_system) > 0 AND char_length(target_nix_system) <= 64),
   created_at TIMESTAMPTZ NOT NULL
 );
 
@@ -66,10 +68,11 @@ CREATE TABLE ci_runs (
   machine_id BIGINT REFERENCES ci_machines(id) ON DELETE SET NULL,
   git_ref TEXT NOT NULL CHECK (length(git_ref) > 0 AND char_length(git_ref) <= 256),
   job_type ci_job_type NOT NULL,
-  target_nix_system TEXT NOT NULL CHECK (length(target_nix_system) > 0 AND char_length(target_nix_system) <= 64),
+  target_nix_system TEXT NOT NULL
+    CHECK (length(target_nix_system) > 0 AND char_length(target_nix_system) <= 64),
   status ci_run_status NOT NULL,
   exit_code INTEGER,
-  log_tail TEXT NOT NULL DEFAULT '',
+  log_tail TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL,
   started_at TIMESTAMPTZ,
   finished_at TIMESTAMPTZ

@@ -1,7 +1,3 @@
-use std::fmt::Write as _;
-
-pub use crate::proto;
-
 const LOG_TAIL_MAX_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -159,9 +155,10 @@ pub async fn pair_machine(
     let config_path = options.config.clone().unwrap_or_else(default_config_path);
 
     let mut client =
-        proto::garimpo_service_client::GarimpoServiceClient::connect(endpoint.clone()).await?;
+        crate::proto::garimpo_service_client::GarimpoServiceClient::connect(endpoint.clone())
+            .await?;
     let response = client
-        .register_machine(proto::RegisterMachineRequest {
+        .register_machine(crate::proto::RegisterMachineRequest {
             pairing_token: options.token.clone(),
             name: name.clone(),
             os: host.os().to_owned(),
@@ -211,12 +208,12 @@ fn job_command(job_type: &str) -> (&'static str, &'static [&'static str]) {
     }
 }
 
-async fn execute_run(claimed: &proto::ClaimedRun) -> (bool, i32, String) {
+async fn execute_run(claimed: &crate::proto::ClaimedRun) -> (bool, i32, String) {
     let Some(run) = &claimed.run else {
         return (false, 1, "claimed run payload missing run details".to_owned());
     };
     let workdir = std::env::temp_dir().join(format!("garimpo-run-{}", run.id));
-    let _ = std::fs::remove_dir_all(&workdir);
+    drop(std::fs::remove_dir_all(&workdir));
     if let Err(error) = std::fs::create_dir_all(&workdir) {
         return (false, 1, format!("failed to create workdir: {error}"));
     }
@@ -240,13 +237,15 @@ async fn execute_run(claimed: &proto::ClaimedRun) -> (bool, i32, String) {
             output.status.success()
         },
         Err(error) => {
-            let _ = writeln!(log, "failed to spawn git clone: {error}");
+            log.push_str("failed to spawn git clone: ");
+            log.push_str(&error.to_string());
+            log.push('\n');
             false
         },
     };
 
     if !clone_ok {
-        let _ = std::fs::remove_dir_all(&workdir);
+        drop(std::fs::remove_dir_all(&workdir));
         return (false, 1, truncate_tail(&log));
     }
 
@@ -262,22 +261,28 @@ async fn execute_run(claimed: &proto::ClaimedRun) -> (bool, i32, String) {
             (output.status.success(), code)
         },
         Err(error) => {
-            let _ = writeln!(log, "failed to spawn {program}: {error}");
+            log.push_str("failed to spawn ");
+            log.push_str(program);
+            log.push_str(": ");
+            log.push_str(&error.to_string());
+            log.push('\n');
             (false, 127)
         },
     };
 
-    let _ = std::fs::remove_dir_all(&workdir);
+    drop(std::fs::remove_dir_all(&workdir));
     (succeeded, exit_code, truncate_tail(&log))
 }
 
 async fn send_heartbeat(
-    client: &mut proto::garimpo_service_client::GarimpoServiceClient<tonic::transport::Channel>,
+    client: &mut crate::proto::garimpo_service_client::GarimpoServiceClient<
+        tonic::transport::Channel,
+    >,
     host: crate::HostInfo,
     credential: &str,
 ) -> Result<(), WorkerError> {
     let req = with_bearer(
-        proto::MachineHeartbeatRequest {
+        crate::proto::MachineHeartbeatRequest {
             os: host.os().to_owned(),
             arch: host.arch().to_owned(),
             nix_system: host.nix_system().as_str().to_owned(),
@@ -285,7 +290,7 @@ async fn send_heartbeat(
         },
         credential,
     )?;
-    client.heartbeat(req).await?;
+    client.machine_heartbeat(req).await?;
     Ok(())
 }
 
@@ -298,7 +303,8 @@ pub async fn run_daemon(
     let host = crate::HostInfo::detect()?;
 
     let mut client =
-        proto::garimpo_service_client::GarimpoServiceClient::connect(creds.server.clone()).await?;
+        crate::proto::garimpo_service_client::GarimpoServiceClient::connect(creds.server.clone())
+            .await?;
 
     send_heartbeat(&mut client, host, &creds.credential).await?;
     writeln!(
@@ -318,7 +324,7 @@ pub async fn run_daemon(
     heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        let claim_req = with_bearer(proto::ClaimRunRequest {}, &creds.credential)?;
+        let claim_req = with_bearer(crate::proto::ClaimRunRequest {}, &creds.credential)?;
         let claimed = client.claim_run(claim_req).await?.into_inner().claimed;
 
         if let Some(claimed_run) = claimed
@@ -334,7 +340,7 @@ pub async fn run_daemon(
             let (succeeded, exit_code, log_tail) = execute_run(&claimed_run).await;
             let status = if succeeded { "succeeded" } else { "failed" };
             let report_req = with_bearer(
-                proto::ReportRunOutcomeRequest {
+                crate::proto::ReportRunOutcomeRequest {
                     run_id: run.id.clone(),
                     status: status.to_owned(),
                     exit_code: Some(exit_code),

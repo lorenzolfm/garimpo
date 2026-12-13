@@ -6,14 +6,14 @@ import "google/protobuf/timestamp.proto";
 service GarimpoService {
   rpc Ping(PingRequest) returns (PingResponse);
   rpc GetOverview(GetOverviewRequest) returns (GetOverviewResponse);
-  rpc CreatePairingToken(CreateFleetPairingTokenRequest) returns (CreateFleetPairingTokenResponse);
+  rpc IssuePairingToken(IssuePairingTokenRequest) returns (IssuePairingTokenResponse);
   rpc RegisterMachine(RegisterMachineRequest) returns (RegisterMachineResponse);
-  rpc Heartbeat(MachineHeartbeatRequest) returns (MachineHeartbeatResponse);
+  rpc MachineHeartbeat(MachineHeartbeatRequest) returns (MachineHeartbeatResponse);
   rpc ListMachines(ListMachinesRequest) returns (ListMachinesResponse);
   rpc RegisterProject(RegisterProjectRequest) returns (RegisterProjectResponse);
-  rpc ListProjects(ListFleetProjectsRequest) returns (ListFleetProjectsResponse);
+  rpc ListFleetProjects(ListFleetProjectsRequest) returns (ListFleetProjectsResponse);
   rpc DispatchRun(DispatchRunRequest) returns (DispatchRunResponse);
-  rpc ListRuns(ListFleetRunsRequest) returns (ListFleetRunsResponse);
+  rpc ListFleetRuns(ListFleetRunsRequest) returns (ListFleetRunsResponse);
   rpc ClaimRun(ClaimRunRequest) returns (ClaimRunResponse);
   rpc ReportRunOutcome(ReportRunOutcomeRequest) returns (ReportRunOutcomeResponse);
 }
@@ -71,11 +71,11 @@ message GetOverviewResponse {
   repeated FleetRun runs = 4;
 }
 
-message CreateFleetPairingTokenRequest {
+message IssuePairingTokenRequest {
   string label = 1;
 }
 
-message CreateFleetPairingTokenResponse {
+message IssuePairingTokenResponse {
   string token = 1;
   google.protobuf.Timestamp expires_at = 2;
 }

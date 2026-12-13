@@ -1,5 +1,4 @@
 use base64::Engine as _;
-use std::collections::HashMap;
 
 pub const PAIRING_TOKEN_TTL: std::time::Duration = std::time::Duration::from_mins(15);
 
@@ -141,6 +140,12 @@ pub struct ClaimedRun {
     pub repo_url: String,
 }
 
+#[must_use]
+pub enum ClaimRunOutcome {
+    Claimed(Box<ClaimedRun>),
+    NoneAvailable,
+}
+
 fn generate_secret_text() -> Result<zeroize::Zeroizing<String>, getrandom::Error> {
     let mut bytes = zeroize::Zeroizing::new([0_u8; SECRET_BYTES]);
     getrandom::fill(&mut *bytes)?;
@@ -167,7 +172,8 @@ fn validate_nix_system(field: &'static str, raw: &str) -> Result<String, Error> 
     if !SUPPORTED_NIX_SYSTEMS.contains(&trimmed) {
         return Err(Error::InvalidArgument {
             field,
-            message: "must be one of x86_64-linux, aarch64-linux, i686-linux, x86_64-darwin, aarch64-darwin",
+            message: "must be one of x86_64-linux, aarch64-linux, i686-linux, \
+                      x86_64-darwin, aarch64-darwin",
         });
     }
     Ok(trimmed.to_owned())
@@ -222,9 +228,9 @@ fn truncate_log_tail(raw: &str) -> String {
 async fn require_operator_session(
     connection: &mut database::WriteConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
-) -> Result<database::queries::admin_users::ActiveAdmin, Error> {
+) -> Result<(), Error> {
     match crate::admin_sessions::fresh_session(connection, digest).await? {
-        std::ops::ControlFlow::Continue(admin) => Ok(admin),
+        std::ops::ControlFlow::Continue(_) => Ok(()),
         std::ops::ControlFlow::Break(crate::admin_sessions::FreshRefused::NoSession) => {
             Err(Error::Unauthenticated)
         },
@@ -239,9 +245,9 @@ fn enrich_runs(
     projects: &[database::queries::ci_fleet_projects::Project],
     machines: &[database::queries::ci_machines::Machine],
 ) -> Vec<RunSummary> {
-    let project_map: HashMap<i64, (database::types::Uuidv7, &str)> =
+    let project_map: std::collections::HashMap<i64, (database::types::Uuidv7, &str)> =
         projects.iter().map(|p| (*p.id, (p.public_id, p.name.as_str()))).collect();
-    let machine_map: HashMap<i64, (database::types::Uuidv7, &str)> =
+    let machine_map: std::collections::HashMap<i64, (database::types::Uuidv7, &str)> =
         machines.iter().map(|m| (*m.id, (m.public_id, m.name.as_str()))).collect();
 
     runs.into_iter()
@@ -388,10 +394,9 @@ pub async fn create_pairing_token(
     let digest = admin_token.digest();
     let result = database
         .write(async move |connection| {
-            let _admin = match require_operator_session(connection, &digest).await {
-                Ok(admin) => admin,
-                Err(err) => return Ok(Err(err)),
-            };
+            if let Err(err) = require_operator_session(connection, &digest).await {
+                return Ok(Err(err));
+            }
             let expires_at = connection.now().get() + PAIRING_TOKEN_TTL;
             let row = database::queries::ci_pairing_tokens::create(
                 connection,
@@ -538,10 +543,9 @@ pub async fn register_project(
     let digest = admin_token.digest();
     database
         .write(async move |connection| {
-            let _admin = match require_operator_session(connection, &digest).await {
-                Ok(admin) => admin,
-                Err(err) => return Ok(Err(err)),
-            };
+            if let Err(err) = require_operator_session(connection, &digest).await {
+                return Ok(Err(err));
+            }
             if database::queries::ci_fleet_projects::find_by_name(connection, &name)
                 .await?
                 .is_some()
@@ -575,10 +579,9 @@ pub async fn dispatch_run(
     let digest = admin_token.digest();
     database
         .write(async move |connection| {
-            let _admin = match require_operator_session(connection, &digest).await {
-                Ok(admin) => admin,
-                Err(err) => return Ok(Err(err)),
-            };
+            if let Err(err) = require_operator_session(connection, &digest).await {
+                return Ok(Err(err));
+            }
             let Some(project) = database::queries::ci_fleet_projects::find_by_public_id(
                 connection,
                 project_public_id,
@@ -619,7 +622,7 @@ pub async fn claim_run(
     database: &database::Pool,
     indexes: &blind_index::Indexes,
     worker_credential: &str,
-) -> Result<Option<ClaimedRun>, Error> {
+) -> Result<ClaimRunOutcome, Error> {
     if worker_credential.trim().is_empty() {
         return Err(Error::Unauthenticated);
     }
@@ -642,7 +645,7 @@ pub async fn claim_run(
             )
             .await?
             else {
-                return Ok(Ok(None));
+                return Ok(Ok(ClaimRunOutcome::NoneAvailable));
             };
             let Some(project) =
                 database::queries::ci_fleet_projects::find_by_id(connection, run.project_id)
@@ -650,7 +653,7 @@ pub async fn claim_run(
             else {
                 return Ok(Err(Error::NotFound { entity: "project" }));
             };
-            Ok(Ok(Some(ClaimedRun {
+            Ok(Ok(ClaimRunOutcome::Claimed(Box::new(ClaimedRun {
                 run: RunSummary {
                     public_id: run.public_id,
                     project_public_id: project.public_id,
@@ -668,7 +671,7 @@ pub async fn claim_run(
                     finished_at: run.finished_at,
                 },
                 repo_url: project.repo_url,
-            })))
+            }))))
         })
         .await?
 }
