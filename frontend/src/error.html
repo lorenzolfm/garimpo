@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>%sveltekit.status% · garimpo</title>
+    <style>
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 1.5rem;
+        background-color: #09090b;
+        color: #f4f4f5;
+        font-family:
+          ui-sans-serif,
+          system-ui,
+          -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          Roboto,
+          "Helvetica Neue",
+          Arial,
+          sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      main {
+        width: 100%;
+        max-width: 28rem;
+        border: 1px solid #27272a;
+        border-radius: 0.5rem;
+        background-color: rgba(24, 24, 27, 0.5);
+        padding: 2rem;
+      }
+
+      .status {
+        margin: 0;
+        font-family:
+          ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New",
+          monospace;
+        font-size: 0.875rem;
+        font-weight: 600;
+        letter-spacing: 0.05em;
+        color: #fbbf24;
+      }
+
+      h1 {
+        margin: 0.5rem 0 0;
+        font-size: 1.5rem;
+        font-weight: 600;
+        letter-spacing: -0.025em;
+        line-height: 2rem;
+        color: #f4f4f5;
+      }
+
+      .message {
+        margin: 0.75rem 0 0;
+        font-size: 0.875rem;
+        line-height: 1.625;
+        color: #a1a1aa;
+      }
+
+      .actions {
+        margin-top: 1.5rem;
+      }
+
+      a {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 0.375rem;
+        background-color: #f59e0b;
+        padding: 0.5rem 1rem;
+        font-size: 0.875rem;
+        font-weight: 500;
+        color: #09090b;
+        text-decoration: none;
+      }
+
+      a:hover {
+        background-color: #fbbf24;
+      }
+
+      a:focus-visible {
+        outline: 2px solid #fbbf24;
+        outline-offset: 2px;
+      }
+    </style>
+  </head>
+  <body>
+    <main aria-labelledby="error-heading">
+      <p class="status">%sveltekit.status%</p>
+      <h1 id="error-heading">Something went wrong</h1>
+      <p class="message">%sveltekit.error.message%</p>
+      <div class="actions">
+        <a href="/">Back to Overview</a>
+      </div>
+    </main>
+  </body>
+</html>
