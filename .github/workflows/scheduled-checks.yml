@@ -23,15 +23,6 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-    env:
-      TRUSTED_SELF_HOSTED: >-
-        ${{
-          vars.SELF_HOSTED_RUNNER != ''
-          && (github.event_name == 'schedule'
-              || (github.event_name == 'workflow_dispatch'
-                  && github.actor == 'lorenzolfm'
-                  && github.triggering_actor == 'lorenzolfm'))
-        }}
     steps:
       - name: Validate workflow variables
         id: validate
@@ -72,8 +63,11 @@ jobs:
             connect-timeout = 5
             fallback = true
 
+      # Restore-only: ci.yml is the one writer of the nix-ci- key. A save here
+      # would claim the key with this smaller closure, and ci.yml never saves
+      # over a primary-key hit.
       - name: Cache Nix store (GitHub-hosted fallback)
-        if: ${{ env.TRUSTED_SELF_HOSTED != 'true' }}
+        if: ${{ runner.environment == 'github-hosted' }}
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
         with:
           primary-key: >-
@@ -81,8 +75,7 @@ jobs:
             'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock',
             '**/Cargo.toml', 'frontend/package-lock.json') }}
           restore-prefixes-first-match: nix-ci-${{ runner.os }}-${{ runner.arch }}-
-          save: ${{ github.ref == 'refs/heads/main' }}
-          gc-max-store-size: 4G
+          save: false
 
       - name: Online advisories (dev deny)
         id: deny
