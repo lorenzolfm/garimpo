@@ -972,6 +972,16 @@ dependencies = [
 [[package]]
 name = "garimpo-worker"
 version = "0.1.0"
+dependencies = [
+ "prost",
+ "prost-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
 
 [[package]]
 name = "getrandom"

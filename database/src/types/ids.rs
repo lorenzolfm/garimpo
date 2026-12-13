@@ -48,4 +48,8 @@ diesel_ids!(
     AdminLogId(i64) as BigInt,
     AdminPermissionId(i64) as BigInt,
     AdminPasskeyId(i32) as Integer,
+    CiMachineId(i64) as BigInt,
+    CiPairingTokenId(i64) as BigInt,
+    CiProjectId(i64) as BigInt,
+    CiRunId(i64) as BigInt,
 );

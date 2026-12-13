@@ -184,6 +184,8 @@ sealed_columns! {
 #[diesel(sql_type = crate::schema::sql_types::KeyCheckBlindIndex)]
 #[diesel(sql_type = crate::schema::sql_types::AdminEmailLowerBlindIndex)]
 #[diesel(sql_type = crate::schema::sql_types::AdminRecoveryCodeBlindIndex)]
+#[diesel(sql_type = crate::schema::sql_types::PairingTokenBlindIndex)]
+#[diesel(sql_type = crate::schema::sql_types::WorkerCredentialBlindIndex)]
 pub struct BlindIndex<T: blind_index::Tag>(
     [u8; blind_index::TAG_BYTES],
     std::marker::PhantomData<fn() -> T>,
@@ -302,6 +304,10 @@ blind_index_columns! {
         crate::schema::sql_types::AdminEmailLowerBlindIndex, "admin_email_lower_blind_index";
     blind_index::AdminRecoveryCodeBlindIndex:
         crate::schema::sql_types::AdminRecoveryCodeBlindIndex, "admin_recovery_code_blind_index";
+    blind_index::PairingTokenBlindIndex:
+        crate::schema::sql_types::PairingTokenBlindIndex, "pairing_token_blind_index";
+    blind_index::WorkerCredentialBlindIndex:
+        crate::schema::sql_types::WorkerCredentialBlindIndex, "worker_credential_blind_index";
 }
 
 #[cfg(test)]

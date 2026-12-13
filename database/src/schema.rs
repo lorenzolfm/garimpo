@@ -54,6 +54,14 @@ pub mod sql_types {
     pub struct Argon2idHash;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "ci_job_type"))]
+    pub struct CiJobType;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "ci_run_status"))]
+    pub struct CiRunStatus;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "client_address"))]
     pub struct ClientAddress;
 
@@ -114,6 +122,10 @@ pub mod sql_types {
     pub struct OutboxKind;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "pairing_token_blind_index"))]
+    pub struct PairingTokenBlindIndex;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "positive_integer"))]
     pub struct PositiveInteger;
 
@@ -156,6 +168,10 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "webauthn_challenge"))]
     pub struct WebauthnChallenge;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "worker_credential_blind_index"))]
+    pub struct WorkerCredentialBlindIndex;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "webauthn_counter"))]
@@ -457,6 +473,83 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::PositiveInteger;
+    use super::sql_types::WorkerCredentialBlindIndex;
+    use super::sql_types::SealedSensitive;
+
+    ci_machines (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        name -> Text,
+        os -> Text,
+        arch -> Text,
+        nix_system -> Text,
+        cpu_cores -> PositiveInteger,
+        credential_blind_index -> WorkerCredentialBlindIndex,
+        credential_sealed -> SealedSensitive,
+        last_heartbeat_at -> Timestamptz,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::PairingTokenBlindIndex;
+    use super::sql_types::SealedSensitive;
+
+    ci_pairing_tokens (id) {
+        id -> Int8,
+        token_blind_index -> PairingTokenBlindIndex,
+        token_sealed -> SealedSensitive,
+        label -> Text,
+        expires_at -> Timestamptz,
+        used_at -> Nullable<Timestamptz>,
+        used_by_machine_id -> Nullable<Int8>,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+
+    ci_projects (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        name -> Text,
+        repo_url -> Text,
+        default_branch -> Text,
+        target_nix_system -> Text,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::CiJobType;
+    use super::sql_types::CiRunStatus;
+
+    ci_runs (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        project_id -> Int8,
+        machine_id -> Nullable<Int8>,
+        git_ref -> Text,
+        job_type -> CiJobType,
+        target_nix_system -> Text,
+        status -> CiRunStatus,
+        exit_code -> Nullable<Int4>,
+        log_tail -> Text,
+        created_at -> Timestamptz,
+        started_at -> Nullable<Timestamptz>,
+        finished_at -> Nullable<Timestamptz>,
+    }
+}
+
 diesel::joinable!(admin_log_answers -> admin_logs (admin_log_id));
 diesel::joinable!(admin_logs -> admin_sessions (admin_session_id));
 diesel::joinable!(admin_passkey_challenges -> admin_users (admin_user_id));
@@ -468,5 +561,8 @@ diesel::joinable!(admin_user_recovery_codes -> admin_user_totps (admin_user_totp
 diesel::joinable!(admin_user_totp_enrolments -> admin_users (admin_user_id));
 diesel::joinable!(admin_user_totps -> admin_user_totp_enrolments (enrolment_id));
 diesel::joinable!(admin_user_totps -> admin_users (admin_user_id));
+diesel::joinable!(ci_pairing_tokens -> ci_machines (used_by_machine_id));
+diesel::joinable!(ci_runs -> ci_machines (machine_id));
+diesel::joinable!(ci_runs -> ci_projects (project_id));
 diesel::joinable!(cron_runs -> crons (key));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));

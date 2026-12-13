@@ -1,3 +1,5 @@
+pub mod client;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "\
@@ -5,6 +7,8 @@ usage: garimpo-worker <command>
 
 commands:
   info       show detected machine capabilities and nix system
+  pair       pair this machine with a garimpo server (--server <target> --token <token> [--name <name>] [--config <path>])
+  run        run the worker daemon ([--config <path>] [--poll-interval <secs>] [--heartbeat-interval <secs>] [--once])
   --version  print garimpo-worker version
   --help     show this help message";
 
@@ -14,8 +18,32 @@ const _: () =
     assert!(NixSystem::from_rust_target(std::env::consts::ARCH, std::env::consts::OS).is_some());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairOptions {
+    pub server: String,
+    pub token: String,
+    pub name: Option<String>,
+    pub config: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonOptions {
+    pub config: Option<std::path::PathBuf>,
+    pub poll_interval_secs: u64,
+    pub heartbeat_interval_secs: u64,
+    pub once: bool,
+}
+
+impl Default for DaemonOptions {
+    fn default() -> Self {
+        Self { config: None, poll_interval_secs: 5, heartbeat_interval_secs: 20, once: false }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Info,
+    Pair(PairOptions),
+    Run(DaemonOptions),
     Version,
     Help,
 }
@@ -26,6 +54,9 @@ pub enum UsageError {
     NonUtf8Argument,
     UnknownCommand(String),
     UnexpectedArgument(String),
+    MissingOptionValue(&'static str),
+    MissingRequiredOption(&'static str),
+    InvalidOptionValue(&'static str, String),
 }
 
 impl std::fmt::Display for UsageError {
@@ -37,11 +68,115 @@ impl std::fmt::Display for UsageError {
             Self::UnexpectedArgument(argument) => {
                 write!(f, "unexpected argument: {argument}\n\n{USAGE}")
             },
+            Self::MissingOptionValue(flag) => {
+                write!(f, "missing value for {flag}\n\n{USAGE}")
+            },
+            Self::MissingRequiredOption(flag) => {
+                write!(f, "missing required option {flag}\n\n{USAGE}")
+            },
+            Self::InvalidOptionValue(flag, value) => {
+                write!(f, "invalid value for {flag}: {value}\n\n{USAGE}")
+            },
         }
     }
 }
 
 impl std::error::Error for UsageError {}
+
+fn next_utf8<I, S>(iter: &mut I) -> Result<Option<String>, UsageError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    match iter.next() {
+        None => Ok(None),
+        Some(value) => value
+            .as_ref()
+            .to_str()
+            .map(|text| Some(text.to_owned()))
+            .ok_or(UsageError::NonUtf8Argument),
+    }
+}
+
+fn parse_pair<I, S>(iter: &mut I) -> Result<PairOptions, UsageError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut server = None;
+    let mut token = None;
+    let mut name = None;
+    let mut config = None;
+
+    while let Some(arg) = next_utf8(iter)? {
+        match arg.as_str() {
+            "--server" => {
+                let value = next_utf8(iter)?.ok_or(UsageError::MissingOptionValue("--server"))?;
+                server = Some(value);
+            },
+            "--token" => {
+                let value = next_utf8(iter)?.ok_or(UsageError::MissingOptionValue("--token"))?;
+                token = Some(value);
+            },
+            "--name" => {
+                let value = next_utf8(iter)?.ok_or(UsageError::MissingOptionValue("--name"))?;
+                name = Some(value);
+            },
+            "--config" => {
+                let value = next_utf8(iter)?.ok_or(UsageError::MissingOptionValue("--config"))?;
+                config = Some(std::path::PathBuf::from(value));
+            },
+            _ => return Err(UsageError::UnexpectedArgument(arg)),
+        }
+    }
+
+    let server = server.ok_or(UsageError::MissingRequiredOption("--server"))?;
+    let token = token.ok_or(UsageError::MissingRequiredOption("--token"))?;
+    Ok(PairOptions { server, token, name, config })
+}
+
+fn parse_run<I, S>(iter: &mut I) -> Result<DaemonOptions, UsageError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut options = DaemonOptions::default();
+
+    while let Some(arg) = next_utf8(iter)? {
+        match arg.as_str() {
+            "--config" => {
+                let value = next_utf8(iter)?.ok_or(UsageError::MissingOptionValue("--config"))?;
+                options.config = Some(std::path::PathBuf::from(value));
+            },
+            "--poll-interval" => {
+                let value =
+                    next_utf8(iter)?.ok_or(UsageError::MissingOptionValue("--poll-interval"))?;
+                let secs = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or(UsageError::InvalidOptionValue("--poll-interval", value))?;
+                options.poll_interval_secs = secs;
+            },
+            "--heartbeat-interval" => {
+                let value = next_utf8(iter)?
+                    .ok_or(UsageError::MissingOptionValue("--heartbeat-interval"))?;
+                let secs = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or(UsageError::InvalidOptionValue("--heartbeat-interval", value))?;
+                options.heartbeat_interval_secs = secs;
+            },
+            "--once" => {
+                options.once = true;
+            },
+            _ => return Err(UsageError::UnexpectedArgument(arg)),
+        }
+    }
+
+    Ok(options)
+}
 
 impl Command {
     pub fn parse<I, S>(args: I) -> Result<Self, UsageError>
@@ -56,19 +191,29 @@ impl Command {
         let Some(first) = first.as_ref().to_str() else {
             return Err(UsageError::NonUtf8Argument);
         };
-        let command = match first {
-            "info" => Self::Info,
-            "--version" | "-V" | "version" => Self::Version,
-            "--help" | "-h" | "help" => Self::Help,
-            other => return Err(UsageError::UnknownCommand(other.to_owned())),
-        };
-        if let Some(extra) = iter.next() {
-            let Some(extra) = extra.as_ref().to_str() else {
-                return Err(UsageError::NonUtf8Argument);
-            };
-            return Err(UsageError::UnexpectedArgument(extra.to_owned()));
+        match first {
+            "pair" => parse_pair(&mut iter).map(Self::Pair),
+            "run" => parse_run(&mut iter).map(Self::Run),
+            "info" => {
+                if let Some(extra) = next_utf8(&mut iter)? {
+                    return Err(UsageError::UnexpectedArgument(extra));
+                }
+                Ok(Self::Info)
+            },
+            "--version" | "-V" | "version" => {
+                if let Some(extra) = next_utf8(&mut iter)? {
+                    return Err(UsageError::UnexpectedArgument(extra));
+                }
+                Ok(Self::Version)
+            },
+            "--help" | "-h" | "help" => {
+                if let Some(extra) = next_utf8(&mut iter)? {
+                    return Err(UsageError::UnexpectedArgument(extra));
+                }
+                Ok(Self::Help)
+            },
+            other => Err(UsageError::UnknownCommand(other.to_owned())),
         }
-        Ok(command)
     }
 }
 
@@ -216,6 +361,7 @@ impl HostInfo {
 pub enum RunError {
     Detect(DetectError),
     Write(std::io::Error),
+    Worker(client::WorkerError),
 }
 
 impl std::fmt::Display for RunError {
@@ -223,6 +369,7 @@ impl std::fmt::Display for RunError {
         match self {
             Self::Detect(error) => std::fmt::Display::fmt(error, f),
             Self::Write(error) => std::fmt::Display::fmt(error, f),
+            Self::Worker(error) => std::fmt::Display::fmt(error, f),
         }
     }
 }
@@ -232,6 +379,7 @@ impl std::error::Error for RunError {
         match self {
             Self::Detect(error) => Some(error),
             Self::Write(error) => Some(error),
+            Self::Worker(error) => Some(error),
         }
     }
 }
@@ -245,15 +393,25 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
             writeln!(out, "arch: {}", host.arch()).map_err(RunError::Write)?;
             writeln!(out, "nix_system: {}", host.nix_system()).map_err(RunError::Write)?;
             writeln!(out, "cpu_cores: {}", host.cpu_cores()).map_err(RunError::Write)?;
+            out.flush().map_err(RunError::Write)?;
         },
         Command::Version => {
             writeln!(out, "garimpo-worker {VERSION}").map_err(RunError::Write)?;
+            out.flush().map_err(RunError::Write)?;
         },
         Command::Help => {
             writeln!(out, "{USAGE}").map_err(RunError::Write)?;
+            out.flush().map_err(RunError::Write)?;
+        },
+        Command::Pair(options) => {
+            let runtime = tokio::runtime::Runtime::new().map_err(RunError::Write)?;
+            runtime.block_on(client::pair_machine(options, out)).map_err(RunError::Worker)?;
+        },
+        Command::Run(options) => {
+            let runtime = tokio::runtime::Runtime::new().map_err(RunError::Write)?;
+            runtime.block_on(client::run_daemon(options, out)).map_err(RunError::Worker)?;
         },
     }
-    out.flush().map_err(RunError::Write)?;
     Ok(())
 }
 
@@ -268,6 +426,32 @@ mod tests {
         assert_eq!(crate::Command::parse(["--help"]), Ok(crate::Command::Help));
         assert_eq!(crate::Command::parse(["-h"]), Ok(crate::Command::Help));
         assert_eq!(crate::Command::parse(["help"]), Ok(crate::Command::Help));
+        assert_eq!(
+            crate::Command::parse([
+                "pair",
+                "--server",
+                "127.0.0.1:50051",
+                "--token",
+                "secret-token",
+                "--name",
+                "homelab-2",
+            ]),
+            Ok(crate::Command::Pair(crate::PairOptions {
+                server: "127.0.0.1:50051".to_owned(),
+                token: "secret-token".to_owned(),
+                name: Some("homelab-2".to_owned()),
+                config: None,
+            }))
+        );
+        assert_eq!(
+            crate::Command::parse(["run", "--once", "--poll-interval", "2"]),
+            Ok(crate::Command::Run(crate::DaemonOptions {
+                config: None,
+                poll_interval_secs: 2,
+                heartbeat_interval_secs: 20,
+                once: true,
+            }))
+        );
     }
 
     #[test]
@@ -287,6 +471,10 @@ mod tests {
         assert_eq!(
             crate::Command::parse(["info", "extra"]),
             Err(crate::UsageError::UnexpectedArgument("extra".to_owned()))
+        );
+        assert_eq!(
+            crate::Command::parse(["pair", "--server", "127.0.0.1:50051"]),
+            Err(crate::UsageError::MissingRequiredOption("--token"))
         );
     }
 

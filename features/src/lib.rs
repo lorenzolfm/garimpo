@@ -8,6 +8,7 @@ pub mod admin_sessions;
 pub mod admin_step_up;
 pub mod admin_totp;
 pub mod admins;
+pub mod ci;
 pub mod cron;
 pub mod crons;
 pub mod forwarded;

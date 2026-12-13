@@ -16,10 +16,18 @@ pub enum TagId {
     KeyCheck = 2,
     AdminEmail = 3,
     AdminRecoveryCode = 4,
+    PairingToken = 5,
+    WorkerCredential = 6,
 }
 
 impl TagId {
-    pub const ALL: [Self; 3] = [Self::KeyCheck, Self::AdminEmail, Self::AdminRecoveryCode];
+    pub const ALL: [Self; 5] = [
+        Self::KeyCheck,
+        Self::AdminEmail,
+        Self::AdminRecoveryCode,
+        Self::PairingToken,
+        Self::WorkerCredential,
+    ];
 
     #[must_use]
     pub const fn to_bytes(self) -> [u8; ID_BYTES] {
@@ -131,14 +139,18 @@ enum KindId {
     AdminEmail,
     AdminRecoveryCode,
     AdminPasskeySignInChallenge,
+    PairingToken,
+    WorkerCredential,
 }
 
 impl KindId {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 6] = [
         Self::KeyCheck,
         Self::AdminEmail,
         Self::AdminRecoveryCode,
         Self::AdminPasskeySignInChallenge,
+        Self::PairingToken,
+        Self::WorkerCredential,
     ];
 
     const fn index(self) -> usize {
@@ -147,6 +159,8 @@ impl KindId {
             Self::AdminEmail => 1,
             Self::AdminRecoveryCode => 2,
             Self::AdminPasskeySignInChallenge => 3,
+            Self::PairingToken => 4,
+            Self::WorkerCredential => 5,
         }
     }
 
@@ -155,12 +169,16 @@ impl KindId {
             (Self::KeyCheck, Self::KeyCheck)
             | (Self::AdminEmail, Self::AdminEmail)
             | (Self::AdminRecoveryCode, Self::AdminRecoveryCode)
-            | (Self::AdminPasskeySignInChallenge, Self::AdminPasskeySignInChallenge) => true,
+            | (Self::AdminPasskeySignInChallenge, Self::AdminPasskeySignInChallenge)
+            | (Self::PairingToken, Self::PairingToken)
+            | (Self::WorkerCredential, Self::WorkerCredential) => true,
             (
                 Self::KeyCheck
                 | Self::AdminEmail
                 | Self::AdminRecoveryCode
-                | Self::AdminPasskeySignInChallenge,
+                | Self::AdminPasskeySignInChallenge
+                | Self::PairingToken
+                | Self::WorkerCredential,
                 _,
             ) => false,
         }
@@ -172,6 +190,8 @@ impl KindId {
             Self::AdminEmail => "admin email",
             Self::AdminRecoveryCode => "admin recovery code",
             Self::AdminPasskeySignInChallenge => "admin passkey sign-in challenge",
+            Self::PairingToken => "pairing token",
+            Self::WorkerCredential => "worker credential",
         }
     }
 
@@ -181,6 +201,8 @@ impl KindId {
             Self::AdminEmail => Some(TagId::AdminEmail),
             Self::AdminRecoveryCode => Some(TagId::AdminRecoveryCode),
             Self::AdminPasskeySignInChallenge => None,
+            Self::PairingToken => Some(TagId::PairingToken),
+            Self::WorkerCredential => Some(TagId::WorkerCredential),
         }
     }
 }
@@ -254,6 +276,8 @@ mod sealed {
     impl Sealed for crate::KeyCheckBlindIndex {}
     impl Sealed for crate::AdminEmailLowerBlindIndex {}
     impl Sealed for crate::AdminRecoveryCodeBlindIndex {}
+    impl Sealed for crate::PairingTokenBlindIndex {}
+    impl Sealed for crate::WorkerCredentialBlindIndex {}
 }
 
 #[derive(Debug, PartialEq)]
@@ -359,17 +383,74 @@ impl AdminPasskeySignInChallengeTag {
     }
 }
 
-const TAGGED_KINDS: [KindId; 4] = [
+#[derive(Debug, PartialEq)]
+pub struct PairingTokenBlindIndex([u8; TAG_BYTES]);
+
+impl Kind for PairingTokenBlindIndex {
+    const KIND: KindId = KindId::PairingToken;
+}
+
+impl PairingTokenBlindIndex {
+    #[must_use]
+    pub fn generate(indexes: &Indexes, token: &[u8]) -> Self {
+        Self(indexes.stored_tag::<Self>(token))
+    }
+}
+
+impl Tag for PairingTokenBlindIndex {
+    const ID: TagId = TagId::PairingToken;
+
+    fn as_bytes(&self) -> &[u8; TAG_BYTES] {
+        &self.0
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct WorkerCredentialBlindIndex([u8; TAG_BYTES]);
+
+impl Kind for WorkerCredentialBlindIndex {
+    const KIND: KindId = KindId::WorkerCredential;
+}
+
+impl WorkerCredentialBlindIndex {
+    #[must_use]
+    pub fn generate(indexes: &Indexes, credential: &[u8]) -> Self {
+        Self(indexes.stored_tag::<Self>(credential))
+    }
+}
+
+impl Tag for WorkerCredentialBlindIndex {
+    const ID: TagId = TagId::WorkerCredential;
+
+    fn as_bytes(&self) -> &[u8; TAG_BYTES] {
+        &self.0
+    }
+}
+
+const TAGGED_KINDS: [KindId; 6] = [
     KeyCheckBlindIndex::KIND,
     AdminEmailLowerBlindIndex::KIND,
     AdminRecoveryCodeBlindIndex::KIND,
     AdminPasskeySignInChallengeTag::KIND,
+    PairingTokenBlindIndex::KIND,
+    WorkerCredentialBlindIndex::KIND,
 ];
-const STORED_TAG_IDS: [TagId; 3] =
-    [KeyCheckBlindIndex::ID, AdminEmailLowerBlindIndex::ID, AdminRecoveryCodeBlindIndex::ID];
+const STORED_TAG_IDS: [TagId; 5] = [
+    KeyCheckBlindIndex::ID,
+    AdminEmailLowerBlindIndex::ID,
+    AdminRecoveryCodeBlindIndex::ID,
+    PairingTokenBlindIndex::ID,
+    WorkerCredentialBlindIndex::ID,
+];
 
-const KIND_NAMES: [&str; 4] =
-    [KindId::ALL[0].name(), KindId::ALL[1].name(), KindId::ALL[2].name(), KindId::ALL[3].name()];
+const KIND_NAMES: [&str; 6] = [
+    KindId::ALL[0].name(),
+    KindId::ALL[1].name(),
+    KindId::ALL[2].name(),
+    KindId::ALL[3].name(),
+    KindId::ALL[4].name(),
+    KindId::ALL[5].name(),
+];
 
 const _: () = {
     assert!(TAGGED_KINDS.len() == KindId::ALL.len());
@@ -377,14 +458,20 @@ const _: () = {
     assert!(KindId::ALL[1].same(KindId::AdminEmail));
     assert!(KindId::ALL[2].same(KindId::AdminRecoveryCode));
     assert!(KindId::ALL[3].same(KindId::AdminPasskeySignInChallenge));
+    assert!(KindId::ALL[4].same(KindId::PairingToken));
+    assert!(KindId::ALL[5].same(KindId::WorkerCredential));
     assert!(TAGGED_KINDS[0].same(KindId::KeyCheck));
     assert!(TAGGED_KINDS[1].same(KindId::AdminEmail));
     assert!(TAGGED_KINDS[2].same(KindId::AdminRecoveryCode));
     assert!(TAGGED_KINDS[3].same(KindId::AdminPasskeySignInChallenge));
+    assert!(TAGGED_KINDS[4].same(KindId::PairingToken));
+    assert!(TAGGED_KINDS[5].same(KindId::WorkerCredential));
     assert!(KindId::KeyCheck.index() == 0);
     assert!(KindId::AdminEmail.index() == 1);
     assert!(KindId::AdminRecoveryCode.index() == 2);
     assert!(KindId::AdminPasskeySignInChallenge.index() == 3);
+    assert!(KindId::PairingToken.index() == 4);
+    assert!(KindId::WorkerCredential.index() == 5);
     assert!(names_are_valid_and_distinct(&KIND_NAMES));
 };
 const _: () = {
@@ -392,15 +479,23 @@ const _: () = {
     assert!(STORED_TAG_IDS[0].discriminant() == TagId::KeyCheck.discriminant());
     assert!(STORED_TAG_IDS[1].discriminant() == TagId::AdminEmail.discriminant());
     assert!(STORED_TAG_IDS[2].discriminant() == TagId::AdminRecoveryCode.discriminant());
+    assert!(STORED_TAG_IDS[3].discriminant() == TagId::PairingToken.discriminant());
+    assert!(STORED_TAG_IDS[4].discriminant() == TagId::WorkerCredential.discriminant());
     assert!(TagId::ALL[0].discriminant() == TagId::KeyCheck.discriminant());
     assert!(TagId::ALL[1].discriminant() == TagId::AdminEmail.discriminant());
     assert!(TagId::ALL[2].discriminant() == TagId::AdminRecoveryCode.discriminant());
+    assert!(TagId::ALL[3].discriminant() == TagId::PairingToken.discriminant());
+    assert!(TagId::ALL[4].discriminant() == TagId::WorkerCredential.discriminant());
     assert!(TagId::KeyCheck.discriminant() == 2);
     assert!(TagId::AdminEmail.discriminant() == 3);
     assert!(TagId::AdminRecoveryCode.discriminant() == 4);
+    assert!(TagId::PairingToken.discriminant() == 5);
+    assert!(TagId::WorkerCredential.discriminant() == 6);
     assert!(TagId::KeyCheck.to_bytes()[0] == 0);
     assert!(TagId::AdminEmail.to_bytes()[0] == 0);
     assert!(TagId::AdminRecoveryCode.to_bytes()[0] == 0);
+    assert!(TagId::PairingToken.to_bytes()[0] == 0);
+    assert!(TagId::WorkerCredential.to_bytes()[0] == 0);
 };
 const _: () = assert!(AdminPasskeySignInChallengeTag::BYTES > 0);
 const _: () = assert!(AdminPasskeySignInChallengeTag::BYTES < MAC_BYTES);

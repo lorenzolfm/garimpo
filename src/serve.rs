@@ -208,4 +208,6 @@ async fn serve_on(
 #[cfg(test)]
 mod admin_tests;
 #[cfg(test)]
+mod ci_tests;
+#[cfg(test)]
 mod rest_tests;
