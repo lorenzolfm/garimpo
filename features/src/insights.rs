@@ -7,6 +7,36 @@ const _: () = assert!(BASELINE_DAYS_DEFAULT <= BASELINE_DAYS_MAX);
 const _: () = assert!(WEEKLY_RECHECK_DAYS == 7);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BaselineDaysError;
+
+impl std::fmt::Display for BaselineDaysError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "baseline_days must be in 1..={BASELINE_DAYS_MAX}")
+    }
+}
+
+impl std::error::Error for BaselineDaysError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BaselineDays(u16);
+
+impl BaselineDays {
+    pub const DEFAULT: Self = Self(BASELINE_DAYS_DEFAULT);
+
+    pub fn try_new(days: u16) -> Result<Self, BaselineDaysError> {
+        if !(1..=BASELINE_DAYS_MAX).contains(&days) {
+            return Err(BaselineDaysError);
+        }
+        Ok(Self(days))
+    }
+
+    #[must_use]
+    pub const fn days(self) -> u16 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IssueState {
     Open,
     Closed { closed_at: time::OffsetDateTime },
@@ -47,7 +77,7 @@ pub struct CreateInsightInput {
     pub title: database::types::insights::InsightTitle,
     pub action: database::types::insights::InsightAction,
     pub github_issue_number: Option<database::types::PositiveInteger>,
-    pub baseline_days: u16,
+    pub baseline_days: BaselineDays,
     pub threshold_ratio: database::types::insights::ThresholdRatio,
     pub reflect_window_days: database::types::insights::ReflectWindowDays,
     pub reflect_min_runs: database::types::insights::ReflectMinRuns,
@@ -78,14 +108,16 @@ pub struct ReflectSummary {
 
 #[must_use]
 pub fn evaluate_against_baseline(
-    metric: database::types::insights::InsightMetric,
     baseline: database::types::insights::MetricValue,
     result: database::types::insights::MetricValue,
     threshold: database::types::insights::ThresholdRatio,
 ) -> database::types::insights::InsightOutcomeState {
+    assert_eq!(baseline.metric(), result.metric());
+    let metric = baseline.metric();
     let b = baseline.get();
     let r = result.get();
     let t = threshold.get();
+    assert!(t > 0.0);
     if b == 0.0 {
         let regressed = if metric.is_ratio() { r >= t } else { r > 0.0 };
         return if regressed {
@@ -106,31 +138,30 @@ pub fn evaluate_against_baseline(
 
 #[must_use]
 pub fn evaluate_weekly_recheck(
-    metric: database::types::insights::InsightMetric,
     current: database::types::insights::InsightOutcomeState,
     baseline: database::types::insights::MetricValue,
     previous_result: database::types::insights::MetricValue,
     recent_result: database::types::insights::MetricValue,
     threshold: database::types::insights::ThresholdRatio,
 ) -> database::types::insights::InsightOutcomeState {
+    assert_eq!(baseline.metric(), previous_result.metric());
+    assert_eq!(baseline.metric(), recent_result.metric());
     if current == database::types::insights::InsightOutcomeState::Worse {
         return database::types::insights::InsightOutcomeState::Worse;
     }
-    let vs_baseline = evaluate_against_baseline(metric, baseline, recent_result, threshold);
+    let vs_baseline = evaluate_against_baseline(baseline, recent_result, threshold);
     if vs_baseline == database::types::insights::InsightOutcomeState::Worse {
         return database::types::insights::InsightOutcomeState::Worse;
     }
     if current == database::types::insights::InsightOutcomeState::Improved
         && vs_baseline != database::types::insights::InsightOutcomeState::Improved
     {
-        let prev = previous_result.get();
-        let recent = recent_result.get();
-        let regressed_from_prev =
-            if prev == 0.0 { recent > 0.0 } else { recent - prev >= prev * threshold.get() };
-        if regressed_from_prev {
+        let vs_previous = evaluate_against_baseline(previous_result, recent_result, threshold);
+        if vs_previous == database::types::insights::InsightOutcomeState::Worse {
             return database::types::insights::InsightOutcomeState::Worse;
         }
     }
+    assert!(current.allows_recheck_transition(current));
     current
 }
 
@@ -140,35 +171,66 @@ async fn measure_target_on_connection(
     target: &database::types::insights::InsightTarget,
     window_start: time::OffsetDateTime,
     window_end: time::OffsetDateTime,
-) -> Result<
-    (database::types::insights::MetricValue, database::types::NonNegativeInteger),
-    database::Error,
-> {
-    let runs = database::queries::performance::list_project_runs_in_window(
-        connection,
-        project_id,
-        window_start,
-        window_end,
-    )
-    .await?;
-    let jobs = database::queries::performance::list_project_jobs_in_window(
-        connection,
-        project_id,
-        window_start,
-        window_end,
-    )
-    .await?;
-    let workers = database::queries::performance::list_workers_for_performance(connection).await?;
-    let worker_ids: Vec<database::types::WorkerId> =
-        workers.iter().map(|worker| worker.id).collect();
-    let worker_slices = database::queries::performance::list_worker_jobs_in_window(
-        connection,
-        &worker_ids,
-        window_start,
-        window_end,
-    )
-    .await?;
-    let (value, raw_count) = crate::performance::compute_target_metric(
+) -> Result<crate::performance::TargetMeasurement, database::Error> {
+    assert!(window_end >= window_start);
+    let metric = target.metric();
+    let needs_runs = matches!(
+        metric,
+        database::types::insights::InsightMetric::RunDurationP50
+            | database::types::insights::InsightMetric::RunDurationP95
+    );
+    let needs_worker_slices = metric == database::types::insights::InsightMetric::WorkerUtilisation;
+    let needs_jobs = !needs_runs && !needs_worker_slices;
+    let needs_workers = needs_worker_slices
+        || matches!(target.scope(), database::types::insights::InsightScope::Machine(_));
+
+    let runs = if needs_runs {
+        database::queries::performance::list_project_runs_in_window(
+            connection,
+            project_id,
+            window_start,
+            window_end,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+    let jobs = if needs_jobs {
+        database::queries::performance::list_project_jobs_in_window(
+            connection,
+            project_id,
+            window_start,
+            window_end,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+    let workers = if needs_workers {
+        database::queries::performance::list_workers_for_performance(connection).await?
+    } else {
+        Vec::new()
+    };
+    let worker_slices = if needs_worker_slices {
+        let database::types::insights::InsightScope::Machine(machine_name) = target.scope() else {
+            unreachable!("InsightTarget ensures WorkerUtilisation has Machine scope");
+        };
+        let matching_ids: Vec<database::types::WorkerId> = workers
+            .iter()
+            .filter(|worker| worker.name.as_str() == machine_name.as_str())
+            .map(|worker| worker.id)
+            .collect();
+        database::queries::performance::list_worker_jobs_in_window(
+            connection,
+            &matching_ids,
+            window_start,
+            window_end,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+    Ok(crate::performance::compute_target_metric(
         target,
         &runs,
         &jobs,
@@ -176,18 +238,13 @@ async fn measure_target_on_connection(
         &worker_slices,
         window_start,
         window_end,
-    );
-    let clamped = i32::try_from(raw_count).unwrap_or(i32::MAX);
-    let sample_count = database::types::NonNegativeInteger::try_from(clamped)
-        .unwrap_or_else(|_| unreachable!("clamped non-negative count fits NonNegativeInteger"));
-    Ok((value, sample_count))
+    ))
 }
 
 pub async fn create_insight_for_project(
     pool: &database::Pool,
     input: &CreateInsightInput,
 ) -> Result<CreateInsightOutcome, database::Error> {
-    assert!((1..=BASELINE_DAYS_MAX).contains(&input.baseline_days));
     let cloned = input.clone();
     pool.write(async move |connection| {
         let Some(project) =
@@ -197,15 +254,29 @@ pub async fn create_insight_for_project(
             return Ok(CreateInsightOutcome::ProjectNotFound);
         };
         let window_end = connection.now().get();
-        let window_start = window_end - time::Duration::days(i64::from(cloned.baseline_days));
-        let (baseline_value, baseline_sample_count) = measure_target_on_connection(
+        let window_start =
+            window_end - time::Duration::days(i64::from(cloned.baseline_days.days()));
+        let (baseline_value, baseline_sample_count) = match measure_target_on_connection(
             connection,
             project.id,
             &cloned.target,
             window_start,
             window_end,
         )
-        .await?;
+        .await?
+        {
+            crate::performance::TargetMeasurement::Measured { value, sample_count } => {
+                (value, sample_count)
+            },
+            crate::performance::TargetMeasurement::NoSamples => {
+                let zero =
+                    database::types::insights::MetricValue::try_new(cloned.target.metric(), 0.0)
+                        .unwrap_or_else(|_| unreachable!("0.0 is valid for every InsightMetric"));
+                let zero_samples = database::types::NonNegativeInteger::try_from(0)
+                    .unwrap_or_else(|_| unreachable!("0 fits NonNegativeInteger"));
+                (zero, zero_samples)
+            },
+        };
         let new_insight = database::queries::insights::NewInsight {
             project_id: project.id,
             target: cloned.target.clone(),
@@ -267,7 +338,7 @@ pub async fn reflect_once(
             .read(async move |connection| {
                 database::queries::insights::list_open_insights_with_issues(
                     connection,
-                    database::queries::insights::REFLECT_BATCH_MAX,
+                    database::queries::insights::REFLECT_BATCH_MAX_NZ,
                 )
                 .await
             })
@@ -275,29 +346,26 @@ pub async fn reflect_once(
         let mut closed_to_track: Vec<(database::types::InsightId, time::OffsetDateTime)> =
             Vec::new();
         for entry in &open_with_issues {
-            let Some(issue_number) = entry.insight.lifecycle.github_issue_number() else {
-                continue;
-            };
             match fetcher
                 .fetch_issue_state(
                     &entry.github_owner,
                     &entry.github_repo,
                     entry.installation_id,
-                    issue_number,
+                    entry.github_issue_number,
                 )
                 .await
             {
                 Ok(IssueState::Closed { closed_at }) => {
-                    closed_to_track.push((entry.insight.id, closed_at));
+                    closed_to_track.push((entry.insight_id, closed_at));
                 },
                 Ok(IssueState::Open) => {},
                 Err(error) => {
                     summary.fetch_errors = summary.fetch_errors.saturating_add(1);
                     tracing::warn!(
-                        insight_id = *entry.insight.id,
+                        insight_id = *entry.insight_id,
                         owner = entry.github_owner.as_str(),
                         repo = entry.github_repo.as_str(),
-                        issue_number = *issue_number,
+                        issue_number = *entry.github_issue_number,
                         %error,
                         "reflect could not read GitHub issue state"
                     );
@@ -335,57 +403,59 @@ pub async fn reflect_once(
 
             let tracking = database::queries::insights::list_tracking_insights(
                 connection,
-                database::queries::insights::REFLECT_BATCH_MAX,
+                database::queries::insights::REFLECT_BATCH_MAX_NZ,
             )
             .await?;
             for insight in tracking {
-                let database::types::insights::InsightLifecycle::Tracking {
-                    tracking_started_at,
-                    ..
-                } = insight.lifecycle
-                else {
-                    unreachable!("list_tracking_insights only returns Tracking insights");
-                };
-                let min_end = tracking_started_at + insight.reflect_window_days.duration();
+                let min_end = insight.tracking_started_at + insight.reflect_window_days.duration();
                 if now < min_end {
                     continue;
                 }
                 let completed_runs =
-                    database::queries::performance::count_completed_project_runs_since(
+                    database::queries::performance::count_completed_project_runs_in_window(
                         connection,
                         insight.project_id,
-                        tracking_started_at,
+                        insight.tracking_started_at,
+                        now,
                     )
                     .await?;
                 if completed_runs < u64::from(insight.reflect_min_runs.runs()) {
                     continue;
                 }
-                let (result_value, sample_count) = measure_target_on_connection(
+                let crate::performance::TargetMeasurement::Measured {
+                    value: result_value,
+                    sample_count,
+                } = measure_target_on_connection(
                     connection,
                     insight.project_id,
                     &insight.target,
-                    tracking_started_at,
+                    insight.tracking_started_at,
                     now,
                 )
-                .await?;
+                .await?
+                else {
+                    continue;
+                };
                 let outcome = evaluate_against_baseline(
-                    insight.target.metric(),
                     insight.baseline_value,
                     result_value,
                     insight.threshold_ratio,
                 );
-                let evaluation = database::types::insights::InsightEvaluation {
+                let evaluation = database::types::insights::InsightEvaluation::try_new(
                     result_value,
-                    window_start: tracking_started_at,
-                    window_end: now,
+                    insight.tracking_started_at,
+                    now,
                     sample_count,
-                    evaluated_at: now,
-                };
+                    now,
+                )
+                .unwrap_or_else(|error| {
+                    unreachable!("now >= min_end > tracking_started_at: {error}")
+                });
                 if matches!(
                     database::queries::insights::record_evaluation(
                         connection,
                         insight.id,
-                        database::types::insights::InsightState::Tracking,
+                        database::queries::insights::ExpectedEvaluationState::Tracking,
                         outcome,
                         evaluation,
                     )
@@ -400,80 +470,52 @@ pub async fn reflect_once(
             let due = database::queries::insights::list_evaluated_insights_due_for_recheck(
                 connection,
                 recheck_cutoff,
-                database::queries::insights::REFLECT_BATCH_MAX,
+                database::queries::insights::REFLECT_BATCH_MAX_NZ,
             )
             .await?;
             for insight in due {
-                let (current_outcome, tracking_started_at, previous_eval) = match insight.lifecycle
-                {
-                    database::types::insights::InsightLifecycle::Improved {
-                        tracking_started_at,
-                        evaluation,
-                        ..
-                    } => (
-                        database::types::insights::InsightOutcomeState::Improved,
-                        tracking_started_at,
-                        evaluation,
-                    ),
-                    database::types::insights::InsightLifecycle::NoChange {
-                        tracking_started_at,
-                        evaluation,
-                        ..
-                    } => (
-                        database::types::insights::InsightOutcomeState::NoChange,
-                        tracking_started_at,
-                        evaluation,
-                    ),
-                    database::types::insights::InsightLifecycle::Worse {
-                        tracking_started_at,
-                        evaluation,
-                        ..
-                    } => (
-                        database::types::insights::InsightOutcomeState::Worse,
-                        tracking_started_at,
-                        evaluation,
-                    ),
-                    database::types::insights::InsightLifecycle::Open { .. }
-                    | database::types::insights::InsightLifecycle::Tracking { .. } => {
-                        unreachable!("due query only returns resolved states")
-                    },
-                };
                 let recent_start =
-                    (now - insight.reflect_window_days.duration()).max(tracking_started_at);
+                    (now - insight.reflect_window_days.duration()).max(insight.tracking_started_at);
                 if now <= recent_start {
                     continue;
                 }
-                let (recent_value, sample_count) = measure_target_on_connection(
+                let crate::performance::TargetMeasurement::Measured {
+                    value: recent_value,
+                    sample_count,
+                } = measure_target_on_connection(
                     connection,
                     insight.project_id,
                     &insight.target,
                     recent_start,
                     now,
                 )
-                .await?;
-                if *sample_count == 0 {
+                .await?
+                else {
                     continue;
-                }
+                };
                 let next_outcome = evaluate_weekly_recheck(
-                    insight.target.metric(),
-                    current_outcome,
+                    insight.outcome,
                     insight.baseline_value,
-                    previous_eval.result_value,
+                    insight.evaluation.result_value(),
                     recent_value,
                     insight.threshold_ratio,
                 );
-                let evaluation = database::types::insights::InsightEvaluation {
-                    result_value: recent_value,
-                    window_start: recent_start,
-                    window_end: now,
+                let evaluation = database::types::insights::InsightEvaluation::try_new(
+                    recent_value,
+                    recent_start,
+                    now,
                     sample_count,
-                    evaluated_at: now,
-                };
+                    now,
+                )
+                .unwrap_or_else(|error| unreachable!("now > recent_start: {error}"));
                 if matches!(
                     database::queries::insights::record_evaluation(
                         connection,
                         insight.id,
-                        current_outcome.as_state(),
+                        database::queries::insights::ExpectedEvaluationState::Evaluated {
+                            outcome: insight.outcome,
+                            previous_evaluated_at: insight.evaluation.evaluated_at(),
+                        },
                         next_outcome,
                         evaluation,
                     )
@@ -481,7 +523,7 @@ pub async fn reflect_once(
                     database::queries::insights::RecordEvaluationOutcome::Recorded(_)
                 ) {
                     rechecked_count = rechecked_count.saturating_add(1);
-                    if current_outcome != database::types::insights::InsightOutcomeState::Worse
+                    if insight.outcome != database::types::insights::InsightOutcomeState::Worse
                         && next_outcome == database::types::insights::InsightOutcomeState::Worse
                     {
                         regressed_count = regressed_count.saturating_add(1);
@@ -489,6 +531,7 @@ pub async fn reflect_once(
                 }
             }
 
+            assert!(regressed_count <= rechecked_count);
             Ok((evaluated_count, rechecked_count, regressed_count))
         })
         .await?;
@@ -509,19 +552,19 @@ mod tests {
 
         let faster = database::types::insights::MetricValue::try_new(metric, 85.0).unwrap();
         assert_eq!(
-            crate::insights::evaluate_against_baseline(metric, baseline, faster, threshold),
+            crate::insights::evaluate_against_baseline(baseline, faster, threshold),
             database::types::insights::InsightOutcomeState::Improved
         );
 
         let flat = database::types::insights::MetricValue::try_new(metric, 95.0).unwrap();
         assert_eq!(
-            crate::insights::evaluate_against_baseline(metric, baseline, flat, threshold),
+            crate::insights::evaluate_against_baseline(baseline, flat, threshold),
             database::types::insights::InsightOutcomeState::NoChange
         );
 
         let slower = database::types::insights::MetricValue::try_new(metric, 115.0).unwrap();
         assert_eq!(
-            crate::insights::evaluate_against_baseline(metric, baseline, slower, threshold),
+            crate::insights::evaluate_against_baseline(baseline, slower, threshold),
             database::types::insights::InsightOutcomeState::Worse
         );
     }
@@ -536,7 +579,6 @@ mod tests {
         let still_good = database::types::insights::MetricValue::try_new(metric, 65.0).unwrap();
         assert_eq!(
             crate::insights::evaluate_weekly_recheck(
-                metric,
                 database::types::insights::InsightOutcomeState::Improved,
                 baseline,
                 prev,
@@ -549,11 +591,43 @@ mod tests {
         let regressed = database::types::insights::MetricValue::try_new(metric, 95.0).unwrap();
         assert_eq!(
             crate::insights::evaluate_weekly_recheck(
-                metric,
                 database::types::insights::InsightOutcomeState::Improved,
                 baseline,
                 prev,
                 regressed,
+                threshold,
+            ),
+            database::types::insights::InsightOutcomeState::Worse
+        );
+    }
+
+    #[test]
+    fn weekly_recheck_from_zero_previous_ratio_respects_ratio_threshold() {
+        let metric = database::types::insights::InsightMetric::FlakyRate;
+        let baseline = database::types::insights::MetricValue::try_new(metric, 0.05).unwrap();
+        let prev = database::types::insights::MetricValue::try_new(metric, 0.0).unwrap();
+        let threshold = database::types::insights::ThresholdRatio::try_new(0.10).unwrap();
+
+        let tiny_noise = database::types::insights::MetricValue::try_new(metric, 0.048).unwrap();
+        assert_eq!(
+            crate::insights::evaluate_weekly_recheck(
+                database::types::insights::InsightOutcomeState::Improved,
+                baseline,
+                prev,
+                tiny_noise,
+                threshold,
+            ),
+            database::types::insights::InsightOutcomeState::Improved
+        );
+
+        let real_regression =
+            database::types::insights::MetricValue::try_new(metric, 0.12).unwrap();
+        assert_eq!(
+            crate::insights::evaluate_weekly_recheck(
+                database::types::insights::InsightOutcomeState::Improved,
+                baseline,
+                prev,
+                real_regression,
                 threshold,
             ),
             database::types::insights::InsightOutcomeState::Worse
@@ -569,11 +643,11 @@ mod tests {
         let small = database::types::insights::MetricValue::try_new(ratio_metric, 0.05).unwrap();
         let big = database::types::insights::MetricValue::try_new(ratio_metric, 0.15).unwrap();
         assert_eq!(
-            crate::insights::evaluate_against_baseline(ratio_metric, zero_ratio, small, threshold),
+            crate::insights::evaluate_against_baseline(zero_ratio, small, threshold),
             database::types::insights::InsightOutcomeState::NoChange
         );
         assert_eq!(
-            crate::insights::evaluate_against_baseline(ratio_metric, zero_ratio, big, threshold),
+            crate::insights::evaluate_against_baseline(zero_ratio, big, threshold),
             database::types::insights::InsightOutcomeState::Worse
         );
     }

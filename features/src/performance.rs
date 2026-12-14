@@ -1,9 +1,50 @@
 pub const WINDOW_DAYS_DEFAULT: u16 = 30;
 pub const WINDOW_DAYS_MAX: u16 = 90;
+const DAY_KEYS_MAX: u16 = WINDOW_DAYS_MAX + 2;
 const DAY_SECONDS: f64 = 86_400.0;
 
 const _: () = assert!(WINDOW_DAYS_DEFAULT >= 1);
 const _: () = assert!(WINDOW_DAYS_DEFAULT <= WINDOW_DAYS_MAX);
+const _: () = assert!(DAY_KEYS_MAX > WINDOW_DAYS_MAX);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowDaysError;
+
+impl std::fmt::Display for WindowDaysError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "window_days must be in 1..={WINDOW_DAYS_MAX}")
+    }
+}
+
+impl std::error::Error for WindowDaysError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PerformanceWindowDays(u16);
+
+impl PerformanceWindowDays {
+    pub const DEFAULT: Self = Self(WINDOW_DAYS_DEFAULT);
+
+    pub fn try_new(days: u16) -> Result<Self, WindowDaysError> {
+        if !(1..=WINDOW_DAYS_MAX).contains(&days) {
+            return Err(WindowDaysError);
+        }
+        Ok(Self(days))
+    }
+
+    #[must_use]
+    pub const fn days(self) -> u16 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetMeasurement {
+    Measured {
+        value: database::types::insights::MetricValue,
+        sample_count: database::types::NonNegativeInteger,
+    },
+    NoSamples,
+}
 
 const CACHE_ERROR_PATTERNS: &[&str] = &[
     "attic push failed",
@@ -131,14 +172,19 @@ pub fn classify_job_outcome(
     reason = "bounded non-negative floor index verified against slice length"
 )]
 fn bounded_floor_index(value: f64, max_index: usize) -> usize {
-    assert!(value.is_finite() && value >= 0.0);
+    assert!(value.is_finite());
+    assert!(value >= 0.0);
     let floored = value.floor() as usize;
-    floored.min(max_index)
+    let index = floored.min(max_index);
+    assert!(index <= max_index);
+    index
 }
 
 #[must_use]
 pub fn percentile(samples: &[f64], p: f64) -> Option<f64> {
-    assert!(p.is_finite() && (0.0..=1.0).contains(&p));
+    assert!(p.is_finite());
+    assert!(p >= 0.0);
+    assert!(p <= 1.0);
     let mut finite: Vec<f64> = samples.iter().copied().filter(|val| val.is_finite()).collect();
     if finite.is_empty() {
         return None;
@@ -156,7 +202,11 @@ pub fn percentile(samples: &[f64], p: f64) -> Option<f64> {
     let lo_u32 =
         u32::try_from(lo).unwrap_or_else(|_| unreachable!("lo bounded by last_idx <= u32::MAX"));
     let frac = (pos - f64::from(lo_u32)).clamp(0.0, 1.0);
-    Some(finite[lo] * (1.0 - frac) + finite[hi] * frac)
+    let result = finite[lo] * (1.0 - frac) + finite[hi] * frac;
+    assert!(result.is_finite());
+    assert!(result >= finite[0]);
+    assert!(result <= finite[last_idx]);
+    Some(result)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -282,7 +332,12 @@ fn ratio(numerator: u32, denominator: u32) -> f64 {
     if denominator == 0 {
         return 0.0;
     }
-    (f64::from(numerator) / f64::from(denominator)).clamp(0.0, 1.0)
+    assert!(numerator <= denominator);
+    let value = (f64::from(numerator) / f64::from(denominator)).clamp(0.0, 1.0);
+    assert!(value.is_finite());
+    assert!(value >= 0.0);
+    assert!(value <= 1.0);
+    value
 }
 
 fn non_negative_seconds(start: time::OffsetDateTime, end: time::OffsetDateTime) -> f64 {
@@ -291,17 +346,24 @@ fn non_negative_seconds(start: time::OffsetDateTime, end: time::OffsetDateTime) 
 }
 
 fn build_day_keys(start: time::OffsetDateTime, end: time::OffsetDateTime) -> Vec<time::Date> {
+    assert!(end >= start);
     let first = start.date();
     let last = end.date();
     let mut days = Vec::new();
     let mut current = first;
-    while current <= last {
+    for _ in 0..DAY_KEYS_MAX {
         days.push(current);
+        if current == last {
+            break;
+        }
         let Some(next) = current.next_day() else {
             break;
         };
         current = next;
     }
+    assert_eq!(days.first().copied(), Some(first));
+    assert!(days.len() <= usize::from(DAY_KEYS_MAX));
+    assert_eq!(days.last().copied(), Some(last));
     days
 }
 
@@ -428,6 +490,7 @@ pub fn analyze_flaky_checks(
         })
         .collect();
 
+    assert!(total_flaky_pairs <= total_evaluated_pairs);
     FlakyAnalysis { by_check, daily, total_evaluated_pairs, total_flaky_pairs }
 }
 
@@ -473,6 +536,7 @@ fn compute_worker_utilisation_series(
     window_start: time::OffsetDateTime,
     window_end: time::OffsetDateTime,
 ) -> Vec<WorkerUtilisationSeries> {
+    assert!(window_end >= window_start);
     let mut slices_by_worker: std::collections::BTreeMap<
         database::types::WorkerId,
         Vec<&database::queries::performance::WorkerRunSlice>,
@@ -522,6 +586,9 @@ fn compute_worker_utilisation_series(
         }
         let overall_utilisation =
             if total_capacity > 0.0 { (total_busy / total_capacity).clamp(0.0, 1.0) } else { 0.0 };
+        assert!(overall_utilisation.is_finite());
+        assert!(overall_utilisation >= 0.0);
+        assert!(overall_utilisation <= 1.0);
         out.push(WorkerUtilisationSeries {
             worker_id: worker.id,
             worker_name: worker.name.as_str().to_owned(),
@@ -532,7 +599,66 @@ fn compute_worker_utilisation_series(
             daily,
         });
     }
+    assert_eq!(out.len(), workers.len());
     out
+}
+
+fn compute_machine_overall_utilisation(
+    matching_workers: &[&database::queries::performance::PerformanceWorker],
+    worker_slices: &[database::queries::performance::WorkerRunSlice],
+    window_start: time::OffsetDateTime,
+    window_end: time::OffsetDateTime,
+) -> Option<(f64, u32)> {
+    assert!(window_end >= window_start);
+    if matching_workers.is_empty() {
+        return None;
+    }
+    let mut slices_by_worker: std::collections::BTreeMap<
+        database::types::WorkerId,
+        Vec<&database::queries::performance::WorkerRunSlice>,
+    > = std::collections::BTreeMap::new();
+    for slice in worker_slices {
+        slices_by_worker.entry(slice.worker_id).or_default().push(slice);
+    }
+
+    let mut total_busy = 0.0;
+    let mut total_capacity = 0.0;
+    let mut slice_count: u32 = 0;
+    for worker in matching_workers {
+        let slots = u32::try_from(worker.max_concurrency.get())
+            .unwrap_or_else(|_| unreachable!("WorkerMaxConcurrency is positive"));
+        let eff_start = window_start.max(worker.created_at);
+        let eff_end = match worker.revoked_at {
+            Some(revoked_at) => window_end.min(revoked_at),
+            None => window_end,
+        };
+        if eff_end <= eff_start {
+            continue;
+        }
+        let elapsed = non_negative_seconds(eff_start, eff_end);
+        let capacity = elapsed * f64::from(slots);
+        if capacity <= 0.0 {
+            continue;
+        }
+        total_capacity += capacity;
+        let slices = slices_by_worker.get(&worker.id).map_or(&[][..], Vec::as_slice);
+        for slice in slices {
+            let slice_end = slice.finished_at.unwrap_or(window_end);
+            let overlap = interval_overlap_seconds(slice.started_at, slice_end, eff_start, eff_end);
+            if overlap > 0.0 {
+                total_busy += overlap;
+                slice_count = slice_count.saturating_add(1);
+            }
+        }
+    }
+    if total_capacity <= 0.0 {
+        return None;
+    }
+    let util = (total_busy / total_capacity).clamp(0.0, 1.0);
+    assert!(util.is_finite());
+    assert!(util >= 0.0);
+    assert!(util <= 1.0);
+    Some((util, slice_count))
 }
 
 #[must_use]
@@ -546,6 +672,7 @@ pub fn compute_project_performance(
     window_start: time::OffsetDateTime,
     window_end: time::OffsetDateTime,
 ) -> ProjectPerformance {
+    assert!(window_end >= window_start);
     let day_keys = build_day_keys(window_start, window_end);
 
     let mut run_durations_all: Vec<f64> = Vec::new();
@@ -730,6 +857,8 @@ pub fn compute_project_performance(
 
     let total_terminal_jobs =
         total_succeeded.saturating_add(total_infra).saturating_add(total_code);
+    assert!(total_infra.saturating_add(total_code) <= total_terminal_jobs);
+    assert!(flaky.total_flaky_pairs <= flaky.total_evaluated_pairs);
     let summary = PerformanceSummary {
         total_runs: u32_count(run_durations_all.len()),
         run_p50_seconds: percentile(&run_durations_all, 0.50),
@@ -762,6 +891,46 @@ pub fn compute_project_performance(
     }
 }
 
+fn non_negative_sample_count(raw_count: u32) -> database::types::NonNegativeInteger {
+    let clamped = i32::try_from(raw_count).unwrap_or(i32::MAX);
+    database::types::NonNegativeInteger::try_from(clamped)
+        .unwrap_or_else(|_| unreachable!("clamped non-negative count fits NonNegativeInteger"))
+}
+
+fn measure_failure_rate(
+    scoped_jobs: &[database::queries::performance::PerformanceJob],
+    kind: FailureRateKind,
+) -> Option<(f64, u32)> {
+    let mut succeeded: u32 = 0;
+    let mut infra: u32 = 0;
+    let mut code: u32 = 0;
+    for job in scoped_jobs {
+        match classify_job_outcome(job.state, job.summary_markdown.as_deref()) {
+            JobOutcomeClass::Succeeded => succeeded = succeeded.saturating_add(1),
+            JobOutcomeClass::InfrastructureFailure(_) => infra = infra.saturating_add(1),
+            JobOutcomeClass::CodeFailure => code = code.saturating_add(1),
+            JobOutcomeClass::Cancelled | JobOutcomeClass::Pending => {},
+        }
+    }
+    let total = succeeded.saturating_add(infra).saturating_add(code);
+    if total == 0 {
+        return None;
+    }
+    let numerator = match kind {
+        FailureRateKind::All => infra.saturating_add(code),
+        FailureRateKind::Infra => infra,
+        FailureRateKind::Code => code,
+    };
+    Some((ratio(numerator, total), total))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureRateKind {
+    All,
+    Infra,
+    Code,
+}
+
 #[must_use]
 pub fn compute_target_metric(
     target: &database::types::insights::InsightTarget,
@@ -771,25 +940,33 @@ pub fn compute_target_metric(
     worker_slices: &[database::queries::performance::WorkerRunSlice],
     window_start: time::OffsetDateTime,
     window_end: time::OffsetDateTime,
-) -> (database::types::insights::MetricValue, u32) {
+) -> TargetMeasurement {
+    assert!(window_end >= window_start);
     let metric = target.metric();
-    let worker_id_by_name: std::collections::BTreeMap<&str, database::types::WorkerId> =
-        workers.iter().map(|worker| (worker.name.as_str(), worker.id)).collect();
-    let scoped_jobs: Vec<database::queries::performance::PerformanceJob> = match target.scope() {
-        database::types::insights::InsightScope::Project => jobs.to_vec(),
+    let mut worker_ids_by_name: std::collections::BTreeMap<
+        &str,
+        std::collections::BTreeSet<database::types::WorkerId>,
+    > = std::collections::BTreeMap::new();
+    for worker in workers {
+        worker_ids_by_name.entry(worker.name.as_str()).or_default().insert(worker.id);
+    }
+    let job_matches_scope = |job: &database::queries::performance::PerformanceJob| match target
+        .scope()
+    {
+        database::types::insights::InsightScope::Project => true,
         database::types::insights::InsightScope::Check(check_name) => {
-            jobs.iter().filter(|job| job.name.as_str() == check_name.as_str()).cloned().collect()
+            job.name.as_str() == check_name.as_str()
         },
         database::types::insights::InsightScope::Machine(machine_name) => {
-            let matching_id = worker_id_by_name.get(machine_name.as_str()).copied();
-            jobs.iter()
-                .filter(|job| matching_id.is_some() && job.worker_id == matching_id)
-                .cloned()
-                .collect()
+            job.worker_id.is_some_and(|wid| {
+                worker_ids_by_name.get(machine_name.as_str()).is_some_and(|ids| ids.contains(&wid))
+            })
         },
     };
+    let scoped_jobs: Vec<database::queries::performance::PerformanceJob> =
+        jobs.iter().filter(|job| job_matches_scope(job)).cloned().collect();
 
-    let (raw_value, sample_count) = match metric {
+    let measured: Option<(f64, u32)> = match metric {
         database::types::insights::InsightMetric::RunDurationP50
         | database::types::insights::InsightMetric::RunDurationP95 => {
             let samples: Vec<f64> = runs
@@ -811,7 +988,7 @@ pub fn compute_target_metric(
             } else {
                 0.95
             };
-            (percentile(&samples, p).unwrap_or(0.0), u32_count(samples.len()))
+            percentile(&samples, p).map(|value| (value, u32_count(samples.len())))
         },
         database::types::insights::InsightMetric::JobDurationP50
         | database::types::insights::InsightMetric::JobDurationP95 => {
@@ -833,103 +1010,80 @@ pub fn compute_target_metric(
             } else {
                 0.95
             };
-            (percentile(&samples, p).unwrap_or(0.0), u32_count(samples.len()))
+            percentile(&samples, p).map(|value| (value, u32_count(samples.len())))
         },
         database::types::insights::InsightMetric::QueueWaitP50
         | database::types::insights::InsightMetric::QueueWaitP95 => {
             let all_waits = compute_queue_wait_samples(jobs);
             let samples: Vec<f64> = all_waits
                 .into_iter()
-                .filter_map(|(_, job, wait)| {
-                    let keep = match target.scope() {
-                        database::types::insights::InsightScope::Project => true,
-                        database::types::insights::InsightScope::Check(check_name) => {
-                            job.name.as_str() == check_name.as_str()
-                        },
-                        database::types::insights::InsightScope::Machine(machine_name) => {
-                            let matching_id = worker_id_by_name.get(machine_name.as_str()).copied();
-                            matching_id.is_some() && job.worker_id == matching_id
-                        },
-                    };
-                    keep.then_some(wait)
-                })
+                .filter_map(|(_, job, wait)| job_matches_scope(job).then_some(wait))
                 .collect();
             let p = if metric == database::types::insights::InsightMetric::QueueWaitP50 {
                 0.50
             } else {
                 0.95
             };
-            (percentile(&samples, p).unwrap_or(0.0), u32_count(samples.len()))
+            percentile(&samples, p).map(|value| (value, u32_count(samples.len())))
         },
         database::types::insights::InsightMetric::WorkerUtilisation => {
             let database::types::insights::InsightScope::Machine(machine_name) = target.scope()
             else {
                 unreachable!("InsightTarget ensures WorkerUtilisation has Machine scope");
             };
-            let day_keys = build_day_keys(window_start, window_end);
-            let matching_workers: Vec<database::queries::performance::PerformanceWorker> = workers
+            let matching_workers: Vec<&database::queries::performance::PerformanceWorker> = workers
                 .iter()
                 .filter(|worker| worker.name.as_str() == machine_name.as_str())
-                .cloned()
                 .collect();
-            let series = compute_worker_utilisation_series(
+            compute_machine_overall_utilisation(
                 &matching_workers,
                 worker_slices,
-                &day_keys,
                 window_start,
                 window_end,
-            );
-            let slice_count = matching_workers.first().map_or(0, |worker| {
-                u32_count(worker_slices.iter().filter(|slice| slice.worker_id == worker.id).count())
-            });
-            let util = series.first().map_or(0.0, |entry| entry.overall_utilisation);
-            (util, slice_count)
-        },
-        database::types::insights::InsightMetric::FailureRate
-        | database::types::insights::InsightMetric::InfraFailureRate
-        | database::types::insights::InsightMetric::CodeFailureRate => {
-            let mut succeeded: u32 = 0;
-            let mut infra: u32 = 0;
-            let mut code: u32 = 0;
-            for job in &scoped_jobs {
-                match classify_job_outcome(job.state, job.summary_markdown.as_deref()) {
-                    JobOutcomeClass::Succeeded => succeeded = succeeded.saturating_add(1),
-                    JobOutcomeClass::InfrastructureFailure(_) => infra = infra.saturating_add(1),
-                    JobOutcomeClass::CodeFailure => code = code.saturating_add(1),
-                    JobOutcomeClass::Cancelled | JobOutcomeClass::Pending => {},
-                }
-            }
-            let total = succeeded.saturating_add(infra).saturating_add(code);
-            let value = match metric {
-                database::types::insights::InsightMetric::FailureRate => {
-                    ratio(infra.saturating_add(code), total)
-                },
-                database::types::insights::InsightMetric::InfraFailureRate => ratio(infra, total),
-                database::types::insights::InsightMetric::CodeFailureRate => ratio(code, total),
-                _ => unreachable!("matched failure rate metrics"),
-            };
-            (value, total)
-        },
-        database::types::insights::InsightMetric::FlakyRate => {
-            let day_keys = build_day_keys(window_start, window_end);
-            let flaky = analyze_flaky_checks(&scoped_jobs, &day_keys);
-            (
-                ratio(flaky.total_flaky_pairs, flaky.total_evaluated_pairs),
-                flaky.total_evaluated_pairs,
             )
         },
+        database::types::insights::InsightMetric::FailureRate => {
+            measure_failure_rate(&scoped_jobs, FailureRateKind::All)
+        },
+        database::types::insights::InsightMetric::InfraFailureRate => {
+            measure_failure_rate(&scoped_jobs, FailureRateKind::Infra)
+        },
+        database::types::insights::InsightMetric::CodeFailureRate => {
+            measure_failure_rate(&scoped_jobs, FailureRateKind::Code)
+        },
+        database::types::insights::InsightMetric::FlakyRate => {
+            let flaky = analyze_flaky_checks(&scoped_jobs, &[]);
+            if flaky.total_evaluated_pairs == 0 {
+                None
+            } else {
+                Some((
+                    ratio(flaky.total_flaky_pairs, flaky.total_evaluated_pairs),
+                    flaky.total_evaluated_pairs,
+                ))
+            }
+        },
     };
-    let metric_value = database::types::insights::MetricValue::try_new(metric, raw_value)
-        .unwrap_or_else(|error| unreachable!("computed metric value must be valid: {error}"));
-    (metric_value, sample_count)
+    match measured {
+        Some((raw_value, sample_count)) => {
+            let value = database::types::insights::MetricValue::try_new(metric, raw_value)
+                .unwrap_or_else(|error| {
+                    unreachable!("computed metric value must be valid: {error}")
+                });
+            assert_eq!(value.metric(), metric);
+            TargetMeasurement::Measured {
+                value,
+                sample_count: non_negative_sample_count(sample_count),
+            }
+        },
+        None => TargetMeasurement::NoSamples,
+    }
 }
 
 pub async fn get_project_performance(
     pool: &database::Pool,
     project_id: database::types::ProjectId,
-    window_days: u16,
+    window_days: PerformanceWindowDays,
 ) -> Result<GetProjectPerformanceOutcome, database::Error> {
-    assert!((1..=WINDOW_DAYS_MAX).contains(&window_days));
     pool.read(async move |connection| {
         let Some(project) =
             database::queries::ci_projects::find_project_by_id(connection, project_id).await?
@@ -937,7 +1091,7 @@ pub async fn get_project_performance(
             return Ok(GetProjectPerformanceOutcome::ProjectNotFound);
         };
         let window_end = connection.now().get();
-        let window_start = window_end - time::Duration::days(i64::from(window_days));
+        let window_start = window_end - time::Duration::days(i64::from(window_days.days()));
         let runs = database::queries::performance::list_project_runs_in_window(
             connection,
             project_id,
@@ -972,12 +1126,10 @@ pub async fn get_project_performance(
             window_end,
         )
         .await?;
-        let insights_limit = std::num::NonZeroU16::new(database::queries::insights::LIST_LIMIT_MAX)
-            .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX is positive"));
         let insights = database::queries::insights::list_insights(
             connection,
             Some(project_id),
-            insights_limit,
+            database::queries::insights::LIST_LIMIT_MAX_NZ,
         )
         .await?;
         Ok(GetProjectPerformanceOutcome::Found(Box::new(compute_project_performance(
@@ -1224,5 +1376,113 @@ mod tests {
         assert!((p50 - 25.0).abs() < 1e-9);
         let p95 = crate::performance::percentile(&[10.0, 20.0, 30.0, 40.0, 100.0], 0.95).unwrap();
         assert!((p95 - 88.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn target_metric_aggregates_revoked_and_repaired_workers_with_same_name() {
+        let t0 = time::OffsetDateTime::from_unix_timestamp(1_797_000_000).unwrap();
+        let t_revoke = t0 + time::Duration::hours(1);
+        let t_repair = t0 + time::Duration::hours(2);
+        let t_end = t0 + time::Duration::hours(4);
+
+        let machine_name = database::types::ci::WorkerName::parse("homelab-2".to_owned()).unwrap();
+        let old_id = database::types::WorkerId::try_from(1).unwrap();
+        let new_id = database::types::WorkerId::try_from(5).unwrap();
+        let workers = vec![
+            database::queries::performance::PerformanceWorker {
+                id: old_id,
+                name: machine_name.clone(),
+                status: database::types::ci::WorkerStatus::Revoked,
+                max_concurrency: database::types::ci::MaxConcurrency::try_new(1).unwrap(),
+                created_at: t0 - time::Duration::days(1),
+                revoked_at: Some(t_revoke),
+            },
+            database::queries::performance::PerformanceWorker {
+                id: new_id,
+                name: machine_name.clone(),
+                status: database::types::ci::WorkerStatus::Online,
+                max_concurrency: database::types::ci::MaxConcurrency::try_new(1).unwrap(),
+                created_at: t_repair,
+                revoked_at: None,
+            },
+        ];
+        let slices = vec![
+            database::queries::performance::WorkerRunSlice {
+                worker_id: old_id,
+                started_at: t0,
+                finished_at: Some(t0 + time::Duration::minutes(30)),
+            },
+            database::queries::performance::WorkerRunSlice {
+                worker_id: new_id,
+                started_at: t_repair,
+                finished_at: Some(t_repair + time::Duration::hours(1)),
+            },
+        ];
+        let target_util = database::types::insights::InsightTarget::try_new(
+            database::types::insights::InsightMetric::WorkerUtilisation,
+            database::types::insights::InsightScope::Machine(machine_name.clone()),
+        )
+        .unwrap();
+        let measured = crate::performance::compute_target_metric(
+            &target_util,
+            &[],
+            &[],
+            &workers,
+            &slices,
+            t0,
+            t_end,
+        );
+        let crate::performance::TargetMeasurement::Measured { value, sample_count } = measured
+        else {
+            panic!("expected measured worker utilisation");
+        };
+        assert_eq!(*sample_count, 2);
+        assert!((value.get() - 0.5).abs() < 1e-9, "got {}", value.get());
+
+        let mut old_job = sample_job(
+            1,
+            1,
+            "1111111111111111111111111111111111111111",
+            "clippy",
+            database::types::JobState::Succeeded,
+            None,
+            t0,
+            Some(t0),
+            Some(t0 + time::Duration::seconds(100)),
+        );
+        old_job.worker_id = Some(old_id);
+        let mut new_job = sample_job(
+            2,
+            2,
+            "2222222222222222222222222222222222222222",
+            "clippy",
+            database::types::JobState::Succeeded,
+            None,
+            t_repair,
+            Some(t_repair),
+            Some(t_repair + time::Duration::seconds(200)),
+        );
+        new_job.worker_id = Some(new_id);
+        let target_dur = database::types::insights::InsightTarget::try_new(
+            database::types::insights::InsightMetric::JobDurationP50,
+            database::types::insights::InsightScope::Machine(machine_name),
+        )
+        .unwrap();
+        let dur_measured = crate::performance::compute_target_metric(
+            &target_dur,
+            &[],
+            &[old_job, new_job],
+            &workers,
+            &[],
+            t0,
+            t_end,
+        );
+        let crate::performance::TargetMeasurement::Measured { value: p50, sample_count } =
+            dur_measured
+        else {
+            panic!("expected measured job duration");
+        };
+        assert_eq!(*sample_count, 2);
+        assert!((p50.get() - 150.0).abs() < 1e-9, "got {}", p50.get());
     }
 }

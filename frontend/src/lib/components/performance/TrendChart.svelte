@@ -9,6 +9,7 @@
   } from "$lib/performance";
 
   export type ChartSeries = {
+    key?: string;
     label: string;
     color: string;
     values: (number | null)[];
@@ -42,13 +43,14 @@
   const PLOT_W = WIDTH - PAD_LEFT - PAD_RIGHT;
   const PLOT_H = HEIGHT - PAD_TOP - PAD_BOTTOM;
 
-  const yMax = $derived(
-    maxOverride ??
-      maxSeriesValue(
-        series.map((s) => s.values),
-        unit === "percent" ? 0.25 : 10,
-      ),
-  );
+  const yMax = $derived.by(() => {
+    if (maxOverride !== null) return maxOverride;
+    const raw = maxSeriesValue(
+      series.map((s) => s.values),
+      unit === "percent" ? 0.25 : 10,
+    );
+    return unit === "percent" ? Math.min(1, raw) : raw;
+  });
 
   const yTicks = $derived([0, yMax / 2, yMax]);
 
@@ -77,7 +79,7 @@
       <p class="text-xs text-fg-secondary">{subtitle}</p>
     </div>
     <div class="flex flex-wrap items-center gap-3 font-mono text-[11px] text-fg-secondary">
-      {#each series as item (item.label)}
+      {#each series as item (item.key ?? item.label)}
         <span class="inline-flex items-center gap-1.5">
           <span class="inline-block h-2 w-2 rounded-full" style={`background:${item.color}`}></span>
           {item.label}
@@ -164,7 +166,7 @@
         </g>
       {/each}
 
-      {#each series as item (item.label)}
+      {#each series as item (item.key ?? item.label)}
         {@const d = buildLinePath(item.values, PLOT_W, PLOT_H, yMax, PAD_LEFT, PAD_TOP)}
         {#if d}
           <path

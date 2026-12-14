@@ -1878,7 +1878,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         let project_id = database::types::ProjectId::try_from(request.project_id)
             .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
         let window_days = match request.window_days {
-            None => features::performance::WINDOW_DAYS_DEFAULT,
+            None => features::performance::PerformanceWindowDays::DEFAULT,
             Some(raw) => {
                 let days = u16::try_from(raw).map_err(|_| {
                     tonic::Status::invalid_argument(format!(
@@ -1886,13 +1886,8 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                         features::performance::WINDOW_DAYS_MAX
                     ))
                 })?;
-                if days == 0 || days > features::performance::WINDOW_DAYS_MAX {
-                    return Err(tonic::Status::invalid_argument(format!(
-                        "window_days must be in 1..={}",
-                        features::performance::WINDOW_DAYS_MAX
-                    )));
-                }
-                days
+                features::performance::PerformanceWindowDays::try_new(days)
+                    .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?
             },
         };
         match features::performance::get_project_performance(
@@ -2002,12 +1997,12 @@ fn proto_insight_evaluation(
     evaluation: &database::types::insights::InsightEvaluation,
 ) -> crate::proto::InsightEvaluation {
     crate::proto::InsightEvaluation {
-        result_value: evaluation.result_value.get(),
-        window_start: Some(timestamp_of(evaluation.window_start)),
-        window_end: Some(timestamp_of(evaluation.window_end)),
-        sample_count: u32::try_from(*evaluation.sample_count)
+        result_value: evaluation.result_value().get(),
+        window_start: Some(timestamp_of(evaluation.window_start())),
+        window_end: Some(timestamp_of(evaluation.window_end())),
+        sample_count: u32::try_from(*evaluation.sample_count())
             .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32")),
-        evaluated_at: Some(timestamp_of(evaluation.evaluated_at)),
+        evaluated_at: Some(timestamp_of(evaluation.evaluated_at())),
     }
 }
 

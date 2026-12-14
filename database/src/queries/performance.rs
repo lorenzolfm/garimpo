@@ -9,6 +9,20 @@ const WINDOW_RUNS_MAX: u16 = 5_000;
 const WINDOW_JOBS_MAX: u16 = 20_000;
 const WINDOW_WORKERS_MAX: u16 = 256;
 
+const WINDOW_RUNS_MAX_NZ: std::num::NonZeroU16 = match std::num::NonZeroU16::new(WINDOW_RUNS_MAX) {
+    Some(value) => value,
+    None => unreachable!(),
+};
+const WINDOW_JOBS_MAX_NZ: std::num::NonZeroU16 = match std::num::NonZeroU16::new(WINDOW_JOBS_MAX) {
+    Some(value) => value,
+    None => unreachable!(),
+};
+const WINDOW_WORKERS_MAX_NZ: std::num::NonZeroU16 =
+    match std::num::NonZeroU16::new(WINDOW_WORKERS_MAX) {
+        Some(value) => value,
+        None => unreachable!(),
+    };
+
 const _: () = assert!(WINDOW_RUNS_MAX > 0);
 const _: () = assert!(WINDOW_JOBS_MAX >= WINDOW_RUNS_MAX);
 const _: () = assert!(WINDOW_WORKERS_MAX > 0);
@@ -119,9 +133,9 @@ pub async fn list_project_runs_in_window(
                 .and(crate::schema::runs::created_at.ge(from))
                 .and(crate::schema::runs::created_at.le(to)),
         )
-        .order((crate::schema::runs::created_at.asc(), crate::schema::runs::id.asc()))
+        .order((crate::schema::runs::created_at.desc(), crate::schema::runs::id.desc()))
         .select(PerformanceRunRow::as_select())
-        .load_at_most(connection, WINDOW_RUNS_MAX)
+        .load_up_to(connection, WINDOW_RUNS_MAX_NZ)
         .await?;
     Ok(rows
         .into_iter()
@@ -153,9 +167,9 @@ pub async fn list_project_jobs_in_window(
                 .and(crate::schema::runs::created_at.ge(from))
                 .and(crate::schema::runs::created_at.le(to)),
         )
-        .order((crate::schema::jobs::created_at.asc(), crate::schema::jobs::id.asc()))
+        .order((crate::schema::jobs::created_at.desc(), crate::schema::jobs::id.desc()))
         .select(PerformanceJobRow::as_select())
-        .load_at_most(connection, WINDOW_JOBS_MAX)
+        .load_up_to(connection, WINDOW_JOBS_MAX_NZ)
         .await?;
     Ok(rows
         .into_iter()
@@ -199,9 +213,9 @@ pub async fn list_worker_jobs_in_window(
                         .or(crate::schema::jobs::finished_at.ge(from)),
                 ),
         )
-        .order((crate::schema::jobs::started_at.asc(), crate::schema::jobs::id.asc()))
+        .order((crate::schema::jobs::started_at.desc(), crate::schema::jobs::id.desc()))
         .select(WorkerRunSliceRow::as_select())
-        .load_at_most(connection, WINDOW_JOBS_MAX)
+        .load_up_to(connection, WINDOW_JOBS_MAX_NZ)
         .await?;
     let mut slices = Vec::with_capacity(rows.len());
     for row in rows {
@@ -219,7 +233,7 @@ pub async fn list_workers_for_performance(
     let rows: Vec<PerformanceWorkerRow> = crate::schema::workers::table
         .order((crate::schema::workers::name.asc(), crate::schema::workers::id.asc()))
         .select(PerformanceWorkerRow::as_select())
-        .load_at_most(connection, WINDOW_WORKERS_MAX)
+        .load_up_to(connection, WINDOW_WORKERS_MAX_NZ)
         .await?;
     Ok(rows
         .into_iter()
@@ -234,17 +248,20 @@ pub async fn list_workers_for_performance(
         .collect())
 }
 
-pub async fn count_completed_project_runs_since(
+pub async fn count_completed_project_runs_in_window(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
-    since: time::OffsetDateTime,
+    from: time::OffsetDateTime,
+    to: time::OffsetDateTime,
 ) -> Result<u64, crate::Error> {
+    assert!(to >= from);
     let completed = [crate::types::RunState::Succeeded, crate::types::RunState::Failed];
     let count: i64 = crate::schema::runs::table
         .filter(
             crate::schema::runs::project_id
                 .eq(project_id)
-                .and(crate::schema::runs::created_at.ge(since))
+                .and(crate::schema::runs::created_at.ge(from))
+                .and(crate::schema::runs::created_at.le(to))
                 .and(crate::schema::runs::state.eq_any(completed)),
         )
         .count()

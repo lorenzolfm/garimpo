@@ -72,7 +72,7 @@ pub(crate) struct InsightCreateArgs {
     pub(crate) title: database::types::insights::InsightTitle,
     pub(crate) action: database::types::insights::InsightAction,
     pub(crate) issue: Option<database::types::PositiveInteger>,
-    pub(crate) baseline_days: u16,
+    pub(crate) baseline_days: features::insights::BaselineDays,
     pub(crate) threshold_ratio: database::types::insights::ThresholdRatio,
     pub(crate) reflect_window_days: database::types::insights::ReflectWindowDays,
     pub(crate) reflect_min_runs: database::types::insights::ReflectMinRuns,
@@ -568,14 +568,11 @@ fn parse_insight_create(args: &[&str]) -> Result<InsightCreateArgs, UsageError> 
             let parsed: u16 = raw.parse().map_err(|_| {
                 UsageError::InvalidInsightArgs("--baseline-days must be an integer in 1..=365")
             })?;
-            if !(1..=features::insights::BASELINE_DAYS_MAX).contains(&parsed) {
-                return Err(UsageError::InvalidInsightArgs(
-                    "--baseline-days must be an integer in 1..=365",
-                ));
-            }
-            parsed
+            features::insights::BaselineDays::try_new(parsed).map_err(|_| {
+                UsageError::InvalidInsightArgs("--baseline-days must be an integer in 1..=365")
+            })?
         },
-        None => features::insights::BASELINE_DAYS_DEFAULT,
+        None => features::insights::BaselineDays::DEFAULT,
     };
     let reflect_window_days = match window_days_raw {
         Some(raw) => {
@@ -1355,8 +1352,7 @@ async fn insight_list(
         ));
     }
     let pool = database.pool();
-    let limit = std::num::NonZeroU16::new(database::queries::insights::LIST_LIMIT_MAX)
-        .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX is positive"));
+    let limit = database::queries::insights::LIST_LIMIT_MAX_NZ;
     let insights = match project {
         Some(slug) => {
             let outcome = database::within(
@@ -1388,7 +1384,7 @@ async fn insight_list(
             None => "-".to_owned(),
         };
         let result = match insight.lifecycle.evaluation() {
-            Some(eval) => format!("{:.4}", eval.result_value.get()),
+            Some(eval) => format!("{:.4}", eval.result_value().get()),
             None => "-".to_owned(),
         };
         writeln!(
@@ -2506,7 +2502,7 @@ mod tests {
         assert_eq!(args.issue.map(|n| *n), Some(99));
         assert_eq!(args.title.as_str(), "Reduce worker saturation");
         assert_eq!(args.action.as_str(), "Split heavy flake checks");
-        assert_eq!(args.baseline_days, 21);
+        assert_eq!(args.baseline_days.days(), 21);
         assert_eq!(args.reflect_window_days.days(), 14);
         assert_eq!(args.reflect_min_runs.runs(), 25);
 

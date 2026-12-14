@@ -1,6 +1,7 @@
 import { env } from "$env/dynamic/private";
 import type { WorkerStatusName, WorkerView } from "$lib/machines";
 import type {
+  InsightLifecycleView,
   InsightMetricName,
   InsightScopeView,
   InsightView,
@@ -284,6 +285,14 @@ export async function projectSlugs(): Promise<Record<string, string>> {
   return slugs;
 }
 
+function requireIso(timestamp: Timestamp | undefined, field: string): string {
+  const value = iso(timestamp);
+  if (value === null) {
+    throw new Error(`insight response missing required timestamp '${field}'`);
+  }
+  return value;
+}
+
 function insightMetricName(metric: InsightMetric): InsightMetricName {
   switch (metric) {
     case InsightMetric.RUN_DURATION_P50:
@@ -309,71 +318,74 @@ function insightMetricName(metric: InsightMetric): InsightMetricName {
     case InsightMetric.FLAKY_RATE:
       return "flaky_rate";
     default:
-      return "run_duration_p95";
+      throw new Error(`unexpected InsightMetric enum value: ${String(metric)}`);
   }
 }
 
 function insightScopeView(scope: Insight["scope"]): InsightScopeView {
   switch (scope?.scope.oneofKind) {
+    case "project":
+      return { kind: "project" };
     case "checkName":
       return { kind: "check", name: scope.scope.checkName };
     case "machineName":
       return { kind: "machine", name: scope.scope.machineName };
     default:
-      return { kind: "project" };
+      throw new Error(`insight response missing valid scope (${String(scope?.scope.oneofKind)})`);
   }
 }
 
-export function insightView(insight: Insight): InsightView {
-  let state: InsightView["state"] = "open";
-  let githubIssueNumber: number | null = null;
-  let trackingStartedAt: string | null = null;
-  let resultValue: number | null = null;
-  let resultWindowStart: string | null = null;
-  let resultWindowEnd: string | null = null;
-  let resultSampleCount: number | null = null;
-  let evaluatedAt: string | null = null;
-
-  switch (insight.lifecycle.oneofKind) {
+function insightLifecycleView(lifecycle: Insight["lifecycle"]): InsightLifecycleView {
+  switch (lifecycle.oneofKind) {
     case "open":
-      state = "open";
-      githubIssueNumber = insight.lifecycle.open.githubIssueNumber ?? null;
-      break;
+      return {
+        state: "open",
+        githubIssueNumber: lifecycle.open.githubIssueNumber ?? null,
+      };
     case "tracking":
-      state = "tracking";
-      githubIssueNumber = insight.lifecycle.tracking.githubIssueNumber;
-      trackingStartedAt = iso(insight.lifecycle.tracking.trackingStartedAt);
-      break;
+      return {
+        state: "tracking",
+        githubIssueNumber: lifecycle.tracking.githubIssueNumber,
+        trackingStartedAt: requireIso(lifecycle.tracking.trackingStartedAt, "tracking_started_at"),
+      };
     case "improved":
     case "noChange":
     case "worse": {
       const resolved =
-        insight.lifecycle.oneofKind === "improved"
-          ? insight.lifecycle.improved
-          : insight.lifecycle.oneofKind === "noChange"
-            ? insight.lifecycle.noChange
-            : insight.lifecycle.worse;
-      state =
-        insight.lifecycle.oneofKind === "improved"
+        lifecycle.oneofKind === "improved"
+          ? lifecycle.improved
+          : lifecycle.oneofKind === "noChange"
+            ? lifecycle.noChange
+            : lifecycle.worse;
+      const state =
+        lifecycle.oneofKind === "improved"
           ? "improved"
-          : insight.lifecycle.oneofKind === "noChange"
+          : lifecycle.oneofKind === "noChange"
             ? "no_change"
             : "worse";
-      githubIssueNumber = resolved.githubIssueNumber;
-      trackingStartedAt = iso(resolved.trackingStartedAt);
-      if (resolved.evaluation) {
-        resultValue = resolved.evaluation.resultValue;
-        resultWindowStart = iso(resolved.evaluation.windowStart);
-        resultWindowEnd = iso(resolved.evaluation.windowEnd);
-        resultSampleCount = resolved.evaluation.sampleCount;
-        evaluatedAt = iso(resolved.evaluation.evaluatedAt);
+      if (!resolved.evaluation) {
+        throw new Error(`resolved insight (${state}) missing evaluation payload`);
       }
-      break;
+      return {
+        state,
+        githubIssueNumber: resolved.githubIssueNumber,
+        trackingStartedAt: requireIso(resolved.trackingStartedAt, "tracking_started_at"),
+        evaluation: {
+          resultValue: resolved.evaluation.resultValue,
+          windowStart: requireIso(resolved.evaluation.windowStart, "evaluation.window_start"),
+          windowEnd: requireIso(resolved.evaluation.windowEnd, "evaluation.window_end"),
+          sampleCount: resolved.evaluation.sampleCount,
+          evaluatedAt: requireIso(resolved.evaluation.evaluatedAt, "evaluation.evaluated_at"),
+        },
+      };
     }
     default:
-      break;
+      throw new Error("insight response missing lifecycle oneof");
   }
+}
 
+export function insightView(insight: Insight): InsightView {
+  const lifecycle = insightLifecycleView(insight.lifecycle);
   return {
     id: insight.id.toString(),
     projectId: insight.projectId.toString(),
@@ -388,16 +400,9 @@ export function insightView(insight: Insight): InsightView {
     thresholdRatio: insight.thresholdRatio,
     reflectWindowDays: insight.reflectWindowDays,
     reflectMinRuns: insight.reflectMinRuns,
-    state,
-    githubIssueNumber,
-    trackingStartedAt,
-    resultValue,
-    resultWindowStart,
-    resultWindowEnd,
-    resultSampleCount,
-    evaluatedAt,
     createdAt: iso(insight.createdAt),
     updatedAt: iso(insight.updatedAt),
+    ...lifecycle,
   };
 }
 

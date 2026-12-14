@@ -8,6 +8,8 @@ let vite;
 let render;
 /** @type {typeof import("../src/lib/performance")} */
 let perfLib;
+/** @type {typeof import("../src/lib/server/ci")} */
+let ciServer;
 /** @type {import("svelte").Component<any>} */
 let performancePage;
 
@@ -20,6 +22,9 @@ before(async () => {
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   perfLib = /** @type {typeof import("../src/lib/performance")} */ (
     await vite.ssrLoadModule("/src/lib/performance.ts")
+  );
+  ciServer = /** @type {typeof import("../src/lib/server/ci")} */ (
+    await vite.ssrLoadModule("/src/lib/server/ci.ts")
   );
   performancePage = (await vite.ssrLoadModule("/src/routes/performance/+page.svelte")).default;
 });
@@ -35,10 +40,11 @@ describe("performance helpers", () => {
     assert.equal(perfLib.formatSeconds(95), "1m 35s");
     assert.equal(perfLib.formatSeconds(3660), "1h 01m");
     assert.equal(perfLib.formatPercent(0.125), "12.5%");
-    assert.equal(perfLib.formatDeltaPercent(100, 75), "-25.0%");
-    assert.equal(perfLib.formatDeltaPercent(100, 120), "+20.0%");
+    assert.equal(perfLib.formatDeltaPercent(100, 75, "job_duration_p95"), "-25.0%");
+    assert.equal(perfLib.formatDeltaPercent(100, 120, "job_duration_p95"), "+20.0%");
     assert.equal(perfLib.formatDeltaPercent(0, 0.15, "flaky_rate"), "+15.0pp");
     assert.equal(perfLib.formatDeltaPercent(0, 45, "job_duration_p95"), "+45s");
+    assert.equal(perfLib.formatDeltaPercent(0, -1, "flaky_rate"), "—");
     assert.equal(perfLib.formatScope({ kind: "project" }), "project");
     assert.equal(perfLib.formatScope({ kind: "check", name: "clippy" }), "check:clippy");
     assert.equal(perfLib.formatScope({ kind: "machine", name: "homelab-2" }), "machine:homelab-2");
@@ -68,11 +74,13 @@ describe("performance helpers", () => {
           state: "improved",
           githubIssueNumber: 76,
           trackingStartedAt: "2026-12-11T12:00:00.000Z",
-          resultValue: 90,
-          resultWindowStart: "2026-12-11T12:00:00.000Z",
-          resultWindowEnd: "2026-12-18T12:00:00.000Z",
-          resultSampleCount: 55,
-          evaluatedAt: "2026-12-18T12:00:00.000Z",
+          evaluation: {
+            resultValue: 90,
+            windowStart: "2026-12-11T12:00:00.000Z",
+            windowEnd: "2026-12-18T12:00:00.000Z",
+            sampleCount: 55,
+            evaluatedAt: "2026-12-18T12:00:00.000Z",
+          },
           createdAt: "2026-12-10T00:00:00.000Z",
           updatedAt: "2026-12-18T12:00:00.000Z",
         },
@@ -84,6 +92,49 @@ describe("performance helpers", () => {
     assert.equal(annotations[0].label, "#76");
     assert.equal(annotations[0].xRatio, 0.5);
     assert.equal(annotations[0].state, "improved");
+  });
+
+  it("rejects malformed insight responses at the gRPC boundary", () => {
+    assert.throws(
+      () =>
+        ciServer.insightView(
+          /** @type {any} */ ({
+            id: 1n,
+            projectId: 1n,
+            metric: 0,
+            scope: { scope: { oneofKind: "project", project: {} } },
+            title: "t",
+            action: "a",
+            baselineValue: 1,
+            baselineSampleCount: 1,
+            thresholdRatio: 0.1,
+            reflectWindowDays: 7,
+            reflectMinRuns: 50,
+            lifecycle: { oneofKind: "open", open: {} },
+          }),
+        ),
+      /unexpected InsightMetric/,
+    );
+    assert.throws(
+      () =>
+        ciServer.insightView(
+          /** @type {any} */ ({
+            id: 1n,
+            projectId: 1n,
+            metric: 4,
+            scope: { scope: { oneofKind: "project", project: {} } },
+            title: "t",
+            action: "a",
+            baselineValue: 1,
+            baselineSampleCount: 1,
+            thresholdRatio: 0.1,
+            reflectWindowDays: 7,
+            reflectMinRuns: 50,
+            lifecycle: { oneofKind: undefined },
+          }),
+        ),
+      /missing lifecycle/,
+    );
   });
 });
 
@@ -163,6 +214,28 @@ describe("performance page", () => {
                   },
                 ],
               },
+              {
+                workerId: "2",
+                workerName: "homelab-2",
+                status: "revoked",
+                maxConcurrency: 4,
+                totalBusySeconds: 3600,
+                overallUtilisation: 0.2,
+                daily: [
+                  {
+                    date: "2026-12-12",
+                    busySeconds: 3600,
+                    capacitySeconds: 17280,
+                    utilisation: 0.2,
+                  },
+                  {
+                    date: "2026-12-13",
+                    busySeconds: 0,
+                    capacitySeconds: 0,
+                    utilisation: 0,
+                  },
+                ],
+              },
             ],
             failureRateDaily: [
               {
@@ -214,11 +287,13 @@ describe("performance page", () => {
                 state: "improved",
                 githubIssueNumber: 74,
                 trackingStartedAt: "2026-12-12T10:00:00.000Z",
-                resultValue: 205,
-                resultWindowStart: "2026-12-12T10:00:00.000Z",
-                resultWindowEnd: "2026-12-19T10:00:00.000Z",
-                resultSampleCount: 55,
-                evaluatedAt: "2026-12-19T10:00:00.000Z",
+                evaluation: {
+                  resultValue: 205,
+                  windowStart: "2026-12-12T10:00:00.000Z",
+                  windowEnd: "2026-12-19T10:00:00.000Z",
+                  sampleCount: 55,
+                  evaluatedAt: "2026-12-19T10:00:00.000Z",
+                },
                 createdAt: "2026-12-11T00:00:00.000Z",
                 updatedAt: "2026-12-19T10:00:00.000Z",
               },
@@ -235,6 +310,7 @@ describe("performance page", () => {
     assert.match(body, /Flaky checks rate/);
     assert.match(body, /nix-flake-check/);
     assert.match(body, /homelab-2/);
+    assert.match(body, /homelab-2 \(revoked #2\)/);
     assert.match(body, /42\.0%/);
     assert.match(body, /Split flake check into per-check jobs/);
     assert.match(body, /improved/);

@@ -821,38 +821,37 @@ impl Client {
     ) -> Result<features::insights::IssueState, GithubError> {
         let initial = self.initial_installation_id(owner, repo, hint_installation_id).await?;
         let installation_id = initial.id();
+        let token = match self.mint_issues_read_token(installation_id, repo).await {
+            Ok(token) => token,
+            Err(error @ GithubError::HttpStatus { status: 401 | 404, .. })
+                if initial.can_refresh_on_auth_failure() =>
+            {
+                self.evict_cached_token(installation_id).await;
+                match self.refresh_repo_installation(owner, repo).await? {
+                    RepoInstallation::Installed(fresh_id) if fresh_id != installation_id => {
+                        self.mint_issues_read_token(fresh_id, repo).await?
+                    },
+                    RepoInstallation::Installed(_) => return Err(error),
+                    RepoInstallation::NotInstalled => {
+                        return Err(GithubError::AppNotInstalled {
+                            owner: owner.as_str().to_owned(),
+                            repo: repo.as_str().to_owned(),
+                        });
+                    },
+                }
+            },
+            Err(error) => return Err(error),
+        };
         let path = format!("/repos/{}/{}/issues/{}", owner.as_str(), repo.as_str(), *issue_number);
-        let response: IssueStatusResponse =
-            match self.fetch_issue_with_installation(installation_id, repo, &path).await {
-                Ok(response) => response,
-                Err(error @ GithubError::HttpStatus { status: 401 | 404, .. })
-                    if initial.can_refresh_on_auth_failure() =>
-                {
-                    self.evict_cached_token(installation_id).await;
-                    match self.refresh_repo_installation(owner, repo).await? {
-                        RepoInstallation::Installed(fresh_id) if fresh_id != installation_id => {
-                            self.fetch_issue_with_installation(fresh_id, repo, &path).await?
-                        },
-                        RepoInstallation::Installed(_) => return Err(error),
-                        RepoInstallation::NotInstalled => {
-                            return Err(GithubError::AppNotInstalled {
-                                owner: owner.as_str().to_owned(),
-                                repo: repo.as_str().to_owned(),
-                            });
-                        },
-                    }
-                },
-                Err(error) => return Err(error),
-            };
+        let response: IssueStatusResponse = self.send_get(&path, token.as_str()).await?;
         parse_issue_status_response(response)
     }
 
-    async fn fetch_issue_with_installation(
+    async fn mint_issues_read_token(
         &self,
         installation_id: database::types::PositiveBigint,
         repository: &database::types::ci::GithubRepoName,
-        path: &str,
-    ) -> Result<IssueStatusResponse, GithubError> {
+    ) -> Result<zeroize::Zeroizing<String>, GithubError> {
         let jwt = self.private_key.sign_jwt_now(self.app_id)?;
         let token_path = format!("/app/installations/{}/access_tokens", *installation_id);
         let body = serde_json::json!({
@@ -863,8 +862,7 @@ impl Client {
         });
         let token_resp: AccessTokenResponse =
             self.send_json(http::Method::POST, &token_path, jwt.as_str(), &body).await?;
-        let token = parse_access_token(token_resp.token)?;
-        self.send_get(path, token.as_str()).await
+        parse_access_token(token_resp.token)
     }
 
     pub async fn create_check_run(

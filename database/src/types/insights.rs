@@ -14,7 +14,8 @@ const _: () = assert!(REFLECT_WINDOW_DAYS_DEFAULT >= 1);
 const _: () = assert!(REFLECT_WINDOW_DAYS_DEFAULT <= REFLECT_WINDOW_DAYS_MAX);
 const _: () = assert!(REFLECT_MIN_RUNS_DEFAULT >= 1);
 const _: () = assert!(REFLECT_MIN_RUNS_DEFAULT <= REFLECT_MIN_RUNS_MAX);
-const _: () = assert!(THRESHOLD_RATIO_DEFAULT > 0.0 && THRESHOLD_RATIO_DEFAULT <= 1.0);
+const _: () = assert!(THRESHOLD_RATIO_DEFAULT > 0.0);
+const _: () = assert!(THRESHOLD_RATIO_DEFAULT <= 1.0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InsightValueError(&'static str);
@@ -407,7 +408,10 @@ impl InsightTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MetricValue(f64);
+pub struct MetricValue {
+    metric: InsightMetric,
+    value: f64,
+}
 
 impl Eq for MetricValue {}
 
@@ -420,12 +424,22 @@ impl MetricValue {
             return Err(InsightValueError("ratio metric value must be in 0.0..=1.0"));
         }
         let normalized = if value == 0.0 { 0.0 } else { value };
-        Ok(Self(normalized))
+        assert!(normalized.is_finite());
+        assert!(normalized >= 0.0);
+        if metric.is_ratio() {
+            assert!(normalized <= 1.0);
+        }
+        Ok(Self { metric, value: normalized })
+    }
+
+    #[must_use]
+    pub const fn metric(self) -> InsightMetric {
+        self.metric
     }
 
     #[must_use]
     pub const fn get(self) -> f64 {
-        self.0
+        self.value
     }
 }
 
@@ -531,15 +545,67 @@ impl InsightOutcomeState {
             Self::Worse => InsightState::Worse,
         }
     }
+
+    #[must_use]
+    pub const fn allows_recheck_transition(self, next: Self) -> bool {
+        match self {
+            Self::Improved => matches!(next, Self::Improved | Self::Worse),
+            Self::NoChange => matches!(next, Self::NoChange | Self::Worse),
+            Self::Worse => matches!(next, Self::Worse),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InsightEvaluation {
-    pub result_value: MetricValue,
-    pub window_start: time::OffsetDateTime,
-    pub window_end: time::OffsetDateTime,
-    pub sample_count: crate::types::NonNegativeInteger,
-    pub evaluated_at: time::OffsetDateTime,
+    result_value: MetricValue,
+    window_start: time::OffsetDateTime,
+    window_end: time::OffsetDateTime,
+    sample_count: crate::types::NonNegativeInteger,
+    evaluated_at: time::OffsetDateTime,
+}
+
+impl InsightEvaluation {
+    pub fn try_new(
+        result_value: MetricValue,
+        window_start: time::OffsetDateTime,
+        window_end: time::OffsetDateTime,
+        sample_count: crate::types::NonNegativeInteger,
+        evaluated_at: time::OffsetDateTime,
+    ) -> Result<Self, InsightValueError> {
+        if window_end <= window_start {
+            return Err(InsightValueError("evaluation window_end must be after window_start"));
+        }
+        if evaluated_at < window_end {
+            return Err(InsightValueError("evaluated_at must not precede evaluation window_end"));
+        }
+        Ok(Self { result_value, window_start, window_end, sample_count, evaluated_at })
+    }
+
+    #[must_use]
+    pub const fn result_value(&self) -> MetricValue {
+        self.result_value
+    }
+
+    #[must_use]
+    pub const fn window_start(&self) -> time::OffsetDateTime {
+        self.window_start
+    }
+
+    #[must_use]
+    pub const fn window_end(&self) -> time::OffsetDateTime {
+        self.window_end
+    }
+
+    #[must_use]
+    pub const fn sample_count(&self) -> crate::types::NonNegativeInteger {
+        self.sample_count
+    }
+
+    #[must_use]
+    pub const fn evaluated_at(&self) -> time::OffsetDateTime {
+        self.evaluated_at
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -7,6 +7,17 @@ use diesel::query_dsl::QueryDsl as _;
 pub const LIST_LIMIT_MAX: u16 = 256;
 pub const REFLECT_BATCH_MAX: u16 = 128;
 
+pub const LIST_LIMIT_MAX_NZ: std::num::NonZeroU16 = match std::num::NonZeroU16::new(LIST_LIMIT_MAX)
+{
+    Some(value) => value,
+    None => unreachable!(),
+};
+pub const REFLECT_BATCH_MAX_NZ: std::num::NonZeroU16 =
+    match std::num::NonZeroU16::new(REFLECT_BATCH_MAX) {
+        Some(value) => value,
+        None => unreachable!(),
+    };
+
 const _: () = assert!(LIST_LIMIT_MAX > 0);
 const _: () = assert!(REFLECT_BATCH_MAX > 0);
 const _: () = assert!(REFLECT_BATCH_MAX <= LIST_LIMIT_MAX);
@@ -30,12 +41,70 @@ pub struct Insight {
     pub updated_at: time::OffsetDateTime,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenInsightWithProject {
-    pub insight: Insight,
+    pub insight_id: crate::types::InsightId,
+    pub github_issue_number: crate::types::PositiveInteger,
     pub github_owner: crate::types::ci::GithubLogin,
     pub github_repo: crate::types::ci::GithubRepoName,
     pub installation_id: Option<crate::types::PositiveBigint>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackingInsight {
+    pub id: crate::types::InsightId,
+    pub project_id: crate::types::ProjectId,
+    pub target: crate::types::insights::InsightTarget,
+    pub baseline_value: crate::types::insights::MetricValue,
+    pub threshold_ratio: crate::types::insights::ThresholdRatio,
+    pub reflect_window_days: crate::types::insights::ReflectWindowDays,
+    pub reflect_min_runs: crate::types::insights::ReflectMinRuns,
+    pub github_issue_number: crate::types::PositiveInteger,
+    pub tracking_started_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvaluatedInsight {
+    pub id: crate::types::InsightId,
+    pub project_id: crate::types::ProjectId,
+    pub target: crate::types::insights::InsightTarget,
+    pub baseline_value: crate::types::insights::MetricValue,
+    pub threshold_ratio: crate::types::insights::ThresholdRatio,
+    pub reflect_window_days: crate::types::insights::ReflectWindowDays,
+    pub github_issue_number: crate::types::PositiveInteger,
+    pub tracking_started_at: time::OffsetDateTime,
+    pub outcome: crate::types::insights::InsightOutcomeState,
+    pub evaluation: crate::types::insights::InsightEvaluation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectedEvaluationState {
+    Tracking,
+    Evaluated {
+        outcome: crate::types::insights::InsightOutcomeState,
+        previous_evaluated_at: time::OffsetDateTime,
+    },
+}
+
+impl ExpectedEvaluationState {
+    #[must_use]
+    pub const fn as_state(self) -> crate::types::insights::InsightState {
+        match self {
+            Self::Tracking => crate::types::insights::InsightState::Tracking,
+            Self::Evaluated { outcome, .. } => outcome.as_state(),
+        }
+    }
+
+    #[must_use]
+    pub const fn allows_transition(
+        self,
+        next: crate::types::insights::InsightOutcomeState,
+    ) -> bool {
+        match self {
+            Self::Tracking => true,
+            Self::Evaluated { outcome, .. } => outcome.allows_recheck_transition(next),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -138,6 +207,18 @@ impl Insight {
             created_at,
             updated_at,
         } = row;
+        if updated_at < created_at {
+            return Err(corrupt_insight(id, "updated_at precedes created_at"));
+        }
+        if baseline_window_end <= baseline_window_start {
+            return Err(corrupt_insight(
+                id,
+                "baseline_window_end is not after baseline_window_start",
+            ));
+        }
+        if baseline_window_end > created_at {
+            return Err(corrupt_insight(id, "baseline_window_end follows created_at"));
+        }
         let scope = crate::types::insights::InsightScope::from_stored(scope_kind, scope_value)
             .map_err(|error| corrupt_insight(id, &error.to_string()))?;
         let target = crate::types::insights::InsightTarget::try_new(metric, scope)
@@ -225,15 +306,25 @@ impl Insight {
                 else {
                     return Err(corrupt_insight(id, "resolved insight missing evaluation fields"));
                 };
+                if window_start < started_at {
+                    return Err(corrupt_insight(
+                        id,
+                        "result_window_start precedes tracking_started_at",
+                    ));
+                }
+                if evaluated_at < started_at {
+                    return Err(corrupt_insight(id, "evaluated_at precedes tracking_started_at"));
+                }
                 let result_value = crate::types::insights::MetricValue::try_new(metric, raw_result)
                     .map_err(|error| corrupt_insight(id, &error.to_string()))?;
-                let evaluation = crate::types::insights::InsightEvaluation {
+                let evaluation = crate::types::insights::InsightEvaluation::try_new(
                     result_value,
                     window_start,
                     window_end,
                     sample_count,
                     evaluated_at,
-                };
+                )
+                .map_err(|error| corrupt_insight(id, &error.to_string()))?;
                 match state {
                     crate::types::insights::InsightState::Improved => {
                         crate::types::insights::InsightLifecycle::Improved {
@@ -256,7 +347,10 @@ impl Insight {
                             evaluation,
                         }
                     },
-                    _ => unreachable!("matched resolved insight states"),
+                    crate::types::insights::InsightState::Open
+                    | crate::types::insights::InsightState::Tracking => {
+                        unreachable!("matched resolved insight states")
+                    },
                 }
             },
         };
@@ -285,8 +379,10 @@ pub async fn create_insight(
     connection: &mut crate::WriteConnection<'_>,
     input: &NewInsight,
 ) -> Result<Insight, crate::Error> {
-    assert!(input.baseline_window_end > input.baseline_window_start);
     let now = connection.now();
+    assert!(input.baseline_window_end > input.baseline_window_start);
+    assert!(input.baseline_window_end <= now.get());
+    assert_eq!(input.baseline_value.metric(), input.target.metric());
     let public_id = crate::types::Uuidv7::new(now);
     let scope_value = input.target.scope().scope_value();
     let row: InsightRow = diesel::insert_into(crate::schema::insights::table)
@@ -320,7 +416,9 @@ pub async fn create_insight(
         .returning(InsightRow::as_select())
         .get_one(connection)
         .await?;
-    Insight::from_row(row)
+    let created = Insight::from_row(row)?;
+    assert_eq!(created.lifecycle.state(), crate::types::insights::InsightState::Open);
+    Ok(created)
 }
 
 pub async fn list_insights(
@@ -338,7 +436,7 @@ pub async fn list_insights(
                     crate::schema::insights::id.desc(),
                 ))
                 .select(InsightRow::as_select())
-                .load_at_most(connection, limit.get())
+                .load_up_to(connection, limit)
                 .await?
         },
         None => {
@@ -348,7 +446,7 @@ pub async fn list_insights(
                     crate::schema::insights::id.desc(),
                 ))
                 .select(InsightRow::as_select())
-                .load_at_most(connection, limit.get())
+                .load_up_to(connection, limit)
                 .await?
         },
     };
@@ -357,9 +455,9 @@ pub async fn list_insights(
 
 pub async fn list_open_insights_with_issues(
     connection: &mut crate::ReadConnection<'_>,
-    limit: u16,
+    limit: std::num::NonZeroU16,
 ) -> Result<Vec<OpenInsightWithProject>, crate::Error> {
-    assert!(limit > 0 && limit <= REFLECT_BATCH_MAX);
+    assert!(limit.get() <= REFLECT_BATCH_MAX);
     let insight_rows: Vec<InsightRow> = crate::schema::insights::table
         .filter(
             crate::schema::insights::state
@@ -368,7 +466,7 @@ pub async fn list_open_insights_with_issues(
         )
         .order(crate::schema::insights::id.asc())
         .select(InsightRow::as_select())
-        .load_at_most(connection, limit)
+        .load_up_to(connection, limit)
         .await?;
     if insight_rows.is_empty() {
         return Ok(Vec::new());
@@ -384,7 +482,7 @@ pub async fn list_open_insights_with_issues(
     let project_rows: Vec<ProjectRepoRow> = crate::schema::projects::table
         .filter(crate::schema::projects::id.eq_any(&project_ids))
         .select(ProjectRepoRow::as_select())
-        .load_at_most(connection, project_limit)
+        .load_exact(connection, project_limit)
         .await?;
     let mut projects_by_id: std::collections::BTreeMap<crate::types::ProjectId, ProjectRepoRow> =
         std::collections::BTreeMap::new();
@@ -395,11 +493,21 @@ pub async fn list_open_insights_with_issues(
     for insight_row in insight_rows {
         let project_id = insight_row.project_id;
         let insight = Insight::from_row(insight_row)?;
+        let crate::types::insights::InsightLifecycle::Open {
+            github_issue_number: Some(github_issue_number),
+        } = insight.lifecycle
+        else {
+            return Err(corrupt_insight(
+                insight.id,
+                "open-with-issue query returned insight without open state and issue number",
+            ));
+        };
         let Some(project) = projects_by_id.get(&project_id) else {
-            unreachable!("insight project_id {} references an existing project", *project_id);
+            return Err(corrupt_insight(insight.id, "referenced project missing"));
         };
         out.push(OpenInsightWithProject {
-            insight,
+            insight_id: insight.id,
+            github_issue_number,
             github_owner: project.github_owner.clone(),
             github_repo: project.github_repo.clone(),
             installation_id: project.installation_id,
@@ -410,9 +518,9 @@ pub async fn list_open_insights_with_issues(
 
 pub async fn list_tracking_insights(
     connection: &mut crate::ReadConnection<'_>,
-    limit: u16,
-) -> Result<Vec<Insight>, crate::Error> {
-    assert!(limit > 0 && limit <= REFLECT_BATCH_MAX);
+    limit: std::num::NonZeroU16,
+) -> Result<Vec<TrackingInsight>, crate::Error> {
+    assert!(limit.get() <= REFLECT_BATCH_MAX);
     let rows: Vec<InsightRow> = crate::schema::insights::table
         .filter(crate::schema::insights::state.eq(crate::types::insights::InsightState::Tracking))
         .order((
@@ -420,17 +528,42 @@ pub async fn list_tracking_insights(
             crate::schema::insights::id.asc(),
         ))
         .select(InsightRow::as_select())
-        .load_at_most(connection, limit)
+        .load_up_to(connection, limit)
         .await?;
-    rows.into_iter().map(Insight::from_row).collect()
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let insight = Insight::from_row(row)?;
+        let crate::types::insights::InsightLifecycle::Tracking {
+            github_issue_number,
+            tracking_started_at,
+        } = insight.lifecycle
+        else {
+            return Err(corrupt_insight(
+                insight.id,
+                "tracking query returned non-tracking insight",
+            ));
+        };
+        out.push(TrackingInsight {
+            id: insight.id,
+            project_id: insight.project_id,
+            target: insight.target,
+            baseline_value: insight.baseline_value,
+            threshold_ratio: insight.threshold_ratio,
+            reflect_window_days: insight.reflect_window_days,
+            reflect_min_runs: insight.reflect_min_runs,
+            github_issue_number,
+            tracking_started_at,
+        });
+    }
+    Ok(out)
 }
 
 pub async fn list_evaluated_insights_due_for_recheck(
     connection: &mut crate::ReadConnection<'_>,
     evaluated_before: time::OffsetDateTime,
-    limit: u16,
-) -> Result<Vec<Insight>, crate::Error> {
-    assert!(limit > 0 && limit <= REFLECT_BATCH_MAX);
+    limit: std::num::NonZeroU16,
+) -> Result<Vec<EvaluatedInsight>, crate::Error> {
+    assert!(limit.get() <= REFLECT_BATCH_MAX);
     let resolved_states = [
         crate::types::insights::InsightState::Improved,
         crate::types::insights::InsightState::NoChange,
@@ -444,9 +577,65 @@ pub async fn list_evaluated_insights_due_for_recheck(
         )
         .order((crate::schema::insights::evaluated_at.asc(), crate::schema::insights::id.asc()))
         .select(InsightRow::as_select())
-        .load_at_most(connection, limit)
+        .load_up_to(connection, limit)
         .await?;
-    rows.into_iter().map(Insight::from_row).collect()
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let insight = Insight::from_row(row)?;
+        let (outcome, github_issue_number, tracking_started_at, evaluation) =
+            match insight.lifecycle {
+                crate::types::insights::InsightLifecycle::Improved {
+                    github_issue_number,
+                    tracking_started_at,
+                    evaluation,
+                } => (
+                    crate::types::insights::InsightOutcomeState::Improved,
+                    github_issue_number,
+                    tracking_started_at,
+                    evaluation,
+                ),
+                crate::types::insights::InsightLifecycle::NoChange {
+                    github_issue_number,
+                    tracking_started_at,
+                    evaluation,
+                } => (
+                    crate::types::insights::InsightOutcomeState::NoChange,
+                    github_issue_number,
+                    tracking_started_at,
+                    evaluation,
+                ),
+                crate::types::insights::InsightLifecycle::Worse {
+                    github_issue_number,
+                    tracking_started_at,
+                    evaluation,
+                } => (
+                    crate::types::insights::InsightOutcomeState::Worse,
+                    github_issue_number,
+                    tracking_started_at,
+                    evaluation,
+                ),
+                crate::types::insights::InsightLifecycle::Open { .. }
+                | crate::types::insights::InsightLifecycle::Tracking { .. } => {
+                    return Err(corrupt_insight(
+                        insight.id,
+                        "due-for-recheck query returned non-evaluated insight",
+                    ));
+                },
+            };
+        out.push(EvaluatedInsight {
+            id: insight.id,
+            project_id: insight.project_id,
+            target: insight.target,
+            baseline_value: insight.baseline_value,
+            threshold_ratio: insight.threshold_ratio,
+            reflect_window_days: insight.reflect_window_days,
+            github_issue_number,
+            tracking_started_at,
+            outcome,
+            evaluation,
+        });
+    }
+    Ok(out)
 }
 
 pub async fn start_tracking_insight(
@@ -472,7 +661,11 @@ pub async fn start_tracking_insight(
     .get_at_most_one(connection)
     .await?;
     match updated {
-        Some(row) => Ok(StartTrackingOutcome::Started(Box::new(Insight::from_row(row)?))),
+        Some(row) => {
+            let started = Insight::from_row(row)?;
+            assert_eq!(started.lifecycle.state(), crate::types::insights::InsightState::Tracking);
+            Ok(StartTrackingOutcome::Started(Box::new(started)))
+        },
         None => Ok(StartTrackingOutcome::NotOpenOrMissingIssue),
     }
 }
@@ -480,33 +673,67 @@ pub async fn start_tracking_insight(
 pub async fn record_evaluation(
     connection: &mut crate::WriteConnection<'_>,
     insight_id: crate::types::InsightId,
-    expected_state: crate::types::insights::InsightState,
+    expected: ExpectedEvaluationState,
     outcome: crate::types::insights::InsightOutcomeState,
     evaluation: crate::types::insights::InsightEvaluation,
 ) -> Result<RecordEvaluationOutcome, crate::Error> {
-    assert!(evaluation.window_end > evaluation.window_start);
+    assert!(expected.allows_transition(outcome));
+    assert!(evaluation.window_end() > evaluation.window_start());
+    assert!(evaluation.evaluated_at() >= evaluation.window_end());
     let now = connection.now();
-    let updated: Option<InsightRow> = diesel::update(
-        crate::schema::insights::table.filter(
-            crate::schema::insights::id
-                .eq(insight_id)
-                .and(crate::schema::insights::state.eq(expected_state)),
-        ),
-    )
-    .set((
-        crate::schema::insights::state.eq(outcome.as_state()),
-        crate::schema::insights::result_value.eq(Some(evaluation.result_value.get())),
-        crate::schema::insights::result_window_start.eq(Some(evaluation.window_start)),
-        crate::schema::insights::result_window_end.eq(Some(evaluation.window_end)),
-        crate::schema::insights::result_sample_count.eq(Some(evaluation.sample_count)),
-        crate::schema::insights::evaluated_at.eq(Some(evaluation.evaluated_at)),
-        crate::schema::insights::updated_at.eq(now),
-    ))
-    .returning(InsightRow::as_select())
-    .get_at_most_one(connection)
-    .await?;
+    let updated: Option<InsightRow> = match expected {
+        ExpectedEvaluationState::Tracking => {
+            diesel::update(
+                crate::schema::insights::table.filter(
+                    crate::schema::insights::id.eq(insight_id).and(
+                        crate::schema::insights::state
+                            .eq(crate::types::insights::InsightState::Tracking),
+                    ),
+                ),
+            )
+            .set((
+                crate::schema::insights::state.eq(outcome.as_state()),
+                crate::schema::insights::result_value.eq(Some(evaluation.result_value().get())),
+                crate::schema::insights::result_window_start.eq(Some(evaluation.window_start())),
+                crate::schema::insights::result_window_end.eq(Some(evaluation.window_end())),
+                crate::schema::insights::result_sample_count.eq(Some(evaluation.sample_count())),
+                crate::schema::insights::evaluated_at.eq(Some(evaluation.evaluated_at())),
+                crate::schema::insights::updated_at.eq(now),
+            ))
+            .returning(InsightRow::as_select())
+            .get_at_most_one(connection)
+            .await?
+        },
+        ExpectedEvaluationState::Evaluated { outcome: previous_outcome, previous_evaluated_at } => {
+            assert!(evaluation.evaluated_at() >= previous_evaluated_at);
+            diesel::update(
+                crate::schema::insights::table.filter(
+                    crate::schema::insights::id
+                        .eq(insight_id)
+                        .and(crate::schema::insights::state.eq(previous_outcome.as_state()))
+                        .and(crate::schema::insights::evaluated_at.eq(Some(previous_evaluated_at))),
+                ),
+            )
+            .set((
+                crate::schema::insights::state.eq(outcome.as_state()),
+                crate::schema::insights::result_value.eq(Some(evaluation.result_value().get())),
+                crate::schema::insights::result_window_start.eq(Some(evaluation.window_start())),
+                crate::schema::insights::result_window_end.eq(Some(evaluation.window_end())),
+                crate::schema::insights::result_sample_count.eq(Some(evaluation.sample_count())),
+                crate::schema::insights::evaluated_at.eq(Some(evaluation.evaluated_at())),
+                crate::schema::insights::updated_at.eq(now),
+            ))
+            .returning(InsightRow::as_select())
+            .get_at_most_one(connection)
+            .await?
+        },
+    };
     match updated {
-        Some(row) => Ok(RecordEvaluationOutcome::Recorded(Box::new(Insight::from_row(row)?))),
+        Some(row) => {
+            let recorded = Insight::from_row(row)?;
+            assert_eq!(recorded.lifecycle.state(), outcome.as_state());
+            Ok(RecordEvaluationOutcome::Recorded(Box::new(recorded)))
+        },
         None => Ok(RecordEvaluationOutcome::StateChanged),
     }
 }

@@ -48,14 +48,20 @@ CREATE FUNCTION insight_metric_value_valid(
     AND val <> '-Infinity'::float8
     AND val >= 0.0
     AND (
-      metric NOT IN (
-        'worker_utilisation',
-        'failure_rate',
-        'infra_failure_rate',
-        'code_failure_rate',
-        'flaky_rate'
-      )
-      OR val <= 1.0
+      CASE metric
+        WHEN 'run_duration_p50' THEN TRUE
+        WHEN 'run_duration_p95' THEN TRUE
+        WHEN 'job_duration_p50' THEN TRUE
+        WHEN 'job_duration_p95' THEN TRUE
+        WHEN 'queue_wait_p50' THEN TRUE
+        WHEN 'queue_wait_p95' THEN TRUE
+        WHEN 'worker_utilisation' THEN val <= 1.0
+        WHEN 'failure_rate' THEN val <= 1.0
+        WHEN 'infra_failure_rate' THEN val <= 1.0
+        WHEN 'code_failure_rate' THEN val <= 1.0
+        WHEN 'flaky_rate' THEN val <= 1.0
+        ELSE FALSE
+      END
     )
 $$;
 
@@ -97,10 +103,8 @@ BEGIN
   END IF;
   IF (OLD.state = 'open' AND NEW.state IN ('open', 'tracking'))
      OR (OLD.state = 'tracking' AND NEW.state IN ('improved', 'no_change', 'worse'))
-     OR (
-       OLD.state IN ('improved', 'no_change')
-       AND NEW.state IN ('improved', 'no_change', 'worse')
-     )
+     OR (OLD.state = 'improved' AND NEW.state IN ('improved', 'worse'))
+     OR (OLD.state = 'no_change' AND NEW.state IN ('no_change', 'worse'))
      OR (OLD.state = 'worse' AND NEW.state = 'worse') THEN
     RETURN NEW;
   END IF;
@@ -153,7 +157,15 @@ CREATE TABLE insights (
       WHEN 'worker_utilisation' THEN scope_kind = 'machine'
       WHEN 'run_duration_p50' THEN scope_kind = 'project'
       WHEN 'run_duration_p95' THEN scope_kind = 'project'
-      ELSE TRUE
+      WHEN 'job_duration_p50' THEN TRUE
+      WHEN 'job_duration_p95' THEN TRUE
+      WHEN 'queue_wait_p50' THEN TRUE
+      WHEN 'queue_wait_p95' THEN TRUE
+      WHEN 'failure_rate' THEN TRUE
+      WHEN 'infra_failure_rate' THEN TRUE
+      WHEN 'code_failure_rate' THEN TRUE
+      WHEN 'flaky_rate' THEN TRUE
+      ELSE FALSE
     END
   ),
   CONSTRAINT insights_baseline_value_valid CHECK (
@@ -223,6 +235,7 @@ CREATE TABLE insights (
     AND isfinite(baseline_window_start)
     AND isfinite(baseline_window_end)
     AND baseline_window_end > baseline_window_start
+    AND baseline_window_end <= created_at
     AND (tracking_started_at IS NULL OR isfinite(tracking_started_at))
     AND (
       result_window_start IS NULL
@@ -235,7 +248,11 @@ CREATE TABLE insights (
     )
     AND (
       evaluated_at IS NULL
-      OR (isfinite(evaluated_at) AND evaluated_at >= tracking_started_at)
+      OR (
+        isfinite(evaluated_at)
+        AND evaluated_at >= tracking_started_at
+        AND evaluated_at >= result_window_end
+      )
     )
   )
 );

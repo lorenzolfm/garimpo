@@ -12,7 +12,9 @@
     insightStateTone,
     metricLabel,
     windowOptions,
+    type InsightEvaluationView,
     type InsightMetricName,
+    type InsightView,
     type WindowDays,
   } from "$lib/performance";
   import { workerStatusTone } from "$lib/machines";
@@ -152,7 +154,11 @@
   const workerSeries: ChartSeries[] = $derived(
     perf
       ? perf.workerUtilisation.map((worker, idx) => ({
-          label: worker.workerName,
+          key: worker.workerId,
+          label:
+            worker.status === "revoked"
+              ? `${worker.workerName} (revoked #${worker.workerId})`
+              : worker.workerName,
           color: WORKER_COLORS[idx % WORKER_COLORS.length],
           values: worker.daily.map((d) => d.utilisation),
         }))
@@ -173,6 +179,14 @@
 
   function issueUrl(repository: string, issueNumber: number): string {
     return `https://github.com/${repository}/issues/${issueNumber}`;
+  }
+
+  function evaluationOf(insight: InsightView): InsightEvaluationView | null {
+    return insight.state === "improved" ||
+      insight.state === "no_change" ||
+      insight.state === "worse"
+      ? insight.evaluation
+      : null;
   }
 </script>
 
@@ -515,6 +529,7 @@
       {:else}
         <div class="grid gap-4 md:grid-cols-2">
           {#each insights as insight (insight.id)}
+            {@const evaluation = evaluationOf(insight)}
             <article class="surface-card rounded-card border border-border-default p-4 space-y-3">
               <div class="flex flex-wrap items-start justify-between gap-2">
                 <div class="space-y-1">
@@ -565,11 +580,11 @@
                 <div>
                   <div class="text-[10px] uppercase tracking-wider text-fg-muted">After</div>
                   <div class="mt-0.5 text-sm font-semibold text-fg-primary">
-                    {formatMetricValue(insight.metric, insight.resultValue)}
+                    {formatMetricValue(insight.metric, evaluation?.resultValue ?? null)}
                   </div>
                   <div class="text-[10px] text-fg-muted">
-                    {#if insight.resultSampleCount !== null}
-                      {insight.resultSampleCount} samples
+                    {#if evaluation !== null}
+                      {evaluation.sampleCount} samples
                     {:else if insight.state === "tracking"}
                       waiting {insight.reflectWindowDays}d / {insight.reflectMinRuns} runs
                     {:else}
@@ -580,7 +595,11 @@
                 <div>
                   <div class="text-[10px] uppercase tracking-wider text-fg-muted">Delta</div>
                   <div class="mt-0.5 text-sm font-semibold text-fg-primary">
-                    {formatDeltaPercent(insight.baselineValue, insight.resultValue, insight.metric)}
+                    {formatDeltaPercent(
+                      insight.baselineValue,
+                      evaluation?.resultValue ?? null,
+                      insight.metric,
+                    )}
                   </div>
                   <div class="text-[10px] text-fg-muted">
                     ±{formatPercent(insight.thresholdRatio)} threshold
@@ -589,11 +608,11 @@
               </div>
 
               <div class="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-fg-muted">
-                {#if insight.trackingStartedAt}
+                {#if insight.state !== "open"}
                   <span>tracking since {formatTime(insight.trackingStartedAt)}</span>
                 {/if}
-                {#if insight.evaluatedAt}
-                  <span>evaluated {formatTime(insight.evaluatedAt)}</span>
+                {#if evaluation !== null}
+                  <span>evaluated {formatTime(evaluation.evaluatedAt)}</span>
                 {/if}
               </div>
             </article>

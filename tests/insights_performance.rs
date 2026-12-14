@@ -246,7 +246,11 @@ async fn performance_signals_for_garimpo_on_homelab_2() {
 
     let perf = database::within(
         database::Budget::of(1),
-        features::performance::get_project_performance(&pool, project_id, 7),
+        features::performance::get_project_performance(
+            &pool,
+            project_id,
+            features::performance::PerformanceWindowDays::try_new(7).unwrap(),
+        ),
     )
     .await
     .unwrap();
@@ -344,7 +348,7 @@ async fn hand_made_insights_reach_improved_no_change_worse_and_weekly_regression
             action: database::types::insights::InsightAction::parse("Optimize check".to_owned())
                 .unwrap(),
             github_issue_number: Some(database::types::PositiveInteger::try_from(issue).unwrap()),
-            baseline_days: 30,
+            baseline_days: features::insights::BaselineDays::DEFAULT,
             threshold_ratio: database::types::insights::ThresholdRatio::try_new(0.10).unwrap(),
             reflect_window_days: database::types::insights::ReflectWindowDays::try_new(7).unwrap(),
             reflect_min_runs: database::types::insights::ReflectMinRuns::try_new(50).unwrap(),
@@ -458,7 +462,11 @@ async fn hand_made_insights_reach_improved_no_change_worse_and_weekly_regression
 
     let perf = match database::within(
         database::Budget::of(1),
-        features::performance::get_project_performance(&pool, project_id, 30),
+        features::performance::get_project_performance(
+            &pool,
+            project_id,
+            features::performance::PerformanceWindowDays::DEFAULT,
+        ),
     )
     .await
     .unwrap()
@@ -472,15 +480,15 @@ async fn hand_made_insights_reach_improved_no_change_worse_and_weekly_regression
     let imp = by_id(insight_improve.id);
     assert_eq!(imp.lifecycle.state(), database::types::insights::InsightState::Improved);
     assert!((imp.baseline_value.get() - 200.0).abs() < 1e-6);
-    assert!((imp.lifecycle.evaluation().unwrap().result_value.get() - 100.0).abs() < 1e-6);
+    assert!((imp.lifecycle.evaluation().unwrap().result_value().get() - 100.0).abs() < 1e-6);
 
     let steady = by_id(insight_steady.id);
     assert_eq!(steady.lifecycle.state(), database::types::insights::InsightState::NoChange);
-    assert!((steady.lifecycle.evaluation().unwrap().result_value.get() - 195.0).abs() < 1e-6);
+    assert!((steady.lifecycle.evaluation().unwrap().result_value().get() - 195.0).abs() < 1e-6);
 
     let worse = by_id(insight_slower.id);
     assert_eq!(worse.lifecycle.state(), database::types::insights::InsightState::Worse);
-    assert!((worse.lifecycle.evaluation().unwrap().result_value.get() - 260.0).abs() < 1e-6);
+    assert!((worse.lifecycle.evaluation().unwrap().result_value().get() - 260.0).abs() < 1e-6);
 
     let week_later = issue_closed_at + time::Duration::days(16);
     let mut regression_seeds = Vec::new();
@@ -522,6 +530,15 @@ async fn hand_made_insights_reach_improved_no_change_worse_and_weekly_regression
     assert_eq!(third_reflect.rechecked, 1);
     assert_eq!(third_reflect.regressed, 1);
 
+    let limit_one = std::num::NonZeroU16::new(1).unwrap();
+    let listed_one = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights(&pool, Some(project_id), limit_one),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed_one.len(), 1);
+
     let limit = std::num::NonZeroU16::new(32).unwrap();
     let listed = database::within(
         database::Budget::of(1),
@@ -531,7 +548,132 @@ async fn hand_made_insights_reach_improved_no_change_worse_and_weekly_regression
     .unwrap();
     let regressed = listed.into_iter().find(|i| i.id == insight_improve.id).unwrap();
     assert_eq!(regressed.lifecycle.state(), database::types::insights::InsightState::Worse);
-    assert!((regressed.lifecycle.evaluation().unwrap().result_value.get() - 280.0).abs() < 1e-6);
+    assert!((regressed.lifecycle.evaluation().unwrap().result_value().get() - 280.0).abs() < 1e-6);
+
+    close.close();
+}
+
+#[tokio::test]
+async fn reflect_does_not_mark_zero_sample_tracking_insight_as_improved() {
+    let test_db = database::testing::test_database().await;
+    let t0 = time::OffsetDateTime::from_unix_timestamp(1_796_000_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(t0));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+
+    let (project_id, worker_id) = seed_project_and_worker(&pool).await;
+    let project_slug = database::types::ci::CiSlug::parse("garimpo".to_owned()).unwrap();
+    let check_tracked = database::types::ci::JobName::parse("check-tracked".to_owned()).unwrap();
+    let check_other = database::types::ci::JobName::parse("check-other".to_owned()).unwrap();
+
+    let baseline_at = t0 + time::Duration::days(1);
+    let baseline_seed = database::queries::performance::SeedCompletedRun {
+        project_id,
+        worker_id,
+        head_sha: fixed_sha(5001),
+        check_name: check_tracked.clone(),
+        job_state: database::types::JobState::Succeeded,
+        exit_code: Some(0),
+        summary_markdown: None,
+        created_at: baseline_at,
+        started_at: baseline_at,
+        finished_at: baseline_at + time::Duration::seconds(200),
+    };
+    database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| {
+            let _ = database::queries::performance::seed_completed_run(connection, &baseline_seed)
+                .await?;
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap();
+
+    *clock.lock().unwrap() = t0 + time::Duration::days(2);
+    let input = features::insights::CreateInsightInput {
+        project_slug,
+        target: database::types::insights::InsightTarget::try_new(
+            database::types::insights::InsightMetric::JobDurationP95,
+            database::types::insights::InsightScope::Check(check_tracked),
+        )
+        .unwrap(),
+        title: database::types::insights::InsightTitle::parse("Speed up tracked check".to_owned())
+            .unwrap(),
+        action: database::types::insights::InsightAction::parse("Optimize".to_owned()).unwrap(),
+        github_issue_number: Some(database::types::PositiveInteger::try_from(201).unwrap()),
+        baseline_days: features::insights::BaselineDays::DEFAULT,
+        threshold_ratio: database::types::insights::ThresholdRatio::DEFAULT,
+        reflect_window_days: database::types::insights::ReflectWindowDays::try_new(7).unwrap(),
+        reflect_min_runs: database::types::insights::ReflectMinRuns::try_new(3).unwrap(),
+    };
+    let created = match database::within(
+        database::Budget::of(1),
+        features::insights::create_insight_for_project(&pool, &input),
+    )
+    .await
+    .unwrap()
+    {
+        features::insights::CreateInsightOutcome::Created(i) => i,
+        features::insights::CreateInsightOutcome::ProjectNotFound => panic!("project exists"),
+    };
+
+    let closed_at = t0 + time::Duration::days(3);
+    let mut issue_states = std::collections::BTreeMap::new();
+    issue_states.insert(201, features::insights::IssueState::Closed { closed_at });
+    let fetcher = FakeIssueFetcher { states: issue_states };
+
+    let mut other_seeds = Vec::new();
+    for i in 0_u32..4 {
+        let at = closed_at + time::Duration::days(i64::from(i) + 1);
+        other_seeds.push(database::queries::performance::SeedCompletedRun {
+            project_id,
+            worker_id,
+            head_sha: fixed_sha(6000 + i),
+            check_name: check_other.clone(),
+            job_state: database::types::JobState::Succeeded,
+            exit_code: Some(0),
+            summary_markdown: None,
+            created_at: at,
+            started_at: at,
+            finished_at: at + time::Duration::seconds(50),
+        });
+    }
+    database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| {
+            for seed in &other_seeds {
+                let _ =
+                    database::queries::performance::seed_completed_run(connection, seed).await?;
+            }
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap();
+
+    *clock.lock().unwrap() = closed_at + time::Duration::days(8);
+    let summary = database::within(
+        database::Budget::of(3),
+        features::insights::reflect_once(&pool, Some(&fetcher)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.started_tracking, 1);
+    assert_eq!(summary.evaluated, 0);
+
+    let listed = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights(
+            &pool,
+            Some(project_id),
+            std::num::NonZeroU16::new(8).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let found = listed.into_iter().find(|i| i.id == created.id).unwrap();
+    assert_eq!(found.lifecycle.state(), database::types::insights::InsightState::Tracking);
 
     close.close();
 }
@@ -593,6 +735,29 @@ async fn postgres_rejects_illegal_insight_states_and_transitions() {
              50, NULL, 'open', NULL, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
             *project_id
         ),
+        format!(
+            "INSERT INTO insights (public_id, project_id, metric, scope_kind, scope_value, title, \
+             action, baseline_value, baseline_window_start, baseline_window_end, \
+             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
+             github_issue_number, state, tracking_started_at, created_at, updated_at) \
+             VALUES ('01945000-0000-7000-8000-000000000005', {}, 'job_duration_p95', 'check', \
+             'clippy', 't', 'a', 10.0, '2026-12-01T00:00:00Z', '2026-12-11T00:00:00Z', 5, 0.1, 7, \
+             50, NULL, 'open', NULL, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
+            *project_id
+        ),
+        format!(
+            "INSERT INTO insights (public_id, project_id, metric, scope_kind, scope_value, title, \
+             action, baseline_value, baseline_window_start, baseline_window_end, \
+             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
+             github_issue_number, state, tracking_started_at, result_value, result_window_start, \
+             result_window_end, result_sample_count, evaluated_at, created_at, updated_at) \
+             VALUES ('01945000-0000-7000-8000-000000000006', {}, 'job_duration_p95', 'check', \
+             'clippy', 't', 'a', 10.0, '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, \
+             50, 42, 'improved', '2026-12-11T00:00:00Z', 5.0, '2026-12-11T00:00:00Z', \
+             '2026-12-18T00:00:00Z', 10, '2026-12-17T00:00:00Z', '2026-12-10T00:00:00Z', \
+             '2026-12-17T00:00:00Z')",
+            *project_id
+        ),
     ];
 
     for sql in bad_inserts {
@@ -600,6 +765,34 @@ async fn postgres_rejects_illegal_insight_states_and_transitions() {
         let db_err = err.as_db_error().unwrap();
         assert_eq!(db_err.code(), &tokio_postgres::error::SqlState::CHECK_VIOLATION, "{sql}");
     }
+
+    client
+        .batch_execute(&format!(
+            "INSERT INTO insights (public_id, project_id, metric, scope_kind, scope_value, title, \
+             action, baseline_value, baseline_window_start, baseline_window_end, \
+             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
+             github_issue_number, state, tracking_started_at, result_value, result_window_start, \
+             result_window_end, result_sample_count, evaluated_at, created_at, updated_at) \
+             VALUES ('01945000-0000-7000-8000-000000000007', {}, 'job_duration_p95', 'check', \
+             'clippy', 't', 'a', 10.0, '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, \
+             50, 42, 'improved', '2026-12-11T00:00:00Z', 5.0, '2026-12-11T00:00:00Z', \
+             '2026-12-18T00:00:00Z', 10, '2026-12-18T00:00:00Z', '2026-12-10T00:00:00Z', \
+             '2026-12-18T00:00:00Z')",
+            *project_id
+        ))
+        .await
+        .unwrap();
+    let bad_transition = client
+        .batch_execute(
+            "UPDATE insights SET state = 'no_change', updated_at = '2026-12-19T00:00:00Z' \
+             WHERE public_id = '01945000-0000-7000-8000-000000000007'",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        bad_transition.as_db_error().unwrap().code(),
+        &tokio_postgres::error::SqlState::CHECK_VIOLATION
+    );
 
     close.close();
 }

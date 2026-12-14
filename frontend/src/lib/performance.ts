@@ -18,6 +18,24 @@ export type InsightStateName = "open" | "tracking" | "improved" | "no_change" | 
 export type InsightScopeView =
   { kind: "project" } | { kind: "check"; name: string } | { kind: "machine"; name: string };
 
+export type InsightEvaluationView = {
+  resultValue: number;
+  windowStart: string;
+  windowEnd: string;
+  sampleCount: number;
+  evaluatedAt: string;
+};
+
+export type InsightLifecycleView =
+  | { state: "open"; githubIssueNumber: number | null }
+  | { state: "tracking"; githubIssueNumber: number; trackingStartedAt: string }
+  | {
+      state: "improved" | "no_change" | "worse";
+      githubIssueNumber: number;
+      trackingStartedAt: string;
+      evaluation: InsightEvaluationView;
+    };
+
 export type InsightView = {
   id: string;
   projectId: string;
@@ -32,17 +50,9 @@ export type InsightView = {
   thresholdRatio: number;
   reflectWindowDays: number;
   reflectMinRuns: number;
-  state: InsightStateName;
-  githubIssueNumber: number | null;
-  trackingStartedAt: string | null;
-  resultValue: number | null;
-  resultWindowStart: string | null;
-  resultWindowEnd: string | null;
-  resultSampleCount: number | null;
-  evaluatedAt: string | null;
   createdAt: string | null;
   updatedAt: string | null;
-};
+} & InsightLifecycleView;
 
 export type DailyDurationView = {
   date: string;
@@ -212,14 +222,20 @@ export function formatMetricValue(metric: InsightMetricName, value: number | nul
 export function formatDeltaPercent(
   baseline: number,
   result: number | null,
-  metric?: InsightMetricName,
+  metric: InsightMetricName,
 ): string {
-  if (result === null || !Number.isFinite(baseline) || !Number.isFinite(result)) {
+  if (
+    result === null ||
+    !Number.isFinite(baseline) ||
+    !Number.isFinite(result) ||
+    baseline < 0 ||
+    result < 0
+  ) {
     return "—";
   }
   if (baseline === 0) {
     if (result === 0) return "0.0%";
-    if (metric !== undefined && !isRatioMetric(metric)) {
+    if (!isRatioMetric(metric)) {
       return `+${formatSeconds(result)}`;
     }
     return `+${(result * 100).toFixed(1)}pp`;
@@ -328,7 +344,7 @@ export function buildAnnotations(
     if (metrics && !metrics.includes(insight.metric)) {
       continue;
     }
-    const anchorIso = insight.trackingStartedAt ?? insight.createdAt;
+    const anchorIso = insight.state === "open" ? insight.createdAt : insight.trackingStartedAt;
     if (!anchorIso) {
       continue;
     }
@@ -342,8 +358,8 @@ export function buildAnnotations(
       insight.githubIssueNumber !== null ? `#${insight.githubIssueNumber}` : `i${insight.id}`;
     const before = formatMetricValue(insight.metric, insight.baselineValue);
     const after =
-      insight.resultValue !== null
-        ? ` -> ${formatMetricValue(insight.metric, insight.resultValue)}`
+      insight.state === "improved" || insight.state === "no_change" || insight.state === "worse"
+        ? ` -> ${formatMetricValue(insight.metric, insight.evaluation.resultValue)}`
         : "";
     out.push({
       insightId: insight.id,
