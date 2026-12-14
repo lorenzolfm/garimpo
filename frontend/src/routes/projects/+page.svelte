@@ -58,6 +58,14 @@
                   managed in git
                 </span>
               {/if}
+              {#if !project.appInstalled}
+                <span
+                  class="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono
+                         text-[10px] uppercase text-amber-300"
+                >
+                  App not installed
+                </span>
+              {/if}
               {#if !project.enabled}
                 <span
                   class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
@@ -85,6 +93,13 @@
                 </span>
               {/if}
             </div>
+            {#if !project.appInstalled}
+              <p class="text-[11px] text-amber-300/90">
+                Install the GitHub App on
+                <code class="font-mono text-amber-200">{project.repository}</code>
+                to run builds.
+              </p>
+            {/if}
             {#if project.managedInGit}
               <p class="text-[11px] text-zinc-500">
                 Read-only; edit <code class="font-mono text-zinc-400">projects.toml</code> in git.
@@ -123,7 +138,7 @@
             </label>
             <button
               type="submit"
-              disabled={pending !== null || !project.enabled}
+              disabled={pending !== null || !project.enabled || !project.appInstalled}
               class="rounded bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950
                      transition-colors hover:bg-amber-300 disabled:cursor-not-allowed
                      disabled:opacity-50"

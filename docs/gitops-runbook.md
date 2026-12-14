@@ -18,6 +18,8 @@ kubectl exec deploy/garimpo -c garimpo -- /proc/1/exe <subcommand>
 `garimpo` reads `PROJECTS_FILE` at boot (failing boot if the file is missing or invalid) and reloads it automatically on change (polling every 5 seconds so Kubernetes ConfigMap symlink swaps are picked up cleanly without restarting the pod).
 
 - Projects in `projects.toml` are upserted with `managed_in_git = true` and shown **read-only** in `/projects` with a **managed in git** badge.
+- `installation_id` is optional in both `[defaults]` and `[[projects]]`. When omitted, `garimpo` resolves it at load time using the GitHub App JWT (`GET /repos/{owner}/{repo}/installation`), caches it per repository, and refreshes it automatically on `404`/`401` (for example, after reinstalling the App). An explicit `installation_id` still overrides automatic lookup.
+- If the GitHub App is not installed on a declared repository, `garimpo` logs an error naming the repository, continues booting, and marks the project **App not installed** in `/projects` (and retries resolution automatically once the App is installed).
 - Removing a project from `projects.toml` sets `enabled = false` and emits one log line (`disabled project removed from projects.toml`). The project row and all its past runs stay intact and visible in `/runs`.
 - Reload errors (syntax error, duplicate slug/repo, invalid field) are logged and ignored without modifying or disabling existing projects.
 
@@ -32,7 +34,6 @@ metadata:
 data:
   projects.toml: |
     [defaults]
-    installation_id = 12345678
     default_branch = "main"
     visibility = "private"
     trusted_authors = ["lorenzolfm"]
@@ -72,7 +73,7 @@ volumes:
 
 | Section | Field | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
-| `[defaults]` | `installation_id` | No | — | Fallback GitHub App installation ID for all projects. |
+| `[defaults]` | `installation_id` | No | Auto-resolved | Optional fallback GitHub App installation ID for all projects. When omitted (and not set per project), resolved via `GET /repos/{owner}/{repo}/installation`. |
 | `[defaults]` | `default_branch` | No | `"main"` | Fallback default branch. |
 | `[defaults]` | `visibility` | No | `"private"` | `"public"` or `"private"` (fail-closed default: `"private"`). |
 | `[defaults]` | `trusted_authors` | No | — | Non-empty list of GitHub logins trusted to trigger runs. |
@@ -81,7 +82,7 @@ volumes:
 | `[[projects]]` | `repo` | **Yes** | — | `"owner/name"` format. |
 | `[[projects]]` | `github_repo_id` | **Yes** | — | Positive numeric GitHub repository ID. |
 | `[[projects]]` | `slug` | No | Lowercase repo name | Lowercase words joined by `-`, max 64 bytes. |
-| `[[projects]]` | `installation_id` | Unless in `[defaults]` | `[defaults]` | Positive GitHub App installation ID. |
+| `[[projects]]` | `installation_id` | No | `[defaults]` or auto-resolved | Optional positive GitHub App installation ID; overrides `[defaults]` and automatic lookup when set. |
 | `[[projects]]` | `trusted_authors` | Unless in `[defaults]` | `[defaults]` | Must be non-empty (fail-closed). |
 | `[[projects]]` | `enabled` | No | `true` | Set `false` to disable without removing the block. |
 | `[[projects]]` | `visibility` | No | `[defaults]` | `"public"` or `"private"`. |
@@ -112,8 +113,8 @@ volumes:
 
 3. Open a PR in `lorenzolfm/homelab`, merge it, and wait for Argo CD to sync the ConfigMap.
 4. Within ~1 minute (kubelet ConfigMap propagation + 5-second reload tick), verify:
-   - `kubectl logs deploy/garimpo -c garimpo` shows `reloaded projects from projects.toml`.
-   - `/projects` lists the repo with the **managed in git** badge.
+   - `kubectl logs deploy/garimpo -c garimpo` shows `reloaded projects from projects.toml` (and `resolved GitHub App installation ID for project` when `installation_id` was omitted).
+   - `/projects` lists the repo with the **managed in git** badge (or **App not installed** if the GitHub App still needs to be installed on that repository).
    - Pushing a commit or opening a PR triggers a build with no UI configuration step.
 
 ### Remove or Disable a Repo

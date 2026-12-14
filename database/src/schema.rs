@@ -739,7 +739,7 @@ diesel::table! {
         github_owner -> GithubLogin,
         github_repo -> GithubRepoName,
         github_repo_id -> PositiveBigint,
-        installation_id -> PositiveBigint,
+        installation_id -> Nullable<PositiveBigint>,
         default_branch -> NonEmptyText,
         visibility -> ProjectVisibility,
         trusted_authors_only -> Bool,

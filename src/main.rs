@@ -240,7 +240,11 @@ async fn serve(
                     signal = signals.next() => {
                         break 'ran failed(&format!("{} during the boot", signal.name()))
                     },
-                    synced = crate::projects_file::sync_boot(&databases.public, &path) => synced,
+                    synced = crate::projects_file::sync_boot(
+                        &databases.public,
+                        &path,
+                        github_client.as_deref(),
+                    ) => synced,
                 };
                 match synced {
                     Ok(initial) => Some((path, initial)),
@@ -297,8 +301,10 @@ async fn serve(
         tasks.spawn("crons", |stop| {
             garimpo::cron::run(schedule, cron_context, crons_draining, stop)
         });
-        let outbox_context =
-            garimpo::outbox::Context { database: databases.outbox.clone(), github: github_client };
+        let outbox_context = garimpo::outbox::Context {
+            database: databases.outbox.clone(),
+            github: github_client.clone(),
+        };
         let outbox_sessions = databases.sessions.clone();
         let outbox_addresses = outbox.addresses();
         tasks.spawn("outbox", |stop| {
@@ -316,8 +322,9 @@ async fn serve(
         }
         if let Some((path, initial)) = projects_watch {
             let projects_database = databases.public.clone();
+            let projects_github = github_client;
             tasks.spawn("projects-file", |stop| {
-                crate::projects_file::watch(projects_database, path, initial, stop)
+                crate::projects_file::watch(projects_database, path, projects_github, initial, stop)
             });
         }
         tasks.spawn("leader", |stop| {

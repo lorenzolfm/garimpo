@@ -1,7 +1,127 @@
 use std::io::Read as _;
 
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+const UNRESOLVED_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 const _: () = assert!(features::ci_projects::PROJECTS_FILE_BYTES_MAX < usize::MAX);
+const _: () = assert!(POLL_INTERVAL.as_secs() > 0);
+const _: () = assert!(UNRESOLVED_RETRY_INTERVAL.as_secs() >= POLL_INTERVAL.as_secs());
+
+pub(crate) struct InitialProjects {
+    contents: String,
+    auto_resolve_repos: std::collections::BTreeSet<(String, String)>,
+}
+
+impl InitialProjects {
+    pub(crate) fn into_watch_state(self) -> WatchState {
+        WatchState {
+            last_applied: self.contents,
+            last_failed: None,
+            auto_resolve_repos: self.auto_resolve_repos,
+            last_unresolved_retry: tokio::time::Instant::now(),
+        }
+    }
+}
+
+struct ResolutionSummary {
+    resolved: usize,
+    app_not_installed: usize,
+    auto_resolve_repos: std::collections::BTreeSet<(String, String)>,
+}
+
+fn repo_key(
+    owner: &database::types::ci::GithubLogin,
+    repo: &database::types::ci::GithubRepoName,
+) -> (String, String) {
+    (owner.as_str().to_ascii_lowercase(), repo.as_str().to_ascii_lowercase())
+}
+
+async fn resolve_declared_installations(
+    declared: &mut database::queries::ci_projects::DeclaredProjects,
+    github: Option<&garimpo::github::Client>,
+) -> ResolutionSummary {
+    let mut resolved: usize = 0;
+    let mut app_not_installed: usize = 0;
+    let mut auto_resolve_repos = std::collections::BTreeSet::new();
+    let count = declared.len();
+    assert!(count <= usize::from(database::queries::ci_projects::DECLARED_PROJECTS_MAX));
+    for index in 0..count {
+        let (slug, owner, repo, explicit_id) = {
+            let entry = &declared.as_slice()[index];
+            (
+                entry.slug.clone(),
+                entry.github_owner.clone(),
+                entry.github_repo.clone(),
+                entry.installation.explicit_id(),
+            )
+        };
+        if explicit_id.is_some() {
+            if let Some(client) = github {
+                client.evict_cached_installation(&owner, &repo).await;
+            }
+            continue;
+        }
+        let repo_full_name = format!("{}/{}", owner.as_str(), repo.as_str());
+        auto_resolve_repos.insert(repo_key(&owner, &repo));
+        let Some(client) = github else {
+            declared.set_installation(
+                index,
+                database::queries::ci_projects::DeclaredInstallation::NotInstalled,
+            );
+            app_not_installed += 1;
+            tracing::error!(
+                slug = slug.as_str(),
+                repo = repo_full_name.as_str(),
+                "GitHub App is not configured; cannot resolve installation ID for declared \
+                 repository, marking project as App not installed"
+            );
+            continue;
+        };
+        match client.resolve_repo_installation(&owner, &repo).await {
+            Ok(garimpo::github::RepoInstallation::Installed(installation_id)) => {
+                declared.set_installation(
+                    index,
+                    database::queries::ci_projects::DeclaredInstallation::Resolved(installation_id),
+                );
+                resolved += 1;
+                tracing::info!(
+                    slug = slug.as_str(),
+                    repo = repo_full_name.as_str(),
+                    installation_id = *installation_id,
+                    "resolved GitHub App installation ID for project"
+                );
+            },
+            Ok(garimpo::github::RepoInstallation::NotInstalled) => {
+                declared.set_installation(
+                    index,
+                    database::queries::ci_projects::DeclaredInstallation::NotInstalled,
+                );
+                app_not_installed += 1;
+                tracing::error!(
+                    slug = slug.as_str(),
+                    repo = repo_full_name.as_str(),
+                    "GitHub App is not installed on declared repository; marking project as \
+                     App not installed"
+                );
+            },
+            Err(error) => {
+                declared.set_installation(
+                    index,
+                    database::queries::ci_projects::DeclaredInstallation::Unresolved,
+                );
+                app_not_installed += 1;
+                tracing::error!(
+                    slug = slug.as_str(),
+                    repo = repo_full_name.as_str(),
+                    %error,
+                    "failed to resolve GitHub App installation ID for declared repository; \
+                     preserving existing installation ID if known and retrying later"
+                );
+            },
+        }
+    }
+    assert!(resolved + app_not_installed <= count);
+    ResolutionSummary { resolved, app_not_installed, auto_resolve_repos }
+}
 
 fn read_bounded(path: &std::path::Path) -> Result<String, String> {
     let handle =
@@ -23,33 +143,36 @@ fn read_bounded(path: &std::path::Path) -> Result<String, String> {
 pub(crate) async fn sync_boot(
     database: &database_runtime::Database,
     path: &std::path::Path,
-) -> Result<String, String> {
+    github: Option<&garimpo::github::Client>,
+) -> Result<InitialProjects, String> {
     let path_owned = path.to_path_buf();
     let contents = tokio::task::spawn_blocking(move || read_bounded(&path_owned))
         .await
         .map_err(|error| format!("PROJECTS_FILE={}: reader task failed: {error}", path.display()))?
         .map_err(|error| format!("PROJECTS_FILE: {error}"))?;
+    let mut declared = features::ci_projects::parse_projects_toml(&contents)
+        .map_err(|error| format!("PROJECTS_FILE={}: {error}", path.display()))?;
+    let resolution = resolve_declared_installations(&mut declared, github).await;
     let pool = database.pool();
     let outcome = database::within(
         database::Budget::of(1),
-        features::ci_projects::reconcile_projects_toml(&pool, &contents),
+        features::ci_projects::reconcile_declared_projects(&pool, declared),
     )
     .await
     .map_err(|error| format!("PROJECTS_FILE={}: {error}", path.display()))?;
     match outcome {
-        features::ci_projects::ReconcileProjectsOutcome::Reconciled(summary) => {
+        features::ci_projects::ReconcileDeclaredOutcome::Reconciled(summary) => {
             tracing::info!(
                 path = %path.display(),
                 upserted = summary.upserted,
                 disabled = summary.disabled,
+                resolved_installations = resolution.resolved,
+                app_not_installed = resolution.app_not_installed,
                 "reconciled projects from projects.toml"
             );
-            Ok(contents)
+            Ok(InitialProjects { contents, auto_resolve_repos: resolution.auto_resolve_repos })
         },
-        features::ci_projects::ReconcileProjectsOutcome::InvalidFile(error) => {
-            Err(format!("PROJECTS_FILE={}: {error}", path.display()))
-        },
-        features::ci_projects::ReconcileProjectsOutcome::Conflict { slug } => Err(format!(
+        features::ci_projects::ReconcileDeclaredOutcome::Conflict { slug } => Err(format!(
             "PROJECTS_FILE={}: project '{}' conflicts with existing project records",
             path.display(),
             slug.as_str()
@@ -60,28 +183,133 @@ pub(crate) async fn sync_boot(
 pub(crate) async fn watch(
     database: database_runtime::Database,
     path: std::path::PathBuf,
-    initial_contents: String,
+    github: Option<std::sync::Arc<garimpo::github::Client>>,
+    initial: InitialProjects,
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
-    let mut state = WatchState { last_applied: initial_contents, last_failed: None };
+    let mut state = initial.into_watch_state();
     loop {
         tokio::select! {
             biased;
             () = stop.closed() => return Ok(()),
             () = tokio::time::sleep(POLL_INTERVAL) => {},
         }
-        watch_tick(&database, &path, &mut state).await;
+        tokio::select! {
+            biased;
+            () = stop.closed() => return Ok(()),
+            () = watch_tick(&database, &path, github.as_deref(), &mut state) => {},
+        }
     }
 }
 
-struct WatchState {
+pub(crate) struct WatchState {
     last_applied: String,
     last_failed: Option<String>,
+    auto_resolve_repos: std::collections::BTreeSet<(String, String)>,
+    last_unresolved_retry: tokio::time::Instant,
 }
 
-async fn watch_tick(
+#[cfg(test)]
+impl WatchState {
+    pub(crate) fn force_unresolved_retry_due(&mut self) {
+        self.last_unresolved_retry = tokio::time::Instant::now()
+            .checked_sub(UNRESOLVED_RETRY_INTERVAL)
+            .unwrap_or_else(tokio::time::Instant::now);
+    }
+}
+
+async fn retry_missing_installations(
     database: &database_runtime::Database,
     path: &std::path::Path,
+    client: &garimpo::github::Client,
+    auto_resolve_repos: &std::collections::BTreeSet<(String, String)>,
+) {
+    let pool = database.pool();
+    let missing = match database::within(
+        database::Budget::of(1),
+        features::ci_projects::list_git_projects_without_installation(&pool),
+    )
+    .await
+    {
+        Ok(projects) => projects,
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "failed to query projects missing GitHub App installation ID"
+            );
+            return;
+        },
+    };
+    if missing.is_empty() {
+        return;
+    }
+    let mut updates = Vec::new();
+    for project in missing {
+        if !auto_resolve_repos.contains(&repo_key(&project.github_owner, &project.github_repo)) {
+            continue;
+        }
+        match client.refresh_repo_installation(&project.github_owner, &project.github_repo).await {
+            Ok(garimpo::github::RepoInstallation::Installed(installation_id)) => {
+                tracing::info!(
+                    slug = project.slug.as_str(),
+                    repo = format!(
+                        "{}/{}",
+                        project.github_owner.as_str(),
+                        project.github_repo.as_str()
+                    ),
+                    installation_id = *installation_id,
+                    "resolved previously uninstalled GitHub App installation ID"
+                );
+                updates.push((project.id, installation_id));
+            },
+            Ok(garimpo::github::RepoInstallation::NotInstalled) => {},
+            Err(error) => {
+                tracing::debug!(
+                    slug = project.slug.as_str(),
+                    repo = format!(
+                        "{}/{}",
+                        project.github_owner.as_str(),
+                        project.github_repo.as_str()
+                    ),
+                    %error,
+                    "retry of GitHub App installation lookup failed"
+                );
+            },
+        }
+    }
+    if updates.is_empty() {
+        return;
+    }
+    match database::within(
+        database::Budget::of(1),
+        features::ci_projects::persist_resolved_installations(&pool, updates),
+    )
+    .await
+    {
+        Ok(persisted_count) => {
+            if persisted_count > 0 {
+                tracing::info!(
+                    path = %path.display(),
+                    resolved_installations = persisted_count,
+                    "persisted newly resolved GitHub App installation IDs"
+                );
+            }
+        },
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "failed to persist newly resolved GitHub App installation IDs"
+            );
+        },
+    }
+}
+
+pub(crate) async fn watch_tick(
+    database: &database_runtime::Database,
+    path: &std::path::Path,
+    github: Option<&garimpo::github::Client>,
     state: &mut WatchState,
 ) {
     let path_owned = path.to_path_buf();
@@ -98,37 +326,53 @@ async fn watch_tick(
     };
     if read == state.last_applied {
         state.last_failed = None;
+        if !state.auto_resolve_repos.is_empty()
+            && let Some(client) = github
+            && state.last_unresolved_retry.elapsed() >= UNRESOLVED_RETRY_INTERVAL
+        {
+            state.last_unresolved_retry = tokio::time::Instant::now();
+            retry_missing_installations(database, path, client, &state.auto_resolve_repos).await;
+        }
         return;
     }
     if state.last_failed.as_deref() == Some(read.as_str()) {
         return;
     }
-    let pool = database.pool();
-    let outcome = database::within(
-        database::Budget::of(1),
-        features::ci_projects::reconcile_projects_toml(&pool, &read),
-    )
-    .await;
-    match outcome {
-        Ok(features::ci_projects::ReconcileProjectsOutcome::Reconciled(summary)) => {
-            state.last_applied = read;
-            state.last_failed = None;
-            tracing::info!(
-                path = %path.display(),
-                upserted = summary.upserted,
-                disabled = summary.disabled,
-                "reloaded projects from projects.toml"
-            );
-        },
-        Ok(features::ci_projects::ReconcileProjectsOutcome::InvalidFile(error)) => {
+    let mut declared = match features::ci_projects::parse_projects_toml(&read) {
+        Ok(declared) => declared,
+        Err(error) => {
             state.last_failed = Some(read);
             tracing::error!(
                 path = %path.display(),
                 %error,
                 "ignored invalid projects.toml reload; keeping previous projects"
             );
+            return;
         },
-        Ok(features::ci_projects::ReconcileProjectsOutcome::Conflict { slug }) => {
+    };
+    let resolution = resolve_declared_installations(&mut declared, github).await;
+    let pool = database.pool();
+    let outcome = database::within(
+        database::Budget::of(1),
+        features::ci_projects::reconcile_declared_projects(&pool, declared),
+    )
+    .await;
+    match outcome {
+        Ok(features::ci_projects::ReconcileDeclaredOutcome::Reconciled(summary)) => {
+            state.last_applied = read;
+            state.last_failed = None;
+            state.auto_resolve_repos = resolution.auto_resolve_repos;
+            state.last_unresolved_retry = tokio::time::Instant::now();
+            tracing::info!(
+                path = %path.display(),
+                upserted = summary.upserted,
+                disabled = summary.disabled,
+                resolved_installations = resolution.resolved,
+                app_not_installed = resolution.app_not_installed,
+                "reloaded projects from projects.toml"
+            );
+        },
+        Ok(features::ci_projects::ReconcileDeclaredOutcome::Conflict { slug }) => {
             state.last_failed = Some(read);
             tracing::error!(
                 path = %path.display(),
@@ -181,7 +425,7 @@ github_repo_id = 1002
 ";
         std::fs::write(&path, first).unwrap();
 
-        let initial = crate::projects_file::sync_boot(&database, &path).await.unwrap();
+        let initial = crate::projects_file::sync_boot(&database, &path, None).await.unwrap();
         let pool = database.pool();
         let limit = std::num::NonZeroU16::new(20).unwrap();
         let projects = database::within(
@@ -224,11 +468,10 @@ github_repo_id = 1002
             other => panic!("expected created run, got {other:?}"),
         };
 
-        let mut state =
-            crate::projects_file::WatchState { last_applied: initial, last_failed: None };
+        let mut state = initial.into_watch_state();
         let broken = "not = [valid toml";
         std::fs::write(&path, broken).unwrap();
-        crate::projects_file::watch_tick(&database, &path, &mut state).await;
+        crate::projects_file::watch_tick(&database, &path, None, &mut state).await;
         assert_eq!(state.last_failed.as_deref(), Some(broken));
         let after_broken = database::within(
             database::Budget::of(1),
@@ -251,7 +494,7 @@ visibility = \"public\"
 default_labels = [\"nix\", \"homelab-2\"]
 ";
         std::fs::write(&path, second).unwrap();
-        crate::projects_file::watch_tick(&database, &path, &mut state).await;
+        crate::projects_file::watch_tick(&database, &path, None, &mut state).await;
         assert!(state.last_failed.is_none());
 
         let after_remove = database::within(

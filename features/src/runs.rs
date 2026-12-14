@@ -32,6 +32,7 @@ pub enum TriggerRunOutcome {
     },
     ProjectNotFound,
     ProjectDisabled,
+    AppNotInstalled,
     TargetNotFound(database::types::Uuidv7),
     TargetDisabled(database::types::Uuidv7),
     TargetKindMismatch(database::types::Uuidv7),
@@ -106,6 +107,9 @@ pub async fn trigger_run(
         };
         if !project.enabled {
             return Ok(TriggerRunOutcome::ProjectDisabled);
+        }
+        if project.installation_id.is_none() {
+            return Ok(TriggerRunOutcome::AppNotInstalled);
         }
         let targets =
             database::queries::projects::list_targets_for_project(connection, project.id).await?;

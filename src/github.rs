@@ -6,9 +6,11 @@ pub use crate::github::client::CheckRunOutput;
 pub use crate::github::client::CheckRunState;
 pub use crate::github::client::Client;
 pub use crate::github::client::CreateCheckRunRequest;
+pub use crate::github::client::CreatedCheckRun;
 pub use crate::github::client::DEFAULT_API_BASE_URL;
 pub use crate::github::client::DetailsBaseUrl;
 pub use crate::github::client::GithubError;
+pub use crate::github::client::RepoInstallation;
 pub use crate::github::client::UpdateCheckRunRequest;
 pub use crate::github::jwt::AppPrivateKey;
 pub use crate::github::jwt::JwtError;
@@ -151,7 +153,7 @@ async fn report_check_run_inner(
         features::github::details_url(github.details_base_url().as_str(), check_context.run.id);
     let external_id = (*check_context.job.id).to_string();
 
-    let created_check_run_id = match stage {
+    let outcome = match stage {
         features::github::CheckRunStage::Queued => {
             if check_context.job.github_check_run_id.is_some()
                 || terminal_check_info(&check_context.job.lifecycle).is_some()
@@ -172,7 +174,10 @@ async fn report_check_run_inner(
                 state: crate::github::client::CheckRunState::Queued,
                 output: crate::github::client::CheckRunOutput { title, summary, text: None },
             };
-            Some(github.create_check_run(installation_id, owner, repo, &request).await?)
+            github
+                .create_check_run(installation_id, owner, repo, &request)
+                .await
+                .map(|created| (Some(created.check_run_id), created.refreshed_installation_id))
         },
         features::github::CheckRunStage::InProgress => {
             let database::queries::ci_runs::JobLifecycle::Running { started_at, .. } =
@@ -202,8 +207,8 @@ async fn report_check_run_inner(
                 };
                 github
                     .update_check_run(installation_id, owner, repo, check_run_id, &request)
-                    .await?;
-                None
+                    .await
+                    .map(|refreshed| (None, refreshed))
             } else {
                 let request = crate::github::client::CreateCheckRunRequest {
                     name: check_name,
@@ -213,7 +218,10 @@ async fn report_check_run_inner(
                     state: check_state,
                     output: crate::github::client::CheckRunOutput { title, summary, text: None },
                 };
-                Some(github.create_check_run(installation_id, owner, repo, &request).await?)
+                github
+                    .create_check_run(installation_id, owner, repo, &request)
+                    .await
+                    .map(|created| (Some(created.check_run_id), created.refreshed_installation_id))
             }
         },
         features::github::CheckRunStage::Completed => {
@@ -254,8 +262,8 @@ async fn report_check_run_inner(
                 };
                 github
                     .update_check_run(installation_id, owner, repo, check_run_id, &request)
-                    .await?;
-                None
+                    .await
+                    .map(|refreshed| (None, refreshed))
             } else {
                 let request = crate::github::client::CreateCheckRunRequest {
                     name: check_name,
@@ -269,29 +277,123 @@ async fn report_check_run_inner(
                         text: Some(text),
                     },
                 };
-                Some(github.create_check_run(installation_id, owner, repo, &request).await?)
+                github
+                    .create_check_run(installation_id, owner, repo, &request)
+                    .await
+                    .map(|created| (Some(created.check_run_id), created.refreshed_installation_id))
             }
         },
     };
 
-    if let Some(check_run_id) = created_check_run_id {
-        let outcome = pool
+    let (created_check_run_id, refreshed_installation_id) = match outcome {
+        Ok(values) => values,
+        Err(crate::github::client::GithubError::AppNotInstalled { owner, repo }) => {
+            let project_id = check_context.project.id;
+            tracing::error!(
+                outbox_id = *id,
+                job_id = *job_id,
+                project_id = *project_id,
+                repo = format!("{owner}/{repo}"),
+                "GitHub App is not installed on repository; skipping check run report"
+            );
+            features::metrics::record_check_run_failure(
+                Some(features::metrics::CheckRunTarget {
+                    project_slug: &check_context.project.slug,
+                    check_name: &check_context.job.name,
+                }),
+                stage,
+            );
+            if let Some(expected_id) = check_context.project.installation_id {
+                let cleared = pool
+                    .write(async move |connection| {
+                        database::queries::ci_projects::update_project_installation_id(
+                            connection,
+                            project_id,
+                            Some(expected_id),
+                            None,
+                        )
+                        .await
+                    })
+                    .await;
+                match cleared {
+                    Ok(database::queries::ci_projects::UpdateInstallationIdOutcome::Updated) => {
+                        tracing::info!(
+                            outbox_id = *id,
+                            project_id = *project_id,
+                            "cleared installation ID for uninstalled GitHub App"
+                        );
+                    },
+                    Ok(database::queries::ci_projects::UpdateInstallationIdOutcome::Unchanged) => {
+                        tracing::debug!(
+                            outbox_id = *id,
+                            project_id = *project_id,
+                            "skipped clearing installation ID because project changed concurrently"
+                        );
+                    },
+                    Err(error) => {
+                        tracing::warn!(
+                            project_id = *project_id,
+                            %error,
+                            "failed to clear installation ID for uninstalled GitHub App"
+                        );
+                    },
+                }
+            }
+            return Ok(());
+        },
+        Err(error) => return Err(error.into()),
+    };
+
+    let refreshed_installation_id =
+        refreshed_installation_id.filter(|&fresh_id| Some(fresh_id) != installation_id);
+    if created_check_run_id.is_some() || refreshed_installation_id.is_some() {
+        let project_id = check_context.project.id;
+        let (check_outcome, install_outcome) = pool
             .write(async move |connection| {
-                database::queries::ci_runs::set_job_github_check_run_id(
-                    connection,
-                    job_id,
-                    check_run_id,
-                )
-                .await
+                let check_outcome = match created_check_run_id {
+                    Some(check_run_id) => Some(
+                        database::queries::ci_runs::set_job_github_check_run_id(
+                            connection,
+                            job_id,
+                            check_run_id,
+                        )
+                        .await?,
+                    ),
+                    None => None,
+                };
+                let install_outcome = match refreshed_installation_id {
+                    Some(fresh_id) => Some(
+                        database::queries::ci_projects::update_project_installation_id(
+                            connection,
+                            project_id,
+                            installation_id,
+                            Some(fresh_id),
+                        )
+                        .await?,
+                    ),
+                    None => None,
+                };
+                Ok((check_outcome, install_outcome))
             })
             .await?;
-        tracing::info!(
-            outbox_id = *id,
-            job_id = *job_id,
-            check_run_id = *check_run_id,
-            ?outcome,
-            "stored GitHub Check Run id"
-        );
+        if let (Some(check_run_id), Some(outcome)) = (created_check_run_id, check_outcome) {
+            tracing::info!(
+                outbox_id = *id,
+                job_id = *job_id,
+                check_run_id = *check_run_id,
+                ?outcome,
+                "stored GitHub Check Run id"
+            );
+        }
+        if let (Some(fresh_id), Some(outcome)) = (refreshed_installation_id, install_outcome) {
+            tracing::info!(
+                outbox_id = *id,
+                project_id = *project_id,
+                installation_id = *fresh_id,
+                ?outcome,
+                "persisted refreshed GitHub App installation ID"
+            );
+        }
     }
     Ok(())
 }
