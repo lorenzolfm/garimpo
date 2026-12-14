@@ -589,7 +589,15 @@
             pkgs.runCommand "garimpo-migrations"
               {
                 nativeBuildInputs = [
-                  (postgres.cluster { directory = ''"$NIX_BUILD_TOP/postgres"''; })
+                  (postgres.cluster {
+                    directory = ''"$NIX_BUILD_TOP/postgres"'';
+                    reach = postgres.socket;
+                    settings = {
+                      fsync = "off";
+                      synchronous_commit = "off";
+                      full_page_writes = "off";
+                    };
+                  })
                   pkgs.diesel-cli
                   pkgs.gawk
                   postgres.postgresql
@@ -612,7 +620,7 @@
                 trap 'postgres-cluster stop' EXIT
                 postgres-cluster start
                 DATABASE_URL="$(postgres-cluster url)"
-                export DATABASE_URL
+                export DATABASE_URL PGREQUIREAUTH=none
 
                 dump() {
                   pg_dump --schema-only --restrict-key=check \

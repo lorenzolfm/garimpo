@@ -247,6 +247,9 @@ overflow-checks = true
 inherits = "test"
 debug = "none"
 
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.dev.package.argon2]
 opt-level = 3
 
