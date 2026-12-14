@@ -146,3 +146,201 @@ async fn podman_runner_drives_submit_poll_logs_cancel_and_capacity() {
 
     drop(std::fs::remove_dir_all(&dir));
 }
+
+fn write_counting_fake_podman(dir: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let script_path = dir.join("counting-podman.sh");
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir)?;
+    let script = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         STATE_DIR=\"{}\"\n\
+         cmd=\"$1\"\n\
+         shift\n\
+         printf '%s\\n' \"$cmd\" >> \"$STATE_DIR/invocations.log\"\n\
+         case \"$cmd\" in\n\
+           inspect)\n\
+             name=\"\"\n\
+             for arg in \"$@\"; do name=\"$arg\"; done\n\
+             if [ ! -e \"$STATE_DIR/$name.state\" ]; then\n\
+               echo \"no such container: $name\" >&2\n\
+               exit 125\n\
+             fi\n\
+             cat \"$STATE_DIR/$name.state\"\n\
+             ;;\n\
+           logs)\n\
+             name=\"$1\"\n\
+             if [ -e \"$STATE_DIR/$name.stdout\" ]; then\n\
+               cat \"$STATE_DIR/$name.stdout\"\n\
+             fi\n\
+             if [ -e \"$STATE_DIR/$name.stderr\" ]; then\n\
+               cat \"$STATE_DIR/$name.stderr\" >&2\n\
+             fi\n\
+             ;;\n\
+           stop)\n\
+             name=\"\"\n\
+             for arg in \"$@\"; do name=\"$arg\"; done\n\
+             printf 'stopped|0|false\\n' > \"$STATE_DIR/$name.state\"\n\
+             ;;\n\
+           *)\n\
+             echo \"unexpected command: $cmd\" >&2\n\
+             exit 2\n\
+             ;;\n\
+         esac\n",
+        state_dir.display(),
+    );
+    std::fs::write(&script_path, script)?;
+    let mut perms = std::fs::metadata(&script_path)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms)?;
+    Ok(script_path)
+}
+
+#[tokio::test]
+async fn podman_runner_caches_terminal_logs_across_chunked_reads_and_preserves_truncation() {
+    const CHUNK_BYTES: usize = 65_536;
+    const MAX_LOGS_BYTES: usize = runner::spec::LOG_READ_MAX_BYTES * 2;
+
+    let dir = temp_dir("cache-chunks").unwrap();
+    let fake_podman = write_counting_fake_podman(&dir).unwrap();
+    let state_dir = dir.join("state");
+    let mut config = runner::PodmanRunnerConfig::new(dir.join("data"));
+    config.binary = fake_podman;
+    let podman = runner::PodmanRunner::new(config).unwrap();
+    let cloned = podman.clone();
+
+    // Case 1: multi-chunk stdout + stderr ordering with exactly 1 inspect and 1 logs call.
+    let handle = runner::JobHandle::for_run(uuid::Uuid::new_v4());
+    let stdout_bytes = vec![b'A'; CHUNK_BYTES * 3 + 17];
+    let stderr_bytes = b"stderr-tail-line\n".to_vec();
+    std::fs::write(state_dir.join(format!("{}.state", handle.as_str())), b"exited|0|false\n")
+        .unwrap();
+    std::fs::write(state_dir.join(format!("{}.stdout", handle.as_str())), &stdout_bytes).unwrap();
+    std::fs::write(state_dir.join(format!("{}.stderr", handle.as_str())), &stderr_bytes).unwrap();
+
+    let mut expected = stdout_bytes.clone();
+    expected.extend_from_slice(&stderr_bytes);
+
+    let mut collected = Vec::with_capacity(expected.len());
+    let mut offset = 0_u64;
+    let mut step = 0_usize;
+    loop {
+        let reader = if step % 2 == 0 { &podman } else { &cloned };
+        let chunk = reader.read_logs(&handle, offset, CHUNK_BYTES).await.unwrap();
+        collected.extend_from_slice(&chunk.bytes);
+        offset = chunk.next_offset;
+        step += 1;
+        if chunk.complete {
+            break;
+        }
+        assert_eq!(chunk.bytes.len(), CHUNK_BYTES);
+    }
+
+    assert_eq!(step, 4);
+    assert_eq!(collected, expected);
+
+    let zero_start = podman.read_logs(&handle, 0, 0).await.unwrap();
+    assert_eq!(zero_start.bytes, b"");
+    assert_eq!(zero_start.next_offset, 0);
+    assert!(!zero_start.complete);
+
+    let past_eof_offset = u64::try_from(expected.len() + 42).unwrap();
+    let past_eof = cloned.read_logs(&handle, past_eof_offset, CHUNK_BYTES).await.unwrap();
+    assert_eq!(past_eof.bytes, b"");
+    assert_eq!(past_eof.next_offset, past_eof_offset);
+    assert!(past_eof.complete);
+
+    let invocations = std::fs::read_to_string(state_dir.join("invocations.log")).unwrap();
+    let lines: Vec<&str> = invocations.lines().collect();
+    assert_eq!(lines, vec!["inspect", "logs"]);
+
+    // Case 2: MAX_LOGS_OUTPUT_BYTES truncation (stdout prioritized before stderr).
+    std::fs::write(state_dir.join("invocations.log"), b"").unwrap();
+    let big_handle = runner::JobHandle::for_run(uuid::Uuid::new_v4());
+    let big_stdout = vec![b'S'; MAX_LOGS_BYTES - 10];
+    let big_stderr = vec![b'E'; 100];
+    std::fs::write(state_dir.join(format!("{}.state", big_handle.as_str())), b"exited|0|false\n")
+        .unwrap();
+    std::fs::write(state_dir.join(format!("{}.stdout", big_handle.as_str())), &big_stdout).unwrap();
+    std::fs::write(state_dir.join(format!("{}.stderr", big_handle.as_str())), &big_stderr).unwrap();
+
+    let mut big_collected = Vec::with_capacity(MAX_LOGS_BYTES);
+    let mut big_offset = 0_u64;
+    loop {
+        let chunk = podman.read_logs(&big_handle, big_offset, CHUNK_BYTES).await.unwrap();
+        big_collected.extend_from_slice(&chunk.bytes);
+        big_offset = chunk.next_offset;
+        if chunk.complete {
+            break;
+        }
+    }
+
+    assert_eq!(big_collected.len(), MAX_LOGS_BYTES);
+    assert!(big_collected[..MAX_LOGS_BYTES - 10].iter().all(|&b| b == b'S'));
+    assert!(big_collected[MAX_LOGS_BYTES - 10..].iter().all(|&b| b == b'E'));
+
+    let big_invocations = std::fs::read_to_string(state_dir.join("invocations.log")).unwrap();
+    let big_lines: Vec<&str> = big_invocations.lines().collect();
+    assert_eq!(big_lines, vec!["inspect", "logs"]);
+
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn podman_runner_bypasses_cache_for_running_containers_and_evicts_on_cancel() {
+    let dir = temp_dir("cache-edge").unwrap();
+    let fake_podman = write_counting_fake_podman(&dir).unwrap();
+    let state_dir = dir.join("state");
+    let mut config = runner::PodmanRunnerConfig::new(dir.join("data"));
+    config.binary = fake_podman;
+    let podman = runner::PodmanRunner::new(config).unwrap();
+
+    let handle = runner::JobHandle::for_run(uuid::Uuid::new_v4());
+    let state_path = state_dir.join(format!("{}.state", handle.as_str()));
+    let stdout_path = state_dir.join(format!("{}.stdout", handle.as_str()));
+
+    // Running container: must bypass cache and observe newly appended bytes.
+    std::fs::write(&state_path, b"running|0|false\n").unwrap();
+    std::fs::write(&stdout_path, b"alpha\n").unwrap();
+    let chunk1 = podman.read_logs(&handle, 0, 100).await.unwrap();
+    assert_eq!(chunk1.text_lossy(), "alpha\n");
+    assert!(!chunk1.complete);
+
+    std::fs::write(&stdout_path, b"alpha\nbeta\n").unwrap();
+    let chunk2 = podman.read_logs(&handle, chunk1.next_offset, 100).await.unwrap();
+    assert_eq!(chunk2.text_lossy(), "beta\n");
+    assert!(!chunk2.complete);
+
+    // Transition to terminal: first read caches snapshot, second read uses cache.
+    std::fs::write(&state_path, b"exited|0|false\n").unwrap();
+    std::fs::write(&stdout_path, b"alpha\nbeta\ngamma\n").unwrap();
+    let term1 = podman.read_logs(&handle, 0, 11).await.unwrap();
+    assert_eq!(term1.text_lossy(), "alpha\nbeta\n");
+    assert!(!term1.complete);
+
+    let term2 = podman.read_logs(&handle, term1.next_offset, 100).await.unwrap();
+    assert_eq!(term2.text_lossy(), "gamma\n");
+    assert!(term2.complete);
+
+    // Cancel evicts from cache; subsequent read invokes podman inspect + logs again.
+    podman.cancel(&handle).await.unwrap();
+    std::fs::write(&stdout_path, b"reloaded\n").unwrap();
+    let after_cancel = podman.read_logs(&handle, 0, 100).await.unwrap();
+    assert_eq!(after_cancel.text_lossy(), "reloaded\n");
+    assert!(after_cancel.complete);
+
+    let invocations = std::fs::read_to_string(state_dir.join("invocations.log")).unwrap();
+    let lines: Vec<&str> = invocations.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "inspect", "logs", // running #1
+            "inspect", "logs", // running #2
+            "inspect", "logs", // terminal #1 (cached; terminal #2 served from cache)
+            "stop", // cancel
+            "inspect", "logs", // post-cancel reload
+        ],
+    );
+
+    drop(std::fs::remove_dir_all(&dir));
+}
