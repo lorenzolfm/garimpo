@@ -3,7 +3,7 @@ name = "garimpo-worker"
 version = "0.1.0"
 edition = "2024"
 description = "Standalone black-box worker agent for the garimpo compute platform"
-repository = "https://github.com/lorenzolfm/ci"
+repository = "https://github.com/lorenzolfm/garimpo"
 publish = false
 
 [dependencies]

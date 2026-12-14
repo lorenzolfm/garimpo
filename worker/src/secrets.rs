@@ -574,6 +574,76 @@ impl ScrubbedEnv {
     }
 }
 
+pub struct GitCloneAuth {
+    config_key: String,
+    encoded_auth: zeroize::Zeroizing<String>,
+    header_value: zeroize::Zeroizing<String>,
+    token: SecretValue,
+}
+
+impl std::fmt::Debug for GitCloneAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GitCloneAuth")
+            .field("config_key", &self.config_key)
+            .field("header_value", &REDACTED)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GitCloneAuth {
+    pub fn for_github_token(git_base_url: &str, token: SecretValue) -> Result<Self, &'static str> {
+        let base = git_base_url.trim_end_matches('/');
+        let Some(rest) = base.strip_prefix("https://").or_else(|| base.strip_prefix("http://"))
+        else {
+            return Err("git_base_url must start with https:// or http://");
+        };
+        if rest.is_empty()
+            || !rest.bytes().all(|byte| byte.is_ascii_graphic())
+            || rest.contains(['?', '#', '@'])
+        {
+            return Err("git_base_url must have a valid ASCII host without query or userinfo");
+        }
+        if token.is_empty()
+            || token.expose().chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err("clone token must be non-empty without whitespace or control characters");
+        }
+        let raw_pair = zeroize::Zeroizing::new(format!("x-access-token:{}", token.expose()));
+        let encoded_auth = zeroize::Zeroizing::new(
+            base64::engine::general_purpose::STANDARD.encode(raw_pair.as_bytes()),
+        );
+        let header_value =
+            zeroize::Zeroizing::new(format!("AUTHORIZATION: basic {}", encoded_auth.as_str()));
+        let config_key = format!("http.{base}/.extraheader");
+        Ok(Self { config_key, encoded_auth, header_value, token })
+    }
+
+    pub fn apply_to_git_command(&self, command: &mut tokio::process::Command) {
+        command.envs(self.git_env());
+    }
+
+    #[must_use]
+    pub fn git_env(&self) -> [(&'static str, &str); 4] {
+        [
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", &self.config_key),
+            ("GIT_CONFIG_VALUE_0", self.header_value.as_str()),
+        ]
+    }
+
+    #[must_use]
+    pub const fn token_secret(&self) -> &SecretValue {
+        &self.token
+    }
+
+    #[must_use]
+    pub fn mask_secrets(&self) -> [SecretValue; 2] {
+        [self.token.clone(), SecretValue::new(self.encoded_auth.as_str())]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -705,5 +775,66 @@ mod tests {
 
         assert_eq!(crate::secrets::markdown_fence_for("no ticks"), "```");
         assert_eq!(crate::secrets::markdown_fence_for("has ``` inside"), "````");
+    }
+
+    #[test]
+    fn git_clone_auth_encodes_extraheader_without_leaking_in_debug_or_logs() {
+        let token = crate::secrets::SecretValue::new("ghs_ShortLivedCloneToken0123456789");
+        let auth =
+            crate::secrets::GitCloneAuth::for_github_token("https://github.com/", token).unwrap();
+        let debug = format!("{auth:?}");
+        assert!(!debug.contains("ghs_ShortLivedCloneToken0123456789"), "{debug}");
+        assert!(debug.contains(crate::secrets::REDACTED), "{debug}");
+
+        let mut command = tokio::process::Command::new("git");
+        auth.apply_to_git_command(&mut command);
+        let envs: std::collections::BTreeMap<String, String> = command
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((k.to_str()?.to_owned(), v.and_then(std::ffi::OsStr::to_str)?.to_owned()))
+            })
+            .collect();
+        assert_eq!(envs.get("GIT_TERMINAL_PROMPT").map(String::as_str), Some("0"));
+        assert_eq!(envs.get("GIT_CONFIG_COUNT").map(String::as_str), Some("1"));
+        assert_eq!(
+            envs.get("GIT_CONFIG_KEY_0").map(String::as_str),
+            Some("http.https://github.com/.extraheader")
+        );
+        let header = envs.get("GIT_CONFIG_VALUE_0").unwrap();
+        assert!(header.starts_with("AUTHORIZATION: basic "));
+        assert!(!header.contains("ghs_ShortLivedCloneToken0123456789"));
+
+        let secrets = auth.mask_secrets();
+        let masker = crate::secrets::SecretMasker::from_secrets(secrets.iter()).unwrap();
+        let mixed_case = header.replacen("AUTHORIZATION: basic ", "Authorization: Basic ", 1);
+        let leaked =
+            format!("fatal: {header} and {mixed_case} and ghs_ShortLivedCloneToken0123456789");
+        let scrubbed = masker.mask_str(&leaked);
+        assert!(!scrubbed.contains("ghs_ShortLivedCloneToken0123456789"));
+        assert!(!scrubbed.contains(header));
+        assert!(!scrubbed.contains(&mixed_case));
+
+        assert!(
+            crate::secrets::GitCloneAuth::for_github_token(
+                "https://github.com",
+                crate::secrets::SecretValue::new("bad\ntoken"),
+            )
+            .is_err()
+        );
+        assert!(
+            crate::secrets::GitCloneAuth::for_github_token(
+                "https://",
+                crate::secrets::SecretValue::new("ghs_validtoken"),
+            )
+            .is_err()
+        );
+        assert!(
+            crate::secrets::GitCloneAuth::for_github_token(
+                "https://github.com\n[core]",
+                crate::secrets::SecretValue::new("ghs_validtoken"),
+            )
+            .is_err()
+        );
     }
 }

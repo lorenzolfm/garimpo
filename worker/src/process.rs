@@ -81,6 +81,7 @@ pub struct Step<'a> {
     pub env: &'a [(String, String)],
     pub stdout: crate::upload::Stream,
     pub stderr: crate::upload::Stream,
+    pub masker: &'a std::sync::Arc<crate::secrets::SecretMasker>,
 }
 
 fn signal_group(group: rustix::process::Pid, signal: rustix::process::Signal) {
@@ -97,18 +98,21 @@ async fn read_into(
     mut reader: impl tokio::io::AsyncRead + Unpin,
     stream: crate::upload::Stream,
     logs: crate::upload::Sender,
+    masker: std::sync::Arc<crate::secrets::SecretMasker>,
 ) {
-    let mut buffer = vec![0_u8; READ_BYTES];
+    let mut stream_masker = masker.new_stream();
+    let mut buffer = zeroize::Zeroizing::new(vec![0_u8; READ_BYTES]);
     loop {
         match reader.read(&mut buffer).await {
-            Ok(0) => return,
-            Ok(read) => logs.send(stream, buffer[..read].to_vec()).await,
+            Ok(0) => break,
+            Ok(read) => logs.send(stream, stream_masker.push(&buffer[..read])).await,
             Err(error) => {
                 tracing::warn!(%error, "failed to read a job's output");
-                return;
+                break;
             },
         }
     }
+    logs.send(stream, stream_masker.finish()).await;
 }
 
 async fn terminate(group: rustix::process::Pid, child: &mut tokio::process::Child) {
@@ -151,10 +155,10 @@ pub async fn run(step: &Step<'_>, logs: &crate::upload::Sender, stopper: &mut St
     };
     let mut readers = tokio::task::JoinSet::new();
     if let Some(stdout) = child.stdout.take() {
-        readers.spawn(read_into(stdout, step.stdout, logs.clone()));
+        readers.spawn(read_into(stdout, step.stdout, logs.clone(), step.masker.clone()));
     }
     if let Some(stderr) = child.stderr.take() {
-        readers.spawn(read_into(stderr, step.stderr, logs.clone()));
+        readers.spawn(read_into(stderr, step.stderr, logs.clone(), step.masker.clone()));
     }
     let end = tokio::select! {
         waited = child.wait() => match waited {
@@ -175,4 +179,43 @@ pub async fn run(step: &Step<'_>, logs: &crate::upload::Sender, stopper: &mut St
         readers.abort_all();
     }
     end
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn masks_a_secret_split_across_reads_of_a_step_output() {
+        let secret = crate::secrets::SecretValue::new("ghs_SplitAcrossReads0123456789");
+        let masker =
+            std::sync::Arc::new(crate::secrets::SecretMasker::from_secrets([&secret]).unwrap());
+        let argv = [
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "printf 'token ghs_SplitAcross'; sleep 0.2; printf 'Reads0123456789 done\\n'"
+                .to_owned(),
+        ];
+        let step = crate::process::Step {
+            argv: &argv,
+            cwd: std::path::Path::new("/"),
+            env: &[("PATH".to_owned(), crate::secrets::WorkerRuntimeEnv::from_host_minimal().path)],
+            stdout: crate::upload::Stream::Stdout,
+            stderr: crate::upload::Stream::Stderr,
+            masker: &masker,
+        };
+        let (logs, mut receiver) = crate::upload::channel();
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let end = crate::process::run(&step, &logs, &mut stopper).await;
+        assert!(matches!(end, crate::process::StepEnd::Exited(status) if status.success()));
+        drop(logs);
+        let mut log = Vec::new();
+        while let Some((stream, bytes)) = receiver.recv().await {
+            assert_eq!(stream, crate::upload::Stream::Stdout);
+            log.extend_from_slice(&bytes);
+        }
+        assert_eq!(String::from_utf8(log).unwrap(), "token [REDACTED] done\n");
+    }
 }

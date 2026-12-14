@@ -1,0 +1,84 @@
+# Observability
+
+`garimpo` exports OpenTelemetry traces, logs, and metrics over OTLP/HTTP (`application/x-protobuf`, gzip-compressed) whenever `OTEL_EXPORTER_OTLP_ENDPOINT` (or a signal-specific `OTEL_EXPORTER_OTLP_*_ENDPOINT`) is configured. Metrics use cumulative temporality and export every `10s`.
+
+## Metrics
+
+Every metric exported by `garimpo` uses bounded-cardinality labels. Run IDs, commit SHAs, PR numbers, and GitHub delivery IDs are **never** attached as metric labels.
+
+### Domain CI, Queue, Worker, and GitHub Metrics
+
+All instruments below are created on the `garimpo` meter (`features::SERVICE_NAME`).
+
+| OTel Name | Mimir Name (`dev lgtm`) | Type | Unit | Labels | Recorded Where |
+| --- | --- | --- | --- | --- | --- |
+| `garimpo.jobs` | `garimpo_jobs` | Gauge (`u64`) | `{job}` | `project.slug`, `check.name`, `job.state` | Leader-only periodic DB query (`10s`); previously non-zero series are zeroed when their count drops to `0` (capped at `1024` groups per tick). |
+| `garimpo.workers` | `garimpo_workers` | Gauge (`u64`) | `{worker}` | `worker.status` | Leader-only periodic DB query (`10s`); always emits all four statuses (`online`, `offline`, `draining`, `revoked`). |
+| `garimpo.jobs.completed` | `garimpo_jobs_completed` | Counter (`u64`) | `{job}` | `project.slug`, `check.name`, `job.state`, `worker.name` *(optional)* | Whenever a job transitions into a terminal state (`complete_job`, `cancel_run`, `reap_stale`, `release_unstarted_lease`, `revoke_worker`, `tick_batch_scheduler`). |
+| `garimpo.job.queue.wait` | `garimpo_job_queue_wait_{bucket,count,sum}` | Histogram (`f64`) | `s` | `project.slug`, `check.name`, `worker.name` | When a worker leases a queued job (`lease_job`), measuring `leased_at - queued_at`. |
+| `garimpo.job.run.duration` | `garimpo_job_run_duration_{bucket,count,sum}` | Histogram (`f64`) | `s` | `project.slug`, `check.name`, `job.state`, `worker.name` *(optional)* | Whenever a job that reached `running` (`started_at IS NOT NULL`) transitions to a terminal state, measuring `finished_at - started_at`. |
+| `garimpo.github.webhooks` | `garimpo_github_webhooks` | Counter (`u64`) | `{delivery}` | `webhook.result`, `project.slug` *(optional)* | On every GitHub webhook delivery handled by `/webhooks/github` (`ingest_github_webhook` and header validation). |
+| `garimpo.github.check_run.failures` | `garimpo_github_check_run_failures` | Counter (`u64`) | `{failure}` | `check_run.stage`, `project.slug` *(optional)*, `check.name` *(optional)* | When the outbox `ReportCheckRun` handler fails to load job context, call GitHub Checks API, or persist the Check Run ID. |
+| `garimpo.worker.nix.builds` | `garimpo_worker_nix_builds` | Counter (`u64`) | `{build}` | `worker.name`, `project.slug`, `nix.build.result` | When a worker completes a job (`CompleteJob`) and includes `stats.nix_builds` (built fresh vs served from cache). |
+| `garimpo.worker.eval.cache` | `garimpo_worker_eval_cache` | Counter (`u64`) | `{derivation}` | `worker.name`, `project.slug`, `eval.cache.status` | When a worker completes a job (`CompleteJob`) and includes `stats.eval_cache_status`. |
+| `garimpo.worker.phase.duration` | `garimpo_worker_phase_duration_{bucket,count,sum}` | Histogram (`f64`) | `s` | `worker.name`, `project.slug`, `worker.phase` | When a worker completes a job (`CompleteJob`) and reports phase durations (`checkout`, `eval`, `build`, `upload`). |
+| `garimpo.worker.log.bytes_lost` | `garimpo_worker_log_bytes_lost` | Counter (`u64`) | `By` | `worker.name`, `project.slug` | When a worker completes a job (`CompleteJob`) and reports non-zero `stats.log_bytes_lost`. |
+
+> Note: Mimir's OTLP endpoint in `dev lgtm` translates dots to underscores without adding `_total` or `_seconds` suffixes (for example, `garimpo_jobs_completed` and `garimpo_job_queue_wait_bucket`). Collectors or Prometheus backends configured with OTel suffix translation will append `_total` to counters and `_seconds` to duration histograms.
+
+#### Label Reference
+
+| Label | Bounded Values / Source | Present On |
+| --- | --- | --- |
+| `project.slug` | Registered project slug (`projects.slug`, e.g. `garimpo`). Omitted on `garimpo.github.webhooks` when no registered project matched (invalid signature, malformed request, duplicate, ignored, unregistered repo, or DB error), and on `garimpo.github.check_run.failures` if DB context lookup failed. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.github.webhooks`, `garimpo.github.check_run.failures`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost` |
+| `check.name` | Job / check name (`jobs.name`, e.g. `nix-flake-check`, `clippy`). Omitted on `garimpo.github.check_run.failures` if DB context lookup failed. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.github.check_run.failures` |
+| `worker.name` | Enrolled worker name (`workers.name`, e.g. `homelab-2`). Omitted on `garimpo.jobs.completed` and `garimpo.job.run.duration` when no worker was assigned (for example, a job cancelled while queued or cascade-cancelled). | `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost` |
+| `job.state` | Job state enum (`jobs.state`): non-terminal (`queued`, `leased`, `running`, `stopping`) and terminal (`succeeded`, `failed`, `cancelled`, `timed_out`, `worker_lost`, `crashed`, `incomplete`, `preempted`). `garimpo.jobs.completed` and `garimpo.job.run.duration` only emit terminal states. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.run.duration` |
+| `worker.status` | Worker status enum (`workers.status`): `online`, `offline`, `draining`, `revoked`. | `garimpo.workers` |
+| `webhook.result` | Delivery disposition: `accepted`, `duplicate`, `ignored`, `rejected`, `invalid_signature`, `bad_request`, `error`. | `garimpo.github.webhooks` |
+| `check_run.stage` | Check Run report stage: `queued`, `in_progress`, `completed`. | `garimpo.github.check_run.failures` |
+| `nix.build.result` | Nix build cache outcome: `built` (executed on worker) or `cached` (served from cache). | `garimpo.worker.nix.builds` |
+| `eval.cache.status` | `nix-eval-jobs` derivation cache status: `local`, `cached`, `not_built`, `unknown`. | `garimpo.worker.eval.cache` |
+| `worker.phase` | Worker execution phase: `checkout`, `eval`, `build`, `upload` (log upload RPC duration on step jobs; Attic push duration on Nix pipelines). | `garimpo.worker.phase.duration` |
+
+#### Histogram Buckets
+
+- `garimpo.job.queue.wait` (seconds): `[0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0]`
+- `garimpo.job.run.duration` (seconds): `[1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0, 1800.0, 3600.0, 7200.0, 14400.0]`
+- `garimpo.worker.phase.duration` (seconds): `[0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0, 14400.0]`
+
+### Existing Infrastructure Metrics
+
+For completeness, the server also exports these infrastructure instruments:
+
+| OTel Name | Meter | Type | Unit | Labels |
+| --- | --- | --- | --- | --- |
+| `garimpo.outbox` | `garimpo` | Gauge (`u64`) | `{message}` | `message.state`, `message.address` |
+| `admin.logs.unanswered` | `garimpo` | Counter (`u64`) | `{request}` | *(none)* |
+| `http.server.request.duration` | `telemetry` | Histogram (`f64`) | `s` | `http.request.method`, `http.route` *(optional)*, `http.response.status_code`, `url.scheme`, `error.type` *(optional)* |
+| `rpc.server.call.duration` | `telemetry` | Histogram (`f64`) | `s` | `rpc.system.name`, `rpc.method`, `rpc.response.status_code`, `error.type` *(optional)* |
+| `db.client.connection.count` | `database` | ObservableUpDownCounter (`i64`) | `{connection}` | `db.client.connection.state`, `db.client.connection.pool.name` |
+| `db.client.connection.wait_time` | `database` | Histogram (`f64`) | `s` | `db.client.connection.pool.name` |
+| `db.client.operation.duration` | `database` | Histogram (`f64`) | `s` | `db.system.name`, `db.operation.name`, `error.type` *(optional)* |
+| `db.transaction.serialization_failures` | `database` | Counter (`u64`) | `{attempt}` | `db.transaction.mode` |
+| `db.transaction.exhausted` | `database` | Counter (`u64`) | `{transaction}` | `db.transaction.mode` |
+
+## Viewing Locally with `dev lgtm`
+
+1. Start the local LGTM stack (Loki, Tempo, Mimir, Alloy, Grafana):
+
+   ```sh
+   dev lgtm
+   ```
+
+2. Point the server at Alloy's OTLP HTTP endpoint in `.env.override` (or the environment) and run `garimpo`:
+
+   ```sh
+   OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+   ```
+
+   ```sh
+   dev run
+   ```
+
+3. Open Grafana at <http://127.0.0.1:3000> -> **Explore** -> **Mimir** and query any of the PromQL series above (for example, `garimpo_jobs`, `garimpo_workers`, `garimpo_jobs_completed`, `garimpo_job_queue_wait_bucket`, `garimpo_job_run_duration_bucket`, `garimpo_github_webhooks`, `garimpo_github_check_run_failures`).

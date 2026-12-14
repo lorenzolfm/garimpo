@@ -6,41 +6,80 @@ const USAGE: &str = "\
 usage: garimpo [command]
 
 commands:
-  serve                  run the server (default when no command is given)
-  admin create           create an admin user (reads email from stdin)
-  admin deactivate       deactivate an admin user (reads email from stdin)
-  admin remove-passkeys  remove all passkeys for an admin user (reads email from stdin)
-  --version              print garimpo version
-  --help                 show this help message";
+  serve                   run the server (default when no command is given)
+  admin create            create an admin user (reads email from stdin)
+  admin deactivate        deactivate an admin user (reads email from stdin)
+  admin remove-passkeys   remove all passkeys for an admin user (reads email from stdin)
+  admin mcp-token create  mint an MCP token (--name <agent> --scope read --ttl <=30d)
+  admin mcp-token list    list MCP tokens
+  admin mcp-token revoke  revoke an MCP token (--name <agent>)
+  admin pairing-token create --machine <name> [--ttl <duration>] [--label <label>...]
+                          create a one-time worker pairing token (prints token on stdout)
+  admin worker list       list paired workers
+  admin worker revoke --machine <name>
+                          revoke an active worker so it cannot lease jobs \
+                          (frees name for re-pairing)
+  sentinel sweep [--act] [--bodies]
+                          run one Sentinel sweep against Grafana and GitHub
+  --version               print garimpo version
+  --help                  show this help message";
 
 const _: () = assert!(matches!(VERSION.as_bytes(), [_, ..]));
 const _: () = assert!(matches!(USAGE.as_bytes(), [_, ..]));
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
     Serve,
     Admin(AdminCommand),
+    Sentinel(SentinelCommand),
     Version,
     Help,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AdminCommand {
+pub(crate) enum SentinelCommand {
+    Sweep(garimpo::sentinel::sweep::Options),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PairingTokenCreateArgs {
+    pub(crate) machine: database::types::ci::WorkerName,
+    pub(crate) ttl: database::queries::ci_workers::PairingTokenTtl,
+    pub(crate) labels: database::types::ci::Labels,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PairingTokenCommand {
+    Create(PairingTokenCreateArgs),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorkerCommand {
+    List,
+    Revoke { machine: database::types::ci::WorkerName },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum McpTokenCommand {
+    Create {
+        name: database::types::mcp::McpTokenName,
+        scope: database::types::mcp::McpTokenScope,
+        ttl: database::types::mcp::McpTokenTtl,
+    },
+    List,
+    Revoke {
+        name: database::types::mcp::McpTokenName,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmailAdminCommand {
     Create,
     Deactivate,
     RemovePasskeys,
 }
 
-impl AdminCommand {
-    fn parse(word: &str) -> Option<Self> {
-        match word {
-            "create" => Some(Self::Create),
-            "deactivate" => Some(Self::Deactivate),
-            "remove-passkeys" => Some(Self::RemovePasskeys),
-            _ => None,
-        }
-    }
-
+impl EmailAdminCommand {
     const fn name(self) -> &'static str {
         match self {
             Self::Create => "create",
@@ -50,6 +89,16 @@ impl AdminCommand {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AdminCommand {
+    Create,
+    Deactivate,
+    RemovePasskeys,
+    McpToken(McpTokenCommand),
+    PairingToken(PairingTokenCommand),
+    Worker(WorkerCommand),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UsageError {
     NonUtf8Argument,
@@ -57,7 +106,19 @@ pub(crate) enum UsageError {
     MissingAdminSubcommand,
     UnknownAdminSubcommand,
     UnexpectedArgument,
-    UnexpectedAdminArgument(AdminCommand),
+    UnexpectedAdminArgument(EmailAdminCommand),
+    MissingMcpTokenSubcommand,
+    UnknownMcpTokenSubcommand,
+    InvalidMcpTokenArguments(&'static str),
+    MissingPairingTokenSubcommand,
+    UnknownPairingTokenSubcommand,
+    InvalidPairingTokenArgs(&'static str),
+    MissingWorkerSubcommand,
+    UnknownWorkerSubcommand,
+    InvalidWorkerArgs(&'static str),
+    MissingSentinelSubcommand,
+    UnknownSentinelSubcommand,
+    InvalidSentinelSweepArgs(&'static str),
 }
 
 impl std::fmt::Display for UsageError {
@@ -76,11 +137,321 @@ impl std::fmt::Display for UsageError {
                  it as a command-line argument\n\n{USAGE}",
                 admin.name()
             ),
+            Self::MissingMcpTokenSubcommand => {
+                write!(f, "missing mcp-token subcommand\n\n{USAGE}")
+            },
+            Self::UnknownMcpTokenSubcommand => {
+                write!(f, "unknown mcp-token subcommand\n\n{USAGE}")
+            },
+            Self::InvalidMcpTokenArguments(reason) => write!(f, "{reason}\n\n{USAGE}"),
+            Self::MissingPairingTokenSubcommand => {
+                write!(f, "missing pairing-token subcommand\n\n{USAGE}")
+            },
+            Self::UnknownPairingTokenSubcommand => {
+                write!(f, "unknown pairing-token subcommand\n\n{USAGE}")
+            },
+            Self::InvalidPairingTokenArgs(reason) => {
+                write!(f, "invalid arguments for 'admin pairing-token create': {reason}\n\n{USAGE}")
+            },
+            Self::MissingWorkerSubcommand => write!(f, "missing worker subcommand\n\n{USAGE}"),
+            Self::UnknownWorkerSubcommand => write!(f, "unknown worker subcommand\n\n{USAGE}"),
+            Self::InvalidWorkerArgs(reason) => {
+                write!(f, "invalid arguments for 'admin worker': {reason}\n\n{USAGE}")
+            },
+            Self::MissingSentinelSubcommand => {
+                write!(f, "missing sentinel subcommand\n\n{USAGE}")
+            },
+            Self::UnknownSentinelSubcommand => {
+                write!(f, "unknown sentinel subcommand\n\n{USAGE}")
+            },
+            Self::InvalidSentinelSweepArgs(reason) => {
+                write!(f, "invalid arguments for 'sentinel sweep': {reason}\n\n{USAGE}")
+            },
         }
     }
 }
 
 impl std::error::Error for UsageError {}
+
+fn next_mcp_flag_value<'a>(
+    flag: &'a str,
+    rest: &mut std::slice::Iter<'_, &'a str>,
+    missing: &'static str,
+) -> Result<&'a str, UsageError> {
+    if let Some((_, inline)) = flag.split_once('=') {
+        return Ok(inline);
+    }
+    rest.next().copied().ok_or(UsageError::InvalidMcpTokenArguments(missing))
+}
+
+fn parse_mcp_token_create(args: &[&str]) -> Result<McpTokenCommand, UsageError> {
+    let mut name: Option<database::types::mcp::McpTokenName> = None;
+    let mut scope: Option<database::types::mcp::McpTokenScope> = None;
+    let mut ttl: Option<database::types::mcp::McpTokenTtl> = None;
+    let mut iter = args.iter();
+    while let Some(&arg) = iter.next() {
+        let flag = arg.split_once('=').map_or(arg, |(name, _)| name);
+        match flag {
+            "--name" => {
+                if name.is_some() {
+                    return Err(UsageError::InvalidMcpTokenArguments(
+                        "duplicate --name flag for 'admin mcp-token create'",
+                    ));
+                }
+                let raw = next_mcp_flag_value(
+                    arg,
+                    &mut iter,
+                    "missing value for --name in 'admin mcp-token create'",
+                )?;
+                let parsed = raw.parse::<database::types::mcp::McpTokenName>().map_err(|_| {
+                    UsageError::InvalidMcpTokenArguments(
+                        "invalid --name: use lowercase alphanumeric words joined by '.', '_' or \
+                         '-' (at most 64 bytes)",
+                    )
+                })?;
+                name = Some(parsed);
+            },
+            "--scope" => {
+                if scope.is_some() {
+                    return Err(UsageError::InvalidMcpTokenArguments(
+                        "duplicate --scope flag for 'admin mcp-token create'",
+                    ));
+                }
+                let raw = next_mcp_flag_value(
+                    arg,
+                    &mut iter,
+                    "missing value for --scope in 'admin mcp-token create'",
+                )?;
+                let parsed = raw.parse::<database::types::mcp::McpTokenScope>().map_err(|_| {
+                    UsageError::InvalidMcpTokenArguments("invalid --scope: only 'read' is allowed")
+                })?;
+                scope = Some(parsed);
+            },
+            "--ttl" => {
+                if ttl.is_some() {
+                    return Err(UsageError::InvalidMcpTokenArguments(
+                        "duplicate --ttl flag for 'admin mcp-token create'",
+                    ));
+                }
+                let raw = next_mcp_flag_value(
+                    arg,
+                    &mut iter,
+                    "missing value for --ttl in 'admin mcp-token create'",
+                )?;
+                let parsed = raw.parse::<database::types::mcp::McpTokenTtl>().map_err(|_| {
+                    UsageError::InvalidMcpTokenArguments(
+                        "invalid --ttl: expected 1s..=30d (e.g. 7d, 24h, 30m, 60s)",
+                    )
+                })?;
+                ttl = Some(parsed);
+            },
+            _ => {
+                return Err(UsageError::InvalidMcpTokenArguments(
+                    "unknown argument for 'admin mcp-token create'",
+                ));
+            },
+        }
+    }
+    let name = name.ok_or(UsageError::InvalidMcpTokenArguments(
+        "missing required --name for 'admin mcp-token create'",
+    ))?;
+    let scope = scope.ok_or(UsageError::InvalidMcpTokenArguments(
+        "missing required --scope for 'admin mcp-token create'",
+    ))?;
+    let ttl = ttl.unwrap_or(database::types::mcp::McpTokenTtl::DEFAULT);
+    Ok(McpTokenCommand::Create { name, scope, ttl })
+}
+
+fn parse_mcp_token_revoke(args: &[&str]) -> Result<McpTokenCommand, UsageError> {
+    let mut name: Option<database::types::mcp::McpTokenName> = None;
+    let mut iter = args.iter();
+    while let Some(&arg) = iter.next() {
+        let flag = arg.split_once('=').map_or(arg, |(name, _)| name);
+        if flag == "--name" {
+            if name.is_some() {
+                return Err(UsageError::InvalidMcpTokenArguments(
+                    "duplicate --name flag for 'admin mcp-token revoke'",
+                ));
+            }
+            let raw = next_mcp_flag_value(
+                arg,
+                &mut iter,
+                "missing value for --name in 'admin mcp-token revoke'",
+            )?;
+            let parsed = raw.parse::<database::types::mcp::McpTokenName>().map_err(|_| {
+                UsageError::InvalidMcpTokenArguments(
+                    "invalid --name: use lowercase alphanumeric words joined by '.', '_' or '-' \
+                     (at most 64 bytes)",
+                )
+            })?;
+            name = Some(parsed);
+        } else {
+            return Err(UsageError::InvalidMcpTokenArguments(
+                "unknown argument for 'admin mcp-token revoke'",
+            ));
+        }
+    }
+    let name = name.ok_or(UsageError::InvalidMcpTokenArguments(
+        "missing required --name for 'admin mcp-token revoke'",
+    ))?;
+    Ok(McpTokenCommand::Revoke { name })
+}
+
+fn parse_mcp_token(args: &[&str]) -> Result<McpTokenCommand, UsageError> {
+    match args {
+        [] => Err(UsageError::MissingMcpTokenSubcommand),
+        ["create", rest @ ..] => parse_mcp_token_create(rest),
+        ["list"] => Ok(McpTokenCommand::List),
+        ["list", _, ..] => Err(UsageError::InvalidMcpTokenArguments(
+            "unexpected argument for 'admin mcp-token list'",
+        )),
+        ["revoke", rest @ ..] => parse_mcp_token_revoke(rest),
+        [_, ..] => Err(UsageError::UnknownMcpTokenSubcommand),
+    }
+}
+
+const TTL_TEXT_BYTES_MAX: usize = 32;
+
+fn parse_ttl(raw: &str) -> Result<database::queries::ci_workers::PairingTokenTtl, &'static str> {
+    if raw.is_empty() || raw.len() > TTL_TEXT_BYTES_MAX {
+        return Err("--ttl must be a duration in 1s..=24h (e.g. 15m, 1h, 24h)");
+    }
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+    let mut total_secs: u64 = 0;
+    while index < bytes.len() {
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == start || index >= bytes.len() {
+            return Err("--ttl must use s, m, or h units (e.g. 15m, 1h, 24h)");
+        }
+        let number: u64 = raw[start..index].parse().map_err(|_| "--ttl duration overflows")?;
+        let unit_secs: u64 = match bytes[index] {
+            b's' => 1,
+            b'm' => 60,
+            b'h' => 3_600,
+            _ => return Err("--ttl must use s, m, or h units (e.g. 15m, 1h, 24h)"),
+        };
+        index += 1;
+        let part = number.checked_mul(unit_secs).ok_or("--ttl duration overflows")?;
+        total_secs = total_secs.checked_add(part).ok_or("--ttl duration overflows")?;
+    }
+    database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_secs(
+        total_secs,
+    ))
+    .map_err(|_| "--ttl must be in 1s..=24h")
+}
+
+fn next_flag_value<'a>(flag: &'a str, rest: &'a [&'a str], index: &mut usize) -> Option<&'a str> {
+    assert!(*index < rest.len());
+    if let Some(value) = flag.split_once('=').map(|(_, value)| value) {
+        return Some(value);
+    }
+    let value = rest.get(*index + 1).copied()?;
+    *index += 1;
+    Some(value)
+}
+
+fn parse_pairing_token_create(args: &[&str]) -> Result<PairingTokenCreateArgs, UsageError> {
+    let mut machine: Option<&str> = None;
+    let mut ttl_raw: Option<&str> = None;
+    let mut labels_raw: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index];
+        if arg == "--machine" || arg.starts_with("--machine=") {
+            if machine.is_some() {
+                return Err(UsageError::InvalidPairingTokenArgs("--machine specified twice"));
+            }
+            let value = next_flag_value(arg, args, &mut index)
+                .ok_or(UsageError::InvalidPairingTokenArgs("--machine requires a value"))?;
+            machine = Some(value);
+        } else if arg == "--ttl" || arg.starts_with("--ttl=") {
+            if ttl_raw.is_some() {
+                return Err(UsageError::InvalidPairingTokenArgs("--ttl specified twice"));
+            }
+            let value = next_flag_value(arg, args, &mut index)
+                .ok_or(UsageError::InvalidPairingTokenArgs("--ttl requires a value"))?;
+            ttl_raw = Some(value);
+        } else if arg == "--label" || arg.starts_with("--label=") {
+            if labels_raw.len() >= database::types::ci::LABELS_COUNT_MAX {
+                return Err(UsageError::InvalidPairingTokenArgs(
+                    "--label must be valid unique labels, at most 32 entries",
+                ));
+            }
+            let value = next_flag_value(arg, args, &mut index)
+                .ok_or(UsageError::InvalidPairingTokenArgs("--label requires a value"))?;
+            labels_raw.push(value.to_owned());
+        } else {
+            return Err(UsageError::InvalidPairingTokenArgs("unknown flag or positional argument"));
+        }
+        index += 1;
+    }
+    let machine_raw =
+        machine.ok_or(UsageError::InvalidPairingTokenArgs("--machine <name> is required"))?;
+    let machine = database::types::ci::WorkerName::parse(machine_raw.to_owned()).map_err(|_| {
+        UsageError::InvalidPairingTokenArgs(
+            "--machine must be lowercase alphanumeric words joined by '-', at most 64 bytes",
+        )
+    })?;
+    let ttl = match ttl_raw {
+        Some(raw) => parse_ttl(raw).map_err(UsageError::InvalidPairingTokenArgs)?,
+        None => database::queries::ci_workers::PairingTokenTtl::try_new(
+            features::ci_workers::PAIRING_TOKEN_TTL_DEFAULT,
+        )
+        .unwrap_or_else(|_| unreachable!("default pairing token TTL is valid")),
+    };
+    let labels = database::types::ci::Labels::parse(labels_raw).map_err(|_| {
+        UsageError::InvalidPairingTokenArgs(
+            "--label must be valid unique labels, at most 32 entries",
+        )
+    })?;
+    Ok(PairingTokenCreateArgs { machine, ttl, labels })
+}
+
+fn parse_worker_revoke(args: &[&str]) -> Result<database::types::ci::WorkerName, UsageError> {
+    let mut machine: Option<&str> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index];
+        if arg == "--machine" || arg.starts_with("--machine=") {
+            if machine.is_some() {
+                return Err(UsageError::InvalidWorkerArgs("--machine specified twice"));
+            }
+            let value = next_flag_value(arg, args, &mut index)
+                .ok_or(UsageError::InvalidWorkerArgs("--machine requires a value"))?;
+            machine = Some(value);
+        } else {
+            return Err(UsageError::InvalidWorkerArgs("unknown flag or positional argument"));
+        }
+        index += 1;
+    }
+    let machine_raw =
+        machine.ok_or(UsageError::InvalidWorkerArgs("--machine <name> is required"))?;
+    database::types::ci::WorkerName::parse(machine_raw.to_owned()).map_err(|_| {
+        UsageError::InvalidWorkerArgs(
+            "--machine must be lowercase alphanumeric words joined by '-', at most 64 bytes",
+        )
+    })
+}
+
+fn parse_sentinel_sweep(args: &[&str]) -> Result<garimpo::sentinel::sweep::Options, UsageError> {
+    let mut options = garimpo::sentinel::sweep::Options::default();
+    for &flag in args {
+        let slot = match flag {
+            "--act" => &mut options.act,
+            "--bodies" => &mut options.bodies,
+            _ => return Err(UsageError::InvalidSentinelSweepArgs("unknown flag")),
+        };
+        if *slot {
+            return Err(UsageError::InvalidSentinelSweepArgs("flag given twice"));
+        }
+        *slot = true;
+    }
+    Ok(options)
+}
 
 impl Command {
     pub(crate) fn parse(
@@ -96,14 +467,46 @@ impl Command {
         match words.as_slice() {
             [] => Ok(Self::Serve),
             ["admin"] => Err(UsageError::MissingAdminSubcommand),
+            ["admin", "mcp-token", rest @ ..] => {
+                Ok(Self::Admin(AdminCommand::McpToken(parse_mcp_token(rest)?)))
+            },
+            ["admin", "pairing-token"] => Err(UsageError::MissingPairingTokenSubcommand),
+            ["admin", "pairing-token", "create", rest @ ..] => {
+                let args = parse_pairing_token_create(rest)?;
+                Ok(Self::Admin(AdminCommand::PairingToken(PairingTokenCommand::Create(args))))
+            },
+            ["admin", "pairing-token", _, ..] => Err(UsageError::UnknownPairingTokenSubcommand),
+            ["admin", "worker"] => Err(UsageError::MissingWorkerSubcommand),
+            ["admin", "worker", "list"] => {
+                Ok(Self::Admin(AdminCommand::Worker(WorkerCommand::List)))
+            },
+            ["admin", "worker", "list", _, ..] => {
+                Err(UsageError::InvalidWorkerArgs("unexpected argument for 'admin worker list'"))
+            },
+            ["admin", "worker", "revoke", rest @ ..] => {
+                let machine = parse_worker_revoke(rest)?;
+                Ok(Self::Admin(AdminCommand::Worker(WorkerCommand::Revoke { machine })))
+            },
+            ["admin", "worker", _, ..] => Err(UsageError::UnknownWorkerSubcommand),
             ["admin", subcommand, rest @ ..] => {
-                let admin =
-                    AdminCommand::parse(subcommand).ok_or(UsageError::UnknownAdminSubcommand)?;
+                let (admin, email_cmd) = match *subcommand {
+                    "create" => (AdminCommand::Create, EmailAdminCommand::Create),
+                    "deactivate" => (AdminCommand::Deactivate, EmailAdminCommand::Deactivate),
+                    "remove-passkeys" => {
+                        (AdminCommand::RemovePasskeys, EmailAdminCommand::RemovePasskeys)
+                    },
+                    _ => return Err(UsageError::UnknownAdminSubcommand),
+                };
                 match rest {
                     [] => Ok(Self::Admin(admin)),
-                    [_, ..] => Err(UsageError::UnexpectedAdminArgument(admin)),
+                    [_, ..] => Err(UsageError::UnexpectedAdminArgument(email_cmd)),
                 }
             },
+            ["sentinel"] => Err(UsageError::MissingSentinelSubcommand),
+            ["sentinel", "sweep", rest @ ..] => {
+                Ok(Self::Sentinel(SentinelCommand::Sweep(parse_sentinel_sweep(rest)?)))
+            },
+            ["sentinel", _, ..] => Err(UsageError::UnknownSentinelSubcommand),
             [command, rest @ ..] => {
                 let command = match *command {
                     "serve" => Self::Serve,
@@ -128,6 +531,222 @@ pub(crate) fn write_usage(out: &mut impl std::io::Write) -> std::io::Result<()> 
 pub(crate) fn write_version(out: &mut impl std::io::Write) -> std::io::Result<()> {
     writeln!(out, "garimpo {VERSION}")?;
     out.flush()
+}
+
+pub(crate) async fn sentinel_sweep(
+    settings: crate::environment::SentinelSettings,
+    options: garimpo::sentinel::sweep::Options,
+) -> Result<std::process::ExitCode, String> {
+    let text = read_bounded(&settings.config, sentinel::config::CONFIG_BYTES_MAX)
+        .map_err(|error| format!("SENTINEL_CONFIG={}: {error}", settings.config.display()))?;
+    let config = sentinel::config::parse(&text)
+        .map_err(|error| format!("SENTINEL_CONFIG={}: {error}", settings.config.display()))?;
+    let ca_cert = settings.ca_cert_file.as_deref();
+    let grafana = garimpo::sentinel::http::Client::new(
+        settings.grafana_url,
+        ca_cert,
+        garimpo::sentinel::http::Token::read(&settings.grafana_token_file)
+            .map_err(|error| format!("GRAFANA_TOKEN_FILE: {error}"))?,
+        garimpo::sentinel::grafana::ACCEPT,
+    )
+    .map_err(|error| error.to_string())?;
+    let github = garimpo::sentinel::http::Client::new(
+        settings.github_api,
+        ca_cert,
+        garimpo::sentinel::http::Token::read(&settings.github_token_file)
+            .map_err(|error| format!("GITHUB_TOKEN_FILE: {error}"))?,
+        garimpo::sentinel::github::ACCEPT,
+    )
+    .map_err(|error| error.to_string())?
+    .with_header("x-github-api-version", garimpo::sentinel::github::API_VERSION);
+    let (grafana, github) = (
+        garimpo::sentinel::grafana::Grafana::new(grafana),
+        garimpo::sentinel::github::GitHub::new(github),
+    );
+    let mcp = match settings.mcp {
+        Some(mcp_settings) => {
+            let client = garimpo::sentinel::http::Client::new(
+                mcp_settings.url,
+                ca_cert,
+                garimpo::sentinel::http::Token::read(&mcp_settings.token_file)
+                    .map_err(|error| format!("GARIMPO_MCP_TOKEN_FILE: {error}"))?,
+                garimpo::sentinel::mcp::ACCEPT,
+            )
+            .map_err(|error| error.to_string())?;
+            Some(garimpo::sentinel::mcp::Mcp::new(client))
+        },
+        None => None,
+    };
+    let state_file = settings.model.as_ref().and_then(|model| model.state_file.clone());
+    let model = match settings.model {
+        Some(model_settings) => {
+            let token = garimpo::sentinel::http::Token::read(&model_settings.api_key_file)
+                .map_err(|error| format!("MODEL_API_KEY_FILE: {error}"))?;
+            let built = garimpo::sentinel::model::Model::build(
+                model_settings.api_url,
+                ca_cert,
+                token,
+                model_settings.provider,
+                model_settings.model,
+            )
+            .map_err(|error| error.to_string())?;
+            Some(built)
+        },
+        None => None,
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a sweep runs outside the database, so the wall clock is its one time"
+    )]
+    let now = time::OffsetDateTime::now_utc();
+    let mut budget =
+        load_model_budget(state_file.as_deref(), config.policy().max_model_calls_per_day(), now)?;
+    let used_before = budget.used(now);
+    let clients = garimpo::sentinel::sweep::Clients {
+        grafana: &grafana,
+        github: &github,
+        login: settings.github_login.as_deref(),
+        mcp: mcp.as_ref(),
+        model: model.as_ref(),
+    };
+    let mut out = std::io::stdout();
+    let sweep_result =
+        garimpo::sentinel::sweep::sweep(&config, &clients, &mut budget, now, options, &mut out)
+            .await
+            .map_err(|error| format!("sentinel sweep: {error}"));
+    if let Some(path) = state_file.as_deref()
+        && budget.used(now) > used_before
+        && let Err(save_error) = save_model_budget(path, &budget, now)
+    {
+        return match sweep_result {
+            Ok(_) => Err(save_error),
+            Err(sweep_error) => {
+                Err(format!("{sweep_error}; also failed to persist model budget: {save_error}"))
+            },
+        };
+    }
+    let outcome = sweep_result?;
+    std::io::Write::flush(&mut out)
+        .map_err(|error| format!("sentinel sweep: flushing output: {error}"))?;
+    if outcome.clean() {
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
+    Ok(std::process::ExitCode::FAILURE)
+}
+
+fn validate_state_file_path(path: &std::path::Path) -> Result<(&std::path::Path, &str), String> {
+    let file_name = path.file_name().and_then(std::ffi::OsStr::to_str).ok_or_else(|| {
+        format!("SENTINEL_MODEL_STATE_FILE={}: invalid file name", path.display())
+    })?;
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    if !parent.is_dir() {
+        return Err(format!(
+            "SENTINEL_MODEL_STATE_FILE={}: parent directory {} does not exist",
+            path.display(),
+            parent.display()
+        ));
+    }
+    Ok((parent, file_name))
+}
+
+fn load_model_budget(
+    path: Option<&std::path::Path>,
+    limit: u32,
+    now: time::OffsetDateTime,
+) -> Result<sentinel::explain::CallBudget, String> {
+    let Some(path) = path else {
+        return Ok(sentinel::explain::CallBudget::new(limit));
+    };
+    validate_state_file_path(path)?;
+    let text = match read_bounded(path, sentinel::explain::STATE_FILE_BYTES_MAX) {
+        Ok(text) => text,
+        Err(ReadBoundedError::Io(ref error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(sentinel::explain::CallBudget::new(limit));
+        },
+        Err(error) => {
+            return Err(format!("SENTINEL_MODEL_STATE_FILE={}: {error}", path.display()));
+        },
+    };
+    sentinel::explain::CallBudget::from_json(limit, &text, now)
+        .map_err(|error| format!("SENTINEL_MODEL_STATE_FILE={}: {error}", path.display()))
+}
+
+const STATE_TEMP_ATTEMPTS_MAX: u32 = 8;
+
+fn save_model_budget(
+    path: &std::path::Path,
+    budget: &sentinel::explain::CallBudget,
+    now: time::OffsetDateTime,
+) -> Result<(), String> {
+    let (parent, file_name) = validate_state_file_path(path)?;
+    let json = budget.to_json(now);
+    let pid = std::process::id();
+    let nanos = now.unix_timestamp_nanos();
+    let mut created: Option<(std::path::PathBuf, std::fs::File)> = None;
+    for attempt in 0..STATE_TEMP_ATTEMPTS_MAX {
+        let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}.{attempt}"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+            Err(error) => {
+                return Err(format!("SENTINEL_MODEL_STATE_FILE={}: {error}", path.display()));
+            },
+        }
+    }
+    let Some((temp, mut file)) = created else {
+        return Err(format!(
+            "SENTINEL_MODEL_STATE_FILE={}: could not allocate temporary state file",
+            path.display()
+        ));
+    };
+    if let Err(error) =
+        std::io::Write::write_all(&mut file, json.as_bytes()).and_then(|()| file.sync_all())
+    {
+        drop(file);
+        drop(std::fs::remove_file(&temp));
+        return Err(format!("SENTINEL_MODEL_STATE_FILE={}: {error}", path.display()));
+    }
+    drop(file);
+    if let Err(error) = std::fs::rename(&temp, path) {
+        drop(std::fs::remove_file(&temp));
+        return Err(format!("SENTINEL_MODEL_STATE_FILE={}: {error}", path.display()));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+enum ReadBoundedError {
+    Io(std::io::Error),
+    TooLarge { max: usize },
+    InvalidUtf8(std::string::FromUtf8Error),
+}
+
+impl std::fmt::Display for ReadBoundedError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => std::fmt::Display::fmt(error, formatter),
+            Self::TooLarge { max } => write!(formatter, "over {max} bytes"),
+            Self::InvalidUtf8(error) => std::fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+fn read_bounded(path: &std::path::Path, max: usize) -> Result<String, ReadBoundedError> {
+    let file = std::fs::File::open(path).map_err(ReadBoundedError::Io)?;
+    let mut bytes = Vec::new();
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, limit), &mut bytes)
+        .map_err(ReadBoundedError::Io)?;
+    if bytes.len() > max {
+        return Err(ReadBoundedError::TooLarge { max });
+    }
+    String::from_utf8(bytes).map_err(ReadBoundedError::InvalidUtf8)
 }
 
 pub(crate) async fn admin_create(settings: crate::environment::Settings) -> Result<(), String> {
@@ -254,6 +873,171 @@ async fn remove_passkeys(
     }
 }
 
+pub(crate) async fn admin_pairing_token_create(
+    settings: crate::environment::Settings,
+    args: PairingTokenCreateArgs,
+) -> Result<(), String> {
+    let crate::environment::Settings { database_url, .. } = settings;
+    let (database, close_pool) =
+        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
+    drop(database_url);
+    let mut out = std::io::stdout().lock();
+    let mut err = std::io::stderr().lock();
+    let created = pairing_token_create(&database, &sessions, &args, &mut out, &mut err).await;
+    close_pool.close();
+    close_sessions.close();
+    created
+}
+
+async fn pairing_token_create(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    args: &PairingTokenCreateArgs,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    let pool = database.pool();
+    let issued = database::within(
+        database::Budget::of(1),
+        features::ci_workers::create_pairing_token(
+            &pool,
+            &args.labels,
+            Some(args.machine.clone()),
+            args.ttl,
+        ),
+    )
+    .await
+    .map_err(|error| format!("admin pairing-token create: {error}"))?;
+    let length = issued.token.len() + 1;
+    let mut line = zeroize::Zeroizing::new(String::with_capacity(length));
+    line.push_str(&issued.token);
+    line.push('\n');
+    assert_eq!(line.len(), length);
+    assert_eq!(line.capacity(), length);
+    let shown = out.write_all(line.as_bytes()).and_then(|()| out.flush());
+    drop(line);
+    shown
+        .map_err(|error| format!("the pairing token was created, and it wasn't shown: {error}"))?;
+    drop(writeln!(
+        err,
+        "pairing token #{} for {} expires at {}",
+        *issued.id,
+        args.machine.as_str(),
+        issued.expires_at
+    ));
+    drop(err.flush());
+    Ok(())
+}
+
+pub(crate) async fn admin_worker_list(
+    settings: crate::environment::Settings,
+) -> Result<(), String> {
+    let crate::environment::Settings { database_url, .. } = settings;
+    let (database, close_pool) =
+        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
+    drop(database_url);
+    let mut out = std::io::stdout().lock();
+    let listed = worker_list(&database, &sessions, &mut out).await;
+    close_pool.close();
+    close_sessions.close();
+    listed
+}
+
+async fn worker_list(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    let pool = database.pool();
+    let limit = std::num::NonZeroU16::new(features::ci_workers::LIST_LIMIT_MAX)
+        .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX is positive"));
+    let workers =
+        database::within(database::Budget::of(1), features::ci_workers::list_workers(&pool, limit))
+            .await
+            .map_err(|error| format!("admin worker list: {error}"))?;
+    for worker in workers {
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}/{}\t{}",
+            *worker.id,
+            worker.name.as_str(),
+            worker.lifecycle.status().label(),
+            worker.target.os().label(),
+            worker.target.arch().label(),
+            worker.last_heartbeat_at
+        )
+        .map_err(|error| format!("admin worker list: {error}"))?;
+    }
+    out.flush().map_err(|error| format!("admin worker list: {error}"))
+}
+
+pub(crate) async fn admin_worker_revoke(
+    settings: crate::environment::Settings,
+    machine: database::types::ci::WorkerName,
+) -> Result<(), String> {
+    let crate::environment::Settings { database_url, .. } = settings;
+    let (database, close_pool) =
+        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
+    drop(database_url);
+    let mut out = std::io::stdout().lock();
+    let revoked = worker_revoke(&database, &sessions, &machine, &mut out).await;
+    close_pool.close();
+    close_sessions.close();
+    revoked
+}
+
+async fn worker_revoke(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    machine: &database::types::ci::WorkerName,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    let pool = database.pool();
+    let outcome = database::within(
+        database::Budget::of(1),
+        features::ci_workers::revoke_worker_by_name(&pool, machine),
+    )
+    .await
+    .map_err(|error| format!("admin worker revoke: {error}"))?;
+    match outcome {
+        database::queries::ci_workers::RevokeWorkerOutcome::Revoked(worker) => {
+            writeln!(out, "revoked worker {} (id {})", worker.name.as_str(), *worker.id)
+                .and_then(|()| out.flush())
+                .map_err(|error| format!("the worker was revoked, and it wasn't shown: {error}"))
+        },
+        database::queries::ci_workers::RevokeWorkerOutcome::AlreadyRevoked => {
+            Err("admin worker revoke: worker is already revoked".to_owned())
+        },
+        database::queries::ci_workers::RevokeWorkerOutcome::NotFound => {
+            Err("admin worker revoke: no worker has that machine name".to_owned())
+        },
+    }
+}
+
 const NO_EMAIL: &str = "read no email from stdin";
 
 fn read_email(input: impl std::io::BufRead) -> Result<features::admins::Email, String> {
@@ -358,6 +1142,156 @@ async fn create(
 const EMAIL_TAKEN: &str = "admin create: an admin has that email already";
 
 const PASSWORD_LABEL: &str = "password: ";
+const MCP_TOKEN_LABEL: &str = "token: ";
+const MCP_TOKEN_NAME_TAKEN: &str = "admin mcp-token create: an active token has that name already";
+
+pub(crate) async fn admin_mcp_token(
+    settings: crate::environment::Settings,
+    command: McpTokenCommand,
+) -> Result<(), String> {
+    let crate::environment::Settings { database_url, .. } = settings;
+    let (database, close_pool) =
+        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
+    drop(database_url);
+    let mut out = std::io::stdout().lock();
+    let result = run_mcp_token(&database, &sessions, command, &mut out).await;
+    close_pool.close();
+    close_sessions.close();
+    result
+}
+
+async fn run_mcp_token(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    command: McpTokenCommand,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    let pool = database.pool();
+    match command {
+        McpTokenCommand::Create { name, scope, ttl } => {
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::mcp_tokens::prepare(&pool, name, scope, ttl),
+            )
+            .await
+            .map_err(|error| format!("admin mcp-token create: {error}"))?;
+            let prepared = match outcome {
+                features::mcp_tokens::PrepareOutcome::Prepared(prepared) => prepared,
+                features::mcp_tokens::PrepareOutcome::NameTaken => {
+                    return Err(MCP_TOKEN_NAME_TAKEN.to_owned());
+                },
+            };
+            let token_value = prepared.token();
+            let length = MCP_TOKEN_LABEL.len() + token_value.len() + 1;
+            let mut line = zeroize::Zeroizing::new(String::with_capacity(length));
+            line.push_str(MCP_TOKEN_LABEL);
+            line.push_str(token_value);
+            line.push('\n');
+            assert_eq!(line.len(), length);
+            assert_eq!(line.capacity(), length);
+            let shown = out
+                .flush()
+                .and_then(|()| out.write_all(line.as_bytes()))
+                .and_then(|()| out.flush());
+            drop(line);
+            shown.map_err(|error| {
+                format!(
+                    "admin mcp-token create: no token was made, as its value wasn't shown: {error}"
+                )
+            })?;
+            let created = database::within(
+                database::Budget::of(1),
+                features::mcp_tokens::create(&pool, prepared),
+            )
+            .await;
+            let warning =
+                "and the token shown is of no record unless a retry says the name is taken";
+            match created.map_err(|error| format!("admin mcp-token create: {error}, {warning}"))? {
+                features::mcp_tokens::CreateOutcome::Created(row) => {
+                    let created_at = row
+                        .created_at
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .unwrap_or_else(|error| unreachable!("timestamp formats: {error}"));
+                    let expires_at = row
+                        .expires_at
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .unwrap_or_else(|error| unreachable!("timestamp formats: {error}"));
+                    writeln!(out, "public id: {}", *row.public_id)
+                        .and_then(|()| writeln!(out, "name: {}", row.name))
+                        .and_then(|()| writeln!(out, "scope: {}", row.scope))
+                        .and_then(|()| writeln!(out, "created at: {created_at}"))
+                        .and_then(|()| writeln!(out, "expires at: {expires_at}"))
+                        .and_then(|()| out.flush())
+                        .map_err(|error| {
+                            format!("the token was made, and its metadata wasn't shown: {error}")
+                        })
+                },
+                features::mcp_tokens::CreateOutcome::NameTaken => {
+                    Err(format!("{MCP_TOKEN_NAME_TAKEN}, and the token shown is of no record"))
+                },
+            }
+        },
+        McpTokenCommand::List => {
+            let limit = std::num::NonZeroU16::new(features::mcp_tokens::LIST_LIMIT_DEFAULT)
+                .unwrap_or_else(|| unreachable!());
+            let rows =
+                database::within(database::Budget::of(1), features::mcp_tokens::list(&pool, limit))
+                    .await
+                    .map_err(|error| format!("admin mcp-token list: {error}"))?;
+            for row in rows {
+                let expires_at = row
+                    .expires_at
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap_or_else(|error| unreachable!("timestamp formats: {error}"));
+                let state = match row.status {
+                    database::queries::mcp_tokens::McpTokenStatus::Active => "active".to_owned(),
+                    database::queries::mcp_tokens::McpTokenStatus::Expired => "expired".to_owned(),
+                    database::queries::mcp_tokens::McpTokenStatus::Revoked { at } => {
+                        let formatted = at
+                            .format(&time::format_description::well_known::Rfc3339)
+                            .unwrap_or_else(|error| unreachable!("timestamp formats: {error}"));
+                        format!("revoked ({formatted})")
+                    },
+                };
+                writeln!(
+                    out,
+                    "{} {} scope={} expires_at={} state={}",
+                    *row.public_id, row.name, row.scope, expires_at, state
+                )
+                .map_err(|error| format!("admin mcp-token list: {error}"))?;
+            }
+            out.flush().map_err(|error| format!("admin mcp-token list: {error}"))
+        },
+        McpTokenCommand::Revoke { name } => {
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::mcp_tokens::revoke_by_name(&pool, name),
+            )
+            .await
+            .map_err(|error| format!("admin mcp-token revoke: {error}"))?;
+            match outcome {
+                features::mcp_tokens::RevokeOutcome::Revoked(row) => {
+                    writeln!(out, "revoked mcp token '{}' ({})", row.name, *row.public_id)
+                        .and_then(|()| out.flush())
+                        .map_err(|error| {
+                            format!("the token was revoked, and it wasn't shown: {error}")
+                        })
+                },
+                features::mcp_tokens::RevokeOutcome::NotFound => {
+                    Err("admin mcp-token revoke: no active token has that name".to_owned())
+                },
+            }
+        },
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -581,6 +1515,145 @@ mod tests {
         for version in ["--version", "-V", "version"] {
             assert_eq!(parse(&[version]), Ok(crate::commands::Command::Version), "{version}");
         }
+        assert_eq!(
+            parse(&[
+                "admin",
+                "mcp-token",
+                "create",
+                "--name",
+                "claude-desktop",
+                "--scope",
+                "read",
+                "--ttl",
+                "7d",
+            ]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(
+                crate::commands::McpTokenCommand::Create {
+                    name: "claude-desktop".parse().unwrap(),
+                    scope: database::types::mcp::McpTokenScope::Read,
+                    ttl: "7d".parse().unwrap(),
+                },
+            )))
+        );
+        assert_eq!(
+            parse(&["admin", "mcp-token", "create", "--scope=read", "--name=lune"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(
+                crate::commands::McpTokenCommand::Create {
+                    name: "lune".parse().unwrap(),
+                    scope: database::types::mcp::McpTokenScope::Read,
+                    ttl: database::types::mcp::McpTokenTtl::DEFAULT,
+                },
+            )))
+        );
+        assert_eq!(
+            parse(&["admin", "mcp-token", "list"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(
+                crate::commands::McpTokenCommand::List,
+            )))
+        );
+        assert_eq!(
+            parse(&["admin", "mcp-token", "revoke", "--name", "lune"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(
+                crate::commands::McpTokenCommand::Revoke { name: "lune".parse().unwrap() },
+            )))
+        );
+        for bad_mcp in [
+            &["admin", "mcp-token"][..],
+            &["admin", "mcp-token", "nope"],
+            &["admin", "mcp-token", "create", "--name", "lune"],
+            &["admin", "mcp-token", "create", "--scope", "read"],
+            &["admin", "mcp-token", "create", "--name", "lune", "--scope", "write"],
+            &["admin", "mcp-token", "create", "--name", "lune", "--scope", "read", "--ttl", "31d"],
+            &["admin", "mcp-token", "create", "--name", "lune", "--scope", "read", "--ttl", "0s"],
+            &["admin", "mcp-token", "create", "--name", "BadName", "--scope", "read"],
+            &["admin", "mcp-token", "list", "extra"],
+            &["admin", "mcp-token", "revoke"],
+        ] {
+            assert!(parse(bad_mcp).is_err(), "{bad_mcp:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_mcp_token_create_makes_no_row_when_stdout_fails_and_revokes_cleanly() {
+        let (_test_database, database, sessions, client) = setup().await;
+        let create_cmd = crate::commands::McpTokenCommand::Create {
+            name: "claude-desktop".parse().unwrap(),
+            scope: database::types::mcp::McpTokenScope::Read,
+            ttl: "7d".parse().unwrap(),
+        };
+
+        let refused =
+            crate::commands::run_mcp_token(&database, &sessions, create_cmd.clone(), &mut Closed)
+                .await
+                .unwrap_err();
+        assert!(refused.contains("no token was made"), "{refused}");
+        let count: i64 =
+            client.query_one("SELECT count(*) FROM mcp_tokens", &[]).await.unwrap().get(0);
+        assert_eq!(count, 0);
+
+        let mut out = Writes(Vec::new());
+        crate::commands::run_mcp_token(&database, &sessions, create_cmd, &mut out).await.unwrap();
+        let output = String::from_utf8(out.0.concat()).unwrap();
+        assert!(output.starts_with("token: gmcp_"), "{output}");
+        assert!(output.contains("\nname: claude-desktop\n"), "{output}");
+        assert!(output.contains("\nscope: read\n"), "{output}");
+
+        let mut list_out = Writes(Vec::new());
+        crate::commands::run_mcp_token(
+            &database,
+            &sessions,
+            crate::commands::McpTokenCommand::List,
+            &mut list_out,
+        )
+        .await
+        .unwrap();
+        let listed = String::from_utf8(list_out.0.concat()).unwrap();
+        assert!(listed.contains("claude-desktop scope=read"), "{listed}");
+        assert!(listed.contains("state=active"), "{listed}");
+
+        client
+            .execute(
+                "INSERT INTO mcp_tokens (
+                   public_id, name, scope, token_sha256, created_at, expires_at
+                 ) VALUES (
+                   '01900000-0000-7000-8000-0000000000ff'::uuidv7,
+                   'expired-agent',
+                   'read',
+                   decode(repeat('ee', 32), 'hex'),
+                   now() - INTERVAL '2 hours',
+                   now() - INTERVAL '1 hour'
+                 )",
+                &[],
+            )
+            .await
+            .unwrap();
+        let mut list_with_expired = Writes(Vec::new());
+        crate::commands::run_mcp_token(
+            &database,
+            &sessions,
+            crate::commands::McpTokenCommand::List,
+            &mut list_with_expired,
+        )
+        .await
+        .unwrap();
+        let listed_with_expired = String::from_utf8(list_with_expired.0.concat()).unwrap();
+        assert!(
+            listed_with_expired.contains("expired-agent scope=read")
+                && listed_with_expired.contains("state=expired"),
+            "{listed_with_expired}"
+        );
+
+        let mut revoke_out = Writes(Vec::new());
+        crate::commands::run_mcp_token(
+            &database,
+            &sessions,
+            crate::commands::McpTokenCommand::Revoke { name: "claude-desktop".parse().unwrap() },
+            &mut revoke_out,
+        )
+        .await
+        .unwrap();
+        let revoked = String::from_utf8(revoke_out.0.concat()).unwrap();
+        assert!(revoked.contains("revoked mcp token 'claude-desktop'"), "{revoked}");
     }
 
     #[test]
@@ -601,25 +1674,25 @@ mod tests {
             (
                 &["admin", "create", email],
                 crate::commands::UsageError::UnexpectedAdminArgument(
-                    crate::commands::AdminCommand::Create,
+                    crate::commands::EmailAdminCommand::Create,
                 ),
             ),
             (
                 &["admin", "create", "a@b", "c@d"],
                 crate::commands::UsageError::UnexpectedAdminArgument(
-                    crate::commands::AdminCommand::Create,
+                    crate::commands::EmailAdminCommand::Create,
                 ),
             ),
             (
                 &["admin", "deactivate", email],
                 crate::commands::UsageError::UnexpectedAdminArgument(
-                    crate::commands::AdminCommand::Deactivate,
+                    crate::commands::EmailAdminCommand::Deactivate,
                 ),
             ),
             (
                 &["admin", "remove-passkeys", email],
                 crate::commands::UsageError::UnexpectedAdminArgument(
-                    crate::commands::AdminCommand::RemovePasskeys,
+                    crate::commands::EmailAdminCommand::RemovePasskeys,
                 ),
             ),
         ];
@@ -632,9 +1705,9 @@ mod tests {
         }
 
         let admin_arguments = [
-            (crate::commands::AdminCommand::Create, "admin create"),
-            (crate::commands::AdminCommand::Deactivate, "admin deactivate"),
-            (crate::commands::AdminCommand::RemovePasskeys, "admin remove-passkeys"),
+            (crate::commands::EmailAdminCommand::Create, "admin create"),
+            (crate::commands::EmailAdminCommand::Deactivate, "admin deactivate"),
+            (crate::commands::EmailAdminCommand::RemovePasskeys, "admin remove-passkeys"),
         ];
         for (admin, named) in admin_arguments {
             let message = crate::commands::UsageError::UnexpectedAdminArgument(admin).to_string();
@@ -697,5 +1770,310 @@ mod tests {
         let error = crate::commands::Command::parse(arguments).unwrap_err();
         assert_eq!(error, crate::commands::UsageError::NonUtf8Argument);
         assert!(error.to_string().contains(crate::commands::USAGE));
+    }
+
+    #[test]
+    fn parses_pairing_token_and_worker_admin_commands() {
+        let parsed = parse(&[
+            "admin",
+            "pairing-token",
+            "create",
+            "--machine",
+            "homelab-2",
+            "--ttl",
+            "24h",
+            "--label",
+            "nix",
+            "--label=homelab-2",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed,
+            crate::commands::Command::Admin(crate::commands::AdminCommand::PairingToken(
+                crate::commands::PairingTokenCommand::Create(
+                    crate::commands::PairingTokenCreateArgs {
+                        machine: database::types::ci::WorkerName::parse("homelab-2").unwrap(),
+                        ttl: database::queries::ci_workers::PairingTokenTtl::try_new(
+                            std::time::Duration::from_hours(24),
+                        )
+                        .unwrap(),
+                        labels: database::types::ci::Labels::parse(vec![
+                            "nix".to_owned(),
+                            "homelab-2".to_owned(),
+                        ])
+                        .unwrap(),
+                    }
+                )
+            ))
+        );
+
+        let default_ttl =
+            parse(&["admin", "pairing-token", "create", "--machine=desktop"]).unwrap();
+        assert_eq!(
+            default_ttl,
+            crate::commands::Command::Admin(crate::commands::AdminCommand::PairingToken(
+                crate::commands::PairingTokenCommand::Create(
+                    crate::commands::PairingTokenCreateArgs {
+                        machine: database::types::ci::WorkerName::parse("desktop").unwrap(),
+                        ttl: database::queries::ci_workers::PairingTokenTtl::try_new(
+                            features::ci_workers::PAIRING_TOKEN_TTL_DEFAULT,
+                        )
+                        .unwrap(),
+                        labels: database::types::ci::Labels::empty(),
+                    }
+                )
+            ))
+        );
+
+        assert_eq!(
+            parse(&["admin", "worker", "list"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
+                crate::commands::WorkerCommand::List
+            )))
+        );
+        assert_eq!(
+            parse(&["admin", "worker", "revoke", "--machine", "homelab-2"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
+                crate::commands::WorkerCommand::Revoke {
+                    machine: database::types::ci::WorkerName::parse("homelab-2").unwrap(),
+                }
+            )))
+        );
+
+        for bad in [
+            &["admin", "pairing-token"][..],
+            &["admin", "pairing-token", "delete"][..],
+            &["admin", "pairing-token", "create"][..],
+            &["admin", "pairing-token", "create", "--machine", "homelab-2", "--ttl", "25h"][..],
+            &["admin", "pairing-token", "create", "--machine", "homelab-2", "--ttl", "0s"][..],
+            &[
+                "admin",
+                "pairing-token",
+                "create",
+                "--machine",
+                "homelab-2",
+                "--ttl",
+                "1s1s1s1s1s1s1s1s1s1s1s1s1s1s1s1s1s",
+            ][..],
+            &["admin", "pairing-token", "create", "--machine", "BAD_NAME"][..],
+            &["admin", "worker"][..],
+            &["admin", "worker", "delete"][..],
+            &["admin", "worker", "list", "extra"][..],
+            &["admin", "worker", "revoke"][..],
+            &["admin", "worker", "revoke", "--machine", "BAD_NAME"][..],
+        ] {
+            let error = parse(bad).unwrap_err();
+            assert!(error.to_string().ends_with(crate::commands::USAGE), "{bad:?}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pairing_token_create_binds_machine_and_worker_revoke_allows_repair() {
+        let (_test_database, database, sessions, _client) = setup().await;
+        let machine = database::types::ci::WorkerName::parse("homelab-2").unwrap();
+        let args = crate::commands::PairingTokenCreateArgs {
+            machine: machine.clone(),
+            ttl: database::queries::ci_workers::PairingTokenTtl::try_new(
+                std::time::Duration::from_hours(1),
+            )
+            .unwrap(),
+            labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        crate::commands::pairing_token_create(
+            &database,
+            &sessions,
+            &args,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await
+        .unwrap();
+        let stdout_text = String::from_utf8(stdout).unwrap();
+        assert!(stdout_text.ends_with('\n'), "{stdout_text:?}");
+        assert_eq!(stdout_text.lines().count(), 1, "{stdout_text:?}");
+        let token = stdout_text.trim().to_owned();
+        assert_ne!(token, "");
+        assert!(token.bytes().all(|byte| byte.is_ascii_graphic()), "{token:?}");
+        let stderr_text = String::from_utf8(stderr).unwrap();
+        assert!(stderr_text.contains("homelab-2"), "{stderr_text}");
+
+        let pool = database.pool();
+        let hardware = database::queries::ci_workers::WorkerHardware {
+            cpu_cores: database::types::PositiveInteger::try_from(4).unwrap(),
+            memory_mib: database::types::PositiveInteger::try_from(8192).unwrap(),
+            disk_free_mib: database::types::NonNegativeBigint::try_from(1000).unwrap(),
+        };
+        let capabilities = database::types::ci::WorkerCapabilities::new(
+            database::types::ci::NixCapability::Available { eval_jobs: false },
+            false,
+            false,
+            false,
+        );
+        let max_concurrency = database::types::ci::MaxConcurrency::try_new(2).unwrap();
+
+        let wrong_machine = database::within(
+            database::Budget::of(1),
+            features::ci_workers::pair_worker(
+                &pool,
+                &token,
+                database::types::ci::WorkerName::parse("other-box").unwrap(),
+                database::types::ci::WorkerTarget::X86_64Linux,
+                hardware,
+                capabilities,
+                database::types::ci::Labels::empty(),
+                max_concurrency,
+                true,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(wrong_machine, features::ci_workers::PairOutcome::MachineMismatch));
+
+        let paired = database::within(
+            database::Budget::of(1),
+            features::ci_workers::pair_worker(
+                &pool,
+                &token,
+                machine.clone(),
+                database::types::ci::WorkerTarget::X86_64Linux,
+                hardware,
+                capabilities,
+                database::types::ci::Labels::empty(),
+                max_concurrency,
+                true,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(paired, features::ci_workers::PairOutcome::Paired { .. }));
+
+        let mut list_out = Vec::new();
+        crate::commands::worker_list(&database, &sessions, &mut list_out).await.unwrap();
+        let listed = String::from_utf8(list_out).unwrap();
+        assert!(listed.contains("\thomelab-2\tonline\tlinux/x86_64\t"), "{listed}");
+
+        let mut revoke_out = Vec::new();
+        crate::commands::worker_revoke(&database, &sessions, &machine, &mut revoke_out)
+            .await
+            .unwrap();
+        let revoked_text = String::from_utf8(revoke_out).unwrap();
+        assert!(revoked_text.starts_with("revoked worker homelab-2 "), "{revoked_text}");
+
+        let repeat =
+            crate::commands::worker_revoke(&database, &sessions, &machine, &mut Vec::new())
+                .await
+                .unwrap_err();
+        assert!(repeat.contains("already revoked"), "{repeat}");
+
+        let mut second_token_out = Vec::new();
+        crate::commands::pairing_token_create(
+            &database,
+            &sessions,
+            &args,
+            &mut second_token_out,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        let second_token = String::from_utf8(second_token_out).unwrap().trim().to_owned();
+        let repaired = database::within(
+            database::Budget::of(1),
+            features::ci_workers::pair_worker(
+                &pool,
+                &second_token,
+                machine,
+                database::types::ci::WorkerTarget::X86_64Linux,
+                hardware,
+                capabilities,
+                database::types::ci::Labels::empty(),
+                max_concurrency,
+                true,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(repaired, features::ci_workers::PairOutcome::Paired { .. }));
+    }
+
+    #[test]
+    fn parses_sentinel_sweep_command_and_refuses_bad_flags() {
+        assert_eq!(
+            parse(&["sentinel", "sweep"]),
+            Ok(crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(
+                garimpo::sentinel::sweep::Options { act: false, bodies: false }
+            )))
+        );
+        assert_eq!(
+            parse(&["sentinel", "sweep", "--act"]),
+            Ok(crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(
+                garimpo::sentinel::sweep::Options { act: true, bodies: false }
+            )))
+        );
+        assert_eq!(
+            parse(&["sentinel", "sweep", "--bodies", "--act"]),
+            Ok(crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(
+                garimpo::sentinel::sweep::Options { act: true, bodies: true }
+            )))
+        );
+        for bad in [
+            &["sentinel"][..],
+            &["sentinel", "other"][..],
+            &["sentinel", "sweep", "--act", "--act"][..],
+            &["sentinel", "sweep", "--bodies", "--bodies"][..],
+            &["sentinel", "sweep", "--dry-run"][..],
+        ] {
+            let error = parse(bad).unwrap_err();
+            assert!(error.to_string().ends_with(crate::commands::USAGE), "{bad:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn sentinel_config_read_is_bounded_and_reports_missing_files() {
+        let directory = std::env::temp_dir().join(format!("garimpo-cmd-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let exact = directory.join("exact.toml");
+        std::fs::write(&exact, "abcde").unwrap();
+        assert_eq!(crate::commands::read_bounded(&exact, 5).unwrap(), "abcde");
+        let over = crate::commands::read_bounded(&exact, 4).unwrap_err().to_string();
+        assert_eq!(over, "over 4 bytes");
+        let utf8 = directory.join("utf8.toml");
+        std::fs::write(&utf8, "aaaé").unwrap();
+        assert_eq!(
+            crate::commands::read_bounded(&utf8, 3).unwrap_err().to_string(),
+            "over 3 bytes"
+        );
+        assert!(crate::commands::read_bounded(&directory.join("missing.toml"), 10).is_err());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn model_budget_state_file_starts_empty_persists_atomically_and_fails_closed_on_corruption() {
+        let directory =
+            std::env::temp_dir().join(format!("garimpo-model-state-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let state = directory.join("calls.json");
+        let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_797_122_400);
+
+        let mut loaded = crate::commands::load_model_budget(Some(&state), 2, now).unwrap();
+        assert_eq!(loaded.used(now), 0);
+        assert!(loaded.try_reserve(now));
+        crate::commands::save_model_budget(&state, &loaded, now).unwrap();
+
+        let reloaded = crate::commands::load_model_budget(Some(&state), 2, now).unwrap();
+        assert_eq!(reloaded.used(now), 1);
+        assert_eq!(reloaded.remaining(now), 1);
+
+        std::fs::write(&state, "corrupt json").unwrap();
+        let error = crate::commands::load_model_budget(Some(&state), 2, now).unwrap_err();
+        assert!(error.starts_with("SENTINEL_MODEL_STATE_FILE="), "{error}");
+
+        let missing_parent = directory.join("nonexistent-dir").join("calls.json");
+        let parent_err =
+            crate::commands::load_model_budget(Some(&missing_parent), 2, now).unwrap_err();
+        assert!(parent_err.contains("parent directory"), "{parent_err}");
+
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 }

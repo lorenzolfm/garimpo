@@ -150,6 +150,14 @@ pub mod sql_types {
     pub struct KeyCheckBlindIndex;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "mcp_token_name"))]
+    pub struct McpTokenName;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "mcp_token_scope"))]
+    pub struct McpTokenScope;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "non_empty_text"))]
     pub struct NonEmptyText;
 
@@ -515,6 +523,17 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::NonEmptyText;
+
+    github_webhook_deliveries (delivery_id) {
+        delivery_id -> NonEmptyText,
+        event_name -> NonEmptyText,
+        received_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::ArtifactKind;
     use super::sql_types::ArtifactRelativePath;
@@ -616,6 +635,25 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::McpTokenName;
+    use super::sql_types::McpTokenScope;
+    use super::sql_types::Sha256;
+
+    mcp_tokens (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        name -> McpTokenName,
+        scope -> McpTokenScope,
+        token_sha256 -> Nullable<Sha256>,
+        created_at -> Timestamptz,
+        expires_at -> Timestamptz,
+        revoked_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::OutboxAddress;
     use super::sql_types::NonNegativeSmallint;
     use super::sql_types::Uuidv7;
@@ -651,6 +689,7 @@ diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::Sha256;
     use super::sql_types::Tautology;
+    use super::sql_types::CiWorkerName;
 
     pairing_tokens (id) {
         id -> Int8,
@@ -660,6 +699,7 @@ diesel::table! {
         expires_at -> Timestamptz,
         consumed_at -> Nullable<Timestamptz>,
         consumed -> Nullable<Tautology>,
+        machine_name -> Nullable<CiWorkerName>,
     }
 }
 
@@ -690,6 +730,7 @@ diesel::table! {
     use super::sql_types::NonEmptyText;
     use super::sql_types::ProjectVisibility;
     use super::sql_types::CiConfigToml;
+    use super::sql_types::Tautology;
 
     projects (id) {
         id -> Int8,
@@ -698,7 +739,7 @@ diesel::table! {
         github_owner -> GithubLogin,
         github_repo -> GithubRepoName,
         github_repo_id -> PositiveBigint,
-        installation_id -> PositiveBigint,
+        installation_id -> Nullable<PositiveBigint>,
         default_branch -> NonEmptyText,
         visibility -> ProjectVisibility,
         trusted_authors_only -> Bool,
@@ -710,6 +751,7 @@ diesel::table! {
         enabled -> Bool,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        managed_in_git -> Nullable<Tautology>,
     }
 }
 

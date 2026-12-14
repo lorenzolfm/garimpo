@@ -123,7 +123,7 @@ fn proto_project(row: &database::queries::projects::ProjectRow) -> crate::proto:
         github_owner: row.github_owner.clone().into_string(),
         github_repo: row.github_repo.clone().into_string(),
         github_repo_id: *row.github_repo_id,
-        installation_id: *row.installation_id,
+        installation_id: row.installation_id.map(|id| *id),
         default_branch: row.default_branch.clone().into_string(),
         visibility: proto_visibility(row.visibility),
         trusted_authors_only: row.trusted_authors_only,
@@ -135,6 +135,7 @@ fn proto_project(row: &database::queries::projects::ProjectRow) -> crate::proto:
         enabled: row.enabled,
         created_at: Some(proto_timestamp(row.created_at)),
         updated_at: Some(proto_timestamp(row.updated_at)),
+        managed_in_git: row.managed_in_git.is_some(),
     }
 }
 
@@ -394,12 +395,21 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
             config_override_toml,
             enabled: req.enabled,
         };
-        let row = features::projects::upsert(&self.state.database, input)
+        match features::projects::upsert(&self.state.database, input)
             .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-        Ok(tonic::Response::new(crate::proto::UpsertDomainProjectResponse {
-            project: Some(proto_project(&row)),
-        }))
+            .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            features::projects::UpsertProjectOutcome::Upserted(row) => {
+                Ok(tonic::Response::new(crate::proto::UpsertDomainProjectResponse {
+                    project: Some(proto_project(&row)),
+                }))
+            },
+            features::projects::UpsertProjectOutcome::ManagedInGit => {
+                Err(tonic::Status::failed_precondition(
+                    "project is managed in git; edit projects.toml instead",
+                ))
+            },
+        }
     }
 
     async fn sync_project_config(
@@ -525,6 +535,11 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
             },
             features::projects::SetProjectEnabledOutcome::NotFound => {
                 Err(tonic::Status::not_found("project not found"))
+            },
+            features::projects::SetProjectEnabledOutcome::ManagedInGit => {
+                Err(tonic::Status::failed_precondition(
+                    "project is managed in git; edit projects.toml instead",
+                ))
             },
         }
     }
@@ -760,6 +775,9 @@ impl crate::grpc::whole::public::RunsService for Runs {
             },
             features::runs::TriggerRunOutcome::ProjectDisabled => {
                 Err(tonic::Status::failed_precondition("project is disabled"))
+            },
+            features::runs::TriggerRunOutcome::AppNotInstalled => {
+                Err(tonic::Status::failed_precondition("GitHub App is not installed on project"))
             },
             features::runs::TriggerRunOutcome::TargetNotFound(target_id) => {
                 Err(tonic::Status::not_found(format!("target {} not found", *target_id)))
