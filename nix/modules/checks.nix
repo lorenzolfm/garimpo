@@ -864,14 +864,16 @@ let
         exit "$(cat "$GARIMPO_TEST_DIR/custom.rc")"
       '';
 
-      gateHarnessEval = assertAllPassed "nixos-gate-behavior" (evalNixos {
+      mockInhibitFile = pkgs.writeText "garimpo-test-inhibit" "";
+
+      gateHarnessConfig = inhibitFile: {
         services.garimpo-worker = {
           enable = true;
           package = fakeWorker;
           serverUrl = "https://garimpo.tail174781.ts.net";
           availabilityGate = {
             enable = true;
-            inhibitFile = "/build/garimpo-test-inhibit";
+            inherit inhibitFile;
             checkSystemdInhibit = false;
             command = mockNixosCustom;
             nvidia = {
@@ -886,7 +888,15 @@ let
             };
           };
         };
-      });
+      };
+
+      gateHarnessEval = assertAllPassed "nixos-gate-behavior" (
+        evalNixos (gateHarnessConfig "/nonexistent/garimpo-test-inhibit")
+      );
+
+      inhibitedGateEval = assertAllPassed "nixos-gate-inhibited" (
+        evalNixos (gateHarnessConfig (toString mockInhibitFile))
+      );
 
       invalidTzGateEval = assertAllPassed "nixos-gate-invalid-tz" (evalNixos {
         services.garimpo-worker = {
@@ -931,6 +941,7 @@ let
         in
         svc.serviceConfig.ExecCondition;
       nixosGate = gateCond gateHarnessEval;
+      inhibitedGate = gateCond inhibitedGateEval;
       invalidTzGate = gateCond invalidTzGateEval;
       missingNvidiaGate = gateCond missingNvidiaGateEval;
       desktopGate = gateCond nixosDesktopEval;
@@ -980,9 +991,7 @@ let
             grep -qF -- 'systemctl show --property=ActiveState --value' ${desktopGate}
 
             test_dir="$TMPDIR/nixos-gate"
-            inhibit="/build/garimpo-test-inhibit"
             mkdir -p "$test_dir"
-            trap 'rm -f "$inhibit"' EXIT
 
             printf '4\n' > "$test_dir/gpu.util"
             : > "$test_dir/gpu.compute"
@@ -1015,12 +1024,11 @@ let
             printf '# gpu pid type sm mem enc dec jpg ofa command\n' > "$test_dir/gpu.pmon"
             printf '0 1234 G 1 2 - - - - Hyprland\n' >> "$test_dir/gpu.pmon"
 
-            touch "$inhibit"
-            if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
+            GARIMPO_TEST_DIR="$test_dir" ${nixosGate}
+            if GARIMPO_TEST_DIR="$test_dir" ${inhibitedGate}; then
               echo "expected gate to veto when inhibit file exists" >&2
               exit 1
             fi
-            rm -f "$inhibit"
 
             printf '42\n' > "$test_dir/gpu.util"
             if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
