@@ -1002,12 +1002,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
     ) -> Result<tonic::Response<crate::proto::AcknowledgeCrashResponse>, tonic::Status> {
         let req = request.into_inner();
         let artifact_public_id = parse_uuid("artifact_public_id", &req.artifact_public_id)?;
-        let span = tracing::info_span!(
-            "acknowledge_crash",
-            job_id = tracing::field::Empty,
-            run_id = tracing::field::Empty,
-            project = tracing::field::Empty,
-        );
+        let span = tracing::info_span!("acknowledge_crash", job_id = tracing::field::Empty);
         let outcome = features::runs::acknowledge_crash(&self.state.database, artifact_public_id)
             .instrument(span)
             .await

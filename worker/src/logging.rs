@@ -3,6 +3,9 @@ use tracing_subscriber::layer::SubscriberExt as _;
 
 const SPAN_RESERVED: &[&str] = &["timestamp", "level", "target", "message"];
 const EVENT_RESERVED: &[&str] = &["timestamp", "level", "target"];
+const SPAN_DEPTH_MAX: usize = 128;
+
+const _: () = assert!(SPAN_DEPTH_MAX > 0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LogFormat {
@@ -11,25 +14,44 @@ pub enum LogFormat {
     Json,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseLogFormatError;
+
+impl std::fmt::Display for ParseLogFormatError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("text or json")
+    }
+}
+
+impl std::error::Error for ParseLogFormatError {}
+
 #[derive(Debug, PartialEq, Eq)]
-pub struct LogFormatError(String);
+pub enum LogFormatError {
+    NotUtf8,
+    Empty,
+    Invalid(String),
+}
 
 impl std::fmt::Display for LogFormatError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+        match self {
+            Self::NotUtf8 => formatter.write_str("LOG_FORMAT: not UTF-8"),
+            Self::Empty => formatter.write_str("LOG_FORMAT: empty"),
+            Self::Invalid(value) => write!(formatter, "LOG_FORMAT={value}: text or json"),
+        }
     }
 }
 
 impl std::error::Error for LogFormatError {}
 
 impl std::str::FromStr for LogFormat {
-    type Err = LogFormatError;
+    type Err = ParseLogFormatError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         match text {
             "text" => Ok(Self::Text),
             "json" => Ok(Self::Json),
-            _ => Err(LogFormatError("text or json".to_owned())),
+            _ => Err(ParseLogFormatError),
         }
     }
 }
@@ -48,13 +70,9 @@ fn parse_log_format_env(
 ) -> Result<LogFormat, LogFormatError> {
     match raw {
         Err(std::env::VarError::NotPresent) => Ok(LogFormat::Text),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err(LogFormatError("LOG_FORMAT: not UTF-8".to_owned()))
-        },
-        Ok(value) if value.is_empty() => Err(LogFormatError("LOG_FORMAT: empty".to_owned())),
-        Ok(value) => {
-            value.parse().map_err(|error| LogFormatError(format!("LOG_FORMAT={value}: {error}")))
-        },
+        Err(std::env::VarError::NotUnicode(_)) => Err(LogFormatError::NotUtf8),
+        Ok(value) if value.is_empty() => Err(LogFormatError::Empty),
+        Ok(value) => value.parse().map_err(|_| LogFormatError::Invalid(value)),
     }
 }
 
@@ -68,9 +86,11 @@ struct JsonVisitor<'a> {
 impl JsonVisitor<'_> {
     fn insert(&mut self, field: &tracing::field::Field, value: serde_json::Value) {
         let name = field.name();
+        assert!(!name.is_empty(), "tracing field name must not be empty");
         if self.skip.contains(&name) {
             return;
         }
+        assert!(!self.skip.contains(&name));
         self.fields.insert(name.to_owned(), value);
     }
 }
@@ -122,6 +142,100 @@ impl tracing::field::Visit for JsonVisitor<'_> {
 
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         self.insert(field, serde_json::Value::String(format!("{value:?}")));
+    }
+}
+
+struct JsonEventFilter(tracing_subscriber::EnvFilter);
+
+impl JsonEventFilter {
+    fn is_off<S>(&self) -> bool
+    where
+        S: tracing::Subscriber,
+    {
+        tracing_subscriber::layer::Filter::<S>::max_level_hint(&self.0)
+            == Some(tracing_subscriber::filter::LevelFilter::OFF)
+    }
+}
+
+impl<S> tracing_subscriber::layer::Filter<S> for JsonEventFilter
+where
+    S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
+{
+    fn enabled(
+        &self,
+        meta: &tracing::Metadata<'_>,
+        cx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        if meta.is_span() {
+            if self.is_off::<S>() {
+                return false;
+            }
+            if *meta.level() <= tracing::Level::INFO {
+                return true;
+            }
+        }
+        tracing_subscriber::layer::Filter::<S>::enabled(&self.0, meta, cx)
+    }
+
+    fn callsite_enabled(
+        &self,
+        meta: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        if meta.is_span() {
+            if self.is_off::<S>() {
+                return tracing::subscriber::Interest::never();
+            }
+            if *meta.level() <= tracing::Level::INFO {
+                return tracing::subscriber::Interest::always();
+            }
+        }
+        tracing_subscriber::layer::Filter::<S>::callsite_enabled(&self.0, meta)
+    }
+
+    fn max_level_hint(&self) -> Option<tracing_subscriber::filter::LevelFilter> {
+        let inner = tracing_subscriber::layer::Filter::<S>::max_level_hint(&self.0)?;
+        if inner == tracing_subscriber::filter::LevelFilter::OFF {
+            return Some(tracing_subscriber::filter::LevelFilter::OFF);
+        }
+        Some(inner.max(tracing_subscriber::filter::LevelFilter::INFO))
+    }
+
+    fn event_enabled(
+        &self,
+        event: &tracing::Event<'_>,
+        cx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        tracing_subscriber::layer::Filter::<S>::event_enabled(&self.0, event, cx)
+    }
+
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        tracing_subscriber::layer::Filter::<S>::on_new_span(&self.0, attrs, id, ctx);
+    }
+
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        tracing_subscriber::layer::Filter::<S>::on_record(&self.0, id, values, ctx);
+    }
+
+    fn on_enter(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        tracing_subscriber::layer::Filter::<S>::on_enter(&self.0, id, ctx);
+    }
+
+    fn on_exit(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        tracing_subscriber::layer::Filter::<S>::on_exit(&self.0, id, ctx);
+    }
+
+    fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        tracing_subscriber::layer::Filter::<S>::on_close(&self.0, id, ctx);
     }
 }
 
@@ -180,6 +294,7 @@ where
         )
         .is_ok()
         {
+            assert!(!timestamp.is_empty(), "formatted timestamp must not be empty");
             map.insert("timestamp".to_owned(), serde_json::Value::String(timestamp));
         }
         map.insert(
@@ -192,7 +307,7 @@ where
         );
 
         if let Some(scope) = ctx.event_scope(event) {
-            for span in scope.from_root() {
+            for span in scope.from_root().take(SPAN_DEPTH_MAX) {
                 let extensions = span.extensions();
                 if let Some(fields) = extensions.get::<SpanFields>() {
                     for (key, value) in &fields.0 {
@@ -206,10 +321,123 @@ where
         event.record(&mut visitor);
 
         let mut bytes = Vec::with_capacity(256);
-        if serde_json::to_writer(&mut bytes, &serde_json::Value::Object(map)).is_ok() {
-            bytes.push(b'\n');
-            let mut writer = self.writer.make_writer_for(event.metadata());
-            drop(std::io::Write::write_all(&mut writer, &bytes));
+        if let Err(error) = serde_json::to_writer(&mut bytes, &serde_json::Value::Object(map)) {
+            unreachable!("serializing serde_json::Value::Object into Vec<u8> cannot fail: {error}");
+        }
+        bytes.push(b'\n');
+        assert!(bytes.len() > 1);
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        let mut writer = self.writer.make_writer_for(event.metadata());
+        drop(std::io::Write::write_all(&mut writer, &bytes));
+    }
+}
+
+enum WorkerFilter {
+    Text(tracing_subscriber::EnvFilter),
+    Json(JsonEventFilter),
+}
+
+impl<S> tracing_subscriber::layer::Filter<S> for WorkerFilter
+where
+    S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
+{
+    fn enabled(
+        &self,
+        meta: &tracing::Metadata<'_>,
+        cx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        match self {
+            Self::Text(filter) => tracing_subscriber::layer::Filter::<S>::enabled(filter, meta, cx),
+            Self::Json(filter) => filter.enabled(meta, cx),
+        }
+    }
+
+    fn callsite_enabled(
+        &self,
+        meta: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        match self {
+            Self::Text(filter) => {
+                tracing_subscriber::layer::Filter::<S>::callsite_enabled(filter, meta)
+            },
+            Self::Json(filter) => {
+                tracing_subscriber::layer::Filter::<S>::callsite_enabled(filter, meta)
+            },
+        }
+    }
+
+    fn max_level_hint(&self) -> Option<tracing_subscriber::filter::LevelFilter> {
+        match self {
+            Self::Text(filter) => tracing_subscriber::layer::Filter::<S>::max_level_hint(filter),
+            Self::Json(filter) => tracing_subscriber::layer::Filter::<S>::max_level_hint(filter),
+        }
+    }
+
+    fn event_enabled(
+        &self,
+        event: &tracing::Event<'_>,
+        cx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        match self {
+            Self::Text(filter) => {
+                tracing_subscriber::layer::Filter::<S>::event_enabled(filter, event, cx)
+            },
+            Self::Json(filter) => filter.event_enabled(event, cx),
+        }
+    }
+
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        match self {
+            Self::Text(filter) => {
+                tracing_subscriber::layer::Filter::<S>::on_new_span(filter, attrs, id, ctx);
+            },
+            Self::Json(filter) => filter.on_new_span(attrs, id, ctx),
+        }
+    }
+
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        match self {
+            Self::Text(filter) => {
+                tracing_subscriber::layer::Filter::<S>::on_record(filter, id, values, ctx);
+            },
+            Self::Json(filter) => filter.on_record(id, values, ctx),
+        }
+    }
+
+    fn on_enter(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        match self {
+            Self::Text(filter) => {
+                tracing_subscriber::layer::Filter::<S>::on_enter(filter, id, ctx);
+            },
+            Self::Json(filter) => filter.on_enter(id, ctx),
+        }
+    }
+
+    fn on_exit(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        match self {
+            Self::Text(filter) => {
+                tracing_subscriber::layer::Filter::<S>::on_exit(filter, id, ctx);
+            },
+            Self::Json(filter) => filter.on_exit(id, ctx),
+        }
+    }
+
+    fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        match self {
+            Self::Text(filter) => {
+                tracing_subscriber::layer::Filter::<S>::on_close(filter, id, ctx);
+            },
+            Self::Json(filter) => filter.on_close(id, ctx),
         }
     }
 }
@@ -222,9 +450,14 @@ pub fn subscriber<W>(
 where
     W: for<'writer> tracing_subscriber::fmt::MakeWriter<'writer> + Send + Sync + 'static,
 {
-    let layer = match format {
-        LogFormat::Text => tracing_subscriber::fmt::layer().with_writer(writer).boxed(),
-        LogFormat::Json => JsonLayer { writer }.boxed(),
+    let (layer, filter) = match format {
+        LogFormat::Text => (
+            tracing_subscriber::fmt::layer().with_writer(writer).boxed(),
+            WorkerFilter::Text(filter),
+        ),
+        LogFormat::Json => {
+            (JsonLayer { writer }.boxed(), WorkerFilter::Json(JsonEventFilter(filter)))
+        },
     };
     tracing_subscriber::registry().with(layer.with_filter(filter))
 }
@@ -267,28 +500,26 @@ mod tests {
             crate::logging::parse_log_format_env(Ok("json".to_owned())),
             Ok(crate::logging::LogFormat::Json)
         );
-        assert_eq!(
-            crate::logging::parse_log_format_env(Ok(String::new())).unwrap_err().to_string(),
-            "LOG_FORMAT: empty"
-        );
-        assert_eq!(
-            crate::logging::parse_log_format_env(Ok("yaml".to_owned())).unwrap_err().to_string(),
-            "LOG_FORMAT=yaml: text or json"
-        );
-        assert_eq!(
-            crate::logging::parse_log_format_env(Err(std::env::VarError::NotUnicode(
-                "\u{FFFD}".into()
-            )))
-            .unwrap_err()
-            .to_string(),
-            "LOG_FORMAT: not UTF-8"
-        );
+        let empty = crate::logging::parse_log_format_env(Ok(String::new())).unwrap_err();
+        assert_eq!(empty, crate::logging::LogFormatError::Empty);
+        assert_eq!(empty.to_string(), "LOG_FORMAT: empty");
+
+        let invalid = crate::logging::parse_log_format_env(Ok("yaml".to_owned())).unwrap_err();
+        assert_eq!(invalid, crate::logging::LogFormatError::Invalid("yaml".to_owned()));
+        assert_eq!(invalid.to_string(), "LOG_FORMAT=yaml: text or json");
+
+        let not_utf8 = crate::logging::parse_log_format_env(Err(std::env::VarError::NotUnicode(
+            "\u{FFFD}".into(),
+        )))
+        .unwrap_err();
+        assert_eq!(not_utf8, crate::logging::LogFormatError::NotUtf8);
+        assert_eq!(not_utf8.to_string(), "LOG_FORMAT: not UTF-8");
     }
 
     #[test]
     fn worker_json_logs_carry_level_target_message_and_job_span_fields() {
         let lines = Lines::default();
-        let filter = tracing_subscriber::EnvFilter::new("info");
+        let filter = tracing_subscriber::EnvFilter::new("warn");
         let subscriber =
             crate::logging::subscriber(crate::logging::LogFormat::Json, filter, lines.clone());
 
@@ -301,6 +532,7 @@ mod tests {
                 project = "garimpo",
             );
             span.in_scope(|| {
+                tracing::info!(target: "garimpo_worker::job", "filtered info");
                 tracing::error!(target: "garimpo_worker::job", "lease renewal failed");
             });
         });

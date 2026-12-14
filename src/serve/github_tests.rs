@@ -3573,75 +3573,84 @@ async fn push_and_pull_request_for_same_head_sha_deduplicate_and_manual_rerun_cr
     assert_eq!(harness.count_runs(&mut control, project_id).await, runs_before_concurrent + 5);
 }
 
-#[tokio::test]
-async fn webhook_and_outbox_spans_carry_run_id_job_id_and_project() {
+#[test]
+fn webhook_and_outbox_spans_carry_run_id_job_id_and_project() {
     use opentelemetry::trace::TracerProvider as _;
     use tracing_subscriber::layer::SubscriberExt as _;
-    use tracing_subscriber::util::SubscriberInitExt as _;
 
     let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
         .with_simple_exporter(exporter.clone())
         .build();
     let layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("test"));
-    tracing_subscriber::registry().with(layer).try_init().unwrap();
+    let subscriber = tracing_subscriber::registry().with(layer);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
-    let harness = WalkingHarness::start(false).await;
-    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = crate::proto::control_service_client::ControlServiceClient::new(channel);
-    assert!(harness.register_garimpo_project(&mut control).await > 0);
+    tracing::subscriber::with_default(subscriber, || {
+        runtime.block_on(async {
+            let harness = WalkingHarness::start(false).await;
+            let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+                .unwrap()
+                .connect()
+                .await
+                .unwrap();
+            let mut control =
+                crate::proto::control_service_client::ControlServiceClient::new(channel);
+            assert!(harness.register_garimpo_project(&mut control).await > 0);
 
-    let push_body = push_payload(REPO_ID, "lorenzolfm", "main", &"a".repeat(40));
-    let (status, body) = send_http(
-        harness.webhook_addr,
-        http::Method::POST,
-        "/webhooks/github",
-        &[
-            ("x-github-delivery", "del-span-fields-1"),
-            ("x-github-event", "push"),
-            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &push_body)),
-        ],
-        push_body,
-    )
-    .await;
-    assert_eq!(status, http::StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&body));
-    let accepted: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let run_id = accepted["run_id"].as_i64().unwrap();
-    let job_id = accepted["job_id"].as_i64().unwrap();
+            let push_body = push_payload(REPO_ID, "lorenzolfm", "main", &"a".repeat(40));
+            let (status, body) = send_http(
+                harness.webhook_addr,
+                http::Method::POST,
+                "/webhooks/github",
+                &[
+                    ("x-github-delivery", "del-span-fields-1"),
+                    ("x-github-event", "push"),
+                    ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &push_body)),
+                ],
+                push_body,
+            )
+            .await;
+            assert_eq!(status, http::StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&body));
+            let accepted: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let run_id = accepted["run_id"].as_i64().unwrap();
+            let job_id = accepted["job_id"].as_i64().unwrap();
 
-    drop(
-        wait_for_check_event(
-            &harness.mock_state,
-            "POST",
-            "queued",
-            "/repos/lorenzolfm/garimpo/check-runs",
-        )
-        .await,
-    );
+            drop(
+                wait_for_check_event(
+                    &harness.mock_state,
+                    "POST",
+                    "queued",
+                    "/repos/lorenzolfm/garimpo/check-runs",
+                )
+                .await,
+            );
 
-    let deadline = tokio::time::Instant::now() + WAIT_MAX;
-    let spans = loop {
-        let finished = exporter.get_finished_spans().unwrap();
-        let has_webhook = finished.iter().any(|span| span.name == "github_webhook");
-        let has_outbox = finished.iter().any(|span| span.name == "outbox message");
-        if has_webhook && has_outbox {
-            break finished;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for spans");
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    };
+            let deadline = tokio::time::Instant::now() + WAIT_MAX;
+            let spans = loop {
+                let finished = exporter.get_finished_spans().unwrap();
+                let has_webhook = finished.iter().any(|span| span.name == "github_webhook");
+                let has_outbox = finished.iter().any(|span| span.name == "outbox message");
+                if has_webhook && has_outbox {
+                    break finished;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "timed out waiting for spans");
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            };
 
-    let attr = |span: &opentelemetry_sdk::trace::SpanData, key: &str| {
-        span.attributes.iter().find(|kv| kv.key.as_str() == key).map(|kv| kv.value.clone())
-    };
-    for name in ["github_webhook", "outbox message"] {
-        let span = spans.iter().find(|span| span.name == name).unwrap();
-        assert_eq!(attr(span, "run_id"), Some(opentelemetry::Value::I64(run_id)), "{name}");
-        assert_eq!(attr(span, "job_id"), Some(opentelemetry::Value::I64(job_id)), "{name}");
-        assert_eq!(attr(span, "project"), Some(opentelemetry::Value::from("garimpo")), "{name}");
-    }
+            let attr = |span: &opentelemetry_sdk::trace::SpanData, key: &str| {
+                span.attributes.iter().find(|kv| kv.key.as_str() == key).map(|kv| kv.value.clone())
+            };
+            for name in ["github_webhook", "outbox message"] {
+                let span = spans.iter().find(|span| span.name == name).unwrap();
+                assert_eq!(attr(span, "run_id"), Some(opentelemetry::Value::I64(run_id)), "{name}");
+                assert_eq!(attr(span, "job_id"), Some(opentelemetry::Value::I64(job_id)), "{name}");
+                assert_eq!(
+                    attr(span, "project"),
+                    Some(opentelemetry::Value::from("garimpo")),
+                    "{name}"
+                );
+            }
+        });
+    });
 }

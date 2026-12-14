@@ -189,13 +189,17 @@ fn subscriber<W>(
 where
     W: for<'writer> tracing_subscriber::fmt::MakeWriter<'writer> + Send + Sync + 'static,
 {
-    let stdout = match log_format {
-        crate::settings::LogFormat::Text => {
-            tracing_subscriber::fmt::layer().with_ansi(false).with_writer(writer).boxed()
-        },
-        crate::settings::LogFormat::Json => crate::json::layer(writer).boxed(),
-    }
-    .with_filter(stdout.into_inner());
+    let (stdout, filter) = match log_format {
+        crate::settings::LogFormat::Text => (
+            tracing_subscriber::fmt::layer().with_ansi(false).with_writer(writer).boxed(),
+            crate::json::StdoutFilter::Text(stdout.into_inner()),
+        ),
+        crate::settings::LogFormat::Json => (
+            crate::json::layer(writer).boxed(),
+            crate::json::StdoutFilter::Json(crate::json::JsonEventFilter::new(stdout.into_inner())),
+        ),
+    };
+    let stdout = stdout.with_filter(filter);
     let spans = tracing_opentelemetry::layer()
         .with_tracer(traces.tracer(service_name))
         .with_filter(exported().with_target(PANIC, tracing_subscriber::filter::LevelFilter::OFF));
@@ -1059,5 +1063,113 @@ mod tests {
         assert_eq!(nested["run_id"], 7);
         assert_eq!(nested["job_id"], 11);
         assert!(nested["trace_id"].as_str().is_some_and(|id| id.len() == 32), "{nested}");
+    }
+
+    #[test]
+    fn json_stdout_preserves_trace_id_through_debug_spans_and_explicit_parents() {
+        let lines = Lines::default();
+        let exported = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_simple_exporter(exported.clone())
+            .build();
+        let subscriber = crate::subscriber(
+            "debug".parse().unwrap(),
+            crate::settings::LogFormat::Json,
+            lines.clone(),
+            &traces,
+            "garimpo".to_owned(),
+            None,
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            let outer = tracing::info_span!(
+                "run",
+                run_id = 17_i64,
+                project = "garimpo",
+                "trace_id" = "spoofed",
+            );
+            outer.in_scope(|| {
+                let inner = tracing::debug_span!("detail", job_id = 33_i64);
+                inner.in_scope(|| {
+                    tracing::debug!(target: "garimpo::job", "inside debug span");
+                });
+            });
+            tracing::info!(target: "garimpo::job", parent: &outer, "explicit parent");
+        });
+
+        let spans = exported.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), 1);
+        let expected_trace_id = spans[0].span_context.trace_id().to_string();
+
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let raw_lines: Vec<_> = text.lines().collect();
+        assert_eq!(raw_lines.len(), 2, "{text}");
+
+        let nested: serde_json::Value = serde_json::from_str(raw_lines[0]).unwrap();
+        assert_eq!(nested["message"], "inside debug span");
+        assert_eq!(nested["run_id"], 17);
+        assert_eq!(nested["job_id"], 33);
+        assert_eq!(nested["project"], "garimpo");
+        assert_eq!(nested["trace_id"], expected_trace_id);
+
+        let explicit: serde_json::Value = serde_json::from_str(raw_lines[1]).unwrap();
+        assert_eq!(explicit["message"], "explicit parent");
+        assert_eq!(explicit["run_id"], 17);
+        assert_eq!(explicit["project"], "garimpo");
+        assert_eq!(explicit["trace_id"], expected_trace_id);
+    }
+
+    #[test]
+    fn json_stdout_retains_info_span_fields_when_filter_is_warn_and_respects_off() {
+        let lines = Lines::default();
+        let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        let subscriber = crate::subscriber(
+            "warn".parse().unwrap(),
+            crate::settings::LogFormat::Json,
+            lines.clone(),
+            &traces,
+            "garimpo".to_owned(),
+            None,
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!(
+                "lease_job",
+                run_id = 55_i64,
+                job_id = 88_i64,
+                project = "garimpo",
+            );
+            span.in_scope(|| {
+                tracing::info!(target: "garimpo::job", "filtered info");
+                tracing::error!(target: "garimpo::job", "kept error");
+            });
+        });
+
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let raw_lines: Vec<_> = text.lines().collect();
+        assert_eq!(raw_lines.len(), 1, "{text}");
+        let parsed: serde_json::Value = serde_json::from_str(raw_lines[0]).unwrap();
+        assert_eq!(parsed["level"], "ERROR");
+        assert_eq!(parsed["message"], "kept error");
+        assert_eq!(parsed["run_id"], 55);
+        assert_eq!(parsed["job_id"], 88);
+        assert_eq!(parsed["project"], "garimpo");
+
+        let off_lines = Lines::default();
+        let off_subscriber = crate::subscriber(
+            "off".parse().unwrap(),
+            crate::settings::LogFormat::Json,
+            off_lines.clone(),
+            &traces,
+            "garimpo".to_owned(),
+            None,
+        );
+        let unheard = with_hook(std::backtrace::Backtrace::disabled, || {
+            tracing::subscriber::with_default(off_subscriber, || {
+                assert!(std::panic::catch_unwind(|| panic!("json off")).is_err());
+            });
+        });
+        assert_eq!(unheard, ["json off"]);
+        assert!(off_lines.0.lock().unwrap().is_empty());
     }
 }

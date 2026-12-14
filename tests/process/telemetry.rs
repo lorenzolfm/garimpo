@@ -1297,7 +1297,7 @@ async fn json_log_format_writes_structured_lines_and_ci_spans_carry_run_job_proj
     let spans = collector.spans();
     let run_id_text = run_id.to_string();
     let job_id_text = job_id.to_string();
-    for name in ["trigger_run", "lease_job", "complete_job"] {
+    for name in ["trigger_run", "lease_job", "renew_lease", "complete_job"] {
         let span = span_named(&spans, name);
         assert_eq!(attribute(&span.attributes, "run_id").as_deref(), Some(run_id_text.as_str()));
         assert_eq!(attribute(&span.attributes, "job_id").as_deref(), Some(job_id_text.as_str()));

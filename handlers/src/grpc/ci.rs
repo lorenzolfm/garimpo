@@ -1097,8 +1097,6 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             "stream_logs",
             worker_id = *worker.id,
             job_id = tracing::field::Empty,
-            run_id = tracing::field::Empty,
-            project = tracing::field::Empty,
         );
         async move {
             let mut stream = request.into_inner();
@@ -1954,8 +1952,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     ) -> Result<tonic::Response<Self::WatchRunStream>, tonic::Status> {
         let run_id = database::types::RunId::try_from(request.into_inner().run_id)
             .map_err(|_| tonic::Status::invalid_argument("run_id must be positive"))?;
-        let span =
-            tracing::info_span!("watch_run", run_id = *run_id, project = tracing::field::Empty,);
+        let span = tracing::info_span!("watch_run", run_id = *run_id);
         let task_span = span.clone();
         async move {
             let opened = self
@@ -2036,12 +2033,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         let request = request.into_inner();
         let job_id = database::types::JobId::try_from(request.job_id)
             .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
-        let span = tracing::info_span!(
-            "stream_job_logs",
-            job_id = *job_id,
-            run_id = tracing::field::Empty,
-            project = tracing::field::Empty,
-        );
+        let span = tracing::info_span!("stream_job_logs", job_id = *job_id);
         let task_span = span.clone();
         async move {
             let mut cursor = request
