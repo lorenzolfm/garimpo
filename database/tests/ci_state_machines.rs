@@ -17,7 +17,7 @@ fn start_time() -> time::OffsetDateTime {
 }
 
 struct Setup {
-    _test_database: database::testing::TestDatabase,
+    test_database: database::testing::TestDatabase,
     database: database::Pool,
     _close: database_runtime::Closer,
     clock: std::sync::Arc<std::sync::Mutex<time::OffsetDateTime>>,
@@ -36,7 +36,7 @@ impl Setup {
             }),
             database::Budgeting::WhenScoped,
         );
-        Self { _test_database: test_database, database: db.pool(), _close: close, clock }
+        Self { test_database, database: db.pool(), _close: close, clock }
     }
 
     fn advance(&self, duration: std::time::Duration) {
@@ -84,6 +84,7 @@ async fn pair_named_worker(
             connection,
             &pairing_digest,
             &token_labels,
+            None,
             ttl,
         )
         .await
@@ -175,6 +176,7 @@ async fn pairing_token_is_single_use_and_worker_lifecycle_transitions_cleanly() 
                 connection,
                 &token_digest,
                 &token_labels,
+                None,
                 ttl,
             )
             .await
@@ -907,6 +909,7 @@ async fn concurrent_pairing_with_same_worker_name_yields_name_taken_not_error() 
                     connection,
                     digest,
                     &empty_labels,
+                    None,
                     ttl,
                 )
                 .await
@@ -1042,4 +1045,320 @@ async fn rerun_job_refuses_dead_dependency_and_succeeds_after_dependency_is_requ
         .await
         .unwrap();
     assert!(matches!(rerun_build, database::queries::ci_runs::RerunJobOutcome::Requeued { .. }));
+}
+
+fn declared_project(
+    slug: &str,
+    owner: &str,
+    repo: &str,
+    github_repo_id: i64,
+) -> Result<database::queries::ci_projects::DeclaredProject, Box<dyn std::error::Error>> {
+    let authors = database::types::ci::TrustedAuthors::parse(vec!["lorenzolfm".to_owned()])?;
+    Ok(database::queries::ci_projects::DeclaredProject {
+        slug: database::types::ci::CiSlug::parse(slug)?,
+        github_owner: database::types::ci::GithubLogin::parse(owner)?,
+        github_repo: database::types::ci::GithubRepoName::parse(repo)?,
+        github_repo_id: database::types::PositiveBigint::try_from(github_repo_id)?,
+        installation: database::queries::ci_projects::DeclaredInstallation::Explicit(
+            database::types::PositiveBigint::try_from(99)?,
+        ),
+        default_branch: database::types::NonEmptyText::try_from("main".to_owned())?,
+        visibility: database::types::ci::ProjectVisibility::Private,
+        trust_policy: database::types::ci::TrustPolicy::trusted_only(authors),
+        default_labels: database::types::ci::Labels::empty(),
+        config_override_toml: None,
+        enabled: true,
+    })
+}
+
+#[tokio::test]
+async fn reconcile_git_projects_refuses_to_rebind_existing_slug_to_different_github_repo_id() {
+    let setup = Setup::new().await;
+    let initial = database::queries::ci_projects::DeclaredProjects::try_new(vec![
+        declared_project("ci", "lorenzolfm", "ci", 1001).unwrap(),
+    ])
+    .unwrap();
+    let database::queries::ci_projects::ReconcileGitProjectsOutcome::Reconciled {
+        upserted,
+        disabled,
+    } = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::reconcile_git_projects(connection, &initial).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reconciled");
+    };
+    assert_eq!(upserted.len(), 1);
+    assert_eq!(disabled.len(), 0);
+    let original_id = upserted[0].id;
+
+    let hijack = database::queries::ci_projects::DeclaredProjects::try_new(vec![
+        declared_project("ci", "lorenzolfm", "other", 9999).unwrap(),
+    ])
+    .unwrap();
+    let conflict = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::reconcile_git_projects(connection, &hijack).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        conflict,
+        database::queries::ci_projects::ReconcileGitProjectsOutcome::Conflict {
+            slug: database::types::ci::CiSlug::parse("ci").unwrap(),
+        }
+    );
+
+    let unchanged = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_projects::get_project(connection, original_id).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(*unchanged.github_repo_id, 1001);
+    assert_eq!(unchanged.github_repo.as_str(), "ci");
+
+    let renamed = database::queries::ci_projects::DeclaredProjects::try_new(vec![
+        declared_project("garimpo", "lorenzolfm", "garimpo", 1001).unwrap(),
+    ])
+    .unwrap();
+    let database::queries::ci_projects::ReconcileGitProjectsOutcome::Reconciled {
+        upserted: renamed_rows,
+        ..
+    } = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::reconcile_git_projects(connection, &renamed).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reconciled for same github_repo_id rename");
+    };
+    assert_eq!(renamed_rows.len(), 1);
+    assert_eq!(renamed_rows[0].id, original_id);
+    assert_eq!(renamed_rows[0].slug.as_str(), "garimpo");
+}
+
+#[tokio::test]
+async fn concurrent_reconcile_git_projects_succeeds_without_unique_violation() {
+    let setup = Setup::new().await;
+    let declared = std::sync::Arc::new(
+        database::queries::ci_projects::DeclaredProjects::try_new(vec![
+            declared_project("ci", "lorenzolfm", "ci", 2001).unwrap(),
+        ])
+        .unwrap(),
+    );
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let spawn_reconcile = || {
+        let pool = setup.database.clone();
+        let declared = std::sync::Arc::clone(&declared);
+        let barrier = std::sync::Arc::clone(&barrier);
+        tokio::spawn(async move {
+            barrier.wait().await;
+            pool.write(async move |connection| {
+                database::queries::ci_projects::reconcile_git_projects(connection, &declared).await
+            })
+            .await
+            .unwrap()
+        })
+    };
+
+    let (first, second) = tokio::join!(spawn_reconcile(), spawn_reconcile());
+    for outcome in [first.unwrap(), second.unwrap()] {
+        assert!(
+            matches!(
+                outcome,
+                database::queries::ci_projects::ReconcileGitProjectsOutcome::Reconciled { .. }
+            ),
+            "{outcome:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pairing_token_machine_name_is_immutable_and_enforced_by_store_trigger() {
+    let setup = Setup::new().await;
+    let digest = database::types::ci::CiTokenDigest::from_token_bytes(b"bound-store-trigger");
+    let labels = database::types::ci::Labels::empty();
+    let machine = database::types::ci::WorkerName::parse("homelab-2").unwrap();
+    let ttl =
+        database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_secs(60))
+            .unwrap();
+    let created = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_workers::create_pairing_token(
+                connection,
+                &digest,
+                &labels,
+                Some(&machine),
+                ttl,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    let drive = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    let mutate_err = client
+        .execute(
+            "UPDATE pairing_tokens SET machine_name = 'other-host' WHERE id = $1",
+            &[&*created.id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        mutate_err.as_db_error().and_then(tokio_postgres::error::DbError::constraint),
+        Some("pairing_tokens_immutable"),
+        "{mutate_err}"
+    );
+
+    client
+        .execute(
+            "UPDATE pairing_tokens SET consumed_at = created_at WHERE id = $1",
+            &[&*created.id],
+        )
+        .await
+        .unwrap();
+
+    let mismatch_err = client
+        .execute(
+            "INSERT INTO workers (
+               name, paired_from_token_id, token_sha256, status, os, arch,
+               cpu_cores, memory_mib, disk_free_mib,
+               cap_nix, cap_nix_eval_jobs, cap_podman, cap_docker, cap_attic,
+               labels, max_concurrency, paused, accepting_work,
+               created_at, last_heartbeat_at
+             ) VALUES (
+               'wrong-host', $1, decode(repeat('07', 32), 'hex'), 'online', 'linux', 'x86_64',
+               4, 8192, 1000,
+               true, false, false, false, false,
+               '{}', 1, false, true,
+               now(), now()
+             )",
+            &[&*created.id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        mismatch_err.as_db_error().and_then(tokio_postgres::error::DbError::constraint),
+        Some("workers_match_pairing_token_machine"),
+        "{mismatch_err}"
+    );
+    drop(client);
+    drive.await.unwrap();
+}
+
+#[tokio::test]
+async fn update_project_installation_id_uses_cas_and_create_run_rejects_uninstalled() {
+    let setup = Setup::new().await;
+    let mut entry = declared_project("cas-repo", "lorenzolfm", "cas-repo", 3001).unwrap();
+    entry.installation = database::queries::ci_projects::DeclaredInstallation::NotInstalled;
+    let declared = database::queries::ci_projects::DeclaredProjects::try_new(vec![entry]).unwrap();
+    let database::queries::ci_projects::ReconcileGitProjectsOutcome::Reconciled {
+        upserted, ..
+    } = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::reconcile_git_projects(connection, &declared).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reconciled");
+    };
+    let project_id = upserted[0].id;
+    assert_eq!(upserted[0].installation_id, None);
+
+    let run_input = database::queries::ci_runs::CreateRunInput {
+        project_id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+        head_sha: database::types::ci::GitCommit::parse("a".repeat(40)).unwrap(),
+        actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+        jobs: vec![database::queries::ci_runs::NewJobSpec {
+            name: database::types::ci::JobName::parse("flake-check").unwrap(),
+            kind: database::types::ci::JobKind::Step,
+            depends_on: database::types::ci::JobDependencies::empty(),
+            required_arch: database::types::ci::WorkerArch::X86_64,
+            required_labels: database::types::ci::Labels::empty(),
+            spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
+            max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+        }],
+    };
+    let rejected = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(rejected, database::queries::ci_runs::CreateRunOutcome::AppNotInstalled);
+
+    let id_one = database::types::PositiveBigint::try_from(101).unwrap();
+    let id_two = database::types::PositiveBigint::try_from(202).unwrap();
+    let first = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::update_project_installation_id(
+                connection,
+                project_id,
+                None,
+                Some(id_one),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(first, database::queries::ci_projects::UpdateInstallationIdOutcome::Updated);
+
+    let stale_set = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::update_project_installation_id(
+                connection,
+                project_id,
+                None,
+                Some(id_two),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(stale_set, database::queries::ci_projects::UpdateInstallationIdOutcome::Unchanged);
+
+    let stale_clear = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::update_project_installation_id(
+                connection,
+                project_id,
+                Some(id_two),
+                None,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(stale_clear, database::queries::ci_projects::UpdateInstallationIdOutcome::Unchanged);
+
+    let current = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_projects::get_project(connection, project_id).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(current.installation_id, Some(id_one));
 }

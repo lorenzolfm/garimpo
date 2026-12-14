@@ -105,6 +105,15 @@ pub enum End {
 pub struct Uploaded {
     pub end: End,
     pub dropped_bytes: u64,
+    pub duration: Option<std::time::Duration>,
+}
+
+pub type Receiver = tokio::sync::mpsc::Receiver<(Stream, Vec<u8>)>;
+
+#[must_use]
+pub fn channel() -> (Sender, Receiver) {
+    let (sender, receiver) = tokio::sync::mpsc::channel(QUEUE_PIECES);
+    (Sender(sender), receiver)
 }
 
 pub fn start(
@@ -112,9 +121,9 @@ pub fn start(
     job_id: i64,
     lease_id: i64,
 ) -> (Sender, tokio::task::JoinHandle<Uploaded>) {
-    let (sender, receiver) = tokio::sync::mpsc::channel(QUEUE_PIECES);
+    let (sender, receiver) = channel();
     let task = tokio::spawn(pump(client, job_id, lease_id, receiver));
-    (Sender(sender), task)
+    (sender, task)
 }
 
 struct Upload {
@@ -124,6 +133,7 @@ struct Upload {
     end: End,
     dropped_bytes: u64,
     unreported_drop: u64,
+    duration: Option<std::time::Duration>,
 }
 
 impl Upload {
@@ -156,7 +166,12 @@ impl Upload {
             .collect();
         let mut request = tonic::Request::new(tokio_stream::iter(requests));
         request.set_timeout(UPLOAD_TIMEOUT);
-        match self.client.stream_logs(request).await {
+        let started = tokio::time::Instant::now();
+        let response = self.client.stream_logs(request).await;
+        let elapsed = started.elapsed();
+        self.duration =
+            Some(self.duration.unwrap_or(std::time::Duration::ZERO).saturating_add(elapsed));
+        match response {
             Ok(response) => {
                 self.unreported_drop = 0;
                 if response.into_inner().truncated {
@@ -182,7 +197,7 @@ async fn pump(
     client: crate::agent::Client,
     job_id: i64,
     lease_id: i64,
-    mut receiver: tokio::sync::mpsc::Receiver<(Stream, Vec<u8>)>,
+    mut receiver: Receiver,
 ) -> Uploaded {
     let mut upload = Upload {
         client,
@@ -191,6 +206,7 @@ async fn pump(
         end: End::Uploaded,
         dropped_bytes: 0,
         unreported_drop: 0,
+        duration: None,
     };
     let mut pending = Pending::default();
     let mut tick = tokio::time::interval(FLUSH_EVERY);
@@ -210,7 +226,7 @@ async fn pump(
             _ = tick.tick() => upload.flush(&mut pending).await,
         }
     }
-    Uploaded { end: upload.end, dropped_bytes: upload.dropped_bytes }
+    Uploaded { end: upload.end, dropped_bytes: upload.dropped_bytes, duration: upload.duration }
 }
 
 #[cfg(test)]

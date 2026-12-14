@@ -26,9 +26,14 @@ export const load: PageServerLoad = async () => {
         id: project.id.toString(),
         slug: project.slug,
         repository: `${project.githubOwner}/${project.githubRepo}`,
+        githubRepoId: project.githubRepoId.toString(),
         visibility: project.visibility === ProjectVisibility.PRIVATE ? "private" : "public",
         labels: project.defaultLabels,
+        trustedAuthors: project.trustPolicy?.trustedAuthors ?? [],
+        allowForks: project.trustPolicy?.allowForks ?? false,
         enabled: project.enabled,
+        managedInGit: project.managedInGit,
+        appInstalled: project.installationId !== undefined,
       })),
       problem: null,
     };
@@ -85,6 +90,13 @@ export const actions: Actions = {
     const project = projects.find((candidate) => candidate.id === projectId);
     if (project === undefined) {
       return runFail(404, null, "No such project.");
+    }
+    if (project.installationId === undefined) {
+      return runFail(
+        400,
+        projectId,
+        `GitHub App is not installed on ${project.githubOwner}/${project.githubRepo}.`,
+      );
     }
     let headSha: string;
     if (pasted.length > 0) {

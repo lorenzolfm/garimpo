@@ -122,7 +122,10 @@
               src = testSrc;
               cargoArtifacts = deps;
               doInstallCargoArtifacts = true;
-              nativeCheckInputs = common.nativeCheckInputs ++ [ sandboxTestPostgres ];
+              nativeCheckInputs = common.nativeCheckInputs ++ [
+                sandboxTestPostgres
+                pkgs.git
+              ];
 
               __darwinAllowLocalNetworking = true;
 
@@ -151,7 +154,7 @@
 
               meta = {
                 description = "Self-hosted Rust + Nix CI, fuzzing, and binary cache platform";
-                homepage = "https://github.com/lorenzolfm/ci";
+                homepage = "https://github.com/lorenzolfm/garimpo";
                 mainProgram = "garimpo";
                 platforms = systems;
               };
@@ -169,7 +172,7 @@
 
               meta = {
                 description = "Standalone black-box worker agent for the garimpo compute platform";
-                homepage = "https://github.com/lorenzolfm/ci";
+                homepage = "https://github.com/lorenzolfm/garimpo";
                 mainProgram = "garimpo-worker";
                 platforms = systems;
               };
@@ -208,6 +211,7 @@
           uncheckedImage = pkgs.dockerTools.buildLayeredImage {
             name = common.pname;
             tag = "local";
+            contents = [ pkgs.cacert ];
             config = {
               Entrypoint = [ binary ];
               Env = [
@@ -218,6 +222,7 @@
                 "ADMIN_HASHER_SLOTS=2"
                 "ADMIN_ERROR_FLOOR_MILLIS=1000"
                 "TRUSTED_PROXIES=none"
+                "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
               ];
               User = "65532:65532";
               Labels = {
@@ -266,6 +271,7 @@
             "runner"
             "scheduler"
             "seal"
+            "sentinel"
             "stop"
             "totp"
             "webauthn"
@@ -871,7 +877,7 @@
             '';
             meta = {
               description = "Web control plane for garimpo";
-              homepage = "https://github.com/lorenzolfm/ci";
+              homepage = "https://github.com/lorenzolfm/garimpo";
               platforms = systems;
             };
           };

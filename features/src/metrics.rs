@@ -1,0 +1,1110 @@
+pub const JOBS: &str = "garimpo.jobs";
+pub const WORKERS: &str = "garimpo.workers";
+pub const JOBS_COMPLETED: &str = "garimpo.jobs.completed";
+pub const JOB_QUEUE_WAIT: &str = "garimpo.job.queue.wait";
+pub const JOB_RUN_DURATION: &str = "garimpo.job.run.duration";
+pub const GITHUB_WEBHOOKS: &str = "garimpo.github.webhooks";
+pub const GITHUB_CHECK_RUN_FAILURES: &str = "garimpo.github.check_run.failures";
+pub const WORKER_NIX_BUILDS: &str = "garimpo.worker.nix.builds";
+pub const WORKER_EVAL_CACHE: &str = "garimpo.worker.eval.cache";
+pub const WORKER_PHASE_DURATION: &str = "garimpo.worker.phase.duration";
+pub const WORKER_LOG_BYTES_LOST: &str = "garimpo.worker.log.bytes_lost";
+
+pub const ATTR_PROJECT_SLUG: &str = "project.slug";
+pub const ATTR_CHECK_NAME: &str = "check.name";
+pub const ATTR_WORKER_NAME: &str = "worker.name";
+pub const ATTR_JOB_STATE: &str = "job.state";
+pub const ATTR_WORKER_STATUS: &str = "worker.status";
+pub const ATTR_WEBHOOK_RESULT: &str = "webhook.result";
+pub const ATTR_CHECK_RUN_STAGE: &str = "check_run.stage";
+pub const ATTR_NIX_BUILD_RESULT: &str = "nix.build.result";
+pub const ATTR_EVAL_CACHE_STATUS: &str = "eval.cache.status";
+pub const ATTR_WORKER_PHASE: &str = "worker.phase";
+
+pub const QUEUE_WAIT_BUCKETS: [f64; 13] =
+    [0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0];
+
+pub const JOB_RUN_DURATION_BUCKETS: [f64; 13] =
+    [1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0, 1800.0, 3600.0, 7200.0, 14400.0];
+
+pub const WORKER_PHASE_DURATION_BUCKETS: [f64; 16] = [
+    0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
+    14400.0,
+];
+
+pub const WORKER_NIX_BUILDS_MAX: u32 = 65_536;
+pub const WORKER_EVAL_DERIVATIONS_MAX: u32 = 65_536;
+pub const WORKER_PHASE_DURATION_MAX: std::time::Duration = std::time::Duration::from_hours(48);
+pub const WORKER_LOG_BYTES_LOST_MAX: u64 = 16 * 1024 * 1024 * 1024;
+
+pub const SHOWN_JOBS_MAX: usize = 2048;
+
+const fn buckets_are_strictly_increasing_positive(buckets: &[f64]) -> bool {
+    if buckets.is_empty() {
+        return false;
+    }
+    let mut index = 0;
+    while index < buckets.len() {
+        let value = buckets[index];
+        if !value.is_finite() || value <= 0.0 {
+            return false;
+        }
+        if index > 0 && value <= buckets[index - 1] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const _: () = assert!(buckets_are_strictly_increasing_positive(&QUEUE_WAIT_BUCKETS));
+const _: () = assert!(buckets_are_strictly_increasing_positive(&JOB_RUN_DURATION_BUCKETS));
+const _: () = assert!(buckets_are_strictly_increasing_positive(&WORKER_PHASE_DURATION_BUCKETS));
+const _: () = assert!(WORKER_NIX_BUILDS_MAX > 0);
+const _: () = assert!(WORKER_EVAL_DERIVATIONS_MAX > 0);
+const _: () = assert!(WORKER_PHASE_DURATION_MAX.as_secs() > 0);
+const _: () = assert!(WORKER_LOG_BYTES_LOST_MAX > 0);
+#[expect(
+    clippy::as_conversions,
+    reason = "widening u16 in const assert against usize where From is not const"
+)]
+const _: () =
+    assert!(SHOWN_JOBS_MAX >= database::queries::metrics::COUNTED_JOB_GROUPS_MAX.get() as usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebhookResult {
+    Accepted,
+    Duplicate,
+    Ignored,
+    Rejected,
+    InvalidSignature,
+    BadRequest,
+    Error,
+}
+
+impl WebhookResult {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Duplicate => "duplicate",
+            Self::Ignored => "ignored",
+            Self::Rejected => "rejected",
+            Self::InvalidSignature => "invalid_signature",
+            Self::BadRequest => "bad_request",
+            Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobQueueWait<'a> {
+    pub project_slug: &'a database::types::ci::CiSlug,
+    pub check_name: &'a database::types::ci::JobName,
+    pub worker_name: &'a database::types::ci::WorkerName,
+    pub queued_at: time::OffsetDateTime,
+    pub leased_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckRunTarget<'a> {
+    pub project_slug: &'a database::types::ci::CiSlug,
+    pub check_name: &'a database::types::ci::JobName,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerExecution<'a> {
+    pub worker_name: &'a database::types::WorkerName,
+    pub started_at: Option<time::OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalJob<'a> {
+    pub project_slug: &'a database::types::ProjectSlug,
+    pub check_name: &'a database::types::JobName,
+    pub state: database::types::TerminalJobState,
+    pub execution: Option<WorkerExecution<'a>>,
+    pub finished_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NixBuildResult {
+    Built,
+    Cached,
+}
+
+impl NixBuildResult {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Built => "built",
+            Self::Cached => "cached",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalCacheStatus {
+    Local,
+    Cached,
+    NotBuilt,
+    Unknown,
+}
+
+impl EvalCacheStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Cached => "cached",
+            Self::NotBuilt => "not_built",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerPhase {
+    Checkout,
+    Eval,
+    Build,
+    Upload,
+}
+
+impl WorkerPhase {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Checkout => "checkout",
+            Self::Eval => "eval",
+            Self::Build => "build",
+            Self::Upload => "upload",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerStatsError {
+    NixBuildsOutOfRange { total: u64, max: u32 },
+    EvalCacheCountsOutOfRange { total: u64, max: u32 },
+    PhaseDurationOutOfRange { duration: std::time::Duration, max: std::time::Duration },
+    LogBytesLostOutOfRange { bytes: u64, max: u64 },
+}
+
+impl std::fmt::Display for WorkerStatsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::NixBuildsOutOfRange { total, max } => {
+                write!(formatter, "nix_builds total {total} exceeds maximum {max}")
+            },
+            Self::EvalCacheCountsOutOfRange { total, max } => {
+                write!(formatter, "eval_cache_status total {total} exceeds maximum {max}")
+            },
+            Self::PhaseDurationOutOfRange { duration, max } => {
+                write!(formatter, "phase duration {duration:?} exceeds maximum {max:?}")
+            },
+            Self::LogBytesLostOutOfRange { bytes, max } => {
+                write!(formatter, "log_bytes_lost {bytes} exceeds maximum {max}")
+            },
+        }
+    }
+}
+
+impl std::error::Error for WorkerStatsError {}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NixBuildCounts {
+    built: u32,
+    cached: u32,
+}
+
+impl NixBuildCounts {
+    pub fn try_new(built: u32, cached: u32) -> Result<Self, WorkerStatsError> {
+        let total = u64::from(built) + u64::from(cached);
+        if total > u64::from(WORKER_NIX_BUILDS_MAX) {
+            return Err(WorkerStatsError::NixBuildsOutOfRange {
+                total,
+                max: WORKER_NIX_BUILDS_MAX,
+            });
+        }
+        Ok(Self { built, cached })
+    }
+
+    #[must_use]
+    pub const fn built(self) -> u32 {
+        self.built
+    }
+
+    #[must_use]
+    pub const fn cached(self) -> u32 {
+        self.cached
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EvalCacheStatusCounts {
+    local: u32,
+    cached: u32,
+    not_built: u32,
+    unknown: u32,
+}
+
+impl EvalCacheStatusCounts {
+    pub fn try_new(
+        local: u32,
+        cached: u32,
+        not_built: u32,
+        unknown: u32,
+    ) -> Result<Self, WorkerStatsError> {
+        let total =
+            u64::from(local) + u64::from(cached) + u64::from(not_built) + u64::from(unknown);
+        if total > u64::from(WORKER_EVAL_DERIVATIONS_MAX) {
+            return Err(WorkerStatsError::EvalCacheCountsOutOfRange {
+                total,
+                max: WORKER_EVAL_DERIVATIONS_MAX,
+            });
+        }
+        Ok(Self { local, cached, not_built, unknown })
+    }
+
+    #[must_use]
+    pub const fn local(self) -> u32 {
+        self.local
+    }
+
+    #[must_use]
+    pub const fn cached(self) -> u32 {
+        self.cached
+    }
+
+    #[must_use]
+    pub const fn not_built(self) -> u32 {
+        self.not_built
+    }
+
+    #[must_use]
+    pub const fn unknown(self) -> u32 {
+        self.unknown
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhaseDuration(std::time::Duration);
+
+impl PhaseDuration {
+    pub fn try_new(duration: std::time::Duration) -> Result<Self, WorkerStatsError> {
+        if duration > WORKER_PHASE_DURATION_MAX {
+            return Err(WorkerStatsError::PhaseDurationOutOfRange {
+                duration,
+                max: WORKER_PHASE_DURATION_MAX,
+            });
+        }
+        Ok(Self(duration))
+    }
+
+    #[must_use]
+    pub const fn as_duration(self) -> std::time::Duration {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogBytesLost(u64);
+
+impl LogBytesLost {
+    pub const fn try_new(bytes: u64) -> Result<Self, WorkerStatsError> {
+        if bytes > WORKER_LOG_BYTES_LOST_MAX {
+            return Err(WorkerStatsError::LogBytesLostOutOfRange {
+                bytes,
+                max: WORKER_LOG_BYTES_LOST_MAX,
+            });
+        }
+        Ok(Self(bytes))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkerJobStats {
+    pub nix_builds: Option<NixBuildCounts>,
+    pub eval_cache_status: Option<EvalCacheStatusCounts>,
+    pub checkout_duration: Option<PhaseDuration>,
+    pub eval_duration: Option<PhaseDuration>,
+    pub build_duration: Option<PhaseDuration>,
+    pub upload_duration: Option<PhaseDuration>,
+    pub log_bytes_lost: Option<LogBytesLost>,
+}
+
+impl WorkerJobStats {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.nix_builds.is_none()
+            && self.eval_cache_status.is_none()
+            && self.checkout_duration.is_none()
+            && self.eval_duration.is_none()
+            && self.build_duration.is_none()
+            && self.upload_duration.is_none()
+            && self.log_bytes_lost.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerStatsTarget<'a> {
+    pub worker_name: &'a database::types::WorkerName,
+    pub project_slug: &'a database::types::ProjectSlug,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnedWorkerStatsTarget {
+    pub(crate) worker_name: database::types::WorkerName,
+    pub(crate) project_slug: database::types::ProjectSlug,
+}
+
+impl OwnedWorkerStatsTarget {
+    #[must_use]
+    pub(crate) const fn as_target(&self) -> WorkerStatsTarget<'_> {
+        WorkerStatsTarget { worker_name: &self.worker_name, project_slug: &self.project_slug }
+    }
+}
+
+struct Instruments {
+    jobs_completed: opentelemetry::metrics::Counter<u64>,
+    job_queue_wait: opentelemetry::metrics::Histogram<f64>,
+    job_run_duration: opentelemetry::metrics::Histogram<f64>,
+    github_webhooks: opentelemetry::metrics::Counter<u64>,
+    github_check_run_failures: opentelemetry::metrics::Counter<u64>,
+    worker_nix_builds: opentelemetry::metrics::Counter<u64>,
+    worker_eval_cache: opentelemetry::metrics::Counter<u64>,
+    worker_phase_duration: opentelemetry::metrics::Histogram<f64>,
+    worker_log_bytes_lost: opentelemetry::metrics::Counter<u64>,
+}
+
+fn instruments() -> &'static Instruments {
+    static INSTRUMENTS: std::sync::OnceLock<Instruments> = std::sync::OnceLock::new();
+    INSTRUMENTS.get_or_init(|| {
+        let meter = opentelemetry::global::meter(crate::SERVICE_NAME);
+        let jobs_completed = meter
+            .u64_counter(JOBS_COMPLETED)
+            .with_description(
+                "Jobs that reached a terminal state, by project, check, worker, and final state",
+            )
+            .with_unit("{job}")
+            .build();
+        let job_queue_wait = meter
+            .f64_histogram(JOB_QUEUE_WAIT)
+            .with_description("Time a job spent queued before being leased by a worker")
+            .with_unit("s")
+            .with_boundaries(QUEUE_WAIT_BUCKETS.to_vec())
+            .build();
+        let job_run_duration = meter
+            .f64_histogram(JOB_RUN_DURATION)
+            .with_description("Time a job spent running from start to finish")
+            .with_unit("s")
+            .with_boundaries(JOB_RUN_DURATION_BUCKETS.to_vec())
+            .build();
+        let github_webhooks = meter
+            .u64_counter(GITHUB_WEBHOOKS)
+            .with_description("GitHub webhook deliveries processed, by result and project")
+            .with_unit("{delivery}")
+            .build();
+        let github_check_run_failures = meter
+            .u64_counter(GITHUB_CHECK_RUN_FAILURES)
+            .with_description(
+                "GitHub Check Run report attempts that failed, by project, check, and stage",
+            )
+            .with_unit("{failure}")
+            .build();
+        let worker_nix_builds = meter
+            .u64_counter(WORKER_NIX_BUILDS)
+            .with_description(
+                "Nix builds completed on workers, split by built vs served from cache",
+            )
+            .with_unit("{build}")
+            .build();
+        let worker_eval_cache = meter
+            .u64_counter(WORKER_EVAL_CACHE)
+            .with_description("Nix derivations evaluated on workers, by eval cache status")
+            .with_unit("{derivation}")
+            .build();
+        let worker_phase_duration = meter
+            .f64_histogram(WORKER_PHASE_DURATION)
+            .with_description("Duration of worker execution phases (checkout, eval, build, upload)")
+            .with_unit("s")
+            .with_boundaries(WORKER_PHASE_DURATION_BUCKETS.to_vec())
+            .build();
+        let worker_log_bytes_lost = meter
+            .u64_counter(WORKER_LOG_BYTES_LOST)
+            .with_description("Job log bytes dropped on workers before reaching the server")
+            .with_unit("By")
+            .build();
+        Instruments {
+            jobs_completed,
+            job_queue_wait,
+            job_run_duration,
+            github_webhooks,
+            github_check_run_failures,
+            worker_nix_builds,
+            worker_eval_cache,
+            worker_phase_duration,
+            worker_log_bytes_lost,
+        }
+    })
+}
+
+#[must_use]
+fn duration_seconds(start: time::OffsetDateTime, end: time::OffsetDateTime) -> f64 {
+    let raw = (end - start).as_seconds_f64();
+    assert!(raw.is_finite(), "timestamp delta must be finite");
+    if raw < 0.0 {
+        tracing::warn!(
+            %start,
+            %end,
+            delta_seconds = raw,
+            "clamped negative metric duration to zero"
+        );
+        return 0.0;
+    }
+    raw
+}
+
+#[must_use]
+pub(crate) fn job_name_from_ci(name: &database::types::ci::JobName) -> database::types::JobName {
+    database::types::JobName::try_from(name.as_str().to_owned())
+        .unwrap_or_else(|error| unreachable!("ci::JobName satisfies job_name domain: {error}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnedWorkerExecution {
+    pub(crate) worker_name: database::types::WorkerName,
+    pub(crate) started_at: Option<time::OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TerminalJobEvent {
+    pub(crate) project_slug: database::types::ProjectSlug,
+    pub(crate) check_name: database::types::JobName,
+    pub(crate) state: database::types::TerminalJobState,
+    pub(crate) execution: Option<OwnedWorkerExecution>,
+    pub(crate) finished_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TerminalJobLookup {
+    pub(crate) check_name: database::types::JobName,
+    pub(crate) state: database::types::TerminalJobState,
+    pub(crate) worker: Option<database::queries::ci_runs::TerminatedJobWorker>,
+    pub(crate) finished_at: time::OffsetDateTime,
+}
+
+pub(crate) fn record_terminal_events(events: &[TerminalJobEvent]) {
+    for event in events {
+        let execution = event.execution.as_ref().map(|exec| WorkerExecution {
+            worker_name: &exec.worker_name,
+            started_at: exec.started_at,
+        });
+        record_job_terminal(TerminalJob {
+            project_slug: &event.project_slug,
+            check_name: &event.check_name,
+            state: event.state,
+            execution,
+            finished_at: event.finished_at,
+        });
+    }
+}
+
+fn collect_worker_ids(
+    items: impl Iterator<Item = Option<database::types::WorkerId>>,
+) -> Vec<database::types::WorkerId> {
+    items.flatten().collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+}
+
+fn resolve_execution(
+    worker: Option<database::queries::ci_runs::TerminatedJobWorker>,
+    worker_names: &database::queries::metrics::WorkerNameById,
+) -> Option<OwnedWorkerExecution> {
+    worker.map(|assigned| {
+        let Some(worker_name) = worker_names.get(&assigned.worker_id) else {
+            unreachable!("job worker_id {} references an existing worker row", *assigned.worker_id);
+        };
+        OwnedWorkerExecution { worker_name: worker_name.clone(), started_at: assigned.started_at }
+    })
+}
+
+pub(crate) async fn resolve_project_terminal_events(
+    connection: &mut database::WriteConnection<'_>,
+    project_id: database::types::ProjectId,
+    jobs: &[TerminalJobLookup],
+) -> Result<Vec<TerminalJobEvent>, database::Error> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let project_slug = database::queries::metrics::get_project_slug(connection, project_id).await?;
+    let worker_ids = collect_worker_ids(jobs.iter().map(|job| job.worker.map(|w| w.worker_id)));
+    let worker_names =
+        database::queries::metrics::get_worker_names_by_ids(connection, &worker_ids).await?;
+    assert_eq!(worker_names.len(), worker_ids.len(), "every job worker_id must exist in workers");
+    let mut events = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        events.push(TerminalJobEvent {
+            project_slug: project_slug.clone(),
+            check_name: job.check_name.clone(),
+            state: job.state,
+            execution: resolve_execution(job.worker, &worker_names),
+            finished_at: job.finished_at,
+        });
+    }
+    assert_eq!(events.len(), jobs.len());
+    Ok(events)
+}
+
+pub(crate) async fn resolve_completed_job_metrics(
+    connection: &mut database::WriteConnection<'_>,
+    project_id: database::types::ProjectId,
+    worker_id: database::types::WorkerId,
+    jobs: &[TerminalJobLookup],
+) -> Result<(Vec<TerminalJobEvent>, OwnedWorkerStatsTarget), database::Error> {
+    assert!(!jobs.is_empty(), "completed job must include the primary job lookup");
+    let project_slug = database::queries::metrics::get_project_slug(connection, project_id).await?;
+    let worker_ids = collect_worker_ids(
+        std::iter::once(Some(worker_id))
+            .chain(jobs.iter().map(|job| job.worker.map(|w| w.worker_id))),
+    );
+    let worker_names =
+        database::queries::metrics::get_worker_names_by_ids(connection, &worker_ids).await?;
+    assert_eq!(worker_names.len(), worker_ids.len(), "every job worker_id must exist in workers");
+    let Some(worker_name) = worker_names.get(&worker_id).cloned() else {
+        unreachable!("worker_id {} was included in worker_ids query", *worker_id);
+    };
+    let mut events = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        events.push(TerminalJobEvent {
+            project_slug: project_slug.clone(),
+            check_name: job.check_name.clone(),
+            state: job.state,
+            execution: resolve_execution(job.worker, &worker_names),
+            finished_at: job.finished_at,
+        });
+    }
+    assert_eq!(events.len(), jobs.len());
+    let worker_target = OwnedWorkerStatsTarget { worker_name, project_slug };
+    Ok((events, worker_target))
+}
+
+pub(crate) async fn resolve_run_terminal_events(
+    connection: &mut database::WriteConnection<'_>,
+    jobs: &[(database::types::RunId, TerminalJobLookup)],
+) -> Result<Vec<TerminalJobEvent>, database::Error> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let run_ids: Vec<database::types::RunId> = jobs
+        .iter()
+        .map(|(run_id, _)| *run_id)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let worker_ids =
+        collect_worker_ids(jobs.iter().map(|(_, job)| job.worker.map(|w| w.worker_id)));
+    let project_slugs: database::queries::metrics::ProjectSlugByRun =
+        database::queries::metrics::get_project_slugs_by_run_ids(connection, &run_ids).await?;
+    assert_eq!(project_slugs.len(), run_ids.len(), "every job run_id must resolve to a project");
+    let worker_names =
+        database::queries::metrics::get_worker_names_by_ids(connection, &worker_ids).await?;
+    assert_eq!(worker_names.len(), worker_ids.len(), "every job worker_id must exist in workers");
+    let mut events = Vec::with_capacity(jobs.len());
+    for (run_id, job) in jobs {
+        let Some(project_slug) = project_slugs.get(run_id) else {
+            unreachable!(
+                "terminated job run_id {} references an existing run and project",
+                **run_id
+            );
+        };
+        events.push(TerminalJobEvent {
+            project_slug: project_slug.clone(),
+            check_name: job.check_name.clone(),
+            state: job.state,
+            execution: resolve_execution(job.worker, &worker_names),
+            finished_at: job.finished_at,
+        });
+    }
+    assert_eq!(events.len(), jobs.len());
+    Ok(events)
+}
+
+pub(crate) async fn resolve_terminated_events(
+    connection: &mut database::WriteConnection<'_>,
+    terminated: &[database::queries::ci_runs::TerminatedJobRef],
+) -> Result<Vec<TerminalJobEvent>, database::Error> {
+    let lookups: Vec<(database::types::RunId, TerminalJobLookup)> = terminated
+        .iter()
+        .map(|job| {
+            (
+                job.run_id,
+                TerminalJobLookup {
+                    check_name: job_name_from_ci(&job.job_name),
+                    state: job.state,
+                    worker: job.worker,
+                    finished_at: job.finished_at,
+                },
+            )
+        })
+        .collect();
+    resolve_run_terminal_events(connection, &lookups).await
+}
+
+pub fn record_job_queue_wait(wait: JobQueueWait<'_>) {
+    let seconds = duration_seconds(wait.queued_at, wait.leased_at);
+    let attributes = [
+        opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, wait.project_slug.as_str().to_owned()),
+        opentelemetry::KeyValue::new(ATTR_CHECK_NAME, wait.check_name.as_str().to_owned()),
+        opentelemetry::KeyValue::new(ATTR_WORKER_NAME, wait.worker_name.as_str().to_owned()),
+    ];
+    instruments().job_queue_wait.record(seconds, &attributes);
+}
+
+pub fn record_job_terminal(job: TerminalJob<'_>) {
+    let mut attributes = Vec::with_capacity(4);
+    attributes
+        .push(opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, (**job.project_slug).to_owned()));
+    attributes.push(opentelemetry::KeyValue::new(ATTR_CHECK_NAME, (**job.check_name).to_owned()));
+    attributes.push(opentelemetry::KeyValue::new(ATTR_JOB_STATE, job.state.as_str()));
+    let started_at = if let Some(execution) = job.execution {
+        attributes.push(opentelemetry::KeyValue::new(
+            ATTR_WORKER_NAME,
+            (**execution.worker_name).to_owned(),
+        ));
+        execution.started_at
+    } else {
+        None
+    };
+    let metrics = instruments();
+    metrics.jobs_completed.add(1, &attributes);
+    if let Some(started_at) = started_at {
+        let seconds = duration_seconds(started_at, job.finished_at);
+        metrics.job_run_duration.record(seconds, &attributes);
+    }
+}
+
+pub fn record_webhook_delivery(
+    result: WebhookResult,
+    project_slug: Option<&database::types::ci::CiSlug>,
+) {
+    let mut attributes = Vec::with_capacity(2);
+    attributes.push(opentelemetry::KeyValue::new(ATTR_WEBHOOK_RESULT, result.as_str()));
+    if let Some(project_slug) = project_slug {
+        attributes.push(opentelemetry::KeyValue::new(
+            ATTR_PROJECT_SLUG,
+            project_slug.as_str().to_owned(),
+        ));
+    }
+    instruments().github_webhooks.add(1, &attributes);
+}
+
+pub fn record_check_run_failure(
+    target: Option<CheckRunTarget<'_>>,
+    stage: crate::github::CheckRunStage,
+) {
+    let mut attributes = Vec::with_capacity(3);
+    attributes.push(opentelemetry::KeyValue::new(ATTR_CHECK_RUN_STAGE, stage.as_str()));
+    if let Some(target) = target {
+        attributes.push(opentelemetry::KeyValue::new(
+            ATTR_PROJECT_SLUG,
+            target.project_slug.as_str().to_owned(),
+        ));
+        attributes.push(opentelemetry::KeyValue::new(
+            ATTR_CHECK_NAME,
+            target.check_name.as_str().to_owned(),
+        ));
+    }
+    instruments().github_check_run_failures.add(1, &attributes);
+}
+
+pub fn record_worker_job_stats(target: WorkerStatsTarget<'_>, stats: &WorkerJobStats) {
+    if stats.is_empty() {
+        return;
+    }
+    let metrics = instruments();
+    let worker_name = (**target.worker_name).to_owned();
+    let project_slug = (**target.project_slug).to_owned();
+
+    if let Some(builds) = stats.nix_builds {
+        assert!(
+            u64::from(builds.built()) + u64::from(builds.cached())
+                <= u64::from(WORKER_NIX_BUILDS_MAX),
+            "validated NixBuildCounts must stay within WORKER_NIX_BUILDS_MAX",
+        );
+        for (result, count) in
+            [(NixBuildResult::Built, builds.built()), (NixBuildResult::Cached, builds.cached())]
+        {
+            if count > 0 {
+                let attributes = [
+                    opentelemetry::KeyValue::new(ATTR_WORKER_NAME, worker_name.clone()),
+                    opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, project_slug.clone()),
+                    opentelemetry::KeyValue::new(ATTR_NIX_BUILD_RESULT, result.as_str()),
+                ];
+                metrics.worker_nix_builds.add(u64::from(count), &attributes);
+            }
+        }
+    }
+
+    if let Some(eval_cache) = stats.eval_cache_status {
+        assert!(
+            u64::from(eval_cache.local())
+                + u64::from(eval_cache.cached())
+                + u64::from(eval_cache.not_built())
+                + u64::from(eval_cache.unknown())
+                <= u64::from(WORKER_EVAL_DERIVATIONS_MAX),
+            "validated EvalCacheStatusCounts must stay within WORKER_EVAL_DERIVATIONS_MAX",
+        );
+        for (status, count) in [
+            (EvalCacheStatus::Local, eval_cache.local()),
+            (EvalCacheStatus::Cached, eval_cache.cached()),
+            (EvalCacheStatus::NotBuilt, eval_cache.not_built()),
+            (EvalCacheStatus::Unknown, eval_cache.unknown()),
+        ] {
+            if count > 0 {
+                let attributes = [
+                    opentelemetry::KeyValue::new(ATTR_WORKER_NAME, worker_name.clone()),
+                    opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, project_slug.clone()),
+                    opentelemetry::KeyValue::new(ATTR_EVAL_CACHE_STATUS, status.as_str()),
+                ];
+                metrics.worker_eval_cache.add(u64::from(count), &attributes);
+            }
+        }
+    }
+
+    for (phase, duration) in [
+        (WorkerPhase::Checkout, stats.checkout_duration),
+        (WorkerPhase::Eval, stats.eval_duration),
+        (WorkerPhase::Build, stats.build_duration),
+        (WorkerPhase::Upload, stats.upload_duration),
+    ] {
+        if let Some(duration) = duration {
+            assert!(
+                duration.as_duration() <= WORKER_PHASE_DURATION_MAX,
+                "validated PhaseDuration must stay within WORKER_PHASE_DURATION_MAX",
+            );
+            let seconds = duration.as_duration().as_secs_f64();
+            assert!(seconds.is_finite(), "phase duration must be finite");
+            assert!(seconds >= 0.0, "phase duration must be non-negative");
+            let attributes = [
+                opentelemetry::KeyValue::new(ATTR_WORKER_NAME, worker_name.clone()),
+                opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, project_slug.clone()),
+                opentelemetry::KeyValue::new(ATTR_WORKER_PHASE, phase.as_str()),
+            ];
+            metrics.worker_phase_duration.record(seconds, &attributes);
+        }
+    }
+
+    if let Some(bytes_lost) = stats.log_bytes_lost {
+        assert!(
+            bytes_lost.get() <= WORKER_LOG_BYTES_LOST_MAX,
+            "validated LogBytesLost must stay within WORKER_LOG_BYTES_LOST_MAX",
+        );
+        if bytes_lost.get() > 0 {
+            let attributes = [
+                opentelemetry::KeyValue::new(ATTR_WORKER_NAME, worker_name),
+                opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, project_slug),
+            ];
+            metrics.worker_log_bytes_lost.add(bytes_lost.get(), &attributes);
+        }
+    }
+}
+
+pub type JobGaugePoint =
+    (database::types::ProjectSlug, database::types::JobName, database::types::JobState);
+
+#[must_use]
+pub fn job_gauge_points(
+    counts: database::queries::metrics::JobCounts,
+    shown: &std::collections::BTreeSet<JobGaugePoint>,
+) -> std::collections::BTreeMap<JobGaugePoint, u64> {
+    assert!(shown.len() <= SHOWN_JOBS_MAX);
+    let database::queries::metrics::JobCounts { groups, more } = counts;
+    let mut points: std::collections::BTreeMap<JobGaugePoint, u64> = if more {
+        std::collections::BTreeMap::new()
+    } else {
+        shown.iter().map(|point| (point.clone(), 0)).collect()
+    };
+    for database::queries::metrics::JobStateCount { project_slug, job_name, state, jobs } in groups
+    {
+        points.insert((project_slug, job_name, state), jobs);
+    }
+    points
+}
+
+#[must_use]
+pub fn job_gauge_held(
+    points: &std::collections::BTreeMap<JobGaugePoint, u64>,
+    shown: &std::collections::BTreeSet<JobGaugePoint>,
+) -> std::collections::BTreeSet<JobGaugePoint> {
+    assert!(shown.len() <= SHOWN_JOBS_MAX);
+    let mut held: std::collections::BTreeSet<JobGaugePoint> = points
+        .iter()
+        .filter(|(_, count)| **count > 0)
+        .map(|(point, _)| point.clone())
+        .take(SHOWN_JOBS_MAX)
+        .collect();
+    let remaining = SHOWN_JOBS_MAX.saturating_sub(held.len());
+    if remaining > 0 {
+        held.extend(
+            shown.iter().filter(|point| !points.contains_key(*point)).take(remaining).cloned(),
+        );
+    }
+    assert!(held.len() <= SHOWN_JOBS_MAX);
+    held
+}
+
+#[must_use]
+pub fn worker_gauge_points(
+    counts: &[database::queries::metrics::WorkerStatusCount],
+) -> std::collections::BTreeMap<database::types::WorkerStatus, u64> {
+    assert!(counts.len() <= database::types::WorkerStatus::ALL.len());
+    let mut points: std::collections::BTreeMap<database::types::WorkerStatus, u64> =
+        database::types::WorkerStatus::ALL.iter().copied().map(|status| (status, 0)).collect();
+    for &database::queries::metrics::WorkerStatusCount { status, workers } in counts {
+        points.insert(status, workers);
+    }
+    assert_eq!(points.len(), database::types::WorkerStatus::ALL.len());
+    points
+}
+
+pub struct DomainGauges {
+    jobs: opentelemetry::metrics::Gauge<u64>,
+    workers: opentelemetry::metrics::Gauge<u64>,
+    shown_jobs: std::collections::BTreeSet<JobGaugePoint>,
+}
+
+impl Default for DomainGauges {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DomainGauges {
+    #[must_use]
+    pub fn new() -> Self {
+        let meter = opentelemetry::global::meter(crate::SERVICE_NAME);
+        let jobs = meter
+            .u64_gauge(JOBS)
+            .with_unit("{job}")
+            .with_description(
+                "Jobs currently stored in the database, by project, check, and state, \
+                 from the leader alone",
+            )
+            .build();
+        let workers = meter
+            .u64_gauge(WORKERS)
+            .with_unit("{worker}")
+            .with_description(
+                "Workers currently registered in the database, by status, from the leader alone",
+            )
+            .build();
+        Self { jobs, workers, shown_jobs: std::collections::BTreeSet::new() }
+    }
+
+    pub fn record(
+        &mut self,
+        jobs: database::queries::metrics::JobCounts,
+        workers: &[database::queries::metrics::WorkerStatusCount],
+    ) {
+        if jobs.more {
+            tracing::warn!("more job state groups exist than the gauge counts");
+        }
+        let job_points = job_gauge_points(jobs, &self.shown_jobs);
+        for ((project_slug, check_name, state), count) in &job_points {
+            let attributes = [
+                opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, (**project_slug).to_owned()),
+                opentelemetry::KeyValue::new(ATTR_CHECK_NAME, (**check_name).to_owned()),
+                opentelemetry::KeyValue::new(ATTR_JOB_STATE, state.as_str()),
+            ];
+            self.jobs.record(*count, &attributes);
+        }
+        self.shown_jobs = job_gauge_held(&job_points, &self.shown_jobs);
+
+        let worker_points = worker_gauge_points(workers);
+        for (status, count) in worker_points {
+            let attributes = [opentelemetry::KeyValue::new(ATTR_WORKER_STATUS, status.as_str())];
+            self.workers.record(count, &attributes);
+        }
+    }
+}
+
+pub async fn sample_domain_gauges(
+    pool: &database::Pool,
+    gauges: &mut DomainGauges,
+) -> Result<(), database::Error> {
+    let (jobs, workers) = pool
+        .read(async move |connection| {
+            let jobs = database::queries::metrics::count_jobs_by_state(connection).await?;
+            let workers = database::queries::metrics::count_workers_by_status(connection).await?;
+            Ok((jobs, workers))
+        })
+        .await?;
+    gauges.record(jobs, &workers);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    fn slug(value: &str) -> database::types::ProjectSlug {
+        value.parse().unwrap()
+    }
+
+    fn job_name(value: &str) -> database::types::JobName {
+        value.parse().unwrap()
+    }
+
+    #[test]
+    fn job_gauge_zeros_points_that_dropped_to_zero_and_keeps_overflow_points() {
+        let group =
+            |project: &str, name: &str, state, jobs| database::queries::metrics::JobStateCount {
+                project_slug: slug(project),
+                job_name: job_name(name),
+                state,
+                jobs,
+            };
+        let before = std::collections::BTreeSet::from([
+            (slug("garimpo"), job_name("clippy"), database::types::JobState::Queued),
+            (slug("garimpo"), job_name("clippy"), database::types::JobState::Running),
+        ]);
+        let counts = database::queries::metrics::JobCounts {
+            groups: vec![group("garimpo", "clippy", database::types::JobState::Succeeded, 1)],
+            more: false,
+        };
+        let points = crate::metrics::job_gauge_points(counts, &before);
+        assert_eq!(
+            points,
+            std::collections::BTreeMap::from([
+                ((slug("garimpo"), job_name("clippy"), database::types::JobState::Queued), 0),
+                ((slug("garimpo"), job_name("clippy"), database::types::JobState::Running), 0),
+                ((slug("garimpo"), job_name("clippy"), database::types::JobState::Succeeded), 1),
+            ])
+        );
+        let held = crate::metrics::job_gauge_held(&points, &before);
+        assert_eq!(
+            held,
+            std::collections::BTreeSet::from([(
+                slug("garimpo"),
+                job_name("clippy"),
+                database::types::JobState::Succeeded,
+            )])
+        );
+
+        let overflow = database::queries::metrics::JobCounts {
+            groups: vec![group("garimpo", "clippy", database::types::JobState::Queued, 2)],
+            more: true,
+        };
+        let overflow_points = crate::metrics::job_gauge_points(overflow, &before);
+        assert_eq!(
+            overflow_points,
+            std::collections::BTreeMap::from([(
+                (slug("garimpo"), job_name("clippy"), database::types::JobState::Queued),
+                2,
+            )])
+        );
+        assert_eq!(crate::metrics::job_gauge_held(&overflow_points, &before), before);
+    }
+
+    #[test]
+    fn job_gauge_held_caps_retained_series_under_repeated_overflow() {
+        let mut shown = std::collections::BTreeSet::new();
+        for index in 0..crate::metrics::SHOWN_JOBS_MAX {
+            shown.insert((
+                slug("garimpo"),
+                job_name(&format!("old-{index}")),
+                database::types::JobState::Succeeded,
+            ));
+        }
+        let fresh = (slug("garimpo"), job_name("fresh-job"), database::types::JobState::Running);
+        let points = std::collections::BTreeMap::from([(fresh.clone(), 3)]);
+        let held = crate::metrics::job_gauge_held(&points, &shown);
+        assert_eq!(held.len(), crate::metrics::SHOWN_JOBS_MAX);
+        assert!(held.contains(&fresh));
+    }
+
+    #[test]
+    fn worker_gauge_always_emits_all_four_statuses() {
+        let counts = [database::queries::metrics::WorkerStatusCount {
+            status: database::types::WorkerStatus::Online,
+            workers: 3,
+        }];
+        let points = crate::metrics::worker_gauge_points(&counts);
+        assert_eq!(
+            points,
+            std::collections::BTreeMap::from([
+                (database::types::WorkerStatus::Online, 3),
+                (database::types::WorkerStatus::Offline, 0),
+                (database::types::WorkerStatus::Draining, 0),
+                (database::types::WorkerStatus::Revoked, 0),
+            ])
+        );
+    }
+
+    #[test]
+    fn duration_seconds_clamps_negative_skew_to_zero() {
+        let t0 = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(100);
+        let t1 = t0 + time::Duration::milliseconds(2500);
+        assert!((crate::metrics::duration_seconds(t0, t1) - 2.5).abs() < 1e-9);
+        assert!((crate::metrics::duration_seconds(t1, t0) - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn worker_stats_constructors_enforce_bounds() {
+        let builds =
+            crate::metrics::NixBuildCounts::try_new(crate::metrics::WORKER_NIX_BUILDS_MAX, 0)
+                .unwrap();
+        assert_eq!(builds.built(), crate::metrics::WORKER_NIX_BUILDS_MAX);
+        assert_eq!(builds.cached(), 0);
+        assert!(
+            crate::metrics::NixBuildCounts::try_new(crate::metrics::WORKER_NIX_BUILDS_MAX, 1)
+                .is_err()
+        );
+        assert!(crate::metrics::NixBuildCounts::try_new(u32::MAX, u32::MAX).is_err());
+
+        let eval = crate::metrics::EvalCacheStatusCounts::try_new(
+            1,
+            2,
+            3,
+            crate::metrics::WORKER_EVAL_DERIVATIONS_MAX - 6,
+        )
+        .unwrap();
+        assert_eq!(eval.local(), 1);
+        assert_eq!(eval.cached(), 2);
+        assert_eq!(eval.not_built(), 3);
+        assert!(
+            crate::metrics::EvalCacheStatusCounts::try_new(
+                crate::metrics::WORKER_EVAL_DERIVATIONS_MAX,
+                1,
+                0,
+                0,
+            )
+            .is_err()
+        );
+
+        assert!(
+            crate::metrics::PhaseDuration::try_new(crate::metrics::WORKER_PHASE_DURATION_MAX)
+                .is_ok()
+        );
+        let overflow_err = crate::metrics::PhaseDuration::try_new(
+            crate::metrics::WORKER_PHASE_DURATION_MAX + std::time::Duration::from_nanos(1),
+        )
+        .unwrap_err();
+        let message = overflow_err.to_string();
+        assert!(message.contains("172800.000000001s"), "{message}");
+        assert!(message.contains("172800s"), "{message}");
+
+        assert!(
+            crate::metrics::LogBytesLost::try_new(crate::metrics::WORKER_LOG_BYTES_LOST_MAX)
+                .is_ok()
+        );
+        assert!(
+            crate::metrics::LogBytesLost::try_new(crate::metrics::WORKER_LOG_BYTES_LOST_MAX + 1)
+                .is_err()
+        );
+    }
+}

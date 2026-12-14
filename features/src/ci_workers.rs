@@ -47,14 +47,21 @@ pub struct IssuedPairingToken {
 pub async fn create_pairing_token(
     pool: &database::Pool,
     labels: &database::types::ci::Labels,
+    machine_name: Option<database::types::ci::WorkerName>,
     ttl: database::queries::ci_workers::PairingTokenTtl,
 ) -> Result<IssuedPairingToken, Error> {
     let (token, digest) = generate_token()?;
     let labels = labels.clone();
     let created = pool
         .write(async move |connection| {
-            database::queries::ci_workers::create_pairing_token(connection, &digest, &labels, ttl)
-                .await
+            database::queries::ci_workers::create_pairing_token(
+                connection,
+                &digest,
+                &labels,
+                machine_name.as_ref(),
+                ttl,
+            )
+            .await
         })
         .await?;
     Ok(IssuedPairingToken { id: created.id, token, expires_at: created.expires_at })
@@ -69,6 +76,7 @@ pub enum PairOutcome {
     InvalidToken,
     TokenExpired,
     TokenAlreadyConsumed,
+    MachineMismatch,
     NameTaken,
     TooManyLabels,
 }
@@ -111,6 +119,9 @@ pub async fn pair_worker(
         database::queries::ci_workers::PairWorkerOutcome::TokenExpired => PairOutcome::TokenExpired,
         database::queries::ci_workers::PairWorkerOutcome::TokenAlreadyConsumed => {
             PairOutcome::TokenAlreadyConsumed
+        },
+        database::queries::ci_workers::PairWorkerOutcome::MachineMismatch => {
+            PairOutcome::MachineMismatch
         },
         database::queries::ci_workers::PairWorkerOutcome::NameTaken => PairOutcome::NameTaken,
         database::queries::ci_workers::PairWorkerOutcome::TooManyLabels => {
@@ -190,8 +201,68 @@ pub async fn revoke_worker(
     pool: &database::Pool,
     worker_id: database::types::WorkerId,
 ) -> Result<database::queries::ci_workers::RevokeWorkerOutcome, database::Error> {
-    pool.write(async move |connection| {
-        database::queries::ci_workers::revoke_worker(connection, worker_id).await
-    })
-    .await
+    let (outcome, events) = pool
+        .write(async move |connection| {
+            let outcome =
+                database::queries::ci_workers::revoke_worker_detailed(connection, worker_id)
+                    .await?;
+            finish_revoke(connection, outcome).await
+        })
+        .await?;
+    crate::metrics::record_terminal_events(&events);
+    Ok(outcome)
+}
+
+pub async fn revoke_worker_by_name(
+    pool: &database::Pool,
+    name: &database::types::ci::WorkerName,
+) -> Result<database::queries::ci_workers::RevokeWorkerOutcome, database::Error> {
+    let name = name.clone();
+    let (outcome, events) = pool
+        .write(async move |connection| {
+            let outcome =
+                database::queries::ci_workers::revoke_worker_by_name_detailed(connection, &name)
+                    .await?;
+            finish_revoke(connection, outcome).await
+        })
+        .await?;
+    crate::metrics::record_terminal_events(&events);
+    Ok(outcome)
+}
+
+async fn finish_revoke(
+    connection: &mut database::WriteConnection<'_>,
+    outcome: database::queries::ci_workers::RevokeWorkerDetailedOutcome,
+) -> Result<
+    (database::queries::ci_workers::RevokeWorkerOutcome, Vec<crate::metrics::TerminalJobEvent>),
+    database::Error,
+> {
+    match outcome {
+        database::queries::ci_workers::RevokeWorkerDetailedOutcome::Revoked {
+            worker,
+            terminated_jobs,
+        } => {
+            for job in &terminated_jobs {
+                if crate::github::is_github_triggered(job.trigger_event)
+                    || job.github_check_run_id.is_some()
+                {
+                    crate::github::enqueue_check_run_report(
+                        connection,
+                        job.job_id,
+                        crate::github::CheckRunStage::Completed,
+                    )
+                    .await?;
+                }
+            }
+            let events =
+                crate::metrics::resolve_terminated_events(connection, &terminated_jobs).await?;
+            Ok((database::queries::ci_workers::RevokeWorkerOutcome::Revoked(worker), events))
+        },
+        database::queries::ci_workers::RevokeWorkerDetailedOutcome::AlreadyRevoked => {
+            Ok((database::queries::ci_workers::RevokeWorkerOutcome::AlreadyRevoked, Vec::new()))
+        },
+        database::queries::ci_workers::RevokeWorkerDetailedOutcome::NotFound => {
+            Ok((database::queries::ci_workers::RevokeWorkerOutcome::NotFound, Vec::new()))
+        },
+    }
 }

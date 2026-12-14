@@ -34,13 +34,15 @@
   {/if}
 
   {#if data.projects.length === 0 && !data.problem}
-    <p class="text-sm text-zinc-400">No projects yet. Add one below.</p>
+    <p class="text-sm text-zinc-400">
+      No projects yet. Declare repos in <code class="font-mono text-zinc-300">projects.toml</code>.
+    </p>
   {:else}
     <ul class="divide-y divide-zinc-800 rounded-lg border border-zinc-800 bg-zinc-900/50">
       {#each data.projects as project (project.id)}
         <li class="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
-          <div class="min-w-0">
-            <div class="flex items-center gap-2">
+          <div class="min-w-0 space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
               <span class="font-mono text-sm font-semibold text-zinc-100">{project.slug}</span>
               <span
                 class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
@@ -48,6 +50,22 @@
               >
                 {project.visibility}
               </span>
+              {#if project.managedInGit}
+                <span
+                  class="rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 font-mono
+                         text-[10px] uppercase text-sky-300"
+                >
+                  managed in git
+                </span>
+              {/if}
+              {#if !project.appInstalled}
+                <span
+                  class="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono
+                         text-[10px] uppercase text-amber-300"
+                >
+                  App not installed
+                </span>
+              {/if}
               {#if !project.enabled}
                 <span
                   class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
@@ -57,12 +75,36 @@
                 </span>
               {/if}
             </div>
-            <a
-              href={`https://github.com/${project.repository}`}
-              class="font-mono text-xs text-zinc-400 hover:text-zinc-200"
-              rel="noreferrer"
-              target="_blank">{project.repository}</a
-            >
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-400">
+              <a
+                href={`https://github.com/${project.repository}`}
+                class="font-mono text-zinc-400 hover:text-zinc-200"
+                rel="noreferrer"
+                target="_blank">{project.repository}</a
+              >
+              {#if project.trustedAuthors.length > 0}
+                <span class="font-mono text-[11px] text-zinc-500">
+                  trusted: {project.trustedAuthors.join(", ")}
+                </span>
+              {/if}
+              {#if project.labels.length > 0}
+                <span class="font-mono text-[11px] text-zinc-500">
+                  labels: {project.labels.join(", ")}
+                </span>
+              {/if}
+            </div>
+            {#if !project.appInstalled}
+              <p class="text-[11px] text-amber-300/90">
+                Install the GitHub App on
+                <code class="font-mono text-amber-200">{project.repository}</code>
+                to run builds.
+              </p>
+            {/if}
+            {#if project.managedInGit}
+              <p class="text-[11px] text-zinc-500">
+                Read-only; edit <code class="font-mono text-zinc-400">projects.toml</code> in git.
+              </p>
+            {/if}
             {#if form?.action === "run" && form.projectId === project.id && form.problem}
               <p class="mt-2 text-xs text-rose-300" role="alert">{form.problem}</p>
             {/if}
@@ -96,7 +138,7 @@
             </label>
             <button
               type="submit"
-              disabled={pending !== null || !project.enabled}
+              disabled={pending !== null || !project.enabled || !project.appInstalled}
               class="rounded bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950
                      transition-colors hover:bg-amber-300 disabled:cursor-not-allowed
                      disabled:opacity-50"
@@ -111,8 +153,11 @@
 
   <details class="rounded-lg border border-zinc-800 bg-zinc-900/30 px-5 py-4">
     <summary class="cursor-pointer text-sm font-medium text-zinc-300"
-      >Add or update a project</summary
+      >Add or update a local project</summary
     >
+    <p class="mt-3 text-xs text-zinc-400">
+      Projects marked <span class="font-mono text-sky-300">managed in git</span> are read-only.
+    </p>
     <form method="POST" action="?/upsert" class="mt-4 grid gap-3 sm:grid-cols-2">
       <label class="flex flex-col gap-1 text-xs text-zinc-400">
         slug

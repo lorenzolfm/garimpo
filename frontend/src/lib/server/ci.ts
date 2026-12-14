@@ -1,6 +1,7 @@
 import { env } from "$env/dynamic/private";
+import type { WorkerStatusName, WorkerView } from "$lib/machines";
 import type { LogChunkView, LogStreamName, JobView, RunView } from "$lib/runs";
-import type { Job, JobLogChunk, Project, Run } from "$lib/proto/garimpo/v1/types";
+import type { Job, JobLogChunk, Project, Run, Worker } from "$lib/proto/garimpo/v1/types";
 import {
   JobKind,
   JobLogStream,
@@ -8,6 +9,9 @@ import {
   RunCancelReason,
   RunState,
   RunTriggerEvent,
+  WorkerArch,
+  WorkerOs,
+  WorkerStatus,
 } from "$lib/proto/garimpo/v1/types";
 import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
 import { control, unary } from "$lib/server/grpc";
@@ -16,6 +20,7 @@ import { status as GrpcStatus, type ServiceError } from "@grpc/grpc-js";
 export const MANUAL_JOB_NAME = "flake-check";
 export const PROJECTS_LIMIT = 200;
 export const RUNS_LIMIT = 50;
+export const WORKERS_LIMIT = 200;
 
 const GITHUB_API = "https://api.github.com";
 const GITHUB_TIMEOUT_MS = 10_000;
@@ -200,6 +205,67 @@ export async function listProjects(): Promise<Project[]> {
   const client = control();
   const response = await unary(client, client.listProjects, { limit: PROJECTS_LIMIT });
   return response.projects;
+}
+
+export async function listWorkers(): Promise<Worker[]> {
+  const client = control();
+  const response = await unary(client, client.listWorkers, { limit: WORKERS_LIMIT });
+  return response.workers;
+}
+
+function workerCapabilities(worker: Worker): string[] {
+  const caps: string[] = [];
+  if (worker.capabilities?.nix) {
+    caps.push("nix");
+  }
+  if (worker.capabilities?.nixEvalJobs) {
+    caps.push("nix-eval-jobs");
+  }
+  if (worker.capabilities?.podman) {
+    caps.push("podman");
+  }
+  if (worker.capabilities?.docker) {
+    caps.push("docker");
+  }
+  if (worker.capabilities?.attic) {
+    caps.push("attic");
+  }
+  return caps;
+}
+
+function workerStatusName(status: WorkerStatus): WorkerStatusName {
+  switch (status) {
+    case WorkerStatus.ONLINE:
+      return "online";
+    case WorkerStatus.OFFLINE:
+      return "offline";
+    case WorkerStatus.DRAINING:
+      return "draining";
+    case WorkerStatus.REVOKED:
+      return "revoked";
+    default:
+      return "unknown";
+  }
+}
+
+export function workerView(worker: Worker): WorkerView {
+  return {
+    id: worker.id.toString(),
+    name: worker.name,
+    status: workerStatusName(worker.status),
+    os: enumName(WorkerOs, worker.os),
+    arch: enumName(WorkerArch, worker.arch),
+    cpuCores: worker.hardware?.cpuCores ?? 0,
+    memoryMib: worker.hardware?.memoryMib ?? 0,
+    diskFreeMib: (worker.hardware?.diskFreeMib ?? 0n).toString(),
+    capabilities: workerCapabilities(worker),
+    labels: worker.labels,
+    maxConcurrency: worker.maxConcurrency,
+    paused: worker.paused,
+    acceptingWork: worker.acceptingWork,
+    lastHeartbeatAt: iso(worker.lastHeartbeatAt),
+    revokedAt: iso(worker.revokedAt),
+  };
 }
 
 export async function projectSlugs(): Promise<Record<string, string>> {

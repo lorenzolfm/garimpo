@@ -36,8 +36,46 @@ pub struct PipelineConfig {
     pub flake_ref_override: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EvalCacheCounts {
+    pub local: u32,
+    pub cached: u32,
+    pub not_built: u32,
+    pub unknown: u32,
+}
+
+impl EvalCacheCounts {
+    pub const fn record(&mut self, status: crate::nix::EvalCacheStatus) {
+        match status {
+            crate::nix::EvalCacheStatus::Local => self.local = self.local.saturating_add(1),
+            crate::nix::EvalCacheStatus::Cached => self.cached = self.cached.saturating_add(1),
+            crate::nix::EvalCacheStatus::NotBuilt => {
+                self.not_built = self.not_built.saturating_add(1);
+            },
+            crate::nix::EvalCacheStatus::Unknown => {
+                self.unknown = self.unknown.saturating_add(1);
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn total(self) -> u64 {
+        u64::from(self.local)
+            + u64::from(self.cached)
+            + u64::from(self.not_built)
+            + u64::from(self.unknown)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvalOutcome {
+    pub duration: std::time::Duration,
+    pub cache_counts: Option<EvalCacheCounts>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineOutcome {
+    pub eval: Option<EvalOutcome>,
     pub nix_eval_errors: Vec<crate::nix::EvalAttrError>,
     pub nix_builds: Vec<crate::nix::NixBuildOutcome>,
     pub attic_push: crate::nix::AtticPushOutcome,
@@ -52,6 +90,77 @@ impl PipelineOutcome {
         let attic_ok = self.attic_push.is_ok();
         let steps_ok = self.steps.iter().all(|s| s.status.is_success() || s.status.is_skipped());
         eval_ok && builds_ok && attic_ok && steps_ok
+    }
+
+    #[must_use]
+    pub fn execution_stats(
+        &self,
+        checkout_duration: Option<std::time::Duration>,
+        upload_dropped_bytes: u64,
+    ) -> crate::proto::JobExecutionStats {
+        let mut built = 0_u32;
+        let mut cached = 0_u32;
+        for build in &self.nix_builds {
+            match build.status {
+                crate::nix::NixBuildStatus::Succeeded { cached: false } => {
+                    built = built.saturating_add(1);
+                },
+                crate::nix::NixBuildStatus::Succeeded { cached: true } => {
+                    cached = cached.saturating_add(1);
+                },
+                crate::nix::NixBuildStatus::Failed { .. }
+                | crate::nix::NixBuildStatus::TimedOut => {},
+            }
+        }
+        assert!(
+            u64::from(built) + u64::from(cached)
+                <= u64::try_from(self.nix_builds.len()).unwrap_or(u64::MAX),
+            "succeeded nix build counts cannot exceed total nix_builds",
+        );
+        let nix_builds =
+            (built > 0 || cached > 0).then_some(crate::proto::NixBuildCounts { built, cached });
+        let eval_cache_status = self.eval.and_then(|eval| eval.cache_counts).map(|counts| {
+            crate::proto::EvalCacheStatusCounts {
+                local: counts.local,
+                cached: counts.cached,
+                not_built: counts.not_built,
+                unknown: counts.unknown,
+            }
+        });
+        let any_step_ran = self.steps.iter().any(|step| !step.status.is_skipped());
+        let build_duration = if self.nix_builds.is_empty() && !any_step_ran {
+            None
+        } else {
+            let mut total = std::time::Duration::ZERO;
+            for build in &self.nix_builds {
+                total = total.saturating_add(build.duration);
+            }
+            for step in &self.steps {
+                if step.status.is_skipped() {
+                    assert!(step.duration.is_zero(), "skipped step must have zero duration");
+                } else {
+                    total = total.saturating_add(step.duration);
+                }
+            }
+            Some(crate::proto_duration(total))
+        };
+        let mut log_bytes_lost =
+            upload_dropped_bytes.saturating_add(self.attic_push.log_bytes_lost());
+        for build in &self.nix_builds {
+            log_bytes_lost = log_bytes_lost.saturating_add(build.log_summary.dropped_bytes);
+        }
+        for step in &self.steps {
+            log_bytes_lost = log_bytes_lost.saturating_add(step.log_summary.dropped_bytes);
+        }
+        crate::proto::JobExecutionStats {
+            nix_builds,
+            eval_cache_status,
+            checkout_duration: checkout_duration.map(crate::proto_duration),
+            eval_duration: self.eval.map(|eval| crate::proto_duration(eval.duration)),
+            build_duration,
+            upload_duration: self.attic_push.duration().map(crate::proto_duration),
+            log_bytes_lost: Some(log_bytes_lost),
+        }
     }
 }
 
@@ -123,6 +232,7 @@ pub async fn run_pipeline(
 
     let mut completed_targets: std::collections::BTreeMap<String, TargetState> =
         std::collections::BTreeMap::new();
+    let mut eval = None;
     let mut nix_eval_errors = Vec::new();
     let mut nix_builds = Vec::new();
     let mut realized_paths = Vec::new();
@@ -145,11 +255,20 @@ pub async fn run_pipeline(
         .map_err(PipelineError::Nix)?;
 
         let mut external_names = std::collections::BTreeSet::new();
+        let mut counts = EvalCacheCounts::default();
         for job in &eval_result.discovered {
+            counts.record(job.cache_status);
             external_names.insert(job.job_name.clone());
             external_names.insert(job.short_name.clone());
             external_names.insert(job.flake_attr.clone());
         }
+        assert_eq!(
+            counts.total(),
+            u64::try_from(eval_result.discovered.len()).unwrap_or(u64::MAX),
+            "every discovered job must be counted in EvalCacheCounts",
+        );
+        let cache_counts = (!eval_result.discovered.is_empty()).then_some(counts);
+        eval = Some(EvalOutcome { duration: eval_result.duration, cache_counts });
         for eval_error in &eval_result.eval_errors {
             record_eval_error_aliases(
                 &eval_error.flake_attr,
@@ -251,7 +370,7 @@ pub async fn run_pipeline(
         step_outcomes.push(outcome);
     }
 
-    Ok(PipelineOutcome { nix_eval_errors, nix_builds, attic_push, steps: step_outcomes })
+    Ok(PipelineOutcome { eval, nix_eval_errors, nix_builds, attic_push, steps: step_outcomes })
 }
 
 fn check_dependencies(
@@ -461,5 +580,129 @@ command = "echo ran-after-clippy"
         );
         assert!(!sink.combined_text().contains("deployed-default"));
         assert!(!sink.combined_text().contains("ran-after-clippy"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipeline_execution_stats_captures_cache_hits_eval_status_timings_and_log_loss() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = crate::nix::TempDirGuard::create("garimpo-pipeline-stats").unwrap();
+        std::fs::write(temp.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+
+        let fake_eval = temp.path().join("fake-eval");
+        let eval_script = "#!/bin/sh\nset -eu\n\
+             printf '%s\\n' '{\"attr\":\"chk-local\",\"attrPath\":[\"chk-local\"],\
+             \"drvPath\":\"/nix/store/chk-local.drv\",\"name\":\"chk-local\",\
+             \"outputs\":{\"out\":\"/nix/store/chk-local-out\"},\
+             \"cacheStatus\":\"local\",\"system\":\"x86_64-linux\"}'\n\
+             printf '%s\\n' '{\"attr\":\"chk-cached\",\"attrPath\":[\"chk-cached\"],\
+             \"drvPath\":\"/nix/store/chk-cached.drv\",\"name\":\"chk-cached\",\
+             \"outputs\":{\"out\":\"/nix/store/chk-cached-out\"},\
+             \"cacheStatus\":\"cached\",\"system\":\"x86_64-linux\"}'\n\
+             printf '%s\\n' '{\"attr\":\"chk-built\",\"attrPath\":[\"chk-built\"],\
+             \"drvPath\":\"/nix/store/chk-built.drv\",\"name\":\"chk-built\",\
+             \"outputs\":{\"out\":\"/nix/store/chk-built-out\"},\
+             \"cacheStatus\":\"notBuilt\",\"system\":\"x86_64-linux\"}'\n\
+             printf '%s\\n' '{\"attr\":\"chk-unknown\",\"attrPath\":[\"chk-unknown\"],\
+             \"drvPath\":\"/nix/store/chk-unknown.drv\",\"name\":\"chk-unknown\",\
+             \"outputs\":{\"out\":\"/nix/store/chk-unknown-out\"},\
+             \"system\":\"x86_64-linux\"}'\n";
+        std::fs::write(&fake_eval, eval_script).unwrap();
+        std::fs::set_permissions(&fake_eval, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_nix = temp.path().join("fake-nix");
+        let nix_script = "#!/bin/sh\nset -eu\n\
+             printf '0123456789abcdef0123456789abcdef0123456789abcdef\\n'\n";
+        std::fs::write(&fake_nix, nix_script).unwrap();
+        std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_attic = temp.path().join("fake-attic");
+        let attic_script = "#!/bin/sh\nset -eu\nexit 0\n";
+        std::fs::write(&fake_attic, attic_script).unwrap();
+        std::fs::set_permissions(&fake_attic, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut config = crate::config::CiConfig::zero_config_flake(crate::NixSystem::X86_64Linux);
+        config.nix.attic_push_branches = vec![crate::config::BranchPattern::parse("main").unwrap()];
+        let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let limits =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+        let mut nix_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env.clone());
+        nix_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
+        nix_cfg.nix_binary = fake_nix.display().to_string();
+        nix_cfg.log_budget = crate::logs::LogBudget::new(16, 16);
+        let attic = crate::nix::AtticPushConfig {
+            binary: fake_attic.display().to_string(),
+            server_name: "ci".to_owned(),
+            server_url: "http://127.0.0.1:8080".to_owned(),
+            cache_name: "main".to_owned(),
+            token: crate::secrets::SecretValue::new("attic-test-token"),
+            token_allowed_branches: vec![crate::config::BranchPattern::parse("main").unwrap()],
+            timeout: std::time::Duration::from_secs(30),
+        };
+        let pipeline_cfg = crate::pipeline::PipelineConfig {
+            nix: nix_cfg,
+            step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
+            attic: Some(attic),
+            flake_ref_override: None,
+        };
+        let reporter = crate::nix::MemoryEvalReporter::new();
+        let sink = crate::logs::MemoryLogSink::new();
+
+        let outcome = crate::pipeline::run_pipeline(
+            temp.path(),
+            &config,
+            &crate::config::RunContext::push("refs/heads/main"),
+            &pipeline_cfg,
+            &crate::secrets::SecretStore::new(),
+            &reporter,
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.succeeded());
+        let stats = outcome.execution_stats(Some(std::time::Duration::from_millis(750)), 42);
+        assert_eq!(stats.nix_builds, Some(crate::proto::NixBuildCounts { built: 2, cached: 2 }));
+        assert_eq!(
+            stats.eval_cache_status,
+            Some(crate::proto::EvalCacheStatusCounts {
+                local: 1,
+                cached: 1,
+                not_built: 1,
+                unknown: 1,
+            })
+        );
+        assert_eq!(
+            stats.checkout_duration,
+            Some(prost_types::Duration { seconds: 0, nanos: 750_000_000 })
+        );
+        assert!(stats.eval_duration.is_some());
+        assert!(stats.build_duration.is_some());
+        assert!(stats.upload_duration.is_some());
+        assert!(stats.log_bytes_lost.unwrap() > 42);
+    }
+
+    #[test]
+    fn pipeline_execution_stats_omits_build_duration_when_only_skipped_steps_exist() {
+        let outcome = crate::pipeline::PipelineOutcome {
+            eval: None,
+            nix_eval_errors: Vec::new(),
+            nix_builds: Vec::new(),
+            attic_push: crate::nix::AtticPushOutcome::Skipped {
+                reason: crate::nix::AtticSkipReason::NotConfigured,
+            },
+            steps: vec![crate::step::skipped_outcome(
+                "deploy",
+                crate::step::StepSkipReason::ConditionNotMet,
+            )],
+        };
+        let stats = outcome.execution_stats(None, 0);
+        assert_eq!(stats.nix_builds, None);
+        assert_eq!(stats.eval_cache_status, None);
+        assert_eq!(stats.eval_duration, None);
+        assert_eq!(stats.build_duration, None);
+        assert_eq!(stats.upload_duration, None);
+        assert_eq!(stats.log_bytes_lost, Some(0));
     }
 }

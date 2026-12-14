@@ -1059,7 +1059,7 @@ fn parses_sender_login_and_repo_ids_and_enforces_fail_closed_trust() {
     let trusted_push = format!(
         "{{\"ref\":\"refs/heads/main\",\"after\":{SAMPLE_SHA:?},\
          \"sender\":{{\"login\":\"lorenzolfm\"}},\
-         \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/ci\"}}}}"
+         \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/garimpo\"}}}}"
     );
     let project_config::ParsedWebhookEvent::Event(push_event) =
         project_config::parse_github_webhook("push", trusted_push.as_bytes()).unwrap()
@@ -1085,7 +1085,7 @@ fn parses_sender_login_and_repo_ids_and_enforces_fail_closed_trust() {
            \"head\":{{\"sha\":{SAMPLE_SHA:?},\
              \"repo\":{{\"id\":42,\"owner\":{{\"login\":\"lorenzolfm\"}}}}}},\
            \"base\":{{\"ref\":\"main\"}}}},\
-         \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/ci\"}}}}"
+         \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/garimpo\"}}}}"
     );
     let project_config::ParsedWebhookEvent::Event(pr_event) =
         project_config::parse_github_webhook("pull_request", same_repo_pr.as_bytes()).unwrap()
@@ -1110,7 +1110,7 @@ fn parses_sender_login_and_repo_ids_and_enforces_fail_closed_trust() {
            \"head\":{{\"sha\":{SAMPLE_SHA:?},\
              \"repo\":{{\"id\":99,\"owner\":{{\"login\":\"lorenzolfm\"}}}}}},\
            \"base\":{{\"ref\":\"main\"}}}},\
-         \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/ci\"}}}}"
+         \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/garimpo\"}}}}"
     );
     let project_config::ParsedWebhookEvent::Event(fork_event) =
         project_config::parse_github_webhook("pull_request", fork_pr.as_bytes()).unwrap()
@@ -1137,7 +1137,7 @@ fn parses_sender_login_and_repo_ids_and_enforces_fail_closed_trust() {
            \"head\":{{\"sha\":{SAMPLE_SHA:?},\
              \"repo\":{{\"id\":99,\"owner\":{{\"login\":\"mallory\"}}}}}},\
            \"base\":{{\"ref\":\"main\"}}}},\
-         \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/ci\"}}}}"
+         \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/garimpo\"}}}}"
     );
     let project_config::ParsedWebhookEvent::Event(spoofed_event) =
         project_config::parse_github_webhook("pull_request", spoofed_reopen_fork_pr.as_bytes())
@@ -1157,7 +1157,7 @@ fn parses_sender_login_and_repo_ids_and_enforces_fail_closed_trust() {
            \"user\":{{\"login\":\"lorenzolfm\"}},\
            \"head\":{{\"sha\":{SAMPLE_SHA:?},\"repo\":null}},\
            \"base\":{{\"ref\":\"main\"}}}},\
-         \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/ci\"}}}}"
+         \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/garimpo\"}}}}"
     );
     let project_config::ParsedWebhookEvent::Event(deleted_fork_event) =
         project_config::parse_github_webhook("pull_request", deleted_fork_pr.as_bytes()).unwrap()
@@ -1171,7 +1171,7 @@ fn parses_sender_login_and_repo_ids_and_enforces_fail_closed_trust() {
 
     let missing_sender = format!(
         "{{\"ref\":\"refs/heads/main\",\"after\":{SAMPLE_SHA:?},\
-         \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/ci\"}}}}"
+         \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/garimpo\"}}}}"
     );
     let project_config::ParsedWebhookEvent::Event(no_sender_event) =
         project_config::parse_github_webhook("push", missing_sender.as_bytes()).unwrap()
@@ -1186,7 +1186,7 @@ fn parses_sender_login_and_repo_ids_and_enforces_fail_closed_trust() {
     let bad_sender = format!(
         "{{\"ref\":\"refs/heads/main\",\"after\":{SAMPLE_SHA:?},\
          \"sender\":{{\"login\":\"bad--login\"}},\
-         \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/ci\"}}}}"
+         \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/garimpo\"}}}}"
     );
     assert_eq!(
         project_config::parse_github_webhook("push", bad_sender.as_bytes()),
@@ -1197,7 +1197,7 @@ fn parses_sender_login_and_repo_ids_and_enforces_fail_closed_trust() {
 
     let zero_repo = format!(
         "{{\"ref\":\"refs/heads/main\",\"after\":{SAMPLE_SHA:?},\
-         \"repository\":{{\"id\":0,\"html_url\":\"https://github.com/lorenzolfm/ci\"}}}}"
+         \"repository\":{{\"id\":0,\"html_url\":\"https://github.com/lorenzolfm/garimpo\"}}}}"
     );
     assert_eq!(
         project_config::parse_github_webhook("push", zero_repo.as_bytes()),
@@ -1209,7 +1209,7 @@ fn parses_sender_login_and_repo_ids_and_enforces_fail_closed_trust() {
          \"pull_request\":{{\"number\":10,\"draft\":false,\
            \"head\":{{\"sha\":{SAMPLE_SHA:?},\"repo\":{{\"id\":0}}}},\
            \"base\":{{\"ref\":\"main\"}}}},\
-         \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/ci\"}}}}"
+         \"repository\":{{\"id\":42,\"html_url\":\"https://github.com/lorenzolfm/garimpo\"}}}}"
     );
     assert_eq!(
         project_config::parse_github_webhook("pull_request", zero_head_repo.as_bytes()),

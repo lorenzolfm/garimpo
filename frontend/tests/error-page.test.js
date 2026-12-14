@@ -2,8 +2,24 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, describe, it } from "node:test";
+import { Server, ServerCredentials } from "@grpc/grpc-js";
 import { createServer } from "vite";
 
+// Every page sits behind admin sign-in, so the shell renders only for a session the admin
+// service accepts. A stand-in AdminService answers WhoAmI for this token and no other call.
+const SESSION_TOKEN = "test-session-token";
+const SESSION_COOKIE = `garimpo_session=${SESSION_TOKEN}`;
+const PUBLIC_ID = "admin-test";
+
+/** WhoAmIResponse { string public_id = 1; } encoded by hand: the test has no codegen. */
+function encodeWhoAmIResponse(/** @type {string} */ publicId) {
+  const bytes = Buffer.from(publicId, "utf8");
+  assert.ok(bytes.length < 128, "a one-byte varint length covers the test public id");
+  return Buffer.concat([Buffer.from([0x0a, bytes.length]), bytes]);
+}
+
+/** @type {import("@grpc/grpc-js").Server} */
+let adminService;
 /** @type {import("vite").ViteDevServer} */
 let vite;
 /** @type {import("node:http").Server} */
@@ -12,6 +28,40 @@ let http;
 let origin;
 
 before(async () => {
+  adminService = new Server();
+  adminService.addService(
+    {
+      whoAmI: {
+        path: "/garimpo.admin.v1.AdminService/WhoAmI",
+        requestStream: false,
+        responseStream: false,
+        requestSerialize: (/** @type {Buffer} */ value) => value,
+        requestDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+        responseSerialize: (/** @type {Buffer} */ value) => value,
+        responseDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+      },
+    },
+    {
+      whoAmI: (
+        /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ call,
+        /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
+      ) => {
+        const [authorization] = call.metadata.get("authorization");
+        if (authorization !== `Bearer ${SESSION_TOKEN}`) {
+          callback({ code: 16, details: "no session" });
+          return;
+        }
+        callback(null, encodeWhoAmIResponse(PUBLIC_ID));
+      },
+    },
+  );
+  const adminPort = await new Promise((resolve, reject) =>
+    adminService.bindAsync("127.0.0.1:0", ServerCredentials.createInsecure(), (error, port) =>
+      error ? reject(error) : resolve(port),
+    ),
+  );
+  process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${adminPort}`;
+
   vite = await createServer({
     logLevel: "error",
     server: { middlewareMode: true, hmr: false, ws: false },
@@ -29,11 +79,23 @@ after(async () => {
     http.close((error) => (error ? reject(error) : resolve(undefined))),
   );
   await vite.close();
+  adminService.forceShutdown();
+});
+
+/** @param {string} path */
+const signedInFetch = (path) => fetch(`${origin}${path}`, { headers: { cookie: SESSION_COOKIE } });
+
+describe("sign-in gate", () => {
+  it("sends a visitor without a session to the sign-in page", async () => {
+    const response = await fetch(`${origin}/runs`, { redirect: "manual" });
+    assert.equal(response.status, 303);
+    assert.equal(response.headers.get("location"), "/login?next=%2Fruns");
+  });
 });
 
 describe("error page", () => {
   it("renders an unknown route as a 404 inside the app shell with a way back", async () => {
-    const response = await fetch(`${origin}/no-such-page`);
+    const response = await signedInFetch("/no-such-page");
     const body = await response.text();
     assert.equal(response.status, 404);
     assert.match(body, /<title>Error 404 \| garimpo<\/title>/);
@@ -56,7 +118,7 @@ describe("primary navigation", () => {
   it("marks Overview as the current page on /", async () => {
     // The overview streams its backend check, so read only up to the header instead of
     // waiting for a control plane the test does not run.
-    const response = await fetch(`${origin}/`);
+    const response = await signedInFetch("/");
     assert.equal(response.status, 200);
     assert.ok(response.body);
     const reader = response.body.getReader();
@@ -72,7 +134,7 @@ describe("primary navigation", () => {
   });
 
   it("does not mark Overview as current on an unknown route", async () => {
-    const response = await fetch(`${origin}/no-such-page`);
+    const response = await signedInFetch("/no-such-page");
     const body = await response.text();
     assert.equal(response.status, 404);
     assert.doesNotMatch(overviewLink(body), /aria-current/);

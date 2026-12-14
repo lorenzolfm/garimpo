@@ -74,6 +74,60 @@ fn parse_duration(
     Ok(std::time::Duration::new(seconds, nanos))
 }
 
+fn parse_phase_duration(
+    duration: Option<prost_types::Duration>,
+    field: &str,
+) -> Result<Option<features::metrics::PhaseDuration>, tonic::Status> {
+    let Some(duration) = duration else {
+        return Ok(None);
+    };
+    let parsed = parse_duration(duration, field)?;
+    features::metrics::PhaseDuration::try_new(parsed)
+        .map(Some)
+        .map_err(|error| tonic::Status::invalid_argument(format!("{field}: {error}")))
+}
+
+fn parse_worker_stats(
+    raw: crate::grpc::whole::public::JobExecutionStats,
+) -> Result<features::metrics::WorkerJobStats, tonic::Status> {
+    let nix_builds = raw
+        .nix_builds
+        .map(|counts| features::metrics::NixBuildCounts::try_new(counts.built, counts.cached))
+        .transpose()
+        .map_err(|error| tonic::Status::invalid_argument(format!("stats.nix_builds: {error}")))?;
+    let eval_cache_status = raw
+        .eval_cache_status
+        .map(|counts| {
+            features::metrics::EvalCacheStatusCounts::try_new(
+                counts.local,
+                counts.cached,
+                counts.not_built,
+                counts.unknown,
+            )
+        })
+        .transpose()
+        .map_err(|error| {
+            tonic::Status::invalid_argument(format!("stats.eval_cache_status: {error}"))
+        })?;
+    let checkout_duration = parse_phase_duration(raw.checkout_duration, "stats.checkout_duration")?;
+    let eval_duration = parse_phase_duration(raw.eval_duration, "stats.eval_duration")?;
+    let build_duration = parse_phase_duration(raw.build_duration, "stats.build_duration")?;
+    let upload_duration = parse_phase_duration(raw.upload_duration, "stats.upload_duration")?;
+    let log_bytes_lost =
+        raw.log_bytes_lost.map(features::metrics::LogBytesLost::try_new).transpose().map_err(
+            |error| tonic::Status::invalid_argument(format!("stats.log_bytes_lost: {error}")),
+        )?;
+    Ok(features::metrics::WorkerJobStats {
+        nix_builds,
+        eval_cache_status,
+        checkout_duration,
+        eval_duration,
+        build_duration,
+        upload_duration,
+        log_bytes_lost,
+    })
+}
+
 fn parse_limit(
     raw: Option<u32>,
     default: u16,
@@ -387,7 +441,7 @@ fn proto_project(project: &database::queries::ci_projects::Project) -> crate::pr
         github_owner: project.github_owner.as_str().to_owned(),
         github_repo: project.github_repo.as_str().to_owned(),
         github_repo_id: *project.github_repo_id,
-        installation_id: *project.installation_id,
+        installation_id: project.installation_id.map(|id| *id),
         visibility: visibility.into(),
         trust_policy: Some(trust_policy),
         default_labels: project.default_labels.to_strings(),
@@ -398,6 +452,7 @@ fn proto_project(project: &database::queries::ci_projects::Project) -> crate::pr
         enabled: project.enabled,
         created_at: Some(timestamp_of(project.created_at)),
         updated_at: Some(timestamp_of(project.updated_at)),
+        managed_in_git: project.managed_in_git,
     }
 }
 
@@ -658,11 +713,55 @@ fn proto_log_chunk(chunk: &database::queries::ci_runs::JobLogChunk) -> crate::pr
     }
 }
 
+async fn persist_project_installation_id(
+    database: &database::Pool,
+    project: &mut database::queries::ci_projects::Project,
+    next_installation_id: Option<database::types::PositiveBigint>,
+) {
+    let expected_installation_id = project.installation_id;
+    if expected_installation_id == next_installation_id {
+        return;
+    }
+    let outcome = features::ci_projects::update_project_installation_id(
+        database,
+        project.id,
+        expected_installation_id,
+        next_installation_id,
+    )
+    .await;
+    match outcome {
+        Ok(database::queries::ci_projects::UpdateInstallationIdOutcome::Updated) => {
+            project.installation_id = next_installation_id;
+            if let Some(id) = next_installation_id {
+                tracing::info!(
+                    project_id = *project.id,
+                    installation_id = *id,
+                    "persisted refreshed GitHub App installation ID"
+                );
+            }
+        },
+        Ok(database::queries::ci_projects::UpdateInstallationIdOutcome::Unchanged) => {
+            tracing::debug!(
+                project_id = *project.id,
+                "skipped GitHub App installation ID update because database row changed \
+                 concurrently"
+            );
+        },
+        Err(error) => {
+            tracing::warn!(
+                project_id = *project.id,
+                %error,
+                "failed to update GitHub App installation ID"
+            );
+        },
+    }
+}
+
 #[tonic::async_trait]
 impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     const PAIR_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const HEARTBEAT_TRANSACTIONS: database::Budget = database::Budget::of(2);
-    const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(5);
     const RENEW_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const STREAM_LOGS_TRANSACTIONS: database::Budget =
         database::Budget::of(1 + STREAM_LOGS_CHUNKS_MAX);
@@ -714,6 +813,11 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             | features::ci_workers::PairOutcome::TokenExpired
             | features::ci_workers::PairOutcome::TokenAlreadyConsumed => {
                 Err(tonic::Status::unauthenticated("invalid, expired, or consumed pairing token"))
+            },
+            features::ci_workers::PairOutcome::MachineMismatch => {
+                Err(tonic::Status::permission_denied(
+                    "pairing token is bound to a different machine name",
+                ))
             },
             features::ci_workers::PairOutcome::NameTaken => {
                 Err(tonic::Status::already_exists("an active worker already holds this name"))
@@ -786,9 +890,96 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         .await
         .map_err(|error| secret_feature_status(&error))?;
         let assignment = match outcome {
-            features::ci_runs::LeaseAssignmentOutcome::Assigned { leased, project, secrets } => {
+            features::ci_runs::LeaseAssignmentOutcome::Assigned {
+                leased,
+                mut project,
+                secrets,
+            } => {
+                let clone_token = if let Some(minter) = self.state.clone_token_minter.as_ref() {
+                    match minter
+                        .mint_clone_token(
+                            &project.github_owner,
+                            &project.github_repo,
+                            project.installation_id,
+                        )
+                        .await
+                    {
+                        Ok(minted) => {
+                            if let Some(fresh_id) = minted.refreshed_installation_id {
+                                persist_project_installation_id(
+                                    &self.state.database,
+                                    &mut project,
+                                    Some(fresh_id),
+                                )
+                                .await;
+                            }
+                            Some((*minted.token).clone())
+                        },
+                        Err(features::github::CloneTokenError::AppNotInstalled { owner, repo }) => {
+                            tracing::error!(
+                                job_id = *leased.job.id,
+                                project_id = *project.id,
+                                repo = format!("{owner}/{repo}"),
+                                "GitHub App is not installed on repository; cannot mint clone token"
+                            );
+                            if project.installation_id.is_some() {
+                                persist_project_installation_id(
+                                    &self.state.database,
+                                    &mut project,
+                                    None,
+                                )
+                                .await;
+                            }
+                            if let Err(release_error) = features::ci_runs::release_unstarted_lease(
+                                &self.state.database,
+                                worker.id,
+                                leased.job.id,
+                                leased.lease_id,
+                            )
+                            .await
+                            {
+                                tracing::error!(
+                                    job_id = *leased.job.id,
+                                    lease_id = leased.lease_id.get(),
+                                    error = %release_error,
+                                    "failed to release unstarted lease after clone token error"
+                                );
+                            }
+                            return Err(tonic::Status::failed_precondition(format!(
+                                "GitHub App is not installed on {owner}/{repo}"
+                            )));
+                        },
+                        Err(features::github::CloneTokenError::Unavailable(error)) => {
+                            tracing::error!(
+                                job_id = *leased.job.id,
+                                project_id = *project.id,
+                                %error,
+                                "failed to mint short-lived GitHub clone token"
+                            );
+                            if let Err(release_error) = features::ci_runs::release_unstarted_lease(
+                                &self.state.database,
+                                worker.id,
+                                leased.job.id,
+                                leased.lease_id,
+                            )
+                            .await
+                            {
+                                tracing::error!(
+                                    job_id = *leased.job.id,
+                                    lease_id = leased.lease_id.get(),
+                                    error = %release_error,
+                                    "failed to release unstarted lease after clone token error"
+                                );
+                            }
+                            return Err(tonic::Status::unavailable(
+                                "failed to mint short-lived GitHub clone token",
+                            ));
+                        },
+                    }
+                } else {
+                    None
+                };
                 Some(crate::proto::LeasedJobAssignment {
-                    project: Some(proto_project(&project)),
                     job: Some(proto_job(&leased.job)),
                     run: Some(proto_run(&leased.run)),
                     lease_id: leased.lease_id.get(),
@@ -800,6 +991,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                             value: (*secret.value).clone(),
                         })
                         .collect(),
+                    project: Some(proto_project(&project)),
+                    clone_token,
                 })
             },
             features::ci_runs::LeaseAssignmentOutcome::NoEligibleJob
@@ -1015,17 +1208,19 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 }
             },
         };
+        let stats = request.stats.map(parse_worker_stats).transpose()?;
         match features::ci_runs::complete_job(
             &self.state.database,
             worker.id,
             job_id,
             lease_id,
             &completion,
+            stats.as_ref(),
         )
         .await
         .map_err(|error| crate::grpc::database_status(&error))?
         {
-            database::queries::ci_runs::CompleteJobOutcome::Completed { job, run } => {
+            database::queries::ci_runs::CompleteJobOutcome::Completed { job, run, .. } => {
                 Ok(tonic::Response::new(crate::proto::CompleteJobResponse {
                     job: Some(proto_job(&job)),
                     run: Some(proto_run(&run)),
@@ -1065,15 +1260,24 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         let request = request.into_inner();
         let labels = database::types::ci::Labels::parse(request.labels)
             .map_err(|error| tonic::Status::invalid_argument(format!("labels: {error}")))?;
+        let machine_name =
+            request.machine_name.map(database::types::ci::WorkerName::parse).transpose().map_err(
+                |error| tonic::Status::invalid_argument(format!("machine_name: {error}")),
+            )?;
         let duration = match request.ttl {
             None => features::ci_workers::PAIRING_TOKEN_TTL_DEFAULT,
             Some(duration) => parse_duration(duration, "ttl")?,
         };
         let ttl = database::queries::ci_workers::PairingTokenTtl::try_new(duration)
             .map_err(|error| tonic::Status::invalid_argument(format!("ttl: {error}")))?;
-        let issued = features::ci_workers::create_pairing_token(&self.state.database, &labels, ttl)
-            .await
-            .map_err(|error| worker_feature_status(&error))?;
+        let issued = features::ci_workers::create_pairing_token(
+            &self.state.database,
+            &labels,
+            machine_name,
+            ttl,
+        )
+        .await
+        .map_err(|error| worker_feature_status(&error))?;
         Ok(tonic::Response::new(crate::proto::CreatePairingTokenResponse {
             token_id: *issued.id,
             token: (*issued.token).clone(),
@@ -1261,6 +1465,11 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                     "another project already uses this GitHub repository",
                 ))
             },
+            database::queries::ci_projects::UpsertProjectOutcome::ManagedInGit => {
+                Err(tonic::Status::failed_precondition(
+                    "project is managed in git; edit projects.toml instead",
+                ))
+            },
         }
     }
 
@@ -1417,6 +1626,9 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             },
             database::queries::ci_runs::CreateRunOutcome::ProjectDisabled => {
                 Err(tonic::Status::failed_precondition("project is disabled"))
+            },
+            database::queries::ci_runs::CreateRunOutcome::AppNotInstalled => {
+                Err(tonic::Status::failed_precondition("GitHub App is not installed on project"))
             },
             database::queries::ci_runs::CreateRunOutcome::InvalidTriggerRef => Err(
                 tonic::Status::invalid_argument("pull_request runs must use a refs/pull/ ref_name"),

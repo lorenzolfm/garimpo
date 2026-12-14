@@ -133,7 +133,7 @@ impl Worker {
         let (stop, guard) = stop::new();
         let running = tokio::spawn(garimpo::outbox::run(
             outbox,
-            garimpo::outbox::Context { database },
+            garimpo::outbox::Context { database, github: None },
             sessions,
             stop,
         ));

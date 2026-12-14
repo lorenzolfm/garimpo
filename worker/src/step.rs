@@ -432,6 +432,7 @@ pub fn skipped_outcome(step_name: &str, reason: StepSkipReason) -> StepOutcome {
     let empty_logs = crate::logs::LogSummary {
         chunks_emitted: 0,
         total_bytes: 0,
+        dropped_bytes: 0,
         truncated: false,
         tail_text: String::new(),
     };

@@ -1,0 +1,248 @@
+# GitOps Runbook: Projects and Machine Enrollment
+
+Every repository garimpo builds and every machine allowed to run jobs is declared in git, never clicked together in the web UI.
+
+- **Projects** live in `projects.toml`, mounted into `deploy/garimpo` from a ConfigMap in `lorenzolfm/homelab` (`apps/garimpo/`) and pointed to by `PROJECTS_FILE`.
+- **Machines** enroll using one-time, machine-bound pairing tokens minted by the `garimpo` CLI (`garimpo admin pairing-token create`) and stored encrypted in git (`kubeseal` in `lorenzolfm/homelab`, `sops` in `lorenzolfm/nixos`).
+
+The server image is distroless (no shell, no `PATH`), so all CLI commands in Kubernetes invoke PID 1's binary via `/proc/1/exe`:
+
+```bash
+kubectl exec deploy/garimpo -c garimpo -- /proc/1/exe <subcommand>
+```
+
+---
+
+## 1. Declarative `projects.toml` Layout
+
+`garimpo` reads `PROJECTS_FILE` at boot (failing boot if the file is missing or invalid) and reloads it automatically on change (polling every 5 seconds so Kubernetes ConfigMap symlink swaps are picked up cleanly without restarting the pod).
+
+- Projects in `projects.toml` are upserted with `managed_in_git = true` and shown **read-only** in `/projects` with a **managed in git** badge.
+- `installation_id` is optional in both `[defaults]` and `[[projects]]`. When omitted, `garimpo` resolves it at load time using the GitHub App JWT (`GET /repos/{owner}/{repo}/installation`), caches it per repository, and refreshes it automatically on `404`/`401` (for example, after reinstalling the App). An explicit `installation_id` still overrides automatic lookup.
+- If the GitHub App is not installed on a declared repository, `garimpo` logs an error naming the repository, continues booting, and marks the project **App not installed** in `/projects` (and retries resolution automatically once the App is installed).
+- Removing a project from `projects.toml` sets `enabled = false` and emits one log line (`disabled project removed from projects.toml`). The project row and all its past runs stay intact and visible in `/runs`.
+- Reload errors (syntax error, duplicate slug/repo, invalid field) are logged and ignored without modifying or disabling existing projects.
+
+### ConfigMap and Deployment Wiring (`lorenzolfm/homelab` `apps/garimpo/`)
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: garimpo-projects
+  namespace: default
+data:
+  projects.toml: |
+    [defaults]
+    default_branch = "main"
+    visibility = "private"
+    trusted_authors = ["lorenzolfm"]
+    allow_forks = false
+    default_labels = ["nix"]
+
+    [[projects]]
+    slug = "ci"
+    repo = "lorenzolfm/ci"
+    github_repo_id = 987654321
+    visibility = "public"
+    default_labels = ["nix"]
+
+    [[projects]]
+    repo = "lorenzolfm/elo"
+    github_repo_id = 123456789
+    enabled = true
+```
+
+Mount it in `deploy/garimpo`:
+
+```yaml
+env:
+  - name: PROJECTS_FILE
+    value: /etc/garimpo/projects.toml
+volumeMounts:
+  - name: projects-config
+    mountPath: /etc/garimpo
+    readOnly: true
+volumes:
+  - name: projects-config
+    configMap:
+      name: garimpo-projects
+```
+
+### Field Reference
+
+| Section | Field | Required | Default | Notes |
+| --- | --- | --- | --- | --- |
+| `[defaults]` | `installation_id` | No | Auto-resolved | Optional fallback GitHub App installation ID for all projects. When omitted (and not set per project), resolved via `GET /repos/{owner}/{repo}/installation`. |
+| `[defaults]` | `default_branch` | No | `"main"` | Fallback default branch. |
+| `[defaults]` | `visibility` | No | `"private"` | `"public"` or `"private"` (fail-closed default: `"private"`). |
+| `[defaults]` | `trusted_authors` | No | — | Non-empty list of GitHub logins trusted to trigger runs. |
+| `[defaults]` | `allow_forks` | No | `false` | Fail-closed default: `false`. |
+| `[defaults]` | `default_labels` | No | `[]` | Default worker labels required by jobs. |
+| `[[projects]]` | `repo` | **Yes** | — | `"owner/name"` format. |
+| `[[projects]]` | `github_repo_id` | **Yes** | — | Positive numeric GitHub repository ID. |
+| `[[projects]]` | `slug` | No | Lowercase repo name | Lowercase words joined by `-`, max 64 bytes. |
+| `[[projects]]` | `installation_id` | No | `[defaults]` or auto-resolved | Optional positive GitHub App installation ID; overrides `[defaults]` and automatic lookup when set. |
+| `[[projects]]` | `trusted_authors` | Unless in `[defaults]` | `[defaults]` | Must be non-empty (fail-closed). |
+| `[[projects]]` | `enabled` | No | `true` | Set `false` to disable without removing the block. |
+| `[[projects]]` | `visibility` | No | `[defaults]` | `"public"` or `"private"`. |
+| `[[projects]]` | `default_branch` | No | `[defaults]` | Non-empty branch name. |
+| `[[projects]]` | `default_labels` | No | `[defaults]` | Unique worker labels (at most 32). |
+| `[[projects]]` | `allow_forks` | No | `[defaults]` | Boolean. |
+| `[[projects]]` | `config_override_toml` | No | — | Optional inline project config override. |
+
+---
+
+## 2. Add a Repo
+
+1. Look up the repository's numeric GitHub ID (and verify the GitHub App is installed on it):
+
+   ```bash
+   gh api repos/lorenzolfm/<repo> --jq '{full_name, id, private, default_branch}'
+   ```
+
+2. Add a `[[projects]]` block to the `garimpo-projects` ConfigMap in `lorenzolfm/homelab` (`apps/garimpo/`):
+
+   ```toml
+   [[projects]]
+   repo = "lorenzolfm/<repo>"
+   github_repo_id = <numeric-id>
+   visibility = "private"
+   default_labels = ["nix"]
+   ```
+
+3. Open a PR in `lorenzolfm/homelab`, merge it, and wait for Argo CD to sync the ConfigMap.
+4. Within ~1 minute (kubelet ConfigMap propagation + 5-second reload tick), verify:
+   - `kubectl logs deploy/garimpo -c garimpo` shows `reloaded projects from projects.toml` (and `resolved GitHub App installation ID for project` when `installation_id` was omitted).
+   - `/projects` lists the repo with the **managed in git** badge (or **App not installed** if the GitHub App still needs to be installed on that repository).
+   - Pushing a commit or opening a PR triggers a build with no UI configuration step.
+
+### Remove or Disable a Repo
+
+1. Either delete its `[[projects]]` block from `projects.toml` (or set `enabled = false`), open a PR in `lorenzolfm/homelab`, and let Argo CD sync.
+2. When removed from `projects.toml`, `garimpo` sets `enabled = false` and emits one log line:
+   `disabled project removed from projects.toml`.
+3. Verify:
+   - `/projects` shows the project marked **managed in git** and **disabled** ("Run now" is disabled, webhooks reject new runs).
+   - Past runs remain visible in `/runs` and `/runs/<id>`.
+
+---
+
+## 3. Add a Machine
+
+Pairing tokens are single-use, expire in at most 24 hours (`--ttl <=24h`), and are bound to the declared `--machine <name>`. A worker with a different `--name` is rejected with `PermissionDenied` without consuming the token.
+
+### Step 1: Mint a Machine-Bound Pairing Token
+
+Run against the `garimpo` pod. **stdout prints only the raw token** (suitable for direct piping into `kubeseal` or `sops`), while human-readable metadata (`token id`, `machine`, `expires_at`) goes to stderr:
+
+```bash
+kubectl exec deploy/garimpo -c garimpo -- \
+  /proc/1/exe admin pairing-token create \
+    --machine <machine-name> \
+    --ttl 24h \
+    --label nix
+```
+
+- `--machine <name>` must match the worker's `--name` (lowercase words joined by `-`, e.g., `homelab-2`, `desktop`, `macbook`).
+- `--ttl` accepts `s`, `m`, `h` units (e.g. `15m`, `1h`, `24h`; defaults to `15m`; maximum `24h`).
+- `--label` is optional and repeatable; server-side labels on the token are merged into the worker's labels on pairing.
+
+### Step 2a: Enroll a Homelab Kubernetes Worker (`kubeseal`)
+
+Pipe the token straight into a SealedSecret in `lorenzolfm/homelab` (`apps/garimpo/`):
+
+```bash
+kubectl exec deploy/garimpo -c garimpo -- \
+  /proc/1/exe admin pairing-token create --machine homelab-2 --ttl 24h \
+  | kubectl create secret generic garimpo-worker-homelab-2-token \
+      --namespace default \
+      --from-file=token=/dev/stdin \
+      --dry-run=client -o yaml \
+  | kubeseal --scope strict --format yaml \
+  > apps/garimpo/garimpo-worker-homelab-2-token.sealedsecret.yaml
+```
+
+Commit and push the SealedSecret + worker manifest (`--name homelab-2`, `--token-file /run/secrets/token`, `--state-dir /var/lib/garimpo-worker`). Once Argo CD syncs and the worker starts:
+- On first boot (no `<state-dir>/credential`), `garimpo-worker` redeems `--token-file`, writes `<state-dir>/credential` (`0600`), and begins heartbeating.
+- On subsequent restarts, `garimpo-worker` uses `<state-dir>/credential` directly; the consumed pairing token is ignored.
+
+### Step 2b: Enroll a NixOS or nix-darwin Machine (`sops`)
+
+1. Put the token from `garimpo admin pairing-token create --machine <name> --ttl 24h` into the host's sops secret file in `lorenzolfm/nixos`:
+
+   ```bash
+   TOKEN="$(kubectl exec deploy/garimpo -c garimpo -- \
+     /proc/1/exe admin pairing-token create --machine desktop --ttl 24h)"
+   sops --set "[\"garimpo_worker_token\"] \"${TOKEN}\"" secrets/desktop.yaml
+   unset TOKEN
+   ```
+
+2. Point `services.garimpo-worker` at the decrypted sops path:
+
+   ```nix
+   services.garimpo-worker = {
+     enable = true;
+     name = "desktop";
+     serverUrl = "http://garimpo.tail174781.ts.net:50051";
+     tokenFile = config.sops.secrets.garimpo_worker_token.path;
+     stateDir = "/var/lib/garimpo-worker";
+     labels = [ "desktop" "nix" ];
+   };
+   ```
+
+3. Commit, push, and rebuild the host (`nixos-rebuild switch` or `darwin-rebuild switch`).
+
+### Step 3: Verify Online Status
+
+- Open `/machines` in the web UI (auto-refreshes every 5 seconds) — the machine appears **online** with its platform, hardware, capabilities, labels, and heartbeat timestamp, with no UI enrollment step.
+- Or check from the CLI:
+
+  ```bash
+  kubectl exec deploy/garimpo -c garimpo -- /proc/1/exe admin worker list
+  ```
+
+---
+
+## 4. Re-Pair a Machine That Lost Its State Directory
+
+Because `garimpo` enforces one active (non-revoked) worker per machine name, a machine whose `--state-dir` (specifically `<state-dir>/credential`) was wiped cannot pair under the same name until the old worker record is revoked.
+
+1. **Revoke the old worker record** (this immediately invalidates the lost credential, marks the old row `revoked`, and releases any stale leases):
+
+   ```bash
+   kubectl exec deploy/garimpo -c garimpo -- \
+     /proc/1/exe admin worker revoke --machine <machine-name>
+   ```
+
+2. **Mint a fresh pairing token** bound to `<machine-name>`:
+
+   ```bash
+   kubectl exec deploy/garimpo -c garimpo -- \
+     /proc/1/exe admin pairing-token create --machine <machine-name> --ttl 1h
+   ```
+
+3. **Update the encrypted token in git** (`kubeseal` SealedSecret in `lorenzolfm/homelab` or `sops` secret in `lorenzolfm/nixos`), commit, and sync/switch.
+4. **Ensure `<state-dir>/credential` is absent** on the machine (already gone if the state dir was lost) and restart the worker (`kubectl rollout restart` or `systemctl restart garimpo-worker` / `launchctl kickstart`).
+5. **Verify** in `/machines` (or `admin worker list`) that the new worker row for `<machine-name>` is **online** (the old row stays visible in history as **revoked**).
+
+---
+
+## 5. Revoke a Machine
+
+To permanently decommission a machine or respond to a suspected credential compromise:
+
+1. **Revoke immediately in the control plane** (clears `token_sha256`, transitions status to `revoked`, terminates active leases, and reports failed Check Runs to GitHub):
+
+   ```bash
+   kubectl exec deploy/garimpo -c garimpo -- \
+     /proc/1/exe admin worker revoke --machine <machine-name>
+   ```
+
+   Running workers receive `Unauthenticated` on their next heartbeat and exit cleanly.
+
+2. **Remove the machine from git**:
+   - **Homelab**: remove the worker deployment and SealedSecret from `lorenzolfm/homelab` `apps/garimpo/` and merge.
+   - **NixOS / nix-darwin**: set `services.garimpo-worker.enable = false`, remove the sops token entry in `lorenzolfm/nixos`, and switch.
+3. **Clean up local state** on the retired host if desired (`rm -rf /var/lib/garimpo-worker`).
+4. **Verify** in `/machines` or `admin worker list` that `<machine-name>` shows as **revoked**.
