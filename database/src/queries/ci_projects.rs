@@ -29,9 +29,24 @@ pub struct Project {
     pub config_override_toml: Option<crate::types::ci::ConfigToml>,
     pub enabled: bool,
     pub managed_in_git: bool,
-    pub last_run_has_x86_64_linux_checks: Option<bool>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedProject {
+    pub project: Project,
+    pub last_run_has_x86_64_linux_checks: Option<bool>,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+pub struct ProjectRepoIdentity {
+    pub github_owner: crate::types::ci::GithubLogin,
+    pub github_repo: crate::types::ci::GithubRepoName,
+    pub github_repo_id: Option<crate::types::PositiveBigint>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -56,10 +71,7 @@ struct ProjectRow {
 }
 
 impl Project {
-    fn from_row(
-        row: ProjectRow,
-        last_run_has_x86_64_linux_checks: Option<bool>,
-    ) -> Result<Self, crate::Error> {
+    fn from_row(row: ProjectRow) -> Result<Self, crate::Error> {
         let ProjectRow {
             id,
             slug,
@@ -101,7 +113,6 @@ impl Project {
             config_override_toml,
             enabled,
             managed_in_git: managed_in_git.is_some(),
-            last_run_has_x86_64_linux_checks,
             created_at,
             updated_at,
         })
@@ -252,9 +263,7 @@ pub async fn upsert_project(
     .await
     .map_err(map_project_repo_conflict)?;
     match row {
-        Some(project) => {
-            Ok(UpsertProjectOutcome::Upserted(Box::new(Project::from_row(project, None)?)))
-        },
+        Some(project) => Ok(UpsertProjectOutcome::Upserted(Box::new(Project::from_row(project)?))),
         None => Ok(UpsertProjectOutcome::ManagedInGit),
     }
 }
@@ -624,7 +633,7 @@ pub async fn reconcile_git_projects(
                     .map_err(map_reconcile_project_conflict)?
             };
         kept_ids.push(row.id);
-        upserted.push(Project::from_row(row, None)?);
+        upserted.push(Project::from_row(row)?);
     }
     assert_eq!(upserted.len(), entries.len());
     assert_eq!(kept_ids.len(), entries.len());
@@ -661,7 +670,7 @@ struct LatestFlakeChecksRow {
 pub async fn list_projects(
     connection: &mut crate::ReadConnection<'_>,
     limit: std::num::NonZeroU16,
-) -> Result<Vec<Project>, crate::Error> {
+) -> Result<Vec<ListedProject>, crate::Error> {
     let rows: Vec<ProjectRow> = crate::schema::projects::table
         .select(ProjectRow::as_select())
         .order(crate::schema::projects::id.asc())
@@ -681,19 +690,39 @@ pub async fn list_projects(
         .select(LatestFlakeChecksRow::as_select())
         .load_at_most(connection, checks_limit)
         .await?;
-    let checks_by_project: std::collections::BTreeMap<crate::types::ProjectId, bool> =
-        latest_checks
-            .into_iter()
-            .filter_map(|row| {
-                row.root_flake_has_x86_64_linux_checks.map(|value| (row.project_id, value))
-            })
-            .collect();
+    assert!(latest_checks.len() <= project_ids.len());
+    let mut checks_by_project = std::collections::BTreeMap::new();
+    for row in latest_checks {
+        let Some(value) = row.root_flake_has_x86_64_linux_checks else {
+            return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!(
+                    "project {}: IS NOT NULL filter returned NULL \
+                     root_flake_has_x86_64_linux_checks",
+                    *row.project_id
+                )
+                .into(),
+            )));
+        };
+        let previous = checks_by_project.insert(row.project_id, value);
+        assert!(previous.is_none(), "DISTINCT ON (project_id) returned duplicate project_id");
+    }
     rows.into_iter()
         .map(|row| {
-            let has_checks = checks_by_project.get(&row.id).copied();
-            Project::from_row(row, has_checks)
+            let last_run_has_x86_64_linux_checks = checks_by_project.get(&row.id).copied();
+            Ok(ListedProject { project: Project::from_row(row)?, last_run_has_x86_64_linux_checks })
         })
         .collect()
+}
+
+pub async fn list_project_repo_identities(
+    connection: &mut crate::ReadConnection<'_>,
+    limit: std::num::NonZeroU16,
+) -> Result<Vec<ProjectRepoIdentity>, crate::Error> {
+    crate::schema::projects::table
+        .select(ProjectRepoIdentity::as_select())
+        .order(crate::schema::projects::id.asc())
+        .load_up_to(connection, limit)
+        .await
 }
 
 pub async fn get_project(
@@ -705,7 +734,7 @@ pub async fn get_project(
         .select(ProjectRow::as_select())
         .load_one(connection)
         .await?;
-    Project::from_row(row, None)
+    Project::from_row(row)
 }
 
 pub async fn find_project_by_id(
@@ -717,7 +746,7 @@ pub async fn find_project_by_id(
         .select(ProjectRow::as_select())
         .load_at_most_one(connection)
         .await?;
-    row.map(|row| Project::from_row(row, None)).transpose()
+    row.map(Project::from_row).transpose()
 }
 
 pub async fn find_project_by_slug(
@@ -729,7 +758,7 @@ pub async fn find_project_by_slug(
         .select(ProjectRow::as_select())
         .load_at_most_one(connection)
         .await?;
-    row.map(|row| Project::from_row(row, None)).transpose()
+    row.map(Project::from_row).transpose()
 }
 
 pub async fn find_project_by_github_repo_id(
@@ -741,7 +770,7 @@ pub async fn find_project_by_github_repo_id(
         .select(ProjectRow::as_select())
         .load_at_most_one(connection)
         .await?;
-    row.map(|row| Project::from_row(row, None)).transpose()
+    row.map(Project::from_row).transpose()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

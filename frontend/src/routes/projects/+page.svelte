@@ -240,24 +240,24 @@
       </p>
     </div>
 
-    {#if data.undeclaredProblem}
+    {#if data.undeclaredState.kind === "error"}
       <p
         role="alert"
         class="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
       >
-        Could not list repositories visible to the GitHub App: {data.undeclaredProblem}
+        Could not list repositories visible to the GitHub App: {data.undeclaredState.problem}
       </p>
-    {:else if !data.githubAppConfigured}
+    {:else if data.undeclaredState.kind === "not_configured"}
       <p class="text-xs text-zinc-500">
         GitHub App is not configured; undeclared repository discovery is inactive.
       </p>
-    {:else if data.undeclaredRepos.length === 0}
+    {:else if data.undeclaredState.repos.length === 0}
       <p class="text-xs text-zinc-500">
         Every repository visible to the GitHub App is already declared.
       </p>
     {:else}
       <ul class="divide-y divide-zinc-800 rounded-lg border border-zinc-800 bg-zinc-900/40">
-        {#each data.undeclaredRepos as repo (repo.githubRepoId)}
+        {#each data.undeclaredState.repos as repo (repo.githubRepoId)}
           <li class="space-y-2.5 px-5 py-4">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex flex-wrap items-center gap-2">

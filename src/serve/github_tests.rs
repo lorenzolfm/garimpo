@@ -134,6 +134,7 @@ struct MockGithubState {
     stale_installations:
         tokio::sync::Mutex<std::collections::BTreeMap<i64, axum::http::StatusCode>>,
     fail_installation_lookup: std::sync::atomic::AtomicBool,
+    rate_limit_repo_lookup: std::sync::atomic::AtomicBool,
     token_per_installation: std::sync::atomic::AtomicBool,
     fail_first_check_run_create: std::sync::atomic::AtomicBool,
     fail_first_clone_token: std::sync::atomic::AtomicBool,
@@ -156,6 +157,7 @@ impl MockGithubState {
             repos: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             stale_installations: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             fail_installation_lookup: std::sync::atomic::AtomicBool::new(false),
+            rate_limit_repo_lookup: std::sync::atomic::AtomicBool::new(false),
             token_per_installation: std::sync::atomic::AtomicBool::new(false),
             fail_first_check_run_create: std::sync::atomic::AtomicBool::new(fail_first_create),
             fail_first_clone_token: std::sync::atomic::AtomicBool::new(false),
@@ -298,6 +300,12 @@ async fn mock_github_handler(
                 axum::Json(serde_json::json!({ "message": "expected metadata token" })),
             );
         };
+        if state.rate_limit_repo_lookup.load(std::sync::atomic::Ordering::SeqCst) {
+            return (
+                axum::http::StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({ "message": "API rate limit exceeded" })),
+            );
+        }
         let key = repo_path.to_ascii_lowercase();
         let found = state
             .repos
@@ -2385,10 +2393,13 @@ repo = \"lorenzolfm/unseen\"
         .await
         .unwrap()
         .into_inner();
-    assert!(undeclared.github_app_configured);
-    assert_eq!(undeclared.error, None);
-    assert_eq!(undeclared.repos.len(), 1);
-    let serialmint = &undeclared.repos[0];
+    let Some(crate::proto::list_undeclared_repos_response::Outcome::Listed(undeclared_list)) =
+        undeclared.outcome
+    else {
+        panic!("expected Listed outcome, got {:?}", undeclared.outcome);
+    };
+    assert_eq!(undeclared_list.repos.len(), 1);
+    let serialmint = &undeclared_list.repos[0];
     assert_eq!(serialmint.github_owner, "lorenzolfm");
     assert_eq!(serialmint.github_repo, "serialmint");
     assert_eq!(serialmint.github_repo_id, 710_002);
@@ -2542,6 +2553,124 @@ repo = \"lorenzolfm/unseen\"
     let unseen_after = after_retry.iter().find(|project| project.slug == "unseen").unwrap();
     assert_eq!(unseen_after.github_repo_id, Some(710_003));
     assert_eq!(unseen_after.installation_id, Some(888_001));
+
+    drop(std::fs::remove_file(&path));
+}
+
+#[tokio::test]
+async fn repo_id_lookup_preserves_id_on_403_and_refreshes_stale_installation_on_retry() {
+    let harness = WalkingHarness::start(false).await;
+    harness.mock_state.token_per_installation.store(true, std::sync::atomic::Ordering::SeqCst);
+    harness.mock_state.repos.lock().await.insert(
+        "lorenzolfm/elo".to_owned(),
+        MockGithubRepo {
+            id: 720_001,
+            owner: "lorenzolfm".to_owned(),
+            name: "elo".to_owned(),
+            installation_id: 889_001,
+            private: true,
+            default_branch: "main".to_owned(),
+            archived: false,
+        },
+    );
+    harness
+        .mock_state
+        .installations
+        .lock()
+        .await
+        .insert("lorenzolfm/reinstalled".to_owned(), 889_001);
+
+    let path = temp_projects_toml_path("403-and-stale-inst");
+    let toml_v1 = "\
+[defaults]
+trusted_authors = [\"lorenzolfm\"]
+
+[[projects]]
+slug = \"elo\"
+repo = \"lorenzolfm/elo\"
+
+[[projects]]
+slug = \"reinstalled\"
+repo = \"lorenzolfm/reinstalled\"
+";
+    std::fs::write(&path, toml_v1).unwrap();
+    let initial =
+        crate::projects_file::sync_boot(&harness.public_db, &path, Some(&harness.github_client))
+            .await
+            .unwrap();
+
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel);
+
+    harness
+        .github_client
+        .evict_cached_repo_id(
+            &database::types::ci::GithubLogin::parse("lorenzolfm").unwrap(),
+            &database::types::ci::GithubRepoName::parse("elo").unwrap(),
+        )
+        .await;
+    harness.mock_state.rate_limit_repo_lookup.store(true, std::sync::atomic::Ordering::SeqCst);
+    let toml_v2 = format!("{toml_v1}\n# trigger reload\n");
+    std::fs::write(&path, &toml_v2).unwrap();
+    let mut watch_state = initial.into_watch_state();
+    crate::projects_file::watch_tick(
+        &harness.public_db,
+        &path,
+        Some(&harness.github_client),
+        &mut watch_state,
+    )
+    .await;
+    harness.mock_state.rate_limit_repo_lookup.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let after_403 = control
+        .list_projects(crate::proto::ListProjectsRequest { limit: Some(50) })
+        .await
+        .unwrap()
+        .into_inner()
+        .projects;
+    let elo = after_403.iter().find(|project| project.slug == "elo").unwrap();
+    assert_eq!(elo.github_repo_id, Some(720_001), "HTTP 403 must not wipe existing github_repo_id");
+    let reinstalled_before =
+        after_403.iter().find(|project| project.slug == "reinstalled").unwrap();
+    assert_eq!(reinstalled_before.installation_id, Some(889_001));
+    assert_eq!(reinstalled_before.github_repo_id, None);
+
+    harness.mock_state.installations.lock().await.remove("lorenzolfm/reinstalled");
+    harness.mock_state.repos.lock().await.insert(
+        "lorenzolfm/reinstalled".to_owned(),
+        MockGithubRepo {
+            id: 720_002,
+            owner: "lorenzolfm".to_owned(),
+            name: "reinstalled".to_owned(),
+            installation_id: 889_002,
+            private: true,
+            default_branch: "main".to_owned(),
+            archived: false,
+        },
+    );
+    watch_state.force_unresolved_retry_due();
+    crate::projects_file::watch_tick(
+        &harness.public_db,
+        &path,
+        Some(&harness.github_client),
+        &mut watch_state,
+    )
+    .await;
+
+    let after_retry = control
+        .list_projects(crate::proto::ListProjectsRequest { limit: Some(50) })
+        .await
+        .unwrap()
+        .into_inner()
+        .projects;
+    let reinstalled_after =
+        after_retry.iter().find(|project| project.slug == "reinstalled").unwrap();
+    assert_eq!(reinstalled_after.installation_id, Some(889_002));
+    assert_eq!(reinstalled_after.github_repo_id, Some(720_002));
 
     drop(std::fs::remove_file(&path));
 }

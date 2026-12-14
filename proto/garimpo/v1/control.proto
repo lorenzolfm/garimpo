@@ -92,10 +92,16 @@ message UndeclaredRepo {
   string projects_toml_snippet = 9;
 }
 
-message ListUndeclaredReposResponse {
+message UndeclaredRepoList {
   repeated UndeclaredRepo repos = 1;
-  bool github_app_configured = 2;
-  optional string error = 3;
+}
+
+message ListUndeclaredReposResponse {
+  oneof outcome {
+    google.protobuf.Empty not_configured = 1;
+    UndeclaredRepoList listed = 2;
+    string error = 3;
+  }
 }
 
 message TrustedAuthorsPolicyInput {

@@ -11,7 +11,9 @@ const MIRROR_COMMIT_REFS_MAX: usize = 64;
 const MIRROR_PRUNE_BATCH_MAX: usize = 256;
 const MIRROR_REF_LIST_BYTES_MAX: usize = 512 * 1024;
 const FLAKE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-const FLAKE_PROBE_OUTPUT_MAX_BYTES: u64 = 16 * 1024;
+const FLAKE_PROBE_OUTPUT_MAX_BYTES: usize = 16 * 1024;
+const FLAKE_PROBE_CHUNK_BYTES: usize = 4 * 1024;
+const FLAKE_PROBE_DRAIN_CHUNKS_MAX: usize = 1024;
 const NIX_BINARY: &str = "nix";
 const FLAKE_CHECKS_PROBE_EXPR: &str = "x: builtins.isAttrs x && builtins.attrNames x != []";
 
@@ -22,6 +24,8 @@ const _: () = assert!(MIRROR_PRUNE_BATCH_MAX > 0);
 const _: () = assert!(MIRROR_REF_LIST_BYTES_MAX > 0);
 const _: () = assert!(FLAKE_PROBE_TIMEOUT.as_secs() > 0);
 const _: () = assert!(FLAKE_PROBE_OUTPUT_MAX_BYTES > 0);
+const _: () = assert!(FLAKE_PROBE_CHUNK_BYTES > 0);
+const _: () = assert!(FLAKE_PROBE_DRAIN_CHUNKS_MAX > 0);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ending {
@@ -644,27 +648,43 @@ fn classify_flake_checks_probe(success: bool, stdout: &[u8], stderr: &[u8]) -> O
     if stderr_text.contains("does not provide attribute") { Some(false) } else { None }
 }
 
-async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
+async fn read_bounded_tail<R: tokio::io::AsyncRead + Unpin>(
     stream: Option<R>,
-    max_bytes: u64,
+    max_bytes: usize,
 ) -> Vec<u8> {
     use tokio::io::AsyncReadExt as _;
 
-    let Some(reader) = stream else {
+    assert!(max_bytes > 0);
+    let Some(mut reader) = stream else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    let read_result = reader.take(max_bytes).read_to_end(&mut out).await;
-    if let Err(error) = read_result {
-        tracing::debug!(%error, "reading flake probe output failed");
+    let mut out = Vec::with_capacity(max_bytes.saturating_add(FLAKE_PROBE_CHUNK_BYTES));
+    let mut chunk = [0_u8; FLAKE_PROBE_CHUNK_BYTES];
+    for _ in 0..FLAKE_PROBE_DRAIN_CHUNKS_MAX {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(read) => {
+                out.extend_from_slice(&chunk[..read]);
+                if out.len() > max_bytes {
+                    let excess = out.len() - max_bytes;
+                    out.drain(..excess);
+                }
+                assert!(out.len() <= max_bytes);
+            },
+            Err(error) => {
+                tracing::debug!(%error, "reading flake probe output failed");
+                break;
+            },
+        }
     }
+    assert!(out.len() <= max_bytes);
     out
 }
 
 async fn probe_root_flake_x86_64_linux_checks_with_binary(
     source: &std::path::Path,
     env: &[(String, String)],
-    shutdown: &tokio_util::sync::CancellationToken,
+    stopper: &mut crate::process::Stopper,
     nix_binary: &str,
 ) -> Option<bool> {
     if !source.join(crate::config::FLAKE_FILE_NAME).is_file() {
@@ -688,6 +708,7 @@ async fn probe_root_flake_x86_64_linux_checks_with_binary(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true);
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -696,35 +717,53 @@ async fn probe_root_flake_x86_64_linux_checks_with_binary(
             return None;
         },
     };
+    let group =
+        child.id().and_then(|id| i32::try_from(id).ok()).and_then(rustix::process::Pid::from_raw);
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let run_probe = async {
-        let (stdout_bytes, stderr_bytes, status) = tokio::join!(
-            read_bounded_stream(stdout, FLAKE_PROBE_OUTPUT_MAX_BYTES),
-            read_bounded_stream(stderr, FLAKE_PROBE_OUTPUT_MAX_BYTES),
-            child.wait(),
-        );
-        status.ok().and_then(|exit| {
-            classify_flake_checks_probe(exit.success(), &stdout_bytes, &stderr_bytes)
-        })
+    let result = {
+        let run_probe = async {
+            let (stdout_bytes, stderr_bytes, status) = tokio::join!(
+                read_bounded_tail(stdout, FLAKE_PROBE_OUTPUT_MAX_BYTES),
+                read_bounded_tail(stderr, FLAKE_PROBE_OUTPUT_MAX_BYTES),
+                child.wait(),
+            );
+            match status {
+                Ok(exit) => {
+                    classify_flake_checks_probe(exit.success(), &stdout_bytes, &stderr_bytes)
+                },
+                Err(error) => {
+                    tracing::debug!(%error, "waiting for root flake probe process failed");
+                    None
+                },
+            }
+        };
+        tokio::select! {
+            biased;
+            cause = stopper.wait() => {
+                tracing::debug!(?cause, "root flake checks.x86_64-linux probe stopped");
+                None
+            },
+            () = tokio::time::sleep(FLAKE_PROBE_TIMEOUT) => {
+                tracing::debug!("root flake checks.x86_64-linux probe timed out");
+                None
+            },
+            result = run_probe => result,
+        }
     };
-    tokio::select! {
-        biased;
-        () = shutdown.cancelled() => None,
-        () = tokio::time::sleep(FLAKE_PROBE_TIMEOUT) => {
-            tracing::debug!("root flake checks.x86_64-linux probe timed out");
-            None
-        },
-        result = run_probe => result,
+    if let Some(group) = group {
+        crate::process::signal_group(group, rustix::process::Signal::KILL);
     }
+    drop(child.wait().await);
+    result
 }
 
 async fn probe_root_flake_x86_64_linux_checks(
     source: &std::path::Path,
     env: &[(String, String)],
-    shutdown: &tokio_util::sync::CancellationToken,
+    stopper: &mut crate::process::Stopper,
 ) -> Option<bool> {
-    probe_root_flake_x86_64_linux_checks_with_binary(source, env, shutdown, NIX_BINARY).await
+    probe_root_flake_x86_64_linux_checks_with_binary(source, env, stopper, NIX_BINARY).await
 }
 
 async fn execute(
@@ -872,7 +911,7 @@ async fn execute(
                 | crate::proto::complete_job_request::Outcome::Failed(_)
         )
     ) {
-        probe_root_flake_x86_64_linux_checks(&source, &env, &context.shutdown).await
+        probe_root_flake_x86_64_linux_checks(&source, &env, stopper).await
     } else {
         None
     };
@@ -1150,17 +1189,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flake_checks_probe_detects_missing_flake_and_runs_nix_probe() {
+    async fn flake_checks_probe_detects_missing_flake_and_drains_large_stderr() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let dir =
             std::env::temp_dir().join(format!("garimpo-flake-probe-test-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir).unwrap();
-        let shutdown = tokio_util::sync::CancellationToken::new();
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
 
         let no_flake = crate::job::probe_root_flake_x86_64_linux_checks_with_binary(
             &dir,
             &[],
-            &shutdown,
+            &mut stopper,
             "/nonexistent/nix",
         )
         .await;
@@ -1170,11 +1215,55 @@ mod tests {
         let missing_bin = crate::job::probe_root_flake_x86_64_linux_checks_with_binary(
             &dir,
             &[],
-            &shutdown,
+            &mut stopper,
             "/nonexistent/nix",
         )
         .await;
         assert_eq!(missing_bin, None);
+
+        let env = [("PATH".to_owned(), crate::secrets::WorkerRuntimeEnv::from_host_minimal().path)];
+        let noisy_ok = dir.join("fake-nix-ok.sh");
+        std::fs::write(
+            &noisy_ok,
+            concat!(
+                "#!/bin/sh\n",
+                "awk 'BEGIN { for (i = 0; i < 600; i++) ",
+                "print \"warning: verbose nix eval line \" i }' >&2\n",
+                "printf 'true\\n'\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&noisy_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let noisy_ok_result = crate::job::probe_root_flake_x86_64_linux_checks_with_binary(
+            &dir,
+            &env,
+            &mut stopper,
+            noisy_ok.to_str().unwrap(),
+        )
+        .await;
+        assert_eq!(noisy_ok_result, Some(true));
+
+        let noisy_missing = dir.join("fake-nix-missing.sh");
+        std::fs::write(
+            &noisy_missing,
+            concat!(
+                "#!/bin/sh\n",
+                "awk 'BEGIN { for (i = 0; i < 600; i++) ",
+                "print \"warning: verbose nix eval line \" i }' >&2\n",
+                "echo \"error: flake does not provide attribute 'checks.x86_64-linux'\" >&2\n",
+                "exit 1\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&noisy_missing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let noisy_missing_result = crate::job::probe_root_flake_x86_64_linux_checks_with_binary(
+            &dir,
+            &env,
+            &mut stopper,
+            noisy_missing.to_str().unwrap(),
+        )
+        .await;
+        assert_eq!(noisy_missing_result, Some(false));
 
         drop(std::fs::remove_dir_all(&dir));
     }

@@ -506,6 +506,23 @@ pub enum GithubError {
     AppNotInstalled { owner: String, repo: String },
 }
 
+impl GithubError {
+    #[must_use]
+    pub fn operator_summary(&self) -> String {
+        match self {
+            Self::Jwt(_) => "GitHub App authentication failed".to_owned(),
+            Self::TlsConfig(_) => "GitHub TLS configuration error".to_owned(),
+            Self::Transport(_) => "GitHub API transport error".to_owned(),
+            Self::Timeout => "GitHub API request timed out".to_owned(),
+            Self::HttpStatus { status, .. } => format!("GitHub API returned HTTP {status}"),
+            Self::InvalidResponse(_) => "GitHub API returned an invalid response".to_owned(),
+            Self::AppNotInstalled { owner, repo } => {
+                format!("GitHub App is not installed on {owner}/{repo}")
+            },
+        }
+    }
+}
+
 impl std::fmt::Display for GithubError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -938,7 +955,7 @@ impl Client {
         .map_err(|_| GithubError::Timeout)?
         {
             Ok(response) => response,
-            Err(GithubError::HttpStatus { status: 403 | 404, .. }) => {
+            Err(GithubError::HttpStatus { status: 404, .. }) => {
                 return Ok(RepoIdLookup::NotVisible);
             },
             Err(error) => return Err(error),
@@ -1698,9 +1715,10 @@ impl features::github::AccessibleRepoLister for Client {
         >,
     > {
         Box::pin(async move {
-            self.list_accessible_repos()
-                .await
-                .map_err(|error| features::github::AccessibleReposError::new(error.to_string()))
+            self.list_accessible_repos().await.map_err(|error| {
+                tracing::warn!(%error, "failed to list repositories visible to GitHub App");
+                features::github::AccessibleReposError::new(error.operator_summary())
+            })
         })
     }
 }

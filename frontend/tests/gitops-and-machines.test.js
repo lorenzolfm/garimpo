@@ -38,9 +38,7 @@ describe("projects page", () => {
         data: {
           pageTitle: "Projects",
           problem: null,
-          githubAppConfigured: true,
-          undeclaredProblem: null,
-          undeclaredRepos: [],
+          undeclaredState: { kind: "listed", repos: [] },
           projects: [
             {
               id: "1",
@@ -93,9 +91,7 @@ describe("projects page", () => {
         data: {
           pageTitle: "Projects",
           problem: null,
-          githubAppConfigured: true,
-          undeclaredProblem: null,
-          undeclaredRepos: [],
+          undeclaredState: { kind: "listed", repos: [] },
           projects: [
             {
               id: "3",
@@ -131,21 +127,22 @@ describe("projects page", () => {
         data: {
           pageTitle: "Projects",
           problem: null,
-          githubAppConfigured: true,
-          undeclaredProblem: null,
           projects: [],
-          undeclaredRepos: [
-            {
-              repository: "lorenzolfm/serialmint",
-              githubRepoId: "9001",
-              visibility: "private",
-              defaultBranch: "main",
-              archived: false,
-              suggestedSlug: "serialmint",
-              projectsTomlSnippet:
-                '[[projects]]\nslug = "serialmint"\nrepo = "lorenzolfm/serialmint"',
-            },
-          ],
+          undeclaredState: {
+            kind: "listed",
+            repos: [
+              {
+                repository: "lorenzolfm/serialmint",
+                githubRepoId: "9001",
+                visibility: "private",
+                defaultBranch: "main",
+                archived: false,
+                suggestedSlug: "serialmint",
+                projectsTomlSnippet:
+                  '[[projects]]\nslug = "serialmint"\nrepo = "lorenzolfm/serialmint"',
+              },
+            ],
+          },
         },
         form: null,
       },

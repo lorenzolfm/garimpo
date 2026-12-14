@@ -2623,4 +2623,42 @@ async fn reconcile_nullable_github_repo_id_and_list_projects_reports_last_run_fl
         .await
         .unwrap();
     assert_eq!(after_run_two[0].last_run_has_x86_64_linux_checks, Some(true));
+
+    let pending_run = match setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await
+        .unwrap()
+    {
+        database::queries::ci_runs::CreateRunOutcome::Created(created) => created,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    let pending_run_id = pending_run.run.id;
+    let constraint_violation = setup
+        .database
+        .write(async move |connection| {
+            use database::Run as _;
+            use diesel::expression_methods::ExpressionMethods as _;
+            use diesel::query_dsl::QueryDsl as _;
+
+            diesel::update(
+                database::schema::runs::table.filter(database::schema::runs::id.eq(pending_run_id)),
+            )
+            .set(database::schema::runs::root_flake_has_x86_64_linux_checks.eq(Some(true)))
+            .execute_one(connection)
+            .await
+        })
+        .await;
+    assert!(
+        matches!(
+            constraint_violation,
+            Err(database::Error::Query(diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::CheckViolation,
+                ref info,
+            ))) if info.constraint_name() == Some("runs_flake_checks_requires_started")
+        ),
+        "expected runs_flake_checks_requires_started check violation, got {constraint_violation:?}"
+    );
 }

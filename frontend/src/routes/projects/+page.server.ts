@@ -66,7 +66,7 @@ export const load: PageServerLoad = async () => {
     problem = grpcProblem(projectsResult.reason);
   }
 
-  let undeclaredRepos: {
+  type UndeclaredRepoView = {
     repository: string;
     githubRepoId: string;
     visibility: string;
@@ -74,34 +74,53 @@ export const load: PageServerLoad = async () => {
     archived: boolean;
     suggestedSlug: string;
     projectsTomlSnippet: string;
-  }[] = [];
-  let githubAppConfigured = false;
-  let undeclaredProblem: string | null = null;
+  };
+  type UndeclaredState =
+    | { kind: "not_configured" }
+    | { kind: "listed"; repos: UndeclaredRepoView[] }
+    | { kind: "error"; problem: string };
+
+  let undeclaredState: UndeclaredState;
   if (undeclaredResult.status === "fulfilled") {
-    const response = undeclaredResult.value;
-    githubAppConfigured = response.githubAppConfigured;
-    undeclaredProblem = response.error ?? null;
-    undeclaredRepos = response.repos.map((repo) => ({
-      repository: `${repo.githubOwner}/${repo.githubRepo}`,
-      githubRepoId: repo.githubRepoId.toString(),
-      visibility: repo.visibility === ProjectVisibility.PRIVATE ? "private" : "public",
-      defaultBranch: repo.defaultBranch,
-      archived: repo.archived,
-      suggestedSlug: repo.suggestedSlug,
-      projectsTomlSnippet: repo.projectsTomlSnippet,
-    }));
+    const outcome = undeclaredResult.value.outcome;
+    switch (outcome.oneofKind) {
+      case "notConfigured":
+        undeclaredState = { kind: "not_configured" };
+        break;
+      case "listed":
+        undeclaredState = {
+          kind: "listed",
+          repos: outcome.listed.repos.map((repo) => ({
+            repository: `${repo.githubOwner}/${repo.githubRepo}`,
+            githubRepoId: repo.githubRepoId.toString(),
+            visibility: repo.visibility === ProjectVisibility.PRIVATE ? "private" : "public",
+            defaultBranch: repo.defaultBranch,
+            archived: repo.archived,
+            suggestedSlug: repo.suggestedSlug,
+            projectsTomlSnippet: repo.projectsTomlSnippet,
+          })),
+        };
+        break;
+      case "error":
+        undeclaredState = { kind: "error", problem: outcome.error };
+        break;
+      case undefined:
+        undeclaredState = {
+          kind: "error",
+          problem: "ListUndeclaredRepos returned an empty response.",
+        };
+        break;
+    }
   } else {
     console.error("ListUndeclaredRepos failed:", undeclaredResult.reason);
-    undeclaredProblem = grpcProblem(undeclaredResult.reason);
+    undeclaredState = { kind: "error", problem: grpcProblem(undeclaredResult.reason) };
   }
 
   return {
     pageTitle: "Projects",
     projects,
     problem,
-    undeclaredRepos,
-    githubAppConfigured,
-    undeclaredProblem,
+    undeclaredState,
   };
 };
 

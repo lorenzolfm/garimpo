@@ -416,7 +416,10 @@ fn proto_arch(arch: database::types::ci::WorkerArch) -> crate::proto::WorkerArch
     }
 }
 
-fn proto_project(project: &database::queries::ci_projects::Project) -> crate::proto::Project {
+fn proto_project(
+    project: &database::queries::ci_projects::Project,
+    last_run_has_x86_64_linux_checks: Option<bool>,
+) -> crate::proto::Project {
     let visibility = match project.visibility {
         database::types::ci::ProjectVisibility::Public => crate::proto::ProjectVisibility::Public,
         database::types::ci::ProjectVisibility::Private => crate::proto::ProjectVisibility::Private,
@@ -453,7 +456,7 @@ fn proto_project(project: &database::queries::ci_projects::Project) -> crate::pr
         created_at: Some(timestamp_of(project.created_at)),
         updated_at: Some(timestamp_of(project.updated_at)),
         managed_in_git: project.managed_in_git,
-        last_run_has_x86_64_linux_checks: project.last_run_has_x86_64_linux_checks,
+        last_run_has_x86_64_linux_checks,
     }
 }
 
@@ -994,7 +997,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                             value: (*secret.value).clone(),
                         })
                         .collect(),
-                    project: Some(proto_project(&project)),
+                    project: Some(proto_project(&project, None)),
                     clone_token,
                 })
             },
@@ -1421,7 +1424,12 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         Ok(tonic::Response::new(crate::proto::ListProjectsResponse {
-            projects: projects.iter().map(proto_project).collect(),
+            projects: projects
+                .iter()
+                .map(|listed| {
+                    proto_project(&listed.project, listed.last_run_has_x86_64_linux_checks)
+                })
+                .collect(),
         }))
     }
 
@@ -1431,9 +1439,9 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     ) -> Result<tonic::Response<crate::proto::ListUndeclaredReposResponse>, tonic::Status> {
         let Some(lister) = self.state.accessible_repo_lister.as_ref() else {
             return Ok(tonic::Response::new(crate::proto::ListUndeclaredReposResponse {
-                repos: Vec::new(),
-                github_app_configured: false,
-                error: None,
+                outcome: Some(
+                    crate::proto::list_undeclared_repos_response::Outcome::NotConfigured(()),
+                ),
             }));
         };
         let accessible = match lister.list_accessible_repos().await {
@@ -1441,17 +1449,19 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             Err(error) => {
                 tracing::warn!(%error, "failed to list repositories visible to GitHub App");
                 return Ok(tonic::Response::new(crate::proto::ListUndeclaredReposResponse {
-                    repos: Vec::new(),
-                    github_app_configured: true,
-                    error: Some(error.to_string()),
+                    outcome: Some(crate::proto::list_undeclared_repos_response::Outcome::Error(
+                        error.to_string(),
+                    )),
                 }));
             },
         };
+        assert!(accessible.len() <= features::github::ACCESSIBLE_REPOS_MAX);
         let limit = std::num::NonZeroU16::new(features::ci_projects::LIST_LIMIT_MAX)
             .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX is positive"));
-        let declared = features::ci_projects::list_projects(&self.state.database, limit)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
+        let declared =
+            features::ci_projects::list_project_repo_identities(&self.state.database, limit)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
         let mut declared_repo_ids = std::collections::BTreeSet::new();
         let mut declared_names = std::collections::BTreeSet::new();
         for project in &declared {
@@ -1463,7 +1473,8 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 project.github_repo.as_str().to_ascii_lowercase(),
             ));
         }
-        let mut repos = Vec::new();
+        let accessible_count = accessible.len();
+        let mut repos = Vec::with_capacity(accessible_count);
         for repo in accessible {
             let name_key = (
                 repo.github_owner.as_str().to_ascii_lowercase(),
@@ -1496,10 +1507,11 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 projects_toml_snippet,
             });
         }
+        assert!(repos.len() <= accessible_count);
         Ok(tonic::Response::new(crate::proto::ListUndeclaredReposResponse {
-            repos,
-            github_app_configured: true,
-            error: None,
+            outcome: Some(crate::proto::list_undeclared_repos_response::Outcome::Listed(
+                crate::proto::UndeclaredRepoList { repos },
+            )),
         }))
     }
 
@@ -1570,7 +1582,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         {
             database::queries::ci_projects::UpsertProjectOutcome::Upserted(project) => {
                 Ok(tonic::Response::new(crate::proto::UpsertProjectResponse {
-                    project: Some(proto_project(&project)),
+                    project: Some(proto_project(&project, None)),
                 }))
             },
             database::queries::ci_projects::UpsertProjectOutcome::RepoConflict => {
@@ -2213,7 +2225,7 @@ fn proto_project_performance(
     perf: &features::performance::ProjectPerformance,
 ) -> crate::proto::GetProjectPerformanceResponse {
     crate::proto::GetProjectPerformanceResponse {
-        project: Some(proto_project(&perf.project)),
+        project: Some(proto_project(&perf.project, None)),
         window_start: Some(timestamp_of(perf.window_start)),
         window_end: Some(timestamp_of(perf.window_end)),
         summary: Some(crate::proto::PerformanceSummary {
