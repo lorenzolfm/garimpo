@@ -1,0 +1,406 @@
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import { createServer } from "vite";
+
+/** @type {import("vite").ViteDevServer} */
+let vite;
+/** @type {typeof import("../src/lib/permissions")} */
+let permissions;
+/** @type {typeof import("../src/lib/server/auth")} */
+let auth;
+/** @type {typeof import("../src/hooks.server")} */
+let hooks;
+/** @type {typeof import("../src/routes/admin/permissions/grant/+server")} */
+let grantRoute;
+/** @type {typeof import("../src/routes/admin/permissions/revoke/+server")} */
+let revokeRoute;
+/** @type {typeof import("svelte/server").render} */
+let render;
+/** @type {import("svelte").Component<any>} */
+let permissionsPage;
+
+const SELF_ID = "0195a100-0000-7000-8000-000000000001";
+const OTHER_ID = "0195c4e2-7b1a-7d3e-9f20-4c8b1a92e601";
+
+/** @param {number} byteCount */
+function b64url(byteCount) {
+  return Buffer.alloc(byteCount, 0xab).toString("base64url");
+}
+
+function makeCookies() {
+  return {
+    get: () => undefined,
+    getAll: () => [],
+    set: () => {},
+    delete: () => {},
+    serialize: () => "",
+  };
+}
+
+before(async () => {
+  vite = await createServer({
+    logLevel: "error",
+    server: { middlewareMode: true, hmr: false },
+    appType: "custom",
+  });
+  ({ render } = await vite.ssrLoadModule("svelte/server"));
+  permissions = /** @type {typeof permissions} */ (
+    await vite.ssrLoadModule("/src/lib/permissions.ts")
+  );
+  auth = /** @type {typeof auth} */ (await vite.ssrLoadModule("/src/lib/server/auth.ts"));
+  hooks = /** @type {typeof hooks} */ (await vite.ssrLoadModule("/src/hooks.server.ts"));
+  grantRoute = /** @type {typeof grantRoute} */ (
+    await vite.ssrLoadModule("/src/routes/admin/permissions/grant/+server.ts")
+  );
+  revokeRoute = /** @type {typeof revokeRoute} */ (
+    await vite.ssrLoadModule("/src/routes/admin/permissions/revoke/+server.ts")
+  );
+  permissionsPage = (await vite.ssrLoadModule("/src/routes/admin/permissions/+page.svelte"))
+    .default;
+});
+
+after(async () => {
+  await vite.close();
+});
+
+describe("permissioned RPC catalog", () => {
+  it("exports all five permissioned AdminService RPC methods from auth.ts", () => {
+    assert.deepEqual(auth.PERMISSIONED_ADMIN_METHODS, [
+      "/garimpo.admin.v1.AdminService/GrantPermission",
+      "/garimpo.admin.v1.AdminService/RevokePermission",
+      "/garimpo.admin.v1.AdminService/ListPermissions",
+      "/garimpo.admin.v1.AdminService/SetCronEnabled",
+      "/garimpo.admin.v1.AdminService/ListCrons",
+    ]);
+    assert.equal(auth.GRANT_PERMISSION_METHOD, "/garimpo.admin.v1.AdminService/GrantPermission");
+    assert.equal(auth.REVOKE_PERMISSION_METHOD, "/garimpo.admin.v1.AdminService/RevokePermission");
+    assert.equal(typeof auth.grantPermission, "function");
+    assert.equal(typeof auth.revokePermission, "function");
+  });
+});
+
+describe("parseStepUpProof", () => {
+  it("parses password proof with optional TOTP or recovery second factor", () => {
+    const none = auth.parseStepUpProof({
+      kind: "password",
+      password: "correct-horse-battery-staple",
+      secondFactorKind: "none",
+      secondFactorCode: "",
+    });
+    assert.equal(none.ok, true);
+    assert.equal(none.proof.by.oneofKind, "password");
+
+    const totp = auth.parseStepUpProof({
+      kind: "password",
+      password: "correct-horse-battery-staple",
+      secondFactorKind: "totp",
+      secondFactorCode: "123456",
+    });
+    assert.equal(totp.ok, true);
+    assert.equal(totp.proof.by.oneofKind, "password");
+  });
+
+  it("parses passkey assertion proof", () => {
+    const parsed = auth.parseStepUpProof({
+      kind: "passkey",
+      assertion: {
+        challenge: b64url(32),
+        credentialId: b64url(16),
+        clientDataJson: b64url(64),
+        authenticatorData: b64url(37),
+        signature: b64url(64),
+      },
+    });
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.proof.by.oneofKind, "passkey");
+  });
+
+  it("rejects missing or invalid step-up payloads", () => {
+    assert.equal(auth.parseStepUpProof(null).ok, false);
+    assert.equal(auth.parseStepUpProof({ kind: "password", password: "" }).ok, false);
+    assert.equal(auth.parseStepUpProof({ kind: "unknown" }).ok, false);
+  });
+});
+
+describe("validatePermissionExpiry", () => {
+  const now = Date.parse("2026-12-14T10:00:00.000Z");
+
+  it("accepts never and valid future timestamps up to 8760 hours", () => {
+    assert.deepEqual(permissions.validatePermissionExpiry({ kind: "never" }, now), {
+      ok: true,
+      value: { kind: "never" },
+    });
+
+    const sevenDays = new Date(now + 7 * 24 * 60 * 60 * 1_000).toISOString();
+    const res = permissions.validatePermissionExpiry(
+      { kind: "expires_at", expiresAt: sevenDays },
+      now,
+    );
+    assert.equal(res.ok, true);
+
+    const exactMax = new Date(now + 8760 * 60 * 60 * 1_000).toISOString();
+    const maxRes = permissions.validatePermissionExpiry(
+      { kind: "expires_at", expiresAt: exactMax },
+      now,
+    );
+    assert.equal(maxRes.ok, true);
+  });
+
+  it("rejects past, too-soon, over-max, and invalid timestamps", () => {
+    const past = new Date(now - 1_000).toISOString();
+    assert.equal(
+      permissions.validatePermissionExpiry({ kind: "expires_at", expiresAt: past }, now).ok,
+      false,
+    );
+
+    const tooSoon = new Date(now + 500).toISOString();
+    assert.equal(
+      permissions.validatePermissionExpiry({ kind: "expires_at", expiresAt: tooSoon }, now).ok,
+      false,
+    );
+
+    const overMax = new Date(now + 8760 * 60 * 60 * 1_000 + 1_000).toISOString();
+    assert.equal(
+      permissions.validatePermissionExpiry({ kind: "expires_at", expiresAt: overMax }, now).ok,
+      false,
+    );
+
+    assert.equal(
+      permissions.validatePermissionExpiry({ kind: "expires_at", expiresAt: "not-a-date" }, now).ok,
+      false,
+    );
+  });
+});
+
+describe("formatPermissionActionError", () => {
+  it("maps backend RBAC error codes to plain-language recovery copy", () => {
+    const denied = permissions.formatPermissionActionError("grant", "denied", true);
+    assert.equal(denied.requiredPermission, auth.GRANT_PERMISSION_METHOD);
+    assert.match(denied.message, /do not have permission/i);
+
+    const noAdmin = permissions.formatPermissionActionError(
+      "grant",
+      permissions.ADMIN_ERROR_NO_ACTIVE_ADMIN,
+      false,
+    );
+    assert.match(noAdmin.message, /No active admin/);
+
+    const selfGrant = permissions.formatPermissionActionError(
+      "grant",
+      permissions.ADMIN_ERROR_TO_ONESELF,
+      false,
+    );
+    assert.match(selfGrant.message, /cannot grant permissions to themselves/);
+
+    const already = permissions.formatPermissionActionError(
+      "grant",
+      permissions.ADMIN_ERROR_ALREADY_GRANTED,
+      false,
+    );
+    assert.match(already.message, /already holds an active grant/);
+
+    const noLive = permissions.formatPermissionActionError(
+      "revoke",
+      permissions.ADMIN_ERROR_NO_LIVE_GRANT,
+      false,
+    );
+    assert.match(noLive.message, /does not hold an active grant/);
+  });
+});
+
+describe("hooks.server.ts protection for permission API routes", () => {
+  for (const routeId of ["/admin/permissions/grant", "/admin/permissions/revoke"]) {
+    it(`rejects cross-site POST to ${routeId} with 403 and cache-control: no-store`, async () => {
+      const request = new Request(`https://garimpo.local${routeId}`, {
+        method: "POST",
+        headers: { origin: "https://evil.example" },
+      });
+      const response = await hooks.handle({
+        event: /** @type {any} */ ({
+          route: { id: routeId },
+          request,
+          url: new URL(request.url),
+          cookies: makeCookies(),
+          locals: { session: null },
+        }),
+        resolve: async () => new Response("ok"),
+      });
+      assert.equal(response.status, 403);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+    });
+
+    it(`rejects unauthenticated POST to ${routeId} with 401 and no-store`, async () => {
+      const request = new Request(`https://garimpo.local${routeId}`, {
+        method: "POST",
+        headers: { origin: "https://garimpo.local" },
+      });
+      const response = await hooks.handle({
+        event: /** @type {any} */ ({
+          route: { id: routeId },
+          request,
+          url: new URL(request.url),
+          cookies: makeCookies(),
+          locals: { session: null },
+        }),
+        resolve: async () => new Response("ok"),
+      });
+      assert.equal(response.status, 401);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+    });
+  }
+});
+
+describe("grant and revoke endpoint validation", () => {
+  const authedLocals = {
+    session: {
+      status: "authenticated",
+      publicId: SELF_ID,
+      token: "valid-token",
+    },
+  };
+
+  it("blocks self-grants on POST /admin/permissions/grant with 400", async () => {
+    const request = new Request("https://garimpo.local/admin/permissions/grant", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        publicId: SELF_ID,
+        method: auth.SET_CRON_ENABLED_METHOD,
+        expiry: { kind: "never" },
+        stepUp: { kind: "password", password: "secret-password-123" },
+      }),
+    });
+    const response = await grantRoute.POST(/** @type {any} */ ({ request, locals: authedLocals }));
+    assert.equal(response.status, 400);
+    const body = await response.json();
+    assert.match(body.error, /cannot grant permissions to themselves/);
+  });
+
+  it("rejects out-of-range expiry on POST /admin/permissions/grant with 400", async () => {
+    const request = new Request("https://garimpo.local/admin/permissions/grant", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        publicId: OTHER_ID,
+        method: auth.SET_CRON_ENABLED_METHOD,
+        expiry: { kind: "expires_at", expiresAt: "2020-01-01T00:00:00.000Z" },
+        stepUp: { kind: "password", password: "secret-password-123" },
+      }),
+    });
+    const response = await grantRoute.POST(/** @type {any} */ ({ request, locals: authedLocals }));
+    assert.equal(response.status, 400);
+  });
+
+  it("rejects unknown RPC method on POST /admin/permissions/revoke with 400", async () => {
+    const request = new Request("https://garimpo.local/admin/permissions/revoke", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        publicId: OTHER_ID,
+        method: "/garimpo.admin.v1.AdminService/WhoAmI",
+        stepUp: { kind: "password", password: "secret-password-123" },
+      }),
+    });
+    const response = await revokeRoute.POST(/** @type {any} */ ({ request, locals: authedLocals }));
+    assert.equal(response.status, 400);
+  });
+});
+
+describe("/admin/permissions page SSR", () => {
+  it("renders another admin's grants with Revoke buttons for active rows only", () => {
+    const { body } = render(permissionsPage, {
+      props: {
+        data: {
+          pageTitle: "Admin Permissions",
+          selfPublicId: SELF_ID,
+          targetPublicId: OTHER_ID,
+          isSelf: false,
+          hasPasskeys: true,
+          permissions: {
+            status: "ok",
+            truncated: false,
+            items: [
+              {
+                method: "/garimpo.admin.v1.AdminService/ListCrons",
+                grantedAt: "2026-12-10T14:22:00.000Z",
+                granter: { kind: "admin", by: SELF_ID, expiresAt: null },
+                status: { kind: "active" },
+              },
+              {
+                method: "/garimpo.admin.v1.AdminService/GrantPermission",
+                grantedAt: "2026-10-14T16:40:00.000Z",
+                granter: { kind: "admin", by: SELF_ID, expiresAt: null },
+                status: {
+                  kind: "revoked",
+                  at: "2026-11-01T08:00:00.000Z",
+                  by: SELF_ID,
+                },
+              },
+            ],
+          },
+        },
+      },
+    });
+    assert.match(body, /Viewing another admin/);
+    assert.match(body, /ListCrons/);
+    assert.match(body, />Revoke</);
+    assert.match(body, /Revoked by/);
+    assert.doesNotMatch(body, /Admins cannot grant permissions to themselves/);
+  });
+
+  it("blocks self-granting with inline guidance when viewing own grants", () => {
+    const { body } = render(permissionsPage, {
+      props: {
+        data: {
+          pageTitle: "Admin Permissions",
+          selfPublicId: SELF_ID,
+          targetPublicId: SELF_ID,
+          isSelf: true,
+          hasPasskeys: false,
+          permissions: { status: "ok", truncated: false, items: [] },
+        },
+      },
+    });
+    assert.match(body, /Viewing your own grants/);
+    assert.match(body, /Admins cannot grant permissions to themselves/);
+    assert.match(body, /disabled/);
+  });
+
+  it("renders forbidden and not_found states with plain-language copy", () => {
+    const forbidden = render(permissionsPage, {
+      props: {
+        data: {
+          pageTitle: "Admin Permissions",
+          selfPublicId: SELF_ID,
+          targetPublicId: OTHER_ID,
+          isSelf: false,
+          hasPasskeys: false,
+          permissions: {
+            status: "forbidden",
+            requiredPermission: auth.LIST_PERMISSIONS_METHOD,
+            message: "the admin holds no live grant of this RPC",
+          },
+        },
+      },
+    });
+    assert.match(forbidden.body, /Permission required to list grants/);
+    assert.match(forbidden.body, /\/garimpo\.admin\.v1\.AdminService\/ListPermissions/);
+
+    const notFound = render(permissionsPage, {
+      props: {
+        data: {
+          pageTitle: "Admin Permissions",
+          selfPublicId: SELF_ID,
+          targetPublicId: OTHER_ID,
+          isSelf: false,
+          hasPasskeys: false,
+          permissions: {
+            status: "not_found",
+            message: "No admin account was found with that public ID.",
+          },
+        },
+      },
+    });
+    assert.match(notFound.body, /Admin not found/);
+  });
+});
