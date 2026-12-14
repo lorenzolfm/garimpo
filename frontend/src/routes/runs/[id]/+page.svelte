@@ -16,6 +16,7 @@
   import type { ActionData, PageData } from "./$types";
 
   const SCROLL_SLACK_PX = 48;
+  const PENDING_CHUNKS_MAX = 256;
   const LOG_CLASS =
     "max-h-[65vh] overflow-auto bg-zinc-950 px-4 py-3 font-mono text-xs leading-relaxed " +
     "whitespace-pre-wrap break-all";
@@ -41,8 +42,15 @@
   let pending: LogChunkView[] = [];
   let frame: number | undefined;
 
+  function cancelFrame() {
+    if (frame !== undefined) {
+      cancelAnimationFrame(frame);
+      frame = undefined;
+    }
+  }
+
   function flush() {
-    frame = undefined;
+    cancelFrame();
     const batch = pending;
     pending = [];
     for (const [jobId, delta] of groupByJob(batch.map((chunk) => decoder.decode(chunk)))) {
@@ -60,15 +68,16 @@
 
   function enqueue(chunk: LogChunkView) {
     pending.push(chunk);
-    frame ??= requestAnimationFrame(flush);
+    if (pending.length < PENDING_CHUNKS_MAX) {
+      frame ??= requestAnimationFrame(flush);
+    } else {
+      flush();
+    }
   }
 
   function discardPending() {
     pending = [];
-    if (frame !== undefined) {
-      cancelAnimationFrame(frame);
-      frame = undefined;
-    }
+    cancelFrame();
   }
 
   $effect(() => {
