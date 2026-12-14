@@ -180,7 +180,7 @@ jobs:
               trusted=true
               ;;
             pull_request)
-              if [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; then
+              if [[ -n "${REPO}" && "${PR_HEAD_REPO}" == "${REPO}" ]]; then
                 trusted=true
               fi
               ;;
