@@ -582,7 +582,6 @@ impl crate::spec::Runner for K8sClient {
         offset: u64,
         max_bytes: usize,
     ) -> Result<crate::spec::LogChunk, crate::error::RunnerError> {
-        let capped = max_bytes.min(crate::spec::LOG_READ_MAX_BYTES);
         let pods = self.list_job_pods(handle).await?;
         let Some(pod) = pods.first() else {
             return Ok(crate::spec::LogChunk {
@@ -627,18 +626,7 @@ impl crate::spec::Runner for K8sClient {
             return Err(parse_api_error(status, &body));
         }
 
-        let total_len = body.len();
-        let start = usize::try_from(offset).unwrap_or(total_len).min(total_len);
-        let end = start.saturating_add(capped).min(total_len);
-        assert!(start <= end);
-        assert!(end <= total_len);
-        let chunk = body.slice(start..end).to_vec();
-        assert!(chunk.len() <= capped);
-        let delta = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-        let next_offset = offset.saturating_add(delta);
-        assert!(next_offset >= offset);
-        let complete = pod_terminal && end >= total_len;
-        Ok(crate::spec::LogChunk { bytes: chunk, next_offset, complete })
+        Ok(crate::spec::slice_log_buffer(&body, offset, max_bytes, pod_terminal))
     }
 }
 

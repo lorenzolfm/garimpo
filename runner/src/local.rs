@@ -462,20 +462,12 @@ async fn spawn_local_child(
     if let Some(path) = &config.path {
         command.env("PATH", path);
     }
-    for (key, value) in &spec.env {
-        assert!(!crate::spec::is_reserved_env_key(key));
-        command.env(key, value);
-    }
-    command
-        .env("HOME", work_dir)
-        .env("TMPDIR", tmp_dir)
-        .env("GARIMPO_RUN_ID", spec.run_id.to_string())
-        .env("GARIMPO_PROJECT", &spec.project_slug)
-        .env("GARIMPO_TARGET", &spec.target_name)
-        .env("GARIMPO_KIND", spec.kind.as_str())
-        .env("GARIMPO_COMMIT_REF", &spec.commit_ref)
-        .env("GARIMPO_TIME_BUDGET_SECONDS", spec.deadline_seconds.get().to_string())
-        .env("GARIMPO_DATA_DIR", data_dir);
+    command.envs(crate::spec::build_runtime_env(
+        spec,
+        work_dir.as_os_str().to_os_string(),
+        tmp_dir.as_os_str().to_os_string(),
+        data_dir.as_os_str().to_os_string(),
+    ));
 
     command.spawn().map_err(|source| crate::error::RunnerError::Io {
         context: "spawn local runner subprocess",

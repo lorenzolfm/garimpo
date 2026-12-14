@@ -408,6 +408,36 @@ pub(crate) fn is_reserved_env_key(key: &str) -> bool {
     RESERVED_ENV_KEYS.contains(&key)
 }
 
+#[must_use]
+pub(crate) fn build_runtime_env<V: From<String>>(
+    spec: &RunSpec,
+    home: V,
+    tmp_dir: V,
+    data_dir: V,
+) -> std::collections::BTreeMap<String, V> {
+    let mut env_map = std::collections::BTreeMap::new();
+    for (key, value) in &spec.env {
+        assert!(!is_reserved_env_key(key));
+        let previous = env_map.insert(key.clone(), V::from(value.clone()));
+        assert!(previous.is_none());
+    }
+    for (key, value) in [
+        ("GARIMPO_RUN_ID", V::from(spec.run_id.to_string())),
+        ("GARIMPO_PROJECT", V::from(spec.project_slug.clone())),
+        ("GARIMPO_TARGET", V::from(spec.target_name.clone())),
+        ("GARIMPO_KIND", V::from(spec.kind.as_str().to_owned())),
+        ("GARIMPO_COMMIT_REF", V::from(spec.commit_ref.clone())),
+        ("GARIMPO_TIME_BUDGET_SECONDS", V::from(spec.deadline_seconds.get().to_string())),
+        ("GARIMPO_DATA_DIR", data_dir),
+        ("HOME", home),
+        ("TMPDIR", tmp_dir),
+    ] {
+        let previous = env_map.insert(key.to_owned(), value);
+        assert!(previous.is_none());
+    }
+    env_map
+}
+
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize)]
 #[serde(transparent)]
 pub struct JobHandle(String);
@@ -517,6 +547,36 @@ impl LogChunk {
     pub fn text_lossy(&self) -> std::borrow::Cow<'_, str> {
         String::from_utf8_lossy(&self.bytes)
     }
+}
+
+#[must_use]
+pub(crate) fn slice_log_buffer(
+    buf: &[u8],
+    offset: u64,
+    max_bytes: usize,
+    is_terminal: bool,
+) -> LogChunk {
+    let total_len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+    let capped = max_bytes.min(LOG_READ_MAX_BYTES);
+
+    if offset >= total_len || capped == 0 {
+        return LogChunk {
+            bytes: Vec::new(),
+            next_offset: offset,
+            complete: is_terminal && offset >= total_len,
+        };
+    }
+
+    let start = usize::try_from(offset).unwrap_or(buf.len());
+    let end = start.saturating_add(capped).min(buf.len());
+    assert!(start <= end);
+    assert!(end <= buf.len());
+    let bytes = buf[start..end].to_vec();
+    let next_offset = u64::try_from(end).unwrap_or(u64::MAX);
+    assert!(next_offset >= offset);
+    assert!(bytes.len() <= capped);
+    let complete = is_terminal && next_offset >= total_len;
+    LogChunk { bytes, next_offset, complete }
 }
 
 #[async_trait::async_trait]
@@ -743,5 +803,146 @@ mod tests {
         );
         assert!(crate::spec::JobState::TimedOut.is_terminal());
         assert!(crate::spec::JobState::Cancelled.is_terminal());
+    }
+
+    fn helper_spec() -> crate::spec::RunSpec {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("RUST_BACKTRACE".to_owned(), "1".to_owned());
+        crate::spec::RunSpec {
+            run_id: uuid::Uuid::from_u128(0x0193_a1b2_c3d4_7000_8000_0123_4567_89ab),
+            project_slug: "elo".to_owned(),
+            target_name: "cbor_reader".to_owned(),
+            kind: crate::spec::RunKind::Fuzz,
+            image: "ghcr.io/lorenzolfm/elo:main".to_owned(),
+            command: vec!["/bin/true".to_owned()],
+            args: Vec::new(),
+            env,
+            commit_ref: "deadbeef".to_owned(),
+            cpu_millicores: std::num::NonZeroU32::new(1_000).unwrap(),
+            memory_mib: std::num::NonZeroU32::new(1_024).unwrap(),
+            deadline_seconds: std::num::NonZeroU32::new(600).unwrap(),
+            data_mount_path: "/data".to_owned(),
+        }
+    }
+
+    #[test]
+    fn build_runtime_env_populates_user_and_runtime_variables() {
+        let spec = helper_spec();
+        let env = crate::spec::build_runtime_env(
+            &spec,
+            "/tmp".to_owned(),
+            "/tmp".to_owned(),
+            spec.data_mount_path.clone(),
+        );
+        assert_eq!(env.len(), 10);
+        assert_eq!(env.get("RUST_BACKTRACE").map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get("GARIMPO_RUN_ID").map(String::as_str),
+            Some("0193a1b2-c3d4-7000-8000-0123456789ab"),
+        );
+        assert_eq!(env.get("GARIMPO_PROJECT").map(String::as_str), Some("elo"));
+        assert_eq!(env.get("GARIMPO_TARGET").map(String::as_str), Some("cbor_reader"));
+        assert_eq!(env.get("GARIMPO_KIND").map(String::as_str), Some("fuzz"));
+        assert_eq!(env.get("GARIMPO_COMMIT_REF").map(String::as_str), Some("deadbeef"));
+        assert_eq!(env.get("GARIMPO_TIME_BUDGET_SECONDS").map(String::as_str), Some("600"));
+        assert_eq!(env.get("GARIMPO_DATA_DIR").map(String::as_str), Some("/data"));
+        assert_eq!(env.get("HOME").map(String::as_str), Some("/tmp"));
+        assert_eq!(env.get("TMPDIR").map(String::as_str), Some("/tmp"));
+    }
+
+    #[test]
+    fn build_runtime_env_supports_os_string_paths() {
+        let spec = helper_spec();
+        #[cfg(unix)]
+        let (home, tmp_dir, data_dir) = (
+            <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(
+                b"/work/\xffhome".to_vec(),
+            ),
+            <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(
+                b"/tmp/\xfejob".to_vec(),
+            ),
+            <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(
+                b"/data/\xfdrun".to_vec(),
+            ),
+        );
+        #[cfg(not(unix))]
+        let (home, tmp_dir, data_dir) = (
+            std::ffi::OsString::from("/work/home"),
+            std::ffi::OsString::from("/tmp/job"),
+            std::ffi::OsString::from("/data/run"),
+        );
+
+        let env =
+            crate::spec::build_runtime_env(&spec, home.clone(), tmp_dir.clone(), data_dir.clone());
+        assert_eq!(env.get("HOME"), Some(&home));
+        assert_eq!(env.get("TMPDIR"), Some(&tmp_dir));
+        assert_eq!(env.get("GARIMPO_DATA_DIR"), Some(&data_dir));
+        assert_eq!(env.get("RUST_BACKTRACE"), Some(&std::ffi::OsString::from("1")));
+    }
+
+    #[test]
+    #[should_panic(expected = "is_reserved_env_key")]
+    fn build_runtime_env_panics_on_reserved_key() {
+        let mut spec = helper_spec();
+        spec.env.insert("GARIMPO_RUN_ID".to_owned(), "override".to_owned());
+        let _ = crate::spec::build_runtime_env(
+            &spec,
+            "/tmp".to_owned(),
+            "/tmp".to_owned(),
+            "/data".to_owned(),
+        );
+    }
+
+    #[test]
+    fn slice_log_buffer_handles_chunks_and_boundary_conditions() {
+        let buf = b"abcdef";
+
+        let zero_mid = crate::spec::slice_log_buffer(buf, 2, 0, true);
+        assert_eq!(
+            zero_mid,
+            crate::spec::LogChunk { bytes: Vec::new(), next_offset: 2, complete: false },
+        );
+
+        let zero_end = crate::spec::slice_log_buffer(buf, 6, 0, true);
+        assert_eq!(
+            zero_end,
+            crate::spec::LogChunk { bytes: Vec::new(), next_offset: 6, complete: true },
+        );
+
+        let first = crate::spec::slice_log_buffer(buf, 0, 4, true);
+        assert_eq!(
+            first,
+            crate::spec::LogChunk { bytes: b"abcd".to_vec(), next_offset: 4, complete: false },
+        );
+
+        let second_running = crate::spec::slice_log_buffer(buf, 4, 4, false);
+        assert_eq!(
+            second_running,
+            crate::spec::LogChunk { bytes: b"ef".to_vec(), next_offset: 6, complete: false },
+        );
+
+        let second_done = crate::spec::slice_log_buffer(buf, 4, 4, true);
+        assert_eq!(
+            second_done,
+            crate::spec::LogChunk { bytes: b"ef".to_vec(), next_offset: 6, complete: true },
+        );
+
+        let past_end_running = crate::spec::slice_log_buffer(buf, 10, 4, false);
+        assert_eq!(
+            past_end_running,
+            crate::spec::LogChunk { bytes: Vec::new(), next_offset: 10, complete: false },
+        );
+
+        let past_end_done = crate::spec::slice_log_buffer(buf, 10, 4, true);
+        assert_eq!(
+            past_end_done,
+            crate::spec::LogChunk { bytes: Vec::new(), next_offset: 10, complete: true },
+        );
+
+        let max_cap = crate::spec::slice_log_buffer(buf, 0, usize::MAX, true);
+        assert_eq!(
+            max_cap,
+            crate::spec::LogChunk { bytes: b"abcdef".to_vec(), next_offset: 6, complete: true },
+        );
     }
 }
