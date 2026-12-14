@@ -72,7 +72,7 @@ fn text_response(
     cache_control: &'static str,
     body: String,
 ) -> axum::response::Response {
-    let length = body.len().to_string();
+    let length = axum::http::HeaderValue::from(body.len());
     let mut response = (axum::http::StatusCode::OK, body).into_response();
     let headers = response.headers_mut();
     headers.insert(
@@ -83,9 +83,7 @@ fn text_response(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static(cache_control),
     );
-    if let Ok(value) = axum::http::HeaderValue::from_str(&length) {
-        headers.insert(axum::http::header::CONTENT_LENGTH, value);
-    }
+    headers.insert(axum::http::header::CONTENT_LENGTH, length);
     response
 }
 
@@ -158,6 +156,7 @@ impl tonic::codegen::tokio_stream::Stream for NarChunkStream {
 }
 
 async fn handle_nar(
+    method: axum::http::Method,
     axum::extract::State(state): axum::extract::State<CacheState>,
     axum::extract::Path((raw_name, raw_file)): axum::extract::Path<(String, String)>,
 ) -> axum::response::Response {
@@ -170,6 +169,11 @@ async fn handle_nar(
     let Ok(nar_sha256) = database::types::nix_cache::decode_nixbase32_sha256(raw_hash) else {
         return not_found_response();
     };
+    let read_mode = if method == axum::http::Method::HEAD {
+        features::nix_cache::NarReadMode::Head
+    } else {
+        features::nix_cache::NarReadMode::Get
+    };
     let timed = tokio::time::timeout(
         features::nix_cache::CACHE_HANDLER_TIMEOUT,
         features::nix_cache::open_cached_nar(
@@ -177,6 +181,7 @@ async fn handle_nar(
             state.nar_reader.as_ref(),
             &cache_name,
             &nar_sha256,
+            read_mode,
         ),
     )
     .await;
@@ -185,8 +190,13 @@ async fn handle_nar(
         Ok(Err(error)) => cache_error_response(&error),
         Ok(Ok(features::nix_cache::NarDownloadOutcome::NotFound)) => not_found_response(),
         Ok(Ok(features::nix_cache::NarDownloadOutcome::Found(opened))) => {
-            let length = opened.size_bytes.to_string();
-            let body = axum::body::Body::from_stream(NarChunkStream(opened.chunks));
+            let length = axum::http::HeaderValue::from(opened.size_bytes);
+            let body = match opened.body {
+                features::nix_cache::NarBody::Empty => axum::body::Body::empty(),
+                features::nix_cache::NarBody::Stream(chunks) => {
+                    axum::body::Body::from_stream(NarChunkStream(chunks))
+                },
+            };
             let mut response = (axum::http::StatusCode::OK, body).into_response();
             let headers = response.headers_mut();
             headers.insert(
@@ -197,9 +207,7 @@ async fn handle_nar(
                 axum::http::header::CACHE_CONTROL,
                 axum::http::HeaderValue::from_static("public, max-age=31536000, immutable"),
             );
-            if let Ok(value) = axum::http::HeaderValue::from_str(&length) {
-                headers.insert(axum::http::header::CONTENT_LENGTH, value);
-            }
+            headers.insert(axum::http::header::CONTENT_LENGTH, length);
             response
         },
     }

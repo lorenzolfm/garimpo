@@ -56,7 +56,7 @@ pub struct NixCacheRow {
 pub struct NixCacheNarRow {
     pub id: crate::types::NixCacheNarId,
     pub nar_sha256: crate::types::Sha256Digest,
-    pub nar_size: crate::types::NonNegativeBigint,
+    pub nar_size: crate::types::PositiveBigint,
     pub file_sha256: crate::types::Sha256Digest,
     pub file_size: crate::types::PositiveBigint,
     pub compression: crate::types::nix_cache::NixNarCompression,
@@ -96,10 +96,9 @@ pub struct NarinfoRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordNarinfoInput {
     pub cache_id: crate::types::NixCacheId,
-    pub store_hash: crate::types::nix_cache::NixStoreHash,
     pub store_path: crate::types::nix_cache::NixStorePath,
     pub nar_sha256: crate::types::Sha256Digest,
-    pub nar_size: crate::types::NonNegativeBigint,
+    pub nar_size: crate::types::PositiveBigint,
     pub file_sha256: crate::types::Sha256Digest,
     pub file_size: crate::types::PositiveBigint,
     pub compression: crate::types::nix_cache::NixNarCompression,
@@ -114,6 +113,7 @@ pub struct RecordNarinfoInput {
 pub enum RecordNarinfoOutcome {
     Inserted,
     AlreadyPresent,
+    NarMetadataMismatch,
 }
 
 fn map_unique_to_retry(constraint: &'static str, error: crate::Error) -> crate::Error {
@@ -250,15 +250,34 @@ pub async fn record_narinfo(
     connection: &mut crate::WriteConnection<'_>,
     input: &RecordNarinfoInput,
 ) -> Result<RecordNarinfoOutcome, crate::Error> {
-    assert_eq!(input.store_path.store_hash(), input.store_hash);
+    let store_hash = input.store_path.store_hash();
+    let existing_narinfo: Option<crate::types::NixCacheNarinfoId> =
+        crate::schema::nix_cache_narinfos::table
+            .filter(crate::schema::nix_cache_narinfos::cache_id.eq(input.cache_id))
+            .filter(crate::schema::nix_cache_narinfos::store_hash.eq(&store_hash))
+            .select(crate::schema::nix_cache_narinfos::id)
+            .load_at_most_one(connection)
+            .await?;
+    if existing_narinfo.is_some() {
+        return Ok(RecordNarinfoOutcome::AlreadyPresent);
+    }
     let now = connection.now();
-    let existing_nar: Option<crate::types::NixCacheNarId> = crate::schema::nix_cache_nars::table
+    let existing_nar: Option<NixCacheNarRow> = crate::schema::nix_cache_nars::table
         .filter(crate::schema::nix_cache_nars::nar_sha256.eq(input.nar_sha256))
-        .select(crate::schema::nix_cache_nars::id)
+        .select(NixCacheNarRow::as_select())
         .load_at_most_one(connection)
         .await?;
     let nar_id = match existing_nar {
-        Some(id) => id,
+        Some(existing) => {
+            if existing.nar_size != input.nar_size
+                || existing.file_sha256 != input.file_sha256
+                || existing.file_size != input.file_size
+                || existing.compression != input.compression
+            {
+                return Ok(RecordNarinfoOutcome::NarMetadataMismatch);
+            }
+            existing.id
+        },
         None => diesel::insert_into(crate::schema::nix_cache_nars::table)
             .values((
                 crate::schema::nix_cache_nars::nar_sha256.eq(input.nar_sha256),
@@ -273,21 +292,11 @@ pub async fn record_narinfo(
             .await
             .map_err(|error| map_unique_to_retry("nix_cache_nars_nar_sha256_unique", error))?,
     };
-    let existing_narinfo: Option<crate::types::NixCacheNarinfoId> =
-        crate::schema::nix_cache_narinfos::table
-            .filter(crate::schema::nix_cache_narinfos::cache_id.eq(input.cache_id))
-            .filter(crate::schema::nix_cache_narinfos::store_hash.eq(&input.store_hash))
-            .select(crate::schema::nix_cache_narinfos::id)
-            .load_at_most_one(connection)
-            .await?;
-    if existing_narinfo.is_some() {
-        return Ok(RecordNarinfoOutcome::AlreadyPresent);
-    }
     diesel::insert_into(crate::schema::nix_cache_narinfos::table)
         .values((
             crate::schema::nix_cache_narinfos::cache_id.eq(input.cache_id),
             crate::schema::nix_cache_narinfos::nar_id.eq(nar_id),
-            crate::schema::nix_cache_narinfos::store_hash.eq(&input.store_hash),
+            crate::schema::nix_cache_narinfos::store_hash.eq(&store_hash),
             crate::schema::nix_cache_narinfos::store_path.eq(&input.store_path),
             crate::schema::nix_cache_narinfos::deriver.eq(&input.deriver),
             crate::schema::nix_cache_narinfos::references_basenames.eq(&input.references_basenames),

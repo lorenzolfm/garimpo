@@ -973,6 +973,7 @@ dependencies = [
  "diesel",
  "features",
  "flate2",
+ "getrandom 0.4.3",
  "handlers",
  "hmac",
  "http",

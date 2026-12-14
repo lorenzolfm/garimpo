@@ -4,8 +4,10 @@ use std::io::Write as _;
 use tokio::io::AsyncReadExt as _;
 
 const TEMP_ATTEMPTS_MAX: u32 = 16;
+const TEMP_NONCE_BYTES: usize = 8;
 const CHANNEL_BUFFER_CHUNKS: usize = 4;
 const HASH_READ_BUFFER_BYTES: usize = 64 * 1024;
+const EINTR_RETRIES_MAX: u32 = 16;
 
 static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -67,7 +69,11 @@ impl LocalNarStore {
         let pid = std::process::id();
         for _ in 0..TEMP_ATTEMPTS_MAX {
             let seq = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let candidate = tmp_dir.join(format!("nar.{pid}.{seq}.tmp"));
+            let mut nonce = [0_u8; TEMP_NONCE_BYTES];
+            getrandom::fill(&mut nonce)
+                .map_err(|error| std::io::Error::other(format!("random nonce: {error}")))?;
+            let nonce_value = u64::from_le_bytes(nonce);
+            let candidate = tmp_dir.join(format!("nar.{pid}.{seq}.{nonce_value:016x}.tmp"));
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
                 Ok(file) => return Ok((candidate, file)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
@@ -86,8 +92,11 @@ impl LocalNarStore {
         nar_sha256: &database::types::Sha256Digest,
     ) -> Result<PlacedNar, std::io::Error> {
         let final_path = self.nar_path(nar_sha256);
-        if let Some(parent) = final_path.parent() {
-            std::fs::create_dir_all(parent)?;
+        if let Some(parent) = final_path.parent()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            drop(std::fs::remove_file(temp_path));
+            return Err(error);
         }
         let link_result = std::fs::hard_link(temp_path, &final_path);
         drop(std::fs::remove_file(temp_path));
@@ -154,8 +163,22 @@ fn hash_existing_nar_file(
     let mut hasher = sha2::Sha256::new();
     let mut buffer = vec![0_u8; HASH_READ_BUFFER_BYTES];
     let mut total: u64 = 0;
+    let mut eintr_retries: u32 = 0;
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = match file.read(&mut buffer) {
+            Ok(count) => {
+                eintr_retries = 0;
+                count
+            },
+            Err(error)
+                if error.kind() == std::io::ErrorKind::Interrupted
+                    && eintr_retries < EINTR_RETRIES_MAX =>
+            {
+                eintr_retries += 1;
+                continue;
+            },
+            Err(error) => return Err(error),
+        };
         if read == 0 {
             break;
         }
@@ -185,6 +208,7 @@ impl features::nix_cache::NarReader for LocalNarStore {
         nar_sha256: &'a database::types::Sha256Digest,
         expected_size_bytes: u64,
         max_size_bytes: u64,
+        mode: features::nix_cache::NarReadMode,
     ) -> std::pin::Pin<
         Box<
             dyn Future<
@@ -198,6 +222,8 @@ impl features::nix_cache::NarReader for LocalNarStore {
     > {
         let path = self.nar_path(nar_sha256);
         Box::pin(async move {
+            assert!(expected_size_bytes > 0);
+            assert!(max_size_bytes > 0);
             if expected_size_bytes > max_size_bytes {
                 return Err(features::nix_cache::NarStoreError::TooLarge {
                     size_bytes: expected_size_bytes,
@@ -228,14 +254,38 @@ impl features::nix_cache::NarReader for LocalNarStore {
                     max_bytes: max_size_bytes,
                 });
             }
-            let (sender, receiver) = tokio::sync::mpsc::channel(CHANNEL_BUFFER_CHUNKS);
-            tokio::spawn(stream_nar_file(file, expected_size_bytes, sender));
+            if metadata.len() != expected_size_bytes {
+                return Err(features::nix_cache::NarStoreError::SizeMismatch {
+                    expected_bytes: expected_size_bytes,
+                    actual_bytes: metadata.len(),
+                });
+            }
+            let body = match mode {
+                features::nix_cache::NarReadMode::Head => features::nix_cache::NarBody::Empty,
+                features::nix_cache::NarReadMode::Get => {
+                    let (sender, receiver) = tokio::sync::mpsc::channel(CHANNEL_BUFFER_CHUNKS);
+                    tokio::spawn(stream_nar_file(file, expected_size_bytes, sender));
+                    features::nix_cache::NarBody::Stream(receiver)
+                },
+            };
             Ok(features::nix_cache::OpenNarOutcome::Opened(features::nix_cache::OpenedNar {
                 size_bytes: expected_size_bytes,
-                chunks: receiver,
+                body,
             }))
         })
     }
+}
+
+async fn send_stream_error(
+    sender: &tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>,
+    deadline: tokio::time::Instant,
+    error: std::io::Error,
+) {
+    if tokio::time::Instant::now() >= deadline {
+        drop(sender.try_send(Err(error)));
+        return;
+    }
+    drop(tokio::time::timeout_at(deadline, sender.send(Err(error))).await);
 }
 
 async fn stream_nar_file(
@@ -243,20 +293,20 @@ async fn stream_nar_file(
     expected_size_bytes: u64,
     sender: tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>,
 ) {
+    assert!(expected_size_bytes > 0);
     let deadline = tokio::time::Instant::now() + features::nix_cache::CACHE_NAR_TRANSFER_TIMEOUT;
     let mut remaining = expected_size_bytes;
     let mut buffer = vec![0_u8; features::nix_cache::CACHE_NAR_CHUNK_BYTES];
     while remaining > 0 {
+        assert!(remaining <= expected_size_bytes);
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            drop(
-                sender
-                    .send(Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "NAR transfer deadline exceeded",
-                    )))
-                    .await,
-            );
+            send_stream_error(
+                &sender,
+                deadline,
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "NAR transfer deadline exceeded"),
+            )
+            .await;
             return;
         }
         let wait = deadline
@@ -266,32 +316,32 @@ async fn stream_nar_file(
         let read_outcome = tokio::time::timeout(wait, file.read(&mut buffer[..to_read])).await;
         match read_outcome {
             Err(_) => {
-                drop(
-                    sender
-                        .send(Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "NAR file read timed out",
-                        )))
-                        .await,
-                );
+                send_stream_error(
+                    &sender,
+                    deadline,
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "NAR file read timed out"),
+                )
+                .await;
                 return;
             },
             Ok(Err(error)) => {
-                drop(sender.send(Err(error)).await);
+                send_stream_error(&sender, deadline, error).await;
                 return;
             },
             Ok(Ok(0)) => {
-                drop(
-                    sender
-                        .send(Err(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "NAR file shorter than expected size",
-                        )))
-                        .await,
-                );
+                send_stream_error(
+                    &sender,
+                    deadline,
+                    std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "NAR file shorter than expected size",
+                    ),
+                )
+                .await;
                 return;
             },
             Ok(Ok(count)) => {
+                assert!(count <= to_read);
                 let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
                 remaining = remaining.saturating_sub(count_u64);
                 let chunk = buffer[..count].to_vec();
@@ -309,27 +359,29 @@ async fn stream_nar_file(
     match tokio::time::timeout(wait, file.read(&mut trailing)).await {
         Ok(Ok(0)) => {},
         Ok(Ok(_)) => {
-            drop(
-                sender
-                    .send(Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "NAR file longer than expected size",
-                    )))
-                    .await,
-            );
+            send_stream_error(
+                &sender,
+                deadline,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "NAR file longer than expected size",
+                ),
+            )
+            .await;
         },
         Ok(Err(error)) => {
-            drop(sender.send(Err(error)).await);
+            send_stream_error(&sender, deadline, error).await;
         },
         Err(_) => {
-            drop(
-                sender
-                    .send(Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "NAR file trailing check timed out",
-                    )))
-                    .await,
-            );
+            send_stream_error(
+                &sender,
+                deadline,
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "NAR file trailing check timed out",
+                ),
+            )
+            .await;
         },
     }
 }

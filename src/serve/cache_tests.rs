@@ -154,10 +154,9 @@ async fn serves_signed_narinfo_deduplicated_nars_and_rejects_unknown_and_tampere
     for store_path in [&store_path_one, &store_path_two] {
         let input = database::queries::nix_cache::RecordNarinfoInput {
             cache_id: cache.id,
-            store_hash: store_path.store_hash(),
             store_path: store_path.clone(),
             nar_sha256,
-            nar_size: database::types::NonNegativeBigint::try_from(
+            nar_size: database::types::PositiveBigint::try_from(
                 i64::try_from(raw_nar.len()).unwrap(),
             )
             .unwrap(),
@@ -184,6 +183,58 @@ async fn serves_signed_narinfo_deduplicated_nars_and_rejects_unknown_and_tampere
     let nar_row_count: i64 =
         client.query_one("SELECT count(*) FROM nix_cache_nars", &[]).await.unwrap().get(0);
     assert_eq!(nar_row_count, 1);
+
+    let mismatched_nar = database::queries::nix_cache::RecordNarinfoInput {
+        cache_id: cache.id,
+        store_path: database::types::nix_cache::NixStorePath::parse(
+            "/nix/store/754mnxiiif3q5jm5qvczm0a0d50bp9zf-third-pkg-mismatch",
+        )
+        .unwrap(),
+        nar_sha256,
+        nar_size: database::types::PositiveBigint::try_from(i64::try_from(raw_nar.len()).unwrap())
+            .unwrap(),
+        file_sha256: sha256(b"different-compressed-bytes"),
+        file_size: database::types::PositiveBigint::try_from(
+            i64::try_from(compressed_nar.len()).unwrap(),
+        )
+        .unwrap(),
+        compression: database::types::nix_cache::NixNarCompression::Zstd,
+        deriver: None,
+        references_basenames: database::types::nix_cache::NixReferences::empty(),
+        signatures: database::types::nix_cache::NixSignatures::empty(),
+        ca: None,
+    };
+    let mismatch_outcome = database::within(
+        database::Budget::of(1),
+        features::nix_cache::record_narinfo(&pool, mismatched_nar),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mismatch_outcome, features::nix_cache::RecordNarinfoOutcome::NarMetadataMismatch);
+
+    let already_present_different_nar = database::queries::nix_cache::RecordNarinfoInput {
+        cache_id: cache.id,
+        store_path: store_path_one.clone(),
+        nar_sha256: sha256(b"would-be-orphaned-nar"),
+        nar_size: database::types::PositiveBigint::try_from(128).unwrap(),
+        file_sha256: sha256(b"would-be-orphaned-zst"),
+        file_size: database::types::PositiveBigint::try_from(64).unwrap(),
+        compression: database::types::nix_cache::NixNarCompression::Zstd,
+        deriver: None,
+        references_basenames: database::types::nix_cache::NixReferences::empty(),
+        signatures: database::types::nix_cache::NixSignatures::empty(),
+        ca: None,
+    };
+    let present_outcome = database::within(
+        database::Budget::of(1),
+        features::nix_cache::record_narinfo(&pool, already_present_different_nar),
+    )
+    .await
+    .unwrap();
+    assert_eq!(present_outcome, features::nix_cache::RecordNarinfoOutcome::AlreadyPresent);
+    let nar_row_count_after: i64 =
+        client.query_one("SELECT count(*) FROM nix_cache_nars", &[]).await.unwrap().get(0);
+    assert_eq!(nar_row_count_after, 1);
 
     let nar_reader: std::sync::Arc<dyn features::nix_cache::NarReader> = store.clone();
     let router = handlers::rest::cache::router(handlers::rest::cache::CacheState {
@@ -236,6 +287,15 @@ async fn serves_signed_narinfo_deduplicated_nars_and_rejects_unknown_and_tampere
     assert!(verify_narinfo_text(&public_key, &tampered_narinfo).is_err());
 
     let nar_url_path = format!("/cache/main/{url}");
+    let (nar_head_status, nar_head_headers, nar_head_body) =
+        get_path(&router, axum::http::Method::HEAD, &nar_url_path).await;
+    assert_eq!(nar_head_status, axum::http::StatusCode::OK);
+    assert_eq!(nar_head_body.unwrap(), Vec::<u8>::new());
+    assert_eq!(
+        nar_head_headers.get(axum::http::header::CONTENT_LENGTH).unwrap().to_str().unwrap(),
+        compressed_nar.len().to_string()
+    );
+
     let (nar_status, nar_headers, nar_body) =
         get_path(&router, axum::http::Method::GET, &nar_url_path).await;
     assert_eq!(nar_status, axum::http::StatusCode::OK);
@@ -280,10 +340,16 @@ async fn serves_signed_narinfo_deduplicated_nars_and_rejects_unknown_and_tampere
     assert!(zstd::stream::decode_all(tampered_bytes.as_slice()).is_err());
 
     std::fs::write(&disk_path, &compressed_nar[..compressed_nar.len() - 1]).unwrap();
-    let (trunc_status, _, trunc_body) =
+    let (trunc_head_status, _, _) =
+        get_path(&router, axum::http::Method::HEAD, &nar_url_path).await;
+    assert_eq!(trunc_head_status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    let (trunc_status, _, _) = get_path(&router, axum::http::Method::GET, &nar_url_path).await;
+    assert_eq!(trunc_status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+
+    std::fs::remove_file(&disk_path).unwrap();
+    let (missing_blob_status, _, _) =
         get_path(&router, axum::http::Method::GET, &nar_url_path).await;
-    assert_eq!(trunc_status, axum::http::StatusCode::OK);
-    assert!(trunc_body.is_err());
+    assert_eq!(missing_blob_status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
 
     drop(std::fs::remove_dir_all(&dir));
 }

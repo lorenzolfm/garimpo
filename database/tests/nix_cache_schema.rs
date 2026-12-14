@@ -113,6 +113,48 @@ async fn nix_cache_tables_enforce_domain_uniqueness_immutability_and_path_invari
         .unwrap()
         .get(0);
 
+    let zero_nar_size = client
+        .execute(
+            "INSERT INTO nix_cache_nars (
+               nar_sha256, nar_size, file_sha256, file_size, compression, created_at
+             ) VALUES (
+               decode(repeat('31', 32), 'hex'),
+               0,
+               decode(repeat('41', 32), 'hex'),
+               92,
+               'zstd',
+               now()
+             )",
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(constraint(&zero_nar_size), Some("positive_bigint_positive"));
+
+    let oversize_nar = client
+        .execute(
+            "INSERT INTO nix_cache_nars (
+               nar_sha256, nar_size, file_sha256, file_size, compression, created_at
+             ) VALUES (
+               decode(repeat('32', 32), 'hex'),
+               17179869185,
+               decode(repeat('42', 32), 'hex'),
+               92,
+               'zstd',
+               now()
+             )",
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(constraint(&oversize_nar), Some("nix_cache_nars_sizes_bounded"));
+
+    let mutate_nar = client
+        .execute("UPDATE nix_cache_nars SET file_size = 93 WHERE id = $1", &[&nar_id])
+        .await
+        .unwrap_err();
+    assert_eq!(constraint(&mutate_nar), Some("nix_cache_nars_immutable"));
+
     let zero_file_size = client
         .execute(
             "INSERT INTO nix_cache_nars (
@@ -175,6 +217,96 @@ async fn nix_cache_tables_enforce_domain_uniqueness_immutability_and_path_invari
         .unwrap_err();
     assert_eq!(constraint(&null_reference), Some("nix_cache_narinfos_references_valid"));
 
+    let bad_reference_value = client
+        .execute(
+            "INSERT INTO nix_cache_narinfos (
+               cache_id, nar_id, store_hash, store_path, deriver,
+               references_basenames, signatures, ca, created_at
+             ) VALUES (
+               $1,
+               $2,
+               '2al3w435kf5zd3b46yspkwg0vbkabcyb',
+               '/nix/store/2al3w435kf5zd3b46yspkwg0vbkabcyb-public.key',
+               NULL,
+               ARRAY['/nix/store/2al3w435kf5zd3b46yspkwg0vbkabcyb-public.key']::TEXT[],
+               ARRAY[]::TEXT[],
+               NULL,
+               now()
+             )",
+            &[&cache_id, &nar_id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(constraint(&bad_reference_value), Some("nix_cache_narinfos_references_valid"));
+
+    let bad_signature_newline = client
+        .execute(
+            "INSERT INTO nix_cache_narinfos (
+               cache_id, nar_id, store_hash, store_path, deriver,
+               references_basenames, signatures, ca, created_at
+             ) VALUES (
+               $1,
+               $2,
+               '2al3w435kf5zd3b46yspkwg0vbkabcyb',
+               '/nix/store/2al3w435kf5zd3b46yspkwg0vbkabcyb-public.key',
+               NULL,
+               ARRAY[]::TEXT[],
+               ARRAY[E'upstream:sig\nSig: forged:abc']::TEXT[],
+               NULL,
+               now()
+             )",
+            &[&cache_id, &nar_id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(constraint(&bad_signature_newline), Some("nix_cache_narinfos_signatures_valid"));
+
+    let bad_ca_newline = client
+        .execute(
+            "INSERT INTO nix_cache_narinfos (
+               cache_id, nar_id, store_hash, store_path, deriver,
+               references_basenames, signatures, ca, created_at
+             ) VALUES (
+               $1,
+               $2,
+               '2al3w435kf5zd3b46yspkwg0vbkabcyb',
+               '/nix/store/2al3w435kf5zd3b46yspkwg0vbkabcyb-public.key',
+               NULL,
+               ARRAY[]::TEXT[],
+               ARRAY[]::TEXT[],
+               E'fixed:sha256:abc\nSig: forged:abc',
+               now()
+             )",
+            &[&cache_id, &nar_id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(constraint(&bad_ca_newline), Some("nix_ca_format"));
+
+    let too_long_deriver = format!("2al3w435kf5zd3b46yspkwg0vbkabcyb-{}.drv", "a".repeat(465));
+    assert_eq!(too_long_deriver.len(), 502);
+    let overlong_deriver = client
+        .execute(
+            "INSERT INTO nix_cache_narinfos (
+               cache_id, nar_id, store_hash, store_path, deriver,
+               references_basenames, signatures, ca, created_at
+             ) VALUES (
+               $1,
+               $2,
+               '2al3w435kf5zd3b46yspkwg0vbkabcyb',
+               '/nix/store/2al3w435kf5zd3b46yspkwg0vbkabcyb-public.key',
+               $3::text,
+               ARRAY[]::TEXT[],
+               ARRAY[]::TEXT[],
+               NULL,
+               now()
+             )",
+            &[&cache_id, &nar_id, &too_long_deriver],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(constraint(&overlong_deriver), Some("nix_deriver_name_format"));
+
     let bad_deriver = client
         .execute(
             "INSERT INTO nix_cache_narinfos (
@@ -217,6 +349,12 @@ async fn nix_cache_tables_enforce_domain_uniqueness_immutability_and_path_invari
         )
         .await
         .unwrap();
+
+    let mutate_narinfo = client
+        .execute("UPDATE nix_cache_narinfos SET ca = NULL WHERE cache_id = $1", &[&cache_id])
+        .await
+        .unwrap_err();
+    assert_eq!(constraint(&mutate_narinfo), Some("nix_cache_narinfos_immutable"));
 
     let duplicate_store_hash = client
         .execute(

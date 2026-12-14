@@ -16,11 +16,25 @@ const _: () = assert!(CACHE_INFO_BYTES_MAX > 0);
 const _: () = assert!(CACHE_NARINFO_BYTES_MAX > CACHE_INFO_BYTES_MAX);
 const _: () = assert!(CACHE_NAR_BYTES_MAX <= CACHE_NAR_UNCOMPRESSED_BYTES_MAX);
 const _: () = assert!(CACHE_NAR_CHUNK_BYTES > 0);
+const _: () = assert!(!CACHE_HANDLER_TIMEOUT.is_zero());
+const _: () = assert!(!CACHE_NAR_READ_TIMEOUT.is_zero());
+const _: () = assert!(CACHE_NAR_TRANSFER_TIMEOUT.as_secs() >= CACHE_NAR_READ_TIMEOUT.as_secs());
 const _: () = assert!(ED25519_SEED_BYTES == 32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NarReadMode {
+    Get,
+    Head,
+}
+
+pub enum NarBody {
+    Empty,
+    Stream(tokio::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>),
+}
 
 pub struct OpenedNar {
     pub size_bytes: u64,
-    pub chunks: tokio::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>,
+    pub body: NarBody,
 }
 
 #[must_use]
@@ -32,6 +46,8 @@ pub enum OpenNarOutcome {
 #[derive(Debug)]
 pub enum NarStoreError {
     TooLarge { size_bytes: u64, max_bytes: u64 },
+    SizeMismatch { expected_bytes: u64, actual_bytes: u64 },
+    Missing { nar_sha256: String },
     Io(String),
 }
 
@@ -40,6 +56,13 @@ impl std::fmt::Display for NarStoreError {
         match self {
             Self::TooLarge { size_bytes, max_bytes } => {
                 write!(formatter, "NAR size {size_bytes} bytes exceeds maximum {max_bytes}")
+            },
+            Self::SizeMismatch { expected_bytes, actual_bytes } => write!(
+                formatter,
+                "NAR file size {actual_bytes} bytes does not match expected {expected_bytes} bytes"
+            ),
+            Self::Missing { nar_sha256 } => {
+                write!(formatter, "NAR file {nar_sha256} is referenced in database but missing")
             },
             Self::Io(message) => write!(formatter, "NAR store I/O error: {message}"),
         }
@@ -54,6 +77,7 @@ pub trait NarReader: Send + Sync + 'static {
         nar_sha256: &'a database::types::Sha256Digest,
         expected_size_bytes: u64,
         max_size_bytes: u64,
+        mode: NarReadMode,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<OpenNarOutcome, NarStoreError>> + Send + 'a>>;
 }
 
@@ -144,6 +168,7 @@ pub enum ExistingNarOutcome {
 pub enum RecordNarinfoOutcome {
     Inserted,
     AlreadyPresent,
+    NarMetadataMismatch,
 }
 
 #[must_use]
@@ -163,15 +188,14 @@ fn fmt_infallible(result: std::fmt::Result) {
 pub fn narinfo_fingerprint(
     store_path: &database::types::nix_cache::NixStorePath,
     nar_sha256: &database::types::Sha256Digest,
-    nar_size: i64,
+    nar_size: database::types::PositiveBigint,
     references: &database::types::nix_cache::NixReferences,
 ) -> String {
-    assert!(nar_size >= 0);
     let nar_hash_b32 = database::types::nix_cache::encode_nixbase32_sha256(nar_sha256);
     let refs = references.as_slice();
     let mut out =
         String::with_capacity(2 + store_path.len() + 8 + nar_hash_b32.len() + 24 + refs.len() * 64);
-    fmt_infallible(write!(out, "1;{store_path};sha256:{nar_hash_b32};{nar_size};"));
+    fmt_infallible(write!(out, "1;{store_path};sha256:{nar_hash_b32};{};", *nar_size));
     for (index, reference) in refs.iter().enumerate() {
         if index > 0 {
             out.push(',');
@@ -202,7 +226,7 @@ pub fn verify_nix_signature(
         public_key_text.split_once(':').ok_or("public key must be <name>:<base64>")?;
     let (sig_name, sig_b64) =
         signature_text.split_once(':').ok_or("signature must be <name>:<base64>")?;
-    if pub_name != sig_name {
+    if pub_name.is_empty() || pub_name != sig_name {
         return Err("signature key name does not match public key name");
     }
     let pub_bytes = base64::engine::general_purpose::STANDARD
@@ -294,7 +318,7 @@ fn render_signed_narinfo(
     let nar_hash_b32 = database::types::nix_cache::encode_nixbase32_sha256(&record.nar.nar_sha256);
     let file_hash_b32 =
         database::types::nix_cache::encode_nixbase32_sha256(&record.nar.file_sha256);
-    let nar_size = *record.nar.nar_size;
+    let nar_size = record.nar.nar_size;
     let file_size = *record.nar.file_size;
     let fingerprint = narinfo_fingerprint(
         &record.narinfo.store_path,
@@ -315,7 +339,7 @@ fn render_signed_narinfo(
     fmt_infallible(writeln!(rendered, "FileHash: sha256:{file_hash_b32}"));
     fmt_infallible(writeln!(rendered, "FileSize: {file_size}"));
     fmt_infallible(writeln!(rendered, "NarHash: sha256:{nar_hash_b32}"));
-    fmt_infallible(writeln!(rendered, "NarSize: {nar_size}"));
+    fmt_infallible(writeln!(rendered, "NarSize: {}", *nar_size));
     rendered.push_str("References:");
     let refs = record.narinfo.references_basenames.as_slice();
     if refs.is_empty() {
@@ -445,6 +469,7 @@ pub async fn open_cached_nar(
     reader: &dyn NarReader,
     cache_name: &database::types::nix_cache::NixCacheName,
     nar_sha256: &database::types::Sha256Digest,
+    mode: NarReadMode,
 ) -> Result<NarDownloadOutcome, Error> {
     let query_cache = cache_name.clone();
     let query_hash = *nar_sha256;
@@ -465,9 +490,11 @@ pub async fn open_cached_nar(
             max_bytes: CACHE_NAR_BYTES_MAX,
         }));
     }
-    match reader.open_nar(&nar.nar_sha256, expected_size, CACHE_NAR_BYTES_MAX).await? {
+    match reader.open_nar(&nar.nar_sha256, expected_size, CACHE_NAR_BYTES_MAX, mode).await? {
         OpenNarOutcome::Opened(opened) => Ok(NarDownloadOutcome::Found(opened)),
-        OpenNarOutcome::NotFound => Ok(NarDownloadOutcome::NotFound),
+        OpenNarOutcome::NotFound => Err(Error::Store(NarStoreError::Missing {
+            nar_sha256: database::types::nix_cache::encode_hex_sha256(&nar.nar_sha256),
+        })),
     }
 }
 
@@ -517,6 +544,9 @@ pub async fn record_narinfo(
         database::queries::nix_cache::RecordNarinfoOutcome::AlreadyPresent => {
             RecordNarinfoOutcome::AlreadyPresent
         },
+        database::queries::nix_cache::RecordNarinfoOutcome::NarMetadataMismatch => {
+            RecordNarinfoOutcome::NarMetadataMismatch
+        },
     })
 }
 
@@ -561,7 +591,7 @@ mod tests {
         let fingerprint = crate::nix_cache::narinfo_fingerprint(
             &store_path,
             &nar_hash,
-            168,
+            database::types::PositiveBigint::try_from(168).unwrap(),
             &database::types::nix_cache::NixReferences::empty(),
         );
         assert_eq!(
@@ -583,6 +613,12 @@ mod tests {
                 &signature,
             )
             .is_err()
+        );
+        let empty_name_pub = expected_public.strip_prefix("test-cache").unwrap();
+        let empty_name_sig = signature.strip_prefix("test-cache").unwrap();
+        assert!(
+            crate::nix_cache::verify_nix_signature(empty_name_pub, &fingerprint, empty_name_sig)
+                .is_err()
         );
     }
 

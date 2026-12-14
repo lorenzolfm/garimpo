@@ -7,7 +7,8 @@ pub const NIX_STORE_HASH_LEN: usize = 32;
 pub const NIX_BASE32_SHA256_LEN: usize = 52;
 pub const NIX_HEX_SHA256_LEN: usize = 64;
 pub const NIX_STORE_PATH_SIZE_MAX: usize = 512;
-pub const NIX_DERIVER_NAME_SIZE_MAX: usize = 512;
+pub const NIX_STORE_BASENAME_SIZE_MAX: usize = NIX_STORE_PATH_SIZE_MAX - NIX_STORE_PREFIX.len();
+pub const NIX_DERIVER_NAME_SIZE_MAX: usize = NIX_STORE_BASENAME_SIZE_MAX;
 pub const NIX_REFERENCES_COUNT_MAX: usize = 4_096;
 pub const NIX_SIGNATURES_COUNT_MAX: usize = 64;
 pub const NIX_SIGNATURE_SIZE_MAX: usize = 512;
@@ -18,6 +19,8 @@ pub const NIX_CACHE_PRIORITY_DEFAULT: i32 = 40;
 const NIX_BASE32_ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
 const _: () = assert!(NIX_STORE_PREFIX.len() == 11);
+const _: () = assert!(NIX_STORE_BASENAME_SIZE_MAX == 501);
+const _: () = assert!(NIX_DERIVER_NAME_SIZE_MAX == NIX_STORE_BASENAME_SIZE_MAX);
 const _: () = assert!(NIX_BASE32_SHA256_LEN == 52);
 const _: () = assert!(NIX_HEX_SHA256_LEN == 64);
 const _: () = assert!(ED25519_PUBLIC_KEY_BYTES == 32);
@@ -726,13 +729,19 @@ impl
             diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
             diesel::pg::Pg,
         >::from_sql(bytes)?;
-        let mut values = Vec::with_capacity(items.len());
+        if items.len() > NIX_REFERENCES_COUNT_MAX {
+            return Err("a references_basenames array exceeding 4096 entries".into());
+        }
+        let mut unique = std::collections::BTreeSet::new();
         for item in items {
             let value = item.ok_or("a references_basenames array containing NULL")?;
-            values.push(value);
+            let basename = NixStoreBasename::parse(value)
+                .map_err(|error| format!("a references_basenames array entry that {error}"))?;
+            if !unique.insert(basename) {
+                return Err("a references_basenames array containing duplicate entries".into());
+            }
         }
-        Self::parse_and_sort(values)
-            .map_err(|error| format!("a references_basenames array that {error}").into())
+        Ok(Self(unique.into_iter().collect()))
     }
 }
 
@@ -825,12 +834,21 @@ impl
             diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
             diesel::pg::Pg,
         >::from_sql(bytes)?;
-        let mut values = Vec::with_capacity(items.len());
+        if items.len() > NIX_SIGNATURES_COUNT_MAX {
+            return Err("a signatures array exceeding 64 entries".into());
+        }
+        let mut parsed = Vec::with_capacity(items.len());
+        let mut seen = std::collections::BTreeSet::new();
         for item in items {
             let value = item.ok_or("a signatures array containing NULL")?;
-            values.push(value);
+            let sig = NixSignature::parse(value)
+                .map_err(|error| format!("a signatures array entry that {error}"))?;
+            if !seen.insert(sig.clone()) {
+                return Err("a signatures array containing duplicate entries".into());
+            }
+            parsed.push(sig);
         }
-        Self::parse(values).map_err(|error| format!("a signatures array that {error}").into())
+        Ok(Self(parsed))
     }
 }
 
@@ -845,7 +863,7 @@ impl
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
 )]
-#[diesel(sql_type = crate::schema::sql_types::NonEmptyText)]
+#[diesel(sql_type = crate::schema::sql_types::NixCa)]
 pub struct NixCa(String);
 
 impl NixCa {
@@ -871,7 +889,7 @@ impl std::fmt::Display for NixCa {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::NonEmptyText, diesel::pg::Pg> for NixCa {
+impl diesel::serialize::ToSql<crate::schema::sql_types::NixCa, diesel::pg::Pg> for NixCa {
     fn to_sql<'bytes>(
         &'bytes self,
         out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
@@ -883,15 +901,13 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::NonEmptyText, diesel::pg
     }
 }
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::NonEmptyText, diesel::pg::Pg>
-    for NixCa
-{
+impl diesel::deserialize::FromSql<crate::schema::sql_types::NixCa, diesel::pg::Pg> for NixCa {
     fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
         let text: String =
             diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
                 bytes,
             )?;
-        Self::parse(text).map_err(|error| format!("a ca field that {error}").into())
+        Self::parse(text).map_err(|error| format!("a nix_ca field that {error}").into())
     }
 }
 

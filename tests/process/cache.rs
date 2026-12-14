@@ -127,13 +127,10 @@ async fn cache_socket_serves_signed_narinfo_and_nar_and_public_key_cli_matches()
     .unwrap();
     let input = database::queries::nix_cache::RecordNarinfoInput {
         cache_id: cache.id,
-        store_hash: store_path.store_hash(),
         store_path: store_path.clone(),
         nar_sha256,
-        nar_size: database::types::NonNegativeBigint::try_from(
-            i64::try_from(raw_nar.len()).unwrap(),
-        )
-        .unwrap(),
+        nar_size: database::types::PositiveBigint::try_from(i64::try_from(raw_nar.len()).unwrap())
+            .unwrap(),
         file_sha256,
         file_size: database::types::PositiveBigint::try_from(
             i64::try_from(compressed.len()).unwrap(),
@@ -215,7 +212,7 @@ async fn cache_socket_serves_signed_narinfo_and_nar_and_public_key_cli_matches()
     let expected_fingerprint = features::nix_cache::narinfo_fingerprint(
         &store_path,
         &nar_sha256,
-        i64::try_from(raw_nar.len()).unwrap(),
+        database::types::PositiveBigint::try_from(i64::try_from(raw_nar.len()).unwrap()).unwrap(),
         &database::types::nix_cache::NixReferences::empty(),
     );
     assert_eq!(

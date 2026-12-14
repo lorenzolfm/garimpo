@@ -182,6 +182,10 @@ pub mod sql_types {
     pub struct McpTokenScope;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "nix_ca"))]
+    pub struct NixCa;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "nix_cache_name"))]
     pub struct NixCacheName;
 
@@ -747,7 +751,7 @@ diesel::table! {
     use super::sql_types::NixStoreHash;
     use super::sql_types::NixStorePath;
     use super::sql_types::NixDeriverName;
-    use super::sql_types::NonEmptyText;
+    use super::sql_types::NixCa;
 
     nix_cache_narinfos (id) {
         id -> Int8,
@@ -758,7 +762,7 @@ diesel::table! {
         deriver -> Nullable<NixDeriverName>,
         references_basenames -> Array<Nullable<Text>>,
         signatures -> Array<Nullable<Text>>,
-        ca -> Nullable<NonEmptyText>,
+        ca -> Nullable<NixCa>,
         created_at -> Timestamptz,
     }
 }
@@ -766,14 +770,13 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::Sha256;
-    use super::sql_types::NonNegativeBigint;
     use super::sql_types::PositiveBigint;
     use super::sql_types::NixNarCompression;
 
     nix_cache_nars (id) {
         id -> Int8,
         nar_sha256 -> Sha256,
-        nar_size -> NonNegativeBigint,
+        nar_size -> PositiveBigint,
         file_sha256 -> Sha256,
         file_size -> PositiveBigint,
         compression -> NixNarCompression,

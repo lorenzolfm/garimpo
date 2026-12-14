@@ -8,13 +8,13 @@ const PATH_INFO_JSON_BYTES_MAX: usize = 64 * 1024 * 1024;
 const STDERR_BYTES_MAX: usize = 64 * 1024;
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 const DUMP_BUFFER_BYTES: usize = 64 * 1024;
+const EINTR_RETRIES_MAX: u32 = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalPathInfo {
     pub store_path: database::types::nix_cache::NixStorePath,
-    pub store_hash: database::types::nix_cache::NixStoreHash,
     pub nar_sha256: database::types::Sha256Digest,
-    pub nar_size: database::types::NonNegativeBigint,
+    pub nar_size: database::types::PositiveBigint,
     pub references: database::types::nix_cache::NixReferences,
     pub deriver: Option<database::types::nix_cache::NixDeriverName>,
     pub signatures: database::types::nix_cache::NixSignatures,
@@ -49,7 +49,6 @@ fn convert_raw_path_info(
 ) -> Result<LocalPathInfo, String> {
     let store_path = database::types::nix_cache::NixStorePath::parse(store_path_raw)
         .map_err(|error| format!("invalid store path: {error}"))?;
-    let store_hash = store_path.store_hash();
     let nar_sha256 = features::nix_cache::parse_nix_sha256(&raw.nar_hash)
         .map_err(|error| format!("{store_path}: invalid narHash: {error}"))?;
     if raw.nar_size > features::nix_cache::CACHE_NAR_UNCOMPRESSED_BYTES_MAX {
@@ -61,8 +60,8 @@ fn convert_raw_path_info(
     }
     let nar_size_i64 =
         i64::try_from(raw.nar_size).map_err(|_| format!("{store_path}: narSize overflows i64"))?;
-    let nar_size = database::types::NonNegativeBigint::try_from(nar_size_i64)
-        .map_err(|_| format!("{store_path}: narSize must be non-negative"))?;
+    let nar_size = database::types::PositiveBigint::try_from(nar_size_i64)
+        .map_err(|_| format!("{store_path}: narSize must be positive"))?;
     let references = database::types::nix_cache::NixReferences::parse_and_sort(raw.references)
         .map_err(|error| format!("{store_path}: invalid references: {error}"))?;
     let deriver = match raw.deriver.as_deref() {
@@ -81,16 +80,7 @@ fn convert_raw_path_info(
                 .map_err(|error| format!("{store_path}: invalid ca: {error}"))?,
         ),
     };
-    Ok(LocalPathInfo {
-        store_path,
-        store_hash,
-        nar_sha256,
-        nar_size,
-        references,
-        deriver,
-        signatures,
-        ca,
-    })
+    Ok(LocalPathInfo { store_path, nar_sha256, nar_size, references, deriver, signatures, ca })
 }
 
 pub fn parse_path_info_json(bytes: &[u8]) -> Result<Vec<LocalPathInfo>, String> {
@@ -116,8 +106,15 @@ pub fn parse_path_info_json(bytes: &[u8]) -> Result<Vec<LocalPathInfo>, String> 
                 }
                 let raw: RawPathInfo = serde_json::from_value(item)
                     .map_err(|error| format!("nix path-info entry for {path_key}: {error}"))?;
-                let effective_path = raw.path.clone().unwrap_or(path_key);
-                entries.push(convert_raw_path_info(effective_path, raw)?);
+                if let Some(embedded_path) = &raw.path
+                    && embedded_path != &path_key
+                {
+                    return Err(format!(
+                        "nix path-info entry key {path_key} disagrees with path field \
+                         {embedded_path}"
+                    ));
+                }
+                entries.push(convert_raw_path_info(path_key, raw)?);
             }
         },
         serde_json::Value::Array(array) => {
@@ -157,6 +154,44 @@ fn read_bounded_bytes(
     Ok((out, truncated))
 }
 
+type StderrReaderHandle = std::thread::JoinHandle<Result<(Vec<u8>, bool), std::io::Error>>;
+
+struct SubprocessGuard {
+    child: Option<std::process::Child>,
+    stderr_thread: Option<StderrReaderHandle>,
+}
+
+impl SubprocessGuard {
+    fn new(child: std::process::Child, stderr_thread: StderrReaderHandle) -> Self {
+        Self { child: Some(child), stderr_thread: Some(stderr_thread) }
+    }
+
+    fn wait_and_collect(mut self) -> Result<(std::process::ExitStatus, String), std::io::Error> {
+        let mut child =
+            self.child.take().unwrap_or_else(|| unreachable!("SubprocessGuard owns child"));
+        let status = child.wait()?;
+        let stderr_text = self
+            .stderr_thread
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .and_then(Result::ok)
+            .map_or_default(|(bytes, _)| String::from_utf8_lossy(&bytes).trim().to_owned());
+        Ok((status, stderr_text))
+    }
+}
+
+impl Drop for SubprocessGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            drop(child.kill());
+            drop(child.wait());
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            drop(handle.join());
+        }
+    }
+}
+
 fn query_local_closure(paths: &[String]) -> Result<Vec<LocalPathInfo>, String> {
     if paths.is_empty() {
         return Err("at least one store path is required".to_owned());
@@ -189,20 +224,17 @@ fn query_local_closure(paths: &[String]) -> Result<Vec<LocalPathInfo>, String> {
         child.stderr.take().ok_or_else(|| "nix path-info: missing stderr pipe".to_owned())?;
     let stderr_thread =
         std::thread::spawn(move || read_bounded_bytes(stderr_pipe, STDERR_BYTES_MAX));
+    let guard = SubprocessGuard::new(child, stderr_thread);
     let (stdout_bytes, stdout_truncated) =
         read_bounded_bytes(stdout_pipe, PATH_INFO_JSON_BYTES_MAX)
             .map_err(|error| format!("reading nix path-info stdout: {error}"))?;
-    let status = child.wait().map_err(|error| format!("waiting for nix path-info: {error}"))?;
-    let stderr_text = stderr_thread
-        .join()
-        .ok()
-        .and_then(Result::ok)
-        .map_or_default(|(bytes, _)| String::from_utf8_lossy(&bytes).trim().to_owned());
-    if !status.success() {
-        return Err(format!("nix path-info exited with {status}: {stderr_text}"));
-    }
     if stdout_truncated {
         return Err(format!("nix path-info output exceeded {PATH_INFO_JSON_BYTES_MAX} bytes"));
+    }
+    let (status, stderr_text) =
+        guard.wait_and_collect().map_err(|error| format!("waiting for nix path-info: {error}"))?;
+    if !status.success() {
+        return Err(format!("nix path-info exited with {status}: {stderr_text}"));
     }
     parse_path_info_json(&stdout_bytes)
 }
@@ -294,6 +326,7 @@ fn dump_and_compress_into_file(
         .ok_or_else(|| format!("{}: nix store dump-path missing stderr pipe", info.store_path))?;
     let stderr_thread =
         std::thread::spawn(move || read_bounded_bytes(stderr_pipe, STDERR_BYTES_MAX));
+    let guard = SubprocessGuard::new(child, stderr_thread);
 
     let writer = HashingFileWriter::new(temp_file, features::nix_cache::CACHE_NAR_BYTES_MAX);
     let mut encoder = zstd::stream::write::Encoder::new(writer, ZSTD_COMPRESSION_LEVEL)
@@ -302,18 +335,30 @@ fn dump_and_compress_into_file(
     let mut nar_hasher = sha2::Sha256::new();
     let mut nar_size: u64 = 0;
     let mut buffer = vec![0_u8; DUMP_BUFFER_BYTES];
+    let mut eintr_retries: u32 = 0;
     loop {
-        let count = stdout_pipe.read(&mut buffer).map_err(|error| {
-            format!("{}: reading nix store dump-path: {error}", info.store_path)
-        })?;
+        let count = match stdout_pipe.read(&mut buffer) {
+            Ok(read) => {
+                eintr_retries = 0;
+                read
+            },
+            Err(error)
+                if error.kind() == std::io::ErrorKind::Interrupted
+                    && eintr_retries < EINTR_RETRIES_MAX =>
+            {
+                eintr_retries += 1;
+                continue;
+            },
+            Err(error) => {
+                return Err(format!("{}: reading nix store dump-path: {error}", info.store_path));
+            },
+        };
         if count == 0 {
             break;
         }
         let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
         nar_size = nar_size.saturating_add(count_u64);
         if nar_size > features::nix_cache::CACHE_NAR_UNCOMPRESSED_BYTES_MAX {
-            drop(child.kill());
-            drop(child.wait());
             return Err(format!(
                 "{}: dumped NAR exceeds maximum uncompressed size {}",
                 info.store_path,
@@ -326,6 +371,7 @@ fn dump_and_compress_into_file(
             .write_all(chunk)
             .map_err(|error| format!("{}: compressing NAR: {error}", info.store_path))?;
     }
+    drop(stdout_pipe);
 
     let hashing_writer = encoder
         .finish()
@@ -334,14 +380,9 @@ fn dump_and_compress_into_file(
         .finish()
         .map_err(|error| format!("{}: syncing compressed NAR: {error}", info.store_path))?;
 
-    let status = child.wait().map_err(|error| {
+    let (status, stderr_text) = guard.wait_and_collect().map_err(|error| {
         format!("{}: waiting for nix store dump-path: {error}", info.store_path)
     })?;
-    let stderr_text = stderr_thread
-        .join()
-        .ok()
-        .and_then(Result::ok)
-        .map_or_default(|(bytes, _)| String::from_utf8_lossy(&bytes).trim().to_owned());
     if !status.success() {
         return Err(format!(
             "{}: nix store dump-path exited with {status}: {stderr_text}",
@@ -352,7 +393,7 @@ fn dump_and_compress_into_file(
     let computed_nar_digest: [u8; database::types::SHA256_BYTES] = nar_hasher.finalize().into();
     let computed_nar_sha256 = database::types::Sha256Digest::from(computed_nar_digest);
     let expected_nar_size = u64::try_from(*info.nar_size)
-        .unwrap_or_else(|_| unreachable!("NonNegativeBigint is non-negative"));
+        .unwrap_or_else(|_| unreachable!("PositiveBigint is strictly positive"));
     if computed_nar_sha256 != info.nar_sha256 || nar_size != expected_nar_size {
         return Err(format!(
             "{}: dumped NAR hash/size did not match nix path-info metadata",
@@ -399,9 +440,10 @@ pub async fn import_closure(
     let mut imported = 0_usize;
     let mut skipped = 0_usize;
     for info in closure {
+        let store_hash = info.store_path.store_hash();
         let presence = database::within(
             database::Budget::of(1),
-            features::nix_cache::check_store_hash_present(pool, cache.id, &info.store_hash),
+            features::nix_cache::check_store_hash_present(pool, cache.id, &store_hash),
         )
         .await
         .map_err(|error| format!("{}: checking cache presence: {error}", info.store_path))?;
@@ -440,7 +482,6 @@ pub async fn import_closure(
 
         let input = database::queries::nix_cache::RecordNarinfoInput {
             cache_id: cache.id,
-            store_hash: info.store_hash,
             store_path: info.store_path.clone(),
             nar_sha256: info.nar_sha256,
             nar_size: info.nar_size,
@@ -461,6 +502,12 @@ pub async fn import_closure(
         {
             features::nix_cache::RecordNarinfoOutcome::Inserted => imported += 1,
             features::nix_cache::RecordNarinfoOutcome::AlreadyPresent => skipped += 1,
+            features::nix_cache::RecordNarinfoOutcome::NarMetadataMismatch => {
+                return Err(format!(
+                    "{}: existing NAR record disagrees with compressed file metadata",
+                    info.store_path
+                ));
+            },
         }
     }
 
@@ -487,7 +534,7 @@ mod tests {
             parsed[0].store_path.as_str(),
             "/nix/store/2al3w435kf5zd3b46yspkwg0vbkabcyb-public.key"
         );
-        assert_eq!(parsed[0].store_hash.as_str(), "2al3w435kf5zd3b46yspkwg0vbkabcyb");
+        assert_eq!(parsed[0].store_path.store_hash().as_str(), "2al3w435kf5zd3b46yspkwg0vbkabcyb");
         assert_eq!(*parsed[0].nar_size, 168);
         assert_eq!(
             parsed[0].ca.as_ref().map(database::types::nix_cache::NixCa::as_str),
@@ -515,5 +562,24 @@ mod tests {
         );
         assert_eq!(parsed_array[0].references.as_slice().len(), 1);
         assert_eq!(parsed_array[0].signatures.as_slice().len(), 1);
+
+        let mismatched_key_json = r#"{
+          "/nix/store/2al3w435kf5zd3b46yspkwg0vbkabcyb-public.key": {
+            "path": "/nix/store/qyfvmac9czhy8iw3iwyx12525y1xyck3-other",
+            "narHash": "sha256-1LFFAsSrmQ2+xUpkvrBAUOhZdiXB1VC/9NTG64W4DoE=",
+            "narSize": 168
+          }
+        }"#;
+        assert!(
+            crate::cache::import::parse_path_info_json(mismatched_key_json.as_bytes()).is_err()
+        );
+
+        let zero_size_json = r#"{
+          "/nix/store/2al3w435kf5zd3b46yspkwg0vbkabcyb-public.key": {
+            "narHash": "sha256-1LFFAsSrmQ2+xUpkvrBAUOhZdiXB1VC/9NTG64W4DoE=",
+            "narSize": 0
+          }
+        }"#;
+        assert!(crate::cache::import::parse_path_info_json(zero_size_json.as_bytes()).is_err());
     }
 }
