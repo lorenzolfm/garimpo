@@ -211,7 +211,7 @@ describe("login redirects", () => {
     assert.equal(response.headers.get("location"), "/");
   });
 
-  it("redirects an already-authenticated visitor on /login to the explicit next target", async () => {
+  it("redirects an authenticated visitor on /login to the explicit next target", async () => {
     const response = await signedInFetch("/login?next=%2Fprojects", { redirect: "manual" });
     assert.equal(response.status, 303);
     assert.equal(response.headers.get("location"), "/projects");
