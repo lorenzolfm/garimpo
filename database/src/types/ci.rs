@@ -1,5 +1,4 @@
 use sha2::Digest as _;
-use std::io::Write as _;
 
 pub const SLUG_SIZE_MAX: usize = 64;
 pub const WORKER_NAME_SIZE_MAX: usize = 64;
@@ -23,7 +22,18 @@ const _: () = assert!(size_of::<sha2::digest::Output<sha2::Sha256>>() == CI_TOKE
 
 macro_rules! sql_enum {
     (
-        $name:ident as $sql:ty, $pg_name:literal {
+        $vis:vis $name:ident as $sql:ty, $pg_name:literal {
+            $($variant:ident => $label:literal),+ $(,)?
+        }
+    ) => {
+        $crate::types::ci::sql_enum! {
+            $vis $name as $sql, "a", $pg_name {
+                $($variant => $label),+
+            }
+        }
+    };
+    (
+        $vis:vis $name:ident as $sql:ty, $article:literal, $pg_name:literal {
             $($variant:ident => $label:literal),+ $(,)?
         }
     ) => {
@@ -40,15 +50,15 @@ macro_rules! sql_enum {
             diesel::deserialize::FromSqlRow,
         )]
         #[diesel(sql_type = $sql)]
-        pub enum $name {
+        $vis enum $name {
             $($variant),+
         }
 
         impl $name {
-            pub const ALL: &[Self] = &[$(Self::$variant),+];
+            $vis const ALL: &[Self] = &[$(Self::$variant),+];
 
             #[must_use]
-            pub const fn label(self) -> &'static str {
+            $vis const fn label(self) -> &'static str {
                 match self {
                     $(Self::$variant => $label),+
                 }
@@ -60,7 +70,7 @@ macro_rules! sql_enum {
                 &'bytes self,
                 out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
             ) -> diesel::serialize::Result {
-                out.write_all(self.label().as_bytes())?;
+                std::io::Write::write_all(out, self.label().as_bytes())?;
                 Ok(diesel::serialize::IsNull::No)
             }
         }
@@ -73,15 +83,17 @@ macro_rules! sql_enum {
                     .find(|variant| variant.label().as_bytes() == bytes.as_bytes())
                     .ok_or_else(|| {
                         let text = String::from_utf8_lossy(bytes.as_bytes());
-                        format!(concat!("a ", $pg_name, " of {:?}"), text).into()
+                        format!(concat!($article, " ", $pg_name, " of {:?}"), text).into()
                     })
             }
         }
     };
 }
 
+pub(crate) use sql_enum;
+
 sql_enum! {
-    WorkerStatus as crate::schema::sql_types::WorkerStatus, "worker_status" {
+    pub WorkerStatus as crate::schema::sql_types::WorkerStatus, "worker_status" {
         Online => "online",
         Offline => "offline",
         Draining => "draining",
@@ -90,14 +102,14 @@ sql_enum! {
 }
 
 sql_enum! {
-    WorkerOs as crate::schema::sql_types::WorkerOs, "worker_os" {
+    pub WorkerOs as crate::schema::sql_types::WorkerOs, "worker_os" {
         Linux => "linux",
         Darwin => "darwin",
     }
 }
 
 sql_enum! {
-    WorkerArch as crate::schema::sql_types::WorkerArch, "worker_arch" {
+    pub WorkerArch as crate::schema::sql_types::WorkerArch, "worker_arch" {
         X86_64 => "x86_64",
         Aarch64 => "aarch64",
         I686 => "i686",
@@ -105,14 +117,14 @@ sql_enum! {
 }
 
 sql_enum! {
-    ProjectVisibility as crate::schema::sql_types::ProjectVisibility, "project_visibility" {
+    pub ProjectVisibility as crate::schema::sql_types::ProjectVisibility, "project_visibility" {
         Public => "public",
         Private => "private",
     }
 }
 
 sql_enum! {
-    RunTriggerEvent as crate::schema::sql_types::RunTriggerEvent, "run_trigger_event" {
+    pub RunTriggerEvent as crate::schema::sql_types::RunTriggerEvent, "run_trigger_event" {
         Push => "push",
         PullRequest => "pull_request",
         Manual => "manual",
@@ -121,7 +133,7 @@ sql_enum! {
 }
 
 sql_enum! {
-    RunState as crate::schema::sql_types::RunState, "run_state" {
+    pub RunState as crate::schema::sql_types::RunState, "run_state" {
         Pending => "pending",
         Running => "running",
         Succeeded => "succeeded",
@@ -131,7 +143,7 @@ sql_enum! {
 }
 
 sql_enum! {
-    RunCancelReason as crate::schema::sql_types::RunCancelReason, "run_cancel_reason" {
+    pub RunCancelReason as crate::schema::sql_types::RunCancelReason, "run_cancel_reason" {
         UserRequested => "user_requested",
         Superseded => "superseded",
         Timeout => "timeout",
@@ -140,7 +152,7 @@ sql_enum! {
 }
 
 sql_enum! {
-    JobKind as crate::schema::sql_types::JobKind, "job_kind" {
+    pub JobKind as crate::schema::sql_types::JobKind, "job_kind" {
         NixEval => "nix_eval",
         NixBuild => "nix_build",
         Step => "step",
@@ -148,7 +160,7 @@ sql_enum! {
 }
 
 sql_enum! {
-    JobState as crate::schema::sql_types::JobState, "job_state" {
+    pub JobState as crate::schema::sql_types::JobState, "job_state" {
         Queued => "queued",
         Leased => "leased",
         Running => "running",
@@ -161,7 +173,7 @@ sql_enum! {
 }
 
 sql_enum! {
-    JobLogStream as crate::schema::sql_types::JobLogStream, "job_log_stream" {
+    pub JobLogStream as crate::schema::sql_types::JobLogStream, "job_log_stream" {
         Stdout => "stdout",
         Stderr => "stderr",
         System => "system",
@@ -775,6 +787,150 @@ impl std::ops::Deref for Label {
     }
 }
 
+fn parse_unique_items<T: Ord + Clone>(
+    items: Vec<String>,
+    max_len: usize,
+    too_many: &'static str,
+    duplicate: &'static str,
+    mut parse_item: impl FnMut(String) -> Result<T, InvalidValue>,
+) -> Result<Vec<T>, InvalidValue> {
+    if items.len() > max_len {
+        return Err(InvalidValue(too_many));
+    }
+    let mut parsed = Vec::with_capacity(items.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for item in items {
+        let value = parse_item(item)?;
+        if !seen.insert(value.clone()) {
+            return Err(InvalidValue(duplicate));
+        }
+        parsed.push(value);
+    }
+    Ok(parsed)
+}
+
+macro_rules! text_array_sql {
+    ($name:ident, $column:literal, $parse:expr) => {
+        impl
+            diesel::serialize::ToSql<
+                diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+                diesel::pg::Pg,
+            > for $name
+        {
+            fn to_sql<'bytes>(
+                &'bytes self,
+                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+            ) -> diesel::serialize::Result {
+                let items: Vec<Option<&str>> =
+                    self.0.iter().map(|item| Some(item.as_str())).collect();
+                diesel::serialize::ToSql::<
+                    diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+                    diesel::pg::Pg,
+                >::to_sql(&items, &mut out.reborrow())
+            }
+        }
+
+        impl
+            diesel::deserialize::FromSql<
+                diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+                diesel::pg::Pg,
+            > for $name
+        {
+            fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+                let raw: Vec<Option<String>> = diesel::deserialize::FromSql::<
+                    diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+                    diesel::pg::Pg,
+                >::from_sql(bytes)?;
+                let mut strings = Vec::with_capacity(raw.len());
+                for item in raw {
+                    let Some(item) = item else {
+                        return Err(concat!("a ", $column, " array containing NULL").into());
+                    };
+                    strings.push(item);
+                }
+                ($parse)(strings)
+                    .map_err(|error| format!(concat!("invalid ", $column, ": {}"), error).into())
+            }
+        }
+    };
+}
+
+macro_rules! binary_to_sql {
+    ($name:ident as $sql:ty) => {
+        impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $name {
+            fn to_sql<'bytes>(
+                &'bytes self,
+                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+            ) -> diesel::serialize::Result {
+                diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
+                    self.0.as_slice(),
+                    &mut out.reborrow(),
+                )
+            }
+        }
+    };
+}
+
+macro_rules! bounded_positive_smallint {
+    ($name:ident, $max:expr, $domain:literal, $reason:literal) => {
+        #[derive(
+            Debug,
+            Clone,
+            Copy,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            diesel::expression::AsExpression,
+            diesel::deserialize::FromSqlRow,
+        )]
+        #[diesel(sql_type = crate::schema::sql_types::PositiveSmallint)]
+        pub struct $name(i16);
+
+        impl $name {
+            pub const fn try_new(value: i16) -> Result<Self, InvalidValue> {
+                if value < 1 || value > $max {
+                    return Err(InvalidValue($reason));
+                }
+                Ok(Self(value))
+            }
+
+            #[must_use]
+            pub const fn get(self) -> i16 {
+                self.0
+            }
+        }
+
+        impl diesel::serialize::ToSql<crate::schema::sql_types::PositiveSmallint, diesel::pg::Pg>
+            for $name
+        {
+            fn to_sql<'bytes>(
+                &'bytes self,
+                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+            ) -> diesel::serialize::Result {
+                diesel::serialize::ToSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::to_sql(
+                    &self.0,
+                    &mut out.reborrow(),
+                )
+            }
+        }
+
+        impl
+            diesel::deserialize::FromSql<crate::schema::sql_types::PositiveSmallint, diesel::pg::Pg>
+            for $name
+        {
+            fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+                let value: i16 = diesel::deserialize::FromSql::<
+                    diesel::sql_types::SmallInt,
+                    diesel::pg::Pg,
+                >::from_sql(bytes)?;
+                Self::try_new(value)
+                    .map_err(|error| format!(concat!("a ", $domain, " that {}"), error).into())
+            }
+        }
+    };
+}
+
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
 )]
@@ -788,19 +944,14 @@ impl Labels {
     }
 
     pub fn parse(items: Vec<String>) -> Result<Self, InvalidValue> {
-        if items.len() > LABELS_COUNT_MAX {
-            return Err(InvalidValue("at most 32 labels are allowed"));
-        }
-        let mut parsed = Vec::with_capacity(items.len());
-        let mut seen = std::collections::BTreeSet::new();
-        for item in items {
-            let label = Label::parse(item)?;
-            if !seen.insert(label.clone()) {
-                return Err(InvalidValue("duplicate label"));
-            }
-            parsed.push(label);
-        }
-        Ok(Self(parsed))
+        parse_unique_items(
+            items,
+            LABELS_COUNT_MAX,
+            "at most 32 labels are allowed",
+            "duplicate label",
+            Label::parse,
+        )
+        .map(Self)
     }
 
     pub fn merge_unique(&self, extra: &Self) -> Result<Self, InvalidValue> {
@@ -833,45 +984,7 @@ impl Labels {
     }
 }
 
-impl
-    diesel::serialize::ToSql<
-        diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
-        diesel::pg::Pg,
-    > for Labels
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        let items: Vec<Option<&str>> = self.0.iter().map(|label| Some(label.as_str())).collect();
-        diesel::serialize::ToSql::<
-            diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
-            diesel::pg::Pg,
-        >::to_sql(&items, &mut out.reborrow())
-    }
-}
-
-impl
-    diesel::deserialize::FromSql<
-        diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
-        diesel::pg::Pg,
-    > for Labels
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw: Vec<Option<String>> = diesel::deserialize::FromSql::<
-            diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
-            diesel::pg::Pg,
-        >::from_sql(bytes)?;
-        let mut strings = Vec::with_capacity(raw.len());
-        for item in raw {
-            let Some(item) = item else {
-                return Err("a labels array containing NULL".into());
-            };
-            strings.push(item);
-        }
-        Self::parse(strings).map_err(|error| format!("invalid labels: {error}").into())
-    }
-}
+text_array_sql!(Labels, "labels", Labels::parse);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedAuthors(Vec<GithubLogin>);
@@ -881,19 +994,14 @@ impl TrustedAuthors {
         if items.is_empty() {
             return Err(InvalidValue("trusted_authors must contain at least one login"));
         }
-        if items.len() > TRUSTED_AUTHORS_COUNT_MAX {
-            return Err(InvalidValue("at most 64 trusted authors are allowed"));
-        }
-        let mut parsed = Vec::with_capacity(items.len());
-        let mut seen = std::collections::BTreeSet::new();
-        for item in items {
-            let login = GithubLogin::parse(item)?;
-            if !seen.insert(login.clone()) {
-                return Err(InvalidValue("duplicate trusted author"));
-            }
-            parsed.push(login);
-        }
-        Ok(Self(parsed))
+        parse_unique_items(
+            items,
+            TRUSTED_AUTHORS_COUNT_MAX,
+            "at most 64 trusted authors are allowed",
+            "duplicate trusted author",
+            GithubLogin::parse,
+        )
+        .map(Self)
     }
 
     #[must_use]
@@ -984,38 +1092,31 @@ impl JobDependencies {
     }
 
     pub fn parse(items: Vec<String>, self_name: &JobName) -> Result<Self, InvalidValue> {
-        if items.len() > JOB_DEPENDENCIES_COUNT_MAX {
-            return Err(InvalidValue("at most 64 job dependencies are allowed"));
-        }
-        let mut parsed = Vec::with_capacity(items.len());
-        let mut seen = std::collections::BTreeSet::new();
-        for item in items {
-            let dep = JobName::parse(item)?;
-            if &dep == self_name {
-                return Err(InvalidValue("a job cannot depend on itself"));
-            }
-            if !seen.insert(dep.clone()) {
-                return Err(InvalidValue("duplicate job dependency"));
-            }
-            parsed.push(dep);
-        }
-        Ok(Self(parsed))
+        parse_unique_items(
+            items,
+            JOB_DEPENDENCIES_COUNT_MAX,
+            "at most 64 job dependencies are allowed",
+            "duplicate job dependency",
+            |item| {
+                let dep = JobName::parse(item)?;
+                if &dep == self_name {
+                    return Err(InvalidValue("a job cannot depend on itself"));
+                }
+                Ok(dep)
+            },
+        )
+        .map(Self)
     }
 
     fn parse_stored(items: Vec<String>) -> Result<Self, InvalidValue> {
-        if items.len() > JOB_DEPENDENCIES_COUNT_MAX {
-            return Err(InvalidValue("at most 64 job dependencies are allowed"));
-        }
-        let mut parsed = Vec::with_capacity(items.len());
-        let mut seen = std::collections::BTreeSet::new();
-        for item in items {
-            let dep = JobName::parse(item)?;
-            if !seen.insert(dep.clone()) {
-                return Err(InvalidValue("duplicate job dependency"));
-            }
-            parsed.push(dep);
-        }
-        Ok(Self(parsed))
+        parse_unique_items(
+            items,
+            JOB_DEPENDENCIES_COUNT_MAX,
+            "at most 64 job dependencies are allowed",
+            "duplicate job dependency",
+            JobName::parse,
+        )
+        .map(Self)
     }
 
     #[must_use]
@@ -1029,45 +1130,7 @@ impl JobDependencies {
     }
 }
 
-impl
-    diesel::serialize::ToSql<
-        diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
-        diesel::pg::Pg,
-    > for JobDependencies
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        let items: Vec<Option<&str>> = self.0.iter().map(|name| Some(name.as_str())).collect();
-        diesel::serialize::ToSql::<
-            diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
-            diesel::pg::Pg,
-        >::to_sql(&items, &mut out.reborrow())
-    }
-}
-
-impl
-    diesel::deserialize::FromSql<
-        diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
-        diesel::pg::Pg,
-    > for JobDependencies
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw: Vec<Option<String>> = diesel::deserialize::FromSql::<
-            diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
-            diesel::pg::Pg,
-        >::from_sql(bytes)?;
-        let mut strings = Vec::with_capacity(raw.len());
-        for item in raw {
-            let Some(item) = item else {
-                return Err("a depends_on array containing NULL".into());
-            };
-            strings.push(item);
-        }
-        Self::parse_stored(strings).map_err(|error| format!("invalid depends_on: {error}").into())
-    }
-}
+text_array_sql!(JobDependencies, "depends_on", JobDependencies::parse_stored);
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
@@ -1102,19 +1165,7 @@ impl TryFrom<Vec<u8>> for JobLogChunkData {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::JobLogChunkData, diesel::pg::Pg>
-    for JobLogChunkData
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-            self.0.as_slice(),
-            &mut out.reborrow(),
-        )
-    }
-}
+binary_to_sql!(JobLogChunkData as crate::schema::sql_types::JobLogChunkData);
 
 impl diesel::deserialize::FromSql<crate::schema::sql_types::JobLogChunkData, diesel::pg::Pg>
     for JobLogChunkData
@@ -1128,114 +1179,22 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::JobLogChunkData, die
     }
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::PositiveSmallint)]
-pub struct MaxConcurrency(i16);
+bounded_positive_smallint!(
+    MaxConcurrency,
+    WORKER_MAX_CONCURRENCY_MAX,
+    "max_concurrency",
+    "max_concurrency must be in 1..=256"
+);
 
-impl MaxConcurrency {
-    pub const fn try_new(value: i16) -> Result<Self, InvalidValue> {
-        if value < 1 || value > WORKER_MAX_CONCURRENCY_MAX {
-            return Err(InvalidValue("max_concurrency must be in 1..=256"));
-        }
-        Ok(Self(value))
-    }
-
-    #[must_use]
-    pub const fn get(self) -> i16 {
-        self.0
-    }
-}
-
-impl diesel::serialize::ToSql<crate::schema::sql_types::PositiveSmallint, diesel::pg::Pg>
-    for MaxConcurrency
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::to_sql(
-            &self.0,
-            &mut out.reborrow(),
-        )
-    }
-}
-
-impl diesel::deserialize::FromSql<crate::schema::sql_types::PositiveSmallint, diesel::pg::Pg>
-    for MaxConcurrency
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let value: i16 =
-            diesel::deserialize::FromSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::try_new(value).map_err(|error| format!("a max_concurrency that {error}").into())
-    }
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::PositiveSmallint)]
-pub struct MaxAttempts(i16);
+bounded_positive_smallint!(
+    MaxAttempts,
+    JOB_MAX_ATTEMPTS_MAX,
+    "max_attempts",
+    "max_attempts must be in 1..=100"
+);
 
 impl MaxAttempts {
     pub const DEFAULT: Self = Self(3);
-
-    pub const fn try_new(value: i16) -> Result<Self, InvalidValue> {
-        if value < 1 || value > JOB_MAX_ATTEMPTS_MAX {
-            return Err(InvalidValue("max_attempts must be in 1..=100"));
-        }
-        Ok(Self(value))
-    }
-
-    #[must_use]
-    pub const fn get(self) -> i16 {
-        self.0
-    }
-}
-
-impl diesel::serialize::ToSql<crate::schema::sql_types::PositiveSmallint, diesel::pg::Pg>
-    for MaxAttempts
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::to_sql(
-            &self.0,
-            &mut out.reborrow(),
-        )
-    }
-}
-
-impl diesel::deserialize::FromSql<crate::schema::sql_types::PositiveSmallint, diesel::pg::Pg>
-    for MaxAttempts
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let value: i16 =
-            diesel::deserialize::FromSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::try_new(value).map_err(|error| format!("a max_attempts that {error}").into())
-    }
 }
 
 const JOB_SPEC_JSON_NODES_MAX: usize = 65_536;
@@ -1345,17 +1304,7 @@ impl CiTokenDigest {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::Sha256, diesel::pg::Pg> for CiTokenDigest {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-            self.0.as_slice(),
-            &mut out.reborrow(),
-        )
-    }
-}
+binary_to_sql!(CiTokenDigest as crate::schema::sql_types::Sha256);
 
 #[cfg(test)]
 mod tests {
@@ -1426,5 +1375,115 @@ mod tests {
             crate::types::ci::JobSpecJson::parse_str(r#"{"nested":[{"x":"a\u0000b"}]}"#).is_err()
         );
         assert!(crate::types::ci::JobSpecJson::parse_str("[]").is_err());
+    }
+
+    #[test]
+    fn max_concurrency_and_max_attempts_from_sql_preserve_error_messages() {
+        let lookup = || std::num::NonZeroU32::MIN;
+        let read_concurrency = |value: i16| {
+            let bytes = value.to_be_bytes();
+            let pg_value = diesel::pg::PgValue::new(&bytes, &lookup);
+            <crate::types::ci::MaxConcurrency as diesel::deserialize::FromSql<
+                crate::schema::sql_types::PositiveSmallint,
+                diesel::pg::Pg,
+            >>::from_sql(pg_value)
+        };
+        let read_attempts = |value: i16| {
+            let bytes = value.to_be_bytes();
+            let pg_value = diesel::pg::PgValue::new(&bytes, &lookup);
+            <crate::types::ci::MaxAttempts as diesel::deserialize::FromSql<
+                crate::schema::sql_types::PositiveSmallint,
+                diesel::pg::Pg,
+            >>::from_sql(pg_value)
+        };
+
+        assert_eq!(read_concurrency(1).unwrap().get(), 1);
+        assert_eq!(read_concurrency(256).unwrap().get(), 256);
+        for invalid in [0, -1, 257] {
+            let error = read_concurrency(invalid).unwrap_err().to_string();
+            assert_eq!(error, "a max_concurrency that max_concurrency must be in 1..=256");
+        }
+
+        assert_eq!(crate::types::ci::MaxAttempts::DEFAULT.get(), 3);
+        assert_eq!(read_attempts(1).unwrap().get(), 1);
+        assert_eq!(read_attempts(100).unwrap().get(), 100);
+        for invalid in [0, -1, 101] {
+            let error = read_attempts(invalid).unwrap_err().to_string();
+            assert_eq!(error, "a max_attempts that max_attempts must be in 1..=100");
+        }
+    }
+
+    #[test]
+    fn labels_and_job_dependencies_from_sql_preserve_error_messages() {
+        let encode_array = |items: &[Option<&str>]| {
+            let mut buffer = Vec::new();
+            buffer.extend_from_slice(&1_i32.to_be_bytes());
+            let has_null = i32::from(items.iter().any(Option::is_none));
+            buffer.extend_from_slice(&has_null.to_be_bytes());
+            buffer.extend_from_slice(&25_i32.to_be_bytes());
+            buffer.extend_from_slice(&i32::try_from(items.len()).unwrap().to_be_bytes());
+            buffer.extend_from_slice(&1_i32.to_be_bytes());
+            for item in items {
+                match item {
+                    Some(text) => {
+                        buffer.extend_from_slice(&i32::try_from(text.len()).unwrap().to_be_bytes());
+                        buffer.extend_from_slice(text.as_bytes());
+                    },
+                    None => buffer.extend_from_slice(&(-1_i32).to_be_bytes()),
+                }
+            }
+            buffer
+        };
+        let lookup = || std::num::NonZeroU32::MIN;
+        let read_labels = |items: &[Option<&str>]| {
+            let bytes = encode_array(items);
+            let pg_value = diesel::pg::PgValue::new(&bytes, &lookup);
+            <crate::types::ci::Labels as diesel::deserialize::FromSql<
+                diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+                diesel::pg::Pg,
+            >>::from_sql(pg_value)
+        };
+        let read_deps = |items: &[Option<&str>]| {
+            let bytes = encode_array(items);
+            let pg_value = diesel::pg::PgValue::new(&bytes, &lookup);
+            <crate::types::ci::JobDependencies as diesel::deserialize::FromSql<
+                diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+                diesel::pg::Pg,
+            >>::from_sql(pg_value)
+        };
+
+        assert_eq!(
+            read_labels(&[Some("linux"), Some("x86_64")]).unwrap().to_strings(),
+            vec!["linux".to_owned(), "x86_64".to_owned()],
+        );
+        assert_eq!(
+            read_labels(&[Some("linux"), None]).unwrap_err().to_string(),
+            "a labels array containing NULL",
+        );
+        assert_eq!(
+            read_labels(&[Some("linux"), Some("linux")]).unwrap_err().to_string(),
+            "invalid labels: duplicate label",
+        );
+
+        assert_eq!(
+            read_deps(&[Some("build"), Some("test")]).unwrap().to_strings(),
+            vec!["build".to_owned(), "test".to_owned()],
+        );
+        assert_eq!(
+            read_deps(&[Some("build"), None]).unwrap_err().to_string(),
+            "a depends_on array containing NULL",
+        );
+        assert_eq!(
+            read_deps(&[Some("build"), Some("build")]).unwrap_err().to_string(),
+            "invalid depends_on: duplicate job dependency",
+        );
+
+        let self_name = crate::types::ci::JobName::parse("build").unwrap();
+        let self_dep_error = crate::types::ci::JobDependencies::parse(
+            vec!["build".to_owned(), "build".to_owned()],
+            &self_name,
+        )
+        .unwrap_err();
+        assert_eq!(self_dep_error.to_string(), "a job cannot depend on itself");
     }
 }
