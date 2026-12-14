@@ -49,7 +49,7 @@ after(async () => {
 });
 
 describe("unified gRPC error sanitization", () => {
-  it("normalizes allowlisted backend messages while preserving rawMessage for internal checks", () => {
+  it("normalizes allowlisted messages and preserves rawMessage for internal checks", () => {
     const raw = "the password is the one the admin was made with: change it first";
     const err = Object.assign(new Error(raw), {
       code: grpcStatus.PERMISSION_DENIED,
@@ -61,7 +61,7 @@ describe("unified gRPC error sanitization", () => {
     assert.equal(info.isPermissionDenied, true);
   });
 
-  it("hides non-allowlisted gRPC errors and unexpected JS exceptions behind generic recovery copy", () => {
+  it("hides non-allowlisted gRPC errors and unexpected exceptions with generic copy", () => {
     const internal = Object.assign(new Error("sql: pq: relation secret_tokens does not exist"), {
       code: grpcStatus.INTERNAL,
       details: "sql: pq: relation secret_tokens does not exist",
@@ -116,7 +116,7 @@ describe("unified gRPC error sanitization", () => {
     }
   });
 
-  it("returns plain-language guidance without GARIMPO_GITHUB_TOKEN on GitHub 404 in resolveCommit", async () => {
+  it("omits GARIMPO_GITHUB_TOKEN on GitHub 404 in resolveCommit", async () => {
     const originalFetch = globalThis.fetch;
     const prevToken = privateEnv.GARIMPO_GITHUB_TOKEN;
     try {
@@ -242,7 +242,8 @@ describe("SSR rendering of unified labels and alerts", () => {
           values: null,
           advancedNeeded: false,
           problem:
-            "Could not find branch 'release' on GitHub. If this repository is private, paste a 40-character commit SHA to run manually.",
+            "Could not find branch 'release' on GitHub. " +
+            "If this repository is private, paste a 40-character commit SHA to run manually.",
         },
       },
     });
@@ -329,7 +330,7 @@ describe("SSR rendering of unified labels and alerts", () => {
     assert.doesNotMatch(detailBody, /timed_out|worker_lost|pull_request|user_requested/);
   });
 
-  it("renders human-readable capability names on /admin with zero raw protobuf method paths", () => {
+  it("renders readable capability names on /admin with zero raw protobuf paths", () => {
     const { body } = render(adminPage, {
       props: {
         data: {

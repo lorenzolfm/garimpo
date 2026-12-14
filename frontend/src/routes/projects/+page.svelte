@@ -68,8 +68,8 @@
                 {/if}
                 {#if !project.appInstalled}
                   <span
-                    class="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono
-                           text-[10px] uppercase text-amber-300"
+                    class="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5
+                           font-mono text-[10px] uppercase text-amber-300"
                   >
                     App not installed
                   </span>

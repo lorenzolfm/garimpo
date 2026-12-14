@@ -121,7 +121,8 @@ export function grpcProblem(caught: unknown): string {
 }
 
 const RUN_ACTOR_USER_MESSAGE =
-  "Manual runs are not configured on this server. Ask an administrator to check the server configuration, then try again.";
+  "Manual runs are not configured on this server. " +
+  "Ask an administrator to check the server configuration, then try again.";
 
 export function runActor(): string {
   const raw = env.GARIMPO_RUN_ACTOR;
@@ -190,38 +191,48 @@ export async function resolveCommit(project: Project, branch: string): Promise<R
     return {
       ok: false,
       problem:
-        "Could not reach GitHub to look up that branch. Try again or paste a 40-character commit SHA.",
+        "Could not reach GitHub to look up that branch. " +
+        "Try again or paste a 40-character commit SHA.",
     };
   }
   if (!response.ok) {
+    const repoSlug = `${project.githubOwner}/${project.githubRepo}`;
     console.error(
-      `GitHub answered ${response.status} for ${project.githubOwner}/${project.githubRepo}@${branch} ` +
+      `GitHub answered ${response.status} for ${repoSlug}@${branch} ` +
         `(GARIMPO_GITHUB_TOKEN ${hasToken ? "configured" : "not configured"})`,
     );
     if (response.status === 404) {
       return {
         ok: false,
         problem: hasToken
-          ? `Could not find branch '${branch}' on GitHub. Check the branch name or paste a 40-character commit SHA to run manually.`
-          : `Could not find branch '${branch}' on GitHub. If this repository is private, paste a 40-character commit SHA to run manually.`,
+          ? `Could not find branch '${branch}' on GitHub. ` +
+            "Check the branch name or paste a 40-character commit SHA to run manually."
+          : `Could not find branch '${branch}' on GitHub. ` +
+            "If this repository is private, paste a 40-character commit SHA to run manually.",
       };
     }
     if (response.status === 401 || response.status === 403) {
       return {
         ok: false,
-        problem: `GitHub denied access to ${project.githubOwner}/${project.githubRepo}. Paste a 40-character commit SHA to run manually, or try again later.`,
+        problem:
+          `GitHub denied access to ${repoSlug}. ` +
+          "Paste a 40-character commit SHA to run manually, or try again later.",
       };
     }
     return {
       ok: false,
-      problem: `GitHub could not resolve branch '${branch}' right now. Try again or paste a 40-character commit SHA.`,
+      problem:
+        `GitHub could not resolve branch '${branch}' right now. ` +
+        "Try again or paste a 40-character commit SHA.",
     };
   }
   const sha = parseCommit(await response.text());
   if (sha === null) {
     return {
       ok: false,
-      problem: `GitHub returned an unexpected response for branch '${branch}'. Try again or paste a 40-character commit SHA.`,
+      problem:
+        `GitHub returned an unexpected response for branch '${branch}'. ` +
+        "Try again or paste a 40-character commit SHA.",
     };
   }
   return { ok: true, sha };
@@ -237,7 +248,9 @@ export async function resolveGitHubRepoId(owner: string, repo: string): Promise<
     console.error(`Looking up GitHub repository ${owner}/${repo} failed:`, caught);
     return {
       ok: false,
-      problem: `Could not reach GitHub to look up ${owner}/${repo}. Expand Advanced and enter the repository ID manually, or try again later.`,
+      problem:
+        `Could not reach GitHub to look up ${owner}/${repo}. ` +
+        "Expand Advanced and enter the repository ID manually, or try again later.",
     };
   }
   if (!response.ok) {
@@ -247,7 +260,9 @@ export async function resolveGitHubRepoId(owner: string, repo: string): Promise<
     );
     return {
       ok: false,
-      problem: `Could not look up ${owner}/${repo} on GitHub. If this repository is private, expand Advanced and enter the repository ID manually.`,
+      problem:
+        `Could not look up ${owner}/${repo} on GitHub. ` +
+        "If this repository is private, expand Advanced and enter the repository ID manually.",
     };
   }
   try {
@@ -255,7 +270,9 @@ export async function resolveGitHubRepoId(owner: string, repo: string): Promise<
     if (typeof body.id !== "number" || !Number.isSafeInteger(body.id) || body.id <= 0) {
       return {
         ok: false,
-        problem: `GitHub returned an unexpected response for ${owner}/${repo}. Expand Advanced and enter the repository ID manually.`,
+        problem:
+          `GitHub returned an unexpected response for ${owner}/${repo}. ` +
+          "Expand Advanced and enter the repository ID manually.",
       };
     }
     return { ok: true, repoId: BigInt(body.id) };
@@ -263,7 +280,9 @@ export async function resolveGitHubRepoId(owner: string, repo: string): Promise<
     console.error(`Parsing GitHub repository metadata for ${owner}/${repo} failed:`, caught);
     return {
       ok: false,
-      problem: `GitHub returned an unexpected response for ${owner}/${repo}. Expand Advanced and enter the repository ID manually.`,
+      problem:
+        `GitHub returned an unexpected response for ${owner}/${repo}. ` +
+        "Expand Advanced and enter the repository ID manually.",
     };
   }
 }

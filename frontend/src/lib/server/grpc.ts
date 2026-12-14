@@ -28,10 +28,14 @@ const DEV_GARIMPO_ADMIN_GRPC_TARGET = "127.0.0.1:50052";
 export type BackendStatus =
   { state: "connected" } | { state: "error"; label: string; guidance: string };
 
+const DEFAULT_SERVER_CONFIG_USER_MESSAGE =
+  "The server is not configured to complete this request. " +
+  "Ask an administrator to check the server configuration, then try again.";
+
 export class ServerConfigError extends Error {
   constructor(
     message: string,
-    readonly userMessage = "The server is not configured to complete this request. Ask an administrator to check the server configuration, then try again.",
+    readonly userMessage = DEFAULT_SERVER_CONFIG_USER_MESSAGE,
   ) {
     super(message);
     this.name = "ServerConfigError";
@@ -42,7 +46,8 @@ export class EndpointConfigError extends ServerConfigError {
   constructor(message: string) {
     super(
       message,
-      "The server cannot connect to the control plane due to a configuration issue. Check the server configuration, then try again.",
+      "The server cannot connect to the control plane due to a configuration issue. " +
+        "Check the server configuration, then try again.",
     );
     this.name = "EndpointConfigError";
   }

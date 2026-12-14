@@ -19,7 +19,8 @@ export const load: PageServerLoad = async ({ params }) => {
       console.error("GetRun returned no run in response");
       error(
         502,
-        "Could not load this run because the control plane returned an incomplete response. Please try again.",
+        "Could not load this run because the control plane returned " +
+          "an incomplete response. Please try again.",
       );
     }
     const project = projects.find((candidate) => candidate.id === response.run?.projectId);

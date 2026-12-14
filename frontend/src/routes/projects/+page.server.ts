@@ -90,7 +90,8 @@ export const actions: Actions = {
       return runFail(
         400,
         projectId,
-        "Enter a valid branch name (letters, numbers, dots, underscores, hyphens, or slashes, without '..' or leading/trailing slashes).",
+        "Enter a valid branch name (letters, numbers, dots, underscores, hyphens, " +
+          "or slashes, without '..' or leading/trailing slashes).",
       );
     }
     const pasted = text(form, "sha").trim();
@@ -109,7 +110,8 @@ export const actions: Actions = {
       return runFail(
         400,
         projectId,
-        `Install the GitHub App on ${project.githubOwner}/${project.githubRepo} before starting a manual run.`,
+        `Install the GitHub App on ${project.githubOwner}/${project.githubRepo} ` +
+          "before starting a manual run.",
       );
     }
     let headSha: string;
@@ -119,7 +121,8 @@ export const actions: Actions = {
         return runFail(
           400,
           projectId,
-          "Enter a full 40-character hexadecimal commit SHA, or leave the commit field blank to use the latest commit on the branch.",
+          "Enter a full 40-character hexadecimal commit SHA, " +
+            "or leave the commit field blank to use the latest commit on the branch.",
         );
       }
       headSha = parsed;
@@ -156,7 +159,8 @@ export const actions: Actions = {
         return runFail(
           502,
           projectId,
-          "The run could not be started because the control plane returned an incomplete response. Please try again.",
+          "The run could not be started because the control plane returned " +
+            "an incomplete response. Please try again.",
         );
       }
       runId = response.run.id.toString();
@@ -187,14 +191,16 @@ export const actions: Actions = {
       return upsertFail(
         400,
         values,
-        "Use lowercase letters, numbers, and single hyphens for the project slug (for example, my-service).",
+        "Use lowercase letters, numbers, and single hyphens for the project slug " +
+          "(for example, my-service).",
       );
     }
     if (!LOGIN_PATTERN.test(owner) || owner.includes("--")) {
       return upsertFail(
         400,
         values,
-        "Enter a valid GitHub username or organization name (letters, numbers, and single hyphens, up to 39 characters).",
+        "Enter a valid GitHub username or organization name " +
+          "(letters, numbers, and single hyphens, up to 39 characters).",
       );
     }
     if (!REPO_PATTERN.test(repo) || repo === "." || repo === "..") {
@@ -212,7 +218,8 @@ export const actions: Actions = {
         return upsertFail(
           400,
           values,
-          "Enter a positive whole number for the repository ID, or leave it blank to look it up automatically from GitHub.",
+          "Enter a positive whole number for the repository ID, " +
+            "or leave it blank to look it up automatically from GitHub.",
           true,
         );
       }
@@ -253,7 +260,8 @@ export const actions: Actions = {
         return upsertFail(
           400,
           values,
-          "Could not determine the GitHub App installation ID automatically. Expand Advanced and enter the installation ID for this repository.",
+          "Could not determine the GitHub App installation ID automatically. " +
+            "Expand Advanced and enter the installation ID for this repository.",
           true,
         );
       }
