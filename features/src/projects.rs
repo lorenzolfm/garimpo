@@ -258,13 +258,25 @@ pub async fn list(
                 .await?;
         let next_after = page.more_after().map(|project| *project.id);
         let projects = page.into_rows();
-        let mut result = Vec::with_capacity(projects.len());
-        for project in projects {
-            let targets =
-                database::queries::projects::list_targets_for_project(connection, project.id)
-                    .await?;
-            result.push(ProjectWithTargets { project, targets });
+        let project_ids: Vec<database::types::ProjectId> =
+            projects.iter().map(|project| project.id).collect();
+        let all_targets =
+            database::queries::projects::list_targets_for_projects(connection, &project_ids)
+                .await?;
+        let mut targets_by_project: std::collections::BTreeMap<
+            database::types::ProjectId,
+            Vec<database::queries::projects::TargetRow>,
+        > = std::collections::BTreeMap::new();
+        for target in all_targets {
+            targets_by_project.entry(target.project_id).or_default().push(target);
         }
+        let result = projects
+            .into_iter()
+            .map(|project| {
+                let targets = targets_by_project.remove(&project.id).unwrap_or_default();
+                ProjectWithTargets { project, targets }
+            })
+            .collect();
         Ok(ListProjectsPage { projects: result, next_after })
     })
     .await

@@ -13,13 +13,32 @@ pub mod ci_workers;
 pub mod cron_runs;
 pub mod crons;
 pub mod github_webhook_deliveries;
+pub mod insights;
 pub mod key_checks;
 pub mod mcp_read;
 pub mod mcp_tokens;
 pub mod metrics;
 pub mod outbox;
+pub mod performance;
 pub mod projects;
 pub mod runs;
+
+pub(crate) mod sql_functions {
+    diesel::define_sql_function! {
+        #[sql_name = "octet_length"]
+        fn chunk_octet_length(
+            data: crate::schema::sql_types::JobLogChunkData,
+        ) -> diesel::sql_types::Integer;
+    }
+
+    diesel::define_sql_function! {
+        #[aggregate]
+        #[sql_name = "max"]
+        fn max_non_negative_bigint(
+            value: crate::schema::sql_types::NonNegativeBigint,
+        ) -> diesel::sql_types::Nullable<crate::schema::sql_types::NonNegativeBigint>;
+    }
+}
 
 pub(crate) const fn is_words(text: &str, size_max: usize) -> bool {
     database_runtime::is_words(text, size_max)
