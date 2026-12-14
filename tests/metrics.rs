@@ -327,6 +327,37 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
     .await
     .unwrap();
     assert!(matches!(duplicate, features::github::IngestWebhookOutcome::Duplicate { .. }));
+    let push_same_sha = serde_json::to_vec(&serde_json::json!({
+        "ref": "refs/heads/feat/metrics",
+        "after": HEAD_SHA,
+        "deleted": false,
+        "repository": {
+            "id": REPO_ID,
+            "html_url": "https://github.com/lorenzolfm/garimpo",
+            "clone_url": "https://github.com/lorenzolfm/garimpo.git"
+        },
+        "sender": { "login": "lorenzolfm" }
+    }))
+    .unwrap();
+    let push_same_sig = sign_webhook(WEBHOOK_SECRET, &push_same_sha);
+    let deduplicated = features::github::ingest_github_webhook(
+        &pool,
+        &secret,
+        &trusted,
+        Some("delivery-metrics-dedup"),
+        Some("push"),
+        Some(&push_same_sig),
+        &push_same_sha,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        deduplicated,
+        features::github::IngestWebhookOutcome::Deduplicated {
+            delivery_id: "delivery-metrics-dedup".to_owned(),
+            run_id: accepted.run_id,
+        }
+    );
     let bad_sig = features::github::ingest_github_webhook(
         &pool,
         &secret,
@@ -550,6 +581,13 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
     assert_eq!(
         webhook_counts.get(&bt(&[
             (features::metrics::ATTR_WEBHOOK_RESULT, "accepted"),
+            (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+        ])),
+        Some(&1)
+    );
+    assert_eq!(
+        webhook_counts.get(&bt(&[
+            (features::metrics::ATTR_WEBHOOK_RESULT, "deduplicated"),
             (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
         ])),
         Some(&1)

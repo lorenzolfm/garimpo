@@ -3174,3 +3174,382 @@ github_repo_id = 810002
 
     drop(std::fs::remove_file(&path));
 }
+
+#[tokio::test]
+async fn push_and_pull_request_for_same_head_sha_deduplicate_and_manual_rerun_creates_new_run() {
+    let harness = WalkingHarness::start(false).await;
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker = WorkerClient::new(channel);
+    let project_id = harness.register_garimpo_project(&mut control).await;
+
+    let pairing = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["homelab-2".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker
+        .pair(crate::proto::PairRequest {
+            pairing_token: pairing.token,
+            name: "homelab-2-dedup".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 8,
+                memory_mib: 16_384,
+                disk_free_mib: 100_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: false,
+                podman: false,
+                docker: false,
+                attic: false,
+            }),
+            labels: vec!["homelab-2".to_owned()],
+            max_concurrency: 1,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let base_sha = "0000000000000000000000000000000000000001";
+    let sha_push_first = "70f1463000000000000000000000000000000001";
+    let head_repo = serde_json::json!({ "id": REPO_ID, "owner": { "login": "lorenzolfm" } });
+
+    let push_body = push_payload(REPO_ID, "lorenzolfm", "feat/pr-118", sha_push_first);
+    let (status, push_resp) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-dedup-push-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &push_body)),
+        ],
+        push_body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let push_json: serde_json::Value = serde_json::from_slice(&push_resp).unwrap();
+    assert_eq!(push_json["status"], "accepted");
+    let first_run_id = push_json["run_id"].as_i64().unwrap();
+    let first_job_id = push_json["job_id"].as_i64().unwrap();
+
+    let pr_body =
+        pr_payload(REPO_ID, &head_repo, "lorenzolfm", "lorenzolfm", 118, sha_push_first, base_sha);
+    let (status, pr_resp) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-dedup-pr-1"),
+            ("x-github-event", "pull_request"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &pr_body)),
+        ],
+        pr_body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::OK);
+    let pr_json: serde_json::Value = serde_json::from_slice(&pr_resp).unwrap();
+    assert_eq!(pr_json["status"], "deduplicated");
+    assert_eq!(pr_json["delivery_id"], "del-dedup-pr-1");
+    assert_eq!(pr_json["run_id"], first_run_id);
+    assert_eq!(harness.count_runs(&mut control, project_id).await, 1);
+
+    let leased = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("single queued job must be leased");
+    assert_eq!(leased.job.as_ref().unwrap().id, first_job_id);
+    drop(
+        worker
+            .renew_lease(bearer_request(
+                crate::proto::RenewLeaseRequest {
+                    job_id: first_job_id,
+                    lease_id: leased.lease_id,
+                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                    mark_running: true,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    drop(
+        worker
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: first_job_id,
+                    lease_id: leased.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                        crate::proto::JobSucceededInput {
+                            summary_markdown: Some("passed".to_owned()),
+                        },
+                    )),
+                    stats: None,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    let completed = wait_for_check_event(
+        &harness.mock_state,
+        "PATCH",
+        "completed",
+        "/repos/lorenzolfm/garimpo/check-runs/9000",
+    )
+    .await;
+    assert_eq!(completed.body["conclusion"], "success");
+    let created_checks_for_sha: Vec<RecordedRequest> = harness
+        .mock_state
+        .recorded()
+        .await
+        .into_iter()
+        .filter(|req| {
+            req.method == "POST"
+                && req.path == "/repos/lorenzolfm/garimpo/check-runs"
+                && req.body.get("head_sha").and_then(serde_json::Value::as_str)
+                    == Some(sha_push_first)
+        })
+        .collect();
+    assert_eq!(created_checks_for_sha.len(), 1, "expected exactly one Check Run for head_sha");
+
+    let untrusted_pr = pr_payload(
+        REPO_ID,
+        &serde_json::json!({ "id": 999_999, "owner": { "login": "lorenzolfm" } }),
+        "lorenzolfm",
+        "lorenzolfm",
+        119,
+        sha_push_first,
+        base_sha,
+    );
+    let (status, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-dedup-untrusted-fork"),
+            ("x-github-event", "pull_request"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &untrusted_pr)),
+        ],
+        untrusted_pr,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::FORBIDDEN);
+
+    let manual = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/feat/pr-118".to_owned(),
+            head_sha: sha_push_first.to_owned(),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "flake-check".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: vec!["homelab-2".to_owned()],
+                spec_json: "{}".to_owned(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let manual_run_id = manual.run.unwrap().id;
+    assert_ne!(manual_run_id, first_run_id);
+    assert_eq!(harness.count_runs(&mut control, project_id).await, 2);
+
+    let sha_pr_first = "70f1463000000000000000000000000000000002";
+    let pr_first_body =
+        pr_payload(REPO_ID, &head_repo, "lorenzolfm", "lorenzolfm", 120, sha_pr_first, base_sha);
+    let (status, pr_first_resp) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-dedup-pr-first"),
+            ("x-github-event", "pull_request"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &pr_first_body)),
+        ],
+        pr_first_body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let pr_first_id =
+        serde_json::from_slice::<serde_json::Value>(&pr_first_resp).unwrap()["run_id"]
+            .as_i64()
+            .unwrap();
+
+    let push_second_body = push_payload(REPO_ID, "lorenzolfm", "feat/pr-120", sha_pr_first);
+    let (status, push_second_resp) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-dedup-push-second"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &push_second_body)),
+        ],
+        push_second_body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::OK);
+    let push_second_json: serde_json::Value = serde_json::from_slice(&push_second_resp).unwrap();
+    assert_eq!(push_second_json["status"], "deduplicated");
+    assert_eq!(push_second_json["run_id"], pr_first_id);
+    assert_eq!(harness.count_runs(&mut control, project_id).await, 3);
+
+    let sha_manual_before = "70f1463000000000000000000000000000000003";
+    let prior_manual = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/feat/manual-first".to_owned(),
+            head_sha: sha_manual_before.to_owned(),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "flake-check".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: vec!["homelab-2".to_owned()],
+                spec_json: "{}".to_owned(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let prior_manual_id = prior_manual.run.unwrap().id;
+    let push_after_manual =
+        push_payload(REPO_ID, "lorenzolfm", "feat/manual-first", sha_manual_before);
+    let (status, push_after_resp) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-dedup-after-manual"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &push_after_manual)),
+        ],
+        push_after_manual,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let push_after_id =
+        serde_json::from_slice::<serde_json::Value>(&push_after_resp).unwrap()["run_id"]
+            .as_i64()
+            .unwrap();
+    assert_ne!(push_after_id, prior_manual_id);
+    assert_eq!(harness.count_runs(&mut control, project_id).await, 5);
+
+    let runs_before_concurrent = harness.count_runs(&mut control, project_id).await;
+    for index in 0_u64..5 {
+        let sha = format!("70f14630000000000000000000000000000001{index:02}");
+        let push_body = push_payload(REPO_ID, "lorenzolfm", "feat/concurrent", &sha);
+        let push_sig = sign_webhook(WEBHOOK_SECRET, &push_body);
+        let push_del = format!("del-conc-push-{index}");
+
+        let pr_body = pr_payload(
+            REPO_ID,
+            &head_repo,
+            "lorenzolfm",
+            "lorenzolfm",
+            200 + index,
+            &sha,
+            base_sha,
+        );
+        let pr_sig = sign_webhook(WEBHOOK_SECRET, &pr_body);
+        let pr_del = format!("del-conc-pr-{index}");
+
+        let push_headers = [
+            ("x-github-delivery", push_del.as_str()),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", push_sig.as_str()),
+        ];
+        let pr_headers = [
+            ("x-github-delivery", pr_del.as_str()),
+            ("x-github-event", "pull_request"),
+            ("x-hub-signature-256", pr_sig.as_str()),
+        ];
+
+        let (push_out, pr_out) = tokio::join!(
+            send_http(
+                harness.webhook_addr,
+                http::Method::POST,
+                "/webhooks/github",
+                &push_headers,
+                push_body,
+            ),
+            send_http(
+                harness.webhook_addr,
+                http::Method::POST,
+                "/webhooks/github",
+                &pr_headers,
+                pr_body,
+            ),
+        );
+
+        let outcomes = [push_out, pr_out];
+        let accepted: Vec<i64> = outcomes
+            .iter()
+            .filter(|(code, _)| *code == http::StatusCode::ACCEPTED)
+            .map(|(_, body)| {
+                let json: serde_json::Value = serde_json::from_slice(body).unwrap();
+                assert_eq!(json["status"], "accepted");
+                json["run_id"].as_i64().unwrap()
+            })
+            .collect();
+        let deduplicated: Vec<i64> = outcomes
+            .iter()
+            .filter(|(code, _)| *code == http::StatusCode::OK)
+            .map(|(_, body)| {
+                let json: serde_json::Value = serde_json::from_slice(body).unwrap();
+                assert_eq!(json["status"], "deduplicated");
+                json["run_id"].as_i64().unwrap()
+            })
+            .collect();
+        assert_eq!(accepted.len(), 1, "iteration {index}: expected 1 accepted");
+        assert_eq!(deduplicated.len(), 1, "iteration {index}: expected 1 deduplicated");
+        assert_eq!(
+            accepted[0], deduplicated[0],
+            "iteration {index}: deduplicated must name winner"
+        );
+    }
+    assert_eq!(harness.count_runs(&mut control, project_id).await, runs_before_concurrent + 5);
+}

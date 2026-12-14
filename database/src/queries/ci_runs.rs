@@ -976,6 +976,26 @@ pub async fn create_run(
     Ok(CreateRunOutcome::Created(Box::new(RunWithJobs { run, jobs })))
 }
 
+pub async fn find_github_webhook_run_for_commit(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    head_sha: &crate::types::ci::GitCommit,
+) -> Result<Option<crate::types::RunId>, crate::Error> {
+    let webhook_triggers =
+        [crate::types::ci::RunTriggerEvent::Push, crate::types::ci::RunTriggerEvent::PullRequest];
+    let run_id: Option<crate::types::RunId> = crate::schema::runs::table
+        .filter(crate::schema::runs::project_id.eq(project_id))
+        .filter(crate::schema::runs::head_sha.eq(head_sha))
+        .filter(crate::schema::runs::trigger_event.eq_any(webhook_triggers))
+        .select(crate::schema::runs::id)
+        .order(crate::schema::runs::id.asc())
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
+        .await?
+        .into_iter()
+        .next();
+    Ok(run_id)
+}
+
 pub async fn get_run(
     connection: &mut crate::ReadConnection<'_>,
     run_id: crate::types::RunId,
