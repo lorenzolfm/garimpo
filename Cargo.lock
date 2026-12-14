@@ -762,8 +762,7 @@ dependencies = [
  "password",
  "project_config",
  "proptest",
- "prost",
- "prost-types",
+ "proto_build",
  "scheduler",
  "seal",
  "serde",
@@ -774,7 +773,6 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "toml",
- "tonic-prost-build",
  "totp",
  "tracing",
  "tracing-subscriber",
@@ -968,6 +966,7 @@ dependencies = [
  "proptest",
  "prost",
  "prost-types",
+ "proto_build",
  "ring",
  "rustls",
  "rustls-pki-types",
@@ -987,7 +986,6 @@ dependencies = [
  "tonic",
  "tonic-health",
  "tonic-prost",
- "tonic-prost-build",
  "tonic-reflection",
  "totp",
  "tower",
@@ -1008,6 +1006,7 @@ dependencies = [
  "base64",
  "prost",
  "prost-types",
+ "proto_build",
  "runner",
  "rustix",
  "serde",
@@ -1018,7 +1017,6 @@ dependencies = [
  "toml",
  "tonic",
  "tonic-prost",
- "tonic-prost-build",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -1127,6 +1125,7 @@ dependencies = [
  "password",
  "prost",
  "prost-types",
+ "proto_build",
  "seal",
  "serde",
  "serde_json",
@@ -1137,7 +1136,6 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tonic-prost",
- "tonic-prost-build",
  "totp",
  "tower",
  "tracing",
@@ -1931,6 +1929,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f94967dc7688f3054c7fac87473ffae4cc4c3904800e2d9f5b857246d8963b0a"
 dependencies = [
  "prost",
+]
+
+[[package]]
+name = "proto_build"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "prost-types",
+ "tonic-prost-build",
 ]
 
 [[package]]

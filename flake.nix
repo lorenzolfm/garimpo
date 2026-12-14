@@ -268,6 +268,7 @@
             "keytext"
             "password"
             "project_config"
+            "proto_build"
             "runner"
             "scheduler"
             "seal"

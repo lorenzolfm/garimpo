@@ -9,59 +9,38 @@ use heck::ToUpperCamelCase as _;
 use prost::Message as _;
 use std::fmt::Write as _;
 
-const ADMIN_PACKAGE: &str = "garimpo.admin.v1";
-
-const ADMIN_SERVICE: &str = "AdminService";
-
 const ADMIN_STEP_UP_PROOF: &str = ".garimpo.admin.v1.StepUpProof";
 
 const PROTO_ROOT: &str = "../proto";
 
-const PROTO_FILES_MAX: usize = 64;
+#[derive(Clone, Copy)]
+enum PackageKind {
+    GarimpoV1,
+    AdminV1,
+}
 
 struct Package {
     name: &'static str,
+    kind: PackageKind,
     files: &'static [&'static str],
     proto: &'static str,
     module: &'static str,
-    skip_debug: &'static [&'static str],
 }
-
-const GARIMPO_V1_FILES: &[&str] = &[
-    "../proto/garimpo/v1/garimpo.proto",
-    "../proto/garimpo/v1/control.proto",
-    "../proto/garimpo/v1/types.proto",
-    "../proto/garimpo/v1/worker.proto",
-    "../proto/garimpo/v1/projects.proto",
-    "../proto/garimpo/v1/runs.proto",
-];
-
-const GARIMPO_V1_SKIP_DEBUG: &[&str] = &[
-    ".garimpo.v1.CreatePairingTokenResponse",
-    ".garimpo.v1.PairRequest",
-    ".garimpo.v1.PairResponse",
-    ".garimpo.v1.UpsertProjectSecretRequest",
-    ".garimpo.v1.ResolvedSecret",
-    ".garimpo.v1.LeasedJobAssignment",
-    ".garimpo.v1.LeaseJobResponse",
-];
-
-const ADMIN_V1_FILES: &[&str] = &["../proto/garimpo/admin/v1/admin.proto"];
 
 const PACKAGES: [Package; 2] = [
     Package {
         name: "garimpo.v1",
-        files: GARIMPO_V1_FILES,
+        kind: PackageKind::GarimpoV1,
+        files: proto_build::GARIMPO_V1_FILES,
         proto: "crate::proto",
         module: "public",
-        skip_debug: GARIMPO_V1_SKIP_DEBUG,
     },
     Package {
-        name: ADMIN_PACKAGE,
-        files: ADMIN_V1_FILES,
+        name: proto_build::ADMIN_PACKAGE,
+        kind: PackageKind::AdminV1,
+        files: proto_build::ADMIN_V1_FILES,
         proto: "crate::proto::admin",
         module: "admin",
-        skip_debug: &["."],
     },
 ];
 
@@ -71,82 +50,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = std::env::var("OUT_DIR")?;
     let out_dir = std::path::Path::new(&out_dir);
 
-    let mut found = Vec::new();
-    let mut directories = vec![std::path::PathBuf::from(PROTO_ROOT)];
-    while let Some(directory) = directories.pop() {
-        for entry in std::fs::read_dir(&directory)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                directories.push(path);
-            } else if path.extension().is_some_and(|extension| extension == "proto") {
-                found.push(path.to_string_lossy().into_owned());
-            }
-            if found.len() + directories.len() > PROTO_FILES_MAX {
-                return Err(
-                    format!("{PROTO_ROOT} holds more than {PROTO_FILES_MAX} entries").into()
-                );
-            }
-        }
-    }
-    found.sort();
-    let mut listed: Vec<String> = PACKAGES
-        .iter()
-        .flat_map(|package| package.files.iter().copied())
-        .map(str::to_owned)
-        .collect();
-    listed.sort();
-    if found != listed {
-        let unlisted: Vec<&str> =
-            found.iter().filter(|file| !listed.contains(file)).map(String::as_str).collect();
-        let missing: Vec<&str> =
-            listed.iter().filter(|file| !found.contains(file)).map(String::as_str).collect();
-        return Err(format!(
-            "build.rs's PACKAGES lists each proto file, so each gets whole requests: \
-             unlisted {unlisted:?}, listed but missing {missing:?}"
-        )
-        .into());
-    }
+    let listed: Vec<&str> =
+        PACKAGES.iter().flat_map(|package| package.files.iter().copied()).collect();
+    proto_build::verify_proto_dir(PROTO_ROOT, &listed)?;
 
     let mut whole = String::new();
     for package in &PACKAGES {
         let descriptors_path = out_dir.join(format!("{}.bin", package.name));
-        let configured =
-            tonic_prost_build::configure().build_client(false).skip_debug(package.skip_debug);
-        configured
-            .file_descriptor_set_path(&descriptors_path)
-            .compile_protos(package.files, &[PROTO_ROOT])?;
+        match package.kind {
+            PackageKind::GarimpoV1 => proto_build::compile_garimpo_v1(PROTO_ROOT, |builder| {
+                builder.build_client(false).file_descriptor_set_path(&descriptors_path)
+            })?,
+            PackageKind::AdminV1 => proto_build::compile_admin_v1(PROTO_ROOT, |builder| {
+                builder.build_client(false).file_descriptor_set_path(&descriptors_path)
+            })?,
+        }
 
         let descriptors = std::fs::read(&descriptors_path)?;
         whole_package(&mut whole, package, &descriptors)?;
-        if package.name == ADMIN_PACKAGE {
-            let set = prost_types::FileDescriptorSet::decode(&*descriptors)?;
-            let mut admin_messages = std::collections::BTreeMap::new();
-            let mut services = Vec::new();
-            for file in set.file.into_iter().filter(|file| file.package() == ADMIN_PACKAGE) {
-                for message in file.message_type {
-                    admin_messages.insert(message.name().to_owned(), message);
-                }
-                services.extend(
-                    file.service.into_iter().filter(|service| service.name() == ADMIN_SERVICE),
-                );
-            }
-            let [service] = services.as_slice() else {
-                return Err(format!(
-                    "{} services named {ADMIN_PACKAGE}.{ADMIN_SERVICE}",
-                    services.len()
-                )
-                .into());
-            };
-            let prefix = format!(".{ADMIN_PACKAGE}.");
-            let mut rpcs = Vec::with_capacity(service.method.len());
-            for method in &service.method {
+        if package.name == proto_build::ADMIN_PACKAGE {
+            let admin = proto_build::load_admin_service(&descriptors)?;
+            let prefix = format!(".{}.", proto_build::ADMIN_PACKAGE);
+            let mut rpcs = Vec::with_capacity(admin.service.method.len());
+            for method in &admin.service.method {
                 let name = method.name().to_owned();
                 if method.client_streaming() || method.server_streaming() {
                     return Err(format!("{name}: an Admin RPC is unary").into());
                 }
                 let Some(request) = method.input_type().strip_prefix(&prefix) else {
                     return Err(format!(
-                        "{name}: an Admin RPC asks with a message of {ADMIN_PACKAGE}"
+                        "{name}: an Admin RPC asks with a message of {}",
+                        proto_build::ADMIN_PACKAGE
                     )
                     .into());
                 };
@@ -157,7 +91,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let Some(response) = method.output_type().strip_prefix(&prefix) else {
                     return Err(format!(
-                        "{name}: an Admin RPC answers with a message of {ADMIN_PACKAGE}"
+                        "{name}: an Admin RPC answers with a message of {}",
+                        proto_build::ADMIN_PACKAGE
                     )
                     .into());
                 };
@@ -166,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         format!("{name}: an Admin RPC answers with a message of its own").into()
                     );
                 }
-                let Some(descriptor) = admin_messages.get(request) else {
+                let Some(descriptor) = admin.messages.get(request) else {
                     return Err(format!("{name}: {request} isn't described").into());
                 };
                 let mut proof_field = None;
@@ -197,9 +132,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     response: response.to_owned(),
                     proof_field,
                 });
-            }
-            if rpcs.is_empty() {
-                return Err(format!("{ADMIN_PACKAGE}.{ADMIN_SERVICE} has no RPC").into());
             }
             std::fs::write(out_dir.join("admin_requests.rs"), admin_service(&rpcs)?)?;
         }
@@ -488,7 +420,7 @@ fn whole_package(
             .collect();
         described.push(Described { name, module: name.to_snake_case(), fields, oneofs });
     }
-    let adapted = package.name != ADMIN_PACKAGE;
+    let adapted = package.name != proto_build::ADMIN_PACKAGE;
     let mut types = std::collections::BTreeSet::new();
     let declared = described
         .iter()

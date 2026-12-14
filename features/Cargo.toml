@@ -47,9 +47,7 @@ tracing-subscriber = { workspace = true }
 webauthn = { workspace = true, features = ["testing"] }
 
 [build-dependencies]
-prost = { workspace = true }
-prost-types = { workspace = true }
-tonic-prost-build = { workspace = true }
+proto_build = { workspace = true }
 
 [lints]
 workspace = true
