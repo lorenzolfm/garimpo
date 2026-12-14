@@ -71,7 +71,7 @@ struct RawProjectDefaults {
 struct RawDeclaredProject {
     slug: Option<String>,
     repo: String,
-    github_repo_id: i64,
+    github_repo_id: Option<i64>,
     installation_id: Option<i64>,
     default_branch: Option<String>,
     visibility: Option<RawVisibility>,
@@ -171,8 +171,14 @@ pub fn parse_projects_toml(
         let slug_text = entry.slug.unwrap_or_else(|| github_repo.as_str().to_ascii_lowercase());
         let slug = database::types::ci::CiSlug::parse(slug_text)
             .map_err(|error| invalid_field(format!("{prefix}.slug"), error.to_string()))?;
-        let github_repo_id = database::types::PositiveBigint::try_from(entry.github_repo_id)
-            .map_err(|_| invalid_field(format!("{prefix}.github_repo_id"), "must be positive"))?;
+        let github_repo_id = match entry.github_repo_id {
+            Some(raw_id) => database::queries::ci_projects::DeclaredGithubRepoId::Explicit(
+                database::types::PositiveBigint::try_from(raw_id).map_err(|_| {
+                    invalid_field(format!("{prefix}.github_repo_id"), "must be positive")
+                })?,
+            ),
+            None => database::queries::ci_projects::DeclaredGithubRepoId::Unresolved,
+        };
         let installation = match entry.installation_id {
             Some(raw_id) => database::queries::ci_projects::DeclaredInstallation::Explicit(
                 database::types::PositiveBigint::try_from(raw_id).map_err(|_| {
@@ -344,22 +350,30 @@ pub async fn update_project_installation_id(
     .await
 }
 
-pub async fn list_git_projects_without_installation(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedGithubIdsUpdate {
+    pub project_id: database::types::ProjectId,
+    pub installation_id: Option<database::types::PositiveBigint>,
+    pub github_repo_id: Option<database::types::PositiveBigint>,
+}
+
+pub async fn list_git_projects_needing_github_resolution(
     pool: &database::Pool,
-) -> Result<Vec<database::queries::ci_projects::MissingInstallationProject>, database::Error> {
+) -> Result<Vec<database::queries::ci_projects::UnresolvedGithubProject>, database::Error> {
     pool.read(async move |connection| {
-        database::queries::ci_projects::list_git_projects_without_installation(connection).await
+        database::queries::ci_projects::list_git_projects_needing_github_resolution(connection)
+            .await
     })
     .await
 }
 
-pub async fn persist_resolved_installations(
+pub async fn persist_resolved_github_ids(
     pool: &database::Pool,
-    updates: Vec<(database::types::ProjectId, database::types::PositiveBigint)>,
+    updates: Vec<ResolvedGithubIdsUpdate>,
 ) -> Result<usize, database::Error> {
     assert!(
         updates.len() <= usize::from(DECLARED_PROJECTS_MAX),
-        "persist_resolved_installations exceeded DECLARED_PROJECTS_MAX"
+        "persist_resolved_github_ids exceeded DECLARED_PROJECTS_MAX"
     );
     if updates.is_empty() {
         return Ok(0);
@@ -367,15 +381,43 @@ pub async fn persist_resolved_installations(
     let updates = std::sync::Arc::new(updates);
     pool.write(async move |connection| {
         let mut persisted_count: usize = 0;
-        for &(project_id, installation_id) in updates.as_slice() {
-            let outcome = database::queries::ci_projects::update_project_installation_id(
-                connection,
-                project_id,
-                None,
-                Some(installation_id),
-            )
-            .await?;
-            if outcome == database::queries::ci_projects::UpdateInstallationIdOutcome::Updated {
+        for &update in updates.as_slice() {
+            let mut updated_any = false;
+            if let Some(installation_id) = update.installation_id {
+                let outcome = database::queries::ci_projects::update_project_installation_id(
+                    connection,
+                    update.project_id,
+                    None,
+                    Some(installation_id),
+                )
+                .await?;
+                if outcome == database::queries::ci_projects::UpdateInstallationIdOutcome::Updated {
+                    updated_any = true;
+                }
+            }
+            if let Some(github_repo_id) = update.github_repo_id {
+                let outcome = database::queries::ci_projects::update_project_github_repo_id(
+                    connection,
+                    update.project_id,
+                    None,
+                    Some(github_repo_id),
+                )
+                .await?;
+                match outcome {
+                    database::queries::ci_projects::UpdateGithubRepoIdOutcome::Updated => {
+                        updated_any = true;
+                    },
+                    database::queries::ci_projects::UpdateGithubRepoIdOutcome::Unchanged => {},
+                    database::queries::ci_projects::UpdateGithubRepoIdOutcome::Conflict => {
+                        tracing::warn!(
+                            project_id = *update.project_id,
+                            github_repo_id = *github_repo_id,
+                            "resolved GitHub repository ID conflicts with another project"
+                        );
+                    },
+                }
+            }
+            if updated_any {
                 persisted_count += 1;
             }
         }
@@ -383,6 +425,59 @@ pub async fn persist_resolved_installations(
         Ok(persisted_count)
     })
     .await
+}
+
+#[must_use]
+pub fn suggested_slug_for_repo(
+    repo: &database::types::ci::GithubRepoName,
+) -> database::types::ci::CiSlug {
+    let mut out = String::with_capacity(repo.as_str().len().min(64));
+    let mut need_dash = false;
+    for byte in repo.as_str().bytes() {
+        if out.len() >= 64 {
+            break;
+        }
+        if byte.is_ascii_alphanumeric() {
+            if need_dash && !out.is_empty() {
+                if out.len() + 1 >= 64 {
+                    break;
+                }
+                out.push('-');
+            }
+            out.push(char::from(byte.to_ascii_lowercase()));
+            need_dash = false;
+        } else if !out.is_empty() {
+            need_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    let fallback = if out.is_empty() { "repo".to_owned() } else { out };
+    database::types::ci::CiSlug::parse(fallback)
+        .unwrap_or_else(|_| unreachable!("sanitized repo name is always a valid CiSlug"))
+}
+
+#[must_use]
+pub fn format_projects_toml_entry(
+    repo: &crate::github::AccessibleRepo,
+) -> (database::types::ci::CiSlug, String) {
+    let slug = suggested_slug_for_repo(&repo.github_repo);
+    let full_name = format!("{}/{}", repo.github_owner.as_str(), repo.github_repo.as_str());
+    let mut lines = vec![
+        "[[projects]]".to_owned(),
+        format!("slug = \"{}\"", slug.as_str()),
+        format!("repo = \"{full_name}\""),
+    ];
+    if repo.visibility == database::types::ci::ProjectVisibility::Public {
+        lines.push("visibility = \"public\"".to_owned());
+    }
+    if &*repo.default_branch != "main" {
+        let encoded = serde_json::to_string(&*repo.default_branch)
+            .unwrap_or_else(|_| unreachable!("string always encodes as a JSON/TOML literal"));
+        lines.push(format!("default_branch = {encoded}"));
+    }
+    (slug, lines.join("\n"))
 }
 
 #[derive(Debug)]
@@ -543,7 +638,7 @@ enabled = false
         assert_eq!(declared[0].slug.as_str(), "garimpo");
         assert_eq!(declared[0].github_owner.as_str(), "lorenzolfm");
         assert_eq!(declared[0].github_repo.as_str(), "ci");
-        assert_eq!(*declared[0].github_repo_id, 101);
+        assert_eq!(declared[0].github_repo_id.repo_id().map(|id| *id), Some(101));
         assert_eq!(declared[0].installation.installation_id().map(|id| *id), Some(700));
         assert_eq!(declared[0].visibility, database::types::ci::ProjectVisibility::Public);
         assert!(declared[0].enabled);
@@ -583,6 +678,55 @@ installation_id = 900
                 database::types::PositiveBigint::try_from(900).unwrap()
             )
         );
+    }
+
+    #[test]
+    fn allows_omitted_github_repo_id_and_formats_pasteable_toml_entry() {
+        let raw = "\
+[defaults]
+trusted_authors = [\"lorenzolfm\"]
+
+[[projects]]
+slug = \"serialmint\"
+repo = \"lorenzolfm/serialmint\"
+
+[[projects]]
+repo = \"lorenzolfm/elo\"
+github_repo_id = 202
+";
+        let declared = crate::ci_projects::parse_projects_toml(raw).unwrap();
+        let declared = declared.as_slice();
+        assert_eq!(declared.len(), 2);
+        assert_eq!(
+            declared[0].github_repo_id,
+            database::queries::ci_projects::DeclaredGithubRepoId::Unresolved
+        );
+        assert_eq!(
+            declared[1].github_repo_id,
+            database::queries::ci_projects::DeclaredGithubRepoId::Explicit(
+                database::types::PositiveBigint::try_from(202).unwrap()
+            )
+        );
+
+        let repo = crate::github::AccessibleRepo {
+            github_owner: database::types::ci::GithubLogin::parse("lorenzolfm").unwrap(),
+            github_repo: database::types::ci::GithubRepoName::parse("My_Repo.rs").unwrap(),
+            github_repo_id: database::types::PositiveBigint::try_from(999).unwrap(),
+            installation_id: database::types::PositiveBigint::try_from(42).unwrap(),
+            visibility: database::types::ci::ProjectVisibility::Private,
+            default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
+            archived: false,
+        };
+        let (slug, snippet) = crate::ci_projects::format_projects_toml_entry(&repo);
+        assert_eq!(slug.as_str(), "my-repo-rs");
+        assert_eq!(
+            snippet,
+            "[[projects]]\nslug = \"my-repo-rs\"\nrepo = \"lorenzolfm/My_Repo.rs\""
+        );
+        let combined = format!("[defaults]\ntrusted_authors = [\"lorenzolfm\"]\n\n{snippet}\n");
+        let reparsed = crate::ci_projects::parse_projects_toml(&combined).unwrap();
+        assert_eq!(reparsed.len(), 1);
+        assert_eq!(reparsed.as_slice()[0].slug.as_str(), "my-repo-rs");
     }
 
     #[test]

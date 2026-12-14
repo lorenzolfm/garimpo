@@ -440,7 +440,7 @@ fn proto_project(project: &database::queries::ci_projects::Project) -> crate::pr
         slug: project.slug.as_str().to_owned(),
         github_owner: project.github_owner.as_str().to_owned(),
         github_repo: project.github_repo.as_str().to_owned(),
-        github_repo_id: *project.github_repo_id,
+        github_repo_id: project.github_repo_id.map(|id| *id),
         installation_id: project.installation_id.map(|id| *id),
         visibility: visibility.into(),
         trust_policy: Some(trust_policy),
@@ -453,6 +453,7 @@ fn proto_project(project: &database::queries::ci_projects::Project) -> crate::pr
         created_at: Some(timestamp_of(project.created_at)),
         updated_at: Some(timestamp_of(project.updated_at)),
         managed_in_git: project.managed_in_git,
+        last_run_has_x86_64_linux_checks: project.last_run_has_x86_64_linux_checks,
     }
 }
 
@@ -538,6 +539,7 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         started_at,
         finished_at,
         updated_at: Some(timestamp_of(run.updated_at)),
+        root_flake_has_x86_64_linux_checks: run.root_flake_has_x86_64_linux_checks,
     }
 }
 
@@ -1235,6 +1237,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 }
             },
         };
+        let root_flake_has_x86_64_linux_checks =
+            request.stats.as_ref().and_then(|stats| stats.root_flake_has_x86_64_linux_checks);
         let stats = request.stats.map(parse_worker_stats).transpose()?;
         match features::ci_runs::complete_job(
             &self.state.database,
@@ -1243,6 +1247,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             lease_id,
             &completion,
             stats.as_ref(),
+            root_flake_has_x86_64_linux_checks,
         )
         .await
         .map_err(|error| crate::grpc::database_status(&error))?
@@ -1267,6 +1272,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const UPDATE_WORKER_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const REVOKE_WORKER_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_PROJECTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_UNDECLARED_REPOS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const UPSERT_PROJECT_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const UPSERT_PROJECT_SECRET_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_RUNS_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -1416,6 +1422,84 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             .map_err(|error| crate::grpc::database_status(&error))?;
         Ok(tonic::Response::new(crate::proto::ListProjectsResponse {
             projects: projects.iter().map(proto_project).collect(),
+        }))
+    }
+
+    async fn list_undeclared_repos(
+        &self,
+        _request: tonic::Request<crate::grpc::whole::public::ListUndeclaredReposRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListUndeclaredReposResponse>, tonic::Status> {
+        let Some(lister) = self.state.accessible_repo_lister.as_ref() else {
+            return Ok(tonic::Response::new(crate::proto::ListUndeclaredReposResponse {
+                repos: Vec::new(),
+                github_app_configured: false,
+                error: None,
+            }));
+        };
+        let accessible = match lister.list_accessible_repos().await {
+            Ok(repos) => repos,
+            Err(error) => {
+                tracing::warn!(%error, "failed to list repositories visible to GitHub App");
+                return Ok(tonic::Response::new(crate::proto::ListUndeclaredReposResponse {
+                    repos: Vec::new(),
+                    github_app_configured: true,
+                    error: Some(error.to_string()),
+                }));
+            },
+        };
+        let limit = std::num::NonZeroU16::new(features::ci_projects::LIST_LIMIT_MAX)
+            .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX is positive"));
+        let declared = features::ci_projects::list_projects(&self.state.database, limit)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let mut declared_repo_ids = std::collections::BTreeSet::new();
+        let mut declared_names = std::collections::BTreeSet::new();
+        for project in &declared {
+            if let Some(repo_id) = project.github_repo_id {
+                declared_repo_ids.insert(*repo_id);
+            }
+            declared_names.insert((
+                project.github_owner.as_str().to_ascii_lowercase(),
+                project.github_repo.as_str().to_ascii_lowercase(),
+            ));
+        }
+        let mut repos = Vec::new();
+        for repo in accessible {
+            let name_key = (
+                repo.github_owner.as_str().to_ascii_lowercase(),
+                repo.github_repo.as_str().to_ascii_lowercase(),
+            );
+            if declared_repo_ids.contains(&*repo.github_repo_id)
+                || declared_names.contains(&name_key)
+            {
+                continue;
+            }
+            let visibility = match repo.visibility {
+                database::types::ci::ProjectVisibility::Public => {
+                    crate::proto::ProjectVisibility::Public
+                },
+                database::types::ci::ProjectVisibility::Private => {
+                    crate::proto::ProjectVisibility::Private
+                },
+            };
+            let (suggested_slug, projects_toml_snippet) =
+                features::ci_projects::format_projects_toml_entry(&repo);
+            repos.push(crate::proto::UndeclaredRepo {
+                github_owner: repo.github_owner.as_str().to_owned(),
+                github_repo: repo.github_repo.as_str().to_owned(),
+                github_repo_id: *repo.github_repo_id,
+                installation_id: *repo.installation_id,
+                visibility: visibility.into(),
+                default_branch: (*repo.default_branch).to_owned(),
+                archived: repo.archived,
+                suggested_slug: suggested_slug.as_str().to_owned(),
+                projects_toml_snippet,
+            });
+        }
+        Ok(tonic::Response::new(crate::proto::ListUndeclaredReposResponse {
+            repos,
+            github_app_configured: true,
+            error: None,
         }))
     }
 

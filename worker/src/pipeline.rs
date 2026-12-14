@@ -160,6 +160,7 @@ impl PipelineOutcome {
             build_duration,
             upload_duration: self.attic_push.duration().map(crate::proto_duration),
             log_bytes_lost: Some(log_bytes_lost),
+            root_flake_has_x86_64_linux_checks: None,
         }
     }
 }

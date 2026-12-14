@@ -108,7 +108,7 @@ pub async fn trigger_run(
         if !project.enabled {
             return Ok(TriggerRunOutcome::ProjectDisabled);
         }
-        if project.installation_id.is_none() {
+        if project.installation_id.is_none() || project.github_repo_id.is_none() {
             return Ok(TriggerRunOutcome::AppNotInstalled);
         }
         let targets =

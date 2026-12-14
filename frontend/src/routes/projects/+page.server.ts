@@ -2,6 +2,7 @@ import {
   MANUAL_JOB_NAME,
   grpcProblem,
   listProjects,
+  listUndeclaredRepos,
   parseBranch,
   parseCommit,
   parseId,
@@ -18,29 +19,90 @@ const LOGIN_PATTERN = /^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const REPO_PATTERN = /^[A-Za-z0-9._-]{1,100}$/;
 
 export const load: PageServerLoad = async () => {
-  try {
-    const projects = await listProjects();
-    return {
-      pageTitle: "Projects",
-      projects: projects.map((project) => ({
+  const [projectsResult, undeclaredResult] = await Promise.allSettled([
+    listProjects(),
+    listUndeclaredRepos(),
+  ]);
+
+  let projects: {
+    id: string;
+    slug: string;
+    repository: string;
+    githubRepoId: string | null;
+    visibility: string;
+    labels: string[];
+    trustedAuthors: string[];
+    allowForks: boolean;
+    enabled: boolean;
+    managedInGit: boolean;
+    appInstalled: boolean;
+    appVisible: boolean;
+    lastRunHasX8664LinuxChecks: boolean | null;
+  }[] = [];
+  let problem: string | null = null;
+  if (projectsResult.status === "fulfilled") {
+    projects = projectsResult.value.map((project) => {
+      const githubRepoId =
+        project.githubRepoId === undefined ? null : project.githubRepoId.toString();
+      const appInstalled = project.installationId !== undefined;
+      return {
         id: project.id.toString(),
         slug: project.slug,
         repository: `${project.githubOwner}/${project.githubRepo}`,
-        githubRepoId: project.githubRepoId.toString(),
+        githubRepoId,
         visibility: project.visibility === ProjectVisibility.PRIVATE ? "private" : "public",
         labels: project.defaultLabels,
         trustedAuthors: project.trustPolicy?.trustedAuthors ?? [],
         allowForks: project.trustPolicy?.allowForks ?? false,
         enabled: project.enabled,
         managedInGit: project.managedInGit,
-        appInstalled: project.installationId !== undefined,
-      })),
-      problem: null,
-    };
-  } catch (caught) {
-    console.error("ListProjects failed:", caught);
-    return { pageTitle: "Projects", projects: [], problem: grpcProblem(caught) };
+        appInstalled,
+        appVisible: appInstalled && githubRepoId !== null,
+        lastRunHasX8664LinuxChecks: project.lastRunHasX8664LinuxChecks ?? null,
+      };
+    });
+  } else {
+    console.error("ListProjects failed:", projectsResult.reason);
+    problem = grpcProblem(projectsResult.reason);
   }
+
+  let undeclaredRepos: {
+    repository: string;
+    githubRepoId: string;
+    visibility: string;
+    defaultBranch: string;
+    archived: boolean;
+    suggestedSlug: string;
+    projectsTomlSnippet: string;
+  }[] = [];
+  let githubAppConfigured = false;
+  let undeclaredProblem: string | null = null;
+  if (undeclaredResult.status === "fulfilled") {
+    const response = undeclaredResult.value;
+    githubAppConfigured = response.githubAppConfigured;
+    undeclaredProblem = response.error ?? null;
+    undeclaredRepos = response.repos.map((repo) => ({
+      repository: `${repo.githubOwner}/${repo.githubRepo}`,
+      githubRepoId: repo.githubRepoId.toString(),
+      visibility: repo.visibility === ProjectVisibility.PRIVATE ? "private" : "public",
+      defaultBranch: repo.defaultBranch,
+      archived: repo.archived,
+      suggestedSlug: repo.suggestedSlug,
+      projectsTomlSnippet: repo.projectsTomlSnippet,
+    }));
+  } else {
+    console.error("ListUndeclaredRepos failed:", undeclaredResult.reason);
+    undeclaredProblem = grpcProblem(undeclaredResult.reason);
+  }
+
+  return {
+    pageTitle: "Projects",
+    projects,
+    problem,
+    undeclaredRepos,
+    githubAppConfigured,
+    undeclaredProblem,
+  };
 };
 
 type UpsertValues = {
@@ -91,11 +153,12 @@ export const actions: Actions = {
     if (project === undefined) {
       return runFail(404, null, "No such project.");
     }
-    if (project.installationId === undefined) {
+    if (project.installationId === undefined || project.githubRepoId === undefined) {
       return runFail(
         400,
         projectId,
-        `GitHub App is not installed on ${project.githubOwner}/${project.githubRepo}.`,
+        `GitHub App cannot see ${project.githubOwner}/${project.githubRepo}; ` +
+          "grant App access to run builds.",
       );
     }
     let headSha: string;
