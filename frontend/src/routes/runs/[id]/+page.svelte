@@ -1,5 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { invalidateAll } from "$app/navigation";
+  import { LiveRefreshControl } from "$lib/components/ui";
   import {
     formatDuration,
     formatTime,
@@ -36,6 +38,7 @@
   let connection = $state<"connecting" | "live" | "ended" | "retrying">("connecting");
   let problems = $state<string[]>([]);
   let now = $state(new Date());
+  let paused = $state(false);
   let appended = $state(0);
   let panes = $state<Record<string, HTMLElement | undefined>>({});
   let unfollowed = $state<Record<string, boolean>>({});
@@ -71,7 +74,15 @@
   }
 
   $effect(() => {
+    if (paused) {
+      return;
+    }
+    connection = "connecting";
+    now = new Date();
     const source = new EventSource(`/runs/${data.run.id}/events`);
+    const timer = setInterval(() => {
+      now = new Date();
+    }, 1_000);
     source.addEventListener("open", () => {
       connection = "live";
     });
@@ -94,15 +105,13 @@
     source.addEventListener("end", () => {
       connection = "ended";
       source.close();
+      clearInterval(timer);
     });
     source.addEventListener("error", () => {
       if (connection !== "ended") {
         connection = "retrying";
       }
     });
-    const timer = setInterval(() => {
-      now = new Date();
-    }, 1_000);
     return () => {
       source.close();
       clearInterval(timer);
@@ -111,12 +120,23 @@
 
   $effect(() => {
     void appended;
+    if (paused) {
+      return;
+    }
     for (const [jobId, pane] of Object.entries(panes)) {
       if (pane !== undefined && unfollowed[jobId] !== true) {
         pane.scrollTop = pane.scrollHeight;
       }
     }
   });
+
+  async function refresh() {
+    now = new Date();
+    await invalidateAll();
+    if (paused) {
+      live = null;
+    }
+  }
 
   function onScroll(jobId: string, pane: HTMLElement) {
     unfollowed[jobId] = pane.scrollHeight - pane.scrollTop - pane.clientHeight >= SCROLL_SLACK_PX;
@@ -169,24 +189,24 @@
       </p>
     </div>
 
-    <div class="flex items-center gap-3">
-      <span class="font-mono text-xs text-zinc-500" aria-live="polite">
-        {#if connection === "live"}
-          <span class="text-emerald-400">●</span> live
-        {:else if connection === "retrying"}
-          <span class="text-amber-400">●</span> reconnecting
-        {:else if connection === "ended"}
-          stream ended
-        {:else}
-          connecting
-        {/if}
-      </span>
+    <div class="flex flex-wrap items-center gap-3">
+      {#if connection === "ended"}
+        <span class="font-mono text-xs text-zinc-500">stream ended</span>
+      {:else}
+        <LiveRefreshControl
+          {paused}
+          status={connection}
+          onToggle={() => (paused = !paused)}
+          onRefresh={refresh}
+        />
+      {/if}
       {#if !isTerminalRun(run.state)}
         <form method="POST" action="?/cancel" use:enhance>
           <button
             type="submit"
-            class="rounded border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium
-                   text-zinc-300 transition-colors hover:border-rose-500/60 hover:text-rose-300"
+            class="inline-flex min-h-9 items-center rounded border border-zinc-700 bg-zinc-900
+                   px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors
+                   hover:border-rose-500/60 hover:text-rose-300"
           >
             Cancel run
           </button>

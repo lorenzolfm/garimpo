@@ -1,5 +1,6 @@
 <script lang="ts">
   import { invalidate } from "$app/navigation";
+  import { LiveRefreshControl } from "$lib/components/ui";
   import { formatDuration, formatTime, isTerminalRun, shortSha, stateTone } from "$lib/runs";
   import type { PageData } from "./$types";
 
@@ -8,8 +9,12 @@
   let { data }: { data: PageData } = $props();
 
   let now = $state(new Date());
+  let paused = $state(false);
 
   $effect(() => {
+    if (paused) {
+      return;
+    }
     const timer = setInterval(() => {
       now = new Date();
       if (data.runs.some((run) => !isTerminalRun(run.state))) {
@@ -18,6 +23,11 @@
     }, REFRESH_MS);
     return () => clearInterval(timer);
   });
+
+  function refresh() {
+    now = new Date();
+    void invalidate("garimpo:runs");
+  }
 </script>
 
 <section class="space-y-6">
@@ -26,13 +36,16 @@
       <h1 class="text-2xl font-semibold tracking-tight">Runs</h1>
       <p class="mt-1 text-sm text-zinc-400">The latest runs, newest first.</p>
     </div>
-    <a
-      href="/projects"
-      class="rounded bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950
-             transition-colors hover:bg-amber-300"
-    >
-      Run a project
-    </a>
+    <div class="flex flex-wrap items-center gap-3">
+      <LiveRefreshControl {paused} onToggle={() => (paused = !paused)} onRefresh={refresh} />
+      <a
+        href="/projects"
+        class="inline-flex min-h-9 items-center rounded bg-amber-400 px-3.5 py-1.5 text-xs
+               font-semibold text-zinc-950 transition-colors hover:bg-amber-300"
+      >
+        Run a project
+      </a>
+    </div>
   </div>
 
   {#if data.problem}

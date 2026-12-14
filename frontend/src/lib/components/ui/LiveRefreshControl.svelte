@@ -1,0 +1,117 @@
+<script lang="ts">
+  export type LiveRefreshStatus = "live" | "connecting" | "retrying";
+
+  interface Props {
+    paused: boolean;
+    onToggle: () => void;
+    onRefresh?: () => void;
+    disabled?: boolean;
+    status?: LiveRefreshStatus;
+  }
+
+  let { paused, onToggle, onRefresh, disabled = false, status = "live" }: Props = $props();
+
+  let announcement = $state("");
+  let previousPaused: boolean | undefined;
+
+  $effect(() => {
+    if (previousPaused !== undefined && previousPaused !== paused) {
+      announcement = paused ? "Live updates paused" : "Live updates active";
+    }
+    previousPaused = paused;
+  });
+
+  const indicator = $derived.by(() => {
+    if (paused) {
+      return {
+        dot: "bg-status-neutral-dot",
+        text: "text-fg-muted",
+        label: "Paused",
+        pulse: false,
+      };
+    }
+    if (status === "retrying") {
+      return {
+        dot: "bg-amber-400",
+        text: "text-amber-300",
+        label: "Reconnecting",
+        pulse: true,
+      };
+    }
+    if (status === "connecting") {
+      return {
+        dot: "bg-status-neutral-dot",
+        text: "text-fg-muted",
+        label: "Connecting",
+        pulse: true,
+      };
+    }
+    return {
+      dot: "bg-status-ok-dot",
+      text: "text-status-ok-text",
+      label: "Live",
+      pulse: true,
+    };
+  });
+</script>
+
+<div
+  class="inline-flex flex-wrap items-center rounded-lg border border-border-default bg-surface
+         p-0.5"
+>
+  <span
+    class={[
+      "inline-flex min-h-9 items-center gap-2 px-2.5 font-mono text-xs font-medium",
+      indicator.text,
+    ]}
+  >
+    <span
+      aria-hidden="true"
+      class={["h-2 w-2 shrink-0 rounded-full", indicator.dot, indicator.pulse && "animate-pulse"]}
+    ></span>
+    <span>{indicator.label}</span>
+  </span>
+
+  <span aria-hidden="true" class="h-4 w-px bg-border-default"></span>
+
+  <button
+    type="button"
+    aria-pressed={paused}
+    {disabled}
+    onclick={onToggle}
+    class="inline-flex min-h-9 items-center gap-1.5 rounded-control px-2.5 py-1.5 text-xs
+           font-medium text-fg-primary transition-colors hover:bg-surface-elevated
+           disabled:cursor-not-allowed disabled:opacity-50"
+  >
+    {#if paused}
+      <svg aria-hidden="true" viewBox="0 0 16 16" fill="currentColor" class="h-3.5 w-3.5 shrink-0">
+        <path d="M4.5 3.25v9.5L12.25 8 4.5 3.25Z" />
+      </svg>
+      <span>Resume updates</span>
+    {:else}
+      <svg aria-hidden="true" viewBox="0 0 16 16" fill="currentColor" class="h-3.5 w-3.5 shrink-0">
+        <rect x="3.75" y="3" width="3" height="10" rx="0.5" />
+        <rect x="9.25" y="3" width="3" height="10" rx="0.5" />
+      </svg>
+      <span>Pause updates</span>
+    {/if}
+  </button>
+
+  {#if onRefresh}
+    <span aria-hidden="true" class="h-4 w-px bg-border-default"></span>
+
+    <button
+      type="button"
+      onclick={onRefresh}
+      class="inline-flex min-h-9 items-center gap-1.5 rounded-control px-2.5 py-1.5 text-xs
+             font-medium text-fg-secondary transition-colors hover:bg-surface-elevated
+             hover:text-fg-primary"
+    >
+      Refresh now
+    </button>
+  {/if}
+
+  <span role="status" aria-live="polite" aria-atomic="true" class="sr-only">
+    {announcement}
+  </span>
+</div>

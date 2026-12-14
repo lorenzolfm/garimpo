@@ -1,5 +1,6 @@
 <script lang="ts">
   import { invalidate } from "$app/navigation";
+  import { LiveRefreshControl } from "$lib/components/ui";
   import { formatMib, workerStatusTone } from "$lib/machines";
   import { formatTime } from "$lib/runs";
   import type { PageData } from "./$types";
@@ -7,23 +8,34 @@
   const REFRESH_MS = 5_000;
 
   let { data }: { data: PageData } = $props();
+  let paused = $state(false);
 
   $effect(() => {
+    if (paused) {
+      return;
+    }
     const timer = setInterval(() => {
       void invalidate("garimpo:machines");
     }, REFRESH_MS);
     return () => clearInterval(timer);
   });
+
+  function refresh() {
+    void invalidate("garimpo:machines");
+  }
 </script>
 
 <section class="space-y-6">
-  <div>
-    <h1 class="text-2xl font-semibold tracking-tight">Machines</h1>
-    <p class="mt-1 text-sm text-zinc-400">
-      Workers enrolled through CLI pairing tokens (
-      <code class="font-mono text-zinc-300">garimpo admin pairing-token create</code>
-      ).
-    </p>
+  <div class="flex flex-wrap items-end justify-between gap-4">
+    <div>
+      <h1 class="text-2xl font-semibold tracking-tight">Machines</h1>
+      <p class="mt-1 text-sm text-zinc-400">
+        Workers enrolled through CLI pairing tokens (
+        <code class="font-mono text-zinc-300">garimpo admin pairing-token create</code>
+        ).
+      </p>
+    </div>
+    <LiveRefreshControl {paused} onToggle={() => (paused = !paused)} onRefresh={refresh} />
   </div>
 
   {#if data.problem}
