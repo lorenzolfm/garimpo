@@ -164,24 +164,29 @@ struct Checkout<'a> {
     sha: &'a str,
     parent: &'a std::path::Path,
     dir: &'a std::path::Path,
+    mirror_dir: Option<std::path::PathBuf>,
+    mirror_lock: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
     env: &'a [(String, String)],
     auth: Option<&'a crate::secrets::GitCloneAuth>,
 }
 
+fn mirror_key(url: &str) -> String {
+    artifacts::layout::Sha256Hex::digest(url.as_bytes()).as_str().to_owned()
+}
+
 fn job_env(state_dir: &std::path::Path, scratch: &std::path::Path) -> Vec<(String, String)> {
+    let mut runtime = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+    let cache = state_dir.join(crate::agent::CACHE_DIR);
+    runtime.xdg_cache_home = Some(cache.to_string_lossy().into_owned());
     let scrubbed = crate::secrets::ScrubbedEnv::build(
-        &crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+        &runtime,
         &scratch.join("home"),
         &scratch.join("tmp"),
         &std::collections::BTreeMap::new(),
         &[],
         true,
     );
-    let mut env: Vec<(String, String)> =
-        scrubbed.vars().iter().map(|(key, value)| (key.clone(), value.clone())).collect();
-    let cache = state_dir.join(crate::agent::CACHE_DIR);
-    env.push(("XDG_CACHE_HOME".to_owned(), cache.to_string_lossy().into_owned()));
-    env
+    scrubbed.vars().iter().map(|(key, value)| (key.clone(), value.clone())).collect()
 }
 
 fn git_env(
@@ -197,6 +202,45 @@ fn git_env(
         None => env.push(("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned())),
     }
     env
+}
+
+async fn run_git_step(
+    argv: &[String],
+    cwd: &std::path::Path,
+    env: &[(String, String)],
+    masker: &std::sync::Arc<crate::secrets::SecretMasker>,
+    logs: &crate::upload::Sender,
+    stopper: &mut crate::process::Stopper,
+    job_timeout: std::time::Duration,
+) -> Option<Ending> {
+    let step = crate::process::Step {
+        argv,
+        cwd,
+        env,
+        stdout: crate::upload::Stream::System,
+        stderr: crate::upload::Stream::System,
+        masker,
+    };
+    let text = argv[..2.min(argv.len())].join(" ");
+    match crate::process::run(&step, logs, stopper).await {
+        crate::process::StepEnd::Exited(status) if status.success() => None,
+        crate::process::StepEnd::Exited(status) => {
+            Some(failed(None, format!("`{text}` failed ({status}), see the log.")))
+        },
+        crate::process::StepEnd::SpawnFailed(error) => {
+            Some(failed(None, format!("Could not start `git`: {error}.")))
+        },
+        crate::process::StepEnd::WaitFailed(error) => {
+            Some(failed(None, format!("Lost track of `{text}`: {error}.")))
+        },
+        crate::process::StepEnd::Stopped(cause) => Some(stopped(cause, job_timeout)),
+    }
+}
+
+struct GitStep<'a> {
+    argv: Vec<String>,
+    cwd: &'a std::path::Path,
+    env: &'a [(String, String)],
 }
 
 async fn check_out(
@@ -215,56 +259,105 @@ async fn check_out(
             return Some(failed(None, format!("Could not mask the clone token: {error}.")));
         },
     };
-    let env = git_env(checkout.env, checkout.auth);
+    let auth_env = git_env(checkout.env, checkout.auth);
+    let local_env = git_env(checkout.env, None);
     let dir = checkout.dir.to_string_lossy().into_owned();
-    let steps: [(Vec<String>, &std::path::Path); 3] = [
-        (vec!["git".to_owned(), "init".to_owned(), "--quiet".to_owned(), dir], checkout.parent),
-        (
-            vec![
+
+    let (fetch_source, fetch_env): (String, &[(String, String)]) =
+        if let Some(mirror_dir) = &checkout.mirror_dir {
+            let guard = match &checkout.mirror_lock {
+                Some(lock) => Some(lock.lock().await),
+                None => None,
+            };
+            let mirror_str = mirror_dir.to_string_lossy().into_owned();
+            if !mirror_dir.join("HEAD").exists() {
+                let init_mirror = vec![
+                    "git".to_owned(),
+                    "init".to_owned(),
+                    "--bare".to_owned(),
+                    "--quiet".to_owned(),
+                    mirror_str.clone(),
+                ];
+                if let Some(ending) = run_git_step(
+                    &init_mirror,
+                    checkout.parent,
+                    &local_env,
+                    &masker,
+                    logs,
+                    stopper,
+                    job_timeout,
+                )
+                .await
+                {
+                    drop(guard);
+                    return Some(ending);
+                }
+            }
+            let fetch_mirror = vec![
                 "git".to_owned(),
+                "--git-dir".to_owned(),
+                mirror_str.clone(),
                 "fetch".to_owned(),
                 "--no-tags".to_owned(),
                 "--quiet".to_owned(),
                 checkout.url.clone(),
                 checkout.sha.to_owned(),
+            ];
+            if let Some(ending) = run_git_step(
+                &fetch_mirror,
+                checkout.parent,
+                &auth_env,
+                &masker,
+                logs,
+                stopper,
+                job_timeout,
+            )
+            .await
+            {
+                drop(guard);
+                return Some(ending);
+            }
+            drop(guard);
+            (mirror_str, &local_env)
+        } else {
+            (checkout.url.clone(), &auth_env)
+        };
+
+    let steps = [
+        GitStep {
+            argv: vec!["git".to_owned(), "init".to_owned(), "--quiet".to_owned(), dir],
+            cwd: checkout.parent,
+            env: &local_env,
+        },
+        GitStep {
+            argv: vec![
+                "git".to_owned(),
+                "fetch".to_owned(),
+                "--no-tags".to_owned(),
+                "--quiet".to_owned(),
+                fetch_source,
+                checkout.sha.to_owned(),
             ],
-            checkout.dir,
-        ),
-        (
-            vec![
+            cwd: checkout.dir,
+            env: fetch_env,
+        },
+        GitStep {
+            argv: vec![
                 "git".to_owned(),
                 "checkout".to_owned(),
                 "--quiet".to_owned(),
                 "--detach".to_owned(),
                 checkout.sha.to_owned(),
             ],
-            checkout.dir,
-        ),
+            cwd: checkout.dir,
+            env: &local_env,
+        },
     ];
-    for (argv, cwd) in &steps {
-        let step = crate::process::Step {
-            argv,
-            cwd,
-            env: &env,
-            stdout: crate::upload::Stream::System,
-            stderr: crate::upload::Stream::System,
-            masker: &masker,
-        };
-        let text = argv[..2].join(" ");
-        match crate::process::run(&step, logs, stopper).await {
-            crate::process::StepEnd::Exited(status) if status.success() => {},
-            crate::process::StepEnd::Exited(status) => {
-                return Some(failed(None, format!("`{text}` failed ({status}), see the log.")));
-            },
-            crate::process::StepEnd::SpawnFailed(error) => {
-                return Some(failed(None, format!("Could not start `git`: {error}.")));
-            },
-            crate::process::StepEnd::WaitFailed(error) => {
-                return Some(failed(None, format!("Lost track of `{text}`: {error}.")));
-            },
-            crate::process::StepEnd::Stopped(cause) => {
-                return Some(stopped(cause, job_timeout));
-            },
+    for step in &steps {
+        if let Some(ending) =
+            run_git_step(&step.argv, step.cwd, step.env, &masker, logs, stopper, job_timeout).await
+        {
+            return Some(ending);
         }
     }
     None
@@ -378,11 +471,17 @@ async fn execute(
     };
     let env = job_env(&context.options.state_dir, scratch);
     let source = scratch.join("src");
+    let url = clone_url(&context.options.git_base_url, &project.github_owner, &project.github_repo);
+    let key = mirror_key(&url);
+    let mirror_dir = context.git_cache_dir.join(format!("{key}.git"));
+    let mirror_lock = context.git_mirrors.for_key(&key);
     let checkout = Checkout {
-        url: clone_url(&context.options.git_base_url, &project.github_owner, &project.github_repo),
+        url,
         sha: &run.head_sha,
         parent: &context.jobs_dir,
         dir: &source,
+        mirror_dir: Some(mirror_dir),
+        mirror_lock: Some(mirror_lock),
         env: &env,
         auth: auth.as_ref().map(|auth| &auth.git),
     };
@@ -854,12 +953,15 @@ mod tests {
         auth: Option<&crate::secrets::GitCloneAuth>,
     ) -> (Option<crate::job::Ending>, String) {
         let dir = scratch.join("src");
+        let mirror_dir = scratch.join("mirror.git");
         let env = crate::job::job_env(scratch, scratch);
         let checkout = crate::job::Checkout {
             url: crate::job::clone_url(base, "lorenzolfm", "private"),
             sha,
             parent: scratch,
             dir: &dir,
+            mirror_dir: Some(mirror_dir),
+            mirror_lock: None,
             env: &env,
             auth,
         };

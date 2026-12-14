@@ -642,6 +642,7 @@ pub struct WorkerRuntimeEnv {
     pub path: String,
     pub nix_remote: Option<String>,
     pub ssl_cert_file: Option<String>,
+    pub xdg_cache_home: Option<String>,
 }
 
 impl Default for WorkerRuntimeEnv {
@@ -650,6 +651,7 @@ impl Default for WorkerRuntimeEnv {
             path: DEFAULT_SAFE_PATH.to_owned(),
             nix_remote: Some("daemon".to_owned()),
             ssl_cert_file: None,
+            xdg_cache_home: None,
         }
     }
 }
@@ -659,14 +661,18 @@ impl WorkerRuntimeEnv {
     pub fn from_host_minimal() -> Self {
         #[expect(
             clippy::disallowed_methods,
-            reason = "captures only PATH, NIX_REMOTE, and SSL_CERT_FILE for child env"
+            reason = "captures PATH, NIX_REMOTE, SSL_CERT_FILE, and XDG_CACHE_HOME for child env"
         )]
         let read = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
 
         let path = read("PATH").unwrap_or_else(|| DEFAULT_SAFE_PATH.to_owned());
         let nix_remote = read("NIX_REMOTE").or_else(|| Some("daemon".to_owned()));
         let ssl_cert_file = read("NIX_SSL_CERT_FILE").or_else(|| read("SSL_CERT_FILE"));
-        Self { path, nix_remote, ssl_cert_file }
+        let xdg_cache_home = read("XDG_CACHE_HOME").or_else(|| {
+            read("HOME")
+                .map(|home| std::path::PathBuf::from(home).join(".cache").display().to_string())
+        });
+        Self { path, nix_remote, ssl_cert_file, xdg_cache_home }
     }
 }
 
@@ -710,6 +716,9 @@ impl ScrubbedEnv {
         if include_nix_vars {
             if let Some(nix_remote) = &runtime.nix_remote {
                 vars.insert("NIX_REMOTE".to_owned(), nix_remote.clone());
+            }
+            if let Some(xdg_cache_home) = &runtime.xdg_cache_home {
+                vars.insert("XDG_CACHE_HOME".to_owned(), xdg_cache_home.clone());
             }
             if let Some(cert_file) = &runtime.ssl_cert_file {
                 vars.insert("NIX_SSL_CERT_FILE".to_owned(), cert_file.clone());
@@ -1044,5 +1053,34 @@ mod tests {
             combined.extend_from_slice(&stream.finish());
             assert_eq!(combined, expected, "mismatch for chunk_size={chunk_size}");
         }
+    }
+
+    #[test]
+    fn scrubbed_env_forwards_xdg_cache_home_for_nix_invocations() {
+        let runtime = crate::secrets::WorkerRuntimeEnv {
+            xdg_cache_home: Some("/var/lib/garimpo-worker/cache".to_owned()),
+            ..crate::secrets::WorkerRuntimeEnv::default()
+        };
+        let with_nix = crate::secrets::ScrubbedEnv::build(
+            &runtime,
+            std::path::Path::new("/tmp/home"),
+            std::path::Path::new("/tmp/tmp"),
+            &std::collections::BTreeMap::new(),
+            &[],
+            true,
+        );
+        assert_eq!(
+            with_nix.vars().get("XDG_CACHE_HOME").map(String::as_str),
+            Some("/var/lib/garimpo-worker/cache")
+        );
+        let without_nix = crate::secrets::ScrubbedEnv::build(
+            &runtime,
+            std::path::Path::new("/tmp/home"),
+            std::path::Path::new("/tmp/tmp"),
+            &std::collections::BTreeMap::new(),
+            &[],
+            false,
+        );
+        assert!(!without_nix.vars().contains_key("XDG_CACHE_HOME"));
     }
 }

@@ -13,6 +13,7 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 pub const CREDENTIAL_FILE: &str = "credential";
 pub const JOBS_DIR: &str = "jobs";
 pub const CACHE_DIR: &str = "cache";
+pub const GIT_CACHE_DIR: &str = "git";
 const TOKEN_BYTES_MAX: usize = 256;
 const MIB: u64 = 1024 * 1024;
 
@@ -92,10 +93,31 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+#[derive(Default)]
+pub struct GitMirrorLocks {
+    locks: std::sync::Mutex<
+        std::collections::BTreeMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
+    >,
+}
+
+impl GitMirrorLocks {
+    #[must_use]
+    pub fn for_key(&self, key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::sync::Arc::clone(
+            guard
+                .entry(key.to_owned())
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+}
+
 pub struct Context {
     pub client: Client,
     pub options: crate::options::RunOptions,
     pub jobs_dir: std::path::PathBuf,
+    pub git_cache_dir: std::path::PathBuf,
+    pub git_mirrors: GitMirrorLocks,
     pub github_token: Option<Token>,
     pub shutdown: tokio_util::sync::CancellationToken,
     pub draining: std::sync::atomic::AtomicBool,
@@ -263,7 +285,9 @@ fn prepare_state_dir(state_dir: &std::path::Path) -> Result<std::path::PathBuf, 
         Err(error) => return Err(Error::StateDir(jobs_dir, error)),
     }
     private_dir(&jobs_dir)?;
-    private_dir(&state_dir.join(CACHE_DIR))?;
+    let cache_dir = state_dir.join(CACHE_DIR);
+    private_dir(&cache_dir)?;
+    private_dir(&cache_dir.join(GIT_CACHE_DIR))?;
     Ok(jobs_dir)
 }
 
@@ -493,11 +517,14 @@ pub async fn serve(options: crate::options::RunOptions) -> Result<(), Error> {
     let github_token = options.github_token_file.as_deref().map(read_token).transpose()?;
     let shutdown = tokio_util::sync::CancellationToken::new();
     signals(shutdown.clone())?;
+    let git_cache_dir = options.state_dir.join(CACHE_DIR).join(GIT_CACHE_DIR);
     let context = std::sync::Arc::new(Context {
         client: crate::proto::worker_service_client::WorkerServiceClient::with_interceptor(
             channel, bearer,
         ),
         jobs_dir,
+        git_cache_dir,
+        git_mirrors: GitMirrorLocks::default(),
         github_token,
         draining: std::sync::atomic::AtomicBool::new(false),
         shutdown,

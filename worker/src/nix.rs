@@ -801,6 +801,158 @@ pub fn parse_eval_job_line(
     }))
 }
 
+const EVAL_TARGET_CONCURRENCY_MAX: usize = 4;
+
+struct EvalTargetTask {
+    index: usize,
+    repo_dir: std::path::PathBuf,
+    flake_ref: String,
+    target: EvalTarget,
+    gc_roots_dir: std::path::PathBuf,
+    limits: EvalLimits,
+    system: crate::NixSystem,
+    nix_config: crate::config::NixConfig,
+    nix_eval_jobs_binary: String,
+    check_cache_status: bool,
+    eval_timeout: std::time::Duration,
+    scrubbed: crate::secrets::ScrubbedEnv,
+}
+
+async fn evaluate_single_target(
+    task: EvalTargetTask,
+) -> Result<(usize, Vec<DiscoveredNixJob>, Vec<EvalAttrError>), NixError> {
+    let target_attr_root = task.target.attr_root();
+    let args = build_nix_eval_jobs_args(
+        &task.flake_ref,
+        &target_attr_root,
+        &task.gc_roots_dir,
+        task.limits,
+        task.check_cache_status,
+    );
+
+    let mut command = tokio::process::Command::new(&task.nix_eval_jobs_binary);
+    command
+        .args(&args)
+        .current_dir(&task.repo_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    task.scrubbed.apply_to_tokio_command(&mut command);
+
+    let mut child = command.spawn().map_err(|error| {
+        NixError::Io(format!("failed to spawn {}: {error}", task.nix_eval_jobs_binary))
+    })?;
+
+    let Some(stdout) = child.stdout.take() else {
+        return Err(NixError::Io("nix-eval-jobs stdout was not piped".to_owned()));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        return Err(NixError::Io("nix-eval-jobs stderr was not piped".to_owned()));
+    };
+
+    let mut stderr_task = tokio::spawn(async move {
+        let mut reader = stderr;
+        let mut buf = [0u8; STDERR_READ_CHUNK_BYTES];
+        let mut tail = std::collections::VecDeque::with_capacity(STDERR_TAIL_MAX_BYTES);
+        loop {
+            let read = reader.read(&mut buf).await?;
+            if read == 0 {
+                break;
+            }
+            append_bounded_tail(&mut tail, &buf[..read], STDERR_TAIL_MAX_BYTES);
+        }
+        let bytes: Vec<u8> = tail.into_iter().collect();
+        Ok::<String, std::io::Error>(String::from_utf8_lossy(&bytes).into_owned())
+    });
+
+    let eval_future = async {
+        let mut stdout_reader = tokio::io::BufReader::new(stdout);
+        let mut raw_line = Vec::new();
+        let mut target_discovered = Vec::new();
+        let mut target_errors = Vec::new();
+        let mut total_records: usize = 0;
+
+        loop {
+            match read_bounded_line(&mut stdout_reader, &mut raw_line, MAX_EVAL_LINE_BYTES)
+                .await
+                .map_err(|error| NixError::Io(error.to_string()))?
+            {
+                BoundedLine::Eof => break,
+                BoundedLine::TooLong => {
+                    return Err(NixError::EvalOutputLimitExceeded {
+                        target: target_attr_root.clone(),
+                        reason: "eval JSON line exceeds maximum allowed byte length",
+                    });
+                },
+                BoundedLine::Line => {},
+            }
+            let line =
+                String::from_utf8(raw_line.clone()).map_err(|error| NixError::InvalidEvalJson {
+                    line: String::from_utf8_lossy(&raw_line).into_owned(),
+                    reason: error.to_string(),
+                })?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            total_records += 1;
+            if total_records > MAX_EVAL_JOBS {
+                return Err(NixError::EvalOutputLimitExceeded {
+                    target: target_attr_root.clone(),
+                    reason: "eval job count exceeds maximum allowed records",
+                });
+            }
+            match parse_eval_job_line(trimmed, &task.target, task.system, &task.nix_config)? {
+                ParsedEvalLine::Job(job) => {
+                    target_discovered.push(job);
+                },
+                ParsedEvalLine::Error(eval_error) => {
+                    target_errors.push(eval_error);
+                },
+            }
+        }
+
+        let status = child.wait().await.map_err(|error| NixError::Io(error.to_string()))?;
+        let stderr_tail = (&mut stderr_task)
+            .await
+            .map_err(|error| NixError::Io(error.to_string()))?
+            .map_err(|error| NixError::Io(error.to_string()))?;
+
+        if !status.success() && (status.code().is_none() || target_errors.is_empty()) {
+            return Err(NixError::EvalFailed {
+                target: target_attr_root.clone(),
+                exit_code: status.code(),
+                stderr_tail: stderr_tail.trim().to_owned(),
+            });
+        }
+
+        Ok((target_discovered, target_errors))
+    };
+
+    let (target_discovered, target_errors) =
+        match tokio::time::timeout(task.eval_timeout, eval_future).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(error)) => {
+                stderr_task.abort();
+                drop(child.kill().await);
+                drop(child.wait().await);
+                return Err(error);
+            },
+            Err(_) => {
+                stderr_task.abort();
+                drop(child.kill().await);
+                drop(child.wait().await);
+                return Err(NixError::EvalTimedOut {
+                    target: target_attr_root,
+                    timeout_secs: task.eval_timeout.as_secs(),
+                });
+            },
+        };
+
+    Ok((task.index, target_discovered, target_errors))
+}
+
 pub async fn evaluate_flake(
     repo_dir: &std::path::Path,
     flake_ref: &str,
@@ -829,151 +981,86 @@ pub async fn evaluate_flake(
     );
 
     let started = std::time::Instant::now();
+    let max_parallel = targets.len().clamp(1, EVAL_TARGET_CONCURRENCY_MAX);
+    let mut pending = targets.iter().enumerate();
+    let mut running = tokio::task::JoinSet::new();
+    let mut per_target: Vec<Option<(Vec<DiscoveredNixJob>, Vec<EvalAttrError>)>> =
+        (0..targets.len()).map(|_| None).collect();
+
+    let make_task = |index: usize, target: &EvalTarget| EvalTargetTask {
+        index,
+        repo_dir: repo_dir.to_path_buf(),
+        flake_ref: flake_ref.to_owned(),
+        target: target.clone(),
+        gc_roots_dir: gc_roots.path().to_path_buf(),
+        limits,
+        system,
+        nix_config: nix_config.clone(),
+        nix_eval_jobs_binary: executor_config.nix_eval_jobs_binary.clone(),
+        check_cache_status: executor_config.check_cache_status,
+        eval_timeout: executor_config.eval_timeout,
+        scrubbed: scrubbed.clone(),
+    };
+
+    for _ in 0..max_parallel {
+        if let Some((index, target)) = pending.next() {
+            running.spawn(evaluate_single_target(make_task(index, target)));
+        }
+    }
+
+    while let Some(joined) = running.join_next().await {
+        let outcome = match joined {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(error)) => {
+                running.abort_all();
+                return Err(error);
+            },
+            Err(error) => {
+                running.abort_all();
+                return Err(NixError::Io(format!("nix eval task failed: {error}")));
+            },
+        };
+        let (index, target_discovered, target_errors) = outcome;
+        per_target[index] = Some((target_discovered, target_errors));
+        if let Some((next_index, next_target)) = pending.next() {
+            running.spawn(evaluate_single_target(make_task(next_index, next_target)));
+        }
+    }
+
     let mut discovered = Vec::new();
     let mut eval_errors = Vec::new();
     let mut seen_flake_attrs = std::collections::BTreeSet::new();
+    let mut total_records: usize = 0;
 
-    for target in &targets {
-        let target_attr_root = target.attr_root();
-        let args = build_nix_eval_jobs_args(
-            flake_ref,
-            &target_attr_root,
-            gc_roots.path(),
-            limits,
-            executor_config.check_cache_status,
-        );
-
-        let mut command = tokio::process::Command::new(&executor_config.nix_eval_jobs_binary);
-        command
-            .args(&args)
-            .current_dir(repo_dir)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        scrubbed.apply_to_tokio_command(&mut command);
-
-        let mut child = command.spawn().map_err(|error| {
-            NixError::Io(format!(
-                "failed to spawn {}: {error}",
-                executor_config.nix_eval_jobs_binary
-            ))
-        })?;
-
-        let Some(stdout) = child.stdout.take() else {
-            return Err(NixError::Io("nix-eval-jobs stdout was not piped".to_owned()));
+    for (index, slot) in per_target.into_iter().enumerate() {
+        let Some((target_discovered, target_errors)) = slot else {
+            unreachable!("every target task completed");
         };
-        let Some(stderr) = child.stderr.take() else {
-            return Err(NixError::Io("nix-eval-jobs stderr was not piped".to_owned()));
-        };
-
-        let mut stderr_task = tokio::spawn(async move {
-            let mut reader = stderr;
-            let mut buf = [0u8; STDERR_READ_CHUNK_BYTES];
-            let mut tail = std::collections::VecDeque::with_capacity(STDERR_TAIL_MAX_BYTES);
-            loop {
-                let read = reader.read(&mut buf).await?;
-                if read == 0 {
-                    break;
-                }
-                append_bounded_tail(&mut tail, &buf[..read], STDERR_TAIL_MAX_BYTES);
-            }
-            let bytes: Vec<u8> = tail.into_iter().collect();
-            Ok::<String, std::io::Error>(String::from_utf8_lossy(&bytes).into_owned())
-        });
-
-        let eval_future = async {
-            let mut stdout_reader = tokio::io::BufReader::new(stdout);
-            let mut raw_line = Vec::new();
-            let mut target_discovered = Vec::new();
-            let mut target_errors = Vec::new();
-            let mut total_records = discovered.len() + eval_errors.len();
-
-            loop {
-                match read_bounded_line(&mut stdout_reader, &mut raw_line, MAX_EVAL_LINE_BYTES)
-                    .await
-                    .map_err(|error| NixError::Io(error.to_string()))?
-                {
-                    BoundedLine::Eof => break,
-                    BoundedLine::TooLong => {
-                        return Err(NixError::EvalOutputLimitExceeded {
-                            target: target_attr_root.clone(),
-                            reason: "eval JSON line exceeds maximum allowed byte length",
-                        });
-                    },
-                    BoundedLine::Line => {},
-                }
-                let line = String::from_utf8(raw_line.clone()).map_err(|error| {
-                    NixError::InvalidEvalJson {
-                        line: String::from_utf8_lossy(&raw_line).into_owned(),
-                        reason: error.to_string(),
-                    }
-                })?;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                total_records += 1;
-                if total_records > MAX_EVAL_JOBS {
-                    return Err(NixError::EvalOutputLimitExceeded {
-                        target: target_attr_root.clone(),
-                        reason: "eval job count exceeds maximum allowed records",
-                    });
-                }
-                match parse_eval_job_line(trimmed, target, system, nix_config)? {
-                    ParsedEvalLine::Job(job) => {
-                        if seen_flake_attrs.insert(job.flake_attr.clone()) {
-                            let report =
-                                job.to_eval_report(flake_ref, &executor_config.required_labels)?;
-                            reporter.report_eval_job(&report).map_err(NixError::ReporterFailed)?;
-                            target_discovered.push(job);
-                        }
-                    },
-                    ParsedEvalLine::Error(eval_error) => {
-                        target_errors.push(eval_error);
-                    },
-                }
-            }
-
-            let status = child.wait().await.map_err(|error| NixError::Io(error.to_string()))?;
-            let stderr_tail = (&mut stderr_task)
-                .await
-                .map_err(|error| NixError::Io(error.to_string()))?
-                .map_err(|error| NixError::Io(error.to_string()))?;
-
-            if !status.success() && (status.code().is_none() || target_errors.is_empty()) {
-                return Err(NixError::EvalFailed {
-                    target: target_attr_root.clone(),
-                    exit_code: status.code(),
-                    stderr_tail: stderr_tail.trim().to_owned(),
+        let target_attr_root = targets[index].attr_root();
+        for job in target_discovered {
+            total_records += 1;
+            if total_records > MAX_EVAL_JOBS {
+                return Err(NixError::EvalOutputLimitExceeded {
+                    target: target_attr_root,
+                    reason: "eval job count exceeds maximum allowed records",
                 });
             }
-
-            Ok((target_discovered, target_errors))
-        };
-
-        let (target_discovered, target_errors) =
-            match tokio::time::timeout(executor_config.eval_timeout, eval_future).await {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(error)) => {
-                    stderr_task.abort();
-                    drop(child.kill().await);
-                    drop(child.wait().await);
-                    return Err(error);
-                },
-                Err(_) => {
-                    stderr_task.abort();
-                    drop(child.kill().await);
-                    drop(child.wait().await);
-                    return Err(NixError::EvalTimedOut {
-                        target: target_attr_root,
-                        timeout_secs: executor_config.eval_timeout.as_secs(),
-                    });
-                },
-            };
-
-        discovered.extend(target_discovered);
-        eval_errors.extend(target_errors);
+            if seen_flake_attrs.insert(job.flake_attr.clone()) {
+                let report = job.to_eval_report(flake_ref, &executor_config.required_labels)?;
+                reporter.report_eval_job(&report).map_err(NixError::ReporterFailed)?;
+                discovered.push(job);
+            }
+        }
+        for eval_error in target_errors {
+            total_records += 1;
+            if total_records > MAX_EVAL_JOBS {
+                return Err(NixError::EvalOutputLimitExceeded {
+                    target: target_attr_root,
+                    reason: "eval job count exceeds maximum allowed records",
+                });
+            }
+            eval_errors.push(eval_error);
+        }
     }
 
     Ok(NixEvalResult { discovered, eval_errors, duration: started.elapsed(), gc_roots })
@@ -1046,6 +1133,34 @@ pub async fn build_derivation(
     log_sink: &dyn crate::logs::LogSink,
 ) -> Result<NixBuildOutcome, NixError> {
     validate_drv_path(&job.drv_path)?;
+
+    if !job.rebuild
+        && job.cache_status == EvalCacheStatus::Local
+        && !job.outputs.is_empty()
+        && job.outputs.values().all(|path| std::path::Path::new(path).exists())
+    {
+        let recorder = crate::logs::BoundedLogRecorder::new(log_sink, executor_config.log_budget);
+        recorder.push_system_line(
+            masker,
+            &format!("cached locally: {} ({})", job.flake_attr, job.drv_path),
+        );
+        let status = NixBuildStatus::Succeeded { cached: true };
+        let duration = std::time::Duration::ZERO;
+        let log_summary = recorder.finish();
+        let summary_markdown =
+            format_nix_check_run_summary(job, status, duration, &log_summary, masker);
+        return Ok(NixBuildOutcome {
+            job_name: job.job_name.clone(),
+            short_name: job.short_name.clone(),
+            flake_attr: job.flake_attr.clone(),
+            drv_path: job.drv_path.clone(),
+            status,
+            duration,
+            outputs: job.outputs.clone(),
+            log_summary,
+            summary_markdown,
+        });
+    }
 
     let build_home = TempDirGuard::create("garimpo-build-home")?;
     let build_tmp = TempDirGuard::create("garimpo-build-tmp")?;
@@ -1856,5 +1971,45 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(err, crate::nix::NixError::EvalFailed { exit_code: Some(137), .. }));
+    }
+
+    #[tokio::test]
+    async fn skips_nix_build_when_local_outputs_exist_on_disk() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-local-skip").unwrap();
+        let existing_out = temp.path().join("realized-out");
+        std::fs::write(&existing_out, b"ok").unwrap();
+
+        let mut outputs = std::collections::BTreeMap::new();
+        outputs.insert("out".to_owned(), existing_out.display().to_string());
+        let job = crate::nix::DiscoveredNixJob {
+            job_name: "nix:clippy".to_owned(),
+            short_name: "clippy".to_owned(),
+            flake_attr: "checks.x86_64-linux.clippy".to_owned(),
+            drv_path: "/nix/store/local-clippy.drv".to_owned(),
+            derivation_name: "clippy".to_owned(),
+            system: crate::NixSystem::X86_64Linux,
+            outputs,
+            cache_status: crate::nix::EvalCacheStatus::Local,
+            rebuild: false,
+            required_system_features: Vec::new(),
+            eval_stats: None,
+        };
+        let limits =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+        let mut exec_cfg =
+            crate::nix::NixExecutorConfig::new(limits, crate::secrets::WorkerRuntimeEnv::default());
+        exec_cfg.nix_binary = "/nonexistent/nix-binary".to_owned();
+        let sink = crate::logs::MemoryLogSink::new();
+        let outcome = crate::nix::build_derivation(
+            temp.path(),
+            &job,
+            &exec_cfg,
+            &crate::secrets::SecretMasker::empty(),
+            &sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.status, crate::nix::NixBuildStatus::Succeeded { cached: true });
+        assert!(sink.combined_text().contains("cached locally"));
     }
 }

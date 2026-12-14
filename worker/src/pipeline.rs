@@ -214,6 +214,60 @@ fn record_eval_error_aliases(
     }
 }
 
+const PIPELINE_CONCURRENCY_MAX: usize = 16;
+
+fn default_pipeline_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .clamp(1, PIPELINE_CONCURRENCY_MAX)
+}
+
+async fn run_bounded_concurrent<'a, T, E, F>(
+    futures: Vec<F>,
+    max_concurrency: usize,
+) -> Result<Vec<T>, E>
+where
+    F: std::future::Future<Output = Result<T, E>> + Send + 'a,
+{
+    assert!(max_concurrency > 0);
+    let total = futures.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let mut pending = futures.into_iter().enumerate();
+    let mut active: Vec<(usize, std::pin::Pin<Box<F>>)> =
+        Vec::with_capacity(max_concurrency.min(total));
+    for _ in 0..max_concurrency.min(total) {
+        if let Some((index, future)) = pending.next() {
+            active.push((index, Box::pin(future)));
+        }
+    }
+    let mut results: Vec<Option<T>> = (0..total).map(|_| None).collect();
+    while !active.is_empty() {
+        let completed = std::future::poll_fn(|context| {
+            let mut ready = Vec::new();
+            let mut idx = 0;
+            while idx < active.len() {
+                if let std::task::Poll::Ready(output) = active[idx].1.as_mut().poll(context) {
+                    let (slot, _) = active.swap_remove(idx);
+                    ready.push((slot, output));
+                } else {
+                    idx += 1;
+                }
+            }
+            if ready.is_empty() { std::task::Poll::Pending } else { std::task::Poll::Ready(ready) }
+        })
+        .await;
+        for (slot, output) in completed {
+            results[slot] = Some(output?);
+            if let Some((index, future)) = pending.next() {
+                active.push((index, Box::pin(future)));
+            }
+        }
+    }
+    Ok(results.into_iter().map(|slot| slot.unwrap_or_else(|| unreachable!())).collect())
+}
+
 pub async fn run_pipeline(
     repo_dir: &std::path::Path,
     config: &crate::config::CiConfig,
@@ -281,17 +335,19 @@ pub async fn run_pipeline(
 
         config.validate_dependencies_against(&external_names).map_err(PipelineError::Config)?;
 
-        for job in &eval_result.discovered {
-            let outcome = crate::nix::build_derivation(
-                repo_dir,
-                job,
-                &pipeline_config.nix,
-                &masker,
-                log_sink,
-            )
+        let build_concurrency = default_pipeline_concurrency();
+        let build_futures: Vec<_> = eval_result
+            .discovered
+            .iter()
+            .map(|job| {
+                crate::nix::build_derivation(repo_dir, job, &pipeline_config.nix, &masker, log_sink)
+            })
+            .collect();
+        let outcomes = run_bounded_concurrent(build_futures, build_concurrency)
             .await
             .map_err(PipelineError::Nix)?;
 
+        for outcome in outcomes {
             let target_state = if outcome.status.is_success() {
                 for store_path in outcome.outputs.values() {
                     if !realized_paths.contains(store_path) {
@@ -331,43 +387,76 @@ pub async fn run_pipeline(
 
     let order = config.topological_order().map_err(PipelineError::Config)?;
     let mut step_outcomes = Vec::with_capacity(order.len());
+    let step_concurrency = default_pipeline_concurrency();
+    let mut remaining = order;
 
-    for index in order {
-        let step = &config.steps[index];
-        if let Some(skip_reason) = check_dependencies(step, &completed_targets) {
-            let outcome = crate::step::skipped_outcome(step.name.as_str(), skip_reason);
-            let state = match &outcome.status {
-                crate::step::StepStatus::Skipped(
-                    crate::step::StepSkipReason::DependencyFailed(_),
-                ) => TargetState::Failed,
-                _ => TargetState::Skipped,
-            };
-            completed_targets.insert(step.name.as_str().to_owned(), state);
-            step_outcomes.push(outcome);
-            continue;
+    while !remaining.is_empty() {
+        let mut ready = Vec::new();
+        let mut blocked = Vec::new();
+        for index in remaining {
+            let step = &config.steps[index];
+            let all_needs_settled =
+                step.needs.iter().all(|dep| completed_targets.contains_key(dep.as_str()));
+            if all_needs_settled {
+                ready.push(index);
+            } else {
+                blocked.push(index);
+            }
+        }
+        assert!(!ready.is_empty(), "topological_order guarantees at least one ready step");
+
+        let mut runnable = Vec::new();
+        for index in ready {
+            let step = &config.steps[index];
+            if let Some(skip_reason) = check_dependencies(step, &completed_targets) {
+                let outcome = crate::step::skipped_outcome(step.name.as_str(), skip_reason);
+                let state = match &outcome.status {
+                    crate::step::StepStatus::Skipped(
+                        crate::step::StepSkipReason::DependencyFailed(_),
+                    ) => TargetState::Failed,
+                    _ => TargetState::Skipped,
+                };
+                completed_targets.insert(step.name.as_str().to_owned(), state);
+                step_outcomes.push(outcome);
+            } else {
+                runnable.push(index);
+            }
         }
 
-        let outcome = crate::step::execute_step_with_masker(
-            repo_dir,
-            step,
-            context,
-            &pipeline_config.step,
-            secret_store,
-            &masker,
-            log_sink,
-        )
-        .await
-        .map_err(PipelineError::Step)?;
+        if !runnable.is_empty() {
+            let step_futures: Vec<_> = runnable
+                .iter()
+                .map(|&index| {
+                    let step = &config.steps[index];
+                    crate::step::execute_step_with_masker(
+                        repo_dir,
+                        step,
+                        context,
+                        &pipeline_config.step,
+                        secret_store,
+                        &masker,
+                        log_sink,
+                    )
+                })
+                .collect();
+            let outcomes = run_bounded_concurrent(step_futures, step_concurrency)
+                .await
+                .map_err(PipelineError::Step)?;
+            for (index, outcome) in runnable.into_iter().zip(outcomes) {
+                let step = &config.steps[index];
+                let state = match &outcome.status {
+                    crate::step::StepStatus::Succeeded => TargetState::Succeeded,
+                    crate::step::StepStatus::Skipped(_) => TargetState::Skipped,
+                    crate::step::StepStatus::Failed { .. } | crate::step::StepStatus::TimedOut => {
+                        TargetState::Failed
+                    },
+                };
+                completed_targets.insert(step.name.as_str().to_owned(), state);
+                step_outcomes.push(outcome);
+            }
+        }
 
-        let state = match &outcome.status {
-            crate::step::StepStatus::Succeeded => TargetState::Succeeded,
-            crate::step::StepStatus::Skipped(_) => TargetState::Skipped,
-            crate::step::StepStatus::Failed { .. } | crate::step::StepStatus::TimedOut => {
-                TargetState::Failed
-            },
-        };
-        completed_targets.insert(step.name.as_str().to_owned(), state);
-        step_outcomes.push(outcome);
+        remaining = blocked;
     }
 
     Ok(PipelineOutcome { eval, nix_eval_errors, nix_builds, attic_push, steps: step_outcomes })
@@ -704,5 +793,59 @@ command = "echo ran-after-clippy"
         assert_eq!(stats.build_duration, None);
         assert_eq!(stats.upload_duration, None);
         assert_eq!(stats.log_bytes_lost, Some(0));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runs_independent_steps_concurrently_while_respecting_dependencies() {
+        let toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "a"
+command = "sleep 0.25 && echo a"
+
+[[steps]]
+name = "b"
+command = "sleep 0.25 && echo b"
+
+[[steps]]
+name = "c"
+needs = ["a", "b"]
+command = "echo c"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let limits =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+        let pipeline_cfg = crate::pipeline::PipelineConfig {
+            nix: crate::nix::NixExecutorConfig::new(limits, runtime_env.clone()),
+            step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
+            attic: None,
+            flake_ref_override: None,
+        };
+        let reporter = crate::nix::MemoryEvalReporter::new();
+        let sink = crate::logs::MemoryLogSink::new();
+        let temp = crate::nix::TempDirGuard::create("garimpo-pipeline-par").unwrap();
+
+        let started = std::time::Instant::now();
+        let outcome = crate::pipeline::run_pipeline(
+            temp.path(),
+            &config,
+            &crate::config::RunContext::push("refs/heads/main"),
+            &pipeline_cfg,
+            &crate::secrets::SecretStore::new(),
+            &reporter,
+            &sink,
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(outcome.succeeded());
+        assert_eq!(outcome.steps.len(), 3);
+        assert_eq!(outcome.steps[2].name, "c");
+        assert!(elapsed < std::time::Duration::from_millis(450), "elapsed={elapsed:?}");
     }
 }
