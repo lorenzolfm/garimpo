@@ -23,41 +23,46 @@ fn format_rfc3339(at: time::OffsetDateTime) -> String {
 }
 
 fn terminal_check_info(
+    mode: database::types::ProjectMode,
     lifecycle: &database::queries::ci_runs::JobLifecycle,
 ) -> Option<(features::github::CheckRunConclusion, Option<String>, String)> {
-    match lifecycle {
+    let conclusion = features::github::conclusion_for(mode, lifecycle)?;
+    let (started_at, finished_at) = match lifecycle {
         database::queries::ci_runs::JobLifecycle::Queued { .. }
         | database::queries::ci_runs::JobLifecycle::Leased { .. }
-        | database::queries::ci_runs::JobLifecycle::Running { .. } => None,
+        | database::queries::ci_runs::JobLifecycle::Running { .. } => {
+            unreachable!("conclusion_for returns None for non-terminal lifecycles")
+        },
         database::queries::ci_runs::JobLifecycle::Succeeded { started_at, finished_at, .. } => {
-            Some((
-                features::github::CheckRunConclusion::Success,
-                Some(format_rfc3339(*started_at)),
-                format_rfc3339(*finished_at),
-            ))
+            (Some(format_rfc3339(*started_at)), format_rfc3339(*finished_at))
         },
         database::queries::ci_runs::JobLifecycle::Failed { started_at, finished_at, .. }
         | database::queries::ci_runs::JobLifecycle::WorkerLost {
             started_at, finished_at, ..
-        } => Some((
-            features::github::CheckRunConclusion::Failure,
-            started_at.map(format_rfc3339),
-            format_rfc3339(*finished_at),
-        )),
-        database::queries::ci_runs::JobLifecycle::Cancelled { started_at, finished_at, .. } => {
-            Some((
-                features::github::CheckRunConclusion::Cancelled,
-                started_at.map(format_rfc3339),
-                format_rfc3339(*finished_at),
-            ))
+        }
+        | database::queries::ci_runs::JobLifecycle::Cancelled { started_at, finished_at, .. }
+        | database::queries::ci_runs::JobLifecycle::TimedOut { started_at, finished_at, .. } => {
+            (started_at.map(format_rfc3339), format_rfc3339(*finished_at))
         },
-        database::queries::ci_runs::JobLifecycle::TimedOut { started_at, finished_at, .. } => {
-            Some((
-                features::github::CheckRunConclusion::TimedOut,
-                started_at.map(format_rfc3339),
-                format_rfc3339(*finished_at),
-            ))
-        },
+    };
+    Some((conclusion, started_at, finished_at))
+}
+
+fn assert_shadow_check_state(
+    mode: database::types::ProjectMode,
+    state: &crate::github::client::CheckRunState,
+) {
+    if mode.is_shadow() {
+        assert!(
+            matches!(
+                state,
+                crate::github::client::CheckRunState::Completed {
+                    conclusion: features::github::CheckRunConclusion::Neutral,
+                    ..
+                }
+            ),
+            "shadow projects must only report completed/neutral check runs, got {state:?}"
+        );
     }
 }
 
@@ -162,25 +167,45 @@ async fn report_check_run_inner(
         features::github::details_url(github.details_base_url().as_str(), check_context.run.id);
     let external_id = (*check_context.job.id).to_string();
 
+    let mode = check_context.project.mode;
     let outcome = match stage {
         features::github::CheckRunStage::Queued => {
             if check_context.job.github_check_run_id.is_some()
-                || terminal_check_info(&check_context.job.lifecycle).is_some()
+                || terminal_check_info(mode, &check_context.job.lifecycle).is_some()
             {
                 return Ok(());
             }
-            let title = format!("{check_name}: queued");
-            let summary = format!(
-                "Run #{} queued for `{}`.",
-                *check_context.run.id,
-                check_context.run.ref_name.as_str()
-            );
+            let (title, summary, check_state) = match mode {
+                database::types::ProjectMode::Gate => (
+                    format!("{check_name}: queued"),
+                    format!(
+                        "Run #{} queued for `{}`.",
+                        *check_context.run.id,
+                        check_context.run.ref_name.as_str()
+                    ),
+                    crate::github::client::CheckRunState::Queued,
+                ),
+                database::types::ProjectMode::Shadow => (
+                    format!("{check_name}: shadow (queued)"),
+                    format!(
+                        "Shadow run #{} queued, not gating (`{}`).",
+                        *check_context.run.id,
+                        check_context.run.ref_name.as_str()
+                    ),
+                    crate::github::client::CheckRunState::Completed {
+                        started_at: None,
+                        completed_at: format_rfc3339(check_context.job.created_at),
+                        conclusion: features::github::CheckRunConclusion::Neutral,
+                    },
+                ),
+            };
+            assert_shadow_check_state(mode, &check_state);
             let request = crate::github::client::CreateCheckRunRequest {
                 name: check_name,
                 head_sha: check_context.run.head_sha.as_str().to_owned(),
                 external_id,
                 details_url,
-                state: crate::github::client::CheckRunState::Queued,
+                state: check_state,
                 output: crate::github::client::CheckRunOutput { title, summary, text: None },
             };
             github
@@ -199,15 +224,36 @@ async fn report_check_run_inner(
                 );
                 return Ok(());
             };
-            let title = format!("{check_name}: in progress");
-            let summary = format!(
-                "Run #{} running on `{}`.",
-                *check_context.run.id,
-                check_context.run.ref_name.as_str()
-            );
-            let check_state = crate::github::client::CheckRunState::InProgress {
-                started_at: Some(format_rfc3339(*started_at)),
+            let (title, summary, check_state) = match mode {
+                database::types::ProjectMode::Gate => (
+                    format!("{check_name}: in progress"),
+                    format!(
+                        "Run #{} running on `{}`.",
+                        *check_context.run.id,
+                        check_context.run.ref_name.as_str()
+                    ),
+                    crate::github::client::CheckRunState::InProgress {
+                        started_at: Some(format_rfc3339(*started_at)),
+                    },
+                ),
+                database::types::ProjectMode::Shadow => {
+                    let started_rfc3339 = format_rfc3339(*started_at);
+                    (
+                        format!("{check_name}: shadow (in progress)"),
+                        format!(
+                            "Shadow run #{} running, not gating (`{}`).",
+                            *check_context.run.id,
+                            check_context.run.ref_name.as_str()
+                        ),
+                        crate::github::client::CheckRunState::Completed {
+                            started_at: Some(started_rfc3339.clone()),
+                            completed_at: started_rfc3339,
+                            conclusion: features::github::CheckRunConclusion::Neutral,
+                        },
+                    )
+                },
             };
+            assert_shadow_check_state(mode, &check_state);
             if let Some(check_run_id) = check_context.job.github_check_run_id {
                 let request = crate::github::client::UpdateCheckRunRequest {
                     details_url,
@@ -235,7 +281,7 @@ async fn report_check_run_inner(
         },
         features::github::CheckRunStage::Completed => {
             let Some((conclusion, started_at, completed_at)) =
-                terminal_check_info(&check_context.job.lifecycle)
+                terminal_check_info(mode, &check_context.job.lifecycle)
             else {
                 tracing::info!(
                     outbox_id = *id,
@@ -259,6 +305,7 @@ async fn report_check_run_inner(
                 completed_at,
                 conclusion,
             };
+            assert_shadow_check_state(mode, &check_state);
             if let Some(check_run_id) = check_context.job.github_check_run_id {
                 let request = crate::github::client::UpdateCheckRunRequest {
                     details_url,

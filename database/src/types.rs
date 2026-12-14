@@ -38,6 +38,7 @@ pub use self::enums::ArtifactKind;
 pub use self::enums::JobKind;
 pub use self::enums::JobLogStream;
 pub use self::enums::JobState;
+pub use self::enums::ProjectMode;
 pub use self::enums::ProjectVisibility;
 pub use self::enums::RunCancelReason;
 pub use self::enums::RunState;

@@ -29,6 +29,13 @@ fn proto_visibility(value: database::types::ProjectVisibility) -> i32 {
     }
 }
 
+fn proto_mode(value: Option<database::types::ProjectMode>) -> i32 {
+    match value.unwrap_or(database::types::ProjectMode::Gate) {
+        database::types::ProjectMode::Gate => crate::proto::ProjectMode::Gate.into(),
+        database::types::ProjectMode::Shadow => crate::proto::ProjectMode::Shadow.into(),
+    }
+}
+
 fn proto_job_kind(value: database::types::JobKind) -> i32 {
     match value {
         database::types::JobKind::NixEval => crate::proto::JobKind::NixEval.into(),
@@ -136,6 +143,7 @@ fn proto_project(row: &database::queries::projects::ProjectRow) -> crate::proto:
         created_at: Some(proto_timestamp(row.created_at)),
         updated_at: Some(proto_timestamp(row.updated_at)),
         managed_in_git: row.managed_in_git.is_some(),
+        mode: proto_mode(row.mode),
     }
 }
 

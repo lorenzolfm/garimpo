@@ -690,6 +690,7 @@ default_labels = [\"nix\"]
 [[projects]]
 repo = \"lorenzolfm/elo\"
 github_repo_id = 1002
+mode = \"shadow\"
 ";
         std::fs::write(&path, first).unwrap();
 
@@ -707,9 +708,11 @@ github_repo_id = 1002
         let ci =
             &projects.iter().find(|entry| entry.project.slug.as_str() == "ci").unwrap().project;
         assert_eq!(ci.default_labels.to_strings(), ["nix"]);
+        assert_eq!(ci.mode, database::types::ProjectMode::Gate);
         let elo =
             &projects.iter().find(|entry| entry.project.slug.as_str() == "elo").unwrap().project;
         assert_eq!(elo.visibility, database::types::ci::ProjectVisibility::Private);
+        assert_eq!(elo.mode, database::types::ProjectMode::Shadow);
 
         let run_input = database::queries::ci_runs::CreateRunInput {
             project_id: elo.id,

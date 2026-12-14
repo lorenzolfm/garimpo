@@ -187,6 +187,43 @@ impl_pg_enum!(ProjectVisibility as "project_visibility" over ProjectVisibility);
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::ProjectMode)]
+pub enum ProjectMode {
+    Gate,
+    Shadow,
+}
+
+impl ProjectMode {
+    pub const ALL: &[Self] = &[Self::Gate, Self::Shadow];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gate => "gate",
+            Self::Shadow => "shadow",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_shadow(self) -> bool {
+        matches!(self, Self::Shadow)
+    }
+}
+
+impl_pg_enum!(ProjectMode as "project_mode" over ProjectMode);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
     Hash,
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
@@ -533,6 +570,11 @@ mod tests {
         for vis in crate::types::enums::ProjectVisibility::ALL {
             assert_eq!(vis.as_str().parse(), Ok(*vis));
         }
+        for mode in crate::types::enums::ProjectMode::ALL {
+            assert_eq!(mode.as_str().parse(), Ok(*mode));
+        }
+        assert!(!crate::types::enums::ProjectMode::Gate.is_shadow());
+        assert!(crate::types::enums::ProjectMode::Shadow.is_shadow());
         for event in crate::types::enums::RunTriggerEvent::ALL {
             assert_eq!(event.as_str().parse(), Ok(*event));
         }

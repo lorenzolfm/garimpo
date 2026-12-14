@@ -9,7 +9,7 @@ import {
   resolveCommit,
   runActor,
 } from "$lib/server/ci";
-import { ProjectVisibility } from "$lib/proto/garimpo/v1/types";
+import { ProjectMode, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
 import { control, unary } from "$lib/server/grpc";
 import { fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
@@ -51,6 +51,7 @@ export const load: PageServerLoad = async () => {
         repository: `${project.githubOwner}/${project.githubRepo}`,
         githubRepoId,
         visibility: project.visibility === ProjectVisibility.PRIVATE ? "private" : "public",
+        mode: project.mode === ProjectMode.SHADOW ? "shadow" : "gate",
         labels: project.defaultLabels,
         trustedAuthors: project.trustPolicy?.trustedAuthors ?? [],
         allowForks: project.trustPolicy?.allowForks ?? false,

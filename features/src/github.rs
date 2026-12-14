@@ -390,6 +390,7 @@ pub(crate) async fn enqueue_check_run_reports(
 pub enum CheckRunConclusion {
     Success,
     Failure,
+    Neutral,
     Cancelled,
     TimedOut,
 }
@@ -400,6 +401,7 @@ impl CheckRunConclusion {
         match self {
             Self::Success => "success",
             Self::Failure => "failure",
+            Self::Neutral => "neutral",
             Self::Cancelled => "cancelled",
             Self::TimedOut => "timed_out",
         }
@@ -408,26 +410,25 @@ impl CheckRunConclusion {
 
 #[must_use]
 pub const fn conclusion_for(
+    mode: database::types::ProjectMode,
     lifecycle: &database::queries::ci_runs::JobLifecycle,
 ) -> Option<CheckRunConclusion> {
-    match lifecycle {
+    let raw = match lifecycle {
         database::queries::ci_runs::JobLifecycle::Queued { .. }
         | database::queries::ci_runs::JobLifecycle::Leased { .. }
-        | database::queries::ci_runs::JobLifecycle::Running { .. } => None,
-        database::queries::ci_runs::JobLifecycle::Succeeded { .. } => {
-            Some(CheckRunConclusion::Success)
-        },
+        | database::queries::ci_runs::JobLifecycle::Running { .. } => return None,
+        database::queries::ci_runs::JobLifecycle::Succeeded { .. } => CheckRunConclusion::Success,
         database::queries::ci_runs::JobLifecycle::Failed { .. }
         | database::queries::ci_runs::JobLifecycle::WorkerLost { .. } => {
-            Some(CheckRunConclusion::Failure)
+            CheckRunConclusion::Failure
         },
-        database::queries::ci_runs::JobLifecycle::Cancelled { .. } => {
-            Some(CheckRunConclusion::Cancelled)
-        },
-        database::queries::ci_runs::JobLifecycle::TimedOut { .. } => {
-            Some(CheckRunConclusion::TimedOut)
-        },
-    }
+        database::queries::ci_runs::JobLifecycle::Cancelled { .. } => CheckRunConclusion::Cancelled,
+        database::queries::ci_runs::JobLifecycle::TimedOut { .. } => CheckRunConclusion::TimedOut,
+    };
+    Some(match mode {
+        database::types::ProjectMode::Gate => raw,
+        database::types::ProjectMode::Shadow => CheckRunConclusion::Neutral,
+    })
 }
 
 #[must_use]
@@ -444,92 +445,127 @@ pub fn details_url(base_url: &str, run_id: database::types::RunId) -> String {
     format!("{trimmed}/runs/{}", *run_id)
 }
 
+fn format_terminal_summary(
+    mode: database::types::ProjectMode,
+    summary_markdown: Option<&database::types::ci::SummaryMarkdown>,
+    gate_fallback: impl FnOnce() -> String,
+    shadow_fallback: impl FnOnce() -> String,
+) -> String {
+    match (mode, summary_markdown) {
+        (database::types::ProjectMode::Gate, Some(summary)) => summary.as_str().to_owned(),
+        (database::types::ProjectMode::Gate, None) => gate_fallback(),
+        (database::types::ProjectMode::Shadow, Some(summary)) => {
+            format!("Shadow run (not gating): {}", summary.as_str())
+        },
+        (database::types::ProjectMode::Shadow, None) => shadow_fallback(),
+    }
+}
+
 #[must_use]
 pub fn check_run_output_header(
     context: &database::queries::ci_runs::JobCheckContext,
 ) -> (String, String) {
     let name = check_run_name(&context.job.name);
+    let mode = context.project.mode;
+    let run_id = *context.run.id;
+    let ref_name = context.run.ref_name.as_str();
     let (title, fallback_summary) = match &context.job.lifecycle {
-        database::queries::ci_runs::JobLifecycle::Queued { .. } => (
-            format!("{name}: queued"),
-            format!("Run #{} queued for `{}`.", *context.run.id, context.run.ref_name.as_str()),
-        ),
-        database::queries::ci_runs::JobLifecycle::Leased { .. }
-        | database::queries::ci_runs::JobLifecycle::Running { .. } => (
-            format!("{name}: in progress"),
-            format!("Run #{} running on `{}`.", *context.run.id, context.run.ref_name.as_str()),
-        ),
-        database::queries::ci_runs::JobLifecycle::Succeeded { summary_markdown, .. } => (
-            format!("{name}: passed"),
-            summary_markdown.as_ref().map_or_else(
-                || {
-                    format!(
-                        "Run #{} succeeded on `{}`.",
-                        *context.run.id,
-                        context.run.ref_name.as_str()
-                    )
-                },
-                |summary| summary.as_str().to_owned(),
+        database::queries::ci_runs::JobLifecycle::Queued { .. } => match mode {
+            database::types::ProjectMode::Gate => {
+                (format!("{name}: queued"), format!("Run #{run_id} queued for `{ref_name}`."))
+            },
+            database::types::ProjectMode::Shadow => (
+                format!("{name}: shadow (queued)"),
+                format!("Shadow run #{run_id} queued, not gating (`{ref_name}`)."),
             ),
-        ),
-        database::queries::ci_runs::JobLifecycle::Failed {
-            exit_code, summary_markdown, ..
-        } => {
-            let title = match exit_code {
-                Some(code) => format!("{name}: failed (exit code {})", code.get()),
-                None => format!("{name}: failed"),
+        },
+        database::queries::ci_runs::JobLifecycle::Leased { .. }
+        | database::queries::ci_runs::JobLifecycle::Running { .. } => match mode {
+            database::types::ProjectMode::Gate => {
+                (format!("{name}: in progress"), format!("Run #{run_id} running on `{ref_name}`."))
+            },
+            database::types::ProjectMode::Shadow => (
+                format!("{name}: shadow (in progress)"),
+                format!("Shadow run #{run_id} running, not gating (`{ref_name}`)."),
+            ),
+        },
+        database::queries::ci_runs::JobLifecycle::Succeeded { summary_markdown, .. } => {
+            let title = match mode {
+                database::types::ProjectMode::Gate => format!("{name}: passed"),
+                database::types::ProjectMode::Shadow => format!("{name}: shadow passed"),
             };
-            let summary = summary_markdown.as_ref().map_or_else(
-                || {
-                    format!(
-                        "Run #{} failed on `{}`.",
-                        *context.run.id,
-                        context.run.ref_name.as_str()
-                    )
-                },
-                |summary| summary.as_str().to_owned(),
+            let summary = format_terminal_summary(
+                mode,
+                summary_markdown.as_ref(),
+                || format!("Run #{run_id} succeeded on `{ref_name}`."),
+                || format!("Shadow run #{run_id} succeeded on `{ref_name}` (not gating)."),
             );
             (title, summary)
         },
-        database::queries::ci_runs::JobLifecycle::Cancelled { summary_markdown, .. } => (
-            format!("{name}: cancelled"),
-            summary_markdown.as_ref().map_or_else(
+        database::queries::ci_runs::JobLifecycle::Failed {
+            exit_code, summary_markdown, ..
+        } => {
+            let title = match (mode, exit_code) {
+                (database::types::ProjectMode::Gate, Some(code)) => {
+                    format!("{name}: failed (exit code {})", code.get())
+                },
+                (database::types::ProjectMode::Gate, None) => format!("{name}: failed"),
+                (database::types::ProjectMode::Shadow, Some(code)) => {
+                    format!("{name}: shadow failed (exit code {})", code.get())
+                },
+                (database::types::ProjectMode::Shadow, None) => format!("{name}: shadow failed"),
+            };
+            let summary = format_terminal_summary(
+                mode,
+                summary_markdown.as_ref(),
+                || format!("Run #{run_id} failed on `{ref_name}`."),
+                || format!("Shadow run #{run_id} failed on `{ref_name}` (not gating)."),
+            );
+            (title, summary)
+        },
+        database::queries::ci_runs::JobLifecycle::Cancelled { summary_markdown, .. } => {
+            let title = match mode {
+                database::types::ProjectMode::Gate => format!("{name}: cancelled"),
+                database::types::ProjectMode::Shadow => format!("{name}: shadow cancelled"),
+            };
+            let summary = format_terminal_summary(
+                mode,
+                summary_markdown.as_ref(),
+                || format!("Run #{run_id} was cancelled on `{ref_name}`."),
+                || format!("Shadow run #{run_id} was cancelled on `{ref_name}` (not gating)."),
+            );
+            (title, summary)
+        },
+        database::queries::ci_runs::JobLifecycle::TimedOut { summary_markdown, .. } => {
+            let title = match mode {
+                database::types::ProjectMode::Gate => format!("{name}: timed out"),
+                database::types::ProjectMode::Shadow => format!("{name}: shadow timed out"),
+            };
+            let summary = format_terminal_summary(
+                mode,
+                summary_markdown.as_ref(),
+                || format!("Run #{run_id} timed out on `{ref_name}`."),
+                || format!("Shadow run #{run_id} timed out on `{ref_name}` (not gating)."),
+            );
+            (title, summary)
+        },
+        database::queries::ci_runs::JobLifecycle::WorkerLost { summary_markdown, .. } => {
+            let title = match mode {
+                database::types::ProjectMode::Gate => format!("{name}: worker lost"),
+                database::types::ProjectMode::Shadow => format!("{name}: shadow worker lost"),
+            };
+            let summary = format_terminal_summary(
+                mode,
+                summary_markdown.as_ref(),
+                || format!("Run #{run_id} lost its worker lease on `{ref_name}`."),
                 || {
                     format!(
-                        "Run #{} was cancelled on `{}`.",
-                        *context.run.id,
-                        context.run.ref_name.as_str()
+                        "Shadow run #{run_id} lost its worker lease on `{ref_name}` (not gating)."
                     )
                 },
-                |summary| summary.as_str().to_owned(),
-            ),
-        ),
-        database::queries::ci_runs::JobLifecycle::TimedOut { summary_markdown, .. } => (
-            format!("{name}: timed out"),
-            summary_markdown.as_ref().map_or_else(
-                || {
-                    format!(
-                        "Run #{} timed out on `{}`.",
-                        *context.run.id,
-                        context.run.ref_name.as_str()
-                    )
-                },
-                |summary| summary.as_str().to_owned(),
-            ),
-        ),
-        database::queries::ci_runs::JobLifecycle::WorkerLost { summary_markdown, .. } => (
-            format!("{name}: worker lost"),
-            summary_markdown.as_ref().map_or_else(
-                || {
-                    format!(
-                        "Run #{} lost its worker lease on `{}`.",
-                        *context.run.id,
-                        context.run.ref_name.as_str()
-                    )
-                },
-                |summary| summary.as_str().to_owned(),
-            ),
-        ),
+            );
+            (title, summary)
+        },
     };
     let clean_summary = strip_ansi(&fallback_summary);
     let bounded_summary = truncate_prefix_utf8(&clean_summary, CHECK_RUN_OUTPUT_BYTES_MAX);
@@ -1297,5 +1333,98 @@ mod tests {
             crate::github::details_url("https://garimpo.tail174781.ts.net/", run_id),
             "https://garimpo.tail174781.ts.net/runs/42"
         );
+    }
+
+    #[test]
+    fn shadow_mode_maps_every_terminal_lifecycle_to_neutral_conclusion() {
+        let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_797_122_400);
+        let worker_id = database::types::WorkerId::try_from(1).unwrap();
+        let lease_id = database::types::LeaseId::try_from(1).unwrap();
+        let non_terminal = [
+            database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None },
+            database::queries::ci_runs::JobLifecycle::Leased {
+                worker_id,
+                lease_id,
+                lease_expires_at: now + time::Duration::seconds(60),
+            },
+            database::queries::ci_runs::JobLifecycle::Running {
+                worker_id,
+                lease_id,
+                lease_expires_at: now + time::Duration::seconds(60),
+                started_at: now,
+            },
+        ];
+        for lifecycle in &non_terminal {
+            assert_eq!(
+                crate::github::conclusion_for(database::types::ProjectMode::Gate, lifecycle),
+                None
+            );
+            assert_eq!(
+                crate::github::conclusion_for(database::types::ProjectMode::Shadow, lifecycle),
+                None
+            );
+        }
+        let terminal = [
+            (
+                database::queries::ci_runs::JobLifecycle::Succeeded {
+                    worker_id,
+                    lease_id,
+                    started_at: now,
+                    finished_at: now + time::Duration::seconds(5),
+                    summary_markdown: None,
+                },
+                crate::github::CheckRunConclusion::Success,
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::Failed {
+                    worker_id,
+                    lease_id,
+                    started_at: Some(now),
+                    finished_at: now + time::Duration::seconds(5),
+                    exit_code: std::num::NonZeroI32::new(1),
+                    summary_markdown: None,
+                },
+                crate::github::CheckRunConclusion::Failure,
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::Cancelled {
+                    leased_by: None,
+                    started_at: None,
+                    finished_at: now + time::Duration::seconds(5),
+                    summary_markdown: None,
+                },
+                crate::github::CheckRunConclusion::Cancelled,
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::TimedOut {
+                    worker_id,
+                    lease_id,
+                    started_at: Some(now),
+                    finished_at: now + time::Duration::seconds(5),
+                    summary_markdown: None,
+                },
+                crate::github::CheckRunConclusion::TimedOut,
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::WorkerLost {
+                    worker_id,
+                    lease_id,
+                    started_at: Some(now),
+                    finished_at: now + time::Duration::seconds(5),
+                    summary_markdown: None,
+                },
+                crate::github::CheckRunConclusion::Failure,
+            ),
+        ];
+        for (lifecycle, gate_conclusion) in &terminal {
+            assert_eq!(
+                crate::github::conclusion_for(database::types::ProjectMode::Gate, lifecycle),
+                Some(*gate_conclusion)
+            );
+            assert_eq!(
+                crate::github::conclusion_for(database::types::ProjectMode::Shadow, lifecycle),
+                Some(crate::github::CheckRunConclusion::Neutral)
+            );
+        }
     }
 }
