@@ -122,7 +122,10 @@
               src = testSrc;
               cargoArtifacts = deps;
               doInstallCargoArtifacts = true;
-              nativeCheckInputs = common.nativeCheckInputs ++ [ sandboxTestPostgres ];
+              nativeCheckInputs = common.nativeCheckInputs ++ [
+                sandboxTestPostgres
+                pkgs.git
+              ];
 
               __darwinAllowLocalNetworking = true;
 
