@@ -1184,8 +1184,9 @@ pub enum LeaseJobOutcome {
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
-struct JobDependencyStateRow {
-    state: crate::types::ci::JobState,
+struct SucceededDependencyRow {
+    run_id: crate::types::RunId,
+    name: crate::types::ci::JobName,
     finished_at: Option<time::OffsetDateTime>,
 }
 
@@ -1243,18 +1244,20 @@ pub async fn lease_next_job(
 
     let candidate_limit = std::num::NonZeroU16::new(RUN_JOBS_MAX).unwrap_or_else(|| unreachable!());
     let candidates: Vec<JobRow> = crate::schema::jobs::table
+        .inner_join(crate::schema::runs::table)
         .filter(crate::schema::jobs::state.eq(crate::types::ci::JobState::Queued))
         .filter(crate::schema::jobs::required_arch.eq(worker.arch))
+        .filter(
+            crate::schema::runs::state
+                .eq_any([crate::types::ci::RunState::Pending, crate::types::ci::RunState::Running]),
+        )
         .select(JobRow::as_select())
         .order((crate::schema::jobs::created_at.asc(), crate::schema::jobs::id.asc()))
         .load_up_to(connection, candidate_limit)
         .await?;
 
-    let mut chosen = None;
-    let mut run_states: std::collections::BTreeMap<
-        crate::types::RunId,
-        crate::types::ci::RunState,
-    > = std::collections::BTreeMap::new();
+    let mut dep_candidates: Vec<JobRow> = Vec::new();
+    let mut fallback_no_deps: Option<JobRow> = None;
     for candidate in candidates {
         let capability_ok = match candidate.kind {
             crate::types::ci::JobKind::NixEval => worker.cap_nix_eval_jobs,
@@ -1267,44 +1270,84 @@ pub async fn lease_next_job(
         if !worker.labels.contains_all(&candidate.required_labels) {
             continue;
         }
-        let run_state = if let Some(&cached) = run_states.get(&candidate.run_id) {
-            cached
-        } else {
-            let loaded: crate::types::ci::RunState = crate::schema::runs::table
-                .filter(crate::schema::runs::id.eq(candidate.run_id))
-                .select(crate::schema::runs::state)
-                .load_one(connection)
-                .await?;
-            run_states.insert(candidate.run_id, loaded);
-            loaded
-        };
-        if !matches!(
-            run_state,
-            crate::types::ci::RunState::Pending | crate::types::ci::RunState::Running
-        ) {
-            continue;
+        if candidate.depends_on.as_slice().is_empty() {
+            fallback_no_deps = Some(candidate);
+            break;
         }
-        let mut deps_finished_at = None;
-        if !candidate.depends_on.as_slice().is_empty() {
-            let dep_rows: Vec<JobDependencyStateRow> = crate::schema::jobs::table
-                .filter(crate::schema::jobs::run_id.eq(candidate.run_id))
-                .filter(crate::schema::jobs::name.eq_any(candidate.depends_on.as_slice()))
-                .select(JobDependencyStateRow::as_select())
-                .load_at_most(connection, RUN_JOBS_MAX)
+        dep_candidates.push(candidate);
+    }
+
+    let mut chosen = None;
+    if dep_candidates.is_empty() {
+        if let Some(candidate) = fallback_no_deps {
+            chosen = Some((candidate, None));
+        }
+    } else {
+        let mut dep_names_by_run: std::collections::BTreeMap<
+            crate::types::RunId,
+            std::collections::BTreeSet<&crate::types::ci::JobName>,
+        > = std::collections::BTreeMap::new();
+        for candidate in &dep_candidates {
+            let names = dep_names_by_run.entry(candidate.run_id).or_default();
+            for dep_name in candidate.depends_on.as_slice() {
+                names.insert(dep_name);
+            }
+        }
+        let run_ids: Vec<crate::types::RunId> = dep_names_by_run.keys().copied().collect();
+        let mut succeeded_deps: std::collections::BTreeMap<
+            crate::types::RunId,
+            std::collections::BTreeMap<crate::types::ci::JobName, Option<time::OffsetDateTime>>,
+        > = std::collections::BTreeMap::new();
+        for batch_run_ids in run_ids.chunks(WATCH_RUNS_BATCH_MAX) {
+            let mut batch_dep_names: std::collections::BTreeSet<&crate::types::ci::JobName> =
+                std::collections::BTreeSet::new();
+            for run_id in batch_run_ids {
+                if let Some(names) = dep_names_by_run.get(run_id) {
+                    batch_dep_names.extend(names.iter().copied());
+                }
+            }
+            let dep_names_vec: Vec<&crate::types::ci::JobName> =
+                batch_dep_names.into_iter().collect();
+            let jobs_limit = u16::try_from(batch_run_ids.len())
+                .unwrap_or_else(|_| unreachable!("chunk <= WATCH_RUNS_BATCH_MAX"))
+                .checked_mul(RUN_JOBS_MAX)
+                .unwrap_or_else(|| unreachable!("WATCH_RUNS_BATCH_MAX * RUN_JOBS_MAX <= u16::MAX"));
+            let dep_rows: Vec<SucceededDependencyRow> = crate::schema::jobs::table
+                .filter(crate::schema::jobs::run_id.eq_any(batch_run_ids))
+                .filter(crate::schema::jobs::name.eq_any(&dep_names_vec))
+                .filter(crate::schema::jobs::state.eq(crate::types::ci::JobState::Succeeded))
+                .select(SucceededDependencyRow::as_select())
+                .load_at_most(connection, jobs_limit)
                 .await?;
-            let all_succeeded = dep_rows.len() == candidate.depends_on.as_slice().len()
-                && dep_rows.iter().all(|row| row.state == crate::types::ci::JobState::Succeeded);
-            if !all_succeeded {
+            for row in dep_rows {
+                succeeded_deps.entry(row.run_id).or_default().insert(row.name, row.finished_at);
+            }
+        }
+        for candidate in dep_candidates {
+            let Some(run_deps) = succeeded_deps.get(&candidate.run_id) else {
+                continue;
+            };
+            if !candidate.depends_on.as_slice().iter().all(|name| run_deps.contains_key(name)) {
                 continue;
             }
-            deps_finished_at = dep_rows.iter().filter_map(|row| row.finished_at).max();
+            let deps_finished_at = candidate
+                .depends_on
+                .as_slice()
+                .iter()
+                .filter_map(|name| run_deps.get(name).copied().flatten())
+                .max();
             assert!(
                 deps_finished_at.is_some(),
                 "succeeded dependency jobs must have finished_at set"
             );
+            chosen = Some((candidate, deps_finished_at));
+            break;
         }
-        chosen = Some((candidate, deps_finished_at));
-        break;
+        if chosen.is_none()
+            && let Some(candidate) = fallback_no_deps
+        {
+            chosen = Some((candidate, None));
+        }
     }
 
     let Some((candidate, deps_finished_at)) = chosen else {
