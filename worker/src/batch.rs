@@ -675,7 +675,6 @@ mod tests {
         assert_eq!(k8s_report.state, runner::JobState::Succeeded);
         let adaptive_polls = k8s_runner.poll_times().len();
 
-        // Baseline fixed 100ms polling issues ~601 polls over 60s; adaptive backoff issues ~35.
         assert_eq!(baseline_polls, 601);
         assert_eq!(adaptive_polls, 35);
         assert!(adaptive_polls * 10 <= baseline_polls);

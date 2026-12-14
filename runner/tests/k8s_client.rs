@@ -803,8 +803,6 @@ async fn k8s_client_recovers_from_stale_pooled_connection_on_get() {
     let server = tokio::spawn(async move {
         let mut accepted_connections = 0_usize;
 
-        // Connection 1: serve first GET with keep-alive, then close socket after reading
-        // the next GET request without sending response headers to force stale retry.
         let (mut stream1, _) = listener.accept().await?;
         accepted_connections += 1;
         let first_req = read_http_request(&mut stream1).await?.ok_or("missing first request")?;
@@ -812,12 +810,10 @@ async fn k8s_client_recovers_from_stale_pooled_connection_on_get() {
         stream1.write_all(pending_response.as_bytes()).await?;
         stream1.flush().await?;
 
-        // Wait for the client to reuse connection 1 for the second GET, then drop it mid-flight.
         let stale_req = read_http_request(&mut stream1).await?.ok_or("missing stale request")?;
         assert_eq!(stale_req.method, "GET");
         drop(stream1);
 
-        // Connection 2: client must transparently retry the GET and succeed.
         let (mut stream2, _) = listener.accept().await?;
         accepted_connections += 1;
         let retry_req = read_http_request(&mut stream2).await?.ok_or("missing retry request")?;
@@ -825,11 +821,9 @@ async fn k8s_client_recovers_from_stale_pooled_connection_on_get() {
         stream2.write_all(succeeded_response.as_bytes()).await?;
         stream2.flush().await?;
 
-        // Close connection 2 while idle before the third GET.
         stream2.shutdown().await?;
         drop(stream2);
 
-        // Connection 3: client must transparently reconnect on the next GET.
         let (mut stream3, _) = listener.accept().await?;
         accepted_connections += 1;
         let third_req = read_http_request(&mut stream3).await?.ok_or("missing third request")?;
@@ -873,15 +867,12 @@ async fn k8s_client_respects_server_connection_close_header() {
     let keepalive_response = format_http_response(&pending_reply, None);
 
     let server = tokio::spawn(async move {
-        // Connection 1 sends Connection: close and intentionally keeps the socket open
-        // until the test finishes, proving the client does not reuse it.
         let (mut stream1, _) = listener.accept().await?;
         let req1 = read_http_request(&mut stream1).await?.ok_or("missing first request")?;
         assert_eq!(req1.method, "GET");
         stream1.write_all(close_response.as_bytes()).await?;
         stream1.flush().await?;
 
-        // Connection 2 must be opened for the second request.
         let (mut stream2, _) = listener.accept().await?;
         let req2 = read_http_request(&mut stream2).await?.ok_or("missing second request")?;
         assert_eq!(req2.method, "GET");
@@ -923,18 +914,15 @@ async fn k8s_client_does_not_retry_non_idempotent_post_on_transport_error() {
 
     let server = tokio::spawn(async move {
         let (mut stream1, _) = listener.accept().await?;
-        // 1. active_job_count() GET succeeds with keep-alive, putting the socket in the pool.
         let get_req = read_http_request(&mut stream1).await?.ok_or("missing GET request")?;
         assert_eq!(get_req.method, "GET");
         stream1.write_all(list_response.as_bytes()).await?;
         stream1.flush().await?;
 
-        // 2. submit() POST arrives on the pooled socket; drop socket without responding.
         let post_req = read_http_request(&mut stream1).await?.ok_or("missing POST request")?;
         assert_eq!(post_req.method, "POST");
         drop(stream1);
 
-        // 3. Ensure no retry connection arrives for POST.
         let unexpected_retry =
             tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept()).await;
         assert!(unexpected_retry.is_err(), "non-idempotent POST must never be retried");

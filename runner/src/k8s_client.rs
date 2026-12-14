@@ -187,7 +187,7 @@ impl ConnectionPool {
                 && !entry.sender.is_closed()
         });
         while guard.len() >= POOL_IDLE_MAX {
-            let _evicted = guard.remove(0);
+            drop(guard.remove(0));
         }
         guard.push(conn);
         assert!(guard.len() <= POOL_IDLE_MAX);
@@ -1264,16 +1264,13 @@ mod tests {
             pool.checkin(conn, now).await;
         }
 
-        // Pool must be capped at POOL_IDLE_MAX (4) idle entries.
         assert_eq!(pool.0.lock().await.len(), crate::k8s_client::POOL_IDLE_MAX);
 
-        // Just before 60s TTL, checkout returns a healthy connection.
         let before_ttl = now + std::time::Duration::from_secs(59);
         let checked_out = pool.checkout_at(before_ttl).await;
         assert!(checked_out.is_some());
         assert_eq!(pool.0.lock().await.len(), crate::k8s_client::POOL_IDLE_MAX - 1);
 
-        // At 60s TTL, all remaining idle entries are evicted and dropped.
         let at_ttl = now + crate::k8s_client::POOL_IDLE_TTL;
         assert!(pool.checkout_at(at_ttl).await.is_none());
         assert_eq!(pool.0.lock().await.len(), 0);
