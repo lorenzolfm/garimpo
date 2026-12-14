@@ -1772,10 +1772,11 @@ async fn run_admin_cache(
                 .await
                 .map_err(|error| error.to_string())?;
             let store = garimpo::cache::store::LocalNarStore::new(dir);
-            let summary =
-                garimpo::cache::import::import_closure(&pool, cipher, &store, &cache, &paths)
-                    .await
-                    .map_err(|error| format!("admin cache import: {error}"))?;
+            let summary = Box::pin(garimpo::cache::import::import_closure(
+                &pool, cipher, &store, &cache, &paths,
+            ))
+            .await
+            .map_err(|error| format!("admin cache import: {error}"))?;
             writeln!(out, "cache: {}", summary.cache_name)
                 .and_then(|()| writeln!(out, "public_key: {}", summary.public_key))
                 .and_then(|()| writeln!(out, "imported: {}", summary.imported))
