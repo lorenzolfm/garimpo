@@ -197,12 +197,17 @@ pub fn build_podman_run_args(
 pub struct PodmanRunner {
     config: PodmanRunnerConfig,
     submit_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    log_cache: crate::log_cache::TerminalLogCache,
 }
 
 impl PodmanRunner {
     pub fn new(config: PodmanRunnerConfig) -> Result<Self, crate::error::RunnerError> {
         config.validate()?;
-        Ok(Self { config, submit_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())) })
+        Ok(Self {
+            config,
+            submit_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            log_cache: crate::log_cache::TerminalLogCache::new(),
+        })
     }
 
     #[must_use]
@@ -453,6 +458,7 @@ impl crate::spec::Runner for PodmanRunner {
         &self,
         handle: &crate::spec::JobHandle,
     ) -> Result<(), crate::error::RunnerError> {
+        self.log_cache.evict(handle);
         let stop_args = vec![
             "stop".to_owned(),
             "--time".to_owned(),
@@ -488,6 +494,10 @@ impl crate::spec::Runner for PodmanRunner {
         offset: u64,
         max_bytes: usize,
     ) -> Result<crate::spec::LogChunk, crate::error::RunnerError> {
+        if let Some(cached) = self.log_cache.get(handle) {
+            return Ok(crate::log_cache::slice_log_chunk(&cached, offset, max_bytes, true));
+        }
+
         let state = self.poll(handle).await?;
         let args = vec!["logs".to_owned(), handle.as_str().to_owned()];
         let output = self
@@ -516,25 +526,12 @@ impl crate::spec::Runner for PodmanRunner {
         let remaining_cap = MAX_LOGS_OUTPUT_BYTES.saturating_sub(combined.len());
         let stderr_take = output.stderr.len().min(remaining_cap);
         combined.extend_from_slice(&output.stderr[..stderr_take]);
-        let total_len = u64::try_from(combined.len()).unwrap_or(u64::MAX);
-        let capped = max_bytes.min(crate::spec::LOG_READ_MAX_BYTES);
-
-        if offset >= total_len || capped == 0 {
-            return Ok(crate::spec::LogChunk {
-                bytes: Vec::new(),
-                next_offset: offset,
-                complete: state.is_terminal() && offset >= total_len,
-            });
+        let payload = bytes::Bytes::from(combined);
+        let is_terminal = state.is_terminal();
+        if is_terminal {
+            self.log_cache.insert(handle.clone(), payload.clone());
         }
-
-        let start = usize::try_from(offset).unwrap_or(combined.len());
-        let end = start.saturating_add(capped).min(combined.len());
-        let bytes = combined[start..end].to_vec();
-        let next_offset = u64::try_from(end).unwrap_or(u64::MAX);
-        assert!(next_offset >= offset);
-        assert!(bytes.len() <= capped);
-        let complete = state.is_terminal() && next_offset >= total_len;
-        Ok(crate::spec::LogChunk { bytes, next_offset, complete })
+        Ok(crate::log_cache::slice_log_chunk(&payload, offset, max_bytes, is_terminal))
     }
 }
 
