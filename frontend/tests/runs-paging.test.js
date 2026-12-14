@@ -1,0 +1,250 @@
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import { createServer } from "vite";
+
+/** @type {import("vite").ViteDevServer} */
+let vite;
+/** @type {typeof import("svelte/server").render} */
+let render;
+/** @type {typeof import("../src/lib/runs").parseRunsShow} */
+let parseRunsShow;
+/** @type {typeof import("../src/lib/runs").runsPaging} */
+let runsPaging;
+/** @type {number} */
+let RUNS_SHOW_MAX;
+/** @type {number} */
+let RUNS_SHOW_STEP;
+/** @type {typeof import("../src/lib/server/ci").collectRunsPages} */
+let collectRunsPages;
+/** @type {number} */
+let RUNS_FETCH_MAX;
+/** @type {number} */
+let RUNS_LOAD_TIMEOUT_MS;
+/** @type {import("svelte").Component<any>} */
+let runsPage;
+
+/**
+ * @param {bigint} id
+ * @returns {import("../src/lib/proto/garimpo/v1/types").Run}
+ */
+function protoRun(id) {
+  return {
+    id,
+    projectId: 1n,
+    triggerEvent: 1,
+    refName: "refs/heads/main",
+    headSha: "a".repeat(40),
+    actor: "lorenzolfm",
+    state: 3,
+    version: 1n,
+  };
+}
+
+/**
+ * @param {string} id
+ * @returns {import("../src/lib/runs").RunView}
+ */
+function sampleRunView(id) {
+  return {
+    id,
+    projectId: "1",
+    trigger: "push",
+    refName: "refs/heads/main",
+    headSha: "a".repeat(40),
+    actor: "lorenzolfm",
+    state: "succeeded",
+    cancelReason: null,
+    createdAt: "2026-12-14T12:00:00.000Z",
+    startedAt: "2026-12-14T12:00:01.000Z",
+    finishedAt: "2026-12-14T12:00:10.000Z",
+  };
+}
+
+before(async () => {
+  vite = await createServer({
+    logLevel: "error",
+    server: { middlewareMode: true, hmr: false },
+    appType: "custom",
+  });
+  ({ render } = await vite.ssrLoadModule("svelte/server"));
+  ({ parseRunsShow, runsPaging, RUNS_SHOW_MAX, RUNS_SHOW_STEP } =
+    await vite.ssrLoadModule("/src/lib/runs.ts"));
+  ({ collectRunsPages, RUNS_FETCH_MAX, RUNS_LOAD_TIMEOUT_MS } =
+    await vite.ssrLoadModule("/src/lib/server/ci.ts"));
+  runsPage = (await vite.ssrLoadModule("/src/routes/runs/+page.svelte")).default;
+});
+
+after(async () => {
+  await vite.close();
+});
+
+describe("parseRunsShow and runsPaging", () => {
+  it("parses positive counts, clamps large numbers consistently, and rejects invalid input", () => {
+    assert.equal(parseRunsShow(null), RUNS_SHOW_STEP);
+    assert.equal(parseRunsShow(""), RUNS_SHOW_STEP);
+    assert.equal(parseRunsShow("0"), RUNS_SHOW_STEP);
+    assert.equal(parseRunsShow("-1"), RUNS_SHOW_STEP);
+    assert.equal(parseRunsShow("0100"), RUNS_SHOW_STEP);
+    assert.equal(parseRunsShow("abc"), RUNS_SHOW_STEP);
+    assert.equal(parseRunsShow("1".repeat(19)), RUNS_SHOW_STEP);
+    assert.equal(parseRunsShow("1"), 1);
+    assert.equal(parseRunsShow("250"), 250);
+    assert.equal(parseRunsShow(String(RUNS_SHOW_MAX)), RUNS_SHOW_MAX);
+    assert.equal(parseRunsShow("999999"), RUNS_SHOW_MAX);
+    assert.equal(parseRunsShow("1000000"), RUNS_SHOW_MAX);
+  });
+
+  it("distinguishes complete, more, and capped paging states", () => {
+    assert.deepEqual(runsPaging(100, false), { state: "complete" });
+    assert.deepEqual(runsPaging(RUNS_SHOW_MAX, false), { state: "complete" });
+    assert.deepEqual(runsPaging(100, true), { state: "more", nextShow: 100 + RUNS_SHOW_STEP });
+    assert.deepEqual(runsPaging(RUNS_SHOW_MAX - 10, true), {
+      state: "more",
+      nextShow: RUNS_SHOW_MAX,
+    });
+    assert.deepEqual(runsPaging(RUNS_SHOW_MAX, true), { state: "capped" });
+  });
+});
+
+describe("collectRunsPages", () => {
+  it("fetches pages until show is satisfied and preserves strict descending order", async () => {
+    const show = RUNS_FETCH_MAX + 50;
+    /** @type {Array<{ request: { limit: number; beforeId?: bigint }; timeoutMs: number }>} */
+    const calls = [];
+    const result = await collectRunsPages(show, async (request, timeoutMs) => {
+      calls.push({ request, timeoutMs });
+      if (calls.length === 1) {
+        const runs = Array.from({ length: RUNS_FETCH_MAX }, (_, idx) =>
+          protoRun(BigInt(400 - idx)),
+        );
+        return { runs, nextBeforeId: runs[runs.length - 1].id };
+      }
+      const runs = Array.from({ length: 50 }, (_, idx) =>
+        protoRun(BigInt(400 - RUNS_FETCH_MAX - idx)),
+      );
+      return { runs, nextBeforeId: runs[runs.length - 1].id };
+    });
+
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0].request, { limit: RUNS_FETCH_MAX, beforeId: undefined });
+    assert.deepEqual(calls[1].request, {
+      limit: 50,
+      beforeId: BigInt(400 - RUNS_FETCH_MAX + 1),
+    });
+    assert.equal(result.runs.length, show);
+    assert.equal(result.hasOlder, true);
+  });
+
+  it("rejects non-descending ids, short pages with cursors, and mismatched cursors", async () => {
+    await assert.rejects(
+      () =>
+        collectRunsPages(10, async () => ({
+          runs: [protoRun(5n), protoRun(5n)],
+          nextBeforeId: undefined,
+        })),
+      /strictly descending/,
+    );
+    await assert.rejects(
+      () =>
+        collectRunsPages(10, async () => ({
+          runs: [protoRun(5n)],
+          nextBeforeId: 5n,
+        })),
+      /short page/,
+    );
+    await assert.rejects(
+      () =>
+        collectRunsPages(2, async () => ({
+          runs: [protoRun(5n), protoRun(4n)],
+          nextBeforeId: 5n,
+        })),
+      /last run id/,
+    );
+  });
+
+  it("stops when the total paging deadline expires", async () => {
+    let clock = 1_000;
+    await assert.rejects(
+      () =>
+        collectRunsPages(
+          RUNS_FETCH_MAX + 1,
+          async () => {
+            clock += RUNS_LOAD_TIMEOUT_MS;
+            const runs = Array.from({ length: RUNS_FETCH_MAX }, (_, idx) =>
+              protoRun(BigInt(500 - idx)),
+            );
+            return { runs, nextBeforeId: runs[runs.length - 1].id };
+          },
+          () => clock,
+        ),
+      /timed out/,
+    );
+  });
+});
+
+describe("runs page rendering", () => {
+  it("renders Load older runs when paging state is more", () => {
+    const { body } = render(runsPage, {
+      props: {
+        data: {
+          pageTitle: "Runs",
+          runs: [sampleRunView("2"), sampleRunView("1")],
+          slugs: { 1: "garimpo" },
+          show: 100,
+          paging: { state: "more", nextShow: 200 },
+          problem: null,
+        },
+      },
+    });
+    assert.match(body, /Load older runs/);
+    assert.doesNotMatch(body, /that's all/);
+  });
+
+  it("renders display limit reached instead of claiming all runs when capped", () => {
+    const { body } = render(runsPage, {
+      props: {
+        data: {
+          pageTitle: "Runs",
+          runs: [sampleRunView("2"), sampleRunView("1")],
+          slugs: { 1: "garimpo" },
+          show: RUNS_SHOW_MAX,
+          paging: { state: "capped" },
+          problem: null,
+        },
+      },
+    });
+    assert.match(body, /display limit reached/);
+    assert.doesNotMatch(body, /that's all/);
+    assert.doesNotMatch(body, /Load older runs/);
+  });
+
+  it("pluralizes the completion footer for singular and plural run counts", () => {
+    const single = render(runsPage, {
+      props: {
+        data: {
+          pageTitle: "Runs",
+          runs: [sampleRunView("1")],
+          slugs: { 1: "garimpo" },
+          show: 100,
+          paging: { state: "complete" },
+          problem: null,
+        },
+      },
+    });
+    assert.match(single.body, /1 run: that's all\./);
+
+    const multiple = render(runsPage, {
+      props: {
+        data: {
+          pageTitle: "Runs",
+          runs: [sampleRunView("2"), sampleRunView("1")],
+          slugs: { 1: "garimpo" },
+          show: 100,
+          paging: { state: "complete" },
+          problem: null,
+        },
+      },
+    });
+    assert.match(multiple.body, /2 runs: that's all of them\./);
+  });
+});

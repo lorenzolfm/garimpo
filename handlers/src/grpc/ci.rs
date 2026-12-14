@@ -1667,6 +1667,13 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         let next_before_id = page.more_after().map(|run| *run.id);
+        assert!(page.rows().len() <= usize::from(limit.get()));
+        if let Some(next) = next_before_id {
+            assert!(next > 0);
+            if let Some(cursor) = before_id {
+                assert!(next < *cursor);
+            }
+        }
         Ok(tonic::Response::new(crate::proto::ListRunsResponse {
             runs: page.rows().iter().map(proto_run).collect(),
             next_before_id,

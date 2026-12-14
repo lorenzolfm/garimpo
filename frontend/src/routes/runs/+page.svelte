@@ -1,14 +1,6 @@
 <script lang="ts">
   import { goto, invalidate } from "$app/navigation";
-  import {
-    RUNS_SHOW_MAX,
-    RUNS_SHOW_STEP,
-    formatDuration,
-    formatTime,
-    isTerminalRun,
-    shortSha,
-    stateTone,
-  } from "$lib/runs";
+  import { formatDuration, formatTime, isTerminalRun, shortSha, stateTone } from "$lib/runs";
   import type { PageData } from "./$types";
 
   const REFRESH_MS = 5_000;
@@ -17,25 +9,33 @@
 
   let now = $state(new Date());
   let loadingOlder = $state(false);
+  let loadOlderError = $state<string | null>(null);
   let sentinel: HTMLElement | undefined = $state();
 
-  const canLoadOlder = $derived(data.hasOlder && data.show < RUNS_SHOW_MAX);
-
   async function loadOlder() {
-    if (loadingOlder || !canLoadOlder) {
+    if (loadingOlder || data.paging?.state !== "more") {
       return;
     }
+    const nextShow = data.paging.nextShow;
     loadingOlder = true;
+    loadOlderError = null;
     try {
-      const show = Math.min(data.show + RUNS_SHOW_STEP, RUNS_SHOW_MAX);
-      await goto(`/runs?show=${show}`, { noScroll: true, keepFocus: true, replaceState: true });
+      await goto(`/runs?show=${nextShow}`, {
+        noScroll: true,
+        keepFocus: true,
+        replaceState: true,
+      });
+    } catch (caught) {
+      console.error("Loading older runs failed:", caught);
+      loadOlderError = "Could not load older runs. Try again.";
     } finally {
       loadingOlder = false;
     }
   }
 
   $effect(() => {
-    if (sentinel === undefined || !canLoadOlder) {
+    void data.show;
+    if (sentinel === undefined || data.paging?.state !== "more" || loadOlderError !== null) {
       return;
     }
     const observer = new IntersectionObserver(
@@ -53,8 +53,10 @@
   $effect(() => {
     const timer = setInterval(() => {
       now = new Date();
-      if (data.runs.some((run) => !isTerminalRun(run.state))) {
-        void invalidate("garimpo:runs");
+      if (!loadingOlder && data.runs.some((run) => !isTerminalRun(run.state))) {
+        invalidate("garimpo:runs").catch((caught) => {
+          console.error("Refreshing runs failed:", caught);
+        });
       }
     }, REFRESH_MS);
     return () => clearInterval(timer);
@@ -78,7 +80,7 @@
     </a>
   </div>
 
-  {#if data.problem}
+  {#if data.problem !== null}
     <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
       Could not list runs: {data.problem}
     </p>
@@ -130,8 +132,11 @@
         </tbody>
       </table>
     </div>
-    <div bind:this={sentinel} class="flex justify-center">
-      {#if canLoadOlder}
+    <div bind:this={sentinel} class="flex flex-col items-center gap-2">
+      {#if data.paging.state === "more"}
+        {#if loadOlderError !== null}
+          <p class="text-xs text-rose-300">{loadOlderError}</p>
+        {/if}
         <button
           type="button"
           onclick={loadOlder}
@@ -141,9 +146,15 @@
         >
           {loadingOlder ? "Loading older runs…" : "Load older runs"}
         </button>
+      {:else if data.paging.state === "capped"}
+        <p class="text-xs text-zinc-500">
+          Showing the latest {data.runs.length} runs (display limit reached).
+        </p>
       {:else}
         <p class="text-xs text-zinc-500">
-          {data.runs.length} runs: that's all of them.
+          {data.runs.length === 1
+            ? "1 run: that's all."
+            : `${data.runs.length} runs: that's all of them.`}
         </p>
       {/if}
     </div>
