@@ -61,6 +61,7 @@ database = { workspace = true, features = ["testing"] }
 database_runtime = { workspace = true, features = ["testing"] }
 deadpool = { workspace = true, features = ["managed"] }
 diesel = { workspace = true }
+doctest_macros = { workspace = true }
 flate2 = { workspace = true }
 hmac = { workspace = true }
 opentelemetry = { workspace = true, features = ["trace"] }
@@ -92,6 +93,7 @@ members = [
   "blind_index",
   "database",
   "database_runtime",
+  "doctest_macros",
   "features",
   "fuzz",
   "handlers",
@@ -151,6 +153,7 @@ diesel-async = { version = "0.9.2", features = [
   "postgres",
 ], default-features = false }
 diesel_migrations = { version = "2.3.2", default-features = false }
+doctest_macros = { path = "doctest_macros" }
 ed25519-dalek = { version = "3.0.0", default-features = false }
 features = { path = "features" }
 futures-core = { version = "0.3.34", default-features = false }

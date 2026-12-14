@@ -204,6 +204,7 @@ name = "blind_index"
 version = "0.1.0"
 dependencies = [
  "blind_index",
+ "doctest_macros",
  "hmac",
  "keytext",
  "proptest",
@@ -471,6 +472,7 @@ dependencies = [
  "deadpool",
  "diesel",
  "diesel-async",
+ "doctest_macros",
  "opentelemetry",
  "opentelemetry_sdk",
  "password",
@@ -499,6 +501,7 @@ dependencies = [
  "diesel",
  "diesel-async",
  "diesel_migrations",
+ "doctest_macros",
  "futures-core",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -638,6 +641,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "doctest_macros"
+version = "0.1.0"
+
+[[package]]
 name = "downcast-rs"
 version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -755,6 +762,7 @@ dependencies = [
  "blind_index",
  "database",
  "diesel",
+ "doctest_macros",
  "getrandom 0.4.3",
  "indexmap",
  "opentelemetry",
@@ -953,6 +961,7 @@ dependencies = [
  "database_runtime",
  "deadpool",
  "diesel",
+ "doctest_macros",
  "features",
  "flate2",
  "handlers",
@@ -1663,6 +1672,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "ctutils",
+ "doctest_macros",
  "getrandom 0.4.3",
  "zeroize",
 ]
@@ -2181,6 +2191,7 @@ name = "seal"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "doctest_macros",
  "keytext",
  "proptest",
  "seal",
@@ -2389,6 +2400,7 @@ dependencies = [
 name = "stop"
 version = "0.1.0"
 dependencies = [
+ "doctest_macros",
  "tokio",
  "tokio-util",
 ]
@@ -2766,6 +2778,7 @@ name = "totp"
 version = "0.1.0"
 dependencies = [
  "ctutils",
+ "doctest_macros",
  "getrandom 0.4.3",
  "hmac",
  "proptest",
@@ -3056,6 +3069,7 @@ name = "webauthn"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "doctest_macros",
  "ed25519-dalek",
  "getrandom 0.4.3",
  "p256",

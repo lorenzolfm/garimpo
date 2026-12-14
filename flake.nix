@@ -262,6 +262,7 @@
             "blind_index"
             "garimpo-worker"
             "database"
+            "doctest_macros"
             "features"
             "fuzz"
             "handlers"
