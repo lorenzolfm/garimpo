@@ -350,7 +350,10 @@ async fn check_out(
 
     if let Some(mirror_dir) = &checkout.mirror_dir {
         let guard = match &checkout.mirror_lock {
-            Some(lock) => Some(lock.lock().await),
+            Some(lock) => tokio::select! {
+                guard = lock.lock() => Some(guard),
+                cause = stopper.wait() => return Some(stopped(cause, job_timeout)),
+            },
             None => None,
         };
         let mirror_str = mirror_dir.to_string_lossy().into_owned();
@@ -1435,6 +1438,44 @@ mod tests {
         assert_eq!(ending, None, "{log}");
         assert_eq!(std::fs::read_to_string(job4.join("src/README")).unwrap(), "v2\n");
 
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[tokio::test]
+    async fn check_out_stops_while_waiting_for_mirror_lock() {
+        let scratch = std::env::temp_dir().join(format!("garimpo-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let dir = scratch.join("src");
+        let env = crate::job::job_env(&scratch, &scratch);
+        let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let held = lock.lock().await;
+        let checkout = crate::job::Checkout {
+            url: "https://example.invalid/owner/repo.git".to_owned(),
+            sha: "0123456789abcdef0123456789abcdef01234567",
+            parent: &scratch,
+            dir: &dir,
+            mirror_dir: Some(scratch.join("mirror.git")),
+            mirror_lock: Some(std::sync::Arc::clone(&lock)),
+            env: &env,
+            auth: None,
+        };
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
+        let (logs, _receiver) = crate::upload::channel();
+        let mut stopper = crate::process::Stopper::new(
+            shutdown,
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let ending = crate::job::check_out(
+            &checkout,
+            &logs,
+            &mut stopper,
+            std::time::Duration::from_mins(1),
+        )
+        .await;
+        assert_eq!(ending, Some(crate::job::Ending::Abandon(crate::process::StopCause::Shutdown)));
+        drop(held);
         std::fs::remove_dir_all(&scratch).unwrap();
     }
 }
