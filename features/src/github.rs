@@ -344,11 +344,7 @@ impl crate::outbox::Message for ReportCheckRun {
 
 #[must_use]
 pub const fn is_github_triggered(event: database::types::ci::RunTriggerEvent) -> bool {
-    matches!(
-        event,
-        database::types::ci::RunTriggerEvent::Push
-            | database::types::ci::RunTriggerEvent::PullRequest
-    )
+    event.is_github_webhook()
 }
 
 pub(crate) async fn enqueue_check_run_report(
@@ -1164,6 +1160,9 @@ async fn ingest_github_webhook_inner(
                 ));
             },
         };
+
+        assert_eq!(create_input.project_id, project.id);
+        assert!(is_github_triggered(create_input.trigger.event()));
 
         if let Some(existing_run_id) =
             database::queries::ci_runs::find_github_webhook_run_for_commit(

@@ -3249,6 +3249,7 @@ async fn push_and_pull_request_for_same_head_sha_deduplicate_and_manual_rerun_cr
 
     let pr_body =
         pr_payload(REPO_ID, &head_repo, "lorenzolfm", "lorenzolfm", 118, sha_push_first, base_sha);
+    let pr_sig = sign_webhook(WEBHOOK_SECRET, &pr_body);
     let (status, pr_resp) = send_http(
         harness.webhook_addr,
         http::Method::POST,
@@ -3256,9 +3257,9 @@ async fn push_and_pull_request_for_same_head_sha_deduplicate_and_manual_rerun_cr
         &[
             ("x-github-delivery", "del-dedup-pr-1"),
             ("x-github-event", "pull_request"),
-            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &pr_body)),
+            ("x-hub-signature-256", &pr_sig),
         ],
-        pr_body,
+        pr_body.clone(),
     )
     .await;
     assert_eq!(status, http::StatusCode::OK);
@@ -3266,6 +3267,24 @@ async fn push_and_pull_request_for_same_head_sha_deduplicate_and_manual_rerun_cr
     assert_eq!(pr_json["status"], "deduplicated");
     assert_eq!(pr_json["delivery_id"], "del-dedup-pr-1");
     assert_eq!(pr_json["run_id"], first_run_id);
+    assert_eq!(harness.count_runs(&mut control, project_id).await, 1);
+
+    let (status, pr_replay_resp) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-dedup-pr-1"),
+            ("x-github-event", "pull_request"),
+            ("x-hub-signature-256", &pr_sig),
+        ],
+        pr_body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::OK);
+    let pr_replay_json: serde_json::Value = serde_json::from_slice(&pr_replay_resp).unwrap();
+    assert_eq!(pr_replay_json["status"], "duplicate");
+    assert_eq!(pr_replay_json["delivery_id"], "del-dedup-pr-1");
     assert_eq!(harness.count_runs(&mut control, project_id).await, 1);
 
     let leased = worker

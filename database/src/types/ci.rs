@@ -120,6 +120,47 @@ sql_enum! {
     }
 }
 
+impl RunTriggerEvent {
+    pub const GITHUB_WEBHOOK: [Self; 2] = [Self::Push, Self::PullRequest];
+
+    #[must_use]
+    pub const fn is_github_webhook(self) -> bool {
+        matches!(self, Self::Push | Self::PullRequest)
+    }
+
+    const fn same_variant(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Push, Self::Push)
+                | (Self::PullRequest, Self::PullRequest)
+                | (Self::Manual, Self::Manual)
+                | (Self::Schedule, Self::Schedule)
+        )
+    }
+}
+
+const _: () = {
+    let mut webhook_count: usize = 0;
+    let mut index: usize = 0;
+    while index < RunTriggerEvent::ALL.len() {
+        let variant = RunTriggerEvent::ALL[index];
+        let mut in_list = false;
+        let mut list_index: usize = 0;
+        while list_index < RunTriggerEvent::GITHUB_WEBHOOK.len() {
+            if RunTriggerEvent::GITHUB_WEBHOOK[list_index].same_variant(variant) {
+                in_list = true;
+            }
+            list_index += 1;
+        }
+        assert!(in_list == variant.is_github_webhook());
+        if variant.is_github_webhook() {
+            webhook_count += 1;
+        }
+        index += 1;
+    }
+    assert!(webhook_count == RunTriggerEvent::GITHUB_WEBHOOK.len());
+};
+
 sql_enum! {
     RunState as crate::schema::sql_types::RunState, "run_state" {
         Pending => "pending",

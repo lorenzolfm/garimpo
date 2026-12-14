@@ -3030,7 +3030,11 @@ async fn find_github_webhook_run_for_commit_matches_only_webhook_runs_in_same_pr
         actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
         jobs: make_job(),
     };
-    for input in [&manual_input, &schedule_input, &other_project_push, &other_sha_push] {
+    let mut other_sha_push_id = None;
+    for (index, input) in [&manual_input, &schedule_input, &other_project_push, &other_sha_push]
+        .into_iter()
+        .enumerate()
+    {
         let created = setup
             .database
             .write(async |connection| {
@@ -3038,8 +3042,14 @@ async fn find_github_webhook_run_for_commit_matches_only_webhook_runs_in_same_pr
             })
             .await
             .unwrap();
-        assert!(matches!(created, database::queries::ci_runs::CreateRunOutcome::Created(_)));
+        let database::queries::ci_runs::CreateRunOutcome::Created(created) = created else {
+            panic!("expected Created");
+        };
+        if index == 3 {
+            other_sha_push_id = Some(created.run.id);
+        }
     }
+    let other_sha_push_id = other_sha_push_id.expect("other_sha_push run must be created");
 
     let before_webhook = setup
         .database
@@ -3086,6 +3096,50 @@ async fn find_github_webhook_run_for_commit_matches_only_webhook_runs_in_same_pr
         .await
         .unwrap();
     assert_eq!(found_pr, Some(pr_run.run.id));
+
+    let found_push = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::find_github_webhook_run_for_commit(
+                connection, project_a, &sha_two,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(found_push, Some(other_sha_push_id));
+
+    let second_webhook_for_sha_one = database::queries::ci_runs::CreateRunInput {
+        project_id: project_a,
+        trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+        ref_name: database::types::ci::GitRefName::parse("refs/heads/feat/pr-118").unwrap(),
+        head_sha: sha_one.clone(),
+        actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+        jobs: make_job(),
+    };
+    let database::queries::ci_runs::CreateRunOutcome::Created(second_run) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &second_webhook_for_sha_one).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Created for historical duplicate push run");
+    };
+    assert!(second_run.run.id > pr_run.run.id);
+
+    let earliest_of_duplicates = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::find_github_webhook_run_for_commit(
+                connection, project_a, &sha_one,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(earliest_of_duplicates, Some(pr_run.run.id));
 }
 
 #[tokio::test]
@@ -3154,5 +3208,30 @@ async fn find_github_webhook_run_for_commit_uses_covering_index() {
         plan.iter().any(|line| line.contains("Index Only Scan using runs_by_project_head_sha")),
         "expected Index Only Scan using runs_by_project_head_sha in:\n{}",
         plan.join("\n")
+    );
+
+    let generic_plan: Vec<String> = client
+        .simple_query(
+            "EXPLAIN (GENERIC_PLAN) SELECT id FROM runs
+             WHERE project_id = $1::bigint
+               AND head_sha = $2::git_commit
+               AND trigger_event = ANY($3::run_trigger_event[])
+             ORDER BY id ASC
+             LIMIT 1",
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|message| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).map(str::to_owned),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        generic_plan
+            .iter()
+            .any(|line| line.contains("Index Only Scan using runs_by_project_head_sha")),
+        "expected Index Only Scan using runs_by_project_head_sha in generic plan:\n{}",
+        generic_plan.join("\n")
     );
 }

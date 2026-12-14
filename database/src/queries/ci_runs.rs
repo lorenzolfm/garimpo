@@ -981,12 +981,13 @@ pub async fn find_github_webhook_run_for_commit(
     project_id: crate::types::ProjectId,
     head_sha: &crate::types::ci::GitCommit,
 ) -> Result<Option<crate::types::RunId>, crate::Error> {
-    let webhook_triggers =
-        [crate::types::ci::RunTriggerEvent::Push, crate::types::ci::RunTriggerEvent::PullRequest];
     let run_id: Option<crate::types::RunId> = crate::schema::runs::table
         .filter(crate::schema::runs::project_id.eq(project_id))
         .filter(crate::schema::runs::head_sha.eq(head_sha))
-        .filter(crate::schema::runs::trigger_event.eq_any(webhook_triggers))
+        .filter(
+            crate::schema::runs::trigger_event
+                .eq_any(crate::types::ci::RunTriggerEvent::GITHUB_WEBHOOK),
+        )
         .select(crate::schema::runs::id)
         .order(crate::schema::runs::id.asc())
         .load_up_to(connection, std::num::NonZeroU16::MIN)
