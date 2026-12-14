@@ -242,7 +242,53 @@ let
         environment.NIX_CONFIG = "cores = 16";
       };
     }))
+    (assertSomeFailed "darwin-empty-gate" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.tail174781.ts.net";
+        availabilityGate = {
+          enable = true;
+          inhibitFile = null;
+          requireAcPower = false;
+          minIdleSeconds = null;
+          maxRootDiskPercent = null;
+        };
+      };
+    }))
+    (assertSomeFailed "darwin-relative-gate-command" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.tail174781.ts.net";
+        availabilityGate = {
+          enable = true;
+          command = "relative/gate.sh";
+        };
+      };
+    }))
   ];
+
+  darwinCustomAppGate = pkgs.writeShellApplication {
+    name = "custom-darwin-gate-app";
+    text = "exit 0";
+  };
+
+  darwinCustomOnlyGateEval = assertAllPassed "darwin-custom-only-gate" (evalDarwin {
+    services.garimpo-worker = {
+      enable = true;
+      package = fakeWorker;
+      serverUrl = "https://garimpo.tail174781.ts.net";
+      availabilityGate = {
+        enable = true;
+        inhibitFile = null;
+        requireAcPower = false;
+        minIdleSeconds = null;
+        maxRootDiskPercent = null;
+        command = darwinCustomAppGate;
+      };
+    };
+  });
 
   darwinAgentCfg = darwinAgentEval.config;
   darwinAgentSvc = darwinAgentCfg.launchd.user.agents.garimpo-worker.serviceConfig;
@@ -310,8 +356,38 @@ let
     ) "daemon mode inhibitFile must default outside world-writable /tmp";
     assert lib.assertMsg (darwinDaemonSvc.KeepAlive == true) "daemon must set KeepAlive = true";
     assert lib.assertMsg (
+      darwinDaemonSvc.ProcessType == "Standard"
+    ) "dedicated daemon ProcessType must default to Standard";
+    assert lib.assertMsg (darwinDaemonSvc.Nice == 0) "dedicated daemon Nice must default to 0";
+    assert lib.assertMsg (
+      darwinDaemonSvc.LowPriorityIO == false
+    ) "dedicated daemon LowPriorityIO must default to false";
+    assert lib.assertMsg (
+      darwinDaemonSvc.LowPriorityBackgroundIO == false
+    ) "dedicated daemon LowPriorityBackgroundIO must default to false";
+    assert lib.assertMsg (
+      !(darwinDaemonSvc.EnvironmentVariables ? NIX_CONFIG)
+    ) "dedicated daemon must not cap nix-daemon cores/max-jobs by default";
+    assert lib.assertMsg (
       !(darwinDaemonSvc ? StartInterval)
     ) "ungated daemon must not set StartInterval";
+    assert lib.assertMsg (
+      let
+        common = import ./common.nix { inherit lib; };
+        resolvedPath = common.resolveCustomGateExecutable ./common.nix;
+        resolvedApp = common.resolveCustomGateExecutable darwinCustomAppGate;
+      in
+      common.isUnderDir builtins.storeDir resolvedPath
+      && builtins.getContext resolvedPath != { }
+      && resolvedApp == lib.getExe darwinCustomAppGate
+      && builtins.getContext resolvedApp != { }
+    ) "resolveCustomGateExecutable must copy paths with store context and resolve mainProgram";
+    assert lib.assertMsg (
+      let
+        args = darwinCustomOnlyGateEval.config.launchd.user.agents.garimpo-worker.serviceConfig;
+      in
+      builtins.length args.ProgramArguments == 1
+    ) "custom-only darwin gate must produce a valid launcher ProgramArguments";
     assert lib.assertMsg (lib.all lib.id darwinNegativeChecks) "negative Darwin checks must fail";
     true;
 
@@ -744,7 +820,44 @@ let
             environment.XDG_RUNTIME_DIR = "/var/run/custom";
           };
         }))
+        (assertSomeFailed "nixos-empty-gate" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            availabilityGate = {
+              enable = true;
+              inhibitFile = null;
+              checkSystemdInhibit = false;
+            };
+          };
+        }))
+        (assertSomeFailed "nixos-relative-gate-command" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            availabilityGate = {
+              enable = true;
+              command = "relative/gate.sh";
+            };
+          };
+        }))
       ];
+
+      nixosPathGateEval = assertAllPassed "nixos-path-gate" (evalNixos {
+        services.garimpo-worker = {
+          enable = true;
+          package = fakeWorker;
+          serverUrl = "https://garimpo.tail174781.ts.net";
+          availabilityGate = {
+            enable = true;
+            inhibitFile = null;
+            checkSystemdInhibit = false;
+            command = ./common.nix;
+          };
+        };
+      });
 
       nixosAlwaysOnCfg = nixosAlwaysOnEval.config;
       nixosAlwaysOnSvc = nixosAlwaysOnCfg.systemd.services.garimpo-worker;
@@ -762,13 +875,36 @@ let
         ) "default package must be garimpo-worker";
         assert lib.assertMsg nixosAlwaysOnCfg.users.users.garimpo-worker.isSystemUser
           "worker user must be a system user";
-        assert lib.assertMsg (nixosAlwaysOnSlice.CPUWeight == 10) "CPUWeight must default to 10";
+        assert lib.assertMsg (
+          nixosAlwaysOnSlice.CPUWeight == 100
+        ) "dedicated always-on CPUWeight must default to 100";
+        assert lib.assertMsg (
+          nixosAlwaysOnSlice.IOWeight == 100
+        ) "dedicated always-on IOWeight must default to 100";
         assert lib.assertMsg (nixosAlwaysOnSlice.MemoryHigh == "8G") "MemoryHigh must be 8G";
         assert lib.assertMsg (nixosAlwaysOnSlice.MemoryMax == "12G") "MemoryMax must be 12G";
         assert lib.assertMsg (nixosAlwaysOnSlice.MemorySwapMax == "0") "MemorySwapMax must be 0";
         assert lib.assertMsg (
-          nixosAlwaysOnSvc.serviceConfig.IOSchedulingClass == "idle"
-        ) "IOSchedulingClass must be idle";
+          nixosAlwaysOnSvc.serviceConfig.IOSchedulingClass == "best-effort"
+        ) "dedicated always-on IOSchedulingClass must default to best-effort";
+        assert lib.assertMsg (
+          nixosAlwaysOnSvc.serviceConfig.CPUSchedulingPolicy == "other"
+        ) "dedicated always-on CPUSchedulingPolicy must default to other";
+        assert lib.assertMsg (
+          nixosAlwaysOnSvc.serviceConfig.Nice == 0
+        ) "dedicated always-on Nice must default to 0";
+        assert lib.assertMsg (
+          gateHarnessEval.config.systemd.slices.garimpo-worker.sliceConfig.CPUWeight == 10
+        ) "gated workstation CPUWeight must default to 10";
+        assert lib.assertMsg (
+          let
+            svc = gateHarnessEval.config.systemd.services.garimpo-worker.serviceConfig;
+          in
+          svc.IOSchedulingClass == "idle" && svc.CPUSchedulingPolicy == "idle" && svc.Nice == 19
+        ) "gated workstation must default to idle scheduling and nice 19";
+        assert lib.assertMsg (
+          gateHarnessEval.config.services.garimpo-worker.availabilityGate.intervalSeconds == 15
+        ) "nvidia gate intervalSeconds must default to 15";
         assert lib.assertMsg (
           nixosAlwaysOnSvc.serviceConfig.OOMScoreAdjust == 500
         ) "OOMScoreAdjust must be 500";
@@ -848,6 +984,14 @@ let
           gateHarnessEval.config.systemd.timers ? garimpo-worker
           && gateHarnessEval.config.systemd.timers.garimpo-worker.timerConfig.Persistent == false
         ) "gated always-on worker must define a non-persistent retry timer";
+        assert lib.assertMsg (
+          let
+            common = import ./common.nix { inherit lib; };
+            svc = nixosPathGateEval.config.systemd.services.garimpo-worker;
+            cond = svc.serviceConfig.ExecCondition;
+          in
+          common.isUnderDir builtins.storeDir cond && builtins.getContext cond != { }
+        ) "custom-only path gate ExecCondition must reside in store with context";
         assert lib.assertMsg (lib.all lib.id nixosNegativeChecks) "negative NixOS checks must fail";
         true;
 

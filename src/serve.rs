@@ -105,6 +105,7 @@ async fn serve_routes(
     let incoming = tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
 
     tonic::transport::Server::builder()
+        .http2_adaptive_window(Some(true))
         .max_concurrent_streams(streams_per_connection_max.map(std::num::NonZeroU32::get))
         .layer(telemetry::Requests::grpc(&telemetry::meter(), methods(&reflected)))
         .layer(AttachPeerAddress)

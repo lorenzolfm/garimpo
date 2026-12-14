@@ -169,6 +169,8 @@ let
         done
       }
 
+      ATOMIC_COPY_SEQ=0
+
       atomic_copy() {
         local src="$1" dst="$2" dst_dir tmp_dst
         [ -n "$src" ] || die 1 "internal invariant: atomic_copy empty source"
@@ -181,8 +183,14 @@ let
           die 1 "refusing to overwrite symlink or directory destination: $dst"
         fi
         dst_dir="''${dst%/*}"
-        mkdir --parents -- "$dst_dir"
-        tmp_dst="$(mktemp "$dst_dir/.tmp.XXXXXX")"
+        if [ ! -d "$dst_dir" ]; then
+          mkdir --parents -- "$dst_dir"
+        fi
+        ATOMIC_COPY_SEQ=$((ATOMIC_COPY_SEQ + 1))
+        tmp_dst="$dst_dir/.tmp.$$.$ATOMIC_COPY_SEQ"
+        if [ -e "$tmp_dst" ] || [ -L "$tmp_dst" ]; then
+          tmp_dst="$(mktemp "$dst_dir/.tmp.XXXXXX")"
+        fi
         if ! cp --no-dereference -- "$src" "$tmp_dst"; then
           rm --force -- "$tmp_dst"
           return 1
@@ -200,41 +208,9 @@ let
         fi
       }
 
-      sha256_file() {
+      classify_log_tail() {
         local LC_ALL=C
-        local path="$1" sha
-        if [ -L "$path" ] || [ ! -f "$path" ]; then
-          die 1 "refusing to hash symlink or non-regular file: $path"
-        fi
-        sha="$(sha256sum < "$path" | cut --delimiter=' ' --fields=1)"
-        if [[ ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
-          die 1 "internal invariant: invalid sha256 digest: $sha"
-        fi
-        printf '%s' "$sha"
-      }
-
-      classify_crash() {
-        local LC_ALL=C
-        local filename="$1" log_file="$2"
-        [ -n "$filename" ] || die 1 "internal invariant: empty crash filename"
-        case "$filename" in
-          oom-*)
-            printf 'oom'
-            return 0
-            ;;
-          timeout-*)
-            printf 'timeout'
-            return 0
-            ;;
-          leak-*)
-            printf 'leak'
-            return 0
-            ;;
-          slow-unit-* | slow_unit-*)
-            printf 'slow_unit'
-            return 0
-            ;;
-        esac
+        local log_file="$1"
         if [ -s "$log_file" ]; then
           if grep --text --quiet --fixed-strings 'panicked at ' -- "$log_file"; then
             printf 'panic'
@@ -272,72 +248,102 @@ let
       harvest_crashes() {
         local LC_ALL=C
         local crash_dir="$1" dest_dir="$2" log_file="$3"
-        local artifact base sha kind dest_name dest_path list_file count=0
+        local entry artifact base sha kind log_fallback dest_name dest_path
+        local list_file hashes_file count=0
         [ -d "$crash_dir" ] && [ ! -L "$crash_dir" ] ||
           die 1 "internal invariant: invalid crash_dir: $crash_dir"
         [ -d "$dest_dir" ] && [ ! -L "$dest_dir" ] ||
           die 1 "internal invariant: invalid crashes dest_dir: $dest_dir"
         list_file="$(mktemp "$run_tmp/crashes-list.XXXXXX")"
+        hashes_file="$(mktemp "$run_tmp/crashes-hashes.XXXXXX")"
         find -P "$crash_dir" -maxdepth 1 -type f ! -name '.*' -print0 |
           head --zero-terminated --lines="$((CRASH_ARTIFACTS_MAX + 1))" |
           LC_ALL=C sort --zero-terminated > "$list_file"
-        while IFS= read -r -d "" artifact; do
-          count=$((count + 1))
-          if [ "$count" -gt "$CRASH_ARTIFACTS_MAX" ]; then
-            die 1 "crash artifact count exceeds limit ($CRASH_ARTIFACTS_MAX)"
-          fi
-          base="''${artifact##*/}"
-          sha="$(sha256_file "$artifact")"
-          kind="$(classify_crash "$base" "$log_file")"
-          case "$kind" in
-            panic | asan | oom | timeout | leak | slow_unit | crash) ;;
-            *)
-              die 1 "internal invariant: unexpected crash kind: $kind"
-              ;;
-          esac
-          dest_name="''${target}-''${commit}-''${kind}-''${sha}"
-          if [ "''${#dest_name}" -gt "$SEGMENT_BYTES_MAX" ]; then
-            die 1 "crash filename exceeds $SEGMENT_BYTES_MAX bytes: $dest_name"
-          fi
-          dest_path="$dest_dir/$dest_name"
-          if [ -L "$dest_path" ] || { [ -e "$dest_path" ] && [ ! -f "$dest_path" ]; }; then
-            die 1 "destination path is not a regular file: $dest_path"
-          fi
-          if [ ! -f "$dest_path" ]; then
-            atomic_copy "$artifact" "$dest_path"
-          fi
-        done < "$list_file"
-        rm --force -- "$list_file"
+        if [ -s "$list_file" ]; then
+          log_fallback="$(classify_log_tail "$log_file")"
+          xargs --null --no-run-if-empty sha256sum --zero -- < "$list_file" > "$hashes_file"
+          while IFS= read -r -d "" entry; do
+            count=$((count + 1))
+            if [ "$count" -gt "$CRASH_ARTIFACTS_MAX" ]; then
+              die 1 "crash artifact count exceeds limit ($CRASH_ARTIFACTS_MAX)"
+            fi
+            sha="''${entry%%  *}"
+            artifact="''${entry#*  }"
+            if [[ ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+              die 1 "internal invariant: invalid sha256 digest: $sha"
+            fi
+            if [ -L "$artifact" ] || [ ! -f "$artifact" ]; then
+              die 1 "refusing to hash symlink or non-regular file: $artifact"
+            fi
+            base="''${artifact##*/}"
+            case "$base" in
+              oom-*) kind="oom" ;;
+              timeout-*) kind="timeout" ;;
+              leak-*) kind="leak" ;;
+              slow-unit-* | slow_unit-*) kind="slow_unit" ;;
+              *) kind="$log_fallback" ;;
+            esac
+            case "$kind" in
+              panic | asan | oom | timeout | leak | slow_unit | crash) ;;
+              *)
+                die 1 "internal invariant: unexpected crash kind: $kind"
+                ;;
+            esac
+            dest_name="''${target}-''${commit}-''${kind}-''${sha}"
+            if [ "''${#dest_name}" -gt "$SEGMENT_BYTES_MAX" ]; then
+              die 1 "crash filename exceeds $SEGMENT_BYTES_MAX bytes: $dest_name"
+            fi
+            dest_path="$dest_dir/$dest_name"
+            if [ -L "$dest_path" ] || { [ -e "$dest_path" ] && [ ! -f "$dest_path" ]; }; then
+              die 1 "destination path is not a regular file: $dest_path"
+            fi
+            if [ ! -f "$dest_path" ]; then
+              atomic_copy "$artifact" "$dest_path"
+            fi
+          done < "$hashes_file"
+        fi
+        rm --force -- "$list_file" "$hashes_file"
       }
 
       merge_corpus() {
         local LC_ALL=C
         local work_dir="$1" dest_dir="$2"
-        local input sha dest_path list_file count=0
+        local entry input sha dest_path list_file hashes_file count=0
         [ -d "$work_dir" ] && [ ! -L "$work_dir" ] ||
           die 1 "internal invariant: invalid work_dir: $work_dir"
         [ -d "$dest_dir" ] && [ ! -L "$dest_dir" ] ||
           die 1 "internal invariant: invalid corpus dest_dir: $dest_dir"
         list_file="$(mktemp "$run_tmp/corpus-list.XXXXXX")"
+        hashes_file="$(mktemp "$run_tmp/corpus-hashes.XXXXXX")"
         find -P "$work_dir" -mindepth 1 -maxdepth 4 \( -name '.*' -prune \) \
           -o \( -type f -print0 \) |
           head --zero-terminated --lines="$((CORPUS_FILES_MAX + 1))" |
           LC_ALL=C sort --zero-terminated > "$list_file"
-        while IFS= read -r -d "" input; do
-          count=$((count + 1))
-          if [ "$count" -gt "$CORPUS_FILES_MAX" ]; then
-            die 1 "discovered corpus file count exceeds limit ($CORPUS_FILES_MAX)"
-          fi
-          sha="$(sha256_file "$input")"
-          dest_path="$dest_dir/$sha"
-          if [ -L "$dest_path" ] || { [ -e "$dest_path" ] && [ ! -f "$dest_path" ]; }; then
-            die 1 "destination path is not a regular file: $dest_path"
-          fi
-          if [ ! -f "$dest_path" ]; then
-            atomic_copy "$input" "$dest_path"
-          fi
-        done < "$list_file"
-        rm --force -- "$list_file"
+        if [ -s "$list_file" ]; then
+          xargs --null --no-run-if-empty sha256sum --zero -- < "$list_file" > "$hashes_file"
+          while IFS= read -r -d "" entry; do
+            count=$((count + 1))
+            if [ "$count" -gt "$CORPUS_FILES_MAX" ]; then
+              die 1 "discovered corpus file count exceeds limit ($CORPUS_FILES_MAX)"
+            fi
+            sha="''${entry%%  *}"
+            input="''${entry#*  }"
+            if [[ ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+              die 1 "internal invariant: invalid sha256 digest: $sha"
+            fi
+            if [ -L "$input" ] || [ ! -f "$input" ]; then
+              die 1 "refusing to hash symlink or non-regular file: $input"
+            fi
+            dest_path="$dest_dir/$sha"
+            if [ -L "$dest_path" ] || { [ -e "$dest_path" ] && [ ! -f "$dest_path" ]; }; then
+              die 1 "destination path is not a regular file: $dest_path"
+            fi
+            if [ ! -f "$dest_path" ]; then
+              atomic_copy "$input" "$dest_path"
+            fi
+          done < "$hashes_file"
+        fi
+        rm --force -- "$list_file" "$hashes_file"
       }
 
       copy_mutation_outputs() {
