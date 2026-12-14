@@ -462,22 +462,26 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
     let chunk_a = vec![b'A'; 65_536];
     let chunk_b = vec![b'B'; 65_536];
     let chunk_c = b"TAIL-MARKER-END\n".to_vec();
-    for data in [&chunk_a, &chunk_b, &chunk_c] {
-        let appended = database::within(
-            database::Budget::of(1),
-            features::ci_runs::append_log_chunk(
-                &pool,
-                worker.id,
-                check_job.id,
-                database::types::LeaseId::try_from(1).unwrap(),
-                database::types::ci::JobLogStream::Stdout,
-                &database::types::ci::JobLogChunkData::try_new(data.clone()).unwrap(),
-            ),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(appended, database::queries::ci_runs::AppendLogChunkOutcome::Appended(_)));
-    }
+    let chunks: Vec<database::queries::ci_runs::LogChunkInput> = [&chunk_a, &chunk_b, &chunk_c]
+        .into_iter()
+        .map(|data| database::queries::ci_runs::LogChunkInput {
+            stream: database::types::ci::JobLogStream::Stdout,
+            data: database::types::ci::JobLogChunkData::try_new(data.clone()).unwrap(),
+        })
+        .collect();
+    let appended = database::within(
+        database::Budget::of(1),
+        features::ci_runs::append_log_chunks(
+            &pool,
+            worker.id,
+            check_job.id,
+            database::types::LeaseId::try_from(1).unwrap(),
+            &chunks,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(appended, database::queries::ci_runs::AppendLogChunksOutcome::Appended(_)));
 
     let unacked_crash = database::within(
         database::Budget::of(1),

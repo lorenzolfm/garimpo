@@ -544,18 +544,17 @@ pub async fn release_unstarted_lease(
     Ok(outcome)
 }
 
-pub async fn append_log_chunk(
+pub async fn append_log_chunks(
     pool: &database::Pool,
     worker_id: database::types::WorkerId,
     job_id: database::types::JobId,
     lease_id: database::types::LeaseId,
-    stream: database::types::ci::JobLogStream,
-    data: &database::types::ci::JobLogChunkData,
-) -> Result<database::queries::ci_runs::AppendLogChunkOutcome, database::Error> {
-    let data = data.clone();
+    chunks: &[database::queries::ci_runs::LogChunkInput],
+) -> Result<database::queries::ci_runs::AppendLogChunksOutcome, database::Error> {
+    let chunks = chunks.to_vec();
     pool.write(async move |connection| {
-        database::queries::ci_runs::append_log_chunk(
-            connection, worker_id, job_id, lease_id, stream, &data,
+        database::queries::ci_runs::append_log_chunks(
+            connection, worker_id, job_id, lease_id, &chunks,
         )
         .await
     })

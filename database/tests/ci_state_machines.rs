@@ -532,23 +532,25 @@ async fn fenced_lease_transitions_block_stale_worker_after_expiry_and_reassignme
         .unwrap();
     assert_eq!(stale_renew, database::queries::ci_runs::RenewLeaseOutcome::StaleLease);
 
-    let chunk_data = database::types::ci::JobLogChunkData::try_new(b"stale log".to_vec()).unwrap();
+    let chunk_input = [database::queries::ci_runs::LogChunkInput {
+        stream: database::types::ci::JobLogStream::Stdout,
+        data: database::types::ci::JobLogChunkData::try_new(b"stale log".to_vec()).unwrap(),
+    }];
     let stale_log = setup
         .database
         .write(async |connection| {
-            database::queries::ci_runs::append_log_chunk(
+            database::queries::ci_runs::append_log_chunks(
                 connection,
                 worker_a.id,
                 job_id,
                 lease_a.lease_id,
-                database::types::ci::JobLogStream::Stdout,
-                &chunk_data,
+                &chunk_input,
             )
             .await
         })
         .await
         .unwrap();
-    assert_eq!(stale_log, database::queries::ci_runs::AppendLogChunkOutcome::StaleLease);
+    assert_eq!(stale_log, database::queries::ci_runs::AppendLogChunksOutcome::StaleLease);
 
     let stale_complete = setup
         .database
@@ -572,19 +574,18 @@ async fn fenced_lease_transitions_block_stale_worker_after_expiry_and_reassignme
     let valid_log = setup
         .database
         .write(async |connection| {
-            database::queries::ci_runs::append_log_chunk(
+            database::queries::ci_runs::append_log_chunks(
                 connection,
                 worker_b.id,
                 job_id,
                 lease_b.lease_id,
-                database::types::ci::JobLogStream::Stdout,
-                &chunk_data,
+                &chunk_input,
             )
             .await
         })
         .await
         .unwrap();
-    assert!(matches!(valid_log, database::queries::ci_runs::AppendLogChunkOutcome::Appended(_)));
+    assert!(matches!(valid_log, database::queries::ci_runs::AppendLogChunksOutcome::Appended(_)));
 
     let child_jobs = vec![
         job_spec("build", database::types::ci::JobKind::NixBuild, vec!["nix-eval"], 1).unwrap(),
@@ -1361,4 +1362,157 @@ async fn update_project_installation_id_uses_cas_and_create_run_rejects_uninstal
         .await
         .unwrap();
     assert_eq!(current.installation_id, Some(id_one));
+}
+
+#[tokio::test]
+async fn append_log_chunks_and_batched_cursors_match_offsets() {
+    let setup = Setup::new().await;
+    let project = create_sample_project(&setup.database).await.unwrap();
+    let (worker, _) =
+        pair_named_worker(&setup.database, "log-batch-worker", vec!["nix".to_owned()], 2)
+            .await
+            .unwrap();
+    let run_input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+        head_sha: database::types::ci::GitCommit::parse("c".repeat(40)).unwrap(),
+        actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+        jobs: vec![
+            job_spec("logged", database::types::ci::JobKind::Step, vec![], 1).unwrap(),
+            job_spec("silent", database::types::ci::JobKind::Step, vec![], 1).unwrap(),
+        ],
+    };
+    let database::queries::ci_runs::CreateRunOutcome::Created(created) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Created run");
+    };
+    let logged_job_id = created.jobs[0].id;
+    let silent_job_id = created.jobs[1].id;
+    let lease_ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60)).unwrap();
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected leased job");
+    };
+    assert_eq!(leased.job.id, logged_job_id);
+
+    let batch_one = vec![
+        database::queries::ci_runs::LogChunkInput {
+            stream: database::types::ci::JobLogStream::Stdout,
+            data: database::types::ci::JobLogChunkData::try_new(b"alpha\n".to_vec()).unwrap(),
+        },
+        database::queries::ci_runs::LogChunkInput {
+            stream: database::types::ci::JobLogStream::Stderr,
+            data: database::types::ci::JobLogChunkData::try_new(b"beta-line\n".to_vec()).unwrap(),
+        },
+        database::queries::ci_runs::LogChunkInput {
+            stream: database::types::ci::JobLogStream::System,
+            data: database::types::ci::JobLogChunkData::try_new(b"ok".to_vec()).unwrap(),
+        },
+    ];
+    let first = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::append_log_chunks(
+                connection,
+                worker.id,
+                logged_job_id,
+                leased.lease_id,
+                &batch_one,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        first,
+        database::queries::ci_runs::AppendLogChunksOutcome::Appended(
+            database::queries::ci_runs::AppendedLogChunks {
+                chunks_accepted: 3,
+                last_seq: Some(database::types::NonNegativeBigint::try_from(2).unwrap()),
+                total_bytes: database::types::NonNegativeInteger::try_from(18).unwrap(),
+                truncated: false,
+            }
+        )
+    );
+
+    let batch_two = vec![database::queries::ci_runs::LogChunkInput {
+        stream: database::types::ci::JobLogStream::Stdout,
+        data: database::types::ci::JobLogChunkData::try_new(b"tail!".to_vec()).unwrap(),
+    }];
+    let second = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::append_log_chunks(
+                connection,
+                worker.id,
+                logged_job_id,
+                leased.lease_id,
+                &batch_two,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        second,
+        database::queries::ci_runs::AppendLogChunksOutcome::Appended(
+            database::queries::ci_runs::AppendedLogChunks {
+                chunks_accepted: 1,
+                last_seq: Some(database::types::NonNegativeBigint::try_from(3).unwrap()),
+                total_bytes: database::types::NonNegativeInteger::try_from(23).unwrap(),
+                truncated: false,
+            }
+        )
+    );
+
+    let total_bytes = setup
+        .database
+        .read(async |connection| {
+            database::queries::mcp_read::get_job_log_total_bytes(connection, logged_job_id).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(total_bytes, 23);
+
+    let empty_bytes = setup
+        .database
+        .read(async |connection| {
+            database::queries::mcp_read::get_job_log_total_bytes(connection, silent_job_id).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(empty_bytes, 0);
+
+    let cursors: std::collections::BTreeMap<_, _> = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::read_job_log_cursors(
+                connection,
+                &[logged_job_id, silent_job_id],
+            )
+            .await
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        cursors[&logged_job_id].latest_seq,
+        Some(database::types::NonNegativeBigint::try_from(3).unwrap())
+    );
+    assert_eq!(cursors[&silent_job_id].latest_seq, None);
 }

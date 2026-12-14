@@ -9,6 +9,7 @@ pub const LEASE_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(1
 pub const LEASE_TTL_DEFAULT: std::time::Duration = std::time::Duration::from_secs(60);
 pub const RUN_JOBS_MAX: u16 = 512;
 pub const LOG_CHUNKS_PAGE_MAX: u16 = 256;
+pub const LOG_CHUNKS_APPEND_MAX: u16 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeaseTtl(std::time::Duration);
@@ -2336,31 +2337,72 @@ impl From<JobLogChunkRow> for JobLogChunk {
     }
 }
 
+type JobLogChunkOctetLength =
+    crate::queries::sql_functions::chunk_octet_length<crate::schema::job_log_chunks::data>;
+type JobLogMaxSeq =
+    crate::queries::sql_functions::max_non_negative_bigint<crate::schema::job_log_chunks::seq>;
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::job_log_chunks, check_for_backend(diesel::pg::Pg))]
+struct JobLogTailMetaRow {
+    seq: crate::types::NonNegativeBigint,
+    byte_offset: crate::types::NonNegativeInteger,
+    #[diesel(
+        select_expression = crate::queries::sql_functions::chunk_octet_length(
+            crate::schema::job_log_chunks::data
+        )
+    )]
+    #[diesel(select_expression_type = JobLogChunkOctetLength)]
+    data_len: i32,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::job_log_chunks, check_for_backend(diesel::pg::Pg))]
+struct JobLogLatestSeqRow {
+    job_id: crate::types::JobId,
+    #[diesel(
+        select_expression = crate::queries::sql_functions::max_non_negative_bigint(
+            crate::schema::job_log_chunks::seq
+        )
+    )]
+    #[diesel(select_expression_type = JobLogMaxSeq)]
+    latest_seq: Option<crate::types::NonNegativeBigint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogChunkInput {
+    pub stream: crate::types::ci::JobLogStream,
+    pub data: crate::types::ci::JobLogChunkData,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AppendedLogChunk {
-    pub seq: crate::types::NonNegativeBigint,
-    pub byte_offset: crate::types::NonNegativeInteger,
+pub struct AppendedLogChunks {
+    pub chunks_accepted: u64,
+    pub last_seq: Option<crate::types::NonNegativeBigint>,
+    pub total_bytes: crate::types::NonNegativeInteger,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
-pub enum AppendLogChunkOutcome {
-    Appended(AppendedLogChunk),
+pub enum AppendLogChunksOutcome {
+    Appended(AppendedLogChunks),
     StaleLease,
-    ByteCapExceeded {
-        last_seq: Option<crate::types::NonNegativeBigint>,
-        total_bytes: crate::types::NonNegativeInteger,
-    },
 }
 
-pub async fn append_log_chunk(
+pub async fn append_log_chunks(
     connection: &mut crate::WriteConnection<'_>,
     worker_id: crate::types::WorkerId,
     job_id: crate::types::JobId,
     lease_id: crate::types::LeaseId,
-    stream: crate::types::ci::JobLogStream,
-    data: &crate::types::ci::JobLogChunkData,
-) -> Result<AppendLogChunkOutcome, crate::Error> {
+    chunks: &[LogChunkInput],
+) -> Result<AppendLogChunksOutcome, crate::Error> {
+    assert!(!chunks.is_empty(), "append_log_chunks requires at least one chunk");
+    assert!(
+        chunks.len() <= usize::from(LOG_CHUNKS_APPEND_MAX),
+        "append_log_chunks exceeded LOG_CHUNKS_APPEND_MAX: {}",
+        chunks.len()
+    );
     let now = connection.now();
     let fenced: Option<crate::types::JobId> = crate::schema::jobs::table
         .filter(crate::schema::jobs::id.eq(job_id))
@@ -2377,51 +2419,66 @@ pub async fn append_log_chunk(
         .load_at_most_one(connection)
         .await?;
     if fenced.is_none() {
-        return Ok(AppendLogChunkOutcome::StaleLease);
+        return Ok(AppendLogChunksOutcome::StaleLease);
     }
-    let last: Option<JobLogChunkRow> = crate::schema::job_log_chunks::table
+    let last: Option<JobLogTailMetaRow> = crate::schema::job_log_chunks::table
         .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
-        .select(JobLogChunkRow::as_select())
+        .select(JobLogTailMetaRow::as_select())
         .order(crate::schema::job_log_chunks::seq.desc())
         .load_up_to(connection, std::num::NonZeroU16::MIN)
         .await?
         .into_iter()
         .next();
-    let (prev_seq, next_seq_raw, next_offset_raw) = match last {
+    let (mut last_seq, mut next_seq_raw, mut next_offset_raw) = match last {
         None => (None, 0_i64, 0_i32),
-        Some(prev) => {
-            let prev_len = i32::try_from(prev.data.as_bytes().len())
-                .unwrap_or_else(|_| unreachable!("log chunk max size 65536 fits in i32"));
-            (
-                Some(prev.seq),
-                (*prev.seq).saturating_add(1),
-                (*prev.byte_offset).saturating_add(prev_len),
-            )
-        },
+        Some(prev) => (
+            Some(prev.seq),
+            (*prev.seq).saturating_add(1),
+            (*prev.byte_offset).saturating_add(prev.data_len),
+        ),
     };
-    let chunk_len = i32::try_from(data.as_bytes().len())
-        .unwrap_or_else(|_| unreachable!("log chunk max size 65536 fits in i32"));
-    if next_offset_raw.saturating_add(chunk_len) > crate::types::ci::JOB_LOG_TOTAL_BYTES_MAX {
-        let total_bytes = crate::types::NonNegativeInteger::try_from(next_offset_raw)
-            .unwrap_or_else(|_| unreachable!("byte offset is non-negative"));
-        return Ok(AppendLogChunkOutcome::ByteCapExceeded { last_seq: prev_seq, total_bytes });
-    }
-    let seq =
-        crate::types::NonNegativeBigint::try_from(next_seq_raw).unwrap_or_else(|_| unreachable!());
-    let byte_offset = crate::types::NonNegativeInteger::try_from(next_offset_raw)
-        .unwrap_or_else(|_| unreachable!());
-    diesel::insert_into(crate::schema::job_log_chunks::table)
-        .values((
+    let mut rows = Vec::with_capacity(chunks.len());
+    let mut truncated = false;
+    for chunk in chunks {
+        let chunk_len = i32::try_from(chunk.data.as_bytes().len())
+            .unwrap_or_else(|_| unreachable!("log chunk max size 65536 fits in i32"));
+        if next_offset_raw.saturating_add(chunk_len) > crate::types::ci::JOB_LOG_TOTAL_BYTES_MAX {
+            truncated = true;
+            break;
+        }
+        let seq = crate::types::NonNegativeBigint::try_from(next_seq_raw)
+            .unwrap_or_else(|_| unreachable!());
+        let byte_offset = crate::types::NonNegativeInteger::try_from(next_offset_raw)
+            .unwrap_or_else(|_| unreachable!());
+        rows.push((
             crate::schema::job_log_chunks::job_id.eq(job_id),
             crate::schema::job_log_chunks::seq.eq(seq),
-            crate::schema::job_log_chunks::stream.eq(stream),
-            crate::schema::job_log_chunks::data.eq(data),
+            crate::schema::job_log_chunks::stream.eq(chunk.stream),
+            crate::schema::job_log_chunks::data.eq(&chunk.data),
             crate::schema::job_log_chunks::byte_offset.eq(byte_offset),
             crate::schema::job_log_chunks::created_at.eq(now),
-        ))
-        .execute_one(connection)
-        .await?;
-    Ok(AppendLogChunkOutcome::Appended(AppendedLogChunk { seq, byte_offset }))
+        ));
+        last_seq = Some(seq);
+        next_seq_raw = next_seq_raw.saturating_add(1);
+        next_offset_raw = next_offset_raw.saturating_add(chunk_len);
+    }
+    let accepted = rows.len();
+    if accepted > 0 {
+        diesel::insert_into(crate::schema::job_log_chunks::table)
+            .values(rows)
+            .execute_exact(connection, accepted)
+            .await?;
+    }
+    let chunks_accepted =
+        u64::try_from(accepted).unwrap_or_else(|_| unreachable!("batch len fits in u64"));
+    let total_bytes = crate::types::NonNegativeInteger::try_from(next_offset_raw)
+        .unwrap_or_else(|_| unreachable!("byte offset is non-negative"));
+    Ok(AppendLogChunksOutcome::Appended(AppendedLogChunks {
+        chunks_accepted,
+        last_seq,
+        total_bytes,
+        truncated,
+    }))
 }
 
 pub async fn job_exists(
@@ -2510,20 +2567,31 @@ pub async fn read_job_log_cursors(
             .map(|row| (row.id, row.version))
             .collect()
     };
+    let state_job_ids: Vec<crate::types::JobId> = states.iter().map(|row| row.id).collect();
+    let latest_seqs: std::collections::BTreeMap<
+        crate::types::JobId,
+        crate::types::NonNegativeBigint,
+    > = if state_job_ids.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        let seq_limit = u16::try_from(state_job_ids.len())
+            .unwrap_or_else(|_| unreachable!("state_job_ids.len() <= limit"));
+        crate::schema::job_log_chunks::table
+            .filter(crate::schema::job_log_chunks::job_id.eq_any(&state_job_ids))
+            .group_by(crate::schema::job_log_chunks::job_id)
+            .select(JobLogLatestSeqRow::as_select())
+            .load_at_most(connection, seq_limit)
+            .await?
+            .into_iter()
+            .filter_map(|row| row.latest_seq.map(|seq| (row.job_id, seq)))
+            .collect()
+    };
     let mut out = Vec::with_capacity(states.len());
     for JobIdRunStateRow { id: job_id, run_id, state: job_state } in states {
         let Some(&run_version) = run_versions.get(&run_id) else {
             continue;
         };
-        let latest_seq: Option<crate::types::NonNegativeBigint> =
-            crate::schema::job_log_chunks::table
-                .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
-                .select(crate::schema::job_log_chunks::seq)
-                .order(crate::schema::job_log_chunks::seq.desc())
-                .load_up_to(connection, std::num::NonZeroU16::MIN)
-                .await?
-                .into_iter()
-                .next();
+        let latest_seq = latest_seqs.get(&job_id).copied();
         out.push((job_id, JobLogCursor { job_state, run_version, latest_seq }));
     }
     Ok(out)
