@@ -1079,26 +1079,21 @@ pub async fn read_runs_for_watch(
 pub async fn list_runs(
     connection: &mut crate::ReadConnection<'_>,
     project_id: Option<crate::types::ProjectId>,
+    before_id: Option<crate::types::RunId>,
     limit: std::num::NonZeroU16,
-) -> Result<Vec<RunRecord>, crate::Error> {
-    let rows: Vec<RunRow> = match project_id {
-        Some(project_id) => {
-            crate::schema::runs::table
-                .filter(crate::schema::runs::project_id.eq(project_id))
-                .select(RunRow::as_select())
-                .order((crate::schema::runs::created_at.desc(), crate::schema::runs::id.desc()))
-                .load_up_to(connection, limit)
-                .await?
-        },
-        None => {
-            crate::schema::runs::table
-                .select(RunRow::as_select())
-                .order((crate::schema::runs::created_at.desc(), crate::schema::runs::id.desc()))
-                .load_up_to(connection, limit)
-                .await?
-        },
-    };
-    rows.into_iter().map(RunRecord::from_row).collect()
+) -> Result<crate::Page<RunRecord>, crate::Error> {
+    let mut query = crate::schema::runs::table
+        .select(RunRow::as_select())
+        .order(crate::schema::runs::id.desc())
+        .into_boxed();
+    if let Some(project_id) = project_id {
+        query = query.filter(crate::schema::runs::project_id.eq(project_id));
+    }
+    if let Some(cursor) = before_id {
+        query = query.filter(crate::schema::runs::id.lt(cursor));
+    }
+    let page: crate::Page<RunRow> = query.load_page(connection, limit).await?;
+    page.try_map(RunRecord::from_row)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

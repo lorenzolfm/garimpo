@@ -1,6 +1,14 @@
 <script lang="ts">
-  import { invalidate } from "$app/navigation";
-  import { formatDuration, formatTime, isTerminalRun, shortSha, stateTone } from "$lib/runs";
+  import { goto, invalidate } from "$app/navigation";
+  import {
+    RUNS_SHOW_MAX,
+    RUNS_SHOW_STEP,
+    formatDuration,
+    formatTime,
+    isTerminalRun,
+    shortSha,
+    stateTone,
+  } from "$lib/runs";
   import type { PageData } from "./$types";
 
   const REFRESH_MS = 5_000;
@@ -8,6 +16,39 @@
   let { data }: { data: PageData } = $props();
 
   let now = $state(new Date());
+  let loadingOlder = $state(false);
+  let sentinel: HTMLElement | undefined = $state();
+
+  const canLoadOlder = $derived(data.hasOlder && data.show < RUNS_SHOW_MAX);
+
+  async function loadOlder() {
+    if (loadingOlder || !canLoadOlder) {
+      return;
+    }
+    loadingOlder = true;
+    try {
+      const show = Math.min(data.show + RUNS_SHOW_STEP, RUNS_SHOW_MAX);
+      await goto(`/runs?show=${show}`, { noScroll: true, keepFocus: true, replaceState: true });
+    } finally {
+      loadingOlder = false;
+    }
+  }
+
+  $effect(() => {
+    if (sentinel === undefined || !canLoadOlder) {
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          void loadOlder();
+        }
+      },
+      { rootMargin: "400px" },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  });
 
   $effect(() => {
     const timer = setInterval(() => {
@@ -24,7 +65,9 @@
   <div class="flex flex-wrap items-end justify-between gap-4">
     <div>
       <h1 class="text-2xl font-semibold tracking-tight">Runs</h1>
-      <p class="mt-1 text-sm text-zinc-400">The latest runs, newest first.</p>
+      <p class="mt-1 text-sm text-zinc-400">
+        Every run, newest first. Older runs load as you scroll.
+      </p>
     </div>
     <a
       href="/projects"
@@ -86,6 +129,23 @@
           {/each}
         </tbody>
       </table>
+    </div>
+    <div bind:this={sentinel} class="flex justify-center">
+      {#if canLoadOlder}
+        <button
+          type="button"
+          onclick={loadOlder}
+          disabled={loadingOlder}
+          class="rounded border border-zinc-700 px-3.5 py-1.5 text-xs text-zinc-300
+                 transition-colors hover:bg-zinc-900 disabled:opacity-50"
+        >
+          {loadingOlder ? "Loading older runs…" : "Load older runs"}
+        </button>
+      {:else}
+        <p class="text-xs text-zinc-500">
+          {data.runs.length} runs: that's all of them.
+        </p>
+      {/if}
     </div>
   {/if}
 </section>

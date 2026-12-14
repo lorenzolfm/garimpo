@@ -573,6 +573,7 @@ impl WalkingHarness {
             .list_runs(crate::proto::ListRunsRequest {
                 project_id: Some(project_id),
                 limit: Some(50),
+                before_id: None,
             })
             .await
             .unwrap()

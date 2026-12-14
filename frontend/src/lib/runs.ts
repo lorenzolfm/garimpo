@@ -43,6 +43,16 @@ export type RunSnapshot = {
 
 const TERMINAL_RUN_STATES = new Set(["succeeded", "failed", "cancelled"]);
 
+export const RUNS_SHOW_STEP = 100;
+export const RUNS_SHOW_MAX = 100_000;
+
+export function parseRunsShow(raw: string | null): number {
+  if (raw === null || !/^[1-9][0-9]{0,5}$/.test(raw)) {
+    return RUNS_SHOW_STEP;
+  }
+  return Math.min(Number(raw), RUNS_SHOW_MAX);
+}
+
 export function isTerminalRun(state: string): boolean {
   return TERMINAL_RUN_STATES.has(state);
 }

@@ -35,10 +35,11 @@ pub async fn get_run(
 pub async fn list_runs(
     pool: &database::Pool,
     project_id: Option<database::types::ProjectId>,
+    before_id: Option<database::types::RunId>,
     limit: std::num::NonZeroU16,
-) -> Result<Vec<database::queries::ci_runs::RunRecord>, database::Error> {
+) -> Result<database::Page<database::queries::ci_runs::RunRecord>, database::Error> {
     pool.read(async move |connection| {
-        database::queries::ci_runs::list_runs(connection, project_id, limit).await
+        database::queries::ci_runs::list_runs(connection, project_id, before_id, limit).await
     })
     .await
 }
