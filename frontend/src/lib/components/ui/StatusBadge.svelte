@@ -1,13 +1,16 @@
 <script lang="ts">
   export type StatusTone = "ok" | "error" | "neutral";
+  export type StatusSize = "sm" | "md";
 
   interface Props {
     tone: StatusTone;
     label: string;
     pulse?: boolean;
+    live?: boolean;
+    size?: StatusSize;
   }
 
-  let { tone, label, pulse = false }: Props = $props();
+  let { tone, label, pulse = false, live = true, size = "md" }: Props = $props();
 
   const containerTones: Record<StatusTone, string> = {
     ok: "border-status-ok-border bg-status-ok-bg text-status-ok-text",
@@ -20,15 +23,34 @@
     error: "bg-status-error-dot",
     neutral: "bg-status-neutral-dot",
   };
+
+  const containerSizes: Record<StatusSize, string> = {
+    sm: "gap-1.5 px-2.5 py-0.5",
+    md: "gap-2.5 px-3.5 py-1.5",
+  };
+
+  const dotSizes: Record<StatusSize, string> = {
+    sm: "h-1.5 w-1.5",
+    md: "h-2 w-2",
+  };
+
+  const labelSizes: Record<StatusSize, string> = {
+    sm: "font-mono text-xs",
+    md: "font-mono text-xs font-medium tracking-tight",
+  };
 </script>
 
 <div
-  role="status"
-  class="inline-flex items-center gap-2.5 rounded-full border px-3.5 py-1.5 {containerTones[tone]}"
+  role={live ? "status" : undefined}
+  class={[
+    "inline-flex items-center rounded-full border",
+    containerSizes[size],
+    containerTones[tone],
+  ]}
 >
   <span
     aria-hidden="true"
-    class={["h-2 w-2 shrink-0 rounded-full", dotTones[tone], pulse && "animate-pulse"]}
+    class={["shrink-0 rounded-full", dotSizes[size], dotTones[tone], pulse && "animate-pulse"]}
   ></span>
-  <span class="font-mono text-xs font-medium tracking-tight">{label}</span>
+  <span class={labelSizes[size]}>{label}</span>
 </div>
