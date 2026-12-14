@@ -9,6 +9,7 @@ let
   cfg = config.services.garimpo-worker;
   gate = cfg.availabilityGate;
   res = cfg.resources;
+  workstationMode = cfg.mode == "agent" || gate.enable;
 
   common = import ./common.nix { inherit lib; };
 
@@ -369,28 +370,34 @@ in
             "Adaptive"
             "Interactive"
           ];
-          default = "Background";
+          default = if workstationMode then "Background" else "Standard";
+          defaultText = lib.literalExpression ''
+            if workstationMode then "Background" else "Standard"
+          '';
           description = ''
-            launchd ProcessType QoS class ("Background" favors Apple Silicon
-            efficiency cores and low impact).
+            launchd ProcessType QoS class ("Standard" on dedicated daemons for
+            Performance cores, "Background" on interactive/gated workstations).
           '';
         };
 
         nice = lib.mkOption {
           type = lib.types.ints.between (-20) 20;
-          default = 19;
+          default = if workstationMode then 19 else 0;
+          defaultText = lib.literalExpression "if workstationMode then 19 else 0";
           description = "launchd Nice priority value.";
         };
 
         lowPriorityIO = lib.mkOption {
           type = lib.types.bool;
-          default = true;
+          default = workstationMode;
+          defaultText = lib.literalExpression "workstationMode";
           description = "Enable launchd LowPriorityIO throttling.";
         };
 
         lowPriorityBackgroundIO = lib.mkOption {
           type = lib.types.bool;
-          default = true;
+          default = workstationMode;
+          defaultText = lib.literalExpression "workstationMode";
           description = "Enable launchd LowPriorityBackgroundIO throttling.";
         };
 
@@ -402,7 +409,8 @@ in
 
         nixCores = lib.mkOption {
           type = lib.types.nullOr lib.types.ints.positive;
-          default = 4;
+          default = if workstationMode then 4 else null;
+          defaultText = lib.literalExpression "if workstationMode then 4 else null";
           description = ''
             Explicit Nix builder cores exported via NIX_CONFIG (required because
             macOS multi-user nix-daemon ignores client nice/ProcessType).
@@ -411,7 +419,8 @@ in
 
         nixMaxJobs = lib.mkOption {
           type = lib.types.nullOr lib.types.ints.positive;
-          default = 1;
+          default = if workstationMode then 1 else null;
+          defaultText = lib.literalExpression "if workstationMode then 1 else null";
           description = "Explicit Nix max-jobs exported via NIX_CONFIG.";
         };
       };
