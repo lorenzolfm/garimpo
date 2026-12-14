@@ -334,9 +334,10 @@
             <p class="section-kicker">03 / Status</p>
             <h2 id="status-heading">Honest ledger of what works today — and what doesn&rsquo;t yet.</h2>
             <p class="section-intro">
-              <code>garimpo</code> is actively being built from the ground up. The local
-              execution engine and host modules are real and tested; the central scheduler
-              and web control plane are still being wired together.
+              <code>garimpo</code> runs end to end on <code>main</code> across the worker
+              engine, gRPC control plane, GitHub integration, and <code>garimpo-web</code>
+              fleet views. Only unattended overnight scheduling and public repository
+              release remain ahead.
             </p>
           </div>
 
@@ -344,15 +345,16 @@
             <div class="status-panel status-ok">
               <div class="status-header">
                 <span class="status-pill pill-ok">Working on main</span>
-                <h3>Ready to build and run locally</h3>
+                <h3>Ready for local and paired fleet execution</h3>
               </div>
               <ul class="status-list">
                 <li>
                   <strong><code>garimpo-worker</code> execution engine:</strong>
                   <code>info</code>, <code>validate-config</code>, <code>eval-nix</code>,
-                  and <code>run-local</code> subcommands with zero-config flake evaluation,
-                  <code>ci.toml</code> DAG resolution, sandbox modes, Attic push gating,
-                  streaming secret redaction, and 16 MiB bounded logs.
+                  <code>run-local</code>, <code>run</code>, and <code>run-batch</code>
+                  subcommands with zero-config flake evaluation, <code>ci.toml</code> DAG
+                  resolution, sandbox modes, Attic push gating, streaming secret redaction,
+                  and 16 MiB bounded logs.
                 </li>
                 <li>
                   <strong>NixOS &amp; <code>nix-darwin</code> modules:</strong>
@@ -362,11 +364,19 @@
                   tests.
                 </li>
                 <li>
-                  <strong>Server &amp; web foundation:</strong>
-                  <code>garimpo</code> server (PostgreSQL + Diesel migrations, gRPC
-                  <code>Ping</code>, admin CLI for create/deactivate/remove-passkeys,
-                  Argon2id/TOTP/WebAuthn primitives, OpenTelemetry) and
-                  <code>garimpo-web</code> SvelteKit BFF with non-root OCI image targets.
+                  <strong>Control plane &amp; gRPC dispatch:</strong>
+                  <code>ControlService</code> (14 RPCs), <code>WorkerService</code> (7 RPCs),
+                  and <code>Projects</code>/<code>Runs</code> gRPC routes for machine pairing,
+                  heartbeats, job leases, and log streaming, plus
+                  <code>admin pairing-token</code>, <code>admin worker</code>,
+                  <code>admin mcp-token</code>, and <code>sentinel sweep</code> CLI commands.
+                </li>
+                <li>
+                  <strong>GitHub integration &amp; <code>garimpo-web</code> fleet views:</strong>
+                  Signed <code>POST /webhooks/github</code> webhook ingestion, live GitHub
+                  Check Run publishing, and SvelteKit BFF views for <code>/machines</code>,
+                  <code>/projects</code>, <code>/runs</code>, and <code>/runs/[id]</code>
+                  with live SSE job log streaming and non-root OCI images.
                 </li>
                 <li>
                   <strong>Security policy &amp; repo hardening:</strong>
@@ -378,33 +388,21 @@
 
             <div class="status-panel status-pending">
               <div class="status-header">
-                <span class="status-pill pill-pending">Not wired up yet</span>
-                <h3>Planned or in flight</h3>
+                <span class="status-pill pill-pending">Planned or in flight</span>
+                <h3>Remaining ahead of public release</h3>
               </div>
               <ul class="status-list">
                 <li>
-                  <strong>Worker-to-server dispatch &amp; pairing:</strong>
-                  The gRPC contract currently exposes <code>Ping</code> only. Pull-based
-                  machine pairing, job leases, heartbeats, and remote log streaming to the
-                  server are not yet on <code>main</code>.
+                  <strong>Unattended nightly fuzzing &amp; mutation dispatch:</strong>
+                  Core scheduler primitives and the <code>BATCH_SCHEDULER_TICK</code>
+                  preemption cron are on <code>main</code>, while automated overnight
+                  <code>libFuzzer</code> and <code>cargo-mutants</code> sweeps across paired
+                  machines remain in flight.
                 </li>
                 <li>
-                  <strong>Nightly fuzzing &amp; mutation scheduler:</strong>
-                  Automated scheduling of <code>libFuzzer</code> and
-                  <code>cargo-mutants</code> sweeps across paired machines is designed, not
-                  yet dispatching unattended nightly batches.
-                </li>
-                <li>
-                  <strong>GitHub webhooks &amp; Check Runs:</strong>
-                  Native GitHub App webhook ingestion and live Check Run publishing from
-                  the control plane are still ahead; the worker currently formats Check Run
-                  summaries locally.
-                </li>
-                <li>
-                  <strong>Fleet management UI:</strong>
-                  <code>garimpo-web</code> currently renders the control-plane shell and
-                  live gRPC status; machine, project, and run detail views are not built
-                  yet.
+                  <strong>Public repository &amp; contributor docs:</strong>
+                  The unified <code>garimpo</code> repository and internal runbooks remain
+                  private while operational polish and onboarding guides are completed.
                 </li>
               </ul>
             </div>
@@ -554,8 +552,9 @@ services.garimpo-worker = {
               <h3>Source &amp; internal docs</h3>
               <p>
                 The unified <code>garimpo</code> repository (server, worker, web BFF,
-                ADRs, and security policy) is currently private while core dispatch and
-                scheduling are built out. No private links are exposed here.
+                ADRs, and security policy) is currently private while unattended nightly
+                scheduling and operational polish are completed. No private links are
+                exposed here.
               </p>
             </div>
 
