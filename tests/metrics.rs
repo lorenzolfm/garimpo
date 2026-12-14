@@ -1,0 +1,1044 @@
+use garimpo::outbox::Outside as _;
+use hmac::Mac as _;
+
+const WEBHOOK_SECRET: &str = "metrics-test-webhook-secret";
+const REPO_ID: i64 = 909_106;
+const INSTALLATION_ID: i64 = 777_106;
+const APP_ID: u64 = 123_106;
+const DETAILS_BASE: &str = "https://garimpo.tail174781.ts.net";
+const HEAD_SHA: &str = "1111111111111111111111111111111111111111";
+const BASE_SHA: &str = "2222222222222222222222222222222222222222";
+const DELIVERY_ID: &str = "delivery-metrics-e2e-106";
+
+const TEST_PKCS1_BODY: &str = concat!(
+    "MIIEowIBAAKCAQEAsLlVmiqtgAiSOIzJwUXwnNgXTW7g9ylwlWY9cif/Iws20EJ5",
+    "6uYBxto4b1eq6VjHeb/OHVyk3Aq/LkOqC3zVJ0IvRTIK2xAU4o6OhAoSY1nb0wdd",
+    "kIox2uPp3Zji9WnfuZ6Qr7zsCEKAEvLOE2KMcvp+865SCk/UBC1KjFbgnRDOM5yF",
+    "DAFIIh3Qlg3MwajY5iq+VDFHblDcZXCocbmQFk1Q138tpPYYDN5srXYpzBp+r4TH",
+    "qDyL9iihactCn4I0wgSDWCSZpYMpbXO/6CwqubPwIBoHZneKbqdwgm/z4KvSnjN3",
+    "fXUip0aR2hncJ6Sq2Miz+eY/EkjqQG7InzYNBwIDAQABAoIBABf0x7niVyqn/spT",
+    "q3XbuUZJtL72bOCUaYKXHXVAHsHtXzzUBhrlmxANvOC7DZwcQM4sRhCM4nxBqLDo",
+    "00BDZ9GukyHaKsaPY4VitccIZn25TKdKtFBHq4J0qtszQnDqLT3IVOy9u3FTMnFf",
+    "ILhX/5oGgvcdhlmHgMIgMZ7cmA4yYwz7oa0ogXjtbFYp/edh5kEqcai7pNt8h/M4",
+    "ZmOu0bnwf5ucHxtK5WvkywZzh63bru3M0+XNuJ2tkLb96zvTkqcAqylX3cQu6g3O",
+    "ztClFMcZJoxOD5S4qIpzJ72P4ahwMklS3xKnUQngC2LQksP/ubznaEI+dYTBlyLh",
+    "2sQ7KsECgYEA6wz35Qo9S4nbezstJT+GR7MVWRccF4MPPQElwbSAnP/dJnx7XuCX",
+    "gQ+62ark0ZPnFINkc9MtXxZD1xO+BgFbZBHnFhCPQFPVioAhWOqp64OA/H3ZRsOn",
+    "7yIgPLqzUq2bzvarq9ygtQc4LbDxUcajtzbv3BaqAtIpeRY22YLc7w8CgYEAwHmO",
+    "L/K37Gqlie1Pa6WkTn0thPWyedPu4TbeZF+1gjkRfVeQlM50eCITH2wwzska9Mqe",
+    "1ncSrcGhwN5VGNX5Nve2jLBFRDl0CjdpUl+3V6RzViReJd9RPdiU+IOghyQGXnAr",
+    "sERR1/qfPbIXqqLc0v6Z4EEYvbbBKOGS8dEkAokCgYAh7qRWz0yb/BHQT3Gr/+it",
+    "rx+01c47YrMvdlvyA9HRWGqfpLbWsouMmS27QJ151+UzI+i7g8/3+yneAb6b9VQx",
+    "NRhsKgXUHoYkUWz+/hl7o2dai/xy58n1jrKisb0zgVaN4TRVQit9Fsa4aePcj1WR",
+    "HIAyAJ+Yeqh8D4XpjqfAZwKBgQCR55NxpXznKrDyLYLXB2nWVe37rITu9UlQUFel",
+    "nyfo33nymj5vj1Ga/7mfSFR3bNuSVUazLPBr5yzHF8NKYGna0U0AuV7IqQTd+cNN",
+    "PmGtfmwwEMGN1Aux5kyHVsCJsTViwYVcyW2BW+r6ydZG886R446iALbQmYkzhEvw",
+    "I6o4gQKBgH6mGwLYH0ri8WNrOwlGp1yZKR1Yh49nDcWbgB3vWeqHgpnqm0d2Tme9",
+    "gHMD4cnG+pdSSXpZHVLyuy2tIzPbtzotLfnB739WS+IH/kJvw/3sMSYtsA40q05t",
+    "0XeOVQY63S8dsNCZuRLu5H6f1AquwhM+Ht62I2QyPsaLvSQVFPK4",
+);
+
+fn test_private_key() -> garimpo::github::AppPrivateKey {
+    let pem = format!(
+        "-----BEGIN {}-----\n{}\n-----END {}-----\n",
+        "RSA PRIVATE KEY", TEST_PKCS1_BODY, "RSA PRIVATE KEY"
+    );
+    garimpo::github::AppPrivateKey::from_pem(&pem).unwrap()
+}
+
+fn sign_webhook(secret: &str, body: &[u8]) -> String {
+    let mut mac =
+        <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(body);
+    let digest = mac.finalize().into_bytes();
+    let mut hex = String::with_capacity("sha256=".len() + digest.len() * 2);
+    hex.push_str("sha256=");
+    for byte in digest {
+        use std::fmt::Write as _;
+        write!(&mut hex, "{byte:02x}").unwrap();
+    }
+    hex
+}
+
+fn attrs_map<'a>(
+    attributes: impl Iterator<Item = &'a opentelemetry::KeyValue>,
+) -> std::collections::BTreeMap<String, String> {
+    attributes.map(|kv| (kv.key.as_str().to_owned(), kv.value.as_str().into_owned())).collect()
+}
+
+fn latest_resource_metrics(
+    meters: &opentelemetry_sdk::metrics::SdkMeterProvider,
+    exporter: &opentelemetry_sdk::metrics::InMemoryMetricExporter,
+) -> opentelemetry_sdk::metrics::data::ResourceMetrics {
+    meters.force_flush().unwrap();
+    exporter.get_finished_metrics().unwrap().pop().expect("at least one metric export")
+}
+
+fn u64_gauge_points(
+    exported: &opentelemetry_sdk::metrics::data::ResourceMetrics,
+    name: &str,
+) -> Vec<(std::collections::BTreeMap<String, String>, u64)> {
+    exported
+        .scope_metrics()
+        .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+        .filter(|metric| metric.name() == name)
+        .flat_map(|metric| {
+            let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                opentelemetry_sdk::metrics::data::MetricData::Gauge(gauge),
+            ) = metric.data()
+            else {
+                panic!("{name} must be a u64 gauge");
+            };
+            gauge
+                .data_points()
+                .map(|point| (attrs_map(point.attributes()), point.value()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn u64_counter_points(
+    exported: &opentelemetry_sdk::metrics::data::ResourceMetrics,
+    name: &str,
+) -> Vec<(std::collections::BTreeMap<String, String>, u64)> {
+    exported
+        .scope_metrics()
+        .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+        .filter(|metric| metric.name() == name)
+        .flat_map(|metric| {
+            let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+            ) = metric.data()
+            else {
+                panic!("{name} must be a u64 counter");
+            };
+            sum.data_points()
+                .map(|point| (attrs_map(point.attributes()), point.value()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+type Attrs = std::collections::BTreeMap<String, String>;
+
+struct HistogramPoint {
+    attrs: Attrs,
+    count: u64,
+    sum: f64,
+    bounds: Vec<f64>,
+}
+
+fn f64_histogram_points(
+    exported: &opentelemetry_sdk::metrics::data::ResourceMetrics,
+    name: &str,
+) -> Vec<HistogramPoint> {
+    exported
+        .scope_metrics()
+        .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+        .filter(|metric| metric.name() == name)
+        .flat_map(|metric| {
+            let opentelemetry_sdk::metrics::data::AggregatedMetrics::F64(
+                opentelemetry_sdk::metrics::data::MetricData::Histogram(histogram),
+            ) = metric.data()
+            else {
+                panic!("{name} must be an f64 histogram");
+            };
+            histogram
+                .data_points()
+                .map(|point| HistogramPoint {
+                    attrs: attrs_map(point.attributes()),
+                    count: point.count(),
+                    sum: point.sum(),
+                    bounds: point.bounds().collect(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn bt(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+    pairs.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect()
+}
+
+async fn start_failing_github_api() -> (String, tokio::task::JoinHandle<()>) {
+    let router = axum::Router::new().fallback(|| async {
+        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "simulated github outage")
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{address}"), handle)
+}
+
+#[tokio::test]
+async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
+    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+    let meters =
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+    opentelemetry::global::set_meter_provider(meters.clone());
+
+    let test_database = database::testing::test_database().await;
+    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+    let pool =
+        database::testing::pool(test_database.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+            .unwrap();
+    let pool_options = database_runtime::PoolOptions::new(
+        "metrics-test",
+        std::num::NonZeroU16::new(4).unwrap(),
+        wait,
+    );
+    let (runtime_db, closer) =
+        database_runtime::Database::build(test_database.database_url(), pool_options);
+    let cipher = std::sync::Arc::new(seal::testing::cipher());
+
+    let slug = database::types::ci::CiSlug::parse("garimpo").unwrap();
+    let owner = database::types::ci::GithubLogin::parse("lorenzolfm").unwrap();
+    let repo = database::types::ci::GithubRepoName::parse("garimpo").unwrap();
+    let database::queries::ci_projects::UpsertProjectOutcome::Upserted(project) =
+        features::ci_projects::upsert_project(
+            &pool,
+            &database::queries::ci_projects::UpsertProjectInput {
+                slug: slug.clone(),
+                github_owner: owner,
+                github_repo: repo,
+                github_repo_id: database::types::PositiveBigint::try_from(REPO_ID).unwrap(),
+                installation_id: database::types::PositiveBigint::try_from(INSTALLATION_ID)
+                    .unwrap(),
+                visibility: database::types::ci::ProjectVisibility::Public,
+                trust_policy: database::types::ci::TrustPolicy::TrustedAuthorsOnly {
+                    authors: database::types::ci::TrustedAuthors::parse(vec![
+                        "lorenzolfm".to_owned(),
+                    ])
+                    .unwrap(),
+                    allow_forks: false,
+                },
+                default_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+                config_override_toml: None,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("project upsert must succeed");
+    };
+
+    let issued = features::ci_workers::create_pairing_token(
+        &pool,
+        &database::types::ci::Labels::empty(),
+        None,
+        database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_secs(
+            600,
+        ))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let worker_name = database::types::ci::WorkerName::parse("homelab-2").unwrap();
+    let features::ci_workers::PairOutcome::Paired { worker, .. } =
+        features::ci_workers::pair_worker(
+            &pool,
+            issued.token.as_str(),
+            worker_name.clone(),
+            database::types::ci::WorkerTarget::X86_64Linux,
+            database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(8).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(16_384).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(50_000).unwrap(),
+            },
+            database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Available { eval_jobs: true },
+                false,
+                false,
+                true,
+            ),
+            database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+            database::types::ci::MaxConcurrency::try_new(2).unwrap(),
+            true,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("worker pairing must succeed");
+    };
+
+    let secret: features::github::WebhookSecret = WEBHOOK_SECRET.parse().unwrap();
+    let trusted = features::github::TrustedSenders::default_owner();
+    let pr_payload = serde_json::json!({
+        "action": "opened",
+        "number": 42,
+        "sender": { "login": "lorenzolfm" },
+        "repository": {
+            "id": REPO_ID,
+            "html_url": "https://github.com/lorenzolfm/garimpo",
+            "clone_url": "https://github.com/lorenzolfm/garimpo.git"
+        },
+        "pull_request": {
+            "number": 42,
+            "draft": false,
+            "user": { "login": "lorenzolfm" },
+            "head": {
+                "sha": HEAD_SHA,
+                "repo": {
+                    "id": REPO_ID,
+                    "fork": false,
+                    "owner": { "login": "lorenzolfm" }
+                }
+            },
+            "base": {
+                "ref": "main",
+                "sha": BASE_SHA,
+                "repo": {
+                    "id": REPO_ID,
+                    "owner": { "login": "lorenzolfm" }
+                }
+            }
+        }
+    });
+    let pr_bytes = serde_json::to_vec(&pr_payload).unwrap();
+    let pr_sig = sign_webhook(WEBHOOK_SECRET, &pr_bytes);
+
+    let accepted = features::github::ingest_github_webhook(
+        &pool,
+        &secret,
+        &trusted,
+        Some(DELIVERY_ID),
+        Some("pull_request"),
+        Some(&pr_sig),
+        &pr_bytes,
+    )
+    .await
+    .unwrap();
+    let features::github::IngestWebhookOutcome::Accepted(accepted) = accepted else {
+        panic!("expected accepted webhook, got {accepted:?}");
+    };
+    let duplicate = features::github::ingest_github_webhook(
+        &pool,
+        &secret,
+        &trusted,
+        Some(DELIVERY_ID),
+        Some("pull_request"),
+        Some(&pr_sig),
+        &pr_bytes,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(duplicate, features::github::IngestWebhookOutcome::Duplicate { .. }));
+    let bad_sig = features::github::ingest_github_webhook(
+        &pool,
+        &secret,
+        &trusted,
+        Some("delivery-bad-sig"),
+        Some("pull_request"),
+        Some("sha256=deadbeef"),
+        &pr_bytes,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(bad_sig, features::github::IngestWebhookOutcome::InvalidSignature(_)));
+
+    let mut gauges = features::metrics::DomainGauges::new();
+    features::metrics::sample_domain_gauges(&pool, &mut gauges).await.unwrap();
+    let while_queued = latest_resource_metrics(&meters, &exporter);
+    let queued_jobs = u64_gauge_points(&while_queued, features::metrics::JOBS);
+    assert_eq!(
+        queued_jobs,
+        vec![(
+            bt(&[
+                (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+                (features::metrics::ATTR_CHECK_NAME, features::github::DEFAULT_JOB_NAME),
+                (features::metrics::ATTR_JOB_STATE, "queued"),
+            ]),
+            1,
+        )]
+    );
+
+    let (api_url, api_server) = start_failing_github_api().await;
+    let github_client = std::sync::Arc::new(
+        garimpo::github::Client::new(
+            database::types::PositiveBigint::try_from(i64::try_from(APP_ID).unwrap()).unwrap(),
+            test_private_key(),
+            api_url.parse().unwrap(),
+            DETAILS_BASE.parse().unwrap(),
+            None,
+        )
+        .unwrap(),
+    );
+    let outbox_ctx =
+        garimpo::outbox::Context { database: runtime_db.clone(), github: Some(github_client) };
+    let msg_id = database::queries::outbox::MessageId::try_from(1).unwrap();
+    let check_run_err = Box::pin(database::within(
+        database::Budget::of(2),
+        features::github::ReportCheckRun::handle(
+            outbox_ctx,
+            msg_id,
+            features::github::ReportCheckRun::queued(accepted.job_id),
+        ),
+    ))
+    .await;
+    assert!(check_run_err.is_err(), "failing mock GitHub API must fail ReportCheckRun");
+    api_server.abort();
+
+    let lease_ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60)).unwrap();
+    let features::ci_runs::LeaseAssignmentOutcome::Assigned { leased, .. } =
+        features::ci_runs::lease_job(&pool, std::sync::Arc::clone(&cipher), worker.id, lease_ttl)
+            .await
+            .unwrap()
+    else {
+        panic!("expected worker to lease the queued job");
+    };
+    let renewed = features::ci_runs::renew_lease(
+        &pool,
+        worker.id,
+        leased.job.id,
+        leased.lease_id,
+        lease_ttl,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(renewed, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+
+    let completed = features::ci_runs::complete_job(
+        &pool,
+        worker.id,
+        leased.job.id,
+        leased.lease_id,
+        &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(completed, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+
+    let second_run = features::ci_runs::trigger_run(
+        &pool,
+        &database::queries::ci_runs::CreateRunInput {
+            project_id: project.id,
+            trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+            head_sha: database::types::ci::GitCommit::parse(HEAD_SHA).unwrap(),
+            actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+            jobs: vec![database::queries::ci_runs::NewJobSpec {
+                name: database::types::ci::JobName::parse("clippy").unwrap(),
+                kind: database::types::ci::JobKind::Step,
+                depends_on: database::types::ci::JobDependencies::parse(
+                    Vec::new(),
+                    &database::types::ci::JobName::parse("clippy").unwrap(),
+                )
+                .unwrap(),
+                required_arch: database::types::ci::WorkerArch::X86_64,
+                required_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()])
+                    .unwrap(),
+                spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
+                max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    let database::queries::ci_runs::CreateRunOutcome::Created(second_run) = second_run else {
+        panic!("second run must be created");
+    };
+    let cancel_outcome = features::ci_runs::cancel_run(
+        &pool,
+        second_run.run.id,
+        database::types::ci::RunCancelReason::UserRequested,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(cancel_outcome, database::queries::ci_runs::CancelRunOutcome::Cancelled(_)));
+
+    features::metrics::sample_domain_gauges(&pool, &mut gauges).await.unwrap();
+    let snapshot = latest_resource_metrics(&meters, &exporter);
+
+    let jobs_gauge: std::collections::BTreeMap<_, _> =
+        u64_gauge_points(&snapshot, features::metrics::JOBS).into_iter().collect();
+    assert_eq!(
+        jobs_gauge.get(&bt(&[
+            (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+            (features::metrics::ATTR_CHECK_NAME, features::github::DEFAULT_JOB_NAME),
+            (features::metrics::ATTR_JOB_STATE, "queued"),
+        ])),
+        Some(&0)
+    );
+    assert_eq!(
+        jobs_gauge.get(&bt(&[
+            (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+            (features::metrics::ATTR_CHECK_NAME, features::github::DEFAULT_JOB_NAME),
+            (features::metrics::ATTR_JOB_STATE, "succeeded"),
+        ])),
+        Some(&1)
+    );
+    assert_eq!(
+        jobs_gauge.get(&bt(&[
+            (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+            (features::metrics::ATTR_CHECK_NAME, "clippy"),
+            (features::metrics::ATTR_JOB_STATE, "cancelled"),
+        ])),
+        Some(&1)
+    );
+
+    let workers_gauge: std::collections::BTreeMap<_, _> =
+        u64_gauge_points(&snapshot, features::metrics::WORKERS).into_iter().collect();
+    assert_eq!(
+        workers_gauge,
+        std::collections::BTreeMap::from([
+            (bt(&[(features::metrics::ATTR_WORKER_STATUS, "online")]), 1),
+            (bt(&[(features::metrics::ATTR_WORKER_STATUS, "offline")]), 0),
+            (bt(&[(features::metrics::ATTR_WORKER_STATUS, "draining")]), 0),
+            (bt(&[(features::metrics::ATTR_WORKER_STATUS, "revoked")]), 0),
+        ])
+    );
+
+    let completed_counts: std::collections::BTreeMap<_, _> =
+        u64_counter_points(&snapshot, features::metrics::JOBS_COMPLETED).into_iter().collect();
+    assert_eq!(
+        completed_counts.get(&bt(&[
+            (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+            (features::metrics::ATTR_CHECK_NAME, features::github::DEFAULT_JOB_NAME),
+            (features::metrics::ATTR_JOB_STATE, "succeeded"),
+            (features::metrics::ATTR_WORKER_NAME, "homelab-2"),
+        ])),
+        Some(&1)
+    );
+    assert_eq!(
+        completed_counts.get(&bt(&[
+            (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+            (features::metrics::ATTR_CHECK_NAME, "clippy"),
+            (features::metrics::ATTR_JOB_STATE, "cancelled"),
+        ])),
+        Some(&1)
+    );
+
+    let queue_wait = f64_histogram_points(&snapshot, features::metrics::JOB_QUEUE_WAIT);
+    assert_eq!(queue_wait.len(), 1);
+    assert_eq!(
+        queue_wait[0].attrs,
+        bt(&[
+            (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+            (features::metrics::ATTR_CHECK_NAME, features::github::DEFAULT_JOB_NAME),
+            (features::metrics::ATTR_WORKER_NAME, "homelab-2"),
+        ])
+    );
+    assert_eq!(queue_wait[0].count, 1);
+    assert!(queue_wait[0].sum >= 0.0);
+    assert_eq!(queue_wait[0].bounds, features::metrics::QUEUE_WAIT_BUCKETS);
+
+    let run_duration = f64_histogram_points(&snapshot, features::metrics::JOB_RUN_DURATION);
+    assert_eq!(run_duration.len(), 1);
+    assert_eq!(
+        run_duration[0].attrs,
+        bt(&[
+            (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+            (features::metrics::ATTR_CHECK_NAME, features::github::DEFAULT_JOB_NAME),
+            (features::metrics::ATTR_JOB_STATE, "succeeded"),
+            (features::metrics::ATTR_WORKER_NAME, "homelab-2"),
+        ])
+    );
+    assert_eq!(run_duration[0].count, 1);
+    assert!(run_duration[0].sum >= 0.0);
+    assert_eq!(run_duration[0].bounds, features::metrics::JOB_RUN_DURATION_BUCKETS);
+
+    let webhook_counts: std::collections::BTreeMap<_, _> =
+        u64_counter_points(&snapshot, features::metrics::GITHUB_WEBHOOKS).into_iter().collect();
+    assert_eq!(
+        webhook_counts.get(&bt(&[
+            (features::metrics::ATTR_WEBHOOK_RESULT, "accepted"),
+            (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+        ])),
+        Some(&1)
+    );
+    assert_eq!(
+        webhook_counts.get(&bt(&[(features::metrics::ATTR_WEBHOOK_RESULT, "duplicate")])),
+        Some(&1)
+    );
+    assert_eq!(
+        webhook_counts.get(&bt(&[(features::metrics::ATTR_WEBHOOK_RESULT, "invalid_signature")])),
+        Some(&1)
+    );
+
+    let check_run_failures: std::collections::BTreeMap<_, _> =
+        u64_counter_points(&snapshot, features::metrics::GITHUB_CHECK_RUN_FAILURES)
+            .into_iter()
+            .collect();
+    assert_eq!(
+        check_run_failures,
+        std::collections::BTreeMap::from([(
+            bt(&[
+                (features::metrics::ATTR_CHECK_RUN_STAGE, "queued"),
+                (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+                (features::metrics::ATTR_CHECK_NAME, features::github::DEFAULT_JOB_NAME),
+            ]),
+            1,
+        )])
+    );
+
+    let allowed_keys = std::collections::BTreeSet::from([
+        features::metrics::ATTR_PROJECT_SLUG,
+        features::metrics::ATTR_CHECK_NAME,
+        features::metrics::ATTR_WORKER_NAME,
+        features::metrics::ATTR_JOB_STATE,
+        features::metrics::ATTR_WORKER_STATUS,
+        features::metrics::ATTR_WEBHOOK_RESULT,
+        features::metrics::ATTR_CHECK_RUN_STAGE,
+    ]);
+    let domain_names = std::collections::BTreeSet::from([
+        features::metrics::JOBS,
+        features::metrics::WORKERS,
+        features::metrics::JOBS_COMPLETED,
+        features::metrics::JOB_QUEUE_WAIT,
+        features::metrics::JOB_RUN_DURATION,
+        features::metrics::GITHUB_WEBHOOKS,
+        features::metrics::GITHUB_CHECK_RUN_FAILURES,
+    ]);
+    let mut seen_names = std::collections::BTreeSet::new();
+    for metric in snapshot
+        .scope_metrics()
+        .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+        .filter(|metric| domain_names.contains(metric.name()))
+    {
+        seen_names.insert(metric.name().to_owned());
+        let check_attrs = |attributes: std::collections::BTreeMap<String, String>| {
+            for (key, value) in attributes {
+                assert!(
+                    allowed_keys.contains(key.as_str()),
+                    "{}: unexpected attribute key {key}={value}",
+                    metric.name()
+                );
+                for forbidden in [HEAD_SHA, BASE_SHA, DELIVERY_ID, "42"] {
+                    assert!(
+                        !value.contains(forbidden),
+                        "{}: high-cardinality value {value} leaked in {key}",
+                        metric.name()
+                    );
+                }
+            }
+        };
+        match metric.data() {
+            opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                opentelemetry_sdk::metrics::data::MetricData::Gauge(gauge),
+            ) => {
+                for point in gauge.data_points() {
+                    check_attrs(attrs_map(point.attributes()));
+                }
+            },
+            opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+            ) => {
+                for point in sum.data_points() {
+                    check_attrs(attrs_map(point.attributes()));
+                }
+            },
+            opentelemetry_sdk::metrics::data::AggregatedMetrics::F64(
+                opentelemetry_sdk::metrics::data::MetricData::Histogram(histogram),
+            ) => {
+                for point in histogram.data_points() {
+                    check_attrs(attrs_map(point.attributes()));
+                }
+            },
+            other => panic!("{}: unexpected metric data {other:?}", metric.name()),
+        }
+    }
+    let expected_names: std::collections::BTreeSet<String> =
+        domain_names.into_iter().map(str::to_owned).collect();
+    assert_eq!(seen_names, expected_names);
+
+    closer.close();
+}
+
+#[tokio::test]
+async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_states() {
+    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+    let meters =
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+    opentelemetry::global::set_meter_provider(meters.clone());
+
+    let test_database = database::testing::test_database().await;
+    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+    let pool =
+        database::testing::pool(test_database.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+            .unwrap();
+    let cipher = std::sync::Arc::new(seal::testing::cipher());
+
+    let database::queries::ci_projects::UpsertProjectOutcome::Upserted(project) =
+        features::ci_projects::upsert_project(
+            &pool,
+            &database::queries::ci_projects::UpsertProjectInput {
+                slug: database::types::ci::CiSlug::parse("elo").unwrap(),
+                github_owner: database::types::ci::GithubLogin::parse("lorenzolfm").unwrap(),
+                github_repo: database::types::ci::GithubRepoName::parse("elo").unwrap(),
+                github_repo_id: database::types::PositiveBigint::try_from(REPO_ID + 1).unwrap(),
+                installation_id: database::types::PositiveBigint::try_from(INSTALLATION_ID)
+                    .unwrap(),
+                visibility: database::types::ci::ProjectVisibility::Public,
+                trust_policy: database::types::ci::TrustPolicy::TrustedAuthorsOnly {
+                    authors: database::types::ci::TrustedAuthors::parse(vec![
+                        "lorenzolfm".to_owned(),
+                    ])
+                    .unwrap(),
+                    allow_forks: false,
+                },
+                default_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+                config_override_toml: None,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("project upsert must succeed");
+    };
+
+    let issued = features::ci_workers::create_pairing_token(
+        &pool,
+        &database::types::ci::Labels::empty(),
+        None,
+        database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_secs(
+            600,
+        ))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let features::ci_workers::PairOutcome::Paired { worker, .. } =
+        features::ci_workers::pair_worker(
+            &pool,
+            issued.token.as_str(),
+            database::types::ci::WorkerName::parse("worker-alpha").unwrap(),
+            database::types::ci::WorkerTarget::X86_64Linux,
+            database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(4).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(8_192).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(20_000).unwrap(),
+            },
+            database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Available { eval_jobs: false },
+                false,
+                false,
+                false,
+            ),
+            database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+            database::types::ci::MaxConcurrency::try_new(4).unwrap(),
+            true,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("worker pairing must succeed");
+    };
+
+    let make_job = |name: &str| {
+        let parsed = database::types::ci::JobName::parse(name).unwrap();
+        let depends_on = database::types::ci::JobDependencies::parse(Vec::new(), &parsed).unwrap();
+        database::queries::ci_runs::NewJobSpec {
+            name: parsed,
+            kind: database::types::ci::JobKind::Step,
+            depends_on,
+            required_arch: database::types::ci::WorkerArch::X86_64,
+            required_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+            spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
+            max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
+        }
+    };
+    let created = features::ci_runs::trigger_run(
+        &pool,
+        &database::queries::ci_runs::CreateRunInput {
+            project_id: project.id,
+            trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+            head_sha: database::types::ci::GitCommit::parse(HEAD_SHA).unwrap(),
+            actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+            jobs: vec![make_job("unit"), make_job("slow-check"), make_job("lost-check")],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(created, database::queries::ci_runs::CreateRunOutcome::Created(_)));
+
+    let lease_ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60)).unwrap();
+    let mut leased_jobs = Vec::new();
+    for _ in 0..3 {
+        let features::ci_runs::LeaseAssignmentOutcome::Assigned { leased, .. } =
+            features::ci_runs::lease_job(
+                &pool,
+                std::sync::Arc::clone(&cipher),
+                worker.id,
+                lease_ttl,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected job lease");
+        };
+        let renewed = features::ci_runs::renew_lease(
+            &pool,
+            worker.id,
+            leased.job.id,
+            leased.lease_id,
+            lease_ttl,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(renewed, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+        leased_jobs.push(leased);
+    }
+
+    let failed = features::ci_runs::complete_job(
+        &pool,
+        worker.id,
+        leased_jobs[0].job.id,
+        leased_jobs[0].lease_id,
+        &database::queries::ci_runs::JobCompletion::Failed {
+            exit_code: std::num::NonZeroI32::new(1),
+            summary_markdown: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(failed, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+
+    let timed_out = features::ci_runs::complete_job(
+        &pool,
+        worker.id,
+        leased_jobs[1].job.id,
+        leased_jobs[1].lease_id,
+        &database::queries::ci_runs::JobCompletion::TimedOut { summary_markdown: None },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(timed_out, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+
+    let revoked = features::ci_workers::revoke_worker(&pool, worker.id).await.unwrap();
+    assert!(matches!(revoked, database::queries::ci_workers::RevokeWorkerOutcome::Revoked(_)));
+
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .batch_execute(&format!(
+            "INSERT INTO runs (
+               public_id, project_id, trigger_event, ref_name, head_sha, actor, state, version,
+               created_at, started_at, updated_at
+             ) VALUES (
+               '01950000-0000-7000-8000-000000000106', {}, 'schedule', 'refs/heads/main',
+               '{HEAD_SHA}', 'lorenzolfm', 'running', 1,
+               now() - interval '2 minutes', now() - interval '2 minutes', now()
+             );
+             INSERT INTO jobs (
+               public_id, run_id, name, kind, depends_on, required_arch, required_labels,
+               spec_json, state, attempt, max_attempts, worker_id, lease_id, lease_expires_at,
+               summary_json, created_at, started_at, stopping_at, updated_at
+             ) VALUES (
+               '01950000-0000-7000-8000-000000000107',
+               (SELECT id FROM runs WHERE public_id = '01950000-0000-7000-8000-000000000106'),
+               'fuzz-nightly', 'fuzz', '{{}}', 'x86_64', '{{}}', '{{}}',
+               'stopping', 1, 1, {}, 1, now() - interval '60 seconds', '{{}}',
+               now() - interval '2 minutes', now() - interval '90 seconds',
+               now() - interval '60 seconds', now()
+             );",
+            *project.id, *worker.id
+        ))
+        .await
+        .unwrap();
+
+    let tick = features::batch::tick_batch_scheduler(&pool).await.unwrap();
+    assert_eq!(tick.preempted, 1);
+
+    let mut gauges = features::metrics::DomainGauges::new();
+    features::metrics::sample_domain_gauges(&pool, &mut gauges).await.unwrap();
+    let snapshot = latest_resource_metrics(&meters, &exporter);
+
+    let completed_counts: std::collections::BTreeMap<_, _> =
+        u64_counter_points(&snapshot, features::metrics::JOBS_COMPLETED).into_iter().collect();
+    for (check_name, state) in [
+        (leased_jobs[0].job.name.as_str(), "failed"),
+        (leased_jobs[1].job.name.as_str(), "timed_out"),
+        (leased_jobs[2].job.name.as_str(), "worker_lost"),
+        ("fuzz-nightly", "preempted"),
+    ] {
+        assert_eq!(
+            completed_counts.get(&bt(&[
+                (features::metrics::ATTR_PROJECT_SLUG, "elo"),
+                (features::metrics::ATTR_CHECK_NAME, check_name),
+                (features::metrics::ATTR_JOB_STATE, state),
+                (features::metrics::ATTR_WORKER_NAME, "worker-alpha"),
+            ])),
+            Some(&1),
+            "missing completed count for {check_name} in {state}: {completed_counts:?}"
+        );
+    }
+
+    let durations: std::collections::BTreeMap<_, _> =
+        f64_histogram_points(&snapshot, features::metrics::JOB_RUN_DURATION)
+            .into_iter()
+            .map(|point| (point.attrs, point.count))
+            .collect();
+    assert_eq!(durations.len(), 4, "{durations:?}");
+    for count in durations.values() {
+        assert_eq!(*count, 1);
+    }
+
+    let workers_gauge: std::collections::BTreeMap<_, _> =
+        u64_gauge_points(&snapshot, features::metrics::WORKERS).into_iter().collect();
+    assert_eq!(
+        workers_gauge,
+        std::collections::BTreeMap::from([
+            (bt(&[(features::metrics::ATTR_WORKER_STATUS, "online")]), 0),
+            (bt(&[(features::metrics::ATTR_WORKER_STATUS, "offline")]), 0),
+            (bt(&[(features::metrics::ATTR_WORKER_STATUS, "draining")]), 0),
+            (bt(&[(features::metrics::ATTR_WORKER_STATUS, "revoked")]), 1),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn dag_child_queue_wait_excludes_upstream_runtime() {
+    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+    let meters =
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+    opentelemetry::global::set_meter_provider(meters.clone());
+
+    let test_database = database::testing::test_database().await;
+    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+    let pool =
+        database::testing::pool(test_database.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+            .unwrap();
+    let cipher = std::sync::Arc::new(seal::testing::cipher());
+
+    let database::queries::ci_projects::UpsertProjectOutcome::Upserted(project) =
+        features::ci_projects::upsert_project(
+            &pool,
+            &database::queries::ci_projects::UpsertProjectInput {
+                slug: database::types::ci::CiSlug::parse("dag-proj").unwrap(),
+                github_owner: database::types::ci::GithubLogin::parse("lorenzolfm").unwrap(),
+                github_repo: database::types::ci::GithubRepoName::parse("dag-proj").unwrap(),
+                github_repo_id: database::types::PositiveBigint::try_from(REPO_ID + 2).unwrap(),
+                installation_id: database::types::PositiveBigint::try_from(INSTALLATION_ID)
+                    .unwrap(),
+                visibility: database::types::ci::ProjectVisibility::Public,
+                trust_policy: database::types::ci::TrustPolicy::TrustedAuthorsOnly {
+                    authors: database::types::ci::TrustedAuthors::parse(vec![
+                        "lorenzolfm".to_owned(),
+                    ])
+                    .unwrap(),
+                    allow_forks: false,
+                },
+                default_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+                config_override_toml: None,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("project upsert must succeed");
+    };
+
+    let issued = features::ci_workers::create_pairing_token(
+        &pool,
+        &database::types::ci::Labels::empty(),
+        None,
+        database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_secs(
+            600,
+        ))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let features::ci_workers::PairOutcome::Paired { worker, .. } =
+        features::ci_workers::pair_worker(
+            &pool,
+            issued.token.as_str(),
+            database::types::ci::WorkerName::parse("dag-worker").unwrap(),
+            database::types::ci::WorkerTarget::X86_64Linux,
+            database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(4).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(8_192).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(20_000).unwrap(),
+            },
+            database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Available { eval_jobs: false },
+                false,
+                false,
+                false,
+            ),
+            database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+            database::types::ci::MaxConcurrency::try_new(2).unwrap(),
+            true,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("worker pairing must succeed");
+    };
+
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .batch_execute(&format!(
+            "INSERT INTO runs (
+               public_id, project_id, trigger_event, ref_name, head_sha, actor, state, version,
+               created_at, started_at, updated_at
+             ) VALUES (
+               '01950000-0000-7000-8000-000000000301', {}, 'manual', 'refs/heads/main',
+               '{HEAD_SHA}', 'lorenzolfm', 'running', 1,
+               now() - interval '10 minutes', now() - interval '10 minutes', now()
+             );
+             INSERT INTO jobs (
+               public_id, run_id, name, kind, depends_on, required_arch, required_labels,
+               spec_json, state, attempt, max_attempts, worker_id, lease_id, exit_code,
+               summary_json, created_at, started_at, finished_at, updated_at
+             ) VALUES (
+               '01950000-0000-7000-8000-000000000302',
+               (SELECT id FROM runs WHERE public_id = '01950000-0000-7000-8000-000000000301'),
+               'build', 'step', '{{}}', 'x86_64', '{{nix}}', '{{}}',
+               'succeeded', 1, 1, {}, 1, 0, '{{}}',
+               now() - interval '10 minutes', now() - interval '10 minutes',
+               now() - interval '2 seconds', now() - interval '2 seconds'
+             );
+             INSERT INTO jobs (
+               public_id, run_id, name, kind, depends_on, required_arch, required_labels,
+               spec_json, state, attempt, max_attempts, lease_id, summary_json,
+               created_at, updated_at
+             ) VALUES (
+               '01950000-0000-7000-8000-000000000303',
+               (SELECT id FROM runs WHERE public_id = '01950000-0000-7000-8000-000000000301'),
+               'deploy', 'step', '{{build}}', 'x86_64', '{{nix}}', '{{}}',
+               'queued', 0, 1, 0, '{{}}',
+               now() - interval '10 minutes', now() - interval '10 minutes'
+             );",
+            *project.id, *worker.id
+        ))
+        .await
+        .unwrap();
+
+    let lease_ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60)).unwrap();
+    let features::ci_runs::LeaseAssignmentOutcome::Assigned { leased, .. } =
+        features::ci_runs::lease_job(&pool, std::sync::Arc::clone(&cipher), worker.id, lease_ttl)
+            .await
+            .unwrap()
+    else {
+        panic!("expected worker to lease the ready DAG child job");
+    };
+    assert_eq!(leased.job.name.as_str(), "deploy");
+
+    let snapshot = latest_resource_metrics(&meters, &exporter);
+    let queue_wait = f64_histogram_points(&snapshot, features::metrics::JOB_QUEUE_WAIT);
+    assert_eq!(queue_wait.len(), 1);
+    assert_eq!(queue_wait[0].count, 1);
+    assert!(
+        queue_wait[0].sum < 60.0,
+        "DAG child queue wait must exclude upstream 10-minute build runtime, got {}s",
+        queue_wait[0].sum
+    );
+}

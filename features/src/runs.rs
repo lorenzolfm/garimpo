@@ -171,21 +171,61 @@ pub async fn cancel_run(
     public_id: database::types::Uuidv7,
     reason: database::types::RunCancelReason,
 ) -> Result<CancelRunOutcome, database::Error> {
-    pool.write(async move |connection| {
-        match database::queries::runs::cancel_run(connection, public_id, reason).await? {
-            database::queries::runs::CancelRunResult::Cancelled { run, jobs } => {
-                let project_public_id =
-                    database::queries::projects::get_public_id_by_id(connection, run.project_id)
-                        .await?;
-                Ok(CancelRunOutcome::Cancelled { project_public_id, run, jobs })
-            },
-            database::queries::runs::CancelRunResult::AlreadyTerminal(run) => {
-                Ok(CancelRunOutcome::AlreadyTerminal(run))
-            },
-            database::queries::runs::CancelRunResult::NotFound => Ok(CancelRunOutcome::NotFound),
-        }
-    })
-    .await
+    let (outcome, events) = pool
+        .write(async move |connection| {
+            match database::queries::runs::cancel_run(connection, public_id, reason).await? {
+                database::queries::runs::CancelRunResult::Cancelled {
+                    run,
+                    jobs,
+                    newly_cancelled,
+                } => {
+                    let project_public_id = database::queries::projects::get_public_id_by_id(
+                        connection,
+                        run.project_id,
+                    )
+                    .await?;
+                    let lookups: Vec<crate::metrics::TerminalJobLookup> = newly_cancelled
+                        .iter()
+                        .map(|job| {
+                            let Some(finished_at) = job.finished_at else {
+                                unreachable!("cancelled job has finished_at");
+                            };
+                            let worker = job.worker_id.map(|worker_id| {
+                                database::queries::ci_runs::TerminatedJobWorker {
+                                    worker_id,
+                                    started_at: job.started_at,
+                                }
+                            });
+                            if job.started_at.is_some() {
+                                assert!(worker.is_some(), "started job must have a worker_id");
+                            }
+                            crate::metrics::TerminalJobLookup {
+                                check_name: job.name.clone(),
+                                state: database::types::TerminalJobState::Cancelled,
+                                worker,
+                                finished_at,
+                            }
+                        })
+                        .collect();
+                    let events = crate::metrics::resolve_project_terminal_events(
+                        connection,
+                        run.project_id,
+                        &lookups,
+                    )
+                    .await?;
+                    Ok((CancelRunOutcome::Cancelled { project_public_id, run, jobs }, events))
+                },
+                database::queries::runs::CancelRunResult::AlreadyTerminal(run) => {
+                    Ok((CancelRunOutcome::AlreadyTerminal(run), Vec::new()))
+                },
+                database::queries::runs::CancelRunResult::NotFound => {
+                    Ok((CancelRunOutcome::NotFound, Vec::new()))
+                },
+            }
+        })
+        .await?;
+    crate::metrics::record_terminal_events(&events);
+    Ok(outcome)
 }
 
 pub async fn list_runs(

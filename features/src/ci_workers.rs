@@ -201,12 +201,16 @@ pub async fn revoke_worker(
     pool: &database::Pool,
     worker_id: database::types::WorkerId,
 ) -> Result<database::queries::ci_workers::RevokeWorkerOutcome, database::Error> {
-    pool.write(async move |connection| {
-        let outcome =
-            database::queries::ci_workers::revoke_worker_detailed(connection, worker_id).await?;
-        finish_revoke(connection, outcome).await
-    })
-    .await
+    let (outcome, events) = pool
+        .write(async move |connection| {
+            let outcome =
+                database::queries::ci_workers::revoke_worker_detailed(connection, worker_id)
+                    .await?;
+            finish_revoke(connection, outcome).await
+        })
+        .await?;
+    crate::metrics::record_terminal_events(&events);
+    Ok(outcome)
 }
 
 pub async fn revoke_worker_by_name(
@@ -214,19 +218,25 @@ pub async fn revoke_worker_by_name(
     name: &database::types::ci::WorkerName,
 ) -> Result<database::queries::ci_workers::RevokeWorkerOutcome, database::Error> {
     let name = name.clone();
-    pool.write(async move |connection| {
-        let outcome =
-            database::queries::ci_workers::revoke_worker_by_name_detailed(connection, &name)
-                .await?;
-        finish_revoke(connection, outcome).await
-    })
-    .await
+    let (outcome, events) = pool
+        .write(async move |connection| {
+            let outcome =
+                database::queries::ci_workers::revoke_worker_by_name_detailed(connection, &name)
+                    .await?;
+            finish_revoke(connection, outcome).await
+        })
+        .await?;
+    crate::metrics::record_terminal_events(&events);
+    Ok(outcome)
 }
 
 async fn finish_revoke(
     connection: &mut database::WriteConnection<'_>,
     outcome: database::queries::ci_workers::RevokeWorkerDetailedOutcome,
-) -> Result<database::queries::ci_workers::RevokeWorkerOutcome, database::Error> {
+) -> Result<
+    (database::queries::ci_workers::RevokeWorkerOutcome, Vec<crate::metrics::TerminalJobEvent>),
+    database::Error,
+> {
     match outcome {
         database::queries::ci_workers::RevokeWorkerDetailedOutcome::Revoked {
             worker,
@@ -244,13 +254,15 @@ async fn finish_revoke(
                     .await?;
                 }
             }
-            Ok(database::queries::ci_workers::RevokeWorkerOutcome::Revoked(worker))
+            let events =
+                crate::metrics::resolve_terminated_events(connection, &terminated_jobs).await?;
+            Ok((database::queries::ci_workers::RevokeWorkerOutcome::Revoked(worker), events))
         },
         database::queries::ci_workers::RevokeWorkerDetailedOutcome::AlreadyRevoked => {
-            Ok(database::queries::ci_workers::RevokeWorkerOutcome::AlreadyRevoked)
+            Ok((database::queries::ci_workers::RevokeWorkerOutcome::AlreadyRevoked, Vec::new()))
         },
         database::queries::ci_workers::RevokeWorkerDetailedOutcome::NotFound => {
-            Ok(database::queries::ci_workers::RevokeWorkerOutcome::NotFound)
+            Ok((database::queries::ci_workers::RevokeWorkerOutcome::NotFound, Vec::new()))
         },
     }
 }

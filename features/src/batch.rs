@@ -15,10 +15,34 @@ pub async fn tick_batch_scheduler(
     let grace_secs = u64::try_from(grace_period.as_duration().whole_seconds())
         .unwrap_or_else(|_| unreachable!("GracePeriod duration is positive"));
     let grace = std::time::Duration::from_secs(grace_secs);
-    pool.write(async move |connection| {
-        database::queries::runs::tick_expired_batch_jobs(connection, grace).await
-    })
-    .await
+    let (summary, events) = pool
+        .write(async move |connection| {
+            let summary =
+                database::queries::runs::tick_expired_batch_jobs(connection, grace).await?;
+            let lookups: Vec<(database::types::RunId, crate::metrics::TerminalJobLookup)> = summary
+                .preempted_jobs
+                .iter()
+                .map(|job| {
+                    (
+                        job.run_id,
+                        crate::metrics::TerminalJobLookup {
+                            check_name: job.name.clone(),
+                            state: database::types::TerminalJobState::Preempted,
+                            worker: Some(database::queries::ci_runs::TerminatedJobWorker {
+                                worker_id: job.worker_id,
+                                started_at: Some(job.started_at),
+                            }),
+                            finished_at: job.finished_at,
+                        },
+                    )
+                })
+                .collect();
+            let events = crate::metrics::resolve_run_terminal_events(connection, &lookups).await?;
+            Ok((summary, events))
+        })
+        .await?;
+    crate::metrics::record_terminal_events(&events);
+    Ok(summary)
 }
 
 pub async fn prune_expired_artifacts(

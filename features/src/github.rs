@@ -198,6 +198,17 @@ pub enum CheckRunStage {
     Completed,
 }
 
+impl CheckRunStage {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+        }
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ReportCheckRunWire {
     job_id: i64,
@@ -660,38 +671,92 @@ pub async fn ingest_github_webhook(
     signature_header: Option<&str>,
     payload: &[u8],
 ) -> Result<IngestWebhookOutcome, database::Error> {
+    match ingest_github_webhook_inner(
+        pool,
+        secret,
+        trusted_senders,
+        delivery_header,
+        event_header,
+        signature_header,
+        payload,
+    )
+    .await
+    {
+        Ok((outcome, project_slug)) => {
+            let result = match &outcome {
+                IngestWebhookOutcome::InvalidSignature(_) => {
+                    crate::metrics::WebhookResult::InvalidSignature
+                },
+                IngestWebhookOutcome::BadRequest(_) => crate::metrics::WebhookResult::BadRequest,
+                IngestWebhookOutcome::Duplicate { .. } => crate::metrics::WebhookResult::Duplicate,
+                IngestWebhookOutcome::Ignored { .. } => crate::metrics::WebhookResult::Ignored,
+                IngestWebhookOutcome::Rejected { .. } => crate::metrics::WebhookResult::Rejected,
+                IngestWebhookOutcome::Accepted(_) => crate::metrics::WebhookResult::Accepted,
+            };
+            crate::metrics::record_webhook_delivery(result, project_slug.as_ref());
+            Ok(outcome)
+        },
+        Err(error) => {
+            crate::metrics::record_webhook_delivery(crate::metrics::WebhookResult::Error, None);
+            Err(error)
+        },
+    }
+}
+
+async fn ingest_github_webhook_inner(
+    pool: &database::Pool,
+    secret: &WebhookSecret,
+    trusted_senders: &TrustedSenders,
+    delivery_header: Option<&str>,
+    event_header: Option<&str>,
+    signature_header: Option<&str>,
+    payload: &[u8],
+) -> Result<(IngestWebhookOutcome, Option<database::types::ci::CiSlug>), database::Error> {
     let Some(signature) = signature_header else {
         tracing::warn!("rejected GitHub webhook: missing X-Hub-Signature-256 header");
-        return Ok(IngestWebhookOutcome::InvalidSignature(
-            project_config::SignatureCheck::MalformedHeader,
+        return Ok((
+            IngestWebhookOutcome::InvalidSignature(project_config::SignatureCheck::MalformedHeader),
+            None,
         ));
     };
     let check = project_config::verify_github_signature(secret.expose(), payload, signature);
     if check != project_config::SignatureCheck::Valid {
         tracing::warn!(reason = %check, "rejected GitHub webhook: invalid signature");
-        return Ok(IngestWebhookOutcome::InvalidSignature(check));
+        return Ok((IngestWebhookOutcome::InvalidSignature(check), None));
     }
 
     let Some(raw_delivery) = delivery_header else {
-        return Ok(IngestWebhookOutcome::BadRequest("missing X-GitHub-Delivery header".to_owned()));
+        return Ok((
+            IngestWebhookOutcome::BadRequest("missing X-GitHub-Delivery header".to_owned()),
+            None,
+        ));
     };
     let delivery_id = match database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
         raw_delivery.to_owned(),
     ) {
         Ok(id) => id,
         Err(error) => {
-            return Ok(IngestWebhookOutcome::BadRequest(format!("X-GitHub-Delivery: {error}")));
+            return Ok((
+                IngestWebhookOutcome::BadRequest(format!("X-GitHub-Delivery: {error}")),
+                None,
+            ));
         },
     };
     let Some(raw_event) = event_header else {
-        return Ok(IngestWebhookOutcome::BadRequest("missing X-GitHub-Event header".to_owned()));
+        return Ok((
+            IngestWebhookOutcome::BadRequest("missing X-GitHub-Event header".to_owned()),
+            None,
+        ));
     };
     let event_name = match database::queries::github_webhook_deliveries::WebhookEventName::parse(
         raw_event.to_owned(),
     ) {
         Ok(name) => name,
         Err(error) => {
-            return Ok(IngestWebhookOutcome::BadRequest(format!("X-GitHub-Event: {error}")));
+            return Ok((
+                IngestWebhookOutcome::BadRequest(format!("X-GitHub-Event: {error}")),
+                None,
+            ));
         },
     };
 
@@ -704,7 +769,7 @@ pub async fn ingest_github_webhook(
                 %error,
                 "rejected malformed GitHub webhook payload"
             );
-            return Ok(IngestWebhookOutcome::BadRequest(error.to_string()));
+            return Ok((IngestWebhookOutcome::BadRequest(error.to_string()), None));
         },
     };
 
@@ -726,9 +791,12 @@ pub async fn ingest_github_webhook(
                 event = event_name_ref.as_str(),
                 "ignored duplicate GitHub webhook delivery"
             );
-            return Ok(IngestWebhookOutcome::Duplicate {
-                delivery_id: delivery_id_ref.as_str().to_owned(),
-            });
+            return Ok((
+                IngestWebhookOutcome::Duplicate {
+                    delivery_id: delivery_id_ref.as_str().to_owned(),
+                },
+                None,
+            ));
         }
 
         let event = match parsed_ref {
@@ -739,10 +807,13 @@ pub async fn ingest_github_webhook(
                     %reason,
                     "ignored GitHub webhook event"
                 );
-                return Ok(IngestWebhookOutcome::Ignored {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason: reason.to_string(),
-                });
+                return Ok((
+                    IngestWebhookOutcome::Ignored {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason: reason.to_string(),
+                    },
+                    None,
+                ));
             },
             project_config::ParsedWebhookEvent::Event(event) => event,
         };
@@ -755,10 +826,13 @@ pub async fn ingest_github_webhook(
                 %reason,
                 "rejected GitHub webhook"
             );
-            return Ok(IngestWebhookOutcome::Rejected {
-                delivery_id: delivery_id_ref.as_str().to_owned(),
-                reason,
-            });
+            return Ok((
+                IngestWebhookOutcome::Rejected {
+                    delivery_id: delivery_id_ref.as_str().to_owned(),
+                    reason,
+                },
+                None,
+            ));
         };
         let Ok(repo_id_i64) = i64::try_from(raw_repo_id.get()) else {
             let reason = "repository.id exceeds positive bigint range".to_owned();
@@ -768,17 +842,23 @@ pub async fn ingest_github_webhook(
                 %reason,
                 "rejected GitHub webhook"
             );
-            return Ok(IngestWebhookOutcome::Rejected {
-                delivery_id: delivery_id_ref.as_str().to_owned(),
-                reason,
-            });
+            return Ok((
+                IngestWebhookOutcome::Rejected {
+                    delivery_id: delivery_id_ref.as_str().to_owned(),
+                    reason,
+                },
+                None,
+            ));
         };
         let Ok(repo_id) = database::types::PositiveBigint::try_from(repo_id_i64) else {
             let reason = "repository.id must be positive".to_owned();
-            return Ok(IngestWebhookOutcome::Rejected {
-                delivery_id: delivery_id_ref.as_str().to_owned(),
-                reason,
-            });
+            return Ok((
+                IngestWebhookOutcome::Rejected {
+                    delivery_id: delivery_id_ref.as_str().to_owned(),
+                    reason,
+                },
+                None,
+            ));
         };
 
         let Some(project) =
@@ -792,11 +872,15 @@ pub async fn ingest_github_webhook(
                 repo_id = raw_repo_id.get(),
                 "rejected GitHub webhook for unregistered repository"
             );
-            return Ok(IngestWebhookOutcome::Rejected {
-                delivery_id: delivery_id_ref.as_str().to_owned(),
-                reason,
-            });
+            return Ok((
+                IngestWebhookOutcome::Rejected {
+                    delivery_id: delivery_id_ref.as_str().to_owned(),
+                    reason,
+                },
+                None,
+            ));
         };
+        let project_slug = Some(project.slug.clone());
         if !project.enabled {
             let reason = format!("project '{}' is disabled", project.slug.as_str());
             tracing::warn!(
@@ -805,10 +889,13 @@ pub async fn ingest_github_webhook(
                 project_id = *project.id,
                 "rejected GitHub webhook for disabled project"
             );
-            return Ok(IngestWebhookOutcome::Rejected {
-                delivery_id: delivery_id_ref.as_str().to_owned(),
-                reason,
-            });
+            return Ok((
+                IngestWebhookOutcome::Rejected {
+                    delivery_id: delivery_id_ref.as_str().to_owned(),
+                    reason,
+                },
+                project_slug,
+            ));
         }
 
         let expected_repo_url = format!(
@@ -825,10 +912,13 @@ pub async fn ingest_github_webhook(
                 webhook_url = event.repo_url(),
                 "rejected GitHub webhook: repository URL mismatch"
             );
-            return Ok(IngestWebhookOutcome::Rejected {
-                delivery_id: delivery_id_ref.as_str().to_owned(),
-                reason,
-            });
+            return Ok((
+                IngestWebhookOutcome::Rejected {
+                    delivery_id: delivery_id_ref.as_str().to_owned(),
+                    reason,
+                },
+                project_slug,
+            ));
         }
 
         let effective_trusted: Vec<&str> = match &project.trust_policy {
@@ -848,10 +938,13 @@ pub async fn ingest_github_webhook(
                 project_id = *project.id,
                 "rejected GitHub webhook: empty effective trusted allowlist"
             );
-            return Ok(IngestWebhookOutcome::Rejected {
-                delivery_id: delivery_id_ref.as_str().to_owned(),
-                reason,
-            });
+            return Ok((
+                IngestWebhookOutcome::Rejected {
+                    delivery_id: delivery_id_ref.as_str().to_owned(),
+                    reason,
+                },
+                project_slug,
+            ));
         }
 
         let trust = project_config::evaluate_webhook_trust(event, &effective_trusted, false);
@@ -864,10 +957,13 @@ pub async fn ingest_github_webhook(
                 %reason,
                 "rejected untrusted GitHub webhook"
             );
-            return Ok(IngestWebhookOutcome::Rejected {
-                delivery_id: delivery_id_ref.as_str().to_owned(),
-                reason,
-            });
+            return Ok((
+                IngestWebhookOutcome::Rejected {
+                    delivery_id: delivery_id_ref.as_str().to_owned(),
+                    reason,
+                },
+                project_slug,
+            ));
         }
 
         let create_input = match build_create_run_input(&project, event) {
@@ -880,10 +976,13 @@ pub async fn ingest_github_webhook(
                     %reason,
                     "rejected GitHub webhook: invalid run fields"
                 );
-                return Ok(IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
-                });
+                return Ok((
+                    IngestWebhookOutcome::Rejected {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    project_slug,
+                ));
             },
         };
 
@@ -895,10 +994,13 @@ pub async fn ingest_github_webhook(
             | database::queries::ci_runs::CreateRunOutcome::InvalidTriggerRef
             | database::queries::ci_runs::CreateRunOutcome::InvalidDag => {
                 let reason = format!("unable to create run: {created:?}");
-                return Ok(IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
-                });
+                return Ok((
+                    IngestWebhookOutcome::Rejected {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    project_slug,
+                ));
             },
         };
         let Some(job) = run_with_jobs.jobs.first() else {
@@ -914,11 +1016,14 @@ pub async fn ingest_github_webhook(
             head_sha = run_with_jobs.run.head_sha.as_str(),
             "accepted GitHub webhook and queued run"
         );
-        Ok(IngestWebhookOutcome::Accepted(AcceptedWebhook {
-            delivery_id: delivery_id_ref.as_str().to_owned(),
-            run_id: run_with_jobs.run.id,
-            job_id: job.id,
-        }))
+        Ok((
+            IngestWebhookOutcome::Accepted(AcceptedWebhook {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                run_id: run_with_jobs.run.id,
+                job_id: job.id,
+            }),
+            project_slug,
+        ))
     })
     .await
 }

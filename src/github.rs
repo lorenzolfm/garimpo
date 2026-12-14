@@ -79,7 +79,7 @@ impl crate::outbox::Outside for features::github::ReportCheckRun {
         };
         let pool = context.database.pool();
         let need_logs = stage == features::github::CheckRunStage::Completed;
-        let loaded = pool
+        let loaded = match pool
             .read(async move |connection| {
                 let Some(check_context) =
                     database::queries::ci_runs::get_job_check_context(connection, job_id).await?
@@ -100,7 +100,14 @@ impl crate::outbox::Outside for features::github::ReportCheckRun {
                 };
                 Ok(Some((check_context, log_tail)))
             })
-            .await?;
+            .await
+        {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                features::metrics::record_check_run_failure(None, stage);
+                return Err(error.into());
+            },
+        };
         let Some((check_context, log_tail)) = loaded else {
             tracing::warn!(
                 outbox_id = *id,
@@ -110,164 +117,181 @@ impl crate::outbox::Outside for features::github::ReportCheckRun {
             return Ok(());
         };
 
-        let owner = &check_context.project.github_owner;
-        let repo = &check_context.project.github_repo;
-        let installation_id = check_context.project.installation_id;
-        let check_name = features::github::check_run_name(&check_context.job.name);
-        let details_url =
-            features::github::details_url(github.details_base_url().as_str(), check_context.run.id);
-        let external_id = (*check_context.job.id).to_string();
+        let reported =
+            report_check_run_inner(&pool, &github, id, job_id, stage, &check_context, log_tail)
+                .await;
+        if let Err(error) = reported {
+            features::metrics::record_check_run_failure(
+                Some(features::metrics::CheckRunTarget {
+                    project_slug: &check_context.project.slug,
+                    check_name: &check_context.job.name,
+                }),
+                stage,
+            );
+            return Err(error);
+        }
+        Ok(())
+    }
+}
 
-        let created_check_run_id = match stage {
-            features::github::CheckRunStage::Queued => {
-                if check_context.job.github_check_run_id.is_some()
-                    || terminal_check_info(&check_context.job.lifecycle).is_some()
-                {
-                    return Ok(());
-                }
-                let title = format!("{check_name}: queued");
-                let summary = format!(
-                    "Run #{} queued for `{}`.",
-                    *check_context.run.id,
-                    check_context.run.ref_name.as_str()
+async fn report_check_run_inner(
+    pool: &database::Pool,
+    github: &crate::github::Client,
+    id: database::queries::outbox::MessageId,
+    job_id: database::types::JobId,
+    stage: features::github::CheckRunStage,
+    check_context: &database::queries::ci_runs::JobCheckContext,
+    log_tail: Option<database::queries::ci_runs::LogTail>,
+) -> Result<(), crate::outbox::Error> {
+    let owner = &check_context.project.github_owner;
+    let repo = &check_context.project.github_repo;
+    let installation_id = check_context.project.installation_id;
+    let check_name = features::github::check_run_name(&check_context.job.name);
+    let details_url =
+        features::github::details_url(github.details_base_url().as_str(), check_context.run.id);
+    let external_id = (*check_context.job.id).to_string();
+
+    let created_check_run_id = match stage {
+        features::github::CheckRunStage::Queued => {
+            if check_context.job.github_check_run_id.is_some()
+                || terminal_check_info(&check_context.job.lifecycle).is_some()
+            {
+                return Ok(());
+            }
+            let title = format!("{check_name}: queued");
+            let summary = format!(
+                "Run #{} queued for `{}`.",
+                *check_context.run.id,
+                check_context.run.ref_name.as_str()
+            );
+            let request = crate::github::client::CreateCheckRunRequest {
+                name: check_name,
+                head_sha: check_context.run.head_sha.as_str().to_owned(),
+                external_id,
+                details_url,
+                state: crate::github::client::CheckRunState::Queued,
+                output: crate::github::client::CheckRunOutput { title, summary, text: None },
+            };
+            Some(github.create_check_run(installation_id, owner, repo, &request).await?)
+        },
+        features::github::CheckRunStage::InProgress => {
+            let database::queries::ci_runs::JobLifecycle::Running { started_at, .. } =
+                &check_context.job.lifecycle
+            else {
+                tracing::info!(
+                    outbox_id = *id,
+                    job_id = *job_id,
+                    "job is no longer running when in_progress check run report ran; skipping"
                 );
+                return Ok(());
+            };
+            let title = format!("{check_name}: in progress");
+            let summary = format!(
+                "Run #{} running on `{}`.",
+                *check_context.run.id,
+                check_context.run.ref_name.as_str()
+            );
+            let check_state = crate::github::client::CheckRunState::InProgress {
+                started_at: Some(format_rfc3339(*started_at)),
+            };
+            if let Some(check_run_id) = check_context.job.github_check_run_id {
+                let request = crate::github::client::UpdateCheckRunRequest {
+                    details_url,
+                    state: check_state,
+                    output: crate::github::client::CheckRunOutput { title, summary, text: None },
+                };
+                github
+                    .update_check_run(installation_id, owner, repo, check_run_id, &request)
+                    .await?;
+                None
+            } else {
                 let request = crate::github::client::CreateCheckRunRequest {
                     name: check_name,
                     head_sha: check_context.run.head_sha.as_str().to_owned(),
                     external_id,
                     details_url,
-                    state: crate::github::client::CheckRunState::Queued,
+                    state: check_state,
                     output: crate::github::client::CheckRunOutput { title, summary, text: None },
                 };
                 Some(github.create_check_run(installation_id, owner, repo, &request).await?)
-            },
-            features::github::CheckRunStage::InProgress => {
-                let database::queries::ci_runs::JobLifecycle::Running { started_at, .. } =
-                    &check_context.job.lifecycle
-                else {
-                    tracing::info!(
-                        outbox_id = *id,
-                        job_id = *job_id,
-                        "job is no longer running when in_progress check run report ran; skipping"
-                    );
-                    return Ok(());
-                };
-                let title = format!("{check_name}: in progress");
-                let summary = format!(
-                    "Run #{} running on `{}`.",
-                    *check_context.run.id,
-                    check_context.run.ref_name.as_str()
+            }
+        },
+        features::github::CheckRunStage::Completed => {
+            let Some((conclusion, started_at, completed_at)) =
+                terminal_check_info(&check_context.job.lifecycle)
+            else {
+                tracing::info!(
+                    outbox_id = *id,
+                    job_id = *job_id,
+                    "job is not terminal when completed check run report ran; skipping"
                 );
-                let check_state = crate::github::client::CheckRunState::InProgress {
-                    started_at: Some(format_rfc3339(*started_at)),
-                };
-                if let Some(check_run_id) = check_context.job.github_check_run_id {
-                    let request = crate::github::client::UpdateCheckRunRequest {
-                        details_url,
-                        state: check_state,
-                        output: crate::github::client::CheckRunOutput {
-                            title,
-                            summary,
-                            text: None,
-                        },
-                    };
-                    github
-                        .update_check_run(installation_id, owner, repo, check_run_id, &request)
-                        .await?;
-                    None
-                } else {
-                    let request = crate::github::client::CreateCheckRunRequest {
-                        name: check_name,
-                        head_sha: check_context.run.head_sha.as_str().to_owned(),
-                        external_id,
-                        details_url,
-                        state: check_state,
-                        output: crate::github::client::CheckRunOutput {
-                            title,
-                            summary,
-                            text: None,
-                        },
-                    };
-                    Some(github.create_check_run(installation_id, owner, repo, &request).await?)
-                }
-            },
-            features::github::CheckRunStage::Completed => {
-                let Some((conclusion, started_at, completed_at)) =
-                    terminal_check_info(&check_context.job.lifecycle)
-                else {
-                    tracing::info!(
-                        outbox_id = *id,
-                        job_id = *job_id,
-                        "job is not terminal when completed check run report ran; skipping"
-                    );
-                    return Ok(());
-                };
-                let (title, summary) = features::github::check_run_output_header(&check_context);
-                let tail = log_tail.unwrap_or(database::queries::ci_runs::LogTail {
-                    bytes: Vec::new(),
-                    truncated: false,
-                });
-                let text = features::github::format_log_tail_markdown(
-                    &tail.bytes,
-                    tail.truncated,
-                    features::github::CHECK_RUN_OUTPUT_BYTES_MAX,
-                );
-                let check_state = crate::github::client::CheckRunState::Completed {
-                    started_at,
-                    completed_at,
-                    conclusion,
-                };
-                if let Some(check_run_id) = check_context.job.github_check_run_id {
-                    let request = crate::github::client::UpdateCheckRunRequest {
-                        details_url,
-                        state: check_state,
-                        output: crate::github::client::CheckRunOutput {
-                            title,
-                            summary,
-                            text: Some(text),
-                        },
-                    };
-                    github
-                        .update_check_run(installation_id, owner, repo, check_run_id, &request)
-                        .await?;
-                    None
-                } else {
-                    let request = crate::github::client::CreateCheckRunRequest {
-                        name: check_name,
-                        head_sha: check_context.run.head_sha.as_str().to_owned(),
-                        external_id,
-                        details_url,
-                        state: check_state,
-                        output: crate::github::client::CheckRunOutput {
-                            title,
-                            summary,
-                            text: Some(text),
-                        },
-                    };
-                    Some(github.create_check_run(installation_id, owner, repo, &request).await?)
-                }
-            },
-        };
-
-        if let Some(check_run_id) = created_check_run_id {
-            let outcome = pool
-                .write(async move |connection| {
-                    database::queries::ci_runs::set_job_github_check_run_id(
-                        connection,
-                        job_id,
-                        check_run_id,
-                    )
-                    .await
-                })
-                .await?;
-            tracing::info!(
-                outbox_id = *id,
-                job_id = *job_id,
-                check_run_id = *check_run_id,
-                ?outcome,
-                "stored GitHub Check Run id"
+                return Ok(());
+            };
+            let (title, summary) = features::github::check_run_output_header(check_context);
+            let tail = log_tail.unwrap_or(database::queries::ci_runs::LogTail {
+                bytes: Vec::new(),
+                truncated: false,
+            });
+            let text = features::github::format_log_tail_markdown(
+                &tail.bytes,
+                tail.truncated,
+                features::github::CHECK_RUN_OUTPUT_BYTES_MAX,
             );
-        }
-        Ok(())
+            let check_state = crate::github::client::CheckRunState::Completed {
+                started_at,
+                completed_at,
+                conclusion,
+            };
+            if let Some(check_run_id) = check_context.job.github_check_run_id {
+                let request = crate::github::client::UpdateCheckRunRequest {
+                    details_url,
+                    state: check_state,
+                    output: crate::github::client::CheckRunOutput {
+                        title,
+                        summary,
+                        text: Some(text),
+                    },
+                };
+                github
+                    .update_check_run(installation_id, owner, repo, check_run_id, &request)
+                    .await?;
+                None
+            } else {
+                let request = crate::github::client::CreateCheckRunRequest {
+                    name: check_name,
+                    head_sha: check_context.run.head_sha.as_str().to_owned(),
+                    external_id,
+                    details_url,
+                    state: check_state,
+                    output: crate::github::client::CheckRunOutput {
+                        title,
+                        summary,
+                        text: Some(text),
+                    },
+                };
+                Some(github.create_check_run(installation_id, owner, repo, &request).await?)
+            }
+        },
+    };
+
+    if let Some(check_run_id) = created_check_run_id {
+        let outcome = pool
+            .write(async move |connection| {
+                database::queries::ci_runs::set_job_github_check_run_id(
+                    connection,
+                    job_id,
+                    check_run_id,
+                )
+                .await
+            })
+            .await?;
+        tracing::info!(
+            outbox_id = *id,
+            job_id = *job_id,
+            check_run_id = *check_run_id,
+            ?outcome,
+            "stored GitHub Check Run id"
+        );
     }
+    Ok(())
 }
