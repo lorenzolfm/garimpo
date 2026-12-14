@@ -184,7 +184,8 @@ jobs:
           set -euo pipefail
           args=(
             --flake .
-            --eval-workers 4
+            --eval-workers 1
+            --eval-max-memory-size 2048
             --extra-output packages.x86_64-linux.default
             --extra-output packages.x86_64-linux.image
             --extra-output packages.x86_64-linux.workerImage

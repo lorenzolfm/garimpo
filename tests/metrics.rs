@@ -410,6 +410,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         leased.lease_id,
         &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
         None,
+        None,
     )
     .await
     .unwrap();
@@ -801,6 +802,7 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
             summary_markdown: None,
         },
         None,
+        None,
     )
     .await
     .unwrap();
@@ -812,6 +814,7 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
         leased_jobs[1].job.id,
         leased_jobs[1].lease_id,
         &database::queries::ci_runs::JobCompletion::TimedOut { summary_markdown: None },
+        None,
         None,
     )
     .await

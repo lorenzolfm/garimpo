@@ -5,6 +5,24 @@
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let pending = $state<string | null>(null);
+  let copiedRepo = $state<string | null>(null);
+  let invisibleDeclared = $derived(
+    data.projects.filter((project) => project.enabled && !project.appVisible),
+  );
+
+  async function copySnippet(repository: string, snippet: string) {
+    try {
+      await navigator.clipboard.writeText(snippet);
+      copiedRepo = repository;
+      setTimeout(() => {
+        if (copiedRepo === repository) {
+          copiedRepo = null;
+        }
+      }, 2000);
+    } catch {
+      copiedRepo = null;
+    }
+  }
 
   const inputClass =
     "w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs " +
@@ -25,6 +43,28 @@
     <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
       Could not list projects: {data.problem}
     </p>
+  {/if}
+
+  {#if invisibleDeclared.length > 0}
+    <div
+      role="alert"
+      class="rounded border border-rose-500/50 bg-rose-500/10 px-4 py-3 text-sm text-rose-200"
+    >
+      <p class="font-medium text-rose-100">
+        GitHub App cannot see {invisibleDeclared.length === 1
+          ? "1 declared repository"
+          : `${invisibleDeclared.length} declared repositories`}
+      </p>
+      <p class="mt-1 text-xs text-rose-200/90">
+        Grant the GitHub App access to
+        {#each invisibleDeclared as project, index (project.id)}
+          {#if index > 0},
+          {/if}<code class="font-mono text-rose-100">{project.repository}</code>
+        {/each}
+        (or fix the repo name in <code class="font-mono text-rose-100">projects.toml</code>) so
+        garimpo can resolve its repository ID and run builds.
+      </p>
+    </div>
   {/if}
 
   {#if form?.action === "run" && form.problem && !form.projectId}
@@ -60,10 +100,40 @@
               {/if}
               {#if !project.appInstalled}
                 <span
-                  class="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono
-                         text-[10px] uppercase text-amber-300"
+                  class="rounded border border-rose-500/50 bg-rose-500/15 px-1.5 py-0.5 font-mono
+                         text-[10px] uppercase text-rose-200"
                 >
                   App not installed
+                </span>
+              {/if}
+              {#if project.githubRepoId === null}
+                <span
+                  class="rounded border border-rose-500/50 bg-rose-500/15 px-1.5 py-0.5 font-mono
+                         text-[10px] uppercase text-rose-200"
+                >
+                  Repo ID unresolved
+                </span>
+              {/if}
+              {#if project.lastRunHasX8664LinuxChecks === true}
+                <span
+                  class="rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5
+                         font-mono text-[10px] text-emerald-300"
+                >
+                  checks.x86_64-linux
+                </span>
+              {:else if project.lastRunHasX8664LinuxChecks === false}
+                <span
+                  class="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono
+                         text-[10px] text-amber-300"
+                >
+                  no checks.x86_64-linux
+                </span>
+              {:else}
+                <span
+                  class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
+                         text-zinc-500"
+                >
+                  checks.x86_64-linux: not checked
                 </span>
               {/if}
               {#if !project.enabled}
@@ -93,11 +163,20 @@
                 </span>
               {/if}
             </div>
-            {#if !project.appInstalled}
-              <p class="text-[11px] text-amber-300/90">
+            {#if !project.appVisible}
+              <p class="text-xs text-rose-300" role="alert">
                 Install the GitHub App on
-                <code class="font-mono text-amber-200">{project.repository}</code>
+                <code class="font-mono text-rose-200">{project.repository}</code>
+                {#if project.githubRepoId === null}
+                  (repository ID could not be resolved from the App installation)
+                {/if}
                 to run builds.
+              </p>
+            {/if}
+            {#if project.lastRunHasX8664LinuxChecks === false}
+              <p class="text-[11px] text-amber-300/90">
+                Last run found no <code class="font-mono text-amber-200">checks.x86_64-linux</code>
+                in the root flake.
               </p>
             {/if}
             {#if project.managedInGit}
@@ -139,7 +218,7 @@
               </label>
               <button
                 type="submit"
-                disabled={pending !== null || !project.enabled || !project.appInstalled}
+                disabled={pending !== null || !project.enabled || !project.appVisible}
                 aria-label={`Run ${project.slug} now`}
                 class="rounded bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950
                        transition-colors hover:bg-amber-300 disabled:cursor-not-allowed
@@ -153,6 +232,77 @@
       {/each}
     </ul>
   {/if}
+
+  <div class="space-y-3">
+    <div>
+      <h2 class="text-lg font-semibold tracking-tight text-zinc-100">Undeclared repositories</h2>
+      <p class="mt-1 text-xs text-zinc-400">
+        Repositories the GitHub App can see that are not yet in
+        <code class="font-mono text-zinc-300">projects.toml</code>. Config stays in git — paste an
+        entry into <code class="font-mono text-zinc-300">lorenzolfm/homelab</code> to onboard it.
+      </p>
+    </div>
+
+    {#if data.undeclaredState.kind === "error"}
+      <p
+        role="alert"
+        class="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
+      >
+        Could not list repositories visible to the GitHub App: {data.undeclaredState.problem}
+      </p>
+    {:else if data.undeclaredState.kind === "not_configured"}
+      <p class="text-xs text-zinc-500">
+        GitHub App is not configured; undeclared repository discovery is inactive.
+      </p>
+    {:else if data.undeclaredState.repos.length === 0}
+      <p class="text-xs text-zinc-500">
+        Every repository visible to the GitHub App is already declared.
+      </p>
+    {:else}
+      <ul class="divide-y divide-zinc-800 rounded-lg border border-zinc-800 bg-zinc-900/40">
+        {#each data.undeclaredState.repos as repo (repo.githubRepoId)}
+          <li class="space-y-2.5 px-5 py-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <a
+                  href={`https://github.com/${repo.repository}`}
+                  class="font-mono text-sm font-medium text-zinc-100 hover:text-amber-300"
+                  rel="noreferrer"
+                  target="_blank">{repo.repository}</a
+                >
+                <span
+                  class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
+                         uppercase text-zinc-400"
+                >
+                  {repo.visibility}
+                </span>
+                {#if repo.archived}
+                  <span
+                    class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
+                           uppercase text-zinc-500"
+                  >
+                    archived
+                  </span>
+                {/if}
+              </div>
+              <button
+                type="button"
+                onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
+                class="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px]
+                       font-medium text-zinc-300 transition-colors hover:border-zinc-600
+                       hover:bg-zinc-800"
+              >
+                {copiedRepo === repo.repository ? "Copied" : "Copy TOML"}
+              </button>
+            </div>
+            <pre
+              class="overflow-x-auto rounded border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono
+                     text-xs text-zinc-200"><code>{repo.projectsTomlSnippet}</code></pre>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </div>
 
   <details class="rounded-lg border border-zinc-800 bg-zinc-900/30 px-5 py-4">
     <summary class="cursor-pointer text-sm font-medium text-zinc-300"

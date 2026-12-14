@@ -367,6 +367,7 @@ describe("projects route accessibility", () => {
         data: {
           pageTitle: "Projects",
           problem: null,
+          undeclaredState: { kind: "listed", repos: [] },
           projects: [
             {
               id: "1",
@@ -380,6 +381,8 @@ describe("projects route accessibility", () => {
               enabled: true,
               managedInGit: true,
               appInstalled: true,
+              appVisible: true,
+              lastRunHasX8664LinuxChecks: true,
             },
             {
               id: "2",
@@ -393,6 +396,8 @@ describe("projects route accessibility", () => {
               enabled: true,
               managedInGit: false,
               appInstalled: true,
+              appVisible: true,
+              lastRunHasX8664LinuxChecks: null,
             },
           ],
         },
