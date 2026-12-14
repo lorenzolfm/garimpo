@@ -661,7 +661,26 @@ fn is_usable_home_dir(path: &str) -> bool {
     if !dir.is_absolute() {
         return false;
     }
-    std::fs::metadata(dir).is_ok_and(|meta| meta.is_dir() && !meta.permissions().readonly())
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.permissions().readonly() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        rustix::fs::accessat(
+            rustix::fs::CWD,
+            dir,
+            rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+            rustix::fs::AtFlags::EACCESS,
+        )
+        .is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn resolve_xdg_cache_home(
@@ -1166,6 +1185,9 @@ mod tests {
         assert!(!crate::secrets::is_usable_home_dir(&readonly.display().to_string()));
         assert!(!crate::secrets::is_usable_home_dir(&missing.display().to_string()));
         assert!(!crate::secrets::is_usable_home_dir("relative/home"));
+        if !rustix::process::geteuid().is_root() {
+            assert!(!crate::secrets::is_usable_home_dir("/"));
+        }
 
         std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
