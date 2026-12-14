@@ -330,7 +330,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
         features::ci_workers::pair_worker(
             &pool,
             pairing.token.as_str(),
-            database::types::ci::WorkerName::parse("homelab-2").unwrap(),
+            database::types::WorkerName::try_from("homelab-2").unwrap(),
             database::types::ci::WorkerTarget::X86_64Linux,
             database::queries::ci_workers::WorkerHardware {
                 cpu_cores: database::types::PositiveInteger::try_from(16).unwrap(),
@@ -470,7 +470,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
                 worker.id,
                 check_job.id,
                 database::types::LeaseId::try_from(1).unwrap(),
-                database::types::ci::JobLogStream::Stdout,
+                database::types::JobLogStream::Stdout,
                 &database::types::ci::JobLogChunkData::try_new(data.clone()).unwrap(),
             ),
         )

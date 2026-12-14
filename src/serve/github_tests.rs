@@ -2047,8 +2047,8 @@ github_repo_id = 630001
         .projects;
     assert_eq!(recovered[0].installation_id, Some(555_009));
 
-    let owner = database::types::ci::GithubLogin::parse("lorenzolfm").unwrap();
-    let repo = database::types::ci::GithubRepoName::parse("garimpo").unwrap();
+    let owner = database::types::GithubLogin::try_from("lorenzolfm").unwrap();
+    let repo = database::types::GithubRepoName::try_from("garimpo").unwrap();
     harness.github_client.evict_cached_installation(&owner, &repo).await;
     harness.mock_state.fail_installation_lookup.store(true, std::sync::atomic::Ordering::SeqCst);
     let toml_v2 = "\
@@ -2092,8 +2092,8 @@ async fn explicit_upsert_installation_id_is_not_overridden_by_stale_cache() {
         .await
         .insert("lorenzolfm/cached-override".to_owned(), 555_100);
 
-    let owner = database::types::ci::GithubLogin::parse("lorenzolfm").unwrap();
-    let repo = database::types::ci::GithubRepoName::parse("cached-override").unwrap();
+    let owner = database::types::GithubLogin::try_from("lorenzolfm").unwrap();
+    let repo = database::types::GithubRepoName::try_from("cached-override").unwrap();
     let resolved = harness.github_client.resolve_repo_installation(&owner, &repo).await.unwrap();
     assert_eq!(
         resolved,

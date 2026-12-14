@@ -46,7 +46,7 @@ pub async fn list_runs(
 pub async fn cancel_run(
     pool: &database::Pool,
     run_id: database::types::RunId,
-    reason: database::types::ci::RunCancelReason,
+    reason: database::types::RunCancelReason,
 ) -> Result<database::queries::ci_runs::CancelRunOutcome, database::Error> {
     let (outcome, events) = pool
         .write(async move |connection| {
@@ -95,7 +95,7 @@ pub async fn cancel_run(
                                 assert!(worker.is_some(), "started job must have a worker_id");
                             }
                             crate::metrics::TerminalJobLookup {
-                                check_name: crate::metrics::job_name_from_ci(&job.name),
+                                check_name: job.name.clone(),
                                 state: database::types::TerminalJobState::Cancelled,
                                 worker,
                                 finished_at,
@@ -461,22 +461,62 @@ pub async fn complete_job(
                         }),
                         finished_at,
                     ),
+                    database::queries::ci_runs::JobLifecycle::Crashed {
+                        worker_id,
+                        started_at,
+                        finished_at,
+                        ..
+                    } => (
+                        database::types::TerminalJobState::Crashed,
+                        Some(database::queries::ci_runs::TerminatedJobWorker {
+                            worker_id,
+                            started_at: Some(started_at),
+                        }),
+                        finished_at,
+                    ),
+                    database::queries::ci_runs::JobLifecycle::Incomplete {
+                        worker_id,
+                        started_at,
+                        finished_at,
+                        ..
+                    } => (
+                        database::types::TerminalJobState::Incomplete,
+                        Some(database::queries::ci_runs::TerminatedJobWorker {
+                            worker_id,
+                            started_at: Some(started_at),
+                        }),
+                        finished_at,
+                    ),
+                    database::queries::ci_runs::JobLifecycle::Preempted {
+                        worker_id,
+                        started_at,
+                        finished_at,
+                        ..
+                    } => (
+                        database::types::TerminalJobState::Preempted,
+                        Some(database::queries::ci_runs::TerminatedJobWorker {
+                            worker_id,
+                            started_at,
+                        }),
+                        finished_at,
+                    ),
                     database::queries::ci_runs::JobLifecycle::Queued { .. }
                     | database::queries::ci_runs::JobLifecycle::Leased { .. }
-                    | database::queries::ci_runs::JobLifecycle::Running { .. } => {
+                    | database::queries::ci_runs::JobLifecycle::Running { .. }
+                    | database::queries::ci_runs::JobLifecycle::Stopping { .. } => {
                         unreachable!("complete_job returns a terminal lifecycle")
                     },
                 };
                 let mut lookups = Vec::with_capacity(1 + cascaded.len());
                 lookups.push(crate::metrics::TerminalJobLookup {
-                    check_name: crate::metrics::job_name_from_ci(&job.name),
+                    check_name: job.name.clone(),
                     state,
                     worker,
                     finished_at,
                 });
                 for cancelled in cascaded {
                     lookups.push(crate::metrics::TerminalJobLookup {
-                        check_name: crate::metrics::job_name_from_ci(&cancelled.job_name),
+                        check_name: cancelled.job_name.clone(),
                         state: cancelled.state,
                         worker: cancelled.worker,
                         finished_at: cancelled.finished_at,
@@ -549,7 +589,7 @@ pub async fn append_log_chunk(
     worker_id: database::types::WorkerId,
     job_id: database::types::JobId,
     lease_id: database::types::LeaseId,
-    stream: database::types::ci::JobLogStream,
+    stream: database::types::JobLogStream,
     data: &database::types::ci::JobLogChunkData,
 ) -> Result<database::queries::ci_runs::AppendLogChunkOutcome, database::Error> {
     let data = data.clone();

@@ -194,9 +194,9 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         database_runtime::Database::build(test_database.database_url(), pool_options);
     let cipher = std::sync::Arc::new(seal::testing::cipher());
 
-    let slug = database::types::ci::CiSlug::parse("garimpo").unwrap();
-    let owner = database::types::ci::GithubLogin::parse("lorenzolfm").unwrap();
-    let repo = database::types::ci::GithubRepoName::parse("garimpo").unwrap();
+    let slug = database::types::ProjectSlug::try_from("garimpo").unwrap();
+    let owner = database::types::GithubLogin::try_from("lorenzolfm").unwrap();
+    let repo = database::types::GithubRepoName::try_from("garimpo").unwrap();
     let database::queries::ci_projects::UpsertProjectOutcome::Upserted(project) =
         features::ci_projects::upsert_project(
             &pool,
@@ -207,7 +207,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
                 github_repo_id: database::types::PositiveBigint::try_from(REPO_ID).unwrap(),
                 installation_id: database::types::PositiveBigint::try_from(INSTALLATION_ID)
                     .unwrap(),
-                visibility: database::types::ci::ProjectVisibility::Public,
+                visibility: database::types::ProjectVisibility::Public,
                 trust_policy: database::types::ci::TrustPolicy::TrustedAuthorsOnly {
                     authors: database::types::ci::TrustedAuthors::parse(vec![
                         "lorenzolfm".to_owned(),
@@ -237,7 +237,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
     )
     .await
     .unwrap();
-    let worker_name = database::types::ci::WorkerName::parse("homelab-2").unwrap();
+    let worker_name = database::types::WorkerName::try_from("homelab-2").unwrap();
     let features::ci_workers::PairOutcome::Paired { worker, .. } =
         features::ci_workers::pair_worker(
             &pool,
@@ -420,18 +420,18 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         &database::queries::ci_runs::CreateRunInput {
             project_id: project.id,
             trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
-            ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
-            head_sha: database::types::ci::GitCommit::parse(HEAD_SHA).unwrap(),
-            actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+            ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+            head_sha: database::types::Commit::try_from(HEAD_SHA).unwrap(),
+            actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
             jobs: vec![database::queries::ci_runs::NewJobSpec {
-                name: database::types::ci::JobName::parse("clippy").unwrap(),
-                kind: database::types::ci::JobKind::Step,
+                name: database::types::JobName::try_from("clippy").unwrap(),
+                kind: database::types::JobKind::Step,
                 depends_on: database::types::ci::JobDependencies::parse(
                     Vec::new(),
-                    &database::types::ci::JobName::parse("clippy").unwrap(),
+                    &database::types::JobName::try_from("clippy").unwrap(),
                 )
                 .unwrap(),
-                required_arch: database::types::ci::WorkerArch::X86_64,
+                required_arch: database::types::WorkerArch::X86_64,
                 required_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()])
                     .unwrap(),
                 spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
@@ -447,7 +447,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
     let cancel_outcome = features::ci_runs::cancel_run(
         &pool,
         second_run.run.id,
-        database::types::ci::RunCancelReason::UserRequested,
+        database::types::RunCancelReason::UserRequested,
     )
     .await
     .unwrap();
@@ -670,13 +670,13 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
         features::ci_projects::upsert_project(
             &pool,
             &database::queries::ci_projects::UpsertProjectInput {
-                slug: database::types::ci::CiSlug::parse("elo").unwrap(),
-                github_owner: database::types::ci::GithubLogin::parse("lorenzolfm").unwrap(),
-                github_repo: database::types::ci::GithubRepoName::parse("elo").unwrap(),
+                slug: database::types::ProjectSlug::try_from("elo").unwrap(),
+                github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
+                github_repo: database::types::GithubRepoName::try_from("elo").unwrap(),
                 github_repo_id: database::types::PositiveBigint::try_from(REPO_ID + 1).unwrap(),
                 installation_id: database::types::PositiveBigint::try_from(INSTALLATION_ID)
                     .unwrap(),
-                visibility: database::types::ci::ProjectVisibility::Public,
+                visibility: database::types::ProjectVisibility::Public,
                 trust_policy: database::types::ci::TrustPolicy::TrustedAuthorsOnly {
                     authors: database::types::ci::TrustedAuthors::parse(vec![
                         "lorenzolfm".to_owned(),
@@ -710,7 +710,7 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
         features::ci_workers::pair_worker(
             &pool,
             issued.token.as_str(),
-            database::types::ci::WorkerName::parse("worker-alpha").unwrap(),
+            database::types::WorkerName::try_from("worker-alpha").unwrap(),
             database::types::ci::WorkerTarget::X86_64Linux,
             database::queries::ci_workers::WorkerHardware {
                 cpu_cores: database::types::PositiveInteger::try_from(4).unwrap(),
@@ -734,13 +734,13 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
     };
 
     let make_job = |name: &str| {
-        let parsed = database::types::ci::JobName::parse(name).unwrap();
+        let parsed = database::types::JobName::try_from(name).unwrap();
         let depends_on = database::types::ci::JobDependencies::parse(Vec::new(), &parsed).unwrap();
         database::queries::ci_runs::NewJobSpec {
             name: parsed,
-            kind: database::types::ci::JobKind::Step,
+            kind: database::types::JobKind::Step,
             depends_on,
-            required_arch: database::types::ci::WorkerArch::X86_64,
+            required_arch: database::types::WorkerArch::X86_64,
             required_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
             spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
             max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
@@ -751,9 +751,9 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
         &database::queries::ci_runs::CreateRunInput {
             project_id: project.id,
             trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
-            ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
-            head_sha: database::types::ci::GitCommit::parse(HEAD_SHA).unwrap(),
-            actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+            ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+            head_sha: database::types::Commit::try_from(HEAD_SHA).unwrap(),
+            actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
             jobs: vec![make_job("unit"), make_job("slow-check"), make_job("lost-check")],
         },
     )
@@ -920,13 +920,13 @@ async fn dag_child_queue_wait_excludes_upstream_runtime() {
         features::ci_projects::upsert_project(
             &pool,
             &database::queries::ci_projects::UpsertProjectInput {
-                slug: database::types::ci::CiSlug::parse("dag-proj").unwrap(),
-                github_owner: database::types::ci::GithubLogin::parse("lorenzolfm").unwrap(),
-                github_repo: database::types::ci::GithubRepoName::parse("dag-proj").unwrap(),
+                slug: database::types::ProjectSlug::try_from("dag-proj").unwrap(),
+                github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
+                github_repo: database::types::GithubRepoName::try_from("dag-proj").unwrap(),
                 github_repo_id: database::types::PositiveBigint::try_from(REPO_ID + 2).unwrap(),
                 installation_id: database::types::PositiveBigint::try_from(INSTALLATION_ID)
                     .unwrap(),
-                visibility: database::types::ci::ProjectVisibility::Public,
+                visibility: database::types::ProjectVisibility::Public,
                 trust_policy: database::types::ci::TrustPolicy::TrustedAuthorsOnly {
                     authors: database::types::ci::TrustedAuthors::parse(vec![
                         "lorenzolfm".to_owned(),
@@ -960,7 +960,7 @@ async fn dag_child_queue_wait_excludes_upstream_runtime() {
         features::ci_workers::pair_worker(
             &pool,
             issued.token.as_str(),
-            database::types::ci::WorkerName::parse("dag-worker").unwrap(),
+            database::types::WorkerName::try_from("dag-worker").unwrap(),
             database::types::ci::WorkerTarget::X86_64Linux,
             database::queries::ci_workers::WorkerHardware {
                 cpu_cores: database::types::PositiveInteger::try_from(4).unwrap(),

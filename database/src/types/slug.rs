@@ -74,6 +74,11 @@ macro_rules! slug_domain {
             }
 
             #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+
+            #[must_use]
             pub fn into_string(self) -> String {
                 self.0
             }
@@ -84,6 +89,14 @@ macro_rules! slug_domain {
 
             fn deref(&self) -> &Self::Target {
                 &self.0
+            }
+        }
+
+        impl TryFrom<&str> for $name {
+            type Error = SlugError;
+
+            fn try_from(text: &str) -> Result<Self, Self::Error> {
+                Self::try_from(text.to_owned())
             }
         }
 

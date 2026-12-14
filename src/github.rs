@@ -27,7 +27,8 @@ fn terminal_check_info(
     match lifecycle {
         database::queries::ci_runs::JobLifecycle::Queued { .. }
         | database::queries::ci_runs::JobLifecycle::Leased { .. }
-        | database::queries::ci_runs::JobLifecycle::Running { .. } => None,
+        | database::queries::ci_runs::JobLifecycle::Running { .. }
+        | database::queries::ci_runs::JobLifecycle::Stopping { .. } => None,
         database::queries::ci_runs::JobLifecycle::Succeeded { started_at, finished_at, .. } => {
             Some((
                 features::github::CheckRunConclusion::Success,
@@ -43,7 +44,16 @@ fn terminal_check_info(
             started_at.map(format_rfc3339),
             format_rfc3339(*finished_at),
         )),
-        database::queries::ci_runs::JobLifecycle::Cancelled { started_at, finished_at, .. } => {
+        database::queries::ci_runs::JobLifecycle::Crashed { started_at, finished_at, .. }
+        | database::queries::ci_runs::JobLifecycle::Incomplete {
+            started_at, finished_at, ..
+        } => Some((
+            features::github::CheckRunConclusion::Failure,
+            Some(format_rfc3339(*started_at)),
+            format_rfc3339(*finished_at),
+        )),
+        database::queries::ci_runs::JobLifecycle::Cancelled { started_at, finished_at, .. }
+        | database::queries::ci_runs::JobLifecycle::Preempted { started_at, finished_at, .. } => {
             Some((
                 features::github::CheckRunConclusion::Cancelled,
                 started_at.map(format_rfc3339),

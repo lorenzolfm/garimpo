@@ -18,15 +18,15 @@ pub fn sealed_secret_open_error(message: String) -> crate::Error {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Project {
     pub id: crate::types::ProjectId,
-    pub slug: crate::types::ci::CiSlug,
-    pub github_owner: crate::types::ci::GithubLogin,
-    pub github_repo: crate::types::ci::GithubRepoName,
+    pub slug: crate::types::ProjectSlug,
+    pub github_owner: crate::types::GithubLogin,
+    pub github_repo: crate::types::GithubRepoName,
     pub github_repo_id: crate::types::PositiveBigint,
     pub installation_id: Option<crate::types::PositiveBigint>,
-    pub visibility: crate::types::ci::ProjectVisibility,
+    pub visibility: crate::types::ProjectVisibility,
     pub trust_policy: crate::types::ci::TrustPolicy,
     pub default_labels: crate::types::ci::Labels,
-    pub config_override_toml: Option<crate::types::ci::ConfigToml>,
+    pub config_override_toml: Option<crate::types::ConfigToml>,
     pub enabled: bool,
     pub managed_in_git: bool,
     pub created_at: time::OffsetDateTime,
@@ -37,17 +37,17 @@ pub struct Project {
 #[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
 struct ProjectRow {
     id: crate::types::ProjectId,
-    slug: crate::types::ci::CiSlug,
-    github_owner: crate::types::ci::GithubLogin,
-    github_repo: crate::types::ci::GithubRepoName,
+    slug: crate::types::ProjectSlug,
+    github_owner: crate::types::GithubLogin,
+    github_repo: crate::types::GithubRepoName,
     github_repo_id: crate::types::PositiveBigint,
     installation_id: Option<crate::types::PositiveBigint>,
-    visibility: crate::types::ci::ProjectVisibility,
+    visibility: crate::types::ProjectVisibility,
     trusted_authors_only: bool,
     trusted_authors: Vec<Option<String>>,
     allow_forks: bool,
     default_labels: crate::types::ci::Labels,
-    config_override_toml: Option<crate::types::ci::ConfigToml>,
+    config_override_toml: Option<crate::types::ConfigToml>,
     enabled: bool,
     managed_in_git: Option<crate::types::Tautology>,
     created_at: time::OffsetDateTime,
@@ -105,15 +105,15 @@ impl Project {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpsertProjectInput {
-    pub slug: crate::types::ci::CiSlug,
-    pub github_owner: crate::types::ci::GithubLogin,
-    pub github_repo: crate::types::ci::GithubRepoName,
+    pub slug: crate::types::ProjectSlug,
+    pub github_owner: crate::types::GithubLogin,
+    pub github_repo: crate::types::GithubRepoName,
     pub github_repo_id: crate::types::PositiveBigint,
     pub installation_id: crate::types::PositiveBigint,
-    pub visibility: crate::types::ci::ProjectVisibility,
+    pub visibility: crate::types::ProjectVisibility,
     pub trust_policy: crate::types::ci::TrustPolicy,
     pub default_labels: crate::types::ci::Labels,
-    pub config_override_toml: Option<crate::types::ci::ConfigToml>,
+    pub config_override_toml: Option<crate::types::ConfigToml>,
     pub enabled: bool,
 }
 
@@ -215,7 +215,7 @@ pub async fn upsert_project(
             crate::schema::projects::trusted_authors.eq(&trusted_authors),
             crate::schema::projects::allow_forks.eq(allow_forks),
             crate::schema::projects::default_labels.eq(&input.default_labels),
-            crate::schema::projects::synced_config_toml.eq(None::<crate::types::ci::ConfigToml>),
+            crate::schema::projects::synced_config_toml.eq(None::<crate::types::ConfigToml>),
             crate::schema::projects::config_override_toml.eq(input.config_override_toml.as_ref()),
             crate::schema::projects::enabled.eq(input.enabled),
             crate::schema::projects::managed_in_git.eq(None::<crate::types::Tautology>),
@@ -280,16 +280,16 @@ impl DeclaredInstallation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclaredProject {
-    pub slug: crate::types::ci::CiSlug,
-    pub github_owner: crate::types::ci::GithubLogin,
-    pub github_repo: crate::types::ci::GithubRepoName,
+    pub slug: crate::types::ProjectSlug,
+    pub github_owner: crate::types::GithubLogin,
+    pub github_repo: crate::types::GithubRepoName,
     pub github_repo_id: crate::types::PositiveBigint,
     pub installation: DeclaredInstallation,
     pub default_branch: crate::types::NonEmptyText,
-    pub visibility: crate::types::ci::ProjectVisibility,
+    pub visibility: crate::types::ProjectVisibility,
     pub trust_policy: crate::types::ci::TrustPolicy,
     pub default_labels: crate::types::ci::Labels,
-    pub config_override_toml: Option<crate::types::ci::ConfigToml>,
+    pub config_override_toml: Option<crate::types::ConfigToml>,
     pub enabled: bool,
 }
 
@@ -387,18 +387,18 @@ impl DeclaredProjects {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisabledProject {
     pub id: crate::types::ProjectId,
-    pub slug: crate::types::ci::CiSlug,
-    pub github_owner: crate::types::ci::GithubLogin,
-    pub github_repo: crate::types::ci::GithubRepoName,
+    pub slug: crate::types::ProjectSlug,
+    pub github_owner: crate::types::GithubLogin,
+    pub github_repo: crate::types::GithubRepoName,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
 struct DisabledProjectRow {
     id: crate::types::ProjectId,
-    slug: crate::types::ci::CiSlug,
-    github_owner: crate::types::ci::GithubLogin,
-    github_repo: crate::types::ci::GithubRepoName,
+    slug: crate::types::ProjectSlug,
+    github_owner: crate::types::GithubLogin,
+    github_repo: crate::types::GithubRepoName,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -412,7 +412,7 @@ struct ExistingProjectMatchRow {
 #[must_use]
 pub enum ReconcileGitProjectsOutcome {
     Reconciled { upserted: Vec<Project>, disabled: Vec<DisabledProject> },
-    Conflict { slug: crate::types::ci::CiSlug },
+    Conflict { slug: crate::types::ProjectSlug },
 }
 
 pub async fn reconcile_git_projects(
@@ -524,7 +524,7 @@ pub async fn reconcile_git_projects(
                     crate::schema::projects::allow_forks.eq(allow_forks),
                     crate::schema::projects::default_labels.eq(&entry.default_labels),
                     crate::schema::projects::synced_config_toml
-                        .eq(None::<crate::types::ci::ConfigToml>),
+                        .eq(None::<crate::types::ConfigToml>),
                     crate::schema::projects::config_override_toml
                         .eq(entry.config_override_toml.as_ref()),
                     crate::schema::projects::enabled.eq(entry.enabled),
@@ -657,18 +657,18 @@ pub async fn update_project_installation_id(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingInstallationProject {
     pub id: crate::types::ProjectId,
-    pub slug: crate::types::ci::CiSlug,
-    pub github_owner: crate::types::ci::GithubLogin,
-    pub github_repo: crate::types::ci::GithubRepoName,
+    pub slug: crate::types::ProjectSlug,
+    pub github_owner: crate::types::GithubLogin,
+    pub github_repo: crate::types::GithubRepoName,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
 struct MissingInstallationProjectRow {
     id: crate::types::ProjectId,
-    slug: crate::types::ci::CiSlug,
-    github_owner: crate::types::ci::GithubLogin,
-    github_repo: crate::types::ci::GithubRepoName,
+    slug: crate::types::ProjectSlug,
+    github_owner: crate::types::GithubLogin,
+    github_repo: crate::types::GithubRepoName,
 }
 
 pub async fn list_git_projects_without_installation(

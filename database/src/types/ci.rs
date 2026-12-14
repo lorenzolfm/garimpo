@@ -1,8 +1,5 @@
 use sha2::Digest as _;
-use std::io::Write as _;
 
-pub const SLUG_SIZE_MAX: usize = 64;
-pub const WORKER_NAME_SIZE_MAX: usize = 64;
 pub const LABEL_SIZE_MAX: usize = 64;
 pub const LABELS_COUNT_MAX: usize = 32;
 pub const TRUSTED_AUTHORS_COUNT_MAX: usize = 64;
@@ -11,8 +8,6 @@ pub const WORKER_MAX_CONCURRENCY_MAX: i16 = 256;
 pub const JOB_MAX_ATTEMPTS_MAX: i16 = 100;
 pub const JOB_LOG_CHUNK_BYTES_MAX: usize = 65_536;
 pub const JOB_LOG_TOTAL_BYTES_MAX: i32 = 16_777_216;
-pub const SUMMARY_MARKDOWN_BYTES_MAX: usize = 65_535;
-pub const CONFIG_TOML_BYTES_MAX: usize = 65_536;
 pub const JOB_SPEC_JSON_BYTES_MAX: usize = 65_536;
 pub const PROJECT_SECRET_PLAINTEXT_BYTES_MAX: usize = 65_536;
 pub const CI_TOKEN_TEXT_BYTES_MAX: usize = 256;
@@ -20,153 +15,6 @@ pub const CI_TOKEN_BYTES: usize = 32;
 pub const CI_TOKEN_DIGEST_BYTES: usize = 32;
 
 const _: () = assert!(size_of::<sha2::digest::Output<sha2::Sha256>>() == CI_TOKEN_DIGEST_BYTES);
-
-macro_rules! sql_enum {
-    (
-        $name:ident as $sql:ty, $pg_name:literal {
-            $($variant:ident => $label:literal),+ $(,)?
-        }
-    ) => {
-        #[derive(
-            Debug,
-            Clone,
-            Copy,
-            PartialEq,
-            Eq,
-            PartialOrd,
-            Ord,
-            Hash,
-            diesel::expression::AsExpression,
-            diesel::deserialize::FromSqlRow,
-        )]
-        #[diesel(sql_type = $sql)]
-        pub enum $name {
-            $($variant),+
-        }
-
-        impl $name {
-            pub const ALL: &[Self] = &[$(Self::$variant),+];
-
-            #[must_use]
-            pub const fn label(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $label),+
-                }
-            }
-        }
-
-        impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $name {
-            fn to_sql<'bytes>(
-                &'bytes self,
-                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-            ) -> diesel::serialize::Result {
-                out.write_all(self.label().as_bytes())?;
-                Ok(diesel::serialize::IsNull::No)
-            }
-        }
-
-        impl diesel::deserialize::FromSql<$sql, diesel::pg::Pg> for $name {
-            fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-                Self::ALL
-                    .iter()
-                    .copied()
-                    .find(|variant| variant.label().as_bytes() == bytes.as_bytes())
-                    .ok_or_else(|| {
-                        let text = String::from_utf8_lossy(bytes.as_bytes());
-                        format!(concat!("a ", $pg_name, " of {:?}"), text).into()
-                    })
-            }
-        }
-    };
-}
-
-sql_enum! {
-    WorkerStatus as crate::schema::sql_types::WorkerStatus, "worker_status" {
-        Online => "online",
-        Offline => "offline",
-        Draining => "draining",
-        Revoked => "revoked",
-    }
-}
-
-sql_enum! {
-    WorkerOs as crate::schema::sql_types::WorkerOs, "worker_os" {
-        Linux => "linux",
-        Darwin => "darwin",
-    }
-}
-
-sql_enum! {
-    WorkerArch as crate::schema::sql_types::WorkerArch, "worker_arch" {
-        X86_64 => "x86_64",
-        Aarch64 => "aarch64",
-        I686 => "i686",
-    }
-}
-
-sql_enum! {
-    ProjectVisibility as crate::schema::sql_types::ProjectVisibility, "project_visibility" {
-        Public => "public",
-        Private => "private",
-    }
-}
-
-sql_enum! {
-    RunTriggerEvent as crate::schema::sql_types::RunTriggerEvent, "run_trigger_event" {
-        Push => "push",
-        PullRequest => "pull_request",
-        Manual => "manual",
-        Schedule => "schedule",
-    }
-}
-
-sql_enum! {
-    RunState as crate::schema::sql_types::RunState, "run_state" {
-        Pending => "pending",
-        Running => "running",
-        Succeeded => "succeeded",
-        Failed => "failed",
-        Cancelled => "cancelled",
-    }
-}
-
-sql_enum! {
-    RunCancelReason as crate::schema::sql_types::RunCancelReason, "run_cancel_reason" {
-        UserRequested => "user_requested",
-        Superseded => "superseded",
-        Timeout => "timeout",
-        Untrusted => "untrusted",
-    }
-}
-
-sql_enum! {
-    JobKind as crate::schema::sql_types::JobKind, "job_kind" {
-        NixEval => "nix_eval",
-        NixBuild => "nix_build",
-        Step => "step",
-    }
-}
-
-sql_enum! {
-    JobState as crate::schema::sql_types::JobState, "job_state" {
-        Queued => "queued",
-        Leased => "leased",
-        Running => "running",
-        Succeeded => "succeeded",
-        Failed => "failed",
-        Cancelled => "cancelled",
-        TimedOut => "timed_out",
-        WorkerLost => "worker_lost",
-    }
-}
-
-sql_enum! {
-    JobLogStream as crate::schema::sql_types::JobLogStream, "job_log_stream" {
-        Stdout => "stdout",
-        Stderr => "stderr",
-        System => "system",
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkerTarget {
@@ -179,13 +27,13 @@ pub enum WorkerTarget {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnsupportedWorkerTarget {
-    pub os: WorkerOs,
-    pub arch: WorkerArch,
+    pub os: crate::types::WorkerOs,
+    pub arch: crate::types::WorkerArch,
 }
 
 impl std::fmt::Display for UnsupportedWorkerTarget {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "unsupported worker target: {}-{}", self.arch.label(), self.os.label())
+        write!(formatter, "unsupported worker target: {}-{}", self.arch.as_str(), self.os.as_str())
     }
 }
 
@@ -193,33 +41,45 @@ impl std::error::Error for UnsupportedWorkerTarget {}
 
 impl WorkerTarget {
     #[must_use]
-    pub const fn os(self) -> WorkerOs {
+    pub const fn os(self) -> crate::types::WorkerOs {
         match self {
-            Self::X86_64Linux | Self::Aarch64Linux | Self::I686Linux => WorkerOs::Linux,
-            Self::X86_64Darwin | Self::Aarch64Darwin => WorkerOs::Darwin,
+            Self::X86_64Linux | Self::Aarch64Linux | Self::I686Linux => {
+                crate::types::WorkerOs::Linux
+            },
+            Self::X86_64Darwin | Self::Aarch64Darwin => crate::types::WorkerOs::Darwin,
         }
     }
 
     #[must_use]
-    pub const fn arch(self) -> WorkerArch {
+    pub const fn arch(self) -> crate::types::WorkerArch {
         match self {
-            Self::X86_64Linux | Self::X86_64Darwin => WorkerArch::X86_64,
-            Self::Aarch64Linux | Self::Aarch64Darwin => WorkerArch::Aarch64,
-            Self::I686Linux => WorkerArch::I686,
+            Self::X86_64Linux | Self::X86_64Darwin => crate::types::WorkerArch::X86_64,
+            Self::Aarch64Linux | Self::Aarch64Darwin => crate::types::WorkerArch::Aarch64,
+            Self::I686Linux => crate::types::WorkerArch::I686,
         }
     }
 
     pub const fn from_parts(
-        os: WorkerOs,
-        arch: WorkerArch,
+        os: crate::types::WorkerOs,
+        arch: crate::types::WorkerArch,
     ) -> Result<Self, UnsupportedWorkerTarget> {
         match (os, arch) {
-            (WorkerOs::Linux, WorkerArch::X86_64) => Ok(Self::X86_64Linux),
-            (WorkerOs::Linux, WorkerArch::Aarch64) => Ok(Self::Aarch64Linux),
-            (WorkerOs::Linux, WorkerArch::I686) => Ok(Self::I686Linux),
-            (WorkerOs::Darwin, WorkerArch::X86_64) => Ok(Self::X86_64Darwin),
-            (WorkerOs::Darwin, WorkerArch::Aarch64) => Ok(Self::Aarch64Darwin),
-            (WorkerOs::Darwin, WorkerArch::I686) => Err(UnsupportedWorkerTarget { os, arch }),
+            (crate::types::WorkerOs::Linux, crate::types::WorkerArch::X86_64) => {
+                Ok(Self::X86_64Linux)
+            },
+            (crate::types::WorkerOs::Linux, crate::types::WorkerArch::Aarch64) => {
+                Ok(Self::Aarch64Linux)
+            },
+            (crate::types::WorkerOs::Linux, crate::types::WorkerArch::I686) => Ok(Self::I686Linux),
+            (crate::types::WorkerOs::Darwin, crate::types::WorkerArch::X86_64) => {
+                Ok(Self::X86_64Darwin)
+            },
+            (crate::types::WorkerOs::Darwin, crate::types::WorkerArch::Aarch64) => {
+                Ok(Self::Aarch64Darwin)
+            },
+            (crate::types::WorkerOs::Darwin, crate::types::WorkerArch::I686) => {
+                Err(UnsupportedWorkerTarget { os, arch })
+            },
         }
     }
 }
@@ -385,14 +245,6 @@ macro_rules! validated_text {
     };
 }
 
-const fn is_slug(text: &str) -> bool {
-    database_runtime::is_words(text, SLUG_SIZE_MAX)
-}
-
-const fn is_worker_name(text: &str) -> bool {
-    database_runtime::is_words(text, WORKER_NAME_SIZE_MAX)
-}
-
 pub(crate) const fn is_label(text: &str) -> bool {
     let bytes = text.as_bytes();
     if bytes.is_empty() || bytes.len() > LABEL_SIZE_MAX {
@@ -411,81 +263,6 @@ pub(crate) const fn is_label(text: &str) -> bool {
     !word_starts
 }
 
-pub(crate) const fn is_github_login(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() || bytes.len() > 39 {
-        return false;
-    }
-    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
-        return false;
-    }
-    let mut prev_hyphen = false;
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => prev_hyphen = false,
-            b'-' if !prev_hyphen => prev_hyphen = true,
-            _ => return false,
-        }
-        index += 1;
-    }
-    true
-}
-
-const fn is_github_actor(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let base = if bytes.len() > 5
-        && bytes[bytes.len() - 5] == b'['
-        && bytes[bytes.len() - 4] == b'b'
-        && bytes[bytes.len() - 3] == b'o'
-        && bytes[bytes.len() - 2] == b't'
-        && bytes[bytes.len() - 1] == b']'
-    {
-        match text.split_at_checked(bytes.len() - 5) {
-            Some((prefix, _)) => prefix,
-            None => return false,
-        }
-    } else {
-        text
-    };
-    is_github_login(base)
-}
-
-const fn is_github_repo_name(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() || bytes.len() > 100 {
-        return false;
-    }
-    if matches!(bytes, b"." | b"..") {
-        return false;
-    }
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' => {},
-            _ => return false,
-        }
-        index += 1;
-    }
-    true
-}
-
-const fn is_git_commit(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    if bytes.len() != 40 {
-        return false;
-    }
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'0'..=b'9' | b'a'..=b'f' => {},
-            _ => return false,
-        }
-        index += 1;
-    }
-    true
-}
-
 const fn has_double(bytes: &[u8], target: u8) -> bool {
     let mut index = 1;
     while index < bytes.len() {
@@ -495,27 +272,6 @@ const fn has_double(bytes: &[u8], target: u8) -> bool {
         index += 1;
     }
     false
-}
-
-fn is_git_ref_name(text: &str) -> bool {
-    let Some(rest) = text.as_bytes().strip_prefix(b"refs/") else {
-        return false;
-    };
-    if rest.is_empty() || rest.len() > 250 {
-        return false;
-    }
-    if rest[rest.len() - 1] == b'/' || has_double(rest, b'.') || has_double(text.as_bytes(), b'/') {
-        return false;
-    }
-    let mut index = 0;
-    while index < rest.len() {
-        match rest[index] {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'/' | b'-' => {},
-            _ => return false,
-        }
-        index += 1;
-    }
-    true
 }
 
 const fn is_secret_name(text: &str) -> bool {
@@ -563,82 +319,6 @@ fn is_branch_pattern(text: &str) -> bool {
     true
 }
 
-pub(crate) const fn is_job_name(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() || bytes.len() > 128 {
-        return false;
-    }
-    if !bytes[0].is_ascii_alphanumeric() {
-        return false;
-    }
-    let mut index = 1;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b':' | b'/' | b'-' => {},
-            _ => return false,
-        }
-        index += 1;
-    }
-    true
-}
-
-fn is_summary_markdown(text: &str) -> bool {
-    !text.is_empty() && text.len() <= SUMMARY_MARKDOWN_BYTES_MAX && !text.contains('\0')
-}
-
-fn is_config_toml(text: &str) -> bool {
-    !text.is_empty() && text.len() <= CONFIG_TOML_BYTES_MAX && !text.contains('\0')
-}
-
-validated_text!(
-    CiSlug as crate::schema::sql_types::CiSlug,
-    "ci_slug",
-    is_slug,
-    "must be lowercase alphanumeric words joined by '-', at most 64 bytes"
-);
-
-validated_text!(
-    WorkerName as crate::schema::sql_types::CiWorkerName,
-    "ci_worker_name",
-    is_worker_name,
-    "must be lowercase alphanumeric words joined by '-', at most 64 bytes"
-);
-
-validated_text!(
-    GithubLogin as crate::schema::sql_types::GithubLogin,
-    "github_login",
-    is_github_login,
-    "must be a valid GitHub login (1-39 chars, alphanumeric with single hyphens)"
-);
-
-validated_text!(
-    GithubActor as crate::schema::sql_types::GithubActor,
-    "github_actor",
-    is_github_actor,
-    "must be a valid GitHub login or [bot] actor"
-);
-
-validated_text!(
-    GithubRepoName as crate::schema::sql_types::GithubRepoName,
-    "github_repo_name",
-    is_github_repo_name,
-    "must be a valid GitHub repository name (1-100 chars, not '.' or '..')"
-);
-
-validated_text!(
-    GitCommit as crate::schema::sql_types::GitCommit,
-    "git_commit",
-    is_git_commit,
-    "must be 40 lowercase hex digits"
-);
-
-validated_text!(
-    GitRefName as crate::schema::sql_types::GitRefName,
-    "git_ref_name",
-    is_git_ref_name,
-    "must be a valid git ref starting with 'refs/'"
-);
-
 validated_text!(
     SecretName as crate::schema::sql_types::SecretName,
     "secret_name",
@@ -653,33 +333,12 @@ validated_text!(
     "must start with 'refs/heads/' or 'refs/tags/' and never 'refs/pull/'"
 );
 
-validated_text!(
-    JobName as crate::schema::sql_types::JobName,
-    "job_name",
-    is_job_name,
-    "must start with alphanumeric and contain at most 128 valid job name chars"
-);
-
-validated_text!(
-    SummaryMarkdown as crate::schema::sql_types::CiSummaryMarkdown,
-    "ci_summary_markdown",
-    is_summary_markdown,
-    "must be 1..=65535 UTF-8 bytes without NUL"
-);
-
-validated_text!(
-    ConfigToml as crate::schema::sql_types::CiConfigToml,
-    "ci_config_toml",
-    is_config_toml,
-    "must be 1..=65536 UTF-8 bytes without NUL"
-);
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct DeployRef(GitRefName);
+pub struct DeployRef(crate::types::GitRefName);
 
 impl DeployRef {
     #[must_use]
-    pub fn from_git_ref(ref_name: &GitRefName) -> Option<Self> {
+    pub fn from_git_ref(ref_name: &crate::types::GitRefName) -> Option<Self> {
         let text = ref_name.as_str();
         if text.starts_with("refs/heads/") || text.starts_with("refs/tags/") {
             Some(Self(ref_name.clone()))
@@ -690,10 +349,10 @@ impl DeployRef {
 
     #[must_use]
     pub fn for_trigger_and_ref(
-        trigger_event: RunTriggerEvent,
-        ref_name: &GitRefName,
+        trigger_event: crate::types::RunTriggerEvent,
+        ref_name: &crate::types::GitRefName,
     ) -> Option<Self> {
-        if trigger_event == RunTriggerEvent::PullRequest {
+        if trigger_event == crate::types::RunTriggerEvent::PullRequest {
             return None;
         }
         Self::from_git_ref(ref_name)
@@ -874,7 +533,7 @@ impl
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrustedAuthors(Vec<GithubLogin>);
+pub struct TrustedAuthors(Vec<crate::types::GithubLogin>);
 
 impl TrustedAuthors {
     pub fn parse(items: Vec<String>) -> Result<Self, InvalidValue> {
@@ -887,7 +546,8 @@ impl TrustedAuthors {
         let mut parsed = Vec::with_capacity(items.len());
         let mut seen = std::collections::BTreeSet::new();
         for item in items {
-            let login = GithubLogin::parse(item)?;
+            let login = crate::types::GithubLogin::try_from(item)
+                .map_err(|error| InvalidValue(error.reason()))?;
             if !seen.insert(login.clone()) {
                 return Err(InvalidValue("duplicate trusted author"));
             }
@@ -897,7 +557,7 @@ impl TrustedAuthors {
     }
 
     #[must_use]
-    pub fn as_slice(&self) -> &[GithubLogin] {
+    pub fn as_slice(&self) -> &[crate::types::GithubLogin] {
         &self.0
     }
 
@@ -975,7 +635,7 @@ impl TrustPolicy {
     Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
 )]
 #[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>)]
-pub struct JobDependencies(Vec<JobName>);
+pub struct JobDependencies(Vec<crate::types::JobName>);
 
 impl JobDependencies {
     #[must_use]
@@ -983,14 +643,18 @@ impl JobDependencies {
         Self(Vec::new())
     }
 
-    pub fn parse(items: Vec<String>, self_name: &JobName) -> Result<Self, InvalidValue> {
+    pub fn parse(
+        items: Vec<String>,
+        self_name: &crate::types::JobName,
+    ) -> Result<Self, InvalidValue> {
         if items.len() > JOB_DEPENDENCIES_COUNT_MAX {
             return Err(InvalidValue("at most 64 job dependencies are allowed"));
         }
         let mut parsed = Vec::with_capacity(items.len());
         let mut seen = std::collections::BTreeSet::new();
         for item in items {
-            let dep = JobName::parse(item)?;
+            let dep = crate::types::JobName::try_from(item)
+                .map_err(|error| InvalidValue(error.reason()))?;
             if &dep == self_name {
                 return Err(InvalidValue("a job cannot depend on itself"));
             }
@@ -1009,7 +673,8 @@ impl JobDependencies {
         let mut parsed = Vec::with_capacity(items.len());
         let mut seen = std::collections::BTreeSet::new();
         for item in items {
-            let dep = JobName::parse(item)?;
+            let dep = crate::types::JobName::try_from(item)
+                .map_err(|error| InvalidValue(error.reason()))?;
             if !seen.insert(dep.clone()) {
                 return Err(InvalidValue("duplicate job dependency"));
             }
@@ -1019,7 +684,7 @@ impl JobDependencies {
     }
 
     #[must_use]
-    pub fn as_slice(&self) -> &[JobName] {
+    pub fn as_slice(&self) -> &[crate::types::JobName] {
         &self.0
     }
 
@@ -1364,14 +1029,14 @@ mod tests {
         let main = crate::types::ci::BranchPattern::parse("refs/heads/main").unwrap();
         let release = crate::types::ci::BranchPattern::parse("refs/tags/v*").unwrap();
         let main_ref = crate::types::ci::DeployRef::from_git_ref(
-            &crate::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+            &"refs/heads/main".parse::<crate::types::GitRefName>().unwrap(),
         )
         .unwrap();
         let tag_ref = crate::types::ci::DeployRef::from_git_ref(
-            &crate::types::ci::GitRefName::parse("refs/tags/v1.2.3").unwrap(),
+            &"refs/tags/v1.2.3".parse::<crate::types::GitRefName>().unwrap(),
         )
         .unwrap();
-        let pr_ref = crate::types::ci::GitRefName::parse("refs/pull/42/head").unwrap();
+        let pr_ref: crate::types::GitRefName = "refs/pull/42/head".parse().unwrap();
 
         assert!(main.matches_deploy_ref(&main_ref));
         assert!(!main.matches_deploy_ref(&tag_ref));
@@ -1380,15 +1045,15 @@ mod tests {
         assert!(crate::types::ci::DeployRef::from_git_ref(&pr_ref).is_none());
         assert!(
             crate::types::ci::DeployRef::for_trigger_and_ref(
-                crate::types::ci::RunTriggerEvent::PullRequest,
-                &crate::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+                crate::types::RunTriggerEvent::PullRequest,
+                &"refs/heads/main".parse::<crate::types::GitRefName>().unwrap(),
             )
             .is_none()
         );
         assert!(crate::types::ci::BranchPattern::parse("refs/pull/42/head").is_err());
-        assert!(crate::types::ci::GitRefName::parse("refs//main").is_err());
-        assert!(crate::types::ci::GitRefName::parse("refs/heads//main").is_err());
-        assert!(crate::types::ci::GitRefName::parse("refs/heads/a//b").is_err());
+        assert!("refs//main".parse::<crate::types::GitRefName>().is_err());
+        assert!("refs/heads//main".parse::<crate::types::GitRefName>().is_err());
+        assert!("refs/heads/a//b".parse::<crate::types::GitRefName>().is_err());
         assert!(crate::types::ci::BranchPattern::parse("refs/heads//main").is_err());
         assert!(crate::types::ci::BranchPattern::parse("refs/heads/a//b").is_err());
         assert!(crate::types::ci::BranchPattern::parse("refs/tags//v1").is_err());
@@ -1400,8 +1065,8 @@ mod tests {
         assert!(crate::types::ci::NixCapability::from_flags(true, true).is_ok());
         assert!(
             crate::types::ci::WorkerTarget::from_parts(
-                crate::types::ci::WorkerOs::Darwin,
-                crate::types::ci::WorkerArch::I686,
+                crate::types::WorkerOs::Darwin,
+                crate::types::WorkerArch::I686,
             )
             .is_err()
         );

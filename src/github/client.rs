@@ -562,8 +562,8 @@ struct CachedInstallation {
 }
 
 fn repo_cache_key(
-    owner: &database::types::ci::GithubLogin,
-    repo: &database::types::ci::GithubRepoName,
+    owner: &database::types::GithubLogin,
+    repo: &database::types::GithubRepoName,
 ) -> (String, String) {
     (owner.as_str().to_ascii_lowercase(), repo.as_str().to_ascii_lowercase())
 }
@@ -630,8 +630,8 @@ impl Client {
 
     pub async fn resolve_repo_installation(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
     ) -> Result<RepoInstallation, GithubError> {
         let key = repo_cache_key(owner, repo);
         {
@@ -646,8 +646,8 @@ impl Client {
 
     pub async fn refresh_repo_installation(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
     ) -> Result<RepoInstallation, GithubError> {
         let key = repo_cache_key(owner, repo);
         let evicted = {
@@ -689,8 +689,8 @@ impl Client {
 
     pub async fn evict_cached_installation(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
     ) {
         let key = repo_cache_key(owner, repo);
         let mut guard = self.installation_ids.lock().await;
@@ -699,8 +699,8 @@ impl Client {
 
     async fn initial_installation_id(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
         hint: Option<database::types::PositiveBigint>,
     ) -> Result<InitialInstallation, GithubError> {
         if let Some(hint_id) = hint {
@@ -726,7 +726,7 @@ impl Client {
     pub async fn mint_clone_token(
         &self,
         installation_id: database::types::PositiveBigint,
-        repository: &database::types::ci::GithubRepoName,
+        repository: &database::types::GithubRepoName,
     ) -> Result<zeroize::Zeroizing<String>, GithubError> {
         let jwt = self.private_key.sign_jwt_now(self.app_id)?;
         let path = format!("/app/installations/{}/access_tokens", *installation_id);
@@ -743,8 +743,8 @@ impl Client {
 
     pub async fn mint_clone_token_for_repo(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repository: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repository: &database::types::GithubRepoName,
         hint_installation_id: Option<database::types::PositiveBigint>,
     ) -> Result<features::github::MintedCloneToken, GithubError> {
         tokio::time::timeout(
@@ -757,8 +757,8 @@ impl Client {
 
     async fn mint_clone_token_for_repo_inner(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repository: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repository: &database::types::GithubRepoName,
         hint_installation_id: Option<database::types::PositiveBigint>,
     ) -> Result<features::github::MintedCloneToken, GithubError> {
         let initial = self.initial_installation_id(owner, repository, hint_installation_id).await?;
@@ -794,8 +794,8 @@ impl Client {
     pub async fn create_check_run(
         &self,
         installation_id: Option<database::types::PositiveBigint>,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
         payload: &CreateCheckRunRequest,
     ) -> Result<CreatedCheckRun, GithubError> {
         let path = format!("/repos/{}/{}/check-runs", owner.as_str(), repo.as_str());
@@ -825,8 +825,8 @@ impl Client {
     pub async fn update_check_run(
         &self,
         installation_id: Option<database::types::PositiveBigint>,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
         check_run_id: database::types::PositiveBigint,
         payload: &UpdateCheckRunRequest,
     ) -> Result<Option<database::types::PositiveBigint>, GithubError> {
@@ -856,8 +856,8 @@ impl Client {
 
     async fn send_with_installation_token<Req, Resp>(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
         hint_installation_id: Option<database::types::PositiveBigint>,
         method: http::Method,
         path: &str,
@@ -884,8 +884,8 @@ impl Client {
 
     async fn send_with_installation_token_inner<Req, Resp>(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
         hint_installation_id: Option<database::types::PositiveBigint>,
         method: http::Method,
         path: &str,
@@ -1076,8 +1076,8 @@ fn parse_access_token(raw: String) -> Result<zeroize::Zeroizing<String>, GithubE
 impl features::github::CloneTokenMinter for Client {
     fn mint_clone_token<'a>(
         &'a self,
-        owner: &'a database::types::ci::GithubLogin,
-        repository: &'a database::types::ci::GithubRepoName,
+        owner: &'a database::types::GithubLogin,
+        repository: &'a database::types::GithubRepoName,
         installation_id: Option<database::types::PositiveBigint>,
     ) -> std::pin::Pin<
         Box<

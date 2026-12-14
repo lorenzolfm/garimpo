@@ -75,7 +75,7 @@ impl std::fmt::Debug for WebhookSecret {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrustedSenders(Vec<database::types::ci::GithubLogin>);
+pub struct TrustedSenders(Vec<database::types::GithubLogin>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustedSendersError {
@@ -103,14 +103,12 @@ impl std::error::Error for TrustedSendersError {}
 impl TrustedSenders {
     #[must_use]
     pub fn default_owner() -> Self {
-        let owner = database::types::ci::GithubLogin::parse("lorenzolfm".to_owned())
+        let owner = database::types::GithubLogin::try_from("lorenzolfm".to_owned())
             .unwrap_or_else(|_| unreachable!("lorenzolfm is a valid GitHub login"));
         Self(vec![owner])
     }
 
-    pub fn try_new(
-        logins: Vec<database::types::ci::GithubLogin>,
-    ) -> Result<Self, TrustedSendersError> {
+    pub fn try_new(logins: Vec<database::types::GithubLogin>) -> Result<Self, TrustedSendersError> {
         if logins.is_empty() {
             return Err(TrustedSendersError::Empty);
         }
@@ -124,7 +122,7 @@ impl TrustedSenders {
     }
 
     #[must_use]
-    pub fn as_slice(&self) -> &[database::types::ci::GithubLogin] {
+    pub fn as_slice(&self) -> &[database::types::GithubLogin] {
         &self.0
     }
 
@@ -150,9 +148,9 @@ impl std::str::FromStr for TrustedSenders {
             if trimmed.is_empty() {
                 return Err(TrustedSendersError::Empty);
             }
-            let login = database::types::ci::GithubLogin::parse(trimmed.to_owned())
+            let login = database::types::GithubLogin::try_from(trimmed.to_owned())
                 .map_err(|error| TrustedSendersError::InvalidLogin(error.to_string()))?;
-            if !logins.iter().any(|existing: &database::types::ci::GithubLogin| {
+            if !logins.iter().any(|existing: &database::types::GithubLogin| {
                 existing.as_str().eq_ignore_ascii_case(login.as_str())
             }) {
                 logins.push(login);
@@ -206,8 +204,8 @@ impl std::fmt::Debug for MintedCloneToken {
 pub trait CloneTokenMinter: Send + Sync + 'static {
     fn mint_clone_token<'a>(
         &'a self,
-        owner: &'a database::types::ci::GithubLogin,
-        repository: &'a database::types::ci::GithubRepoName,
+        owner: &'a database::types::GithubLogin,
+        repository: &'a database::types::GithubRepoName,
         installation_id: Option<database::types::PositiveBigint>,
     ) -> std::pin::Pin<
         Box<dyn Future<Output = Result<MintedCloneToken, CloneTokenError>> + Send + 'a>,
@@ -304,12 +302,15 @@ impl crate::outbox::Message for ReportCheckRun {
 }
 
 #[must_use]
-pub const fn is_github_triggered(event: database::types::ci::RunTriggerEvent) -> bool {
-    matches!(
-        event,
-        database::types::ci::RunTriggerEvent::Push
-            | database::types::ci::RunTriggerEvent::PullRequest
-    )
+pub const fn is_github_triggered(event: database::types::RunTriggerEvent) -> bool {
+    match event {
+        database::types::RunTriggerEvent::Push | database::types::RunTriggerEvent::PullRequest => {
+            true
+        },
+        database::types::RunTriggerEvent::Manual
+        | database::types::RunTriggerEvent::Schedule
+        | database::types::RunTriggerEvent::Idle => false,
+    }
 }
 
 pub(crate) async fn enqueue_check_run_report(
@@ -353,15 +354,19 @@ pub const fn conclusion_for(
     match lifecycle {
         database::queries::ci_runs::JobLifecycle::Queued { .. }
         | database::queries::ci_runs::JobLifecycle::Leased { .. }
-        | database::queries::ci_runs::JobLifecycle::Running { .. } => None,
+        | database::queries::ci_runs::JobLifecycle::Running { .. }
+        | database::queries::ci_runs::JobLifecycle::Stopping { .. } => None,
         database::queries::ci_runs::JobLifecycle::Succeeded { .. } => {
             Some(CheckRunConclusion::Success)
         },
         database::queries::ci_runs::JobLifecycle::Failed { .. }
-        | database::queries::ci_runs::JobLifecycle::WorkerLost { .. } => {
+        | database::queries::ci_runs::JobLifecycle::WorkerLost { .. }
+        | database::queries::ci_runs::JobLifecycle::Crashed { .. }
+        | database::queries::ci_runs::JobLifecycle::Incomplete { .. } => {
             Some(CheckRunConclusion::Failure)
         },
-        database::queries::ci_runs::JobLifecycle::Cancelled { .. } => {
+        database::queries::ci_runs::JobLifecycle::Cancelled { .. }
+        | database::queries::ci_runs::JobLifecycle::Preempted { .. } => {
             Some(CheckRunConclusion::Cancelled)
         },
         database::queries::ci_runs::JobLifecycle::TimedOut { .. } => {
@@ -371,7 +376,7 @@ pub const fn conclusion_for(
 }
 
 #[must_use]
-pub fn check_run_name(job_name: &database::types::ci::JobName) -> String {
+pub fn check_run_name(job_name: &database::types::JobName) -> String {
     match job_name.as_str() {
         DEFAULT_JOB_NAME | "flake-check" => DEFAULT_CHECK_RUN_NAME.to_owned(),
         other => format!("garimpo / {other}"),
@@ -395,7 +400,8 @@ pub fn check_run_output_header(
             format!("Run #{} queued for `{}`.", *context.run.id, context.run.ref_name.as_str()),
         ),
         database::queries::ci_runs::JobLifecycle::Leased { .. }
-        | database::queries::ci_runs::JobLifecycle::Running { .. } => (
+        | database::queries::ci_runs::JobLifecycle::Running { .. }
+        | database::queries::ci_runs::JobLifecycle::Stopping { .. } => (
             format!("{name}: in progress"),
             format!("Run #{} running on `{}`.", *context.run.id, context.run.ref_name.as_str()),
         ),
@@ -463,6 +469,45 @@ pub fn check_run_output_header(
                 || {
                     format!(
                         "Run #{} lost its worker lease on `{}`.",
+                        *context.run.id,
+                        context.run.ref_name.as_str()
+                    )
+                },
+                |summary| summary.as_str().to_owned(),
+            ),
+        ),
+        database::queries::ci_runs::JobLifecycle::Crashed { summary_markdown, .. } => (
+            format!("{name}: crashed"),
+            summary_markdown.as_ref().map_or_else(
+                || {
+                    format!(
+                        "Run #{} crashed on `{}`.",
+                        *context.run.id,
+                        context.run.ref_name.as_str()
+                    )
+                },
+                |summary| summary.as_str().to_owned(),
+            ),
+        ),
+        database::queries::ci_runs::JobLifecycle::Incomplete { summary_markdown, .. } => (
+            format!("{name}: incomplete"),
+            summary_markdown.as_ref().map_or_else(
+                || {
+                    format!(
+                        "Run #{} ended incomplete on `{}`.",
+                        *context.run.id,
+                        context.run.ref_name.as_str()
+                    )
+                },
+                |summary| summary.as_str().to_owned(),
+            ),
+        ),
+        database::queries::ci_runs::JobLifecycle::Preempted { summary_markdown, .. } => (
+            format!("{name}: preempted"),
+            summary_markdown.as_ref().map_or_else(
+                || {
+                    format!(
+                        "Run #{} was preempted on `{}`.",
                         *context.run.id,
                         context.run.ref_name.as_str()
                     )
@@ -735,7 +780,7 @@ async fn ingest_github_webhook_inner(
     event_header: Option<&str>,
     signature_header: Option<&str>,
     payload: &[u8],
-) -> Result<(IngestWebhookOutcome, Option<database::types::ci::CiSlug>), database::Error> {
+) -> Result<(IngestWebhookOutcome, Option<database::types::ProjectSlug>), database::Error> {
     let Some(signature) = signature_header else {
         tracing::warn!("rejected GitHub webhook: missing X-Hub-Signature-256 header");
         return Ok((
@@ -971,7 +1016,7 @@ async fn ingest_github_webhook_inner(
             database::types::ci::TrustPolicy::TrustedAuthorsOnly { authors, .. } => authors
                 .as_slice()
                 .iter()
-                .map(database::types::ci::GithubLogin::as_str)
+                .map(database::types::GithubLogin::as_str)
                 .filter(|login| trusted_senders.contains_login(login))
                 .collect(),
             database::types::ci::TrustPolicy::AnyAuthor => Vec::new(),
@@ -1081,15 +1126,15 @@ fn build_create_run_input(
 ) -> Result<database::queries::ci_runs::CreateRunInput, String> {
     let sender =
         event.sender_login().ok_or_else(|| "webhook payload is missing sender.login".to_owned())?;
-    let actor = database::types::ci::GithubActor::parse(sender.to_owned())
+    let actor = database::types::GithubActor::try_from(sender.to_owned())
         .map_err(|error| format!("invalid actor: {error}"))?;
-    let head_sha = database::types::ci::GitCommit::parse(event.commit_sha().to_owned())
+    let head_sha = database::types::Commit::try_from(event.commit_sha().to_owned())
         .map_err(|error| format!("invalid head_sha: {error}"))?;
 
     let (trigger, ref_name) = match event {
         project_config::WebhookEvent::Push(push) => {
             let ref_name =
-                database::types::ci::GitRefName::parse(format!("refs/heads/{}", push.branch()))
+                database::types::GitRefName::try_from(format!("refs/heads/{}", push.branch()))
                     .map_err(|error| format!("invalid ref_name: {error}"))?;
             (database::queries::ci_runs::RunTrigger::Push { base_sha: None }, ref_name)
         },
@@ -1097,13 +1142,13 @@ fn build_create_run_input(
             let raw_base_sha = pull_request.base_sha().ok_or_else(|| {
                 "pull_request payload is missing pull_request.base.sha".to_owned()
             })?;
-            let base_sha = database::types::ci::GitCommit::parse(raw_base_sha.to_owned())
+            let base_sha = database::types::Commit::try_from(raw_base_sha.to_owned())
                 .map_err(|error| format!("invalid base_sha: {error}"))?;
             let raw_number = i32::try_from(pull_request.number().get())
                 .map_err(|_| "pull_request number exceeds positive integer range".to_owned())?;
             let pr_number = database::types::PositiveInteger::try_from(raw_number)
                 .map_err(|error| format!("invalid pr_number: {error}"))?;
-            let ref_name = database::types::ci::GitRefName::parse(format!(
+            let ref_name = database::types::GitRefName::try_from(format!(
                 "refs/pull/{}/head",
                 pull_request.number()
             ))
@@ -1112,7 +1157,7 @@ fn build_create_run_input(
         },
     };
 
-    let job_name = database::types::ci::JobName::parse(DEFAULT_JOB_NAME.to_owned())
+    let job_name = database::types::JobName::try_from(DEFAULT_JOB_NAME.to_owned())
         .unwrap_or_else(|_| unreachable!("DEFAULT_JOB_NAME is a valid JobName"));
     let depends_on = database::types::ci::JobDependencies::parse(Vec::new(), &job_name)
         .unwrap_or_else(|_| unreachable!("empty job dependencies are valid"));
@@ -1130,9 +1175,9 @@ fn build_create_run_input(
         actor,
         jobs: vec![database::queries::ci_runs::NewJobSpec {
             name: job_name,
-            kind: database::types::ci::JobKind::Step,
+            kind: database::types::JobKind::Step,
             depends_on,
-            required_arch: database::types::ci::WorkerArch::X86_64,
+            required_arch: database::types::WorkerArch::X86_64,
             required_labels: project.default_labels.clone(),
             spec_json,
             max_attempts,
@@ -1227,10 +1272,9 @@ mod tests {
     #[test]
     fn check_run_name_and_details_url_match_walking_skeleton() {
         let default_name =
-            database::types::ci::JobName::parse(crate::github::DEFAULT_JOB_NAME.to_owned())
-                .unwrap();
+            database::types::JobName::try_from(crate::github::DEFAULT_JOB_NAME.to_owned()).unwrap();
         assert_eq!(crate::github::check_run_name(&default_name), "garimpo / nix flake check");
-        let custom = database::types::ci::JobName::parse("clippy".to_owned()).unwrap();
+        let custom = database::types::JobName::try_from("clippy".to_owned()).unwrap();
         assert_eq!(crate::github::check_run_name(&custom), "garimpo / clippy");
         let run_id = database::types::RunId::try_from(42).unwrap();
         assert_eq!(

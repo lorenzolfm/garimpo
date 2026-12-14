@@ -47,10 +47,10 @@ enum RawVisibility {
 }
 
 impl RawVisibility {
-    const fn into_db(self) -> database::types::ci::ProjectVisibility {
+    const fn into_db(self) -> database::types::ProjectVisibility {
         match self {
-            Self::Public => database::types::ci::ProjectVisibility::Public,
-            Self::Private => database::types::ci::ProjectVisibility::Private,
+            Self::Public => database::types::ProjectVisibility::Public,
+            Self::Private => database::types::ProjectVisibility::Private,
         }
     }
 }
@@ -98,19 +98,16 @@ fn invalid_field(location: impl Into<String>, message: impl Into<String>) -> Pro
 fn parse_repo_pair(
     location: &str,
     raw: &str,
-) -> Result<
-    (database::types::ci::GithubLogin, database::types::ci::GithubRepoName),
-    ProjectsFileError,
-> {
+) -> Result<(database::types::GithubLogin, database::types::GithubRepoName), ProjectsFileError> {
     let Some((raw_owner, raw_repo)) = raw.split_once('/') else {
         return Err(invalid_field(location, "must be 'owner/repo'"));
     };
     if raw_repo.contains('/') {
         return Err(invalid_field(location, "must be 'owner/repo' with a single '/'"));
     }
-    let owner = database::types::ci::GithubLogin::parse(raw_owner.to_owned())
+    let owner = database::types::GithubLogin::try_from(raw_owner.to_owned())
         .map_err(|error| invalid_field(location, format!("owner: {error}")))?;
-    let repo = database::types::ci::GithubRepoName::parse(raw_repo.to_owned())
+    let repo = database::types::GithubRepoName::try_from(raw_repo.to_owned())
         .map_err(|error| invalid_field(location, format!("repo: {error}")))?;
     Ok((owner, repo))
 }
@@ -147,7 +144,7 @@ pub fn parse_projects_toml(
     let default_visibility = parsed
         .defaults
         .visibility
-        .map_or(database::types::ci::ProjectVisibility::Private, RawVisibility::into_db);
+        .map_or(database::types::ProjectVisibility::Private, RawVisibility::into_db);
     let default_trusted_authors = parsed
         .defaults
         .trusted_authors
@@ -169,7 +166,7 @@ pub fn parse_projects_toml(
         let prefix = format!("projects[{index}]");
         let (github_owner, github_repo) = parse_repo_pair(&format!("{prefix}.repo"), &entry.repo)?;
         let slug_text = entry.slug.unwrap_or_else(|| github_repo.as_str().to_ascii_lowercase());
-        let slug = database::types::ci::CiSlug::parse(slug_text)
+        let slug = database::types::ProjectSlug::try_from(slug_text)
             .map_err(|error| invalid_field(format!("{prefix}.slug"), error.to_string()))?;
         let github_repo_id = database::types::PositiveBigint::try_from(entry.github_repo_id)
             .map_err(|_| invalid_field(format!("{prefix}.github_repo_id"), "must be positive"))?;
@@ -220,7 +217,7 @@ pub fn parse_projects_toml(
         let config_override_toml = entry
             .config_override_toml
             .map(|raw_override| {
-                database::types::ci::ConfigToml::parse(raw_override).map_err(|error| {
+                database::types::ConfigToml::try_from(raw_override).map_err(|error| {
                     invalid_field(format!("{prefix}.config_override_toml"), error.to_string())
                 })
             })
@@ -263,7 +260,7 @@ pub struct ReconcileSummary {
 #[must_use]
 pub enum ReconcileDeclaredOutcome {
     Reconciled(ReconcileSummary),
-    Conflict { slug: database::types::ci::CiSlug },
+    Conflict { slug: database::types::ProjectSlug },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,7 +268,7 @@ pub enum ReconcileDeclaredOutcome {
 pub enum ReconcileProjectsOutcome {
     Reconciled(ReconcileSummary),
     InvalidFile(ProjectsFileError),
-    Conflict { slug: database::types::ci::CiSlug },
+    Conflict { slug: database::types::ProjectSlug },
 }
 
 pub async fn reconcile_declared_projects(
@@ -545,12 +542,12 @@ enabled = false
         assert_eq!(declared[0].github_repo.as_str(), "ci");
         assert_eq!(*declared[0].github_repo_id, 101);
         assert_eq!(declared[0].installation.installation_id().map(|id| *id), Some(700));
-        assert_eq!(declared[0].visibility, database::types::ci::ProjectVisibility::Public);
+        assert_eq!(declared[0].visibility, database::types::ProjectVisibility::Public);
         assert!(declared[0].enabled);
         assert_eq!(declared[0].default_labels.to_strings(), ["nix", "homelab-2"]);
 
         assert_eq!(declared[1].slug.as_str(), "elo");
-        assert_eq!(declared[1].visibility, database::types::ci::ProjectVisibility::Private);
+        assert_eq!(declared[1].visibility, database::types::ProjectVisibility::Private);
         assert!(!declared[1].enabled);
         assert_eq!(declared[1].default_labels.to_strings(), ["nix"]);
     }

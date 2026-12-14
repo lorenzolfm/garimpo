@@ -43,7 +43,7 @@ pub(crate) enum SentinelCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PairingTokenCreateArgs {
-    pub(crate) machine: database::types::ci::WorkerName,
+    pub(crate) machine: database::types::WorkerName,
     pub(crate) ttl: database::queries::ci_workers::PairingTokenTtl,
     pub(crate) labels: database::types::ci::Labels,
 }
@@ -56,7 +56,7 @@ pub(crate) enum PairingTokenCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WorkerCommand {
     List,
-    Revoke { machine: database::types::ci::WorkerName },
+    Revoke { machine: database::types::WorkerName },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -391,7 +391,7 @@ fn parse_pairing_token_create(args: &[&str]) -> Result<PairingTokenCreateArgs, U
     }
     let machine_raw =
         machine.ok_or(UsageError::InvalidPairingTokenArgs("--machine <name> is required"))?;
-    let machine = database::types::ci::WorkerName::parse(machine_raw.to_owned()).map_err(|_| {
+    let machine = database::types::WorkerName::try_from(machine_raw.to_owned()).map_err(|_| {
         UsageError::InvalidPairingTokenArgs(
             "--machine must be lowercase alphanumeric words joined by '-', at most 64 bytes",
         )
@@ -411,7 +411,7 @@ fn parse_pairing_token_create(args: &[&str]) -> Result<PairingTokenCreateArgs, U
     Ok(PairingTokenCreateArgs { machine, ttl, labels })
 }
 
-fn parse_worker_revoke(args: &[&str]) -> Result<database::types::ci::WorkerName, UsageError> {
+fn parse_worker_revoke(args: &[&str]) -> Result<database::types::WorkerName, UsageError> {
     let mut machine: Option<&str> = None;
     let mut index = 0;
     while index < args.len() {
@@ -430,7 +430,7 @@ fn parse_worker_revoke(args: &[&str]) -> Result<database::types::ci::WorkerName,
     }
     let machine_raw =
         machine.ok_or(UsageError::InvalidWorkerArgs("--machine <name> is required"))?;
-    database::types::ci::WorkerName::parse(machine_raw.to_owned()).map_err(|_| {
+    database::types::WorkerName::try_from(machine_raw.to_owned()).map_err(|_| {
         UsageError::InvalidWorkerArgs(
             "--machine must be lowercase alphanumeric words joined by '-', at most 64 bytes",
         )
@@ -977,9 +977,9 @@ async fn worker_list(
             "{}\t{}\t{}\t{}/{}\t{}",
             *worker.id,
             worker.name.as_str(),
-            worker.lifecycle.status().label(),
-            worker.target.os().label(),
-            worker.target.arch().label(),
+            worker.lifecycle.status().as_str(),
+            worker.target.os().as_str(),
+            worker.target.arch().as_str(),
             worker.last_heartbeat_at
         )
         .map_err(|error| format!("admin worker list: {error}"))?;
@@ -989,7 +989,7 @@ async fn worker_list(
 
 pub(crate) async fn admin_worker_revoke(
     settings: crate::environment::Settings,
-    machine: database::types::ci::WorkerName,
+    machine: database::types::WorkerName,
 ) -> Result<(), String> {
     let crate::environment::Settings { database_url, .. } = settings;
     let (database, close_pool) =
@@ -1006,7 +1006,7 @@ pub(crate) async fn admin_worker_revoke(
 async fn worker_revoke(
     database: &database_runtime::Database,
     sessions: &database_runtime::Sessions,
-    machine: &database::types::ci::WorkerName,
+    machine: &database::types::WorkerName,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
     let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
@@ -1792,7 +1792,7 @@ mod tests {
             crate::commands::Command::Admin(crate::commands::AdminCommand::PairingToken(
                 crate::commands::PairingTokenCommand::Create(
                     crate::commands::PairingTokenCreateArgs {
-                        machine: database::types::ci::WorkerName::parse("homelab-2").unwrap(),
+                        machine: database::types::WorkerName::try_from("homelab-2").unwrap(),
                         ttl: database::queries::ci_workers::PairingTokenTtl::try_new(
                             std::time::Duration::from_hours(24),
                         )
@@ -1814,7 +1814,7 @@ mod tests {
             crate::commands::Command::Admin(crate::commands::AdminCommand::PairingToken(
                 crate::commands::PairingTokenCommand::Create(
                     crate::commands::PairingTokenCreateArgs {
-                        machine: database::types::ci::WorkerName::parse("desktop").unwrap(),
+                        machine: database::types::WorkerName::try_from("desktop").unwrap(),
                         ttl: database::queries::ci_workers::PairingTokenTtl::try_new(
                             features::ci_workers::PAIRING_TOKEN_TTL_DEFAULT,
                         )
@@ -1835,7 +1835,7 @@ mod tests {
             parse(&["admin", "worker", "revoke", "--machine", "homelab-2"]),
             Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
                 crate::commands::WorkerCommand::Revoke {
-                    machine: database::types::ci::WorkerName::parse("homelab-2").unwrap(),
+                    machine: database::types::WorkerName::try_from("homelab-2").unwrap(),
                 }
             )))
         );
@@ -1870,7 +1870,7 @@ mod tests {
     #[tokio::test]
     async fn pairing_token_create_binds_machine_and_worker_revoke_allows_repair() {
         let (_test_database, database, sessions, _client) = setup().await;
-        let machine = database::types::ci::WorkerName::parse("homelab-2").unwrap();
+        let machine = database::types::WorkerName::try_from("homelab-2").unwrap();
         let args = crate::commands::PairingTokenCreateArgs {
             machine: machine.clone(),
             ttl: database::queries::ci_workers::PairingTokenTtl::try_new(
@@ -1918,7 +1918,7 @@ mod tests {
             features::ci_workers::pair_worker(
                 &pool,
                 &token,
-                database::types::ci::WorkerName::parse("other-box").unwrap(),
+                database::types::WorkerName::try_from("other-box").unwrap(),
                 database::types::ci::WorkerTarget::X86_64Linux,
                 hardware,
                 capabilities,

@@ -47,7 +47,7 @@ pub struct IssuedPairingToken {
 pub async fn create_pairing_token(
     pool: &database::Pool,
     labels: &database::types::ci::Labels,
-    machine_name: Option<database::types::ci::WorkerName>,
+    machine_name: Option<database::types::WorkerName>,
     ttl: database::queries::ci_workers::PairingTokenTtl,
 ) -> Result<IssuedPairingToken, Error> {
     let (token, digest) = generate_token()?;
@@ -84,7 +84,7 @@ pub enum PairOutcome {
 pub async fn pair_worker(
     pool: &database::Pool,
     pairing_token: &str,
-    name: database::types::ci::WorkerName,
+    name: database::types::WorkerName,
     target: database::types::ci::WorkerTarget,
     hardware: database::queries::ci_workers::WorkerHardware,
     capabilities: database::types::ci::WorkerCapabilities,
@@ -215,7 +215,7 @@ pub async fn revoke_worker(
 
 pub async fn revoke_worker_by_name(
     pool: &database::Pool,
-    name: &database::types::ci::WorkerName,
+    name: &database::types::WorkerName,
 ) -> Result<database::queries::ci_workers::RevokeWorkerOutcome, database::Error> {
     let name = name.clone();
     let (outcome, events) = pool
