@@ -271,6 +271,7 @@
             "runner"
             "scheduler"
             "seal"
+            "sentinel"
             "stop"
             "totp"
             "webauthn"

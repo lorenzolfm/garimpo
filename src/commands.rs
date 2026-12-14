@@ -19,6 +19,8 @@ commands:
   admin worker revoke --machine <name>
                           revoke an active worker so it cannot lease jobs \
                           (frees name for re-pairing)
+  sentinel sweep [--act] [--bodies]
+                          run one Sentinel sweep against Grafana and GitHub
   --version               print garimpo version
   --help                  show this help message";
 
@@ -29,8 +31,14 @@ const _: () = assert!(matches!(USAGE.as_bytes(), [_, ..]));
 pub(crate) enum Command {
     Serve,
     Admin(AdminCommand),
+    Sentinel(SentinelCommand),
     Version,
     Help,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SentinelCommand {
+    Sweep(garimpo::sentinel::sweep::Options),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +116,9 @@ pub(crate) enum UsageError {
     MissingWorkerSubcommand,
     UnknownWorkerSubcommand,
     InvalidWorkerArgs(&'static str),
+    MissingSentinelSubcommand,
+    UnknownSentinelSubcommand,
+    InvalidSentinelSweepArgs(&'static str),
 }
 
 impl std::fmt::Display for UsageError {
@@ -146,6 +157,15 @@ impl std::fmt::Display for UsageError {
             Self::UnknownWorkerSubcommand => write!(f, "unknown worker subcommand\n\n{USAGE}"),
             Self::InvalidWorkerArgs(reason) => {
                 write!(f, "invalid arguments for 'admin worker': {reason}\n\n{USAGE}")
+            },
+            Self::MissingSentinelSubcommand => {
+                write!(f, "missing sentinel subcommand\n\n{USAGE}")
+            },
+            Self::UnknownSentinelSubcommand => {
+                write!(f, "unknown sentinel subcommand\n\n{USAGE}")
+            },
+            Self::InvalidSentinelSweepArgs(reason) => {
+                write!(f, "invalid arguments for 'sentinel sweep': {reason}\n\n{USAGE}")
             },
         }
     }
@@ -417,6 +437,22 @@ fn parse_worker_revoke(args: &[&str]) -> Result<database::types::ci::WorkerName,
     })
 }
 
+fn parse_sentinel_sweep(args: &[&str]) -> Result<garimpo::sentinel::sweep::Options, UsageError> {
+    let mut options = garimpo::sentinel::sweep::Options::default();
+    for &flag in args {
+        let slot = match flag {
+            "--act" => &mut options.act,
+            "--bodies" => &mut options.bodies,
+            _ => return Err(UsageError::InvalidSentinelSweepArgs("unknown flag")),
+        };
+        if *slot {
+            return Err(UsageError::InvalidSentinelSweepArgs("flag given twice"));
+        }
+        *slot = true;
+    }
+    Ok(options)
+}
+
 impl Command {
     pub(crate) fn parse(
         arguments: impl IntoIterator<Item = std::ffi::OsString>,
@@ -466,6 +502,11 @@ impl Command {
                     [_, ..] => Err(UsageError::UnexpectedAdminArgument(email_cmd)),
                 }
             },
+            ["sentinel"] => Err(UsageError::MissingSentinelSubcommand),
+            ["sentinel", "sweep", rest @ ..] => {
+                Ok(Self::Sentinel(SentinelCommand::Sweep(parse_sentinel_sweep(rest)?)))
+            },
+            ["sentinel", _, ..] => Err(UsageError::UnknownSentinelSubcommand),
             [command, rest @ ..] => {
                 let command = match *command {
                     "serve" => Self::Serve,
@@ -490,6 +531,70 @@ pub(crate) fn write_usage(out: &mut impl std::io::Write) -> std::io::Result<()> 
 pub(crate) fn write_version(out: &mut impl std::io::Write) -> std::io::Result<()> {
     writeln!(out, "garimpo {VERSION}")?;
     out.flush()
+}
+
+pub(crate) async fn sentinel_sweep(
+    settings: crate::environment::SentinelSettings,
+    options: garimpo::sentinel::sweep::Options,
+) -> Result<std::process::ExitCode, String> {
+    let text = read_bounded(&settings.config, sentinel::config::CONFIG_BYTES_MAX)
+        .map_err(|error| format!("SENTINEL_CONFIG={}: {error}", settings.config.display()))?;
+    let config = sentinel::config::parse(&text)
+        .map_err(|error| format!("SENTINEL_CONFIG={}: {error}", settings.config.display()))?;
+    let ca_cert = settings.ca_cert_file.as_deref();
+    let grafana = garimpo::sentinel::http::Client::new(
+        settings.grafana_url,
+        ca_cert,
+        garimpo::sentinel::http::Token::read(&settings.grafana_token_file)
+            .map_err(|error| format!("GRAFANA_TOKEN_FILE: {error}"))?,
+        garimpo::sentinel::grafana::ACCEPT,
+    )
+    .map_err(|error| error.to_string())?;
+    let github = garimpo::sentinel::http::Client::new(
+        settings.github_api,
+        ca_cert,
+        garimpo::sentinel::http::Token::read(&settings.github_token_file)
+            .map_err(|error| format!("GITHUB_TOKEN_FILE: {error}"))?,
+        garimpo::sentinel::github::ACCEPT,
+    )
+    .map_err(|error| error.to_string())?
+    .with_header("x-github-api-version", garimpo::sentinel::github::API_VERSION);
+    let (grafana, github) = (
+        garimpo::sentinel::grafana::Grafana::new(grafana),
+        garimpo::sentinel::github::GitHub::new(github),
+    );
+    let clients = garimpo::sentinel::sweep::Clients {
+        grafana: &grafana,
+        github: &github,
+        login: settings.github_login.as_deref(),
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a sweep runs outside the database, so the wall clock is its one time"
+    )]
+    let now = time::OffsetDateTime::now_utc();
+    let mut out = std::io::stdout();
+    let outcome = garimpo::sentinel::sweep::sweep(&config, &clients, now, options, &mut out)
+        .await
+        .map_err(|error| format!("sentinel sweep: {error}"))?;
+    std::io::Write::flush(&mut out)
+        .map_err(|error| format!("sentinel sweep: flushing output: {error}"))?;
+    if outcome.clean() {
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
+    Ok(std::process::ExitCode::FAILURE)
+}
+
+fn read_bounded(path: &std::path::Path, max: usize) -> Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, limit), &mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > max {
+        return Err(format!("over {max} bytes"));
+    }
+    String::from_utf8(bytes).map_err(|error| error.to_string())
 }
 
 pub(crate) async fn admin_create(settings: crate::environment::Settings) -> Result<(), String> {
@@ -1738,5 +1843,53 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(repaired, features::ci_workers::PairOutcome::Paired { .. }));
+    }
+
+    #[test]
+    fn parses_sentinel_sweep_command_and_refuses_bad_flags() {
+        assert_eq!(
+            parse(&["sentinel", "sweep"]),
+            Ok(crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(
+                garimpo::sentinel::sweep::Options { act: false, bodies: false }
+            )))
+        );
+        assert_eq!(
+            parse(&["sentinel", "sweep", "--act"]),
+            Ok(crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(
+                garimpo::sentinel::sweep::Options { act: true, bodies: false }
+            )))
+        );
+        assert_eq!(
+            parse(&["sentinel", "sweep", "--bodies", "--act"]),
+            Ok(crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(
+                garimpo::sentinel::sweep::Options { act: true, bodies: true }
+            )))
+        );
+        for bad in [
+            &["sentinel"][..],
+            &["sentinel", "other"][..],
+            &["sentinel", "sweep", "--act", "--act"][..],
+            &["sentinel", "sweep", "--bodies", "--bodies"][..],
+            &["sentinel", "sweep", "--dry-run"][..],
+        ] {
+            let error = parse(bad).unwrap_err();
+            assert!(error.to_string().ends_with(crate::commands::USAGE), "{bad:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn sentinel_config_read_is_bounded_and_reports_missing_files() {
+        let directory = std::env::temp_dir().join(format!("garimpo-cmd-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let exact = directory.join("exact.toml");
+        std::fs::write(&exact, "abcde").unwrap();
+        assert_eq!(crate::commands::read_bounded(&exact, 5).unwrap(), "abcde");
+        let over = crate::commands::read_bounded(&exact, 4).unwrap_err();
+        assert_eq!(over, "over 4 bytes");
+        let utf8 = directory.join("utf8.toml");
+        std::fs::write(&utf8, "aaaé").unwrap();
+        assert_eq!(crate::commands::read_bounded(&utf8, 3).unwrap_err(), "over 3 bytes");
+        assert!(crate::commands::read_bounded(&directory.join("missing.toml"), 10).is_err());
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 }
