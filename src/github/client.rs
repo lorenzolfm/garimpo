@@ -8,6 +8,10 @@ pub const GITHUB_ACCEPT: &str = "application/vnd.github+json";
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2_500);
 const OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(8_000);
 const TOKEN_CACHE_TTL: std::time::Duration = std::time::Duration::from_mins(50);
+const JWT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(480);
+const IDLE_CONNECTIONS_MAX: usize = 8;
+const IDLE_CONNECTION_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const JOB_LOCKS_PRUNE_THRESHOLD: usize = 256;
 const TOKEN_CACHE_ENTRIES_MAX: usize = 64;
 const INSTALLATION_CACHE_ENTRIES_MAX: usize = 512;
 const ACCESS_TOKEN_BYTES_MAX: usize = 4_096;
@@ -243,6 +247,12 @@ pub struct TransportRequest<'a> {
     pub json_body: Option<bytes::Bytes>,
 }
 
+struct PooledConnection {
+    sender: hyper::client::conn::http1::SendRequest<http_body_util::Full<bytes::Bytes>>,
+    _driver: AbortOnDrop,
+    idle_since: tokio::time::Instant,
+}
+
 #[derive(Clone)]
 pub struct HttpTransport {
     base_url: ApiBaseUrl,
@@ -250,6 +260,7 @@ pub struct HttpTransport {
     request_timeout: std::time::Duration,
     response_body_max_bytes: usize,
     response_frames_max: usize,
+    pool: std::sync::Arc<std::sync::Mutex<Vec<PooledConnection>>>,
 }
 
 impl std::fmt::Debug for HttpTransport {
@@ -276,7 +287,14 @@ impl HttpTransport {
             Scheme::Https => Some(std::sync::Arc::new(load_tls_config(ca_cert_file)?)),
         };
         let response_frames_max = response_body_max_bytes.div_ceil(256).max(RESPONSE_FRAMES_MAX);
-        Ok(Self { base_url, tls, request_timeout, response_body_max_bytes, response_frames_max })
+        Ok(Self {
+            base_url,
+            tls,
+            request_timeout,
+            response_body_max_bytes,
+            response_frames_max,
+            pool: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        })
     }
 
     #[must_use]
@@ -297,37 +315,61 @@ impl HttpTransport {
     ) -> Result<(http::StatusCode, bytes::Bytes), TransportError> {
         assert!(request.path_and_query.starts_with('/'));
         let uri_path = self.base_url.full_path(request.path_and_query);
-        let mut builder = http::Request::builder()
-            .method(request.method)
-            .uri(&uri_path)
-            .header(http::header::HOST, &self.base_url.authority)
-            .header(request.auth_header.0, request.auth_header.1)
-            .header(http::header::ACCEPT, request.accept)
-            .header(http::header::USER_AGENT, request.user_agent)
-            .header(http::header::CONNECTION, "close");
-        for (name, value) in request.extra_headers {
-            builder = builder.header(name, value);
-        }
-        let payload = match request.json_body {
-            Some(bytes) => {
-                builder = builder.header(http::header::CONTENT_TYPE, "application/json");
-                bytes
-            },
-            None => bytes::Bytes::new(),
-        };
-        let http_request = builder
-            .body(http_body_util::Full::new(payload))
-            .map_err(|error| TransportError::Transport(format!("request build failed: {error}")))?;
-
-        tokio::time::timeout(self.request_timeout, self.execute(http_request))
+        tokio::time::timeout(self.request_timeout, self.execute(&uri_path, &request))
             .await
             .map_err(|_| TransportError::Timeout { after: self.request_timeout })?
     }
 
-    async fn execute(
+    fn build_http_request(
         &self,
-        request: http::Request<http_body_util::Full<bytes::Bytes>>,
-    ) -> Result<(http::StatusCode, bytes::Bytes), TransportError> {
+        uri_path: &str,
+        request: &TransportRequest<'_>,
+    ) -> Result<http::Request<http_body_util::Full<bytes::Bytes>>, TransportError> {
+        let mut builder = http::Request::builder()
+            .method(request.method.clone())
+            .uri(uri_path)
+            .header(http::header::HOST, &self.base_url.authority)
+            .header(request.auth_header.0.clone(), request.auth_header.1.clone())
+            .header(http::header::ACCEPT, request.accept)
+            .header(http::header::USER_AGENT, request.user_agent);
+        for (name, value) in request.extra_headers {
+            builder = builder.header(name, value);
+        }
+        let payload = match request.json_body.as_ref() {
+            Some(bytes) => {
+                builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+                bytes.clone()
+            },
+            None => bytes::Bytes::new(),
+        };
+        builder
+            .body(http_body_util::Full::new(payload))
+            .map_err(|error| TransportError::Transport(format!("request build failed: {error}")))
+    }
+
+    fn pop_pooled(&self) -> Option<PooledConnection> {
+        let now = tokio::time::Instant::now();
+        let mut guard = self.pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|conn| {
+            !conn.sender.is_closed()
+                && now.saturating_duration_since(conn.idle_since) < IDLE_CONNECTION_TTL
+        });
+        guard.pop()
+    }
+
+    fn return_pooled(&self, mut conn: PooledConnection) {
+        if conn.sender.is_closed() {
+            return;
+        }
+        conn.idle_since = tokio::time::Instant::now();
+        let mut guard = self.pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|entry| !entry.sender.is_closed());
+        if guard.len() < IDLE_CONNECTIONS_MAX {
+            guard.push(conn);
+        }
+    }
+
+    async fn connect(&self) -> Result<PooledConnection, TransportError> {
         let connect_host =
             self.base_url.host.trim_start_matches('[').trim_end_matches(']').to_owned();
         let tcp = tokio::net::TcpStream::connect((connect_host.as_str(), self.base_url.port))
@@ -335,7 +377,7 @@ impl HttpTransport {
             .map_err(|error| TransportError::Transport(format!("connect failed: {error}")))?;
         drop(tcp.set_nodelay(true));
 
-        let (response, driver) = if let Some(tls_config) = self.tls.as_ref() {
+        let (sender, driver) = if let Some(tls_config) = self.tls.as_ref() {
             let server_name = rustls_pki_types::ServerName::try_from(connect_host)
                 .map_err(|error| TransportError::TlsConfig(format!("invalid host: {error}")))?;
             let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::clone(tls_config));
@@ -344,32 +386,60 @@ impl HttpTransport {
                 .await
                 .map_err(|error| TransportError::Transport(format!("TLS handshake: {error}")))?;
             let io = hyper_util::rt::TokioIo::new(tls_stream);
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            let (sender, conn) = hyper::client::conn::http1::handshake(io)
                 .await
                 .map_err(|error| TransportError::Transport(format!("HTTP handshake: {error}")))?;
             let driver = AbortOnDrop(tokio::spawn(async move {
                 drop(conn.await);
             }));
-            let response = sender
-                .send_request(request)
-                .await
-                .map_err(|error| TransportError::Transport(format!("HTTP send: {error}")))?;
-            (response, driver)
+            (sender, driver)
         } else {
             let io = hyper_util::rt::TokioIo::new(tcp);
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            let (sender, conn) = hyper::client::conn::http1::handshake(io)
                 .await
                 .map_err(|error| TransportError::Transport(format!("HTTP handshake: {error}")))?;
             let driver = AbortOnDrop(tokio::spawn(async move {
                 drop(conn.await);
             }));
-            let response = sender
-                .send_request(request)
-                .await
-                .map_err(|error| TransportError::Transport(format!("HTTP send: {error}")))?;
-            (response, driver)
+            (sender, driver)
+        };
+        Ok(PooledConnection { sender, _driver: driver, idle_since: tokio::time::Instant::now() })
+    }
+
+    async fn acquire_connection(&self) -> Result<(PooledConnection, bool), TransportError> {
+        while let Some(mut pooled) = self.pop_pooled() {
+            if pooled.sender.ready().await.is_ok() {
+                return Ok((pooled, true));
+            }
+            drop(pooled);
+        }
+        let fresh = self.connect().await?;
+        Ok((fresh, false))
+    }
+
+    async fn execute(
+        &self,
+        uri_path: &str,
+        request: &TransportRequest<'_>,
+    ) -> Result<(http::StatusCode, bytes::Bytes), TransportError> {
+        let (mut conn, reused) = self.acquire_connection().await?;
+        let http_request = self.build_http_request(uri_path, request)?;
+        let response = match conn.sender.send_request(http_request).await {
+            Ok(response) => response,
+            Err(error) if reused && (error.is_closed() || error.is_incomplete_message()) => {
+                drop(conn);
+                conn = self.connect().await?;
+                let retry_request = self.build_http_request(uri_path, request)?;
+                conn.sender.send_request(retry_request).await.map_err(|retry_error| {
+                    TransportError::Transport(format!("HTTP send: {retry_error}"))
+                })?
+            },
+            Err(error) => {
+                return Err(TransportError::Transport(format!("HTTP send: {error}")));
+            },
         };
 
+        let close_after = response_closes_connection(&response);
         let status = response.status();
         let mut body = Vec::new();
         let mut incoming = response.into_body();
@@ -397,9 +467,24 @@ impl HttpTransport {
                 body.extend_from_slice(chunk);
             }
         }
-        drop(driver);
+        if close_after {
+            drop(conn);
+        } else {
+            self.return_pooled(conn);
+        }
         Ok((status, bytes::Bytes::from(body)))
     }
+}
+
+fn response_closes_connection(response: &http::Response<hyper::body::Incoming>) -> bool {
+    if response.version() < http::Version::HTTP_11 {
+        return true;
+    }
+    response.headers().get_all(http::header::CONNECTION).iter().any(|value| {
+        value.to_str().map_or(true, |text| {
+            text.split(',').any(|token| token.trim().eq_ignore_ascii_case("close"))
+        })
+    })
 }
 
 #[derive(Debug)]
@@ -588,9 +673,13 @@ pub struct Client {
     private_key: crate::github::jwt::AppPrivateKey,
     transport: HttpTransport,
     details_base_url: DetailsBaseUrl,
+    cached_jwt: std::sync::Arc<tokio::sync::Mutex<Option<CachedToken>>>,
     check_tokens: std::sync::Arc<tokio::sync::Mutex<std::collections::BTreeMap<i64, CachedToken>>>,
     installation_ids: std::sync::Arc<
         tokio::sync::Mutex<std::collections::BTreeMap<(String, String), CachedInstallation>>,
+    >,
+    job_locks: std::sync::Arc<
+        std::sync::Mutex<std::collections::BTreeMap<i64, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     >,
 }
 
@@ -620,13 +709,51 @@ impl Client {
             private_key,
             transport,
             details_base_url,
+            cached_jwt: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             check_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
             )),
             installation_ids: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
             )),
+            job_locks: std::sync::Arc::new(
+                std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            ),
         })
+    }
+
+    pub(crate) async fn lock_job(
+        &self,
+        job_id: database::types::JobId,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = {
+            let mut guard =
+                self.job_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= JOB_LOCKS_PRUNE_THRESHOLD {
+                guard.retain(|_, weak| weak.strong_count() > 0);
+            }
+            if let Some(existing) = guard.get(&*job_id).and_then(std::sync::Weak::upgrade) {
+                existing
+            } else {
+                let created = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+                guard.insert(*job_id, std::sync::Arc::downgrade(&created));
+                created
+            }
+        };
+        mutex.lock_owned().await
+    }
+
+    async fn get_or_sign_jwt(&self) -> Result<zeroize::Zeroizing<String>, GithubError> {
+        let now = tokio::time::Instant::now();
+        let mut guard = self.cached_jwt.lock().await;
+        if let Some(entry) = guard.as_ref()
+            && entry.expires_at > now
+        {
+            return Ok(entry.token.clone());
+        }
+        let token = self.private_key.sign_jwt_now(self.app_id)?;
+        *guard = Some(CachedToken { token: token.clone(), expires_at: now + JWT_CACHE_TTL });
+        Ok(token)
     }
 
     #[must_use]
@@ -663,7 +790,7 @@ impl Client {
         if let Some(old) = evicted {
             self.evict_cached_token(old.installation_id).await;
         }
-        let jwt = self.private_key.sign_jwt_now(self.app_id)?;
+        let jwt = self.get_or_sign_jwt().await?;
         let path = format!("/repos/{}/{}/installation", owner.as_str(), repo.as_str());
         let response: RepoInstallationResponse = match self.send_get(&path, jwt.as_str()).await {
             Ok(response) => response,
@@ -734,7 +861,7 @@ impl Client {
         installation_id: database::types::PositiveBigint,
         repository: &database::types::ci::GithubRepoName,
     ) -> Result<zeroize::Zeroizing<String>, GithubError> {
-        let jwt = self.private_key.sign_jwt_now(self.app_id)?;
+        let jwt = self.get_or_sign_jwt().await?;
         let path = format!("/app/installations/{}/access_tokens", *installation_id);
         let body = serde_json::json!({
             "repositories": [repository.as_str()],
@@ -1030,7 +1157,7 @@ impl Client {
                 return Ok((entry.token.clone(), true));
             }
         }
-        let jwt = self.private_key.sign_jwt_now(self.app_id)?;
+        let jwt = self.get_or_sign_jwt().await?;
         let path = format!("/app/installations/{}/access_tokens", *installation_id);
         let body = serde_json::json!({
             "permissions": {
@@ -1365,5 +1492,83 @@ mod tests {
                 "conclusion": "success"
             })
         );
+    }
+
+    #[tokio::test]
+    async fn http_transport_reuses_keep_alive_connection_and_reconnects_on_close() {
+        use tokio::io::AsyncReadExt as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_server = std::sync::Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let count = accepts_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    for req_idx in 0..3_usize {
+                        let Ok(read) = stream.read(&mut buf).await else {
+                            break;
+                        };
+                        if read == 0 {
+                            break;
+                        }
+                        let close = count == 1 && req_idx == 2;
+                        let body = format!("{count}:{req_idx}");
+                        let conn_header = if close { "close" } else { "keep-alive" };
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\
+                             connection: {conn_header}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if stream.write_all(reply.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if close {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let base_url: crate::github::client::ApiBaseUrl =
+            format!("http://127.0.0.1:{}", addr.port()).parse().unwrap();
+        let transport = crate::github::client::HttpTransport::new(
+            base_url,
+            None,
+            std::time::Duration::from_secs(2),
+            4096,
+        )
+        .unwrap();
+
+        let mut bodies = Vec::new();
+        for _ in 0..4 {
+            let (status, body) = transport
+                .send(crate::github::client::TransportRequest {
+                    method: http::Method::GET,
+                    path_and_query: "/ping",
+                    auth_header: (
+                        http::header::AUTHORIZATION,
+                        http::HeaderValue::from_static("Bearer test"),
+                    ),
+                    accept: "application/json",
+                    user_agent: "garimpo-test",
+                    extra_headers: &[],
+                    json_body: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(status, http::StatusCode::OK);
+            bodies.push(String::from_utf8(body.to_vec()).unwrap());
+        }
+        assert_eq!(bodies, ["1:0", "1:1", "1:2", "2:0"]);
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        server.abort();
     }
 }
