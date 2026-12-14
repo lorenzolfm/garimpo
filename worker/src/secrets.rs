@@ -656,11 +656,7 @@ impl Default for WorkerRuntimeEnv {
     }
 }
 
-fn is_usable_home_dir(path: &str) -> bool {
-    let dir = std::path::Path::new(path);
-    if !dir.is_absolute() {
-        return false;
-    }
+fn is_writable_dir(dir: &std::path::Path) -> bool {
     let Ok(meta) = std::fs::metadata(dir) else {
         return false;
     };
@@ -683,12 +679,25 @@ fn is_usable_home_dir(path: &str) -> bool {
     }
 }
 
+fn is_usable_home_dir(path: &str) -> bool {
+    let dir = std::path::Path::new(path);
+    if !dir.is_absolute() {
+        return false;
+    }
+    let cache_dir = dir.join(".cache");
+    match std::fs::symlink_metadata(&cache_dir) {
+        Ok(_) => is_writable_dir(&cache_dir),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => is_writable_dir(dir),
+        Err(_) => false,
+    }
+}
+
 fn resolve_xdg_cache_home(
     xdg_cache_home: Option<String>,
     worker_state_dir: Option<String>,
     home: Option<String>,
 ) -> Option<String> {
-    xdg_cache_home
+    let resolved = xdg_cache_home
         .filter(|path| std::path::Path::new(path).is_absolute())
         .or_else(|| {
             worker_state_dir.filter(|path| std::path::Path::new(path).is_absolute()).map(
@@ -703,7 +712,14 @@ fn resolve_xdg_cache_home(
         .or_else(|| {
             home.filter(|path| std::path::Path::new(path).is_absolute())
                 .map(|home| std::path::PathBuf::from(home).join(".cache").display().to_string())
-        })
+        });
+    if let Some(path) = &resolved {
+        assert!(
+            std::path::Path::new(path).is_absolute(),
+            "resolved XDG_CACHE_HOME must be absolute"
+        );
+    }
+    resolved
 }
 
 impl WorkerRuntimeEnv {
@@ -1176,13 +1192,25 @@ mod tests {
         let root = std::env::temp_dir().join(format!("garimpo-home-{}", uuid::Uuid::new_v4()));
         let writable = root.join("writable");
         let readonly = root.join("readonly");
+        let readonly_cache = root.join("readonly-cache");
+        let file_cache = root.join("file-cache");
         let missing = root.join("homeless-shelter");
         std::fs::create_dir_all(&writable).unwrap();
         std::fs::create_dir_all(&readonly).unwrap();
+        std::fs::create_dir_all(readonly_cache.join(".cache")).unwrap();
+        std::fs::create_dir_all(&file_cache).unwrap();
+        std::fs::write(file_cache.join(".cache"), b"not a dir").unwrap();
         std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(
+            readonly_cache.join(".cache"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
 
         assert!(crate::secrets::is_usable_home_dir(&writable.display().to_string()));
         assert!(!crate::secrets::is_usable_home_dir(&readonly.display().to_string()));
+        assert!(!crate::secrets::is_usable_home_dir(&readonly_cache.display().to_string()));
+        assert!(!crate::secrets::is_usable_home_dir(&file_cache.display().to_string()));
         assert!(!crate::secrets::is_usable_home_dir(&missing.display().to_string()));
         assert!(!crate::secrets::is_usable_home_dir("relative/home"));
         if !rustix::process::geteuid().is_root() {
@@ -1190,6 +1218,11 @@ mod tests {
         }
 
         std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            readonly_cache.join(".cache"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
