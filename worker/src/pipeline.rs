@@ -214,12 +214,16 @@ fn record_eval_error_aliases(
     }
 }
 
+const PIPELINE_CONCURRENCY_MIN: usize = 2;
 const PIPELINE_CONCURRENCY_MAX: usize = 16;
+
+const _: () = assert!(PIPELINE_CONCURRENCY_MIN >= 2);
+const _: () = assert!(PIPELINE_CONCURRENCY_MIN <= PIPELINE_CONCURRENCY_MAX);
 
 fn default_pipeline_concurrency() -> usize {
     std::thread::available_parallelism()
         .map_or(4, std::num::NonZeroUsize::get)
-        .clamp(1, PIPELINE_CONCURRENCY_MAX)
+        .clamp(PIPELINE_CONCURRENCY_MIN, PIPELINE_CONCURRENCY_MAX)
 }
 
 async fn run_bounded_concurrent<'a, T, E, F>(
@@ -386,78 +390,103 @@ pub async fn run_pipeline(
     .map_err(PipelineError::Nix)?;
 
     let order = config.topological_order().map_err(PipelineError::Config)?;
-    let mut step_outcomes = Vec::with_capacity(order.len());
     let step_concurrency = default_pipeline_concurrency();
-    let mut remaining = order;
+    let total_steps = order.len();
+    let mut step_slots: Vec<Option<crate::step::StepOutcome>> =
+        (0..total_steps).map(|_| None).collect();
+    let mut unscheduled: Vec<(usize, usize)> = order.into_iter().enumerate().collect();
+    let mut ready_queue = std::collections::VecDeque::new();
+    let mut active = Vec::with_capacity(step_concurrency.min(total_steps));
+    let mut settled_count: usize = 0;
 
-    while !remaining.is_empty() {
-        let mut ready = Vec::new();
-        let mut blocked = Vec::new();
-        for index in remaining {
-            let step = &config.steps[index];
-            let all_needs_settled =
-                step.needs.iter().all(|dep| completed_targets.contains_key(dep.as_str()));
-            if all_needs_settled {
-                ready.push(index);
-            } else {
-                blocked.push(index);
-            }
-        }
-        assert!(!ready.is_empty(), "topological_order guarantees at least one ready step");
-
-        let mut runnable = Vec::new();
-        for index in ready {
-            let step = &config.steps[index];
-            if let Some(skip_reason) = check_dependencies(step, &completed_targets) {
-                let outcome = crate::step::skipped_outcome(step.name.as_str(), skip_reason);
-                let state = match &outcome.status {
-                    crate::step::StepStatus::Skipped(
-                        crate::step::StepSkipReason::DependencyFailed(_),
-                    ) => TargetState::Failed,
-                    _ => TargetState::Skipped,
-                };
-                completed_targets.insert(step.name.as_str().to_owned(), state);
-                step_outcomes.push(outcome);
-            } else {
-                runnable.push(index);
-            }
-        }
-
-        if !runnable.is_empty() {
-            let step_futures: Vec<_> = runnable
-                .iter()
-                .map(|&index| {
-                    let step = &config.steps[index];
-                    crate::step::execute_step_with_masker(
-                        repo_dir,
-                        step,
-                        context,
-                        &pipeline_config.step,
-                        secret_store,
-                        &masker,
-                        log_sink,
-                    )
-                })
-                .collect();
-            let outcomes = run_bounded_concurrent(step_futures, step_concurrency)
-                .await
-                .map_err(PipelineError::Step)?;
-            for (index, outcome) in runnable.into_iter().zip(outcomes) {
+    while settled_count < total_steps {
+        loop {
+            let mut progressed = false;
+            let mut still_waiting = Vec::with_capacity(unscheduled.len());
+            for (slot, index) in unscheduled {
                 let step = &config.steps[index];
-                let state = match &outcome.status {
-                    crate::step::StepStatus::Succeeded => TargetState::Succeeded,
-                    crate::step::StepStatus::Skipped(_) => TargetState::Skipped,
-                    crate::step::StepStatus::Failed { .. } | crate::step::StepStatus::TimedOut => {
-                        TargetState::Failed
-                    },
-                };
-                completed_targets.insert(step.name.as_str().to_owned(), state);
-                step_outcomes.push(outcome);
+                let all_needs_settled =
+                    step.needs.iter().all(|dep| completed_targets.contains_key(dep.as_str()));
+                if !all_needs_settled {
+                    still_waiting.push((slot, index));
+                    continue;
+                }
+                progressed = true;
+                if let Some(skip_reason) = check_dependencies(step, &completed_targets) {
+                    let outcome = crate::step::skipped_outcome(step.name.as_str(), skip_reason);
+                    let state = match &outcome.status {
+                        crate::step::StepStatus::Skipped(
+                            crate::step::StepSkipReason::DependencyFailed(_),
+                        ) => TargetState::Failed,
+                        _ => TargetState::Skipped,
+                    };
+                    completed_targets.insert(step.name.as_str().to_owned(), state);
+                    step_slots[slot] = Some(outcome);
+                    settled_count += 1;
+                } else {
+                    ready_queue.push_back((slot, index));
+                }
+            }
+            unscheduled = still_waiting;
+            if !progressed {
+                break;
             }
         }
 
-        remaining = blocked;
+        while active.len() < step_concurrency
+            && let Some((slot, index)) = ready_queue.pop_front()
+        {
+            let step = &config.steps[index];
+            let future = crate::step::execute_step_with_masker(
+                repo_dir,
+                step,
+                context,
+                &pipeline_config.step,
+                secret_store,
+                &masker,
+                log_sink,
+            );
+            active.push((slot, index, Box::pin(future)));
+        }
+
+        if active.is_empty() {
+            assert_eq!(settled_count, total_steps, "topological_order guarantees progress");
+            break;
+        }
+
+        let completed = std::future::poll_fn(|poll_ctx| {
+            let mut ready = Vec::new();
+            let mut idx = 0;
+            while idx < active.len() {
+                if let std::task::Poll::Ready(output) = active[idx].2.as_mut().poll(poll_ctx) {
+                    let (slot, index, _) = active.swap_remove(idx);
+                    ready.push((slot, index, output));
+                } else {
+                    idx += 1;
+                }
+            }
+            if ready.is_empty() { std::task::Poll::Pending } else { std::task::Poll::Ready(ready) }
+        })
+        .await;
+
+        for (slot, index, output) in completed {
+            let outcome = output.map_err(PipelineError::Step)?;
+            let step = &config.steps[index];
+            let state = match &outcome.status {
+                crate::step::StepStatus::Succeeded => TargetState::Succeeded,
+                crate::step::StepStatus::Skipped(_) => TargetState::Skipped,
+                crate::step::StepStatus::Failed { .. } | crate::step::StepStatus::TimedOut => {
+                    TargetState::Failed
+                },
+            };
+            completed_targets.insert(step.name.as_str().to_owned(), state);
+            step_slots[slot] = Some(outcome);
+            settled_count += 1;
+        }
     }
+
+    let step_outcomes: Vec<crate::step::StepOutcome> =
+        step_slots.into_iter().map(|slot| slot.unwrap_or_else(|| unreachable!())).collect();
 
     Ok(PipelineOutcome { eval, nix_eval_errors, nix_builds, attic_push, steps: step_outcomes })
 }
@@ -797,25 +826,42 @@ command = "echo ran-after-clippy"
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn runs_independent_steps_concurrently_while_respecting_dependencies() {
-        let toml = r#"
+    async fn schedules_dag_steps_concurrently_without_waiting_for_unrelated_waves() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-pipeline-par").unwrap();
+        let dir = temp.path().display();
+        let toml = format!(
+            r#"
 [nix]
 enabled = false
 
 [[steps]]
-name = "a"
-command = "sleep 0.25 && echo a"
+name = "fast"
+command = "touch '{dir}/fast.done'"
 
 [[steps]]
-name = "b"
-command = "sleep 0.25 && echo b"
+name = "slow"
+command = """
+i=0
+while [ ! -f '{dir}/after-fast.done' ] && [ "$i" -lt 300 ]; do
+  sleep 0.01
+  i=$((i + 1))
+done
+[ -f '{dir}/after-fast.done' ]
+touch '{dir}/slow.done'
+"""
 
 [[steps]]
-name = "c"
-needs = ["a", "b"]
-command = "echo c"
-"#;
-        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+name = "after-fast"
+needs = ["fast"]
+command = "[ -f '{dir}/fast.done' ] && touch '{dir}/after-fast.done'"
+
+[[steps]]
+name = "join"
+needs = ["after-fast", "slow"]
+command = "[ -f '{dir}/after-fast.done' ] && [ -f '{dir}/slow.done' ] && echo joined"
+"#
+        );
+        let config = crate::config::CiConfig::parse_toml(&toml).unwrap();
         let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
         let limits =
             crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
@@ -827,9 +873,7 @@ command = "echo c"
         };
         let reporter = crate::nix::MemoryEvalReporter::new();
         let sink = crate::logs::MemoryLogSink::new();
-        let temp = crate::nix::TempDirGuard::create("garimpo-pipeline-par").unwrap();
 
-        let started = std::time::Instant::now();
         let outcome = crate::pipeline::run_pipeline(
             temp.path(),
             &config,
@@ -841,11 +885,101 @@ command = "echo c"
         )
         .await
         .unwrap();
-        let elapsed = started.elapsed();
+
+        assert!(outcome.succeeded(), "{:?}", outcome.steps);
+        let expected_names: Vec<&str> = config
+            .topological_order()
+            .unwrap()
+            .into_iter()
+            .map(|index| config.steps[index].name.as_str())
+            .collect();
+        let names: Vec<&str> = outcome.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, expected_names);
+        assert!(sink.combined_text().contains("joined"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn builds_independent_nix_derivations_concurrently() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = crate::nix::TempDirGuard::create("garimpo-pipeline-nix-par").unwrap();
+        std::fs::write(temp.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        let barrier = temp.path().join("barrier");
+        std::fs::create_dir(&barrier).unwrap();
+
+        let fake_eval = temp.path().join("fake-eval");
+        let eval_script = "#!/bin/sh\nset -eu\n\
+             printf '%s\\n' '{\"attr\":\"chk-a\",\"attrPath\":[\"chk-a\"],\
+             \"drvPath\":\"/nix/store/chk-a.drv\",\"name\":\"chk-a\",\
+             \"outputs\":{\"out\":\"/nix/store/chk-a-out\"},\
+             \"cacheStatus\":\"notBuilt\",\"system\":\"x86_64-linux\"}'\n\
+             printf '%s\\n' '{\"attr\":\"chk-b\",\"attrPath\":[\"chk-b\"],\
+             \"drvPath\":\"/nix/store/chk-b.drv\",\"name\":\"chk-b\",\
+             \"outputs\":{\"out\":\"/nix/store/chk-b-out\"},\
+             \"cacheStatus\":\"notBuilt\",\"system\":\"x86_64-linux\"}'\n";
+        std::fs::write(&fake_eval, eval_script).unwrap();
+        std::fs::set_permissions(&fake_eval, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_nix = temp.path().join("fake-nix");
+        let nix_script = format!(
+            "#!/bin/sh\nset -eu\n\
+             case \"$*\" in\n\
+               *chk-a.drv*)\n\
+                 touch '{barrier}/a.started'\n\
+                 i=0\n\
+                 while [ ! -f '{barrier}/b.started' ] && [ \"$i\" -lt 300 ]; do\n\
+                   sleep 0.01\n\
+                   i=$((i + 1))\n\
+                 done\n\
+                 [ -f '{barrier}/b.started' ]\n\
+                 ;;\n\
+               *chk-b.drv*)\n\
+                 touch '{barrier}/b.started'\n\
+                 i=0\n\
+                 while [ ! -f '{barrier}/a.started' ] && [ \"$i\" -lt 300 ]; do\n\
+                   sleep 0.01\n\
+                   i=$((i + 1))\n\
+                 done\n\
+                 [ -f '{barrier}/a.started' ]\n\
+                 ;;\n\
+             esac\n",
+            barrier = barrier.display(),
+        );
+        std::fs::write(&fake_nix, nix_script).unwrap();
+        std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let config = crate::config::CiConfig::zero_config_flake(crate::NixSystem::X86_64Linux);
+        let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let limits =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+        let mut nix_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env.clone());
+        nix_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
+        nix_cfg.nix_binary = fake_nix.display().to_string();
+        let pipeline_cfg = crate::pipeline::PipelineConfig {
+            nix: nix_cfg,
+            step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
+            attic: None,
+            flake_ref_override: None,
+        };
+        let reporter = crate::nix::MemoryEvalReporter::new();
+        let sink = crate::logs::MemoryLogSink::new();
+
+        let outcome = crate::pipeline::run_pipeline(
+            temp.path(),
+            &config,
+            &crate::config::RunContext::push("refs/heads/main"),
+            &pipeline_cfg,
+            &crate::secrets::SecretStore::new(),
+            &reporter,
+            &sink,
+        )
+        .await
+        .unwrap();
 
         assert!(outcome.succeeded());
-        assert_eq!(outcome.steps.len(), 3);
-        assert_eq!(outcome.steps[2].name, "c");
-        assert!(elapsed < std::time::Duration::from_millis(450), "elapsed={elapsed:?}");
+        assert_eq!(outcome.nix_builds.len(), 2);
+        assert_eq!(outcome.nix_builds[0].short_name, "chk-a");
+        assert_eq!(outcome.nix_builds[1].short_name, "chk-b");
     }
 }

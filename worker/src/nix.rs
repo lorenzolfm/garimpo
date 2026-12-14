@@ -803,6 +803,29 @@ pub fn parse_eval_job_line(
 
 const EVAL_TARGET_CONCURRENCY_MAX: usize = 4;
 
+fn eval_target_budget(limits: EvalLimits, target_count: usize) -> (usize, EvalLimits) {
+    let max_parallel =
+        target_count.min(usize::from(limits.workers().get())).clamp(1, EVAL_TARGET_CONCURRENCY_MAX);
+    let max_parallel_u16 = u16::try_from(max_parallel).unwrap_or(1);
+    let per_target_workers_u16 = (limits.workers().get() / max_parallel_u16).max(1);
+    let per_target_workers =
+        std::num::NonZeroU16::new(per_target_workers_u16).unwrap_or(std::num::NonZeroU16::MIN);
+    let per_target_limits = EvalLimits::new(
+        per_target_workers,
+        limits.max_memory_size_mib(),
+        limits.memory_ceiling_mib(),
+    )
+    .unwrap_or(limits);
+    assert!(
+        u64::try_from(max_parallel)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(per_target_limits.total_eval_budget_mib())
+            <= u64::from(limits.memory_ceiling_mib().get()),
+        "parallel eval target budget must never exceed memory ceiling",
+    );
+    (max_parallel, per_target_limits)
+}
+
 struct EvalTargetTask {
     index: usize,
     repo_dir: std::path::PathBuf,
@@ -981,7 +1004,14 @@ pub async fn evaluate_flake(
     );
 
     let started = std::time::Instant::now();
-    let max_parallel = targets.len().clamp(1, EVAL_TARGET_CONCURRENCY_MAX);
+    let (max_parallel, target_limits) = eval_target_budget(limits, targets.len());
+    let mut target_gc_dirs = Vec::with_capacity(targets.len());
+    for index in 0..targets.len() {
+        let dir = gc_roots.path().join(format!("target-{index}"));
+        create_private_dir(&dir).map_err(|error| NixError::Io(error.to_string()))?;
+        target_gc_dirs.push(dir);
+    }
+
     let mut pending = targets.iter().enumerate();
     let mut running = tokio::task::JoinSet::new();
     let mut per_target: Vec<Option<(Vec<DiscoveredNixJob>, Vec<EvalAttrError>)>> =
@@ -992,8 +1022,8 @@ pub async fn evaluate_flake(
         repo_dir: repo_dir.to_path_buf(),
         flake_ref: flake_ref.to_owned(),
         target: target.clone(),
-        gc_roots_dir: gc_roots.path().to_path_buf(),
-        limits,
+        gc_roots_dir: target_gc_dirs[index].clone(),
+        limits: target_limits,
         system,
         nix_config: nix_config.clone(),
         nix_eval_jobs_binary: executor_config.nix_eval_jobs_binary.clone(),
@@ -1137,7 +1167,7 @@ pub async fn build_derivation(
     if !job.rebuild
         && job.cache_status == EvalCacheStatus::Local
         && !job.outputs.is_empty()
-        && job.outputs.values().all(|path| std::path::Path::new(path).exists())
+        && job.outputs.values().all(|path| std::fs::symlink_metadata(path).is_ok())
     {
         let recorder = crate::logs::BoundedLogRecorder::new(log_sink, executor_config.log_budget);
         recorder.push_system_line(
@@ -2011,5 +2041,193 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.status, crate::nix::NixBuildStatus::Succeeded { cached: true });
         assert!(sink.combined_text().contains("cached locally"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rebuilds_local_output_when_rebuild_flag_is_set() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = crate::nix::TempDirGuard::create("garimpo-local-rebuild").unwrap();
+        let existing_out = temp.path().join("realized-out");
+        std::fs::write(&existing_out, b"ok").unwrap();
+
+        let marker = temp.path().join("ran.txt");
+        let fake_nix = temp.path().join("fake-nix");
+        let script = format!(
+            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$XDG_CACHE_HOME\" > '{}'\necho rebuilt\n",
+            marker.display()
+        );
+        std::fs::write(&fake_nix, script).unwrap();
+        std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut outputs = std::collections::BTreeMap::new();
+        outputs.insert("out".to_owned(), existing_out.display().to_string());
+        let job = crate::nix::DiscoveredNixJob {
+            job_name: "nix:clippy".to_owned(),
+            short_name: "clippy".to_owned(),
+            flake_attr: "checks.x86_64-linux.clippy".to_owned(),
+            drv_path: "/nix/store/local-clippy.drv".to_owned(),
+            derivation_name: "clippy".to_owned(),
+            system: crate::NixSystem::X86_64Linux,
+            outputs,
+            cache_status: crate::nix::EvalCacheStatus::Local,
+            rebuild: true,
+            required_system_features: Vec::new(),
+            eval_stats: None,
+        };
+        let limits =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+        let runtime_env = crate::secrets::WorkerRuntimeEnv {
+            xdg_cache_home: Some("/var/lib/garimpo-worker/cache".to_owned()),
+            ..crate::secrets::WorkerRuntimeEnv::from_host_minimal()
+        };
+        let mut exec_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env);
+        exec_cfg.nix_binary = fake_nix.display().to_string();
+        let sink = crate::logs::MemoryLogSink::new();
+
+        let outcome = crate::nix::build_derivation(
+            temp.path(),
+            &job,
+            &exec_cfg,
+            &crate::secrets::SecretMasker::empty(),
+            &sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.status, crate::nix::NixBuildStatus::Succeeded { cached: false });
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap().trim(),
+            "/var/lib/garimpo-worker/cache"
+        );
+    }
+
+    #[test]
+    fn eval_target_budget_stays_within_memory_ceiling() {
+        let homelab =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(8).unwrap()).unwrap();
+        assert_eq!(homelab.workers().get(), 3);
+
+        let (p1, l1) = crate::nix::eval_target_budget(homelab, 1);
+        assert_eq!(p1, 1);
+        assert_eq!(l1.workers().get(), 3);
+
+        let (p2, l2) = crate::nix::eval_target_budget(homelab, 2);
+        assert_eq!(p2, 2);
+        assert_eq!(l2.workers().get(), 1);
+        assert!(u64::try_from(p2).unwrap() * l2.total_eval_budget_mib() <= 8_192);
+
+        let (p4, l4) = crate::nix::eval_target_budget(homelab, 4);
+        assert_eq!(p4, 3);
+        assert_eq!(l4.workers().get(), 1);
+        assert!(u64::try_from(p4).unwrap() * l4.total_eval_budget_mib() <= 8_192);
+
+        let single_worker = crate::nix::EvalLimits::new(
+            std::num::NonZeroU16::new(1).unwrap(),
+            std::num::NonZeroU32::new(2_048).unwrap(),
+            std::num::NonZeroU32::new(2_048).unwrap(),
+        )
+        .unwrap();
+        let (ps, ls) = crate::nix::eval_target_budget(single_worker, 4);
+        assert_eq!(ps, 1);
+        assert_eq!(ls.workers().get(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn evaluates_multiple_targets_concurrently_with_isolated_gc_roots_and_xdg_cache_home() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = crate::nix::TempDirGuard::create("garimpo-eval-par").unwrap();
+        let barrier_dir = temp.path().join("barrier");
+        std::fs::create_dir(&barrier_dir).unwrap();
+        let gc_log = temp.path().join("gc-roots.log");
+        let cache_log = temp.path().join("xdg-cache.log");
+
+        let fake_eval = temp.path().join("fake-eval-par");
+        let script = format!(
+            "#!/bin/sh\nset -eu\n\
+             gc_dir=''\n\
+             prev=''\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$prev\" = '--gc-roots-dir' ]; then gc_dir=\"$arg\"; fi\n\
+               prev=\"$arg\"\n\
+             done\n\
+             printf '%s\\n' \"$gc_dir\" >> '{gc_log}'\n\
+             printf '%s\\n' \"${{XDG_CACHE_HOME:-}}\" >> '{cache_log}'\n\
+             case \"$*\" in\n\
+               *packages.x86_64-linux.default*)\n\
+                 touch '{barrier}/pkg.ready'\n\
+                 i=0\n\
+                 while [ ! -f '{barrier}/chk.ready' ] && [ \"$i\" -lt 200 ]; do\n\
+                   sleep 0.01\n\
+                   i=$((i + 1))\n\
+                 done\n\
+                 [ -f '{barrier}/chk.ready' ]\n\
+                 printf '%s\\n' '{{\"attr\":\"\",\"attrPath\":[],\
+                 \"drvPath\":\"/nix/store/pkg-default.drv\",\"name\":\"default\",\
+                 \"outputs\":{{\"out\":\"/nix/store/pkg-default-out\"}},\
+                 \"cacheStatus\":\"notBuilt\",\"system\":\"x86_64-linux\"}}'\n\
+                 ;;\n\
+               *)\n\
+                 touch '{barrier}/chk.ready'\n\
+                 i=0\n\
+                 while [ ! -f '{barrier}/pkg.ready' ] && [ \"$i\" -lt 200 ]; do\n\
+                   sleep 0.01\n\
+                   i=$((i + 1))\n\
+                 done\n\
+                 [ -f '{barrier}/pkg.ready' ]\n\
+                 printf '%s\\n' '{{\"attr\":\"clippy\",\"attrPath\":[\"clippy\"],\
+                 \"drvPath\":\"/nix/store/chk-clippy.drv\",\"name\":\"clippy\",\
+                 \"outputs\":{{\"out\":\"/nix/store/chk-clippy-out\"}},\
+                 \"cacheStatus\":\"notBuilt\",\"system\":\"x86_64-linux\"}}'\n\
+                 ;;\n\
+             esac\n",
+            gc_log = gc_log.display(),
+            cache_log = cache_log.display(),
+            barrier = barrier_dir.display(),
+        );
+        std::fs::write(&fake_eval, script).unwrap();
+        std::fs::set_permissions(&fake_eval, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let limits =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(8).unwrap()).unwrap();
+        let runtime_env = crate::secrets::WorkerRuntimeEnv {
+            xdg_cache_home: Some("/var/lib/garimpo-worker/cache".to_owned()),
+            ..crate::secrets::WorkerRuntimeEnv::from_host_minimal()
+        };
+        let mut exec_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env);
+        exec_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
+
+        let nix_cfg = crate::config::NixConfig {
+            extra_outputs: vec![
+                crate::config::FlakeAttr::parse("packages.{system}.default").unwrap(),
+            ],
+            ..crate::config::NixConfig::default()
+        };
+        let reporter = crate::nix::MemoryEvalReporter::new();
+
+        let result = crate::nix::evaluate_flake(
+            temp.path(),
+            ".",
+            &nix_cfg,
+            crate::NixSystem::X86_64Linux,
+            &exec_cfg,
+            &reporter,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.discovered.len(), 2);
+        assert_eq!(result.discovered[0].flake_attr, "checks.x86_64-linux.clippy");
+        assert_eq!(result.discovered[1].flake_attr, "packages.x86_64-linux.default");
+
+        let gc_dirs: std::collections::BTreeSet<String> =
+            std::fs::read_to_string(&gc_log).unwrap().lines().map(ToOwned::to_owned).collect();
+        assert_eq!(gc_dirs.len(), 2, "each parallel target must get its own gc_roots subdir");
+
+        let caches: Vec<String> =
+            std::fs::read_to_string(&cache_log).unwrap().lines().map(ToOwned::to_owned).collect();
+        assert_eq!(caches, vec!["/var/lib/garimpo-worker/cache"; 2]);
     }
 }

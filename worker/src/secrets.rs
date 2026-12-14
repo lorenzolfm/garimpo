@@ -656,6 +656,25 @@ impl Default for WorkerRuntimeEnv {
     }
 }
 
+fn resolve_xdg_cache_home(
+    xdg_cache_home: Option<String>,
+    worker_state_dir: Option<String>,
+    home: Option<String>,
+) -> Option<String> {
+    xdg_cache_home
+        .or_else(|| {
+            worker_state_dir.map(|state_dir| {
+                std::path::PathBuf::from(state_dir)
+                    .join(crate::agent::CACHE_DIR)
+                    .display()
+                    .to_string()
+            })
+        })
+        .or_else(|| {
+            home.map(|home| std::path::PathBuf::from(home).join(".cache").display().to_string())
+        })
+}
+
 impl WorkerRuntimeEnv {
     #[must_use]
     pub fn from_host_minimal() -> Self {
@@ -668,10 +687,11 @@ impl WorkerRuntimeEnv {
         let path = read("PATH").unwrap_or_else(|| DEFAULT_SAFE_PATH.to_owned());
         let nix_remote = read("NIX_REMOTE").or_else(|| Some("daemon".to_owned()));
         let ssl_cert_file = read("NIX_SSL_CERT_FILE").or_else(|| read("SSL_CERT_FILE"));
-        let xdg_cache_home = read("XDG_CACHE_HOME").or_else(|| {
-            read("HOME")
-                .map(|home| std::path::PathBuf::from(home).join(".cache").display().to_string())
-        });
+        let xdg_cache_home = resolve_xdg_cache_home(
+            read("XDG_CACHE_HOME"),
+            read("GARIMPO_WORKER_STATE_DIR"),
+            read("HOME"),
+        );
         Self { path, nix_remote, ssl_cert_file, xdg_cache_home }
     }
 }
@@ -1082,5 +1102,30 @@ mod tests {
             false,
         );
         assert!(!without_nix.vars().contains_key("XDG_CACHE_HOME"));
+    }
+
+    #[test]
+    fn resolve_xdg_cache_home_prefers_explicit_then_state_dir_then_home() {
+        assert_eq!(
+            crate::secrets::resolve_xdg_cache_home(
+                Some("/explicit/cache".to_owned()),
+                Some("/var/lib/garimpo-worker".to_owned()),
+                Some("/home/user".to_owned()),
+            ),
+            Some("/explicit/cache".to_owned()),
+        );
+        assert_eq!(
+            crate::secrets::resolve_xdg_cache_home(
+                None,
+                Some("/var/lib/garimpo-worker".to_owned()),
+                Some("/var/empty".to_owned()),
+            ),
+            Some("/var/lib/garimpo-worker/cache".to_owned()),
+        );
+        assert_eq!(
+            crate::secrets::resolve_xdg_cache_home(None, None, Some("/home/user".to_owned())),
+            Some("/home/user/.cache".to_owned()),
+        );
+        assert_eq!(crate::secrets::resolve_xdg_cache_home(None, None, None), None);
     }
 }
