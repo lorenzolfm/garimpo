@@ -200,8 +200,8 @@
                       await update();
                     };
                   }}
-                  class="space-y-3 rounded-control border border-border-subtle bg-surface-elevated/60
-                         p-4"
+                  class="space-y-3 rounded-control border border-border-subtle
+                         bg-surface-elevated/60 p-4"
                 >
                   <input type="hidden" name="credentialId" value={passkey.credentialId} />
 
