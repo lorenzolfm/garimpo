@@ -187,6 +187,8 @@
                 --extra-output <attr>   Additional flake output attr to build (repeatable),
                                         e.g. packages.x86_64-linux.default
                 --eval-workers <n>      nix-eval-jobs worker count (default: 4, >= 1)
+                --eval-max-memory-size <MiB>
+                                        Restart an eval worker past this much memory (>= 1)
                 --max-jobs <n>          Max parallel Nix builds (passed as -j, >= 0)
                 --attic-cache <name>    Push built outputs to this Attic cache
                 --skip-cached           Skip derivations already cached in substituters
@@ -217,6 +219,7 @@
               checks_attr=""
               extra_outputs=()
               eval_workers="4"
+              eval_max_memory_size=""
               max_jobs=""
               attic_cache=""
               skip_cached="false"
@@ -249,6 +252,11 @@
                   --eval-workers)
                     require_arg "$1" "$#" "''${2:-}"
                     eval_workers="$2"
+                    shift 2
+                    ;;
+                  --eval-max-memory-size)
+                    require_arg "$1" "$#" "''${2:-}"
+                    eval_max_memory_size="$2"
                     shift 2
                     ;;
                   --max-jobs)
@@ -292,6 +300,9 @@
               if [[ ! "$eval_workers" =~ ^[1-9][0-9]*$ ]]; then
                 die_usage "--eval-workers must be a positive integer, got: $eval_workers"
               fi
+              if [[ -n "$eval_max_memory_size" && ! "$eval_max_memory_size" =~ ^[1-9][0-9]*$ ]]; then
+                die_usage "--eval-max-memory-size must be a positive integer (MiB), got: $eval_max_memory_size"
+              fi
               if [[ -n "$max_jobs" && ! "$max_jobs" =~ ^[0-9]+$ ]]; then
                 die_usage "--max-jobs must be a non-negative integer, got: $max_jobs"
               fi
@@ -315,6 +326,9 @@
                 --eval-workers "$eval_workers"
                 --result-format json
               )
+              if [[ -n "$eval_max_memory_size" ]]; then
+                nfb_common+=(--eval-max-memory-size "$eval_max_memory_size")
+              fi
               if [[ -n "$max_jobs" ]]; then
                 nfb_common+=(-j "$max_jobs")
               fi
@@ -814,6 +828,8 @@
               assert_rejects --eval-workers 0
               assert_rejects --eval-workers -1
               assert_rejects --eval-workers abc
+              assert_rejects --eval-max-memory-size 0
+              assert_rejects --eval-max-memory-size 2G
               assert_rejects --max-jobs -1
               assert_rejects --extra-output ""
 
