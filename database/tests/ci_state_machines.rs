@@ -1516,3 +1516,167 @@ async fn append_log_chunks_and_batched_cursors_match_offsets() {
     );
     assert_eq!(cursors[&silent_job_id].latest_seq, None);
 }
+#[tokio::test]
+async fn expire_stale_leases_detailed_batches_mixed_transitions_per_run() {
+    let setup = Setup::new().await;
+    let project = create_sample_project(&setup.database).await.unwrap();
+    let (worker, _) =
+        pair_named_worker(&setup.database, "batch-worker", vec!["nix".to_owned()], 16)
+            .await
+            .unwrap();
+    let lease_ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30)).unwrap();
+
+    let run1_input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+        head_sha: database::types::ci::GitCommit::parse("1".repeat(40)).unwrap(),
+        actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+        jobs: vec![
+            job_spec("requeue-a", database::types::ci::JobKind::Step, vec![], 2).unwrap(),
+            job_spec("requeue-b", database::types::ci::JobKind::Step, vec![], 2).unwrap(),
+            job_spec("lost-a", database::types::ci::JobKind::Step, vec![], 1).unwrap(),
+            job_spec("lost-b", database::types::ci::JobKind::Step, vec![], 1).unwrap(),
+            job_spec("downstream", database::types::ci::JobKind::Step, vec!["lost-a"], 2).unwrap(),
+        ],
+    };
+    let database::queries::ci_runs::CreateRunOutcome::Created(run1_created) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run1_input).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected run1 created");
+    };
+    let run1_id = run1_created.run.id;
+
+    let run2_input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+        head_sha: database::types::ci::GitCommit::parse("2".repeat(40)).unwrap(),
+        actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+        jobs: vec![
+            job_spec("retry-1", database::types::ci::JobKind::Step, vec![], 2).unwrap(),
+            job_spec("retry-2", database::types::ci::JobKind::Step, vec![], 2).unwrap(),
+        ],
+    };
+    let database::queries::ci_runs::CreateRunOutcome::Created(run2_created) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run2_input).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected run2 created");
+    };
+    let run2_id = run2_created.run.id;
+
+    let mut lost_a_lease = None;
+    for _ in 0..6 {
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected job leased");
+        };
+        if leased.job.name.as_str() == "lost-a" {
+            lost_a_lease = Some((leased.job.id, leased.lease_id));
+        }
+    }
+    let (lost_a_id, lost_a_lease_id) = lost_a_lease.unwrap();
+    let started = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                worker.id,
+                lost_a_id,
+                lost_a_lease_id,
+                lease_ttl,
+                true,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(started, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+
+    let run1_before = setup
+        .database
+        .read(async |connection| database::queries::ci_runs::get_run(connection, run1_id).await)
+        .await
+        .unwrap()
+        .unwrap();
+    let run2_before = setup
+        .database
+        .read(async |connection| database::queries::ci_runs::get_run(connection, run2_id).await)
+        .await
+        .unwrap()
+        .unwrap();
+
+    setup.advance(std::time::Duration::from_secs(31));
+
+    let batch = std::num::NonZeroU16::new(32).unwrap();
+    let expired = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::expire_stale_leases_detailed(connection, batch).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(expired.total, 6);
+    assert_eq!(expired.terminated.len(), 3);
+
+    let terminated_by_name: std::collections::BTreeMap<&str, _> =
+        expired.terminated.iter().map(|entry| (entry.job_name.as_str(), entry)).collect();
+    let term_lost_a = terminated_by_name.get("lost-a").unwrap();
+    assert_eq!(term_lost_a.state, database::types::TerminalJobState::WorkerLost);
+    assert_eq!(term_lost_a.worker.unwrap().worker_id, worker.id);
+    assert!(term_lost_a.worker.unwrap().started_at.is_some());
+
+    let term_lost_b = terminated_by_name.get("lost-b").unwrap();
+    assert_eq!(term_lost_b.state, database::types::TerminalJobState::WorkerLost);
+    assert_eq!(term_lost_b.worker.unwrap().worker_id, worker.id);
+    assert!(term_lost_b.worker.unwrap().started_at.is_none());
+
+    let term_downstream = terminated_by_name.get("downstream").unwrap();
+    assert_eq!(term_downstream.state, database::types::TerminalJobState::Cancelled);
+    assert!(term_downstream.worker.is_none());
+
+    let run1_after = setup
+        .database
+        .read(async |connection| database::queries::ci_runs::get_run(connection, run1_id).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*run1_after.run.version, *run1_before.run.version + 1);
+    assert_eq!(run1_after.run.lifecycle.state(), database::types::ci::RunState::Running);
+    let run1_states: std::collections::BTreeMap<&str, database::types::ci::JobState> =
+        run1_after.jobs.iter().map(|job| (job.name.as_str(), job.lifecycle.state())).collect();
+    assert_eq!(run1_states.get("requeue-a"), Some(&database::types::ci::JobState::Queued));
+    assert_eq!(run1_states.get("requeue-b"), Some(&database::types::ci::JobState::Queued));
+    assert_eq!(run1_states.get("lost-a"), Some(&database::types::ci::JobState::WorkerLost));
+    assert_eq!(run1_states.get("lost-b"), Some(&database::types::ci::JobState::WorkerLost));
+    assert_eq!(run1_states.get("downstream"), Some(&database::types::ci::JobState::Cancelled));
+
+    let run2_after = setup
+        .database
+        .read(async |connection| database::queries::ci_runs::get_run(connection, run2_id).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*run2_after.run.version, *run2_before.run.version + 1);
+    assert_eq!(run2_after.run.lifecycle.state(), database::types::ci::RunState::Running);
+    for job in &run2_after.jobs {
+        assert_eq!(job.lifecycle.state(), database::types::ci::JobState::Queued);
+    }
+}
