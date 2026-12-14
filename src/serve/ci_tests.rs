@@ -1220,13 +1220,12 @@ async fn control_plane_services_require_admin_listener_session_and_rbac_grants()
         tonic::Code::Unauthenticated,
     );
 
-    let (granter_public_id, granter_initial) =
+    let (_, granter_initial) =
         crate::testing::create_admin_account(served.test_database.database_url(), "a@example.com")
             .await;
     let (operator_public_id, operator_initial) =
         crate::testing::create_admin_account(served.test_database.database_url(), "b@example.com")
             .await;
-    let _ = granter_public_id;
 
     let mut admin_svc =
         crate::proto::admin::admin_service_client::AdminServiceClient::new(admin_channel);
