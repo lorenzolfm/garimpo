@@ -183,7 +183,7 @@ message Project {
   string github_owner = 3;
   string github_repo = 4;
   int64 github_repo_id = 5;
-  int64 installation_id = 6;
+  optional int64 installation_id = 6;
   ProjectVisibility visibility = 7;
   TrustPolicy trust_policy = 8;
   repeated string default_labels = 9;

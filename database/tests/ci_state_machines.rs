@@ -1059,7 +1059,7 @@ fn declared_project(
         github_owner: database::types::ci::GithubLogin::parse(owner)?,
         github_repo: database::types::ci::GithubRepoName::parse(repo)?,
         github_repo_id: database::types::PositiveBigint::try_from(github_repo_id)?,
-        installation_id: database::types::PositiveBigint::try_from(99)?,
+        installation_id: Some(database::types::PositiveBigint::try_from(99)?),
         default_branch: database::types::NonEmptyText::try_from("main".to_owned())?,
         visibility: database::types::ci::ProjectVisibility::Private,
         trust_policy: database::types::ci::TrustPolicy::trusted_only(authors),

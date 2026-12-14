@@ -8,6 +8,7 @@ pub const GITHUB_ACCEPT: &str = "application/vnd.github+json";
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2_500);
 const TOKEN_CACHE_TTL: std::time::Duration = std::time::Duration::from_mins(50);
 const TOKEN_CACHE_ENTRIES_MAX: usize = 64;
+const INSTALLATION_CACHE_ENTRIES_MAX: usize = 512;
 const ACCESS_TOKEN_BYTES_MAX: usize = 4_096;
 const RESPONSE_BODY_MAX_BYTES: usize = 1024 * 1024;
 const RESPONSE_FRAMES_MAX: usize = 4_096;
@@ -28,6 +29,7 @@ const _: () = assert!(RESPONSE_BODY_MAX_BYTES > 0);
 const _: () = assert!(RESPONSE_FRAMES_MAX > 0);
 const _: () = assert!(TOKEN_CACHE_TTL.as_secs() > 0);
 const _: () = assert!(TOKEN_CACHE_ENTRIES_MAX > 0);
+const _: () = assert!(INSTALLATION_CACHE_ENTRIES_MAX > 0);
 const _: () = assert!(ACCESS_TOKEN_BYTES_MAX > 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,6 +408,7 @@ pub enum GithubError {
     Timeout,
     HttpStatus { status: u16, body: String },
     InvalidResponse(String),
+    AppNotInstalled { owner: String, repo: String },
 }
 
 impl std::fmt::Display for GithubError {
@@ -420,6 +423,9 @@ impl std::fmt::Display for GithubError {
             },
             Self::InvalidResponse(message) => {
                 write!(formatter, "invalid GitHub API response: {message}")
+            },
+            Self::AppNotInstalled { owner, repo } => {
+                write!(formatter, "GitHub App is not installed on {owner}/{repo}")
             },
         }
     }
@@ -497,9 +503,38 @@ struct CheckRunResponse {
     id: i64,
 }
 
+#[derive(serde::Deserialize)]
+struct RepoInstallationResponse {
+    id: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoInstallation {
+    Installed(database::types::PositiveBigint),
+    NotInstalled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreatedCheckRun {
+    pub check_run_id: database::types::PositiveBigint,
+    pub refreshed_installation_id: Option<database::types::PositiveBigint>,
+}
+
 struct CachedToken {
     token: zeroize::Zeroizing<String>,
     expires_at: tokio::time::Instant,
+}
+
+struct CachedInstallation {
+    installation_id: database::types::PositiveBigint,
+    cached_at: tokio::time::Instant,
+}
+
+fn repo_cache_key(
+    owner: &database::types::ci::GithubLogin,
+    repo: &database::types::ci::GithubRepoName,
+) -> (String, String) {
+    (owner.as_str().to_ascii_lowercase(), repo.as_str().to_ascii_lowercase())
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -517,6 +552,9 @@ pub struct Client {
     transport: HttpTransport,
     details_base_url: DetailsBaseUrl,
     check_tokens: std::sync::Arc<tokio::sync::Mutex<std::collections::BTreeMap<i64, CachedToken>>>,
+    installation_ids: std::sync::Arc<
+        tokio::sync::Mutex<std::collections::BTreeMap<(String, String), CachedInstallation>>,
+    >,
 }
 
 impl std::fmt::Debug for Client {
@@ -548,12 +586,110 @@ impl Client {
             check_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
             )),
+            installation_ids: std::sync::Arc::new(tokio::sync::Mutex::new(
+                std::collections::BTreeMap::new(),
+            )),
         })
     }
 
     #[must_use]
     pub const fn details_base_url(&self) -> &DetailsBaseUrl {
         &self.details_base_url
+    }
+
+    pub async fn resolve_repo_installation(
+        &self,
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
+    ) -> Result<RepoInstallation, GithubError> {
+        let key = repo_cache_key(owner, repo);
+        {
+            let guard = self.installation_ids.lock().await;
+            if let Some(entry) = guard.get(&key) {
+                return Ok(RepoInstallation::Installed(entry.installation_id));
+            }
+        }
+        self.refresh_repo_installation(owner, repo).await
+    }
+
+    pub async fn refresh_repo_installation(
+        &self,
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
+    ) -> Result<RepoInstallation, GithubError> {
+        let key = repo_cache_key(owner, repo);
+        let evicted = {
+            let mut guard = self.installation_ids.lock().await;
+            guard.remove(&key)
+        };
+        if let Some(old) = evicted {
+            self.evict_cached_token(old.installation_id).await;
+        }
+        let jwt = self.private_key.sign_jwt_now(self.app_id)?;
+        let path = format!("/repos/{}/{}/installation", owner.as_str(), repo.as_str());
+        let response: RepoInstallationResponse = match self.send_get(&path, jwt.as_str()).await {
+            Ok(response) => response,
+            Err(GithubError::HttpStatus { status: 404, .. }) => {
+                return Ok(RepoInstallation::NotInstalled);
+            },
+            Err(error) => return Err(error),
+        };
+        let installation_id =
+            database::types::PositiveBigint::try_from(response.id).map_err(|_| {
+                GithubError::InvalidResponse(format!(
+                    "installation id {} is not positive",
+                    response.id
+                ))
+            })?;
+        let now = tokio::time::Instant::now();
+        let mut guard = self.installation_ids.lock().await;
+        if !guard.contains_key(&key)
+            && guard.len() >= INSTALLATION_CACHE_ENTRIES_MAX
+            && let Some((oldest_key, _)) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.cached_at)
+                .map(|(k, v)| (k.clone(), v.cached_at))
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(key, CachedInstallation { installation_id, cached_at: now });
+        assert!(guard.len() <= INSTALLATION_CACHE_ENTRIES_MAX);
+        Ok(RepoInstallation::Installed(installation_id))
+    }
+
+    pub async fn evict_cached_installation(
+        &self,
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
+    ) {
+        let key = repo_cache_key(owner, repo);
+        let mut guard = self.installation_ids.lock().await;
+        guard.remove(&key);
+    }
+
+    async fn initial_installation_id(
+        &self,
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
+        hint: Option<database::types::PositiveBigint>,
+    ) -> Result<(database::types::PositiveBigint, bool), GithubError> {
+        let key = repo_cache_key(owner, repo);
+        let cached = {
+            let guard = self.installation_ids.lock().await;
+            guard.get(&key).map(|entry| entry.installation_id)
+        };
+        match (hint, cached) {
+            (Some(hint_id), Some(cached_id)) if cached_id != hint_id => Ok((cached_id, true)),
+            (Some(hint_id), _) => Ok((hint_id, false)),
+            (None, Some(cached_id)) => Ok((cached_id, true)),
+            (None, None) => match self.refresh_repo_installation(owner, repo).await? {
+                RepoInstallation::Installed(id) => Ok((id, true)),
+                RepoInstallation::NotInstalled => Err(GithubError::AppNotInstalled {
+                    owner: owner.as_str().to_owned(),
+                    repo: repo.as_str().to_owned(),
+                }),
+            },
+        }
     }
 
     pub async fn mint_clone_token(
@@ -574,34 +710,94 @@ impl Client {
         parse_access_token(response.token)
     }
 
+    pub async fn mint_clone_token_for_repo(
+        &self,
+        owner: &database::types::ci::GithubLogin,
+        repository: &database::types::ci::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+    ) -> Result<features::github::MintedCloneToken, GithubError> {
+        let (installation_id, resolved) =
+            self.initial_installation_id(owner, repository, hint_installation_id).await?;
+        match self.mint_clone_token(installation_id, repository).await {
+            Ok(token) => Ok(features::github::MintedCloneToken {
+                token,
+                installation_id,
+                refreshed: resolved,
+            }),
+            Err(error @ GithubError::HttpStatus { status: 401 | 404, .. }) => {
+                match self.refresh_repo_installation(owner, repository).await? {
+                    RepoInstallation::Installed(fresh_id) if fresh_id != installation_id => {
+                        let token = self.mint_clone_token(fresh_id, repository).await?;
+                        Ok(features::github::MintedCloneToken {
+                            token,
+                            installation_id: fresh_id,
+                            refreshed: true,
+                        })
+                    },
+                    RepoInstallation::Installed(_) => Err(error),
+                    RepoInstallation::NotInstalled => Err(GithubError::AppNotInstalled {
+                        owner: owner.as_str().to_owned(),
+                        repo: repository.as_str().to_owned(),
+                    }),
+                }
+            },
+            Err(error) => Err(error),
+        }
+    }
+
     pub async fn create_check_run(
         &self,
-        installation_id: database::types::PositiveBigint,
+        installation_id: Option<database::types::PositiveBigint>,
         owner: &database::types::ci::GithubLogin,
         repo: &database::types::ci::GithubRepoName,
         payload: &CreateCheckRunRequest,
-    ) -> Result<database::types::PositiveBigint, GithubError> {
+    ) -> Result<CreatedCheckRun, GithubError> {
         let path = format!("/repos/{}/{}/check-runs", owner.as_str(), repo.as_str());
-        let response: CheckRunResponse = self
-            .send_with_installation_token(installation_id, http::Method::POST, &path, payload)
+        let (response, refreshed_installation_id): (
+            CheckRunResponse,
+            Option<database::types::PositiveBigint>,
+        ) = self
+            .send_with_installation_token(
+                owner,
+                repo,
+                installation_id,
+                http::Method::POST,
+                &path,
+                payload,
+            )
             .await?;
-        database::types::PositiveBigint::try_from(response.id).map_err(|_| {
-            GithubError::InvalidResponse(format!("check run id {} is not positive", response.id))
-        })
+        let check_run_id =
+            database::types::PositiveBigint::try_from(response.id).map_err(|_| {
+                GithubError::InvalidResponse(format!(
+                    "check run id {} is not positive",
+                    response.id
+                ))
+            })?;
+        Ok(CreatedCheckRun { check_run_id, refreshed_installation_id })
     }
 
     pub async fn update_check_run(
         &self,
-        installation_id: database::types::PositiveBigint,
+        installation_id: Option<database::types::PositiveBigint>,
         owner: &database::types::ci::GithubLogin,
         repo: &database::types::ci::GithubRepoName,
         check_run_id: database::types::PositiveBigint,
         payload: &UpdateCheckRunRequest,
-    ) -> Result<(), GithubError> {
+    ) -> Result<Option<database::types::PositiveBigint>, GithubError> {
         let path =
             format!("/repos/{}/{}/check-runs/{}", owner.as_str(), repo.as_str(), *check_run_id);
-        let updated: CheckRunResponse = self
-            .send_with_installation_token(installation_id, http::Method::PATCH, &path, payload)
+        let (updated, refreshed_installation_id): (
+            CheckRunResponse,
+            Option<database::types::PositiveBigint>,
+        ) = self
+            .send_with_installation_token(
+                owner,
+                repo,
+                installation_id,
+                http::Method::PATCH,
+                &path,
+                payload,
+            )
             .await?;
         if updated.id != *check_run_id {
             return Err(GithubError::InvalidResponse(format!(
@@ -609,10 +805,46 @@ impl Client {
                 updated.id, *check_run_id
             )));
         }
-        Ok(())
+        Ok(refreshed_installation_id)
     }
 
     async fn send_with_installation_token<Req, Resp>(
+        &self,
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        method: http::Method,
+        path: &str,
+        payload: &Req,
+    ) -> Result<(Resp, Option<database::types::PositiveBigint>), GithubError>
+    where
+        Req: serde::Serialize,
+        Resp: serde::de::DeserializeOwned,
+    {
+        let (installation_id, resolved) =
+            self.initial_installation_id(owner, repo, hint_installation_id).await?;
+        match self.send_with_checks_token(installation_id, method.clone(), path, payload).await {
+            Ok(response) => Ok((response, resolved.then_some(installation_id))),
+            Err(error @ GithubError::HttpStatus { status: 401 | 404, .. }) => {
+                self.evict_cached_token(installation_id).await;
+                match self.refresh_repo_installation(owner, repo).await? {
+                    RepoInstallation::Installed(fresh_id) if fresh_id != installation_id => {
+                        let response =
+                            self.send_with_checks_token(fresh_id, method, path, payload).await?;
+                        Ok((response, Some(fresh_id)))
+                    },
+                    RepoInstallation::Installed(_) => Err(error),
+                    RepoInstallation::NotInstalled => Err(GithubError::AppNotInstalled {
+                        owner: owner.as_str().to_owned(),
+                        repo: repo.as_str().to_owned(),
+                    }),
+                }
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn send_with_checks_token<Req, Resp>(
         &self,
         installation_id: database::types::PositiveBigint,
         method: http::Method,
@@ -664,7 +896,7 @@ impl Client {
             && guard.len() >= TOKEN_CACHE_ENTRIES_MAX
             && let Some((&oldest_key, _)) = guard.iter().min_by_key(|(_, entry)| entry.expires_at)
         {
-            drop(guard.remove(&oldest_key));
+            guard.remove(&oldest_key);
         }
         guard.insert(
             *installation_id,
@@ -677,6 +909,13 @@ impl Client {
     async fn evict_cached_token(&self, installation_id: database::types::PositiveBigint) {
         let mut guard = self.check_tokens.lock().await;
         drop(guard.remove(&*installation_id));
+    }
+
+    async fn send_get<Resp>(&self, path: &str, bearer: &str) -> Result<Resp, GithubError>
+    where
+        Resp: serde::de::DeserializeOwned,
+    {
+        self.send_request(http::Method::GET, path, bearer, None).await
     }
 
     async fn send_json<Req, Resp>(
@@ -692,6 +931,19 @@ impl Client {
     {
         let encoded = serde_json::to_vec(payload)
             .map_err(|error| GithubError::Transport(format!("JSON encode failed: {error}")))?;
+        self.send_request(method, path, bearer, Some(bytes::Bytes::from(encoded))).await
+    }
+
+    async fn send_request<Resp>(
+        &self,
+        method: http::Method,
+        path: &str,
+        bearer: &str,
+        json_body: Option<bytes::Bytes>,
+    ) -> Result<Resp, GithubError>
+    where
+        Resp: serde::de::DeserializeOwned,
+    {
         let auth_header = zeroize::Zeroizing::new(format!("Bearer {bearer}"));
         let mut authorization = http::HeaderValue::from_str(auth_header.as_str())
             .map_err(|error| GithubError::Transport(format!("invalid bearer token: {error}")))?;
@@ -711,7 +963,7 @@ impl Client {
                 accept: GITHUB_ACCEPT,
                 user_agent: USER_AGENT,
                 extra_headers: &extra_headers,
-                json_body: Some(bytes::Bytes::from(encoded)),
+                json_body,
             })
             .await?;
 
@@ -748,20 +1000,29 @@ fn parse_access_token(raw: String) -> Result<zeroize::Zeroizing<String>, GithubE
 impl features::github::CloneTokenMinter for Client {
     fn mint_clone_token<'a>(
         &'a self,
-        installation_id: database::types::PositiveBigint,
+        owner: &'a database::types::ci::GithubLogin,
         repository: &'a database::types::ci::GithubRepoName,
+        installation_id: Option<database::types::PositiveBigint>,
     ) -> std::pin::Pin<
         Box<
             dyn Future<
-                    Output = Result<zeroize::Zeroizing<String>, features::github::CloneTokenError>,
+                    Output = Result<
+                        features::github::MintedCloneToken,
+                        features::github::CloneTokenError,
+                    >,
                 > + Send
                 + 'a,
         >,
     > {
         Box::pin(async move {
-            self.mint_clone_token(installation_id, repository)
-                .await
-                .map_err(|error| features::github::CloneTokenError::new(error.to_string()))
+            self.mint_clone_token_for_repo(owner, repository, installation_id).await.map_err(
+                |error| match error {
+                    GithubError::AppNotInstalled { owner, repo } => {
+                        features::github::CloneTokenError::AppNotInstalled { owner, repo }
+                    },
+                    other => features::github::CloneTokenError::new(other.to_string()),
+                },
+            )
         })
     }
 }

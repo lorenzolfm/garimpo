@@ -22,7 +22,7 @@ pub struct Project {
     pub github_owner: crate::types::ci::GithubLogin,
     pub github_repo: crate::types::ci::GithubRepoName,
     pub github_repo_id: crate::types::PositiveBigint,
-    pub installation_id: crate::types::PositiveBigint,
+    pub installation_id: Option<crate::types::PositiveBigint>,
     pub visibility: crate::types::ci::ProjectVisibility,
     pub trust_policy: crate::types::ci::TrustPolicy,
     pub default_labels: crate::types::ci::Labels,
@@ -41,7 +41,7 @@ struct ProjectRow {
     github_owner: crate::types::ci::GithubLogin,
     github_repo: crate::types::ci::GithubRepoName,
     github_repo_id: crate::types::PositiveBigint,
-    installation_id: crate::types::PositiveBigint,
+    installation_id: Option<crate::types::PositiveBigint>,
     visibility: crate::types::ci::ProjectVisibility,
     trusted_authors_only: bool,
     trusted_authors: Vec<Option<String>>,
@@ -208,7 +208,7 @@ pub async fn upsert_project(
             crate::schema::projects::github_owner.eq(&input.github_owner),
             crate::schema::projects::github_repo.eq(&input.github_repo),
             crate::schema::projects::github_repo_id.eq(input.github_repo_id),
-            crate::schema::projects::installation_id.eq(input.installation_id),
+            crate::schema::projects::installation_id.eq(Some(input.installation_id)),
             crate::schema::projects::default_branch.eq(&default_branch),
             crate::schema::projects::visibility.eq(input.visibility),
             crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
@@ -228,7 +228,7 @@ pub async fn upsert_project(
             crate::schema::projects::github_owner.eq(&input.github_owner),
             crate::schema::projects::github_repo.eq(&input.github_repo),
             crate::schema::projects::github_repo_id.eq(input.github_repo_id),
-            crate::schema::projects::installation_id.eq(input.installation_id),
+            crate::schema::projects::installation_id.eq(Some(input.installation_id)),
             crate::schema::projects::visibility.eq(input.visibility),
             crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
             crate::schema::projects::trusted_authors.eq(&trusted_authors),
@@ -258,7 +258,7 @@ pub struct DeclaredProject {
     pub github_owner: crate::types::ci::GithubLogin,
     pub github_repo: crate::types::ci::GithubRepoName,
     pub github_repo_id: crate::types::PositiveBigint,
-    pub installation_id: crate::types::PositiveBigint,
+    pub installation_id: Option<crate::types::PositiveBigint>,
     pub default_branch: crate::types::NonEmptyText,
     pub visibility: crate::types::ci::ProjectVisibility,
     pub trust_policy: crate::types::ci::TrustPolicy,
@@ -350,6 +350,14 @@ impl DeclaredProjects {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub fn set_installation_id(
+        &mut self,
+        index: usize,
+        installation_id: Option<crate::types::PositiveBigint>,
+    ) {
+        self.0[index].installation_id = installation_id;
     }
 }
 
@@ -548,6 +556,35 @@ pub async fn find_project_by_github_repo_id(
         .load_at_most_one(connection)
         .await?;
     row.map(Project::from_row).transpose()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum UpdateInstallationIdOutcome {
+    Updated,
+    NotFound,
+}
+
+pub async fn update_project_installation_id(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    installation_id: Option<crate::types::PositiveBigint>,
+) -> Result<UpdateInstallationIdOutcome, crate::Error> {
+    let now = connection.now();
+    let updated = diesel::update(
+        crate::schema::projects::table.filter(crate::schema::projects::id.eq(project_id)),
+    )
+    .set((
+        crate::schema::projects::installation_id.eq(installation_id),
+        crate::schema::projects::updated_at.eq(now),
+    ))
+    .execute_at_most_one(connection)
+    .await?;
+    Ok(if updated {
+        UpdateInstallationIdOutcome::Updated
+    } else {
+        UpdateInstallationIdOutcome::NotFound
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

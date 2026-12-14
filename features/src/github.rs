@@ -163,30 +163,56 @@ impl std::str::FromStr for TrustedSenders {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CloneTokenError(String);
+pub enum CloneTokenError {
+    AppNotInstalled { owner: String, repo: String },
+    Unavailable(String),
+}
 
 impl CloneTokenError {
     #[must_use]
     pub fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self::Unavailable(message.into())
     }
 }
 
 impl std::fmt::Display for CloneTokenError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+        match self {
+            Self::AppNotInstalled { owner, repo } => {
+                write!(formatter, "GitHub App is not installed on {owner}/{repo}")
+            },
+            Self::Unavailable(message) => formatter.write_str(message),
+        }
     }
 }
 
 impl std::error::Error for CloneTokenError {}
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct MintedCloneToken {
+    pub token: zeroize::Zeroizing<String>,
+    pub installation_id: database::types::PositiveBigint,
+    pub refreshed: bool,
+}
+
+impl std::fmt::Debug for MintedCloneToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MintedCloneToken")
+            .field("installation_id", &*self.installation_id)
+            .field("refreshed", &self.refreshed)
+            .finish_non_exhaustive()
+    }
+}
+
 pub trait CloneTokenMinter: Send + Sync + 'static {
     fn mint_clone_token<'a>(
         &'a self,
-        installation_id: database::types::PositiveBigint,
+        owner: &'a database::types::ci::GithubLogin,
         repository: &'a database::types::ci::GithubRepoName,
+        installation_id: Option<database::types::PositiveBigint>,
     ) -> std::pin::Pin<
-        Box<dyn Future<Output = Result<zeroize::Zeroizing<String>, CloneTokenError>> + Send + 'a>,
+        Box<dyn Future<Output = Result<MintedCloneToken, CloneTokenError>> + Send + 'a>,
     >;
 }
 
@@ -888,6 +914,28 @@ async fn ingest_github_webhook_inner(
                 event = event_name_ref.as_str(),
                 project_id = *project.id,
                 "rejected GitHub webhook for disabled project"
+            );
+            return Ok((
+                IngestWebhookOutcome::Rejected {
+                    delivery_id: delivery_id_ref.as_str().to_owned(),
+                    reason,
+                },
+                project_slug,
+            ));
+        }
+        if project.installation_id.is_none() {
+            let reason = format!(
+                "GitHub App is not installed on '{}/{}'",
+                project.github_owner.as_str(),
+                project.github_repo.as_str()
+            );
+            tracing::error!(
+                delivery_id = delivery_id_ref.as_str(),
+                event = event_name_ref.as_str(),
+                project_id = *project.id,
+                github_owner = project.github_owner.as_str(),
+                github_repo = project.github_repo.as_str(),
+                "rejected GitHub webhook: App not installed on repository"
             );
             return Ok((
                 IngestWebhookOutcome::Rejected {

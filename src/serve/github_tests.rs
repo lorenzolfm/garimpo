@@ -112,11 +112,16 @@ async fn send_http(
 struct RecordedRequest {
     method: String,
     path: String,
+    auth: String,
     body: serde_json::Value,
 }
 
 struct MockGithubState {
     requests: tokio::sync::Mutex<Vec<RecordedRequest>>,
+    installations: tokio::sync::Mutex<std::collections::BTreeMap<String, i64>>,
+    stale_installations:
+        tokio::sync::Mutex<std::collections::BTreeMap<i64, axum::http::StatusCode>>,
+    token_per_installation: std::sync::atomic::AtomicBool,
     fail_first_check_run_create: std::sync::atomic::AtomicBool,
     fail_first_clone_token: std::sync::atomic::AtomicBool,
     fail_first_in_progress: std::sync::atomic::AtomicBool,
@@ -134,6 +139,9 @@ impl MockGithubState {
         );
         std::sync::Arc::new(Self {
             requests: tokio::sync::Mutex::new(Vec::new()),
+            installations: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
+            stale_installations: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
+            token_per_installation: std::sync::atomic::AtomicBool::new(false),
             fail_first_check_run_create: std::sync::atomic::AtomicBool::new(fail_first_create),
             fail_first_clone_token: std::sync::atomic::AtomicBool::new(false),
             fail_first_in_progress: std::sync::atomic::AtomicBool::new(false),
@@ -185,11 +193,40 @@ async fn mock_github_handler(
     state.requests.lock().await.push(RecordedRequest {
         method: method.as_str().to_owned(),
         path: path.clone(),
+        auth: auth.clone(),
         body: parsed.clone(),
     });
 
+    if method == axum::http::Method::GET
+        && let Some(repo_path) =
+            path.strip_prefix("/repos/").and_then(|rest| rest.strip_suffix("/installation"))
+    {
+        state.verify_jwt(&auth);
+        let key = repo_path.to_ascii_lowercase();
+        let found = state.installations.lock().await.get(&key).copied();
+        return match found {
+            Some(id) => (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "id": id }))),
+            None => (
+                axum::http::StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({ "message": "Not Found" })),
+            ),
+        };
+    }
+
     if method == axum::http::Method::POST && path.ends_with("/access_tokens") {
         state.verify_jwt(&auth);
+        let installation_id: Option<i64> = path
+            .strip_prefix("/app/installations/")
+            .and_then(|rest| rest.strip_suffix("/access_tokens"))
+            .and_then(|raw| raw.parse().ok());
+        if let Some(id) = installation_id
+            && let Some(stale_status) = state.stale_installations.lock().await.get(&id).copied()
+        {
+            return (
+                stale_status,
+                axum::Json(serde_json::json!({ "message": "stale installation" })),
+            );
+        }
         if parsed.get("repositories").is_some()
             && state.fail_first_clone_token.swap(false, std::sync::atomic::Ordering::SeqCst)
         {
@@ -198,10 +235,17 @@ async fn mock_github_handler(
                 axum::Json(serde_json::json!({ "message": "transient clone token 502" })),
             );
         }
-        let token = if parsed.get("repositories").is_some() {
-            "ghs_short_lived_clone_token_ci_read_only"
+        let token = if state.token_per_installation.load(std::sync::atomic::Ordering::SeqCst) {
+            let id = installation_id.unwrap_or(0);
+            if parsed.get("repositories").is_some() {
+                format!("ghs_clone_token_inst_{id}")
+            } else {
+                format!("ghs_checks_token_inst_{id}")
+            }
+        } else if parsed.get("repositories").is_some() {
+            "ghs_short_lived_clone_token_ci_read_only".to_owned()
         } else {
-            "ghs_installation_checks_write_token"
+            "ghs_installation_checks_write_token".to_owned()
         };
         return (
             axum::http::StatusCode::CREATED,
@@ -210,7 +254,14 @@ async fn mock_github_handler(
     }
 
     if method == axum::http::Method::POST && path.ends_with("/check-runs") {
-        assert_eq!(auth, "Bearer ghs_installation_checks_write_token");
+        if state.token_per_installation.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                auth.starts_with("Bearer ghs_checks_token_inst_"),
+                "unexpected check-runs auth header: {auth}"
+            );
+        } else {
+            assert_eq!(auth, "Bearer ghs_installation_checks_write_token");
+        }
         if state.fail_first_check_run_create.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return (
                 axum::http::StatusCode::BAD_GATEWAY,
@@ -222,7 +273,14 @@ async fn mock_github_handler(
     }
 
     if method == axum::http::Method::PATCH && path.contains("/check-runs/") {
-        assert_eq!(auth, "Bearer ghs_installation_checks_write_token");
+        if state.token_per_installation.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                auth.starts_with("Bearer ghs_checks_token_inst_"),
+                "unexpected check-runs auth header: {auth}"
+            );
+        } else {
+            assert_eq!(auth, "Bearer ghs_installation_checks_write_token");
+        }
         if parsed.get("status").and_then(serde_json::Value::as_str) == Some("in_progress")
             && state.fail_first_in_progress.swap(false, std::sync::atomic::Ordering::SeqCst)
         {
@@ -243,6 +301,8 @@ async fn mock_github_handler(
 
 struct WalkingHarness {
     _test_database: database::testing::TestDatabase,
+    public_db: database_runtime::Database,
+    github_client: std::sync::Arc<garimpo::github::Client>,
     webhook_addr: std::net::SocketAddr,
     grpc_url: String,
     mock_state: std::sync::Arc<MockGithubState>,
@@ -320,13 +380,16 @@ impl WalkingHarness {
         let outbox = garimpo::outbox::Outbox::new(garimpo::messages::HANDLERS)
             .unwrap()
             .polling_every(std::time::Duration::from_millis(50));
-        let outbox_context =
-            garimpo::outbox::Context { database: outbox_db, github: Some(github_client) };
+        let outbox_context = garimpo::outbox::Context {
+            database: outbox_db,
+            github: Some(std::sync::Arc::clone(&github_client)),
+        };
 
         let mut tasks = stop::Tasks::new();
         let (draining, drain) = stop::Draining::within(&tasks);
         let watch_sessions = sessions.clone();
-        tasks.spawn("watch", |stop| garimpo::watch::run(watches, public_db, watch_sessions, stop));
+        let watch_db = public_db.clone();
+        tasks.spawn("watch", |stop| garimpo::watch::run(watches, watch_db, watch_sessions, stop));
         tasks.spawn("outbox", |stop| garimpo::outbox::run(outbox, outbox_context, sessions, stop));
         tasks.spawn("gRPC", |stop| {
             crate::serve::grpc(grpc_listener, app_state, draining, stop.closed())
@@ -337,6 +400,8 @@ impl WalkingHarness {
 
         Self {
             _test_database: test_database,
+            public_db,
+            github_client,
             webhook_addr,
             grpc_url: format!("http://{grpc_addr}"),
             mock_state,
@@ -1314,4 +1379,536 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
     )
     .await;
     assert_eq!(revoked_check.body["conclusion"], "failure");
+}
+
+fn push_payload_for_repo(
+    owner: &str,
+    repo: &str,
+    repo_id: i64,
+    sender: &str,
+    branch: &str,
+    head_sha: &str,
+) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "ref": format!("refs/heads/{branch}"),
+        "after": head_sha,
+        "deleted": false,
+        "repository": {
+            "id": repo_id,
+            "html_url": format!("https://github.com/{owner}/{repo}"),
+            "clone_url": format!("https://github.com/{owner}/{repo}.git")
+        },
+        "sender": {
+            "login": sender
+        }
+    }))
+    .unwrap()
+}
+
+fn temp_projects_toml_path(name: &str) -> std::path::PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir()
+        .join(format!("garimpo-github-projects-{name}-{}-{seq}.toml", std::process::id()))
+}
+
+#[derive(Clone, Default)]
+struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+struct CapturedWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+    type Writer = CapturedWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        CapturedWriter(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl CapturedLogs {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+#[tokio::test]
+async fn projects_toml_resolves_missing_marks_uninstalled_and_honors_explicit_installation_id() {
+    use tracing::instrument::WithSubscriber as _;
+
+    let harness = WalkingHarness::start(false).await;
+    harness.mock_state.token_per_installation.store(true, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut installations = harness.mock_state.installations.lock().await;
+        installations.insert("lorenzolfm/garimpo".to_owned(), 555_001);
+        installations.insert("lorenzolfm/explicit-repo".to_owned(), 555_999);
+    }
+
+    let path = temp_projects_toml_path("resolve-missing-explicit");
+    let toml_first = "\
+[defaults]
+trusted_authors = [\"lorenzolfm\"]
+default_labels = [\"homelab-2\"]
+
+[[projects]]
+repo = \"lorenzolfm/garimpo\"
+github_repo_id = 610001
+
+[[projects]]
+repo = \"lorenzolfm/hohoyou\"
+github_repo_id = 610002
+
+[[projects]]
+repo = \"lorenzolfm/explicit-repo\"
+github_repo_id = 610003
+installation_id = 777001
+";
+    std::fs::write(&path, toml_first).unwrap();
+
+    let logs = CapturedLogs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(logs.clone())
+        .finish();
+    let initial =
+        crate::projects_file::sync_boot(&harness.public_db, &path, Some(&harness.github_client))
+            .with_subscriber(subscriber)
+            .await
+            .expect("boot must succeed even when a declared repo has no App installation");
+
+    let boot_logs = logs.text();
+    assert!(
+        boot_logs.contains("lorenzolfm/hohoyou") && boot_logs.contains("App not installed"),
+        "expected clear error log naming lorenzolfm/hohoyou, got: {boot_logs}"
+    );
+
+    let lookup_paths: Vec<String> = harness
+        .mock_state
+        .recorded()
+        .await
+        .into_iter()
+        .filter(|req| req.method == "GET" && req.path.ends_with("/installation"))
+        .map(|req| req.path)
+        .collect();
+    assert_eq!(
+        lookup_paths,
+        vec!["/repos/lorenzolfm/garimpo/installation", "/repos/lorenzolfm/hohoyou/installation",]
+    );
+
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker = WorkerClient::new(channel);
+
+    let listed = control
+        .list_projects(crate::proto::ListProjectsRequest { limit: Some(50) })
+        .await
+        .unwrap()
+        .into_inner()
+        .projects;
+    assert_eq!(listed.len(), 3);
+    let garimpo = listed.iter().find(|project| project.slug == "garimpo").unwrap();
+    assert_eq!(garimpo.installation_id, Some(555_001));
+    assert!(garimpo.managed_in_git);
+    let hohoyou = listed.iter().find(|project| project.slug == "hohoyou").unwrap();
+    assert_eq!(hohoyou.installation_id, None);
+    assert!(hohoyou.managed_in_git);
+    let explicit = listed.iter().find(|project| project.slug == "explicit-repo").unwrap();
+    assert_eq!(explicit.installation_id, Some(777_001));
+
+    let mut watch_state = initial.into_watch_state();
+    let toml_second = "\
+[defaults]
+trusted_authors = [\"lorenzolfm\"]
+default_labels = [\"homelab-2\", \"nix\"]
+
+[[projects]]
+repo = \"lorenzolfm/garimpo\"
+github_repo_id = 610001
+
+[[projects]]
+repo = \"lorenzolfm/hohoyou\"
+github_repo_id = 610002
+
+[[projects]]
+repo = \"lorenzolfm/explicit-repo\"
+github_repo_id = 610003
+installation_id = 777001
+";
+    std::fs::write(&path, toml_second).unwrap();
+    crate::projects_file::watch_tick(
+        &harness.public_db,
+        &path,
+        Some(&harness.github_client),
+        &mut watch_state,
+    )
+    .await;
+
+    let garimpo_lookups = harness
+        .mock_state
+        .recorded()
+        .await
+        .into_iter()
+        .filter(|req| req.method == "GET" && req.path == "/repos/lorenzolfm/garimpo/installation")
+        .count();
+    assert_eq!(garimpo_lookups, 1, "resolved installation ID must be cached per repo");
+
+    let missing_body = push_payload_for_repo(
+        "lorenzolfm",
+        "hohoyou",
+        610_002,
+        "lorenzolfm",
+        "main",
+        &"1".repeat(40),
+    );
+    let (missing_status, missing_resp) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-missing-app-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &missing_body)),
+        ],
+        missing_body,
+    )
+    .await;
+    assert_eq!(missing_status, http::StatusCode::FORBIDDEN);
+    let missing_json: serde_json::Value = serde_json::from_slice(&missing_resp).unwrap();
+    assert!(
+        missing_json["reason"].as_str().unwrap().contains("lorenzolfm/hohoyou"),
+        "expected rejection reason naming repo, got {missing_json}"
+    );
+
+    let garimpo_body = push_payload_for_repo(
+        "lorenzolfm",
+        "garimpo",
+        610_001,
+        "lorenzolfm",
+        "main",
+        &"2".repeat(40),
+    );
+    let (garimpo_status, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-resolved-app-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &garimpo_body)),
+        ],
+        garimpo_body,
+    )
+    .await;
+    assert_eq!(garimpo_status, http::StatusCode::ACCEPTED);
+
+    let queued_garimpo = wait_for_check_event(
+        &harness.mock_state,
+        "POST",
+        "queued",
+        "/repos/lorenzolfm/garimpo/check-runs",
+    )
+    .await;
+    assert_eq!(queued_garimpo.auth, "Bearer ghs_checks_token_inst_555001");
+
+    let pairing = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["homelab-2".to_owned(), "nix".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker
+        .pair(crate::proto::PairRequest {
+            pairing_token: pairing.token,
+            name: "homelab-2".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 8,
+                memory_mib: 16_384,
+                disk_free_mib: 100_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: false,
+                podman: false,
+                docker: false,
+                attic: false,
+            }),
+            labels: vec!["homelab-2".to_owned(), "nix".to_owned()],
+            max_concurrency: 2,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let leased = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &paired.bearer_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("worker must lease job for auto-resolved repo");
+    assert_eq!(leased.clone_token.as_deref(), Some("ghs_clone_token_inst_555001"));
+
+    let explicit_body = push_payload_for_repo(
+        "lorenzolfm",
+        "explicit-repo",
+        610_003,
+        "lorenzolfm",
+        "main",
+        &"3".repeat(40),
+    );
+    let (explicit_status, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-explicit-app-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &explicit_body)),
+        ],
+        explicit_body,
+    )
+    .await;
+    assert_eq!(explicit_status, http::StatusCode::ACCEPTED);
+    let queued_explicit = wait_for_check_event(
+        &harness.mock_state,
+        "POST",
+        "queued",
+        "/repos/lorenzolfm/explicit-repo/check-runs",
+    )
+    .await;
+    assert_eq!(queued_explicit.auth, "Bearer ghs_checks_token_inst_777001");
+
+    harness.mock_state.installations.lock().await.insert("lorenzolfm/hohoyou".to_owned(), 555_004);
+    let toml_third = "\
+[defaults]
+trusted_authors = [\"lorenzolfm\"]
+default_labels = [\"homelab-2\"]
+
+[[projects]]
+repo = \"lorenzolfm/garimpo\"
+github_repo_id = 610001
+
+[[projects]]
+repo = \"lorenzolfm/hohoyou\"
+github_repo_id = 610002
+
+[[projects]]
+repo = \"lorenzolfm/explicit-repo\"
+github_repo_id = 610003
+installation_id = 777001
+";
+    std::fs::write(&path, toml_third).unwrap();
+    crate::projects_file::watch_tick(
+        &harness.public_db,
+        &path,
+        Some(&harness.github_client),
+        &mut watch_state,
+    )
+    .await;
+    let listed_after = control
+        .list_projects(crate::proto::ListProjectsRequest { limit: Some(50) })
+        .await
+        .unwrap()
+        .into_inner()
+        .projects;
+    let hohoyou_after = listed_after.iter().find(|project| project.slug == "hohoyou").unwrap();
+    assert_eq!(hohoyou_after.installation_id, Some(555_004));
+
+    drop(std::fs::remove_file(&path));
+}
+
+#[tokio::test]
+async fn installation_id_refreshes_on_404_and_401_after_app_reinstall() {
+    let harness = WalkingHarness::start(false).await;
+    harness.mock_state.token_per_installation.store(true, std::sync::atomic::Ordering::SeqCst);
+    harness.mock_state.installations.lock().await.insert("lorenzolfm/garimpo".to_owned(), 555_001);
+
+    let path = temp_projects_toml_path("refresh-on-reinstall");
+    let toml = "\
+[defaults]
+trusted_authors = [\"lorenzolfm\"]
+default_labels = [\"homelab-2\"]
+
+[[projects]]
+repo = \"lorenzolfm/garimpo\"
+github_repo_id = 620001
+";
+    std::fs::write(&path, toml).unwrap();
+    drop(
+        crate::projects_file::sync_boot(&harness.public_db, &path, Some(&harness.github_client))
+            .await
+            .unwrap(),
+    );
+
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker = WorkerClient::new(channel);
+
+    {
+        harness
+            .mock_state
+            .stale_installations
+            .lock()
+            .await
+            .insert(555_001, axum::http::StatusCode::NOT_FOUND);
+        harness
+            .mock_state
+            .installations
+            .lock()
+            .await
+            .insert("lorenzolfm/garimpo".to_owned(), 555_002);
+    }
+
+    let body = push_payload_for_repo(
+        "lorenzolfm",
+        "garimpo",
+        620_001,
+        "lorenzolfm",
+        "main",
+        &"4".repeat(40),
+    );
+    let (status, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-reinstall-404-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &body)),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+
+    let queued = wait_for_check_event(
+        &harness.mock_state,
+        "POST",
+        "queued",
+        "/repos/lorenzolfm/garimpo/check-runs",
+    )
+    .await;
+    assert_eq!(queued.auth, "Bearer ghs_checks_token_inst_555002");
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let projects = control
+                .list_projects(crate::proto::ListProjectsRequest { limit: Some(10) })
+                .await
+                .unwrap()
+                .into_inner()
+                .projects;
+            if projects.first().and_then(|project| project.installation_id) == Some(555_002) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("refreshed installation_id from 404 must be persisted to DB");
+
+    {
+        harness
+            .mock_state
+            .stale_installations
+            .lock()
+            .await
+            .insert(555_002, axum::http::StatusCode::UNAUTHORIZED);
+        harness
+            .mock_state
+            .installations
+            .lock()
+            .await
+            .insert("lorenzolfm/garimpo".to_owned(), 555_003);
+    }
+
+    let pairing = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["homelab-2".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker
+        .pair(crate::proto::PairRequest {
+            pairing_token: pairing.token,
+            name: "homelab-2".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 8,
+                memory_mib: 16_384,
+                disk_free_mib: 100_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: false,
+                podman: false,
+                docker: false,
+                attic: false,
+            }),
+            labels: vec!["homelab-2".to_owned()],
+            max_concurrency: 2,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let leased = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &paired.bearer_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("worker must lease job after 401 installation refresh");
+    assert_eq!(leased.clone_token.as_deref(), Some("ghs_clone_token_inst_555003"));
+    assert_eq!(leased.project.unwrap().installation_id, Some(555_003));
+
+    let projects_after = control
+        .list_projects(crate::proto::ListProjectsRequest { limit: Some(10) })
+        .await
+        .unwrap()
+        .into_inner()
+        .projects;
+    assert_eq!(projects_after[0].installation_id, Some(555_003));
+
+    drop(std::fs::remove_file(&path));
 }

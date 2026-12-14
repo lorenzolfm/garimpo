@@ -174,15 +174,12 @@ pub fn parse_projects_toml(
         let github_repo_id = database::types::PositiveBigint::try_from(entry.github_repo_id)
             .map_err(|_| invalid_field(format!("{prefix}.github_repo_id"), "must be positive"))?;
         let installation_id = match entry.installation_id {
-            Some(raw_id) => database::types::PositiveBigint::try_from(raw_id).map_err(|_| {
-                invalid_field(format!("{prefix}.installation_id"), "must be positive")
-            })?,
-            None => default_installation_id.ok_or_else(|| {
-                invalid_field(
-                    format!("{prefix}.installation_id"),
-                    "required when defaults.installation_id is not set",
-                )
-            })?,
+            Some(raw_id) => {
+                Some(database::types::PositiveBigint::try_from(raw_id).map_err(|_| {
+                    invalid_field(format!("{prefix}.installation_id"), "must be positive")
+                })?)
+            },
+            None => default_installation_id,
         };
         let entry_branch = match entry.default_branch {
             Some(raw_branch) => {
@@ -267,14 +264,10 @@ pub enum ReconcileProjectsOutcome {
     Conflict { slug: database::types::ci::CiSlug },
 }
 
-pub async fn reconcile_projects_toml(
+pub async fn reconcile_declared_projects(
     pool: &database::Pool,
-    raw: &str,
+    declared: database::queries::ci_projects::DeclaredProjects,
 ) -> Result<ReconcileProjectsOutcome, database::Error> {
-    let declared = match parse_projects_toml(raw) {
-        Ok(declared) => declared,
-        Err(error) => return Ok(ReconcileProjectsOutcome::InvalidFile(error)),
-    };
     let declared = std::sync::Arc::new(declared);
     let outcome = pool
         .write(async move |connection| {
@@ -305,6 +298,33 @@ pub async fn reconcile_projects_toml(
             Ok(ReconcileProjectsOutcome::Conflict { slug })
         },
     }
+}
+
+pub async fn reconcile_projects_toml(
+    pool: &database::Pool,
+    raw: &str,
+) -> Result<ReconcileProjectsOutcome, database::Error> {
+    let declared = match parse_projects_toml(raw) {
+        Ok(declared) => declared,
+        Err(error) => return Ok(ReconcileProjectsOutcome::InvalidFile(error)),
+    };
+    reconcile_declared_projects(pool, declared).await
+}
+
+pub async fn update_project_installation_id(
+    pool: &database::Pool,
+    project_id: database::types::ProjectId,
+    installation_id: Option<database::types::PositiveBigint>,
+) -> Result<database::queries::ci_projects::UpdateInstallationIdOutcome, database::Error> {
+    pool.write(async move |connection| {
+        database::queries::ci_projects::update_project_installation_id(
+            connection,
+            project_id,
+            installation_id,
+        )
+        .await
+    })
+    .await
 }
 
 #[derive(Debug)]
@@ -466,7 +486,7 @@ enabled = false
         assert_eq!(declared[0].github_owner.as_str(), "lorenzolfm");
         assert_eq!(declared[0].github_repo.as_str(), "ci");
         assert_eq!(*declared[0].github_repo_id, 101);
-        assert_eq!(*declared[0].installation_id, 700);
+        assert_eq!(declared[0].installation_id.map(|id| *id), Some(700));
         assert_eq!(declared[0].visibility, database::types::ci::ProjectVisibility::Public);
         assert!(declared[0].enabled);
         assert_eq!(declared[0].default_labels.to_strings(), ["nix", "homelab-2"]);
@@ -475,6 +495,28 @@ enabled = false
         assert_eq!(declared[1].visibility, database::types::ci::ProjectVisibility::Private);
         assert!(!declared[1].enabled);
         assert_eq!(declared[1].default_labels.to_strings(), ["nix"]);
+    }
+
+    #[test]
+    fn allows_omitted_installation_id_and_preserves_explicit_override() {
+        let raw = "\
+[defaults]
+trusted_authors = [\"lorenzolfm\"]
+
+[[projects]]
+repo = \"lorenzolfm/garimpo\"
+github_repo_id = 101
+
+[[projects]]
+repo = \"lorenzolfm/hohoyou\"
+github_repo_id = 102
+installation_id = 900
+";
+        let declared = crate::ci_projects::parse_projects_toml(raw).unwrap();
+        let declared = declared.as_slice();
+        assert_eq!(declared.len(), 2);
+        assert_eq!(declared[0].installation_id, None);
+        assert_eq!(declared[1].installation_id.map(|id| *id), Some(900));
     }
 
     #[test]
@@ -491,8 +533,14 @@ enabled = false
                  [[projects]]\nrepo = \"lorenzolfm/ci\"\ngithub_repo_id = 1\n",
             ),
             (
-                "missing installation id",
+                "non-positive project installation id",
                 "[defaults]\ntrusted_authors = [\"lorenzolfm\"]\n\
+                 [[projects]]\nrepo = \"lorenzolfm/ci\"\ngithub_repo_id = 1\n\
+                 installation_id = 0\n",
+            ),
+            (
+                "non-positive default installation id",
+                "[defaults]\ninstallation_id = -5\ntrusted_authors = [\"lorenzolfm\"]\n\
                  [[projects]]\nrepo = \"lorenzolfm/ci\"\ngithub_repo_id = 1\n",
             ),
             ("unknown field", "bogus = true\n"),

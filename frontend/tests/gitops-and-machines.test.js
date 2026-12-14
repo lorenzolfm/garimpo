@@ -50,6 +50,7 @@ describe("projects page", () => {
               allowForks: false,
               enabled: true,
               managedInGit: true,
+              appInstalled: true,
             },
             {
               id: "2",
@@ -62,6 +63,7 @@ describe("projects page", () => {
               allowForks: false,
               enabled: false,
               managedInGit: true,
+              appInstalled: true,
             },
           ],
         },
@@ -73,6 +75,36 @@ describe("projects page", () => {
     assert.match(body, /trusted: lorenzolfm/);
     assert.match(body, /labels: nix, homelab-2/);
     assert.match(body, /disabled/);
+  });
+
+  it("marks projects without a GitHub App installation as App not installed", () => {
+    const { body } = render(projectsPage, {
+      props: {
+        data: {
+          pageTitle: "Projects",
+          problem: null,
+          projects: [
+            {
+              id: "3",
+              slug: "hohoyou",
+              repository: "lorenzolfm/hohoyou",
+              githubRepoId: "1003",
+              visibility: "private",
+              labels: ["nix"],
+              trustedAuthors: ["lorenzolfm"],
+              allowForks: false,
+              enabled: true,
+              managedInGit: true,
+              appInstalled: false,
+            },
+          ],
+        },
+        form: null,
+      },
+    });
+    assert.match(body, /App not installed/);
+    assert.match(body, /Install the GitHub App on[\s\S]*lorenzolfm\/hohoyou/);
+    assert.match(body, /<button[^>]*disabled[^>]*>[\s\S]*Run now/);
   });
 });
 

@@ -441,7 +441,7 @@ fn proto_project(project: &database::queries::ci_projects::Project) -> crate::pr
         github_owner: project.github_owner.as_str().to_owned(),
         github_repo: project.github_repo.as_str().to_owned(),
         github_repo_id: *project.github_repo_id,
-        installation_id: *project.installation_id,
+        installation_id: project.installation_id.map(|id| *id),
         visibility: visibility.into(),
         trust_policy: Some(trust_policy),
         default_labels: project.default_labels.to_strings(),
@@ -713,11 +713,49 @@ fn proto_log_chunk(chunk: &database::queries::ci_runs::JobLogChunk) -> crate::pr
     }
 }
 
+async fn persist_project_installation_id(
+    database: &database::Pool,
+    project: &mut database::queries::ci_projects::Project,
+    installation_id: Option<database::types::PositiveBigint>,
+) {
+    let outcome = features::ci_projects::update_project_installation_id(
+        database,
+        project.id,
+        installation_id,
+    )
+    .await;
+    match outcome {
+        Ok(database::queries::ci_projects::UpdateInstallationIdOutcome::Updated) => {
+            project.installation_id = installation_id;
+            if let Some(id) = installation_id {
+                tracing::info!(
+                    project_id = *project.id,
+                    installation_id = *id,
+                    "persisted refreshed GitHub App installation ID"
+                );
+            }
+        },
+        Ok(database::queries::ci_projects::UpdateInstallationIdOutcome::NotFound) => {
+            tracing::warn!(
+                project_id = *project.id,
+                "project vanished while updating GitHub App installation ID"
+            );
+        },
+        Err(error) => {
+            tracing::warn!(
+                project_id = *project.id,
+                %error,
+                "failed to update GitHub App installation ID"
+            );
+        },
+    }
+}
+
 #[tonic::async_trait]
 impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     const PAIR_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const HEARTBEAT_TRANSACTIONS: database::Budget = database::Budget::of(2);
-    const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(4);
+    const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(5);
     const RENEW_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const STREAM_LOGS_TRANSACTIONS: database::Budget =
         database::Budget::of(1 + STREAM_LOGS_CHUNKS_MAX);
@@ -846,14 +884,66 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         .await
         .map_err(|error| secret_feature_status(&error))?;
         let assignment = match outcome {
-            features::ci_runs::LeaseAssignmentOutcome::Assigned { leased, project, secrets } => {
+            features::ci_runs::LeaseAssignmentOutcome::Assigned {
+                leased,
+                mut project,
+                secrets,
+            } => {
                 let clone_token = if let Some(minter) = self.state.clone_token_minter.as_ref() {
                     match minter
-                        .mint_clone_token(project.installation_id, &project.github_repo)
+                        .mint_clone_token(
+                            &project.github_owner,
+                            &project.github_repo,
+                            project.installation_id,
+                        )
                         .await
                     {
-                        Ok(minted) => Some((*minted).clone()),
-                        Err(error) => {
+                        Ok(minted) => {
+                            if minted.refreshed {
+                                persist_project_installation_id(
+                                    &self.state.database,
+                                    &mut project,
+                                    Some(minted.installation_id),
+                                )
+                                .await;
+                            }
+                            Some((*minted.token).clone())
+                        },
+                        Err(features::github::CloneTokenError::AppNotInstalled { owner, repo }) => {
+                            tracing::error!(
+                                job_id = *leased.job.id,
+                                project_id = *project.id,
+                                repo = format!("{owner}/{repo}"),
+                                "GitHub App is not installed on repository; cannot mint clone token"
+                            );
+                            if project.installation_id.is_some() {
+                                persist_project_installation_id(
+                                    &self.state.database,
+                                    &mut project,
+                                    None,
+                                )
+                                .await;
+                            }
+                            if let Err(release_error) = features::ci_runs::release_unstarted_lease(
+                                &self.state.database,
+                                worker.id,
+                                leased.job.id,
+                                leased.lease_id,
+                            )
+                            .await
+                            {
+                                tracing::error!(
+                                    job_id = *leased.job.id,
+                                    lease_id = leased.lease_id.get(),
+                                    error = %release_error,
+                                    "failed to release unstarted lease after clone token error"
+                                );
+                            }
+                            return Err(tonic::Status::failed_precondition(format!(
+                                "GitHub App is not installed on {owner}/{repo}"
+                            )));
+                        },
+                        Err(features::github::CloneTokenError::Unavailable(error)) => {
                             tracing::error!(
                                 job_id = *leased.job.id,
                                 project_id = *project.id,

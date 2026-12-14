@@ -33,6 +33,7 @@ export const load: PageServerLoad = async () => {
         allowForks: project.trustPolicy?.allowForks ?? false,
         enabled: project.enabled,
         managedInGit: project.managedInGit,
+        appInstalled: project.installationId !== undefined,
       })),
       problem: null,
     };
@@ -89,6 +90,13 @@ export const actions: Actions = {
     const project = projects.find((candidate) => candidate.id === projectId);
     if (project === undefined) {
       return runFail(404, null, "No such project.");
+    }
+    if (project.installationId === undefined) {
+      return runFail(
+        400,
+        projectId,
+        `GitHub App is not installed on ${project.githubOwner}/${project.githubRepo}.`,
+      );
     }
     let headSha: string;
     if (pasted.length > 0) {
