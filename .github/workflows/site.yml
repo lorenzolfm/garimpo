@@ -16,18 +16,36 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  build:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
 
     steps:
       - name: Checkout garimpo
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+
+      - name: Determine image tags
+        id: tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tip="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          {
+            echo "tags<<EOF"
+            echo "docker.io/lorenzolfm/garimpo-site:${GITHUB_SHA}"
+            if [[ "$tip" == "$GITHUB_SHA" ]]; then
+              echo "docker.io/lorenzolfm/garimpo-site:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
@@ -46,23 +64,89 @@ jobs:
           file: site/Dockerfile
           platforms: linux/arm64
           push: true
-          tags: |
-            docker.io/lorenzolfm/garimpo-site:${{ github.sha }}
-            docker.io/lorenzolfm/garimpo-site:latest
+          tags: ${{ steps.tags.outputs.tags }}
+
+      - name: Validate image digest
+        id: digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "unexpected image digest: $DIGEST" >&2
+            exit 1
+          fi
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+  attest:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Validate image digest
+        id: digest
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "build job output digest is missing or malformed: $DIGEST" >&2
+            exit 1
+          fi
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-name: docker.io/lorenzolfm/garimpo-site
+          subject-digest: ${{ steps.digest.outputs.digest }}
+
+  deploy:
+    needs: [build, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Validate image digest
+        id: digest
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "build job output digest is missing or malformed: $DIGEST" >&2
+            exit 1
+          fi
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
       - name: Checkout homelab
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: lorenzolfm/homelab
           token: ${{ secrets.HOMELAB_REPO_TOKEN }}
           path: homelab
+          persist-credentials: false
 
       - name: Deploy through a homelab pull request
         working-directory: homelab
         env:
           GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
           SHA: ${{ github.sha }}
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+          GIT_CONFIG_COUNT: '2'
+          GIT_CONFIG_KEY_0: credential.https://github.com.helper
+          GIT_CONFIG_VALUE_0: ''
+          GIT_CONFIG_KEY_1: credential.https://github.com.helper
+          GIT_CONFIG_VALUE_1: >-
+            !f() { [ "$1" != get ] ||
+            printf 'username=x-access-token\npassword=%s\n' "$GH_TOKEN"; }; f
         run: >-
           python3 .github/scripts/image_deploy.py
           --app garimpo-site --source lorenzolfm/garimpo --sha "$SHA"
