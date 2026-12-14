@@ -846,6 +846,7 @@ diesel::table! {
         started_at -> Nullable<Timestamptz>,
         finished_at -> Nullable<Timestamptz>,
         updated_at -> Timestamptz,
+        github_check_run_id -> Nullable<PositiveBigint>,
     }
 }
 

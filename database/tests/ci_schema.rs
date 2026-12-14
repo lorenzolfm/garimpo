@@ -269,6 +269,19 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
+        "run github_check_run_id overwritten after assignment",
+        "UPDATE runs SET github_check_run_id = 100;
+         UPDATE runs SET github_check_run_id = 200",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "succeeded run mutated alongside github_check_run_id assignment",
+        "UPDATE runs SET state = 'running', started_at = created_at, version = 2;
+         UPDATE runs SET state = 'succeeded', finished_at = created_at, version = 3;
+         UPDATE runs SET github_check_run_id = 100, version = 4",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
         "cancelled run cancel_reason rewritten in place",
         "UPDATE runs SET state = 'cancelled', cancel_reason = 'user_requested',
            finished_at = created_at, version = 2;

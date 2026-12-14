@@ -28,6 +28,12 @@ impl Stopper {
         Self { shutdown, deadline, keeper: Some(keeper), cause: None }
     }
 
+    pub fn tighten_deadline(&mut self, deadline: tokio::time::Instant) {
+        if deadline < self.deadline {
+            self.deadline = deadline;
+        }
+    }
+
     pub async fn wait(&mut self) -> StopCause {
         if let Some(cause) = self.cause {
             return cause;

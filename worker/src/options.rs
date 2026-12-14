@@ -1,4 +1,6 @@
 pub const COMMAND_DEFAULT: [&str; 4] = ["nix", "flake", "check", "-L"];
+pub const NIX_BINARY_DEFAULT: &str = "nix";
+pub const NIX_EVAL_JOBS_BINARY_DEFAULT: &str = "nix-eval-jobs";
 pub const GIT_BASE_URL_DEFAULT: &str = "https://github.com";
 pub const LEASE_TTL_DEFAULT: std::time::Duration = std::time::Duration::from_secs(30);
 pub const LEASE_TTL_MIN: std::time::Duration = std::time::Duration::from_secs(3);
@@ -26,6 +28,9 @@ pub struct RunOptions {
     pub git_base_url: String,
     pub lease_ttl: std::time::Duration,
     pub job_timeout: std::time::Duration,
+    pub nix_binary: String,
+    pub nix_eval_jobs_binary: String,
+    pub memory_ceiling_mib: std::num::NonZeroU32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +69,9 @@ struct Given {
     git_base_url: Option<String>,
     lease_ttl_secs: Option<String>,
     job_timeout_secs: Option<String>,
+    nix_binary: Option<String>,
+    nix_eval_jobs_binary: Option<String>,
+    memory_ceiling_mib: Option<String>,
 }
 
 fn set_once(
@@ -118,6 +126,9 @@ impl RunOptions {
                 "--git-base-url" => "--git-base-url",
                 "--lease-ttl-secs" => "--lease-ttl-secs",
                 "--job-timeout-secs" => "--job-timeout-secs",
+                "--nix-binary" => "--nix-binary",
+                "--nix-eval-jobs" => "--nix-eval-jobs",
+                "--memory-ceiling-mib" => "--memory-ceiling-mib",
                 _ => return Err(OptionError::Unknown(flag)),
             };
             let value = iter.next().ok_or(OptionError::MissingValue(name))?;
@@ -133,6 +144,9 @@ impl RunOptions {
                 "--git-base-url" => set_once(&mut given.git_base_url, name, value)?,
                 "--lease-ttl-secs" => set_once(&mut given.lease_ttl_secs, name, value)?,
                 "--job-timeout-secs" => set_once(&mut given.job_timeout_secs, name, value)?,
+                "--nix-binary" => set_once(&mut given.nix_binary, name, value)?,
+                "--nix-eval-jobs" => set_once(&mut given.nix_eval_jobs_binary, name, value)?,
+                "--memory-ceiling-mib" => set_once(&mut given.memory_ceiling_mib, name, value)?,
                 _ => unreachable!("{name} is matched above"),
             }
         }
@@ -225,6 +239,37 @@ impl RunOptions {
                 "must be whole seconds in 1..=86400",
             )?,
         };
+        let nix_binary = match given.nix_binary {
+            None => NIX_BINARY_DEFAULT.to_owned(),
+            Some(raw) if raw.trim().is_empty() => {
+                return Err(OptionError::Invalid {
+                    flag: "--nix-binary",
+                    reason: "must not be empty",
+                });
+            },
+            Some(raw) => raw,
+        };
+        let nix_eval_jobs_binary = match given.nix_eval_jobs_binary {
+            None => NIX_EVAL_JOBS_BINARY_DEFAULT.to_owned(),
+            Some(raw) if raw.trim().is_empty() => {
+                return Err(OptionError::Invalid {
+                    flag: "--nix-eval-jobs",
+                    reason: "must not be empty",
+                });
+            },
+            Some(raw) => raw,
+        };
+        let memory_ceiling_mib = match given.memory_ceiling_mib {
+            None => crate::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+            Some(raw) => raw
+                .parse::<std::num::NonZeroU32>()
+                .ok()
+                .filter(|mib| mib.get() >= crate::nix::MIN_WORKER_MEMORY_MIB)
+                .ok_or(OptionError::Invalid {
+                    flag: "--memory-ceiling-mib",
+                    reason: "must be whole MiB >= 512",
+                })?,
+        };
         Ok(Self {
             server,
             name,
@@ -237,6 +282,9 @@ impl RunOptions {
             git_base_url,
             lease_ttl,
             job_timeout,
+            nix_binary,
+            nix_eval_jobs_binary,
+            memory_ceiling_mib,
         })
     }
 }
@@ -264,6 +312,9 @@ mod tests {
         assert_eq!(options.git_base_url, "https://github.com");
         assert_eq!(options.lease_ttl, crate::options::LEASE_TTL_DEFAULT);
         assert_eq!(options.job_timeout, crate::options::JOB_TIMEOUT_DEFAULT);
+        assert_eq!(options.nix_binary, "nix");
+        assert_eq!(options.nix_eval_jobs_binary, "nix-eval-jobs");
+        assert_eq!(options.memory_ceiling_mib, crate::nix::HOMELAB_2_NIX_DAEMON_CEILING);
     }
 
     #[test]

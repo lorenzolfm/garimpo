@@ -1057,6 +1057,7 @@ in
           podmanPathWithCapabilityWrappersBeforeShadowTools
           ++ lib.optionals cfg.enableNix [
             config.nix.package
+            pkgs.nix-eval-jobs
             pkgs.git
             pkgs.coreutils
           ]
