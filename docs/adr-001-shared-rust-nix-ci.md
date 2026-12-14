@@ -2,7 +2,7 @@
 
 - **Status:** Proposed
 - **Date:** 2026-12-12
-- **Issue:** [lorenzolfm/ci#6](https://github.com/lorenzolfm/ci/issues/6)
+- **Issue:** [lorenzolfm/garimpo#6](https://github.com/lorenzolfm/garimpo/issues/6)
 - **Scope:** `elo`, `serialmint`, `garimpo`, `scaffold`, `lune`, `pg-state-machine`, `wt`
 - **Related Issues:** `#1` (private billing unblock), `#2` (quick workflow fixes), `#3` (`garimpo` nightly fuzz/mutants), `#4` (runner security policy), `#5` (`homelab-2` self-hosted runners), `#7` (off-hours desktop & `lune` multi-arch)
 
@@ -109,7 +109,7 @@ Adopt **Option 1: Reusable GitHub Workflows + Shared Nix CI Flake**, hosted in a
 - **`homelab-2` self-hosted GHA runners (Issue #5)** with a persistent warm `/nix/store` and LAN-local Attic access for trusted `lorenzolfm` non-fork runs.
 - **`nix-fast-build` (via `nix-ci-run`) inside a single consolidated CI job** per architecture, replacing 4–14 fragmented VMs per PR with one warm-store container evaluating and building all flake checks and packages in parallel.
 - **`garimpo` (Issue #3) kept strictly focused** on zero-egress nightly batch fuzzing and full mutation-testing sweeps.
-- **Private `lorenzolfm/ci` kept private** for homelab audits, hardware inventories, security policies, and ADRs; **`lorenzolfm/nix-ci` kept public** with **zero private/homelab details** so both public (`elo`, `serialmint`, `garimpo`, `lune`, `wt`) and private (`scaffold`, `pg-state-machine`) repositories can call its workflows and import its flake.
+- **Private `lorenzolfm/ci` (renamed `lorenzolfm/garimpo` by ADR-003) kept private** for homelab audits, hardware inventories, security policies, and ADRs; **`lorenzolfm/nix-ci` kept public** with **zero private/homelab details** so both public (`elo`, `serialmint`, `garimpo`, `lune`, `wt`) and private (`scaffold`, `pg-state-machine`) repositories can call its workflows and import its flake.
 
 ### Scope Boundary for `lune`
 `lune` has unique requirements (path-based change planner, Attic `nix store verify` pre-check, 3-arch Linux/macOS matrix, `xcode-27` iOS simulator, Swift/TLA+/TypeScript checks). Rather than complicating `rust-nix-ci.yml` with `lune`-only branches, `lune` will:

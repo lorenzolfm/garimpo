@@ -59,6 +59,8 @@ macro_rules! impl_pg_enum {
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
@@ -72,7 +74,7 @@ pub enum WorkerStatus {
 }
 
 impl WorkerStatus {
-    const ALL: &[Self] = &[Self::Online, Self::Offline, Self::Draining, Self::Revoked];
+    pub const ALL: &[Self] = &[Self::Online, Self::Offline, Self::Draining, Self::Revoked];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -333,6 +335,8 @@ impl_pg_enum!(JobKind as "job_kind" over JobKind);
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
@@ -354,7 +358,7 @@ pub enum JobState {
 }
 
 impl JobState {
-    const ALL: &[Self] = &[
+    pub const ALL: &[Self] = &[
         Self::Queued,
         Self::Leased,
         Self::Running,
@@ -389,17 +393,61 @@ impl JobState {
 
     #[must_use]
     pub const fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::Succeeded
-                | Self::Failed
-                | Self::Cancelled
-                | Self::TimedOut
-                | Self::WorkerLost
-                | Self::Crashed
-                | Self::Incomplete
-                | Self::Preempted
-        )
+        self.as_terminal().is_some()
+    }
+
+    #[must_use]
+    pub const fn as_terminal(self) -> Option<TerminalJobState> {
+        match self {
+            Self::Queued | Self::Leased | Self::Running | Self::Stopping => None,
+            Self::Succeeded => Some(TerminalJobState::Succeeded),
+            Self::Failed => Some(TerminalJobState::Failed),
+            Self::Cancelled => Some(TerminalJobState::Cancelled),
+            Self::TimedOut => Some(TerminalJobState::TimedOut),
+            Self::WorkerLost => Some(TerminalJobState::WorkerLost),
+            Self::Crashed => Some(TerminalJobState::Crashed),
+            Self::Incomplete => Some(TerminalJobState::Incomplete),
+            Self::Preempted => Some(TerminalJobState::Preempted),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TerminalJobState {
+    Succeeded,
+    Failed,
+    Cancelled,
+    TimedOut,
+    WorkerLost,
+    Crashed,
+    Incomplete,
+    Preempted,
+}
+
+impl TerminalJobState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.into_job_state().as_str()
+    }
+
+    #[must_use]
+    pub const fn into_job_state(self) -> JobState {
+        match self {
+            Self::Succeeded => JobState::Succeeded,
+            Self::Failed => JobState::Failed,
+            Self::Cancelled => JobState::Cancelled,
+            Self::TimedOut => JobState::TimedOut,
+            Self::WorkerLost => JobState::WorkerLost,
+            Self::Crashed => JobState::Crashed,
+            Self::Incomplete => JobState::Incomplete,
+            Self::Preempted => JobState::Preempted,
+        }
+    }
+}
+
+impl From<TerminalJobState> for JobState {
+    fn from(state: TerminalJobState) -> Self {
+        state.into_job_state()
     }
 }
 

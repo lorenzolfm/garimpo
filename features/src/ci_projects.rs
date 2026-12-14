@@ -4,6 +4,386 @@ use seal::Seal as _;
 pub const LIST_LIMIT_DEFAULT: u16 = 100;
 pub const LIST_LIMIT_MAX: u16 = 500;
 pub const SECRETS_PER_PROJECT_MAX: u16 = database::queries::ci_projects::SECRETS_PER_PROJECT_MAX;
+pub const PROJECTS_FILE_BYTES_MAX: usize = 262_144;
+pub const DECLARED_PROJECTS_MAX: u16 = database::queries::ci_projects::DECLARED_PROJECTS_MAX;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectsFileError {
+    TooLarge { bytes: usize, max: usize },
+    Syntax(String),
+    TooManyProjects { count: usize, max: u16 },
+    InvalidField { location: String, message: String },
+    Duplicate { field: database::queries::ci_projects::DuplicateProjectField, value: String },
+}
+
+impl std::fmt::Display for ProjectsFileError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge { bytes, max } => {
+                write!(formatter, "projects file is {bytes} bytes, exceeding maximum {max}")
+            },
+            Self::Syntax(message) => write!(formatter, "invalid TOML: {message}"),
+            Self::TooManyProjects { count, max } => {
+                write!(
+                    formatter,
+                    "projects file declares {count} projects, exceeding maximum {max}"
+                )
+            },
+            Self::InvalidField { location, message } => write!(formatter, "{location}: {message}"),
+            Self::Duplicate { field, value } => {
+                write!(formatter, "duplicate {} '{value}' in projects file", field.label())
+            },
+        }
+    }
+}
+
+impl std::error::Error for ProjectsFileError {}
+
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawVisibility {
+    Public,
+    Private,
+}
+
+impl RawVisibility {
+    const fn into_db(self) -> database::types::ci::ProjectVisibility {
+        match self {
+            Self::Public => database::types::ci::ProjectVisibility::Public,
+            Self::Private => database::types::ci::ProjectVisibility::Private,
+        }
+    }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProjectDefaults {
+    installation_id: Option<i64>,
+    default_branch: Option<String>,
+    visibility: Option<RawVisibility>,
+    trusted_authors: Option<Vec<String>>,
+    allow_forks: Option<bool>,
+    default_labels: Option<Vec<String>>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDeclaredProject {
+    slug: Option<String>,
+    repo: String,
+    github_repo_id: i64,
+    installation_id: Option<i64>,
+    default_branch: Option<String>,
+    visibility: Option<RawVisibility>,
+    enabled: Option<bool>,
+    default_labels: Option<Vec<String>>,
+    trusted_authors: Option<Vec<String>>,
+    allow_forks: Option<bool>,
+    config_override_toml: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProjectsFile {
+    #[serde(default)]
+    defaults: RawProjectDefaults,
+    #[serde(default)]
+    projects: Vec<RawDeclaredProject>,
+}
+
+fn invalid_field(location: impl Into<String>, message: impl Into<String>) -> ProjectsFileError {
+    ProjectsFileError::InvalidField { location: location.into(), message: message.into() }
+}
+
+fn parse_repo_pair(
+    location: &str,
+    raw: &str,
+) -> Result<
+    (database::types::ci::GithubLogin, database::types::ci::GithubRepoName),
+    ProjectsFileError,
+> {
+    let Some((raw_owner, raw_repo)) = raw.split_once('/') else {
+        return Err(invalid_field(location, "must be 'owner/repo'"));
+    };
+    if raw_repo.contains('/') {
+        return Err(invalid_field(location, "must be 'owner/repo' with a single '/'"));
+    }
+    let owner = database::types::ci::GithubLogin::parse(raw_owner.to_owned())
+        .map_err(|error| invalid_field(location, format!("owner: {error}")))?;
+    let repo = database::types::ci::GithubRepoName::parse(raw_repo.to_owned())
+        .map_err(|error| invalid_field(location, format!("repo: {error}")))?;
+    Ok((owner, repo))
+}
+
+pub fn parse_projects_toml(
+    raw: &str,
+) -> Result<database::queries::ci_projects::DeclaredProjects, ProjectsFileError> {
+    if raw.len() > PROJECTS_FILE_BYTES_MAX {
+        return Err(ProjectsFileError::TooLarge { bytes: raw.len(), max: PROJECTS_FILE_BYTES_MAX });
+    }
+    let parsed: RawProjectsFile =
+        toml::from_str(raw).map_err(|error| ProjectsFileError::Syntax(error.to_string()))?;
+    if parsed.projects.len() > usize::from(DECLARED_PROJECTS_MAX) {
+        return Err(ProjectsFileError::TooManyProjects {
+            count: parsed.projects.len(),
+            max: DECLARED_PROJECTS_MAX,
+        });
+    }
+
+    let default_installation_id = parsed
+        .defaults
+        .installation_id
+        .map(|raw_id| {
+            database::types::PositiveBigint::try_from(raw_id)
+                .map_err(|_| invalid_field("defaults.installation_id", "must be positive"))
+        })
+        .transpose()?;
+    let default_branch = match parsed.defaults.default_branch {
+        Some(raw_branch) => database::types::NonEmptyText::try_from(raw_branch)
+            .map_err(|error| invalid_field("defaults.default_branch", error.to_string()))?,
+        None => database::types::NonEmptyText::try_from("main".to_owned())
+            .unwrap_or_else(|_| unreachable!("'main' is non-empty")),
+    };
+    let default_visibility = parsed
+        .defaults
+        .visibility
+        .map_or(database::types::ci::ProjectVisibility::Private, RawVisibility::into_db);
+    let default_trusted_authors = parsed
+        .defaults
+        .trusted_authors
+        .map(|raw_authors| {
+            database::types::ci::TrustedAuthors::parse(raw_authors)
+                .map_err(|error| invalid_field("defaults.trusted_authors", error.to_string()))
+        })
+        .transpose()?;
+    let default_allow_forks = parsed.defaults.allow_forks.unwrap_or(false);
+    let default_labels = match parsed.defaults.default_labels {
+        Some(raw_labels) => database::types::ci::Labels::parse(raw_labels)
+            .map_err(|error| invalid_field("defaults.default_labels", error.to_string()))?,
+        None => database::types::ci::Labels::empty(),
+    };
+
+    let mut declared = Vec::with_capacity(parsed.projects.len());
+
+    for (index, entry) in parsed.projects.into_iter().enumerate() {
+        let prefix = format!("projects[{index}]");
+        let (github_owner, github_repo) = parse_repo_pair(&format!("{prefix}.repo"), &entry.repo)?;
+        let slug_text = entry.slug.unwrap_or_else(|| github_repo.as_str().to_ascii_lowercase());
+        let slug = database::types::ci::CiSlug::parse(slug_text)
+            .map_err(|error| invalid_field(format!("{prefix}.slug"), error.to_string()))?;
+        let github_repo_id = database::types::PositiveBigint::try_from(entry.github_repo_id)
+            .map_err(|_| invalid_field(format!("{prefix}.github_repo_id"), "must be positive"))?;
+        let installation = match entry.installation_id {
+            Some(raw_id) => database::queries::ci_projects::DeclaredInstallation::Explicit(
+                database::types::PositiveBigint::try_from(raw_id).map_err(|_| {
+                    invalid_field(format!("{prefix}.installation_id"), "must be positive")
+                })?,
+            ),
+            None => match default_installation_id {
+                Some(id) => database::queries::ci_projects::DeclaredInstallation::Explicit(id),
+                None => database::queries::ci_projects::DeclaredInstallation::Unresolved,
+            },
+        };
+        let entry_branch = match entry.default_branch {
+            Some(raw_branch) => {
+                database::types::NonEmptyText::try_from(raw_branch).map_err(|error| {
+                    invalid_field(format!("{prefix}.default_branch"), error.to_string())
+                })?
+            },
+            None => default_branch.clone(),
+        };
+        let visibility = entry.visibility.map_or(default_visibility, RawVisibility::into_db);
+        let authors = match entry.trusted_authors {
+            Some(raw_authors) => {
+                database::types::ci::TrustedAuthors::parse(raw_authors).map_err(|error| {
+                    invalid_field(format!("{prefix}.trusted_authors"), error.to_string())
+                })?
+            },
+            None => default_trusted_authors.clone().ok_or_else(|| {
+                invalid_field(
+                    format!("{prefix}.trusted_authors"),
+                    "required when defaults.trusted_authors is not set",
+                )
+            })?,
+        };
+        let allow_forks = entry.allow_forks.unwrap_or(default_allow_forks);
+        let trust_policy =
+            database::types::ci::TrustPolicy::TrustedAuthorsOnly { authors, allow_forks };
+        let labels = match entry.default_labels {
+            Some(raw_labels) => {
+                database::types::ci::Labels::parse(raw_labels).map_err(|error| {
+                    invalid_field(format!("{prefix}.default_labels"), error.to_string())
+                })?
+            },
+            None => default_labels.clone(),
+        };
+        let config_override_toml = entry
+            .config_override_toml
+            .map(|raw_override| {
+                database::types::ci::ConfigToml::parse(raw_override).map_err(|error| {
+                    invalid_field(format!("{prefix}.config_override_toml"), error.to_string())
+                })
+            })
+            .transpose()?;
+        let enabled = entry.enabled.unwrap_or(true);
+
+        declared.push(database::queries::ci_projects::DeclaredProject {
+            slug,
+            github_owner,
+            github_repo,
+            github_repo_id,
+            installation,
+            default_branch: entry_branch,
+            visibility,
+            trust_policy,
+            default_labels: labels,
+            config_override_toml,
+            enabled,
+        });
+    }
+
+    database::queries::ci_projects::DeclaredProjects::try_new(declared).map_err(|error| match error
+    {
+        database::queries::ci_projects::DeclaredProjectsError::TooMany { count, max } => {
+            ProjectsFileError::TooManyProjects { count, max }
+        },
+        database::queries::ci_projects::DeclaredProjectsError::Duplicate { field, value } => {
+            ProjectsFileError::Duplicate { field, value }
+        },
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileSummary {
+    pub upserted: usize,
+    pub disabled: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum ReconcileDeclaredOutcome {
+    Reconciled(ReconcileSummary),
+    Conflict { slug: database::types::ci::CiSlug },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum ReconcileProjectsOutcome {
+    Reconciled(ReconcileSummary),
+    InvalidFile(ProjectsFileError),
+    Conflict { slug: database::types::ci::CiSlug },
+}
+
+pub async fn reconcile_declared_projects(
+    pool: &database::Pool,
+    declared: database::queries::ci_projects::DeclaredProjects,
+) -> Result<ReconcileDeclaredOutcome, database::Error> {
+    let declared = std::sync::Arc::new(declared);
+    let outcome = pool
+        .write(async move |connection| {
+            let declared = std::sync::Arc::clone(&declared);
+            database::queries::ci_projects::reconcile_git_projects(connection, &declared).await
+        })
+        .await?;
+    match outcome {
+        database::queries::ci_projects::ReconcileGitProjectsOutcome::Reconciled {
+            upserted,
+            disabled,
+        } => {
+            for removed in &disabled {
+                tracing::info!(
+                    project_id = *removed.id,
+                    slug = removed.slug.as_str(),
+                    github_owner = removed.github_owner.as_str(),
+                    github_repo = removed.github_repo.as_str(),
+                    "disabled project removed from projects.toml"
+                );
+            }
+            Ok(ReconcileDeclaredOutcome::Reconciled(ReconcileSummary {
+                upserted: upserted.len(),
+                disabled: disabled.len(),
+            }))
+        },
+        database::queries::ci_projects::ReconcileGitProjectsOutcome::Conflict { slug } => {
+            Ok(ReconcileDeclaredOutcome::Conflict { slug })
+        },
+    }
+}
+
+pub async fn reconcile_projects_toml(
+    pool: &database::Pool,
+    raw: &str,
+) -> Result<ReconcileProjectsOutcome, database::Error> {
+    let declared = match parse_projects_toml(raw) {
+        Ok(declared) => declared,
+        Err(error) => return Ok(ReconcileProjectsOutcome::InvalidFile(error)),
+    };
+    Ok(match reconcile_declared_projects(pool, declared).await? {
+        ReconcileDeclaredOutcome::Reconciled(summary) => {
+            ReconcileProjectsOutcome::Reconciled(summary)
+        },
+        ReconcileDeclaredOutcome::Conflict { slug } => ReconcileProjectsOutcome::Conflict { slug },
+    })
+}
+
+pub async fn update_project_installation_id(
+    pool: &database::Pool,
+    project_id: database::types::ProjectId,
+    expected_installation_id: Option<database::types::PositiveBigint>,
+    next_installation_id: Option<database::types::PositiveBigint>,
+) -> Result<database::queries::ci_projects::UpdateInstallationIdOutcome, database::Error> {
+    pool.write(async move |connection| {
+        database::queries::ci_projects::update_project_installation_id(
+            connection,
+            project_id,
+            expected_installation_id,
+            next_installation_id,
+        )
+        .await
+    })
+    .await
+}
+
+pub async fn list_git_projects_without_installation(
+    pool: &database::Pool,
+) -> Result<Vec<database::queries::ci_projects::MissingInstallationProject>, database::Error> {
+    pool.read(async move |connection| {
+        database::queries::ci_projects::list_git_projects_without_installation(connection).await
+    })
+    .await
+}
+
+pub async fn persist_resolved_installations(
+    pool: &database::Pool,
+    updates: Vec<(database::types::ProjectId, database::types::PositiveBigint)>,
+) -> Result<usize, database::Error> {
+    assert!(
+        updates.len() <= usize::from(DECLARED_PROJECTS_MAX),
+        "persist_resolved_installations exceeded DECLARED_PROJECTS_MAX"
+    );
+    if updates.is_empty() {
+        return Ok(0);
+    }
+    let updates = std::sync::Arc::new(updates);
+    pool.write(async move |connection| {
+        let mut persisted_count: usize = 0;
+        for &(project_id, installation_id) in updates.as_slice() {
+            let outcome = database::queries::ci_projects::update_project_installation_id(
+                connection,
+                project_id,
+                None,
+                Some(installation_id),
+            )
+            .await?;
+            if outcome == database::queries::ci_projects::UpdateInstallationIdOutcome::Updated {
+                persisted_count += 1;
+            }
+        }
+        assert!(persisted_count <= updates.len());
+        Ok(persisted_count)
+    })
+    .await
+}
 
 #[derive(Debug)]
 pub enum SecretError {
@@ -133,4 +513,132 @@ pub async fn resolve_secrets_for_deploy_ref(
         })
         .await?;
     decrypt_secrets(cipher, stored).map_err(SecretError::Open)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parses_projects_toml_with_defaults_and_overrides() {
+        let raw = "\
+[defaults]
+installation_id = 700
+trusted_authors = [\"lorenzolfm\"]
+default_labels = [\"nix\"]
+
+[[projects]]
+slug = \"garimpo\"
+repo = \"lorenzolfm/ci\"
+github_repo_id = 101
+visibility = \"public\"
+default_labels = [\"nix\", \"homelab-2\"]
+
+[[projects]]
+repo = \"lorenzolfm/elo\"
+github_repo_id = 102
+enabled = false
+";
+        let declared = crate::ci_projects::parse_projects_toml(raw).unwrap();
+        let declared = declared.as_slice();
+        assert_eq!(declared.len(), 2);
+        assert_eq!(declared[0].slug.as_str(), "garimpo");
+        assert_eq!(declared[0].github_owner.as_str(), "lorenzolfm");
+        assert_eq!(declared[0].github_repo.as_str(), "ci");
+        assert_eq!(*declared[0].github_repo_id, 101);
+        assert_eq!(declared[0].installation.installation_id().map(|id| *id), Some(700));
+        assert_eq!(declared[0].visibility, database::types::ci::ProjectVisibility::Public);
+        assert!(declared[0].enabled);
+        assert_eq!(declared[0].default_labels.to_strings(), ["nix", "homelab-2"]);
+
+        assert_eq!(declared[1].slug.as_str(), "elo");
+        assert_eq!(declared[1].visibility, database::types::ci::ProjectVisibility::Private);
+        assert!(!declared[1].enabled);
+        assert_eq!(declared[1].default_labels.to_strings(), ["nix"]);
+    }
+
+    #[test]
+    fn allows_omitted_installation_id_and_preserves_explicit_override() {
+        let raw = "\
+[defaults]
+trusted_authors = [\"lorenzolfm\"]
+
+[[projects]]
+repo = \"lorenzolfm/garimpo\"
+github_repo_id = 101
+
+[[projects]]
+repo = \"lorenzolfm/hohoyou\"
+github_repo_id = 102
+installation_id = 900
+";
+        let declared = crate::ci_projects::parse_projects_toml(raw).unwrap();
+        let declared = declared.as_slice();
+        assert_eq!(declared.len(), 2);
+        assert_eq!(
+            declared[0].installation,
+            database::queries::ci_projects::DeclaredInstallation::Unresolved
+        );
+        assert_eq!(
+            declared[1].installation,
+            database::queries::ci_projects::DeclaredInstallation::Explicit(
+                database::types::PositiveBigint::try_from(900).unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn refuses_invalid_or_duplicate_projects_toml_fail_closed() {
+        let cases = [
+            (
+                "missing trusted authors",
+                "[defaults]\ninstallation_id = 1\n[[projects]]\n\
+                 repo = \"lorenzolfm/ci\"\ngithub_repo_id = 1\n",
+            ),
+            (
+                "empty trusted authors",
+                "[defaults]\ninstallation_id = 1\ntrusted_authors = []\n\
+                 [[projects]]\nrepo = \"lorenzolfm/ci\"\ngithub_repo_id = 1\n",
+            ),
+            (
+                "non-positive project installation id",
+                "[defaults]\ntrusted_authors = [\"lorenzolfm\"]\n\
+                 [[projects]]\nrepo = \"lorenzolfm/ci\"\ngithub_repo_id = 1\n\
+                 installation_id = 0\n",
+            ),
+            (
+                "non-positive default installation id",
+                "[defaults]\ninstallation_id = -5\ntrusted_authors = [\"lorenzolfm\"]\n\
+                 [[projects]]\nrepo = \"lorenzolfm/ci\"\ngithub_repo_id = 1\n",
+            ),
+            ("unknown field", "bogus = true\n"),
+            (
+                "duplicate slug",
+                "[defaults]\ninstallation_id = 1\ntrusted_authors = [\"lorenzolfm\"]\n\
+                 [[projects]]\nslug = \"dup\"\nrepo = \"lorenzolfm/a\"\ngithub_repo_id = 1\n\
+                 [[projects]]\nslug = \"dup\"\nrepo = \"lorenzolfm/b\"\ngithub_repo_id = 2\n",
+            ),
+            (
+                "duplicate github_repo_id",
+                "[defaults]\ninstallation_id = 1\ntrusted_authors = [\"lorenzolfm\"]\n\
+                 [[projects]]\nrepo = \"lorenzolfm/a\"\ngithub_repo_id = 1\n\
+                 [[projects]]\nrepo = \"lorenzolfm/b\"\ngithub_repo_id = 1\n",
+            ),
+            (
+                "duplicate repo case insensitive",
+                "[defaults]\ninstallation_id = 1\ntrusted_authors = [\"lorenzolfm\"]\n\
+                 [[projects]]\nslug = \"a\"\nrepo = \"lorenzolfm/CI\"\ngithub_repo_id = 1\n\
+                 [[projects]]\nslug = \"b\"\nrepo = \"lorenzolfm/ci\"\ngithub_repo_id = 2\n",
+            ),
+            (
+                "malformed repo pair",
+                "[defaults]\ninstallation_id = 1\ntrusted_authors = [\"lorenzolfm\"]\n\
+                 [[projects]]\nrepo = \"no-slash\"\ngithub_repo_id = 1\n",
+            ),
+        ];
+        for (name, input) in cases {
+            assert!(
+                crate::ci_projects::parse_projects_toml(input).is_err(),
+                "expected error for {name}"
+            );
+        }
+    }
 }

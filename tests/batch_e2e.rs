@@ -26,10 +26,13 @@ async fn server_syncs_elo_config_triggers_fuzz_run_records_artifacts_and_preserv
         config_override_toml: None,
         enabled: true,
     };
-    let project =
+    let outcome =
         database::within(database::Budget::of(1), features::projects::upsert(&pool, upsert))
             .await
             .unwrap();
+    let features::projects::UpsertProjectOutcome::Upserted(project) = outcome else {
+        panic!("expected project to upsert, got {outcome:?}");
+    };
     assert_eq!(&*project.slug, "elo");
 
     let synced = database::within(
@@ -168,4 +171,377 @@ async fn server_syncs_elo_config_triggers_fuzz_run_records_artifacts_and_preserv
     assert_eq!(artifacts.len(), 2);
 
     close_pool.close();
+}
+
+fn metric_attrs<'a>(
+    attributes: impl Iterator<Item = &'a opentelemetry::KeyValue>,
+) -> std::collections::BTreeMap<String, String> {
+    attributes.map(|kv| (kv.key.as_str().to_owned(), kv.value.as_str().into_owned())).collect()
+}
+
+fn attr_set(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+    pairs.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect()
+}
+
+fn counter_points(
+    exported: &opentelemetry_sdk::metrics::data::ResourceMetrics,
+    name: &str,
+) -> std::collections::BTreeMap<std::collections::BTreeMap<String, String>, u64> {
+    exported
+        .scope_metrics()
+        .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+        .filter(|metric| metric.name() == name)
+        .flat_map(|metric| {
+            let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+            ) = metric.data()
+            else {
+                panic!("{name} must be a u64 counter");
+            };
+            sum.data_points()
+                .map(|point| (metric_attrs(point.attributes()), point.value()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn histogram_points(
+    exported: &opentelemetry_sdk::metrics::data::ResourceMetrics,
+    name: &str,
+) -> std::collections::BTreeMap<std::collections::BTreeMap<String, String>, (u64, f64, Vec<f64>)> {
+    exported
+        .scope_metrics()
+        .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+        .filter(|metric| metric.name() == name)
+        .flat_map(|metric| {
+            let opentelemetry_sdk::metrics::data::AggregatedMetrics::F64(
+                opentelemetry_sdk::metrics::data::MetricData::Histogram(histogram),
+            ) = metric.data()
+            else {
+                panic!("{name} must be an f64 histogram");
+            };
+            histogram
+                .data_points()
+                .map(|point| {
+                    (
+                        metric_attrs(point.attributes()),
+                        (point.count(), point.sum(), point.bounds().collect()),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_old_worker() {
+    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+    let meters =
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+    opentelemetry::global::set_meter_provider(meters.clone());
+
+    let test_database = database::testing::test_database().await;
+    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+    let pool =
+        database::testing::pool(test_database.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+            .unwrap();
+    let cipher = std::sync::Arc::new(seal::testing::cipher());
+
+    let database::queries::ci_projects::UpsertProjectOutcome::Upserted(project) =
+        features::ci_projects::upsert_project(
+            &pool,
+            &database::queries::ci_projects::UpsertProjectInput {
+                slug: database::types::ci::CiSlug::parse("elo").unwrap(),
+                github_owner: database::types::ci::GithubLogin::parse("lorenzolfm").unwrap(),
+                github_repo: database::types::ci::GithubRepoName::parse("elo").unwrap(),
+                github_repo_id: database::types::PositiveBigint::try_from(9107).unwrap(),
+                installation_id: database::types::PositiveBigint::try_from(42).unwrap(),
+                visibility: database::types::ci::ProjectVisibility::Private,
+                trust_policy: database::types::ci::TrustPolicy::TrustedAuthorsOnly {
+                    authors: database::types::ci::TrustedAuthors::parse(vec![
+                        "lorenzolfm".to_owned(),
+                    ])
+                    .unwrap(),
+                    allow_forks: false,
+                },
+                default_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+                config_override_toml: None,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("project upsert must succeed");
+    };
+
+    let pair_worker = |name: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let issued = features::ci_workers::create_pairing_token(
+                &pool,
+                &database::types::ci::Labels::empty(),
+                None,
+                database::queries::ci_workers::PairingTokenTtl::try_new(
+                    std::time::Duration::from_secs(600),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            let features::ci_workers::PairOutcome::Paired { worker, .. } =
+                features::ci_workers::pair_worker(
+                    &pool,
+                    issued.token.as_str(),
+                    database::types::ci::WorkerName::parse(name).unwrap(),
+                    database::types::ci::WorkerTarget::X86_64Linux,
+                    database::queries::ci_workers::WorkerHardware {
+                        cpu_cores: database::types::PositiveInteger::try_from(8).unwrap(),
+                        memory_mib: database::types::PositiveInteger::try_from(16_384).unwrap(),
+                        disk_free_mib: database::types::NonNegativeBigint::try_from(50_000)
+                            .unwrap(),
+                    },
+                    database::types::ci::WorkerCapabilities::new(
+                        database::types::ci::NixCapability::Available { eval_jobs: true },
+                        false,
+                        false,
+                        true,
+                    ),
+                    database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+                    database::types::ci::MaxConcurrency::try_new(2).unwrap(),
+                    true,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("worker pairing must succeed");
+            };
+            worker
+        }
+    };
+    let modern_worker = pair_worker("desktop-1").await;
+    let old_worker = pair_worker("old-macbook").await;
+
+    let make_job = |name: &str| {
+        let job_name = database::types::ci::JobName::parse(name).unwrap();
+        database::queries::ci_runs::NewJobSpec {
+            name: job_name.clone(),
+            kind: database::types::ci::JobKind::Step,
+            depends_on: database::types::ci::JobDependencies::parse(Vec::new(), &job_name).unwrap(),
+            required_arch: database::types::ci::WorkerArch::X86_64,
+            required_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+            spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
+            max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
+        }
+    };
+    let database::queries::ci_runs::CreateRunOutcome::Created(_) = features::ci_runs::trigger_run(
+        &pool,
+        &database::queries::ci_runs::CreateRunInput {
+            project_id: project.id,
+            trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+            head_sha: database::types::ci::GitCommit::parse(
+                "0123456789abcdef0123456789abcdef01234567",
+            )
+            .unwrap(),
+            actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+            jobs: vec![make_job("nix-check"), make_job("legacy-check")],
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("run creation must succeed");
+    };
+
+    let ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60)).unwrap();
+    let features::ci_runs::LeaseAssignmentOutcome::Assigned { leased: modern_lease, .. } =
+        features::ci_runs::lease_job(&pool, std::sync::Arc::clone(&cipher), modern_worker.id, ttl)
+            .await
+            .unwrap()
+    else {
+        panic!("modern worker must lease first job");
+    };
+    let renewed = features::ci_runs::renew_lease(
+        &pool,
+        modern_worker.id,
+        modern_lease.job.id,
+        modern_lease.lease_id,
+        ttl,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(renewed, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+
+    let stats = features::metrics::WorkerJobStats {
+        nix_builds: Some(features::metrics::NixBuildCounts::try_new(2, 5).unwrap()),
+        eval_cache_status: Some(
+            features::metrics::EvalCacheStatusCounts::try_new(1, 4, 2, 1).unwrap(),
+        ),
+        checkout_duration: Some(
+            features::metrics::PhaseDuration::try_new(std::time::Duration::from_millis(1_250))
+                .unwrap(),
+        ),
+        eval_duration: Some(
+            features::metrics::PhaseDuration::try_new(std::time::Duration::from_millis(3_500))
+                .unwrap(),
+        ),
+        build_duration: Some(
+            features::metrics::PhaseDuration::try_new(std::time::Duration::from_secs(42)).unwrap(),
+        ),
+        upload_duration: Some(
+            features::metrics::PhaseDuration::try_new(std::time::Duration::from_millis(2_750))
+                .unwrap(),
+        ),
+        log_bytes_lost: Some(features::metrics::LogBytesLost::try_new(1_024).unwrap()),
+    };
+    let completed = features::ci_runs::complete_job(
+        &pool,
+        modern_worker.id,
+        modern_lease.job.id,
+        modern_lease.lease_id,
+        &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        Some(&stats),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(completed, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+
+    let stale = features::ci_runs::complete_job(
+        &pool,
+        modern_worker.id,
+        modern_lease.job.id,
+        modern_lease.lease_id,
+        &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        Some(&stats),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(stale, database::queries::ci_runs::CompleteJobOutcome::StaleLease));
+
+    let features::ci_runs::LeaseAssignmentOutcome::Assigned { leased: old_lease, .. } =
+        features::ci_runs::lease_job(&pool, cipher, old_worker.id, ttl).await.unwrap()
+    else {
+        panic!("old worker must lease second job");
+    };
+    let renewed_old = features::ci_runs::renew_lease(
+        &pool,
+        old_worker.id,
+        old_lease.job.id,
+        old_lease.lease_id,
+        ttl,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(renewed_old, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+    let completed_old = features::ci_runs::complete_job(
+        &pool,
+        old_worker.id,
+        old_lease.job.id,
+        old_lease.lease_id,
+        &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        completed_old,
+        database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+    ));
+
+    meters.force_flush().unwrap();
+    let snapshot = exporter.get_finished_metrics().unwrap().pop().unwrap();
+
+    let nix_builds = counter_points(&snapshot, features::metrics::WORKER_NIX_BUILDS);
+    assert_eq!(
+        nix_builds,
+        std::collections::BTreeMap::from([
+            (
+                attr_set(&[
+                    (features::metrics::ATTR_WORKER_NAME, "desktop-1"),
+                    (features::metrics::ATTR_PROJECT_SLUG, "elo"),
+                    (features::metrics::ATTR_NIX_BUILD_RESULT, "built"),
+                ]),
+                2,
+            ),
+            (
+                attr_set(&[
+                    (features::metrics::ATTR_WORKER_NAME, "desktop-1"),
+                    (features::metrics::ATTR_PROJECT_SLUG, "elo"),
+                    (features::metrics::ATTR_NIX_BUILD_RESULT, "cached"),
+                ]),
+                5,
+            ),
+        ])
+    );
+
+    let eval_cache = counter_points(&snapshot, features::metrics::WORKER_EVAL_CACHE);
+    assert_eq!(
+        eval_cache,
+        std::collections::BTreeMap::from([
+            (
+                attr_set(&[
+                    (features::metrics::ATTR_WORKER_NAME, "desktop-1"),
+                    (features::metrics::ATTR_PROJECT_SLUG, "elo"),
+                    (features::metrics::ATTR_EVAL_CACHE_STATUS, "local"),
+                ]),
+                1,
+            ),
+            (
+                attr_set(&[
+                    (features::metrics::ATTR_WORKER_NAME, "desktop-1"),
+                    (features::metrics::ATTR_PROJECT_SLUG, "elo"),
+                    (features::metrics::ATTR_EVAL_CACHE_STATUS, "cached"),
+                ]),
+                4,
+            ),
+            (
+                attr_set(&[
+                    (features::metrics::ATTR_WORKER_NAME, "desktop-1"),
+                    (features::metrics::ATTR_PROJECT_SLUG, "elo"),
+                    (features::metrics::ATTR_EVAL_CACHE_STATUS, "not_built"),
+                ]),
+                2,
+            ),
+            (
+                attr_set(&[
+                    (features::metrics::ATTR_WORKER_NAME, "desktop-1"),
+                    (features::metrics::ATTR_PROJECT_SLUG, "elo"),
+                    (features::metrics::ATTR_EVAL_CACHE_STATUS, "unknown"),
+                ]),
+                1,
+            ),
+        ])
+    );
+
+    let phases = histogram_points(&snapshot, features::metrics::WORKER_PHASE_DURATION);
+    assert_eq!(phases.len(), 4);
+    for (phase, expected_secs) in
+        [("checkout", 1.25), ("eval", 3.5), ("build", 42.0), ("upload", 2.75)]
+    {
+        let key = attr_set(&[
+            (features::metrics::ATTR_WORKER_NAME, "desktop-1"),
+            (features::metrics::ATTR_PROJECT_SLUG, "elo"),
+            (features::metrics::ATTR_WORKER_PHASE, phase),
+        ]);
+        let (count, sum, bounds) = phases.get(&key).unwrap();
+        assert_eq!(*count, 1, "{phase}");
+        assert!((*sum - expected_secs).abs() < 1e-6, "{phase}: {sum} != {expected_secs}");
+        assert_eq!(bounds.as_slice(), features::metrics::WORKER_PHASE_DURATION_BUCKETS);
+    }
+
+    let bytes_lost = counter_points(&snapshot, features::metrics::WORKER_LOG_BYTES_LOST);
+    assert_eq!(
+        bytes_lost,
+        std::collections::BTreeMap::from([(
+            attr_set(&[
+                (features::metrics::ATTR_WORKER_NAME, "desktop-1"),
+                (features::metrics::ATTR_PROJECT_SLUG, "elo"),
+            ]),
+            1_024,
+        )])
+    );
 }
