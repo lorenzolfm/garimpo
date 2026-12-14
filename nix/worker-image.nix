@@ -11,7 +11,10 @@
 let
   inherit (pkgs) lib;
 
-  staticTarget = pkgs.pkgsStatic.stdenv.hostPlatform.rust.rustcTarget;
+  staticTarget =
+    assert lib.assertMsg pkgs.stdenv.hostPlatform.isLinux
+      "nix/worker-image.nix requires a Linux hostPlatform";
+    pkgs.pkgsStatic.stdenv.hostPlatform.rust.rustcTarget;
   staticTargetEnv = lib.toUpper (builtins.replaceStrings [ "-" ] [ "_" ] staticTarget);
 
   staticToolchain = toolchain.override {
@@ -160,11 +163,29 @@ let
       pkgs.jq
     ];
     text = ''
+      if [ "$#" -ne 1 ]; then
+        echo "usage: verify-garimpo-worker-image <image.tar.gz>" >&2
+        exit 2
+      fi
+
       tarball="$1"
-      work="$(mktemp -d)"
+      if [ ! -f "$tarball" ]; then
+        echo "worker image tarball not found: $tarball" >&2
+        exit 1
+      fi
+
+      work="$(mktemp --directory)"
       trap 'chmod -R u+w "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 
-      tar -xzf "$tarball" -C "$work"
+      tar --extract --gzip --file "$tarball" --directory "$work"
+
+      manifest_ok='type == "array" and length == 1'
+      manifest_ok+=' and (.[0].Config | type == "string" and length > 0)'
+      manifest_ok+=' and (.[0].Layers | type == "array" and length > 0)'
+      if ! jq -e "$manifest_ok" "$work/manifest.json" >/dev/null; then
+        echo "worker image manifest.json is missing expected Config or Layers" >&2
+        exit 1
+      fi
 
       config="$work/$(jq -r '.[0].Config' "$work/manifest.json")"
       user="$(jq -r '.config.User // ""' "$config")"
@@ -180,6 +201,7 @@ let
       fi
 
       for expected_env in \
+        'RUST_LOG=info' \
         'HOME=/var/lib/garimpo-worker' \
         'PATH=/nix/var/nix/profiles/default/bin:/usr/bin:/bin' \
         'SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt' \
@@ -192,18 +214,42 @@ let
         fi
       done
 
+      if ! jq -e '.config.Env | any(startswith("SERVICE_VERSION=") and length > 16)' \
+        "$config" >/dev/null
+      then
+        echo "worker image missing non-empty SERVICE_VERSION Env entry" >&2
+        exit 1
+      fi
+
+      for expected_label in \
+        'org.opencontainers.image.revision' \
+        'org.opencontainers.image.source'; do
+        if ! jq -e --arg k "$expected_label" \
+          '(.config.Labels[$k] | type == "string" and length > 0)' "$config" >/dev/null
+        then
+          echo "worker image missing non-empty OCI label: $expected_label" >&2
+          exit 1
+        fi
+      done
+
       rootfs="$work/rootfs"
       mkdir -p "$rootfs"
       : > "$work/raw-entries"
       while IFS= read -r layer; do
         tar --list --file "$work/$layer" >> "$work/raw-entries"
-        tar --extract --file "$work/$layer" --directory "$rootfs"
+        tar --extract --preserve-permissions --file "$work/$layer" --directory "$rootfs"
       done < <(jq -r '.[0].Layers[]' "$work/manifest.json")
 
-      if grep -E '^(\./|/)?nix/store/.' "$work/raw-entries"; then
-        echo "worker image contains unexpected /nix/store paths above" >&2
-        exit 1
-      fi
+      store_grep_status=0
+      grep --extended-regexp '^(\./|/)?nix/store/.' "$work/raw-entries" || store_grep_status=$?
+      case "$store_grep_status" in
+        0)
+          echo "worker image contains unexpected /nix/store paths above" >&2
+          exit 1
+          ;;
+        1) ;;
+        *) exit "$store_grep_status" ;;
+      esac
 
       (cd "$rootfs" && find . -mindepth 1 ! -type d -printf '%P\n' | LC_ALL=C sort) \
         > "$work/actual-files"
@@ -212,15 +258,47 @@ let
         exit 1
       fi
 
+      for required_dir in \
+        nix/store \
+        nix/var/nix/daemon-socket \
+        nix/var/nix/profiles \
+        tmp \
+        usr/share/git-core/templates \
+        var/lib/garimpo-worker; do
+        if [ ! -d "$rootfs/$required_dir" ] || [ -L "$rootfs/$required_dir" ]; then
+          echo "worker image missing required directory: $required_dir" >&2
+          exit 1
+        fi
+      done
+
+      tmp_mode="$(stat --format '%a' "$rootfs/tmp")"
+      if [ "$tmp_mode" != "1777" ]; then
+        echo "expected worker image /tmp mode 1777, got: $tmp_mode" >&2
+        exit 1
+      fi
+
+      rootfs_real="$(realpath "$rootfs")"
       while IFS= read -r link; do
         target="$(readlink "$link")"
         case "$target" in
-          /nix/store | /nix/store/*)
-            echo "worker image symlink points into /nix/store: $link -> $target" >&2
+          /*)
+            echo "worker image symlink must be relative: $link -> $target" >&2
             exit 1
             ;;
         esac
-        if [ ! -e "$link" ]; then
+        resolved="$(realpath --canonicalize-missing "$link")"
+        case "$resolved" in
+          "$rootfs_real/nix/store" | "$rootfs_real/nix/store"/*)
+            echo "worker image symlink resolves into /nix/store: $link -> $target" >&2
+            exit 1
+            ;;
+          "$rootfs_real"/*) ;;
+          *)
+            echo "worker image symlink escapes rootfs: $link -> $target" >&2
+            exit 1
+            ;;
+        esac
+        if [ ! -e "$resolved" ]; then
           echo "worker image has dangling symlink: $link -> $target" >&2
           exit 1
         fi
@@ -230,10 +308,40 @@ let
         "$rootfs/usr/bin/garimpo-worker" \
         "$rootfs/usr/bin/git" \
         "$rootfs/usr/libexec/git-core/git-remote-http"; do
-        if readelf -l "$bin" | grep -q 'INTERP'; then
-          echo "worker image binary is dynamically linked: $bin" >&2
+        if [ ! -f "$bin" ] || [ -L "$bin" ] || [ ! -x "$bin" ]; then
+          echo "worker image binary is missing or not executable: $bin" >&2
           exit 1
         fi
+        if ! phdrs="$(readelf --program-headers "$bin" 2>&1)"; then
+          echo "$phdrs" >&2
+          echo "worker image binary is not a valid ELF executable: $bin" >&2
+          exit 1
+        fi
+        interp_status=0
+        grep --quiet 'INTERP' <<<"$phdrs" || interp_status=$?
+        case "$interp_status" in
+          0)
+            echo "worker image binary has PT_INTERP (dynamically linked): $bin" >&2
+            exit 1
+            ;;
+          1) ;;
+          *) exit "$interp_status" ;;
+        esac
+        if ! dynamic="$(readelf --dynamic "$bin" 2>&1)"; then
+          echo "$dynamic" >&2
+          echo "worker image binary failed ELF dynamic-section check: $bin" >&2
+          exit 1
+        fi
+        needed_status=0
+        grep --quiet '(NEEDED)' <<<"$dynamic" || needed_status=$?
+        case "$needed_status" in
+          0)
+            echo "worker image binary has DT_NEEDED shared library deps: $bin" >&2
+            exit 1
+            ;;
+          1) ;;
+          *) exit "$needed_status" ;;
+        esac
       done
 
       if [ ! -s "$rootfs/etc/ssl/certs/ca-bundle.crt" ]; then
@@ -241,7 +349,8 @@ let
         exit 1
       fi
 
-      if ! grep -q '^experimental-features = nix-command flakes$' "$rootfs/etc/nix/nix.conf"; then
+      if ! grep --quiet '^experimental-features = nix-command flakes$' "$rootfs/etc/nix/nix.conf"
+      then
         echo "worker image /etc/nix/nix.conf does not enable nix-command and flakes" >&2
         exit 1
       fi
@@ -310,12 +419,19 @@ let
           echo "garimpo-worker did not probe nix --version with a UID-owned HOME" >&2
           exit 1
         fi
-        if grep -q 'pairing without the nix capability' "$TMPDIR/probe.err"; then
-          cat "$TMPDIR/probe.err" >&2
-          echo "garimpo-worker failed its nix probe when HOME was unset" >&2
-          exit 1
-        fi
-        if ! grep -q 'no credential at' "$TMPDIR/probe.err"; then
+        probe_grep_status=0
+        grep --quiet 'pairing without the nix capability' "$TMPDIR/probe.err" \
+          || probe_grep_status=$?
+        case "$probe_grep_status" in
+          0)
+            cat "$TMPDIR/probe.err" >&2
+            echo "garimpo-worker failed its nix probe when HOME was unset" >&2
+            exit 1
+            ;;
+          1) ;;
+          *) exit "$probe_grep_status" ;;
+        esac
+        if ! grep --quiet 'no credential at' "$TMPDIR/probe.err"; then
           cat "$TMPDIR/probe.err" >&2
           echo "garimpo-worker failed before reaching credential check" >&2
           exit 1
@@ -328,40 +444,112 @@ let
         fi
 
         repo_dir="$TMPDIR/repo"
+        clone_dir="$TMPDIR/clone"
         home_dir="$TMPDIR/home"
         mkdir -p "$home_dir"
-        init_err="$(env -i PATH="$rootfs/usr/bin" HOME="$home_dir" \
+        init_err="$(env -i PATH="$rootfs/usr/bin" HOME="$home_dir" GIT_CONFIG_NOSYSTEM=1 \
           "$rootfs/usr/bin/git" init --quiet "$repo_dir" 2>&1)"
         if [ -n "$init_err" ]; then
           echo "unexpected stderr from git init: $init_err" >&2
           exit 1
         fi
 
-        inject_and_expect_failure() {
-          local label="$1" injected_rel="$2"
+        printf 'hello\n' > "$repo_dir/README.md"
+        env -i PATH="$rootfs/usr/bin" HOME="$home_dir" GIT_CONFIG_NOSYSTEM=1 \
+          "$rootfs/usr/bin/git" -C "$repo_dir" -c user.name=check -c user.email=check@invalid \
+            add README.md
+        env -i PATH="$rootfs/usr/bin" HOME="$home_dir" GIT_CONFIG_NOSYSTEM=1 \
+          "$rootfs/usr/bin/git" -C "$repo_dir" -c user.name=check -c user.email=check@invalid \
+            commit --quiet -m init
+        sha="$(env -i PATH="$rootfs/usr/bin" HOME="$home_dir" GIT_CONFIG_NOSYSTEM=1 \
+          "$rootfs/usr/bin/git" -C "$repo_dir" rev-parse HEAD)"
+
+        env -i PATH="$rootfs/usr/bin" HOME="$home_dir" GIT_CONFIG_NOSYSTEM=1 \
+          "$rootfs/usr/bin/git" init --quiet "$clone_dir"
+        env -i PATH="$rootfs/usr/bin" HOME="$home_dir" GIT_CONFIG_NOSYSTEM=1 \
+          "$rootfs/usr/bin/git" -C "$clone_dir" fetch --no-tags --quiet "file://$repo_dir" "$sha"
+        env -i PATH="$rootfs/usr/bin" HOME="$home_dir" GIT_CONFIG_NOSYSTEM=1 \
+          "$rootfs/usr/bin/git" -C "$clone_dir" checkout --quiet --detach "$sha"
+        if [ "$(cat "$clone_dir/README.md")" != "hello" ]; then
+          echo "relocated git file:// fetch+checkout produced unexpected content" >&2
+          exit 1
+        fi
+
+        if env -i PATH="$rootfs/usr/bin" HOME="$home_dir" GIT_CONFIG_NOSYSTEM=1 \
+          GIT_TERMINAL_PROMPT=0 \
+          "$rootfs/usr/bin/git" ls-remote https://127.0.0.1:1/repo.git \
+            >"$TMPDIR/https.out" 2>"$TMPDIR/https.err"
+        then
+          echo "git ls-remote against closed loopback port unexpectedly succeeded" >&2
+          exit 1
+        fi
+        if ! grep --quiet 'unable to access' "$TMPDIR/https.err"; then
+          cat "$TMPDIR/https.err" >&2
+          echo "relocated git-remote-https failed before libcurl attempted HTTPS" >&2
+          exit 1
+        fi
+
+        mutate_and_expect_failure() {
+          local label="$1" expected_err="$2"
+          shift 2
           local mutated="$TMPDIR/mutated-$label"
-          local layer_rel layer_dir
+          local layer_rel layer_dir err_file
           mkdir -p "$mutated"
-          tar -xzf ${image} -C "$mutated"
+          tar --extract --gzip --file ${image} --directory "$mutated"
           chmod -R u+w "$mutated"
           layer_rel="$(jq -r '.[0].Layers[0]' "$mutated/manifest.json")"
           layer_dir="$TMPDIR/layer-$label"
           mkdir -p "$layer_dir"
-          tar --extract --file "$mutated/$layer_rel" --directory "$layer_dir"
+          tar --extract --preserve-permissions --file "$mutated/$layer_rel" --directory "$layer_dir"
           chmod -R u+w "$layer_dir"
-          mkdir -p "$(dirname "$layer_dir/$injected_rel")"
-          printf 'unexpected\n' > "$layer_dir/$injected_rel"
+          "$@" "$layer_dir"
           tar --create --file "$mutated/$layer_rel" --directory "$layer_dir" .
           tar --create --gzip --file "$TMPDIR/$label.tar.gz" --directory "$mutated" .
-          if ${lib.getExe verifyScript} "$TMPDIR/$label.tar.gz" 2>/dev/null; then
-            echo "verifyScript unexpectedly accepted $label ($injected_rel)" >&2
+          err_file="$TMPDIR/$label.err"
+          if ${lib.getExe verifyScript} "$TMPDIR/$label.tar.gz" 2>"$err_file"; then
+            echo "verifyScript unexpectedly accepted $label" >&2
+            exit 1
+          fi
+          if ! grep --quiet --fixed-strings -- "$expected_err" "$err_file"; then
+            cat "$err_file" >&2
+            echo "verifyScript rejected $label without expected error: $expected_err" >&2
             exit 1
           fi
         }
 
-        inject_and_expect_failure "unexpected-store-path" \
-          "nix/store/00000000000000000000000000000000-extra/bin/sh"
-        inject_and_expect_failure "unexpected-binary" "usr/bin/sh"
+        inject_file() {
+          local rel="$1" layer_dir="$2"
+          mkdir -p "$(dirname "$layer_dir/$rel")"
+          printf 'unexpected\n' > "$layer_dir/$rel"
+        }
+
+        replace_with_script() {
+          local rel="$1" layer_dir="$2"
+          printf '#!/bin/sh\nexit 0\n' > "$layer_dir/$rel"
+          chmod 0555 "$layer_dir/$rel"
+        }
+
+        replace_with_symlink() {
+          local rel="$1" target="$2" layer_dir="$3"
+          rm -f "$layer_dir/$rel"
+          ln -s "$target" "$layer_dir/$rel"
+        }
+
+        mutate_and_expect_failure "unexpected-store-path" \
+          "unexpected /nix/store paths" \
+          inject_file "nix/store/00000000000000000000000000000000-extra/bin/sh"
+        mutate_and_expect_failure "unexpected-binary" \
+          "contents differ from the allowlist" \
+          inject_file "usr/bin/sh"
+        mutate_and_expect_failure "non-elf-binary" \
+          "not a valid ELF executable" \
+          replace_with_script "usr/bin/git"
+        mutate_and_expect_failure "escaping-symlink" \
+          "symlink escapes rootfs" \
+          replace_with_symlink "etc/ssl/certs/ca-certificates.crt" "../../../../../../nix/store"
+        mutate_and_expect_failure "absolute-symlink" \
+          "symlink must be relative" \
+          replace_with_symlink "etc/ssl/certs/ca-certificates.crt" "/etc/ssl/certs/ca-bundle.crt"
 
         touch "$out"
       '';

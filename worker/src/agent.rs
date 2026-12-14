@@ -186,6 +186,8 @@ async fn hardware(
 }
 
 async fn has_nix(home: &std::path::Path) -> bool {
+    assert!(home.is_absolute(), "nix probe HOME must be an absolute path: {}", home.display());
+    assert!(home.is_dir(), "nix probe HOME must be an existing directory: {}", home.display());
     let probed = tokio::time::timeout(
         PROBE_TIMEOUT,
         tokio::process::Command::new("nix")
