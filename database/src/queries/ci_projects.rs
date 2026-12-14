@@ -589,6 +589,30 @@ pub async fn get_project(
     Project::from_row(row)
 }
 
+pub async fn find_project_by_id(
+    connection: &mut crate::ReadConnection<'_>,
+    id: crate::types::ProjectId,
+) -> Result<Option<Project>, crate::Error> {
+    let row: Option<ProjectRow> = crate::schema::projects::table
+        .filter(crate::schema::projects::id.eq(id))
+        .select(ProjectRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    row.map(Project::from_row).transpose()
+}
+
+pub async fn find_project_by_slug(
+    connection: &mut crate::ReadConnection<'_>,
+    slug: &crate::types::ci::CiSlug,
+) -> Result<Option<Project>, crate::Error> {
+    let row: Option<ProjectRow> = crate::schema::projects::table
+        .filter(crate::schema::projects::slug.eq(slug))
+        .select(ProjectRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    row.map(Project::from_row).transpose()
+}
+
 pub async fn find_project_by_github_repo_id(
     connection: &mut crate::ReadConnection<'_>,
     github_repo_id: crate::types::PositiveBigint,

@@ -6,9 +6,16 @@ const COMPLETE_RPC_STEPS_MAX: u32 = COMPLETE_ATTEMPTS + 1;
 const COMPLETE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 const LOGS_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 const RENEWS_PER_TTL: u32 = 3;
+const MIRROR_REF_PREFIX: &str = "refs/garimpo/commits";
+const MIRROR_COMMIT_REFS_MAX: usize = 64;
+const MIRROR_PRUNE_BATCH_MAX: usize = 256;
+const MIRROR_REF_LIST_BYTES_MAX: usize = 512 * 1024;
 
 const _: () = assert!(COMPLETE_ATTEMPTS > 0);
 const _: () = assert!(COMPLETE_RPC_STEPS_MAX == COMPLETE_ATTEMPTS + 1);
+const _: () = assert!(MIRROR_COMMIT_REFS_MAX > 0);
+const _: () = assert!(MIRROR_PRUNE_BATCH_MAX > 0);
+const _: () = assert!(MIRROR_REF_LIST_BYTES_MAX > 0);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ending {
@@ -159,29 +166,46 @@ fn clone_auth(
     Ok(Some(CloneAuth { credential, git }))
 }
 
+struct MirrorCheckout {
+    dir: std::path::PathBuf,
+    lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
 struct Checkout<'a> {
     url: String,
     sha: &'a str,
     parent: &'a std::path::Path,
     dir: &'a std::path::Path,
+    mirror: MirrorCheckout,
     env: &'a [(String, String)],
     auth: Option<&'a crate::secrets::GitCloneAuth>,
 }
 
+fn mirror_key(url: &str) -> artifacts::layout::Sha256Hex {
+    assert!(!url.is_empty(), "mirror URL must not be empty");
+    artifacts::layout::Sha256Hex::digest(url.as_bytes())
+}
+
+fn is_valid_mirror_commit_ref(ref_name: &str) -> bool {
+    ref_name
+        .strip_prefix(MIRROR_REF_PREFIX)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(is_commit)
+}
+
 fn job_env(state_dir: &std::path::Path, scratch: &std::path::Path) -> Vec<(String, String)> {
+    let mut runtime = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+    let cache = state_dir.join(crate::agent::CACHE_DIR);
+    runtime.xdg_cache_home = Some(cache.to_string_lossy().into_owned());
     let scrubbed = crate::secrets::ScrubbedEnv::build(
-        &crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+        &runtime,
         &scratch.join("home"),
         &scratch.join("tmp"),
         &std::collections::BTreeMap::new(),
         &[],
         true,
     );
-    let mut env: Vec<(String, String)> =
-        scrubbed.vars().iter().map(|(key, value)| (key.clone(), value.clone())).collect();
-    let cache = state_dir.join(crate::agent::CACHE_DIR);
-    env.push(("XDG_CACHE_HOME".to_owned(), cache.to_string_lossy().into_owned()));
-    env
+    scrubbed.vars().iter().map(|(key, value)| (key.clone(), value.clone())).collect()
 }
 
 fn git_env(
@@ -199,12 +223,236 @@ fn git_env(
     env
 }
 
+fn git_step_label(argv: &[String]) -> String {
+    assert!(!argv.is_empty(), "git step argv must not be empty");
+    if argv.first().map(String::as_str) == Some("git") {
+        let mut index = 1;
+        while index < argv.len() {
+            match argv[index].as_str() {
+                "-c" | "--git-dir" => index = index.saturating_add(2),
+                subcommand => return format!("git {subcommand}"),
+            }
+        }
+    }
+    argv[..2.min(argv.len())].join(" ")
+}
+
+async fn run_git_step(
+    argv: &[String],
+    cwd: &std::path::Path,
+    env: &[(String, String)],
+    masker: &std::sync::Arc<crate::secrets::SecretMasker>,
+    logs: &crate::upload::Sender,
+    stopper: &mut crate::process::Stopper,
+    job_timeout: std::time::Duration,
+) -> Option<Ending> {
+    assert!(!argv.is_empty(), "git step argv must not be empty");
+    let step = crate::process::Step {
+        argv,
+        cwd,
+        env,
+        stdout: crate::upload::Stream::System,
+        stderr: crate::upload::Stream::System,
+        masker,
+    };
+    let text = git_step_label(argv);
+    match crate::process::run(&step, logs, stopper).await {
+        crate::process::StepEnd::Exited(status) if status.success() => None,
+        crate::process::StepEnd::Exited(status) => {
+            Some(failed(None, format!("`{text}` failed ({status}), see the log.")))
+        },
+        crate::process::StepEnd::SpawnFailed(error) => {
+            Some(failed(None, format!("Could not start `git`: {error}.")))
+        },
+        crate::process::StepEnd::WaitFailed(error) => {
+            Some(failed(None, format!("Lost track of `{text}`: {error}.")))
+        },
+        crate::process::StepEnd::Stopped(cause) => Some(stopped(cause, job_timeout)),
+    }
+}
+
+async fn kill_and_reap_child(child: &mut tokio::process::Child, label: &str) {
+    if let Err(error) = child.kill().await
+        && error.kind() != std::io::ErrorKind::InvalidInput
+    {
+        tracing::warn!(%error, label, "failed to kill mirror helper process");
+    }
+    if let Err(error) = child.wait().await {
+        tracing::warn!(%error, label, "failed to reap mirror helper process");
+    }
+}
+
+async fn mirror_has_commit(
+    mirror_dir: &std::path::Path,
+    sha: &str,
+    env: &[(String, String)],
+    stopper: &mut crate::process::Stopper,
+) -> Result<bool, crate::process::StopCause> {
+    assert!(mirror_dir.is_absolute(), "mirror dir must be an absolute path");
+    assert!(is_commit(sha), "mirror commit check requires a full 40-char commit SHA");
+    let mut command = tokio::process::Command::new("git");
+    command
+        .arg("--git-dir")
+        .arg(mirror_dir)
+        .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+        .env_clear()
+        .envs(env.iter().map(|(key, value)| (key.as_str(), value.as_str())))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            tracing::warn!(%error, "failed to start git cat-file on mirror; falling back to fetch");
+            return Ok(false);
+        },
+    };
+    tokio::select! {
+        waited = child.wait() => match waited {
+            Ok(status) => Ok(status.success()),
+            Err(error) => {
+                tracing::warn!(%error, "failed to wait for git cat-file on mirror");
+                Ok(false)
+            },
+        },
+        cause = stopper.wait() => {
+            kill_and_reap_child(&mut child, "git cat-file").await;
+            Err(cause)
+        },
+    }
+}
+
+async fn prune_mirror_refs(
+    mirror_dir: &std::path::Path,
+    keep_ref: &str,
+    env: &[(String, String)],
+    stopper: &mut crate::process::Stopper,
+) -> Result<(), crate::process::StopCause> {
+    use tokio::io::AsyncReadExt as _;
+    use tokio::io::AsyncWriteExt as _;
+
+    assert!(mirror_dir.is_absolute(), "mirror dir must be an absolute path");
+    assert!(is_valid_mirror_commit_ref(keep_ref), "keep_ref must be a mirror commit ref");
+
+    let mut list = tokio::process::Command::new("git");
+    list.arg("--git-dir")
+        .arg(mirror_dir)
+        .args(["for-each-ref", "--format=%(refname)", "--sort=-committerdate", MIRROR_REF_PREFIX])
+        .env_clear()
+        .envs(env.iter().map(|(key, value)| (key.as_str(), value.as_str())))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut list_child = match list.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            tracing::warn!(%error, "failed to spawn git for-each-ref for mirror pruning");
+            return Ok(());
+        },
+    };
+    let Some(stdout_pipe) = list_child.stdout.take() else {
+        kill_and_reap_child(&mut list_child, "git for-each-ref").await;
+        return Ok(());
+    };
+    let read_limit = u64::try_from(MIRROR_REF_LIST_BYTES_MAX).unwrap_or(u64::MAX);
+    let mut raw_stdout = Vec::new();
+    let list_result = tokio::select! {
+        res = async {
+            stdout_pipe.take(read_limit).read_to_end(&mut raw_stdout).await?;
+            list_child.wait().await
+        } => res,
+        cause = stopper.wait() => {
+            kill_and_reap_child(&mut list_child, "git for-each-ref").await;
+            return Err(cause);
+        },
+    };
+    match list_result {
+        Ok(status) if status.success() => {},
+        Ok(status) => {
+            tracing::warn!(%status, "git for-each-ref failed while pruning mirror refs");
+            return Ok(());
+        },
+        Err(error) => {
+            tracing::warn!(%error, "reading git for-each-ref failed while pruning mirror refs");
+            return Ok(());
+        },
+    }
+    let stdout = String::from_utf8_lossy(&raw_stdout);
+    let stale: Vec<&str> = stdout
+        .lines()
+        .filter(|line| is_valid_mirror_commit_ref(line) && *line != keep_ref)
+        .skip(MIRROR_COMMIT_REFS_MAX.saturating_sub(1))
+        .take(MIRROR_PRUNE_BATCH_MAX)
+        .collect();
+    assert!(stale.len() <= MIRROR_PRUNE_BATCH_MAX);
+    if stale.is_empty() {
+        return Ok(());
+    }
+
+    let mut update = tokio::process::Command::new("git");
+    update
+        .args(["-c", "gc.autoDetach=false"])
+        .arg("--git-dir")
+        .arg(mirror_dir)
+        .args(["update-ref", "--stdin"])
+        .env_clear()
+        .envs(env.iter().map(|(key, value)| (key.as_str(), value.as_str())))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut update_child = match update.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            tracing::warn!(%error, "failed to spawn git update-ref for mirror pruning");
+            return Ok(());
+        },
+    };
+    let mut batch = String::new();
+    for ref_name in stale {
+        batch.push_str("delete ");
+        batch.push_str(ref_name);
+        batch.push('\n');
+    }
+    let mut stdin_pipe = update_child.stdin.take();
+    let update_result = tokio::select! {
+        res = async {
+            if let Some(mut stdin) = stdin_pipe.take() {
+                stdin.write_all(batch.as_bytes()).await?;
+                stdin.shutdown().await?;
+            }
+            update_child.wait().await
+        } => res,
+        cause = stopper.wait() => {
+            drop(stdin_pipe);
+            kill_and_reap_child(&mut update_child, "git update-ref").await;
+            return Err(cause);
+        },
+    };
+    match update_result {
+        Ok(status) if status.success() => {},
+        Ok(status) => {
+            tracing::warn!(%status, "git update-ref failed while pruning mirror refs");
+        },
+        Err(error) => {
+            tracing::warn!(%error, "writing to git update-ref failed while pruning mirror refs");
+        },
+    }
+    Ok(())
+}
+
 async fn check_out(
     checkout: &Checkout<'_>,
     logs: &crate::upload::Sender,
     stopper: &mut crate::process::Stopper,
     job_timeout: std::time::Duration,
 ) -> Option<Ending> {
+    assert!(is_commit(checkout.sha), "check_out requires a full 40-char commit SHA");
+    assert!(!checkout.url.starts_with('-'), "checkout URL must not start with '-'");
+    assert!(checkout.mirror.dir.is_absolute(), "mirror dir must be an absolute path");
+
     let masker = match checkout.auth {
         Some(auth) => crate::secrets::SecretMasker::from_secrets(auth.mask_secrets().iter()),
         None => Ok(crate::secrets::SecretMasker::empty()),
@@ -215,59 +463,138 @@ async fn check_out(
             return Some(failed(None, format!("Could not mask the clone token: {error}.")));
         },
     };
-    let env = git_env(checkout.env, checkout.auth);
+    let auth_env = git_env(checkout.env, checkout.auth);
+    let local_env = git_env(checkout.env, None);
     let dir = checkout.dir.to_string_lossy().into_owned();
-    let steps: [(Vec<String>, &std::path::Path); 3] = [
-        (vec!["git".to_owned(), "init".to_owned(), "--quiet".to_owned(), dir], checkout.parent),
-        (
-            vec![
-                "git".to_owned(),
-                "fetch".to_owned(),
-                "--no-tags".to_owned(),
-                "--quiet".to_owned(),
-                checkout.url.clone(),
-                checkout.sha.to_owned(),
-            ],
-            checkout.dir,
-        ),
-        (
-            vec![
-                "git".to_owned(),
-                "checkout".to_owned(),
-                "--quiet".to_owned(),
-                "--detach".to_owned(),
-                checkout.sha.to_owned(),
-            ],
-            checkout.dir,
-        ),
-    ];
-    for (argv, cwd) in &steps {
-        let step = crate::process::Step {
-            argv,
-            cwd,
-            env: &env,
-            stdout: crate::upload::Stream::System,
-            stderr: crate::upload::Stream::System,
-            masker: &masker,
-        };
-        let text = argv[..2].join(" ");
-        match crate::process::run(&step, logs, stopper).await {
-            crate::process::StepEnd::Exited(status) if status.success() => {},
-            crate::process::StepEnd::Exited(status) => {
-                return Some(failed(None, format!("`{text}` failed ({status}), see the log.")));
-            },
-            crate::process::StepEnd::SpawnFailed(error) => {
-                return Some(failed(None, format!("Could not start `git`: {error}.")));
-            },
-            crate::process::StepEnd::WaitFailed(error) => {
-                return Some(failed(None, format!("Lost track of `{text}`: {error}.")));
-            },
-            crate::process::StepEnd::Stopped(cause) => {
-                return Some(stopped(cause, job_timeout));
-            },
+    let mirror_dir = &checkout.mirror.dir;
+    let mirror_str = mirror_dir.to_string_lossy().into_owned();
+
+    let guard = tokio::select! {
+        guard = checkout.mirror.lock.lock() => guard,
+        cause = stopper.wait() => return Some(stopped(cause, job_timeout)),
+    };
+    if !mirror_dir.join("HEAD").exists() {
+        let init_mirror = vec![
+            "git".to_owned(),
+            "init".to_owned(),
+            "--bare".to_owned(),
+            "--quiet".to_owned(),
+            mirror_str.clone(),
+        ];
+        if let Some(ending) = run_git_step(
+            &init_mirror,
+            checkout.parent,
+            &local_env,
+            &masker,
+            logs,
+            stopper,
+            job_timeout,
+        )
+        .await
+        {
+            drop(guard);
+            return Some(ending);
         }
     }
-    None
+    let commit_ref = format!("{MIRROR_REF_PREFIX}/{}", checkout.sha);
+    let has_commit = match mirror_has_commit(mirror_dir, checkout.sha, &local_env, stopper).await {
+        Ok(has_commit) => has_commit,
+        Err(cause) => {
+            drop(guard);
+            return Some(stopped(cause, job_timeout));
+        },
+    };
+    if has_commit {
+        let pin_ref = vec![
+            "git".to_owned(),
+            "-c".to_owned(),
+            "gc.autoDetach=false".to_owned(),
+            "--git-dir".to_owned(),
+            mirror_str.clone(),
+            "update-ref".to_owned(),
+            commit_ref.clone(),
+            checkout.sha.to_owned(),
+        ];
+        if let Some(ending) =
+            run_git_step(&pin_ref, checkout.parent, &local_env, &masker, logs, stopper, job_timeout)
+                .await
+        {
+            drop(guard);
+            return Some(ending);
+        }
+    } else {
+        let refspec = format!("+{}:{commit_ref}", checkout.sha);
+        let fetch_mirror = vec![
+            "git".to_owned(),
+            "-c".to_owned(),
+            "gc.autoDetach=false".to_owned(),
+            "--git-dir".to_owned(),
+            mirror_str.clone(),
+            "fetch".to_owned(),
+            "--no-tags".to_owned(),
+            "--quiet".to_owned(),
+            checkout.url.clone(),
+            refspec,
+        ];
+        if let Some(ending) = run_git_step(
+            &fetch_mirror,
+            checkout.parent,
+            &auth_env,
+            &masker,
+            logs,
+            stopper,
+            job_timeout,
+        )
+        .await
+        {
+            drop(guard);
+            return Some(ending);
+        }
+    }
+    if let Err(cause) = prune_mirror_refs(mirror_dir, &commit_ref, &local_env, stopper).await {
+        drop(guard);
+        return Some(stopped(cause, job_timeout));
+    }
+
+    let init_worktree = vec!["git".to_owned(), "init".to_owned(), "--quiet".to_owned(), dir];
+    if let Some(ending) = run_git_step(
+        &init_worktree,
+        checkout.parent,
+        &local_env,
+        &masker,
+        logs,
+        stopper,
+        job_timeout,
+    )
+    .await
+    {
+        drop(guard);
+        return Some(ending);
+    }
+    let fetch_local = vec![
+        "git".to_owned(),
+        "fetch".to_owned(),
+        "--no-tags".to_owned(),
+        "--quiet".to_owned(),
+        mirror_str,
+        commit_ref,
+    ];
+    let local_fetch_ending =
+        run_git_step(&fetch_local, checkout.dir, &local_env, &masker, logs, stopper, job_timeout)
+            .await;
+    drop(guard);
+    if let Some(ending) = local_fetch_ending {
+        return Some(ending);
+    }
+
+    let detach = vec![
+        "git".to_owned(),
+        "checkout".to_owned(),
+        "--quiet".to_owned(),
+        "--detach".to_owned(),
+        checkout.sha.to_owned(),
+    ];
+    run_git_step(&detach, checkout.dir, &local_env, &masker, logs, stopper, job_timeout).await
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -378,11 +705,18 @@ async fn execute(
     };
     let env = job_env(&context.options.state_dir, scratch);
     let source = scratch.join("src");
+    let url = clone_url(&context.options.git_base_url, &project.github_owner, &project.github_repo);
+    let key = mirror_key(&url);
+    let mirror = MirrorCheckout {
+        dir: context.git_cache_dir.join(format!("{}.git", key.as_str())),
+        lock: context.git_mirrors.for_key(&key),
+    };
     let checkout = Checkout {
-        url: clone_url(&context.options.git_base_url, &project.github_owner, &project.github_repo),
+        url,
         sha: &run.head_sha,
         parent: &context.jobs_dir,
         dir: &source,
+        mirror,
         env: &env,
         auth: auth.as_ref().map(|auth| &auth.git),
     };
@@ -601,11 +935,16 @@ pub async fn run(
             complete(context, job.id, lease_id, outcome, has_any_stat.then_some(stats)).await;
         }
         drop(stopper);
-        match crate::agent::remove_tree(&scratch) {
-            Ok(_) => {},
+        let scratch_to_remove = scratch;
+        match tokio::task::spawn_blocking(move || crate::agent::remove_tree(&scratch_to_remove))
+            .await
+        {
+            Ok(Ok(_)) => {},
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "could not remove the scratch dir");
+            },
             Err(error) => {
-                let path = scratch.display();
-                tracing::warn!(%error, %path, "could not remove the scratch dir");
+                tracing::warn!(%error, "the scratch dir cleanup task failed");
             },
         }
     }
@@ -788,7 +1127,29 @@ mod tests {
         whole
     }
 
-    fn private_git_server(root: std::path::PathBuf) -> String {
+    struct ServerTrace {
+        requests: std::sync::atomic::AtomicUsize,
+        upload_pack_bodies: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl ServerTrace {
+        fn new() -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                requests: std::sync::atomic::AtomicUsize::new(0),
+                upload_pack_bodies: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn request_count(&self) -> usize {
+            self.requests.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn upload_pack_bodies(&self) -> Vec<Vec<u8>> {
+            self.upload_pack_bodies.lock().unwrap().clone()
+        }
+    }
+
+    fn private_git_server(root: std::path::PathBuf) -> (String, std::sync::Arc<ServerTrace>) {
         use base64::Engine as _;
         use std::io::Write as _;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -798,10 +1159,16 @@ mod tests {
             base64::engine::general_purpose::STANDARD
                 .encode(format!("x-access-token:{CLONE_TOKEN}"))
         );
+        let trace = ServerTrace::new();
+        let trace_clone = std::sync::Arc::clone(&trace);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let request = read_request(&stream);
+                trace_clone.requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if request.path.ends_with("/git-upload-pack") {
+                    trace_clone.upload_pack_bodies.lock().unwrap().push(request.body.clone());
+                }
                 let authorization = request
                     .headers
                     .iter()
@@ -818,7 +1185,7 @@ mod tests {
                 stream.write_all(&response).unwrap();
             }
         });
-        base
+        (base, trace)
     }
 
     async fn logged(
@@ -842,8 +1209,10 @@ mod tests {
         (ending, String::from_utf8(log).unwrap())
     }
 
-    async fn check_out_into(
+    async fn check_out_with_mirror(
         scratch: &std::path::Path,
+        mirror_dir: std::path::PathBuf,
+        mirror_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
         base: &str,
         sha: &str,
         auth: Option<&crate::secrets::GitCloneAuth>,
@@ -855,12 +1224,30 @@ mod tests {
             sha,
             parent: scratch,
             dir: &dir,
+            mirror: crate::job::MirrorCheckout { dir: mirror_dir, lock: mirror_lock },
             env: &env,
             auth,
         };
         let timeout = std::time::Duration::from_mins(1);
         logged(async |logs, stopper| crate::job::check_out(&checkout, logs, stopper, timeout).await)
             .await
+    }
+
+    async fn check_out_into(
+        scratch: &std::path::Path,
+        base: &str,
+        sha: &str,
+        auth: Option<&crate::secrets::GitCloneAuth>,
+    ) -> (Option<crate::job::Ending>, String) {
+        check_out_with_mirror(
+            scratch,
+            scratch.join("mirror.git"),
+            std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            base,
+            sha,
+            auth,
+        )
+        .await
     }
 
     async fn job_step(scratch: &std::path::Path, argv: &[&str]) -> String {
@@ -903,7 +1290,7 @@ mod tests {
             &["clone", "--quiet", "--bare", &author.to_string_lossy(), &served.to_string_lossy()],
         );
         git(&served, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
-        let base = private_git_server(root);
+        let (base, _trace) = private_git_server(root);
 
         let anonymous = scratch.join("anonymous");
         std::fs::create_dir(&anonymous).unwrap();
@@ -1024,5 +1411,181 @@ mod tests {
             crate::job::complete_retry_action(&transient, false, crate::job::COMPLETE_ATTEMPTS),
             crate::job::CompleteRetryAction::Stop,
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn git_mirror_caches_same_commit_without_network_and_negotiates_incremental_deltas() {
+        let scratch = std::env::temp_dir().join(format!("garimpo-mirror-{}", uuid::Uuid::new_v4()));
+        let author = scratch.join("author");
+        let root = scratch.join("root");
+        let mirror_dir = scratch.join("shared-mirror.git");
+        std::fs::create_dir_all(&author).unwrap();
+        std::fs::create_dir_all(root.join("lorenzolfm")).unwrap();
+
+        git(&author, &["init", "--quiet", "--initial-branch=main"]);
+        std::fs::write(author.join("README"), "v1\n").unwrap();
+        git(&author, &["add", "README"]);
+        git(&author, &["commit", "--quiet", "-m", "v1"]);
+        let sha1 = git(&author, &["rev-parse", "HEAD"]);
+
+        std::fs::write(author.join("README"), "v2\n").unwrap();
+        git(&author, &["add", "README"]);
+        git(&author, &["commit", "--quiet", "-m", "v2"]);
+        let sha2 = git(&author, &["rev-parse", "HEAD"]);
+
+        let served = root.join("lorenzolfm/private.git");
+        git(
+            &scratch,
+            &["clone", "--quiet", "--bare", &author.to_string_lossy(), &served.to_string_lossy()],
+        );
+        git(&served, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let (base, trace) = private_git_server(root);
+        let auth = crate::job::clone_auth(
+            &base,
+            Some(crate::secrets::SecretValue::new(CLONE_TOKEN)),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+
+        let job1 = scratch.join("job1");
+        std::fs::create_dir(&job1).unwrap();
+        let (ending, log) = check_out_with_mirror(
+            &job1,
+            mirror_dir.clone(),
+            std::sync::Arc::clone(&lock),
+            &base,
+            &sha1,
+            Some(&auth.git),
+        )
+        .await;
+        assert_eq!(ending, None, "{log}");
+        assert_eq!(std::fs::read_to_string(job1.join("src/README")).unwrap(), "v1\n");
+        let after_first = trace.request_count();
+        assert!(after_first > 0);
+
+        let job2 = scratch.join("job2");
+        std::fs::create_dir(&job2).unwrap();
+        let (ending, log) = check_out_with_mirror(
+            &job2,
+            mirror_dir.clone(),
+            std::sync::Arc::clone(&lock),
+            &base,
+            &sha1,
+            Some(&auth.git),
+        )
+        .await;
+        assert_eq!(ending, None, "{log}");
+        assert_eq!(std::fs::read_to_string(job2.join("src/README")).unwrap(), "v1\n");
+        assert_eq!(trace.request_count(), after_first, "cached commit must not hit remote");
+
+        let bodies_before = trace.upload_pack_bodies().len();
+        let job3 = scratch.join("job3");
+        std::fs::create_dir(&job3).unwrap();
+        let (ending, log) = check_out_with_mirror(
+            &job3,
+            mirror_dir.clone(),
+            std::sync::Arc::clone(&lock),
+            &base,
+            &sha2,
+            Some(&auth.git),
+        )
+        .await;
+        assert_eq!(ending, None, "{log}");
+        assert_eq!(std::fs::read_to_string(job3.join("src/README")).unwrap(), "v2\n");
+        let bodies = trace.upload_pack_bodies();
+        assert!(bodies.len() > bodies_before);
+        let expected_have = format!("have {sha1}");
+        assert!(
+            bodies[bodies_before..]
+                .iter()
+                .any(|body| { String::from_utf8_lossy(body).contains(&expected_have) }),
+            "incremental fetch must advertise cached commit via `have {sha1}`"
+        );
+
+        let mirror_config = std::fs::read_to_string(mirror_dir.join("config")).unwrap();
+        for secret in auth.git.mask_secrets() {
+            assert!(!mirror_config.contains(secret.expose()));
+        }
+
+        let preexisting = scratch.join("preexisting-mirror.git");
+        git(&scratch, &["init", "--bare", "--quiet", &preexisting.to_string_lossy()]);
+        let job4 = scratch.join("job4");
+        std::fs::create_dir(&job4).unwrap();
+        let (ending, log) = check_out_with_mirror(
+            &job4,
+            preexisting,
+            std::sync::Arc::clone(&lock),
+            &base,
+            &sha2,
+            Some(&auth.git),
+        )
+        .await;
+        assert_eq!(ending, None, "{log}");
+        assert_eq!(std::fs::read_to_string(job4.join("src/README")).unwrap(), "v2\n");
+
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[tokio::test]
+    async fn check_out_stops_while_waiting_for_mirror_lock() {
+        let scratch = std::env::temp_dir().join(format!("garimpo-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let dir = scratch.join("src");
+        let env = crate::job::job_env(&scratch, &scratch);
+        let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let held = lock.lock().await;
+        let checkout = crate::job::Checkout {
+            url: "https://example.invalid/owner/repo.git".to_owned(),
+            sha: "0123456789abcdef0123456789abcdef01234567",
+            parent: &scratch,
+            dir: &dir,
+            mirror: crate::job::MirrorCheckout {
+                dir: scratch.join("mirror.git"),
+                lock: std::sync::Arc::clone(&lock),
+            },
+            env: &env,
+            auth: None,
+        };
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
+        let (logs, _receiver) = crate::upload::channel();
+        let mut stopper = crate::process::Stopper::new(
+            shutdown,
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let ending = crate::job::check_out(
+            &checkout,
+            &logs,
+            &mut stopper,
+            std::time::Duration::from_mins(1),
+        )
+        .await;
+        assert_eq!(ending, Some(crate::job::Ending::Abandon(crate::process::StopCause::Shutdown)));
+        drop(held);
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[test]
+    fn git_step_label_skips_config_and_git_dir_flags() {
+        let fetch_argv: Vec<String> = [
+            "git",
+            "-c",
+            "gc.autoDetach=false",
+            "--git-dir",
+            "/var/lib/garimpo-worker/cache/git/abc.git",
+            "fetch",
+            "--no-tags",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(crate::job::git_step_label(&fetch_argv), "git fetch");
+
+        let checkout_argv: Vec<String> =
+            ["git", "checkout", "--quiet", "--detach"].into_iter().map(str::to_owned).collect();
+        assert_eq!(crate::job::git_step_label(&checkout_argv), "git checkout");
     }
 }
