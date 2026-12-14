@@ -202,6 +202,8 @@ impl Mcp {
     }
 
     async fn list_runs(&self, limit: usize) -> Result<Vec<sentinel::explain::McpRun>, Error> {
+        assert!(limit > 0);
+        assert!(limit <= sentinel::explain::MCP_RUNS_MAX);
         let payload: ListRunsPayload =
             self.call_tool(ReadTool::ListRuns, serde_json::json!({ "limit": limit })).await?;
         Ok(payload
@@ -241,6 +243,8 @@ impl Mcp {
     }
 
     async fn list_workers(&self, limit: usize) -> Result<Vec<sentinel::explain::McpWorker>, Error> {
+        assert!(limit > 0);
+        assert!(limit <= sentinel::explain::MCP_WORKERS_MAX);
         let payload: ListWorkersPayload =
             self.call_tool(ReadTool::ListWorkers, serde_json::json!({ "limit": limit })).await?;
         Ok(payload
@@ -262,6 +266,8 @@ impl Mcp {
     }
 
     async fn list_crashes(&self, limit: usize) -> Result<Vec<sentinel::explain::McpCrash>, Error> {
+        assert!(limit > 0);
+        assert!(limit <= sentinel::explain::MCP_CRASHES_MAX);
         let payload: ListCrashesPayload =
             self.call_tool(ReadTool::ListCrashes, serde_json::json!({ "limit": limit })).await?;
         Ok(payload
@@ -284,6 +290,7 @@ impl Mcp {
         arguments: serde_json::Value,
     ) -> Result<T, Error> {
         let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(id > 0);
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,

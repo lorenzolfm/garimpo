@@ -1018,7 +1018,7 @@ fn parse_service_url(
         .or_else(|| trimmed.strip_prefix("http://"))
         .ok_or(bad_scheme)?;
     let host = rest.split('/').next().unwrap_or_default();
-    if host.is_empty() {
+    if host.is_empty() || host.starts_with(':') || host.ends_with(':') {
         return Err(missing_host);
     }
     if trimmed.chars().any(|character| {

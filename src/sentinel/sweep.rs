@@ -139,6 +139,7 @@ pub async fn sweep(
     out: &mut impl std::io::Write,
 ) -> Result<Outcome, Error> {
     budget.clamp_limit(config.policy().max_model_calls_per_day());
+    assert!(budget.limit() <= config.policy().max_model_calls_per_day());
     let observed = observe(config, clients.grafana, now).await;
     writeln!(
         out,
@@ -201,9 +202,12 @@ pub async fn sweep(
     let mut model_cap_skips = 0_usize;
 
     for item in plan.items() {
-        let Some(planned_write) = planned_write_for(&item.decision) else {
-            describe_non_write(item, out)?;
-            continue;
+        let planned_write = match classify_decision(&item.decision) {
+            ClassifiedDecision::Write(write) => write,
+            ClassifiedDecision::NonWrite(non_write) => {
+                describe_non_write(item.finding, non_write, out)?;
+                continue;
+            },
         };
 
         let mut note: Option<String> = None;
@@ -250,6 +254,7 @@ pub async fn sweep(
     }
 
     let tally = plan.tally();
+    assert!(model_failures <= model_calls);
     let failed_suffix =
         if action_failures > 0 { format!(", {action_failures} failed") } else { String::new() };
     writeln!(
@@ -293,12 +298,35 @@ impl PlannedWrite<'_> {
     }
 }
 
-fn planned_write_for<'p>(decision: &sentinel::triage::Decision<'p>) -> Option<PlannedWrite<'p>> {
+#[derive(Clone, Copy)]
+enum NonWrite<'p> {
+    Keep { entry: &'p sentinel::ledger::LedgerEntry },
+    Held(&'p sentinel::triage::Hold),
+}
+
+#[derive(Clone, Copy)]
+enum ClassifiedDecision<'p> {
+    Write(PlannedWrite<'p>),
+    NonWrite(NonWrite<'p>),
+}
+
+fn classify_decision<'p>(decision: &'p sentinel::triage::Decision<'p>) -> ClassifiedDecision<'p> {
     match decision {
-        sentinel::triage::Decision::Open { route } => Some(PlannedWrite::Open { route: *route }),
-        sentinel::triage::Decision::Comment { entry, .. } => Some(PlannedWrite::Comment { entry }),
-        sentinel::triage::Decision::Reopen { entry, .. } => Some(PlannedWrite::Reopen { entry }),
-        sentinel::triage::Decision::Keep { .. } | sentinel::triage::Decision::Held(_) => None,
+        sentinel::triage::Decision::Open { route } => {
+            ClassifiedDecision::Write(PlannedWrite::Open { route: *route })
+        },
+        sentinel::triage::Decision::Comment { entry, .. } => {
+            ClassifiedDecision::Write(PlannedWrite::Comment { entry })
+        },
+        sentinel::triage::Decision::Reopen { entry, .. } => {
+            ClassifiedDecision::Write(PlannedWrite::Reopen { entry })
+        },
+        sentinel::triage::Decision::Keep { entry } => {
+            ClassifiedDecision::NonWrite(NonWrite::Keep { entry })
+        },
+        sentinel::triage::Decision::Held(hold) => {
+            ClassifiedDecision::NonWrite(NonWrite::Held(hold))
+        },
     }
 }
 
@@ -348,24 +376,19 @@ fn render_write<'p>(
 }
 
 fn describe_non_write(
-    item: &sentinel::triage::PlanItem<'_>,
+    finding: &sentinel::finding::Finding,
+    non_write: NonWrite<'_>,
     out: &mut impl std::io::Write,
 ) -> std::io::Result<()> {
-    let finding = item.finding;
     let title = sentinel::render::title(finding);
     let fingerprint = finding.fingerprint();
     let severity = finding.severity();
-    match &item.decision {
-        sentinel::triage::Decision::Keep { entry } => {
+    match non_write {
+        NonWrite::Keep { entry } => {
             writeln!(out, "  keep     {}#{} {title}", entry.repo(), entry.number())
         },
-        sentinel::triage::Decision::Held(hold) => {
+        NonWrite::Held(hold) => {
             writeln!(out, "  hold     [{severity}] {title} ({fingerprint}): {hold}")
-        },
-        sentinel::triage::Decision::Open { .. }
-        | sentinel::triage::Decision::Comment { .. }
-        | sentinel::triage::Decision::Reopen { .. } => {
-            unreachable!("planned writes are handled before describe_non_write")
         },
     }
 }

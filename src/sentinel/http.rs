@@ -119,10 +119,16 @@ pub struct Response {
     pub body: bytes::Bytes,
 }
 
+#[derive(Debug, Clone)]
+enum AuthHeader {
+    Bearer,
+    Raw(http::HeaderName),
+}
+
 pub struct Client {
     transport: crate::github::client::HttpTransport,
     token: Token,
-    auth_header_name: Option<http::HeaderName>,
+    auth_header: AuthHeader,
     accept: &'static str,
     extra: Vec<(http::HeaderName, http::HeaderValue)>,
 }
@@ -150,12 +156,12 @@ impl Client {
             TIMEOUT,
             RESPONSE_BYTES_MAX,
         )?;
-        Ok(Self { transport, token, auth_header_name: None, accept, extra: Vec::new() })
+        Ok(Self { transport, token, auth_header: AuthHeader::Bearer, accept, extra: Vec::new() })
     }
 
     #[must_use]
     pub fn with_auth_header(mut self, name: &'static str) -> Self {
-        self.auth_header_name = Some(http::HeaderName::from_static(name));
+        self.auth_header = AuthHeader::Raw(http::HeaderName::from_static(name));
         self
     }
 
@@ -197,9 +203,9 @@ impl Client {
         body: Option<Vec<u8>>,
     ) -> Result<Response, Error> {
         assert!(path_and_query.starts_with('/'));
-        let auth_header = match &self.auth_header_name {
-            Some(name) => self.token.named_header(name.clone()),
-            None => self.token.bearer_header(),
+        let auth_header = match &self.auth_header {
+            AuthHeader::Raw(name) => self.token.named_header(name.clone()),
+            AuthHeader::Bearer => self.token.bearer_header(),
         };
         let (status, response_body) = self
             .transport

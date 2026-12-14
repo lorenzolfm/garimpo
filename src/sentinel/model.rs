@@ -146,21 +146,13 @@ impl Model {
         Ok(Self { client, provider, name })
     }
 
-    #[must_use]
-    pub const fn new(
-        client: crate::sentinel::http::Client,
-        provider: Provider,
-        name: ModelName,
-    ) -> Self {
-        Self { client, provider, name }
-    }
-
     pub async fn explain(
         &self,
         packet: &sentinel::explain::EvidencePacket,
         allowed_hosts: &sentinel::explain::AllowedHosts,
     ) -> Result<sentinel::explain::Explanation, Error> {
         let user_prompt = packet.user_prompt();
+        assert_ne!(user_prompt, "");
         let (path, request_body) = match self.provider {
             Provider::Anthropic => (
                 ANTHROPIC_PATH,

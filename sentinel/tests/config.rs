@@ -1025,4 +1025,14 @@ garimpo_url = "https://garimpo.lorenzo.sh?x=1"
 name = "alerts"
 "#;
     assert!(rejects_only(bad_url, "sentinel.garimpo_url"));
+
+    let port_only_url = r#"
+[sentinel]
+default_repo = "a/b"
+garimpo_url = "https://:443"
+
+[[alert_probe]]
+name = "alerts"
+"#;
+    assert!(rejects_only(port_only_url, "sentinel.garimpo_url"));
 }

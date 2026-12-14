@@ -601,6 +601,7 @@ pub(crate) async fn sentinel_sweep(
     let now = time::OffsetDateTime::now_utc();
     let mut budget =
         load_model_budget(state_file.as_deref(), config.policy().max_model_calls_per_day(), now)?;
+    let used_before = budget.used(now);
     let clients = garimpo::sentinel::sweep::Clients {
         grafana: &grafana,
         github: &github,
@@ -609,21 +610,46 @@ pub(crate) async fn sentinel_sweep(
         model: model.as_ref(),
     };
     let mut out = std::io::stdout();
-    let outcome =
+    let sweep_result =
         garimpo::sentinel::sweep::sweep(&config, &clients, &mut budget, now, options, &mut out)
             .await
-            .map_err(|error| format!("sentinel sweep: {error}"))?;
+            .map_err(|error| format!("sentinel sweep: {error}"));
     if let Some(path) = state_file.as_deref()
-        && outcome.model_calls > 0
+        && budget.used(now) > used_before
+        && let Err(save_error) = save_model_budget(path, &budget, now)
     {
-        save_model_budget(path, &budget, now)?;
+        return match sweep_result {
+            Ok(_) => Err(save_error),
+            Err(sweep_error) => {
+                Err(format!("{sweep_error}; also failed to persist model budget: {save_error}"))
+            },
+        };
     }
+    let outcome = sweep_result?;
     std::io::Write::flush(&mut out)
         .map_err(|error| format!("sentinel sweep: flushing output: {error}"))?;
     if outcome.clean() {
         return Ok(std::process::ExitCode::SUCCESS);
     }
     Ok(std::process::ExitCode::FAILURE)
+}
+
+fn validate_state_file_path(path: &std::path::Path) -> Result<(&std::path::Path, &str), String> {
+    let file_name = path.file_name().and_then(std::ffi::OsStr::to_str).ok_or_else(|| {
+        format!("SENTINEL_MODEL_STATE_FILE={}: invalid file name", path.display())
+    })?;
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    if !parent.is_dir() {
+        return Err(format!(
+            "SENTINEL_MODEL_STATE_FILE={}: parent directory {} does not exist",
+            path.display(),
+            parent.display()
+        ));
+    }
+    Ok((parent, file_name))
 }
 
 fn load_model_budget(
@@ -634,14 +660,13 @@ fn load_model_budget(
     let Some(path) = path else {
         return Ok(sentinel::explain::CallBudget::new(limit));
     };
+    validate_state_file_path(path)?;
     let text = match read_bounded(path, sentinel::explain::STATE_FILE_BYTES_MAX) {
         Ok(text) => text,
+        Err(ReadBoundedError::Io(ref error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(sentinel::explain::CallBudget::new(limit));
+        },
         Err(error) => {
-            if std::fs::metadata(path)
-                .is_err_and(|meta| meta.kind() == std::io::ErrorKind::NotFound)
-            {
-                return Ok(sentinel::explain::CallBudget::new(limit));
-            }
             return Err(format!("SENTINEL_MODEL_STATE_FILE={}: {error}", path.display()));
         },
     };
@@ -649,19 +674,45 @@ fn load_model_budget(
         .map_err(|error| format!("SENTINEL_MODEL_STATE_FILE={}: {error}", path.display()))
 }
 
+const STATE_TEMP_ATTEMPTS_MAX: u32 = 8;
+
 fn save_model_budget(
     path: &std::path::Path,
     budget: &sentinel::explain::CallBudget,
     now: time::OffsetDateTime,
 ) -> Result<(), String> {
-    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let file_name = path.file_name().and_then(std::ffi::OsStr::to_str).ok_or_else(|| {
-        format!("SENTINEL_MODEL_STATE_FILE={}: invalid file name", path.display())
-    })?;
-    let temp = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let (parent, file_name) = validate_state_file_path(path)?;
     let json = budget.to_json(now);
-    std::fs::write(&temp, json.as_bytes())
-        .map_err(|error| format!("SENTINEL_MODEL_STATE_FILE={}: {error}", path.display()))?;
+    let pid = std::process::id();
+    let nanos = now.unix_timestamp_nanos();
+    let mut created: Option<(std::path::PathBuf, std::fs::File)> = None;
+    for attempt in 0..STATE_TEMP_ATTEMPTS_MAX {
+        let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}.{attempt}"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+            Err(error) => {
+                return Err(format!("SENTINEL_MODEL_STATE_FILE={}: {error}", path.display()));
+            },
+        }
+    }
+    let Some((temp, mut file)) = created else {
+        return Err(format!(
+            "SENTINEL_MODEL_STATE_FILE={}: could not allocate temporary state file",
+            path.display()
+        ));
+    };
+    if let Err(error) =
+        std::io::Write::write_all(&mut file, json.as_bytes()).and_then(|()| file.sync_all())
+    {
+        drop(file);
+        drop(std::fs::remove_file(&temp));
+        return Err(format!("SENTINEL_MODEL_STATE_FILE={}: {error}", path.display()));
+    }
+    drop(file);
     if let Err(error) = std::fs::rename(&temp, path) {
         drop(std::fs::remove_file(&temp));
         return Err(format!("SENTINEL_MODEL_STATE_FILE={}: {error}", path.display()));
@@ -669,16 +720,33 @@ fn save_model_budget(
     Ok(())
 }
 
-fn read_bounded(path: &std::path::Path, max: usize) -> Result<String, String> {
-    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+#[derive(Debug)]
+enum ReadBoundedError {
+    Io(std::io::Error),
+    TooLarge { max: usize },
+    InvalidUtf8(std::string::FromUtf8Error),
+}
+
+impl std::fmt::Display for ReadBoundedError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => std::fmt::Display::fmt(error, formatter),
+            Self::TooLarge { max } => write!(formatter, "over {max} bytes"),
+            Self::InvalidUtf8(error) => std::fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+fn read_bounded(path: &std::path::Path, max: usize) -> Result<String, ReadBoundedError> {
+    let file = std::fs::File::open(path).map_err(ReadBoundedError::Io)?;
     let mut bytes = Vec::new();
     let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
     std::io::Read::read_to_end(&mut std::io::Read::take(file, limit), &mut bytes)
-        .map_err(|error| error.to_string())?;
+        .map_err(ReadBoundedError::Io)?;
     if bytes.len() > max {
-        return Err(format!("over {max} bytes"));
+        return Err(ReadBoundedError::TooLarge { max });
     }
-    String::from_utf8(bytes).map_err(|error| error.to_string())
+    String::from_utf8(bytes).map_err(ReadBoundedError::InvalidUtf8)
 }
 
 pub(crate) async fn admin_create(settings: crate::environment::Settings) -> Result<(), String> {
@@ -1968,11 +2036,14 @@ mod tests {
         let exact = directory.join("exact.toml");
         std::fs::write(&exact, "abcde").unwrap();
         assert_eq!(crate::commands::read_bounded(&exact, 5).unwrap(), "abcde");
-        let over = crate::commands::read_bounded(&exact, 4).unwrap_err();
+        let over = crate::commands::read_bounded(&exact, 4).unwrap_err().to_string();
         assert_eq!(over, "over 4 bytes");
         let utf8 = directory.join("utf8.toml");
         std::fs::write(&utf8, "aaaé").unwrap();
-        assert_eq!(crate::commands::read_bounded(&utf8, 3).unwrap_err(), "over 3 bytes");
+        assert_eq!(
+            crate::commands::read_bounded(&utf8, 3).unwrap_err().to_string(),
+            "over 3 bytes"
+        );
         assert!(crate::commands::read_bounded(&directory.join("missing.toml"), 10).is_err());
         std::fs::remove_dir_all(&directory).unwrap();
     }
@@ -1997,6 +2068,11 @@ mod tests {
         std::fs::write(&state, "corrupt json").unwrap();
         let error = crate::commands::load_model_budget(Some(&state), 2, now).unwrap_err();
         assert!(error.starts_with("SENTINEL_MODEL_STATE_FILE="), "{error}");
+
+        let missing_parent = directory.join("nonexistent-dir").join("calls.json");
+        let parent_err =
+            crate::commands::load_model_budget(Some(&missing_parent), 2, now).unwrap_err();
+        assert!(parent_err.contains("parent directory"), "{parent_err}");
 
         std::fs::remove_dir_all(&directory).unwrap();
     }
