@@ -1,9 +1,24 @@
 <script lang="ts">
   import { page } from "$app/state";
   import { SurfaceCard } from "$lib/components/ui";
+  import { parseErrorId } from "$lib/error-id";
 
-  const notFound = $derived(page.status === 404);
-  const errorId = $derived(page.error?.errorId?.trim());
+  const copy = $derived(
+    page.status === 404
+      ? {
+          heading: "Page not found",
+          description:
+            "The page you requested does not exist or may have moved. " +
+            "Return to the overview or try loading this page again.",
+        }
+      : {
+          heading: "Something went wrong",
+          description:
+            "Something went wrong while loading this page. " +
+            "Return to the overview or try loading this page again.",
+        },
+  );
+  const errorId = $derived(parseErrorId(page.error?.errorId));
 
   function tryAgain() {
     window.location.reload();
@@ -14,18 +29,12 @@
   <SurfaceCard as="section" ariaLabelledby="error-heading" class="w-full max-w-lg">
     <p class="font-mono text-xs font-medium tracking-wider text-accent">Error {page.status}</p>
     <h1 id="error-heading" class="mt-2 text-2xl font-semibold tracking-tight text-fg-primary">
-      {notFound ? "Page not found" : "Something went wrong"}
+      {copy.heading}
     </h1>
     <p class="mt-3 text-sm leading-relaxed text-fg-secondary">
-      {#if notFound}
-        The page you requested does not exist or may have moved. Return to the overview or try
-        loading this page again.
-      {:else}
-        Something went wrong while loading this page. Return to the overview or try loading this
-        page again.
-      {/if}
+      {copy.description}
     </p>
-    {#if errorId}
+    {#if errorId !== null}
       <p class="mt-4 font-mono text-xs text-fg-muted">
         Error reference: <span class="text-fg-secondary">{errorId}</span>
       </p>

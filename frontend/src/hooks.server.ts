@@ -1,3 +1,4 @@
+import { ERROR_ID_BYTES, parseErrorId, type ErrorId } from "$lib/error-id";
 import {
   clearSessionCookie,
   readSessionCookie,
@@ -6,7 +7,7 @@ import {
 } from "$lib/server/auth";
 import { describeGrpcError } from "$lib/server/grpc";
 import { error, json, redirect, type Handle, type HandleServerError } from "@sveltejs/kit";
-import { randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 
 // Every check below reads the route that SvelteKit's router matched, not the raw pathname.
 // The router decodes the pathname before it matches, so "/admin/passkeys/%62egin" runs the
@@ -147,14 +148,33 @@ export const handle: Handle = async ({ event, resolve }) => {
   return withNoStore(await resolve(event));
 };
 
-export const handleError: HandleServerError = ({ error, event, status }) => {
+function generateErrorId(): ErrorId {
+  const raw = randomBytes(ERROR_ID_BYTES).toString("hex");
+  const errorId = parseErrorId(raw);
+  if (errorId === null) {
+    throw new Error(`Generated errorId failed format invariant: ${raw}`);
+  }
+  return errorId;
+}
+
+function safeClientMessage(message: string): string {
+  const trimmed = message.trim();
+  return trimmed.length > 0 ? trimmed : "Request failed";
+}
+
+export const handleError: HandleServerError = ({ error, event, status, message }) => {
   if (status === 404) {
     return {
       message: "Page not found",
     };
   }
+  if (status >= 400 && status < 500) {
+    return {
+      message: safeClientMessage(message),
+    };
+  }
 
-  const errorId = randomUUID().slice(0, 8);
+  const errorId = generateErrorId();
   const { method } = event.request;
   const { pathname } = event.url;
   console.error(
