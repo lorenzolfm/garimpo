@@ -93,90 +93,222 @@ jobs:
           nix run --no-update-lock-file path:./prototypes/shared-ci#nix-ci-run -- "${args[@]}"
 
   publish:
+    needs: [nix]
     if: >-
       ${{ github.ref == 'refs/heads/main'
-      && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-      && vars.SELF_HOSTED_RUNNER != '' }}
-    needs: nix
-    runs-on: ${{ fromJSON(vars.SELF_HOSTED_RUNNER) }}
+      && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    runs-on: >-
+      ${{
+        (vars.SELF_HOSTED_RUNNER != ''
+         && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+         && github.ref == 'refs/heads/main')
+        && fromJSON(vars.SELF_HOSTED_RUNNER)
+        || 'ubuntu-latest'
+      }}
     timeout-minutes: 60
     permissions:
       contents: read
       packages: write
     outputs:
+      digests_json: ${{ steps.publish.outputs.digests_json }}
       garimpo: ${{ steps.publish.outputs.garimpo }}
       garimpo-web: ${{ steps.publish.outputs.garimpo-web }}
       garimpo-worker: ${{ steps.publish.outputs.garimpo-worker }}
+    concurrency:
+      group: publish-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      TRUSTED_SELF_HOSTED: >-
+        ${{
+          vars.SELF_HOSTED_RUNNER != ''
+          && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+          && github.ref == 'refs/heads/main'
+        }}
     steps:
+      - name: Validate workflow variables
+        env:
+          SELF_HOSTED_RUNNER: ${{ vars.SELF_HOSTED_RUNNER }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$SELF_HOSTED_RUNNER" ]]; then
+            jq_expr='type == "array" and length > 0 and all(.[]; type == "string" and length > 0)'
+            if ! jq -e "$jq_expr" >/dev/null 2>&1 <<< "$SELF_HOSTED_RUNNER"; then
+              echo "SELF_HOSTED_RUNNER must be a JSON array of non-empty strings" >&2
+              exit 1
+            fi
+          fi
+          case "$TRUSTED_SELF_HOSTED" in
+            true) expected_env="self-hosted" ;;
+            false) expected_env="github-hosted" ;;
+            *)
+              echo "unexpected TRUSTED_SELF_HOSTED value: $TRUSTED_SELF_HOSTED" >&2
+              exit 1
+              ;;
+          esac
+          if [[ "$RUNNER_ENVIRONMENT" != "$expected_env" ]]; then
+            echo "TRUSTED_SELF_HOSTED=$TRUSTED_SELF_HOSTED, but the job runs on a" \
+              "$RUNNER_ENVIRONMENT runner: runs-on and TRUSTED_SELF_HOSTED disagree" >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
-      - name: Publish the images
+      - name: Check for pre-installed Nix
+        id: nix-check
+        run: |
+          set -euo pipefail
+          if command -v nix >/dev/null 2>&1; then
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Nix (GitHub-hosted fallback)
+        if: ${{ steps.nix-check.outputs.installed != 'true' }}
+        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            keep-outputs = true
+            connect-timeout = 5
+            fallback = true
+
+      - name: Restore Nix store cache (GitHub-hosted fallback)
+        if: ${{ env.TRUSTED_SELF_HOSTED != 'true' }}
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
+        with:
+          primary-key: >-
+            nix-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
+            'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock',
+            '**/Cargo.toml', 'frontend/package-lock.json') }}
+          restore-prefixes-first-match: nix-ci-${{ runner.os }}-${{ runner.arch }}-
+          save: false
+          gc-max-store-size: 4G
+
+      - name: Build and push OCI images to GHCR
         id: publish
         env:
           GH_TOKEN: ${{ github.token }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          IMAGES_JSON: |
+            [
+              {"attr": "packages.x86_64-linux.image", "suffix": ""},
+              {"attr": "packages.x86_64-linux.webImage", "suffix": "-web"},
+              {"attr": "packages.x86_64-linux.workerImage", "suffix": "-worker"},
+              {"attr": "packages.x86_64-linux.fuzzImage", "suffix": "-fuzz"},
+              {"attr": "packages.x86_64-linux.mutantsImage", "suffix": "-mutants"}
+            ]
         run: |
           set -euo pipefail
-          refs="$(nix run --no-update-lock-file .#dev -- publish)"
-          printf '%s\n' "$refs"
-          for name in garimpo garimpo-web garimpo-worker garimpo-fuzz; do
-            image="ghcr.io/lorenzolfm/$name"
-            digest="$(sed -nE "s|^$image:$GITHUB_SHA@(sha256:[0-9a-f]{64})\$|\1|p" <<< "$refs")"
-            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo "dev publish printed no digest for $image:$GITHUB_SHA" >&2
+          tip="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          manifest="$RUNNER_TEMP/digest-manifest.json"
+          args=(
+            --images-json "$IMAGES_JSON"
+            --repository "$GITHUB_REPOSITORY"
+            --sha "$GITHUB_SHA"
+            --username "$GITHUB_ACTOR"
+            --flake .
+            --digest-manifest "$manifest"
+          )
+          if [[ "$tip" == "$GITHUB_SHA" ]]; then
+            args+=(--tag-latest main)
+          fi
+          nix run --no-update-lock-file \
+            path:./prototypes/shared-ci#nix-ci-publish -- "${args[@]}"
+
+          if ! jq -e '
+            type == "array"
+            and length > 0
+            and all(.[];
+              (.image | type == "string" and length > 0)
+              and (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$"))
+            )
+          ' "$manifest" >/dev/null; then
+            echo "digest manifest is missing or malformed: $manifest" >&2
+            exit 1
+          fi
+
+          digests_json="$(jq -c '.' "$manifest")"
+          echo "digests_json=$digests_json" >> "$GITHUB_OUTPUT"
+
+          for pair in \
+            packages.x86_64-linux.image:garimpo \
+            packages.x86_64-linux.webImage:garimpo-web \
+            packages.x86_64-linux.workerImage:garimpo-worker \
+            packages.x86_64-linux.fuzzImage:garimpo-fuzz \
+            packages.x86_64-linux.mutantsImage:garimpo-mutants
+          do
+            attr="${pair%%:*}"
+            name="${pair#*:}"
+            pinned="$(jq -r --arg attr "$attr" '
+              map(select(.attr == $attr))
+              | if length == 1 then "\(.[0].image)@\(.[0].digest)" else "" end
+            ' "$manifest")"
+            if [[ -z "$pinned" ]]; then
+              echo "digest manifest missing entry for $attr" >&2
               exit 1
             fi
-            if [[ "$name" != "garimpo-fuzz" ]]; then
-              echo "$name=$image@$digest" >> "$GITHUB_OUTPUT"
-            fi
+            case "$name" in
+              garimpo | garimpo-web | garimpo-worker)
+                echo "$name=$pinned" >> "$GITHUB_OUTPUT"
+                ;;
+            esac
           done
 
-          mutants_archive="$(
-            nix build --no-update-lock-file --no-link --print-out-paths .#mutantsImage
-          )"
-          mutants_work="$(mktemp --directory)"
-          trap 'rm -rf "$mutants_work"' EXIT
-          mutants_auth="$mutants_work/auth.json"
-          mutants_policy="$mutants_work/policy.json"
-          cat > "$mutants_policy" <<'POLICY'
           {
-            "default": [{ "type": "reject" }],
-            "transports": { "docker-archive": { "": [{ "type": "insecureAcceptAnything" }] } }
-          }
-          POLICY
-          mutants_script="$mutants_work/publish-mutants.sh"
-          cat > "$mutants_script" <<'PUBLISH'
-          archive="$1"
-          authfile="$2"
-          policy="$3"
-          digestfile="$4"
-          image="ghcr.io/lorenzolfm/garimpo-mutants"
-          format='{{index .Labels "org.opencontainers.image.revision"}}'
-          label="$(skopeo inspect --format "$format" "docker-archive:$archive")"
-          if [[ "$label" != "$GITHUB_SHA" ]]; then
-            echo "garimpo-mutants was built from revision $label, not $GITHUB_SHA" >&2
+            printf '### Published OCI Images\n\n'
+            printf '| Attr | Image | Digest | Tags |\n'
+            printf '|---|---|---|---|\n'
+            jq -r '
+              def md_escape:
+                gsub("\\\\"; "\\\\")
+                | gsub("\\|"; "\\|")
+                | gsub("`"; "\\`");
+              .[]
+              | ((.tags // []) | map("`" + md_escape + "`") | join(", ")) as $tags
+              | "| `\(.attr | md_escape)` | `\(.image | md_escape)` "
+                + "| `\(.digest | md_escape)` | \($tags) |"
+            ' "$manifest"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  attest:
+    needs: [publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Write attestation subjects
+        id: subjects
+        env:
+          DIGESTS_JSON: ${{ needs.publish.outputs.digests_json }}
+        run: |
+          set -euo pipefail
+          if ! jq -e '
+            type == "array"
+            and length > 0
+            and all(.[];
+              (.image | type == "string" and test("^[a-z0-9][-a-z0-9._:/]*$"))
+              and (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$"))
+            )
+          ' >/dev/null <<< "$DIGESTS_JSON"; then
+            echo "publish job output digests_json is missing or malformed" >&2
             exit 1
           fi
-          printf '%s' "$GH_TOKEN" | skopeo login --authfile "$authfile" \
-            --username "$GITHUB_ACTOR" --password-stdin ghcr.io >/dev/null
-          skopeo --policy "$policy" copy --quiet --authfile "$authfile" \
-            --digestfile "$digestfile" \
-            "docker-archive:$archive" "docker://$image:$GITHUB_SHA"
-          digest="$(cat "$digestfile")"
-          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "skopeo printed no digest for $image:$GITHUB_SHA" >&2
-            exit 1
-          fi
-          printf '%s:%s@%s\n' "$image" "$GITHUB_SHA" "$digest"
-          if [[ "${GITHUB_REF:-}" == "refs/heads/main" ]]; then
-            skopeo --policy "$policy" copy --quiet --authfile "$authfile" \
-              "docker-archive:$archive" "docker://$image:main"
-          fi
-          PUBLISH
-          nix shell --no-update-lock-file --inputs-from . nixpkgs#skopeo --command \
-            bash -euo pipefail "$mutants_script" \
-            "$mutants_archive" "$mutants_auth" "$mutants_policy" "$mutants_work/mutants.digest"
+          checksums="$RUNNER_TEMP/subject-checksums.txt"
+          jq -r '.[] | "\(.digest | sub("^sha256:"; ""))  \(.image)"' \
+            <<< "$DIGESTS_JSON" > "$checksums"
+          echo "checksums_file=$checksums" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-checksums: ${{ steps.subjects.outputs.checksums_file }}
 
   deploy:
     needs: publish
