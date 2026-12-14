@@ -1231,6 +1231,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
     .await;
     assert_eq!(status, http::StatusCode::ACCEPTED);
     let json_a: serde_json::Value = serde_json::from_slice(&resp_a).unwrap();
+    let run_a = json_a["run_id"].as_i64().unwrap();
     let job_a = json_a["job_id"].as_i64().unwrap();
 
     harness.mock_state.fail_first_clone_token.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1261,22 +1262,61 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
     assert_eq!(leased_a.job.as_ref().unwrap().id, job_a);
     assert_eq!(leased_a.clone_token.as_deref(), Some("ghs_short_lived_clone_token_ci_read_only"));
 
-    let queued_a = wait_for_check_event(
-        &harness.mock_state,
-        "POST",
-        "queued",
-        "/repos/lorenzolfm/garimpo/check-runs",
-    )
-    .await;
-    assert_eq!(queued_a.body["head_sha"], sha_a);
-    let agg_in_progress = wait_for_check_event(
-        &harness.mock_state,
-        "PATCH",
-        "in_progress",
-        "/repos/lorenzolfm/garimpo/check-runs/9000",
-    )
-    .await;
-    assert_eq!(agg_in_progress.body["status"], "in_progress");
+    let job_a_check_id = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let run = control
+                .get_run(crate::proto::GetRunRequest { run_id: run_a })
+                .await
+                .unwrap()
+                .into_inner();
+            let creates = harness
+                .mock_state
+                .recorded()
+                .await
+                .into_iter()
+                .filter(|req| {
+                    req.method == "POST"
+                        && req.path == "/repos/lorenzolfm/garimpo/check-runs"
+                        && req.body.get("head_sha").and_then(serde_json::Value::as_str)
+                            == Some(sha_a)
+                })
+                .count();
+            if creates == 2
+                && let Some(check_id) = run.jobs.first().and_then(|job| job.github_check_run_id)
+            {
+                break check_id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("both job and aggregate check runs created for run_a");
+    let agg_a_check_id = if job_a_check_id == 9000 { 9001 } else { 9000 };
+    let job_a_check_path = format!("/repos/lorenzolfm/garimpo/check-runs/{job_a_check_id}");
+    let agg_a_check_path = format!("/repos/lorenzolfm/garimpo/check-runs/{agg_a_check_id}");
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let saw_agg_in_progress = harness.mock_state.recorded().await.iter().any(|req| {
+                let status_in_progress = req.body.get("status").and_then(serde_json::Value::as_str)
+                    == Some("in_progress");
+                status_in_progress
+                    && ((req.method == "PATCH" && req.path == agg_a_check_path)
+                        || (req.method == "POST"
+                            && req.path == "/repos/lorenzolfm/garimpo/check-runs"
+                            && req.body.get("head_sha").and_then(serde_json::Value::as_str)
+                                == Some(sha_a)
+                            && req.body.get("name").and_then(serde_json::Value::as_str)
+                                == Some("garimpo / all")))
+            });
+            if saw_agg_in_progress {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("aggregate check run reached in_progress for run_a");
 
     harness.mock_state.fail_first_in_progress.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(
@@ -1298,7 +1338,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
         loop {
             let saw_failed_in_progress = harness.mock_state.recorded().await.iter().any(|req| {
                 req.method == "PATCH"
-                    && req.path == "/repos/lorenzolfm/garimpo/check-runs/9001"
+                    && req.path == job_a_check_path
                     && req.body.get("status").and_then(serde_json::Value::as_str)
                         == Some("in_progress")
             });
@@ -1328,21 +1368,11 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
             .unwrap(),
     );
 
-    let completed_a = wait_for_check_event(
-        &harness.mock_state,
-        "PATCH",
-        "completed",
-        "/repos/lorenzolfm/garimpo/check-runs/9001",
-    )
-    .await;
+    let completed_a =
+        wait_for_check_event(&harness.mock_state, "PATCH", "completed", &job_a_check_path).await;
     assert_eq!(completed_a.body["conclusion"], "success");
-    let completed_agg_a = wait_for_check_event(
-        &harness.mock_state,
-        "PATCH",
-        "completed",
-        "/repos/lorenzolfm/garimpo/check-runs/9000",
-    )
-    .await;
+    let completed_agg_a =
+        wait_for_check_event(&harness.mock_state, "PATCH", "completed", &agg_a_check_path).await;
     assert_eq!(completed_agg_a.body["conclusion"], "success");
 
     tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
@@ -1351,9 +1381,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
         .recorded()
         .await
         .into_iter()
-        .filter(|req| {
-            req.method == "PATCH" && req.path == "/repos/lorenzolfm/garimpo/check-runs/9001"
-        })
+        .filter(|req| req.method == "PATCH" && req.path == job_a_check_path)
         .filter_map(|req| {
             req.body.get("status").and_then(serde_json::Value::as_str).map(str::to_owned)
         })
@@ -1376,6 +1404,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
     .await;
     assert_eq!(status, http::StatusCode::ACCEPTED);
     let json_b: serde_json::Value = serde_json::from_slice(&resp_b).unwrap();
+    let run_b = json_b["run_id"].as_i64().unwrap();
     let job_b = json_b["job_id"].as_i64().unwrap();
 
     let leased_b = worker
@@ -1391,6 +1420,38 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
         .assignment
         .expect("leased job before worker revocation");
     assert_eq!(leased_b.job.as_ref().unwrap().id, job_b);
+    let job_b_check_id = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let run = control
+                .get_run(crate::proto::GetRunRequest { run_id: run_b })
+                .await
+                .unwrap()
+                .into_inner();
+            let creates = harness
+                .mock_state
+                .recorded()
+                .await
+                .into_iter()
+                .filter(|req| {
+                    req.method == "POST"
+                        && req.path == "/repos/lorenzolfm/garimpo/check-runs"
+                        && req.body.get("head_sha").and_then(serde_json::Value::as_str)
+                            == Some(sha_b)
+                })
+                .count();
+            if creates == 2
+                && let Some(check_id) = run.jobs.first().and_then(|job| job.github_check_run_id)
+            {
+                break check_id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("both job and aggregate check runs created for run_b");
+    let agg_b_check_id = if job_b_check_id == 9002 { 9003 } else { 9002 };
+    let job_b_check_path = format!("/repos/lorenzolfm/garimpo/check-runs/{job_b_check_id}");
+    let agg_b_check_path = format!("/repos/lorenzolfm/garimpo/check-runs/{agg_b_check_id}");
     drop(
         worker
             .renew_lease(bearer_request(
@@ -1405,32 +1466,17 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
             .await
             .unwrap(),
     );
-    let in_progress_b = wait_for_check_event(
-        &harness.mock_state,
-        "PATCH",
-        "in_progress",
-        "/repos/lorenzolfm/garimpo/check-runs/9003",
-    )
-    .await;
+    let in_progress_b =
+        wait_for_check_event(&harness.mock_state, "PATCH", "in_progress", &job_b_check_path).await;
     assert_eq!(in_progress_b.body["status"], "in_progress");
 
     drop(control.revoke_worker(crate::proto::RevokeWorkerRequest { worker_id }).await.unwrap());
 
-    let revoked_check = wait_for_check_event(
-        &harness.mock_state,
-        "PATCH",
-        "completed",
-        "/repos/lorenzolfm/garimpo/check-runs/9003",
-    )
-    .await;
+    let revoked_check =
+        wait_for_check_event(&harness.mock_state, "PATCH", "completed", &job_b_check_path).await;
     assert_eq!(revoked_check.body["conclusion"], "failure");
-    let revoked_agg = wait_for_check_event(
-        &harness.mock_state,
-        "PATCH",
-        "completed",
-        "/repos/lorenzolfm/garimpo/check-runs/9002",
-    )
-    .await;
+    let revoked_agg =
+        wait_for_check_event(&harness.mock_state, "PATCH", "completed", &agg_b_check_path).await;
     assert_eq!(revoked_agg.body["conclusion"], "failure");
 }
 

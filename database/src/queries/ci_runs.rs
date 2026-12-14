@@ -814,7 +814,13 @@ struct ActiveJobLease {
 
 #[must_use]
 enum LeaseReleaseOutcome {
-    Requeued(JobRecord),
+    Requeued(
+        #[cfg_attr(
+            not(feature = "testing"),
+            expect(dead_code, reason = "read by expire_lease under the testing feature")
+        )]
+        JobRecord,
+    ),
     WorkerLost(JobRecord),
 }
 
