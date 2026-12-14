@@ -37,6 +37,12 @@ fn database_status(error: &database::Error) -> tonic::Status {
     }
 }
 
+fn timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
+    let nanos = i32::try_from(at.nanosecond())
+        .unwrap_or_else(|_| unreachable!("nanosecond is strictly below 1_000_000_000"));
+    prost_types::Timestamp { seconds: at.unix_timestamp(), nanos }
+}
+
 #[must_use]
 pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
     let worker = crate::grpc::ci::WorkerGrpc::new(state.clone());

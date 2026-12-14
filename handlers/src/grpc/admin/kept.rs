@@ -6,22 +6,50 @@ fn blank<T>(_: &T) -> String {
     String::new()
 }
 
+macro_rules! kept_second_factor {
+    ($second_factor:expr, $kind:ty) => {{
+        type SecondFactor = $kind;
+        $second_factor.as_ref().map(|given| match given {
+            SecondFactor::TotpCode(code) => SecondFactor::TotpCode(blank(code)),
+            SecondFactor::RecoveryCode(code) => SecondFactor::RecoveryCode(blank(code)),
+            SecondFactor::None(()) => SecondFactor::None(()),
+        })
+    }};
+}
+
+macro_rules! impl_kept_empty {
+    ($($request:ty),+ $(,)?) => {
+        $(
+            impl Kept for $request {
+                fn kept(&self) -> Self {
+                    let Self {} = self;
+                    Self {}
+                }
+            }
+        )+
+    };
+}
+
+impl_kept_empty!(
+    crate::proto::admin::SignOutRequest,
+    crate::proto::admin::WhoAmIRequest,
+    crate::proto::admin::EnrolTotpRequest,
+    crate::proto::admin::ListCronsRequest,
+    crate::proto::admin::BeginAddPasskeyRequest,
+    crate::proto::admin::ListPasskeysRequest,
+    crate::proto::admin::BeginPasskeySignInRequest,
+    crate::proto::admin::BeginPasskeyStepUpRequest,
+);
+
 fn kept_proof(proof: &crate::proto::admin::StepUpProof) -> crate::proto::admin::StepUpProof {
     let crate::proto::admin::StepUpProof { by } = proof;
     let by = by.as_ref().map(|by| match by {
         crate::proto::admin::step_up_proof::By::Password(proof) => {
             let crate::proto::admin::PasswordProof { password, second_factor } = proof;
-            let second_factor = second_factor.as_ref().map(|given| match given {
-                crate::proto::admin::password_proof::SecondFactor::TotpCode(code) => {
-                    crate::proto::admin::password_proof::SecondFactor::TotpCode(blank(code))
-                },
-                crate::proto::admin::password_proof::SecondFactor::RecoveryCode(code) => {
-                    crate::proto::admin::password_proof::SecondFactor::RecoveryCode(blank(code))
-                },
-                crate::proto::admin::password_proof::SecondFactor::None(()) => {
-                    crate::proto::admin::password_proof::SecondFactor::None(())
-                },
-            });
+            let second_factor = kept_second_factor!(
+                second_factor,
+                crate::proto::admin::password_proof::SecondFactor
+            );
             crate::proto::admin::step_up_proof::By::Password(crate::proto::admin::PasswordProof {
                 password: blank(password),
                 second_factor,
@@ -37,63 +65,24 @@ fn kept_proof(proof: &crate::proto::admin::StepUpProof) -> crate::proto::admin::
 impl Kept for crate::proto::admin::SignInRequest {
     fn kept(&self) -> Self {
         let Self { email, password, second_factor } = self;
-        let second_factor = second_factor.as_ref().map(|given| match given {
-            crate::proto::admin::sign_in_request::SecondFactor::TotpCode(code) => {
-                crate::proto::admin::sign_in_request::SecondFactor::TotpCode(blank(code))
-            },
-            crate::proto::admin::sign_in_request::SecondFactor::RecoveryCode(code) => {
-                crate::proto::admin::sign_in_request::SecondFactor::RecoveryCode(blank(code))
-            },
-            crate::proto::admin::sign_in_request::SecondFactor::None(()) => {
-                crate::proto::admin::sign_in_request::SecondFactor::None(())
-            },
-        });
+        let second_factor =
+            kept_second_factor!(second_factor, crate::proto::admin::sign_in_request::SecondFactor);
         Self { email: email.clone(), password: blank(password), second_factor }
-    }
-}
-
-impl Kept for crate::proto::admin::SignOutRequest {
-    fn kept(&self) -> Self {
-        let Self {} = self;
-        Self {}
     }
 }
 
 impl Kept for crate::proto::admin::ChangePasswordRequest {
     fn kept(&self) -> Self {
         let Self { current_password, new_password, second_factor } = self;
-        let second_factor = second_factor.as_ref().map(|given| match given {
-            crate::proto::admin::change_password_request::SecondFactor::TotpCode(code) => {
-                crate::proto::admin::change_password_request::SecondFactor::TotpCode(blank(code))
-            },
-            crate::proto::admin::change_password_request::SecondFactor::RecoveryCode(code) => {
-                crate::proto::admin::change_password_request::SecondFactor::RecoveryCode(blank(
-                    code,
-                ))
-            },
-            crate::proto::admin::change_password_request::SecondFactor::None(()) => {
-                crate::proto::admin::change_password_request::SecondFactor::None(())
-            },
-        });
+        let second_factor = kept_second_factor!(
+            second_factor,
+            crate::proto::admin::change_password_request::SecondFactor
+        );
         Self {
             current_password: blank(current_password),
             new_password: blank(new_password),
             second_factor,
         }
-    }
-}
-
-impl Kept for crate::proto::admin::WhoAmIRequest {
-    fn kept(&self) -> Self {
-        let Self {} = self;
-        Self {}
-    }
-}
-
-impl Kept for crate::proto::admin::EnrolTotpRequest {
-    fn kept(&self) -> Self {
-        let Self {} = self;
-        Self {}
     }
 }
 
@@ -141,20 +130,6 @@ impl Kept for crate::proto::admin::SetCronEnabledRequest {
     }
 }
 
-impl Kept for crate::proto::admin::ListCronsRequest {
-    fn kept(&self) -> Self {
-        let Self {} = self;
-        Self {}
-    }
-}
-
-impl Kept for crate::proto::admin::BeginAddPasskeyRequest {
-    fn kept(&self) -> Self {
-        let Self {} = self;
-        Self {}
-    }
-}
-
 impl Kept for crate::proto::admin::FinishAddPasskeyRequest {
     fn kept(&self) -> Self {
         let Self { name, challenge, client_data_json, attestation_object, proof } = self;
@@ -169,13 +144,6 @@ impl Kept for crate::proto::admin::FinishAddPasskeyRequest {
     }
 }
 
-impl Kept for crate::proto::admin::ListPasskeysRequest {
-    fn kept(&self) -> Self {
-        let Self {} = self;
-        Self {}
-    }
-}
-
 impl Kept for crate::proto::admin::RemovePasskeyRequest {
     fn kept(&self) -> Self {
         let Self { credential_id, proof } = self;
@@ -184,24 +152,10 @@ impl Kept for crate::proto::admin::RemovePasskeyRequest {
     }
 }
 
-impl Kept for crate::proto::admin::BeginPasskeySignInRequest {
-    fn kept(&self) -> Self {
-        let Self {} = self;
-        Self {}
-    }
-}
-
 impl Kept for crate::proto::admin::FinishPasskeySignInRequest {
     fn kept(&self) -> Self {
         let Self { assertion } = self;
         Self { assertion: assertion.clone() }
-    }
-}
-
-impl Kept for crate::proto::admin::BeginPasskeyStepUpRequest {
-    fn kept(&self) -> Self {
-        let Self {} = self;
-        Self {}
     }
 }
 

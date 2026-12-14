@@ -12,12 +12,6 @@ const LABEL_BYTES_MAX: usize = 64;
 const DEPENDS_ON_MAX: usize = 64;
 const JOB_MAX_ATTEMPTS_LIMIT: i16 = 100;
 
-fn proto_timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
-    let nanos = i32::try_from(at.nanosecond())
-        .unwrap_or_else(|_| unreachable!("nanosecond is strictly below 1_000_000_000"));
-    prost_types::Timestamp { seconds: at.unix_timestamp(), nanos }
-}
-
 fn proto_visibility(value: database::types::ProjectVisibility) -> i32 {
     match value {
         database::types::ProjectVisibility::Public => {
@@ -133,8 +127,8 @@ fn proto_project(row: &database::queries::projects::ProjectRow) -> crate::proto:
         synced_config_toml: row.synced_config_toml.as_ref().map(|v| v.clone().into_string()),
         config_override_toml: row.config_override_toml.as_ref().map(|v| v.clone().into_string()),
         enabled: row.enabled,
-        created_at: Some(proto_timestamp(row.created_at)),
-        updated_at: Some(proto_timestamp(row.updated_at)),
+        created_at: Some(crate::grpc::timestamp(row.created_at)),
+        updated_at: Some(crate::grpc::timestamp(row.updated_at)),
         managed_in_git: row.managed_in_git.is_some(),
     }
 }
@@ -153,8 +147,8 @@ fn proto_target(
         memory_mib: *row.memory_mib,
         default_duration_seconds: *row.default_duration_seconds,
         enabled: row.enabled,
-        created_at: Some(proto_timestamp(row.created_at)),
-        updated_at: Some(proto_timestamp(row.updated_at)),
+        created_at: Some(crate::grpc::timestamp(row.created_at)),
+        updated_at: Some(crate::grpc::timestamp(row.updated_at)),
     }
 }
 
@@ -177,10 +171,10 @@ fn proto_run(
         state: proto_run_state(row.state),
         cancel_reason: row.cancel_reason.map(proto_cancel_reason),
         version: *row.version,
-        created_at: Some(proto_timestamp(row.created_at)),
-        started_at: row.started_at.map(proto_timestamp),
-        finished_at: row.finished_at.map(proto_timestamp),
-        updated_at: Some(proto_timestamp(row.updated_at)),
+        created_at: Some(crate::grpc::timestamp(row.created_at)),
+        started_at: row.started_at.map(crate::grpc::timestamp),
+        finished_at: row.finished_at.map(crate::grpc::timestamp),
+        updated_at: Some(crate::grpc::timestamp(row.updated_at)),
     }
 }
 
@@ -201,11 +195,11 @@ fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::DomainJob {
         lease_id: *row.lease_id,
         summary_json: row.summary_json.to_string(),
         exit_code: row.exit_code,
-        created_at: Some(proto_timestamp(row.created_at)),
-        started_at: row.started_at.map(proto_timestamp),
-        stopping_at: row.stopping_at.map(proto_timestamp),
-        finished_at: row.finished_at.map(proto_timestamp),
-        updated_at: Some(proto_timestamp(row.updated_at)),
+        created_at: Some(crate::grpc::timestamp(row.created_at)),
+        started_at: row.started_at.map(crate::grpc::timestamp),
+        stopping_at: row.stopping_at.map(crate::grpc::timestamp),
+        finished_at: row.finished_at.map(crate::grpc::timestamp),
+        updated_at: Some(crate::grpc::timestamp(row.updated_at)),
     }
 }
 
@@ -221,8 +215,8 @@ fn proto_artifact(
         size_bytes: *row.size_bytes,
         sha256: row.sha256.as_bytes().to_vec(),
         metadata_json: row.metadata_json.to_string(),
-        acknowledged_at: row.acknowledged_at.map(proto_timestamp),
-        created_at: Some(proto_timestamp(row.created_at)),
+        acknowledged_at: row.acknowledged_at.map(crate::grpc::timestamp),
+        created_at: Some(crate::grpc::timestamp(row.created_at)),
     }
 }
 
