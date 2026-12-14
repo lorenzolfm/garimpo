@@ -84,7 +84,7 @@ export const GET: RequestHandler = ({ params, request }) => {
       }
     });
     call.on("error", (caught: unknown) => {
-      problem(`logs of job ${key}`, caught);
+      problem(`Could not stream logs for job ${key}`, caught);
       settle();
     });
     call.on("end", settle);
@@ -119,7 +119,7 @@ export const GET: RequestHandler = ({ params, request }) => {
         endIfDone();
       };
       watch.on("error", (caught: unknown) => {
-        problem("watching the run", caught);
+        problem("Live run updates interrupted", caught);
         watchEnded();
       });
       watch.on("end", watchEnded);

@@ -139,7 +139,7 @@ describe("machines page", () => {
     });
     assert.match(body, /homelab-2/);
     assert.match(body, /online/);
-    assert.match(body, /linux\/x86_64/);
+    assert.match(body, /Linux \/ x86-64/);
     assert.match(body, /16c/);
     assert.match(body, /32\.0 GiB/);
     assert.match(body, /nix, podman/);

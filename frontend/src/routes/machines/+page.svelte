@@ -1,5 +1,7 @@
 <script lang="ts">
   import { invalidate } from "$app/navigation";
+  import { AlertBanner } from "$lib/components/ui";
+  import { workerArchLabel, workerOsLabel } from "$lib/labels";
   import { formatMib, workerStatusTone } from "$lib/machines";
   import { formatTime } from "$lib/runs";
   import type { PageData } from "./$types";
@@ -27,9 +29,7 @@
   </div>
 
   {#if data.problem}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      Could not list machines: {data.problem}
-    </p>
+    <AlertBanner title="Could not load machines" message={data.problem} />
   {:else if data.workers.length === 0}
     <p class="text-sm text-zinc-400">
       No machines enrolled yet. Create a pairing token with
@@ -76,7 +76,7 @@
                 </div>
               </td>
               <td class="px-4 py-2.5 font-mono text-xs text-zinc-300">
-                {worker.os}/{worker.arch}
+                {workerOsLabel(worker.os)} / {workerArchLabel(worker.arch)}
               </td>
               <td class="px-4 py-2.5 font-mono text-xs text-zinc-400">
                 {worker.cpuCores}c · {formatMib(worker.memoryMib)} · {formatMib(worker.diskFreeMib)}

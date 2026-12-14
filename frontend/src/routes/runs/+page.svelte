@@ -1,5 +1,7 @@
 <script lang="ts">
   import { invalidate } from "$app/navigation";
+  import { AlertBanner } from "$lib/components/ui";
+  import { runStateLabel, runTriggerLabel } from "$lib/labels";
   import { formatDuration, formatTime, isTerminalRun, shortSha, stateTone } from "$lib/runs";
   import type { PageData } from "./$types";
 
@@ -36,9 +38,7 @@
   </div>
 
   {#if data.problem}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      Could not list runs: {data.problem}
-    </p>
+    <AlertBanner title="Could not load runs" message={data.problem} />
   {:else if data.runs.length === 0}
     <p class="text-sm text-zinc-400">No runs yet.</p>
   {:else}
@@ -67,7 +67,7 @@
                 <span
                   class={`rounded border px-2 py-0.5 font-mono text-xs ${stateTone(run.state)}`}
                 >
-                  {run.state}
+                  {runStateLabel(run.state)}
                 </span>
               </td>
               <td class="px-4 py-2.5 font-mono text-xs"
@@ -77,7 +77,9 @@
                 {run.refName.replace(/^refs\/heads\//, "")}
               </td>
               <td class="px-4 py-2.5 font-mono text-xs text-zinc-400">{shortSha(run.headSha)}</td>
-              <td class="px-4 py-2.5 text-xs text-zinc-400">{run.trigger} · {run.actor}</td>
+              <td class="px-4 py-2.5 text-xs text-zinc-400">
+                {runTriggerLabel(run.trigger)} · {run.actor}
+              </td>
               <td class="px-4 py-2.5 text-xs text-zinc-400">{formatTime(run.createdAt)}</td>
               <td class="px-4 py-2.5 font-mono text-xs text-zinc-400">
                 {formatDuration(run.startedAt, run.finishedAt, now)}

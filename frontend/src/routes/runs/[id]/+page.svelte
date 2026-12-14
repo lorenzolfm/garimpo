@@ -1,5 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { AlertBanner } from "$lib/components/ui";
+  import { jobStateLabel, runCancelReasonLabel, runStateLabel, runTriggerLabel } from "$lib/labels";
   import {
     formatDuration,
     formatTime,
@@ -141,7 +143,7 @@
       <h1 class="flex items-center gap-3 text-2xl font-semibold tracking-tight">
         Run #{run.id}
         <span class={`rounded border px-2 py-0.5 font-mono text-sm ${stateTone(run.state)}`}>
-          {run.state}
+          {runStateLabel(run.state)}
         </span>
       </h1>
       <p class="font-mono text-xs text-zinc-400">
@@ -157,7 +159,7 @@
         {:else}
           {shortSha(run.headSha)}
         {/if}
-        · {run.trigger} by {run.actor}
+        · {runTriggerLabel(run.trigger)} by {run.actor}
       </p>
       <p class="text-xs text-zinc-500">
         created {formatTime(run.createdAt)} · took {formatDuration(
@@ -165,7 +167,7 @@
           run.finishedAt,
           now,
         )}
-        {#if run.cancelReason}· cancel reason: {run.cancelReason}{/if}
+        {#if run.cancelReason}· cancel reason: {runCancelReasonLabel(run.cancelReason)}{/if}
       </p>
     </div>
 
@@ -196,14 +198,10 @@
   </div>
 
   {#if form?.problem}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      {form.problem}
-    </p>
+    <AlertBanner message={form.problem} />
   {/if}
   {#each problems as message, index (index)}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      {message}
-    </p>
+    <AlertBanner {message} />
   {/each}
 
   {#each jobs as job (job.id)}
@@ -215,7 +213,7 @@
         <div class="flex items-center gap-3">
           <span class="font-mono text-sm font-semibold">{job.name}</span>
           <span class={`rounded border px-2 py-0.5 font-mono text-xs ${stateTone(job.state)}`}>
-            {job.state}
+            {jobStateLabel(job.state)}
           </span>
           {#if job.exitCode !== null}
             <span class="font-mono text-xs text-zinc-400">exit {job.exitCode}</span>
