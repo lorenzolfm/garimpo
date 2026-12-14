@@ -2296,7 +2296,7 @@ mod tests {
 
         let ran = temp.path().join("ran.flag");
         let fake_nix = temp.path().join("fake-nix");
-        let script = format!("#!/bin/sh\nset -eu\ntouch '{}'\n", ran.display());
+        let script = format!("#!/bin/sh\nset -eu\n: > '{}'\n", ran.display());
         std::fs::write(&fake_nix, script).unwrap();
         std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -2319,7 +2319,7 @@ mod tests {
             crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
         let runtime_env = crate::secrets::WorkerRuntimeEnv {
             nix_remote: Some("ssh-ng://remote-builder".to_owned()),
-            ..crate::secrets::WorkerRuntimeEnv::default()
+            ..crate::secrets::WorkerRuntimeEnv::from_host_minimal()
         };
         let mut exec_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env);
         exec_cfg.nix_binary = fake_nix.display().to_string();
