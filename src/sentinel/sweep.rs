@@ -43,6 +43,9 @@ pub struct Outcome {
     pub findings: usize,
     pub probe_failures: usize,
     pub action_failures: usize,
+    pub model_calls: usize,
+    pub model_failures: usize,
+    pub model_cap_skips: usize,
     pub tally: sentinel::triage::Tally,
 }
 
@@ -57,6 +60,8 @@ pub struct Clients<'c> {
     pub grafana: &'c crate::sentinel::grafana::Grafana,
     pub github: &'c crate::sentinel::github::GitHub,
     pub login: Option<&'c str>,
+    pub mcp: Option<&'c crate::sentinel::mcp::Mcp>,
+    pub model: Option<&'c crate::sentinel::model::Model>,
 }
 
 struct Observed {
@@ -128,10 +133,12 @@ async fn observe_logs(
 pub async fn sweep(
     config: &sentinel::config::Config,
     clients: &Clients<'_>,
+    budget: &mut sentinel::explain::CallBudget,
     now: time::OffsetDateTime,
     options: Options,
     out: &mut impl std::io::Write,
 ) -> Result<Outcome, Error> {
+    budget.clamp_limit(config.policy().max_model_calls_per_day());
     let observed = observe(config, clients.grafana, now).await;
     writeln!(
         out,
@@ -167,50 +174,96 @@ pub async fn sweep(
         plan.opened_last_day(),
         config.policy().max_opened_per_day()
     )?;
+    if clients.model.is_some() {
+        writeln!(out, "triage model: {} of {} daily calls used", budget.used(now), budget.limit())?;
+    }
+
+    let has_planned_writes = plan.items().iter().any(|item| item.decision.writes());
+    let mcp_context = if clients.model.is_some() && has_planned_writes && budget.can_call(now) {
+        if let Some(mcp) = clients.mcp {
+            let (gathered, warnings) = mcp.gather_context().await;
+            for warning in warnings {
+                writeln!(out, "  ! mcp: {warning}")?;
+            }
+            gathered
+        } else {
+            sentinel::explain::McpContext::default()
+        }
+    } else {
+        sentinel::explain::McpContext::default()
+    };
+
+    let allowed_hosts = sentinel::explain::AllowedHosts::from_policy(config.policy());
+    let show_bodies = !options.act || options.bodies;
     let mut action_failures = 0_usize;
+    let mut model_calls = 0_usize;
+    let mut model_failures = 0_usize;
+    let mut model_cap_skips = 0_usize;
+
     for item in plan.items() {
-        describe(config, item, now, options, out)?;
-        if options.act {
-            let action = match &item.decision {
-                sentinel::triage::Decision::Open { route } => {
-                    Some(WriteAction::Open { route: *route })
-                },
-                sentinel::triage::Decision::Comment { entry, .. } => {
-                    Some(WriteAction::Comment { entry })
-                },
-                sentinel::triage::Decision::Reopen { entry, .. } => {
-                    Some(WriteAction::Reopen { entry })
-                },
-                sentinel::triage::Decision::Keep { .. } | sentinel::triage::Decision::Held(_) => {
-                    None
-                },
-            };
-            if let Some(action) = action {
-                match carry_out(config, clients.github, item.finding, action, now).await {
-                    Ok(url) => writeln!(out, "    -> {url}")?,
+        let Some(planned_write) = planned_write_for(&item.decision) else {
+            describe_non_write(item, out)?;
+            continue;
+        };
+
+        let mut note: Option<String> = None;
+        let explanation = if let Some(model) = clients.model {
+            if budget.try_reserve(now) {
+                model_calls += 1;
+                let packet = sentinel::explain::EvidencePacket::build(
+                    item.finding,
+                    planned_write.kind(),
+                    config.policy().grafana_url(),
+                    config.policy().garimpo_url(),
+                    now,
+                    &mcp_context,
+                );
+                match model.explain(&packet, &allowed_hosts).await {
+                    Ok(explanation) => Some(explanation),
                     Err(error) => {
-                        action_failures += 1;
-                        writeln!(out, "    ! {error}")?;
+                        model_failures += 1;
+                        note = Some(format!("AI triage unavailable ({error}); using plain body"));
+                        None
                     },
                 }
+            } else {
+                model_cap_skips += 1;
+                note = Some("model daily cap reached; using plain body".to_owned());
+                None
+            }
+        } else {
+            None
+        };
+
+        let rendered = render_write(config, item.finding, planned_write, now, explanation.as_ref());
+        describe_write(item.finding, &rendered, note.as_deref(), show_bodies, out)?;
+
+        if options.act {
+            match carry_out(clients.github, &rendered).await {
+                Ok(url) => writeln!(out, "    -> {url}")?,
+                Err(error) => {
+                    action_failures += 1;
+                    writeln!(out, "    ! {error}")?;
+                },
             }
         }
     }
+
     let tally = plan.tally();
+    let failed_suffix =
+        if action_failures > 0 { format!(", {action_failures} failed") } else { String::new() };
     writeln!(
         out,
-        "done: {} to open, {} to comment, {} to reopen, {} kept, {} held{}",
-        tally.opened,
-        tally.commented,
-        tally.reopened,
-        tally.kept,
-        tally.held,
-        if action_failures > 0 { format!(", {action_failures} failed") } else { String::new() }
+        "done: {} to open, {} to comment, {} to reopen, {} kept, {} held{failed_suffix}",
+        tally.opened, tally.commented, tally.reopened, tally.kept, tally.held,
     )?;
     Ok(Outcome {
         findings: observed.findings.len(),
         probe_failures: observed.failures.len(),
         action_failures,
+        model_calls,
+        model_failures,
+        model_cap_skips,
         tally,
     })
 }
@@ -223,17 +276,79 @@ fn context(
     sentinel::render::Context { grafana_url: config.policy().grafana_url(), evidence, now }
 }
 
-enum WriteAction<'p> {
+#[derive(Clone, Copy)]
+enum PlannedWrite<'p> {
     Open { route: sentinel::config::ResolvedRoute<'p> },
     Comment { entry: &'p sentinel::ledger::LedgerEntry },
     Reopen { entry: &'p sentinel::ledger::LedgerEntry },
 }
 
-fn describe(
+impl PlannedWrite<'_> {
+    const fn kind(self) -> sentinel::explain::PlannedAction {
+        match self {
+            Self::Open { .. } => sentinel::explain::PlannedAction::Open,
+            Self::Comment { .. } => sentinel::explain::PlannedAction::Comment,
+            Self::Reopen { .. } => sentinel::explain::PlannedAction::Reopen,
+        }
+    }
+}
+
+fn planned_write_for<'p>(decision: &sentinel::triage::Decision<'p>) -> Option<PlannedWrite<'p>> {
+    match decision {
+        sentinel::triage::Decision::Open { route } => Some(PlannedWrite::Open { route: *route }),
+        sentinel::triage::Decision::Comment { entry, .. } => Some(PlannedWrite::Comment { entry }),
+        sentinel::triage::Decision::Reopen { entry, .. } => Some(PlannedWrite::Reopen { entry }),
+        sentinel::triage::Decision::Keep { .. } | sentinel::triage::Decision::Held(_) => None,
+    }
+}
+
+enum RenderedWrite<'p> {
+    Open { repo: &'p sentinel::config::Repo, draft: sentinel::render::IssueDraft },
+    Comment { entry: &'p sentinel::ledger::LedgerEntry, body: String },
+    Reopen { entry: &'p sentinel::ledger::LedgerEntry, body: String },
+}
+
+fn render_write<'p>(
     config: &sentinel::config::Config,
-    item: &sentinel::triage::PlanItem<'_>,
+    finding: &sentinel::finding::Finding,
+    action: PlannedWrite<'p>,
     now: time::OffsetDateTime,
-    options: Options,
+    explanation: Option<&sentinel::explain::Explanation>,
+) -> RenderedWrite<'p> {
+    match action {
+        PlannedWrite::Open { route } => {
+            let evidence = config.evidence_for_repo(route.repo);
+            let draft = sentinel::render::issue_with_explanation(
+                finding,
+                route,
+                context(config, evidence, now),
+                explanation,
+            );
+            RenderedWrite::Open { repo: route.repo, draft }
+        },
+        PlannedWrite::Comment { entry } => {
+            let evidence = config.evidence_for_repo(entry.repo());
+            let body = sentinel::render::recurrence_comment_with_explanation(
+                finding,
+                context(config, evidence, now),
+                explanation,
+            );
+            RenderedWrite::Comment { entry, body }
+        },
+        PlannedWrite::Reopen { entry } => {
+            let evidence = config.evidence_for_repo(entry.repo());
+            let body = sentinel::render::regression_comment_with_explanation(
+                finding,
+                context(config, evidence, now),
+                explanation,
+            );
+            RenderedWrite::Reopen { entry, body }
+        },
+    }
+}
+
+fn describe_non_write(
+    item: &sentinel::triage::PlanItem<'_>,
     out: &mut impl std::io::Write,
 ) -> std::io::Result<()> {
     let finding = item.finding;
@@ -241,59 +356,81 @@ fn describe(
     let fingerprint = finding.fingerprint();
     let severity = finding.severity();
     match &item.decision {
-        sentinel::triage::Decision::Open { route } => {
-            writeln!(out, "  open     {} [{severity}] {title} ({fingerprint})", route.repo)?;
-            if options.bodies {
-                let evidence = config.evidence_for_repo(route.repo);
-                let draft =
-                    sentinel::render::issue(finding, *route, context(config, evidence, now));
+        sentinel::triage::Decision::Keep { entry } => {
+            writeln!(out, "  keep     {}#{} {title}", entry.repo(), entry.number())
+        },
+        sentinel::triage::Decision::Held(hold) => {
+            writeln!(out, "  hold     [{severity}] {title} ({fingerprint}): {hold}")
+        },
+        sentinel::triage::Decision::Open { .. }
+        | sentinel::triage::Decision::Comment { .. }
+        | sentinel::triage::Decision::Reopen { .. } => {
+            unreachable!("planned writes are handled before describe_non_write")
+        },
+    }
+}
+
+fn describe_write(
+    finding: &sentinel::finding::Finding,
+    rendered: &RenderedWrite<'_>,
+    note: Option<&str>,
+    show_bodies: bool,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    let title = sentinel::render::title(finding);
+    let fingerprint = finding.fingerprint();
+    let severity = finding.severity();
+    match rendered {
+        RenderedWrite::Open { repo, draft } => {
+            writeln!(out, "  open     {repo} [{severity}] {title} ({fingerprint})")?;
+            if let Some(note) = note {
+                writeln!(out, "    note: {note}")?;
+            }
+            if show_bodies {
                 writeln!(out, "    labels: {}", draft.labels.join(", "))?;
                 for line in draft.body.lines() {
                     writeln!(out, "    | {line}")?;
                 }
             }
         },
-        sentinel::triage::Decision::Comment { entry, .. } => {
+        RenderedWrite::Comment { entry, body } => {
             writeln!(out, "  comment  {}#{} [{severity}] {title}", entry.repo(), entry.number())?;
+            if let Some(note) = note {
+                writeln!(out, "    note: {note}")?;
+            }
+            if show_bodies {
+                for line in body.lines() {
+                    writeln!(out, "    | {line}")?;
+                }
+            }
         },
-        sentinel::triage::Decision::Reopen { entry, .. } => {
+        RenderedWrite::Reopen { entry, body } => {
             writeln!(out, "  reopen   {}#{} [{severity}] {title}", entry.repo(), entry.number())?;
-        },
-        sentinel::triage::Decision::Keep { entry } => {
-            writeln!(out, "  keep     {}#{} {title}", entry.repo(), entry.number())?;
-        },
-        sentinel::triage::Decision::Held(hold) => {
-            writeln!(out, "  hold     [{severity}] {title} ({fingerprint}): {hold}")?;
+            if let Some(note) = note {
+                writeln!(out, "    note: {note}")?;
+            }
+            if show_bodies {
+                for line in body.lines() {
+                    writeln!(out, "    | {line}")?;
+                }
+            }
         },
     }
     Ok(())
 }
 
 async fn carry_out(
-    config: &sentinel::config::Config,
     github: &crate::sentinel::github::GitHub,
-    finding: &sentinel::finding::Finding,
-    action: WriteAction<'_>,
-    now: time::OffsetDateTime,
+    rendered: &RenderedWrite<'_>,
 ) -> Result<String, crate::sentinel::github::Error> {
-    match action {
-        WriteAction::Open { route } => {
-            let evidence = config.evidence_for_repo(route.repo);
-            let draft = sentinel::render::issue(finding, route, context(config, evidence, now));
-            Ok(github.open(route.repo, &draft).await?.url)
+    match rendered {
+        RenderedWrite::Open { repo, draft } => Ok(github.open(repo, draft).await?.url),
+        RenderedWrite::Comment { entry, body } => {
+            Ok(github.comment(entry.repo(), entry.number(), body).await?.url)
         },
-        WriteAction::Comment { entry } => {
-            let evidence = config.evidence_for_repo(entry.repo());
-            let text =
-                sentinel::render::recurrence_comment(finding, context(config, evidence, now));
-            Ok(github.comment(entry.repo(), entry.number(), &text).await?.url)
-        },
-        WriteAction::Reopen { entry } => {
+        RenderedWrite::Reopen { entry, body } => {
             github.reopen(entry.repo(), entry.number()).await?;
-            let evidence = config.evidence_for_repo(entry.repo());
-            let text =
-                sentinel::render::regression_comment(finding, context(config, evidence, now));
-            Ok(github.comment(entry.repo(), entry.number(), &text).await?.url)
+            Ok(github.comment(entry.repo(), entry.number(), body).await?.url)
         },
     }
 }

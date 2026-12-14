@@ -170,12 +170,23 @@ watch `garimpo` itself and route findings to `lorenzolfm/garimpo`; other homelab
 
 **v2:**
 
-- **AI-assisted triage (`lorenzolfm/garimpo#109`).** After Sentinel's deterministic planner decides
-  `Open`, `Comment` or `Reopen`, a read-only model call reads the finding's evidence (masked log
-  templates, metric values, alert annotations, Grafana links, and recent runs/jobs via `garimpo`'s
-  read-only MCP server) and writes an interpretation section (what is happening, suspected
-  component, next diagnostic step). Deterministic code still performs every GitHub write with the
-  fingerprint marker and `sentinel` labels; AI never modifies code or opens pull requests.
+- **AI-assisted triage (`lorenzolfm/garimpo#109`, implemented):** after Sentinel's deterministic
+  planner decides `Open`, `Comment` or `Reopen`, an optional read-only model call reads the
+  finding's evidence (masked log templates only — never raw log lines — metric values, alert
+  annotations, Grafana links, and recent runs, jobs, workers and crashes via `garimpo`'s read-only
+  MCP server) and writes the `#### AI triage` section (what we think is happening, suspected
+  component, next diagnostic step). Hard rules:
+  - the model receives no tool definitions and cannot add or alter GitHub actions, repos, labels or
+    markers;
+  - tokens are read-only for Grafana (`Viewer`) and `garimpo` MCP (`read` scope), and issues-only
+    for GitHub (no `contents` or `pull_requests` scope);
+  - all evidence and MCP payloads are framed as untrusted data;
+  - output is length-capped, stripped of `@mentions`, raw HTML/comments, and links outside Grafana,
+    GitHub (`github.com`) and `garimpo`;
+  - model calls are capped by `max_model_calls_per_day` (persisted over a 24 h sliding window via
+    `SENTINEL_MODEL_STATE_FILE`); if the cap is reached or the model fails, Sentinel falls back to
+    its plain body;
+  - dry run is the default (prints the plan and rendered bodies); `--act` is required to write.
 - **Postgres ledger and in-process cron.** Findings, sightings (`last_seen`, consecutive absent
   sweeps) and actions in Postgres; the sweep becomes a `garimpo::cron::Cron` and each GitHub write
   an outbox `Outside` message, so a crash mid-sweep never half-files an issue. With `last_seen`
@@ -198,10 +209,12 @@ one pass, as `project_config` does.
 [sentinel]
 default_repo = "lorenzolfm/homelab"      # owner/name
 grafana_url = "https://grafana.example"  # links in issues point here
+garimpo_url = "https://garimpo.example"  # optional; allowed host for AI triage links
 min_severity = "warning"
 max_opened_per_sweep = 3
 max_opened_per_day = 10
 max_comments_per_sweep = 5
+max_model_calls_per_day = 20
 recurrence_after_hours = 24
 
 [[route]]

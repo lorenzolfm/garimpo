@@ -563,26 +563,110 @@ pub(crate) async fn sentinel_sweep(
         garimpo::sentinel::grafana::Grafana::new(grafana),
         garimpo::sentinel::github::GitHub::new(github),
     );
-    let clients = garimpo::sentinel::sweep::Clients {
-        grafana: &grafana,
-        github: &github,
-        login: settings.github_login.as_deref(),
+    let mcp = match settings.mcp {
+        Some(mcp_settings) => {
+            let client = garimpo::sentinel::http::Client::new(
+                mcp_settings.url,
+                ca_cert,
+                garimpo::sentinel::http::Token::read(&mcp_settings.token_file)
+                    .map_err(|error| format!("GARIMPO_MCP_TOKEN_FILE: {error}"))?,
+                garimpo::sentinel::mcp::ACCEPT,
+            )
+            .map_err(|error| error.to_string())?;
+            Some(garimpo::sentinel::mcp::Mcp::new(client))
+        },
+        None => None,
+    };
+    let state_file = settings.model.as_ref().and_then(|model| model.state_file.clone());
+    let model = match settings.model {
+        Some(model_settings) => {
+            let token = garimpo::sentinel::http::Token::read(&model_settings.api_key_file)
+                .map_err(|error| format!("MODEL_API_KEY_FILE: {error}"))?;
+            let built = garimpo::sentinel::model::Model::build(
+                model_settings.api_url,
+                ca_cert,
+                token,
+                model_settings.provider,
+                model_settings.model,
+            )
+            .map_err(|error| error.to_string())?;
+            Some(built)
+        },
+        None => None,
     };
     #[expect(
         clippy::disallowed_methods,
         reason = "a sweep runs outside the database, so the wall clock is its one time"
     )]
     let now = time::OffsetDateTime::now_utc();
+    let mut budget =
+        load_model_budget(state_file.as_deref(), config.policy().max_model_calls_per_day(), now)?;
+    let clients = garimpo::sentinel::sweep::Clients {
+        grafana: &grafana,
+        github: &github,
+        login: settings.github_login.as_deref(),
+        mcp: mcp.as_ref(),
+        model: model.as_ref(),
+    };
     let mut out = std::io::stdout();
-    let outcome = garimpo::sentinel::sweep::sweep(&config, &clients, now, options, &mut out)
-        .await
-        .map_err(|error| format!("sentinel sweep: {error}"))?;
+    let outcome =
+        garimpo::sentinel::sweep::sweep(&config, &clients, &mut budget, now, options, &mut out)
+            .await
+            .map_err(|error| format!("sentinel sweep: {error}"))?;
+    if let Some(path) = state_file.as_deref()
+        && outcome.model_calls > 0
+    {
+        save_model_budget(path, &budget, now)?;
+    }
     std::io::Write::flush(&mut out)
         .map_err(|error| format!("sentinel sweep: flushing output: {error}"))?;
     if outcome.clean() {
         return Ok(std::process::ExitCode::SUCCESS);
     }
     Ok(std::process::ExitCode::FAILURE)
+}
+
+fn load_model_budget(
+    path: Option<&std::path::Path>,
+    limit: u32,
+    now: time::OffsetDateTime,
+) -> Result<sentinel::explain::CallBudget, String> {
+    let Some(path) = path else {
+        return Ok(sentinel::explain::CallBudget::new(limit));
+    };
+    let text = match read_bounded(path, sentinel::explain::STATE_FILE_BYTES_MAX) {
+        Ok(text) => text,
+        Err(error) => {
+            if std::fs::metadata(path)
+                .is_err_and(|meta| meta.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(sentinel::explain::CallBudget::new(limit));
+            }
+            return Err(format!("SENTINEL_MODEL_STATE_FILE={}: {error}", path.display()));
+        },
+    };
+    sentinel::explain::CallBudget::from_json(limit, &text, now)
+        .map_err(|error| format!("SENTINEL_MODEL_STATE_FILE={}: {error}", path.display()))
+}
+
+fn save_model_budget(
+    path: &std::path::Path,
+    budget: &sentinel::explain::CallBudget,
+    now: time::OffsetDateTime,
+) -> Result<(), String> {
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = path.file_name().and_then(std::ffi::OsStr::to_str).ok_or_else(|| {
+        format!("SENTINEL_MODEL_STATE_FILE={}: invalid file name", path.display())
+    })?;
+    let temp = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let json = budget.to_json(now);
+    std::fs::write(&temp, json.as_bytes())
+        .map_err(|error| format!("SENTINEL_MODEL_STATE_FILE={}: {error}", path.display()))?;
+    if let Err(error) = std::fs::rename(&temp, path) {
+        drop(std::fs::remove_file(&temp));
+        return Err(format!("SENTINEL_MODEL_STATE_FILE={}: {error}", path.display()));
+    }
+    Ok(())
 }
 
 fn read_bounded(path: &std::path::Path, max: usize) -> Result<String, String> {
@@ -1890,6 +1974,30 @@ mod tests {
         std::fs::write(&utf8, "aaaé").unwrap();
         assert_eq!(crate::commands::read_bounded(&utf8, 3).unwrap_err(), "over 3 bytes");
         assert!(crate::commands::read_bounded(&directory.join("missing.toml"), 10).is_err());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn model_budget_state_file_starts_empty_persists_atomically_and_fails_closed_on_corruption() {
+        let directory =
+            std::env::temp_dir().join(format!("garimpo-model-state-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let state = directory.join("calls.json");
+        let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_797_122_400);
+
+        let mut loaded = crate::commands::load_model_budget(Some(&state), 2, now).unwrap();
+        assert_eq!(loaded.used(now), 0);
+        assert!(loaded.try_reserve(now));
+        crate::commands::save_model_budget(&state, &loaded, now).unwrap();
+
+        let reloaded = crate::commands::load_model_budget(Some(&state), 2, now).unwrap();
+        assert_eq!(reloaded.used(now), 1);
+        assert_eq!(reloaded.remaining(now), 1);
+
+        std::fs::write(&state, "corrupt json").unwrap();
+        let error = crate::commands::load_model_budget(Some(&state), 2, now).unwrap_err();
+        assert!(error.starts_with("SENTINEL_MODEL_STATE_FILE="), "{error}");
+
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

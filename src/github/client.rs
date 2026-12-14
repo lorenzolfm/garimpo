@@ -232,7 +232,7 @@ impl std::error::Error for TransportError {}
 pub struct TransportRequest<'a> {
     pub method: http::Method,
     pub path_and_query: &'a str,
-    pub authorization: http::HeaderValue,
+    pub auth_header: (http::HeaderName, http::HeaderValue),
     pub accept: &'static str,
     pub user_agent: &'static str,
     pub extra_headers: &'a [(http::HeaderName, http::HeaderValue)],
@@ -297,7 +297,7 @@ impl HttpTransport {
             .method(request.method)
             .uri(&uri_path)
             .header(http::header::HOST, &self.base_url.authority)
-            .header(http::header::AUTHORIZATION, request.authorization)
+            .header(request.auth_header.0, request.auth_header.1)
             .header(http::header::ACCEPT, request.accept)
             .header(http::header::USER_AGENT, request.user_agent)
             .header(http::header::CONNECTION, "close");
@@ -707,7 +707,7 @@ impl Client {
             .send(TransportRequest {
                 method,
                 path_and_query: path,
-                authorization,
+                auth_header: (http::header::AUTHORIZATION, authorization),
                 accept: GITHUB_ACCEPT,
                 user_agent: USER_AGENT,
                 extra_headers: &extra_headers,

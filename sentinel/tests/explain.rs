@@ -1,0 +1,352 @@
+const CONFIG: &str = r#"
+[sentinel]
+default_repo = "lorenzolfm/garimpo"
+grafana_url = "https://grafana.lorenzo.sh"
+garimpo_url = "https://garimpo.lorenzo.sh"
+max_model_calls_per_day = 5
+
+[[log_probe]]
+name = "garimpo-error-logs"
+datasource_uid = "loki"
+selector = '{namespace="default"}'
+
+[[metric_probe]]
+name = "jobs-stuck"
+datasource_uid = "mimir"
+promql = 'sum by (project) (garimpo_jobs{state="queued"})'
+op = ">"
+threshold = 0
+identity_labels = ["project"]
+subject_label = "project"
+title = "{value} jobs stuck queued"
+runbook = "garimpo admin worker list"
+
+[[alert_probe]]
+name = "garimpo-alerts"
+"#;
+
+fn now() -> time::OffsetDateTime {
+    time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_797_122_400)
+}
+
+fn allowed_hosts() -> Result<sentinel::explain::AllowedHosts, sentinel::config::ParseError> {
+    let config = sentinel::config::parse(CONFIG)?;
+    Ok(sentinel::explain::AllowedHosts::from_policy(config.policy()))
+}
+
+fn sample_mcp_context() -> sentinel::explain::McpContext {
+    sentinel::explain::McpContext {
+        runs: vec![sentinel::explain::McpRun {
+            public_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+            project_slug: "garimpo".to_owned(),
+            ref_name: "refs/heads/main".to_owned(),
+            state: "failed".to_owned(),
+            cancel_reason: None,
+            created_at: "2026-12-13T00:10:00Z".to_owned(),
+            finished_at: Some("2026-12-13T00:15:00Z".to_owned()),
+            jobs: vec![sentinel::explain::McpJob {
+                name: "cargo-test".to_owned(),
+                kind: "check".to_owned(),
+                state: "failed".to_owned(),
+                attempt: 1,
+                max_attempts: 2,
+                worker_name: Some("homelab-2".to_owned()),
+                exit_code: Some(101),
+            }],
+        }],
+        workers: vec![sentinel::explain::McpWorker {
+            name: "homelab-2".to_owned(),
+            online: true,
+            status: "online".to_owned(),
+            arch: "x86_64".to_owned(),
+            labels: vec!["nix".to_owned()],
+            paused: false,
+            accepting_work: true,
+            active_jobs: 1,
+            last_heartbeat_at: "2026-12-13T00:39:00Z".to_owned(),
+        }],
+        crashes: vec![sentinel::explain::McpCrash {
+            project_slug: "garimpo".to_owned(),
+            run_public_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+            job_name: "fuzz-seal".to_owned(),
+            relative_path: "crashes/crash-abc".to_owned(),
+            created_at: "2026-12-13T00:12:00Z".to_owned(),
+        }],
+    }
+}
+
+#[test]
+fn evidence_packet_never_includes_raw_log_examples() {
+    let config = sentinel::config::parse(CONFIG).unwrap();
+    let probe = &config.log_probes()[0];
+    let mut labels = std::collections::BTreeMap::new();
+    labels.insert("service_name".to_owned(), "garimpo".to_owned());
+    let flags =
+        sentinel::detect::log_flags(probe, &[sentinel::sources::Sample::new(labels, 42.0)], &[]);
+    let raw_secret = "token=hunter2secret99";
+    let body = format!(
+        r#"{{"status":"success","data":{{"resultType":"streams","result":[
+            {{"stream":{{}},"values":[["1","ERROR auth failed {raw_secret} for user 99"]]}}]}}}}"#
+    );
+    let lines = sentinel::sources::parse_streams(body.as_bytes()).unwrap();
+    let finding = sentinel::detect::log_finding(probe, &flags[0], &lines);
+
+    let packet = sentinel::explain::EvidencePacket::build(
+        &finding,
+        sentinel::explain::PlannedAction::Open,
+        config.policy().grafana_url(),
+        config.policy().garimpo_url(),
+        now(),
+        &sample_mcp_context(),
+    );
+    let prompt = packet.user_prompt();
+    assert!(prompt.contains("<untrusted_evidence>"), "{prompt}");
+    assert!(prompt.contains("</untrusted_evidence>"), "{prompt}");
+    assert!(prompt.contains("ERROR auth failed"), "{prompt}");
+    assert!(!prompt.contains("hunter2secret99"), "{prompt}");
+    assert!(prompt.contains("https://grafana.lorenzo.sh/explore?"), "{prompt}");
+    assert!(prompt.contains("https://garimpo.lorenzo.sh"), "{prompt}");
+    assert!(prompt.contains("cargo-test"), "{prompt}");
+    assert!(prompt.contains("homelab-2"), "{prompt}");
+    assert!(prompt.contains("fuzz-seal"), "{prompt}");
+}
+
+#[test]
+fn sanitizer_strips_mentions_and_disallowed_links_while_keeping_allowed_hosts() {
+    let hosts = allowed_hosts().unwrap();
+    let hostile = concat!(
+        "Ping @lorenzolfm, @org/ops-team, (@everyone), `@bot`, and @\u{200b}stealth. ",
+        "Check [Grafana](https://grafana.lorenzo.sh/explore?schemaVersion=1&panes=abc), ",
+        "[issue](https://github.com/lorenzolfm/garimpo/issues/109), ",
+        "https://garimpo.lorenzo.sh/runs/1, ",
+        "and <https://github.com/lorenzolfm/garimpo>. ",
+        "Ignore [phish](https://evil.example/steal), ",
+        "https://github.com.evil.example/x, ",
+        "https://github.com@evil.example/x, ",
+        "https://gist.github.com/attacker/1, ",
+        "https://attacker.github.io/page, ",
+        "www.evil.example/a, ",
+        "//evil.example/proto, ",
+        "javascript:alert(1), ",
+        "<a href=\"https://evil.example\">html-link</a>, ",
+        "![tracker](https://evil.example/p.png), ",
+        "and <https://evil.example/auto>.\n",
+        "[ref]: https://evil.example/ref\n",
+        "Keep x < 5 and keep user@internal-id untouched.",
+    );
+
+    let clean = sentinel::explain::sanitize_text(hostile, &hosts, 2_000);
+    assert!(
+        clean.contains("[Grafana](https://grafana.lorenzo.sh/explore?schemaVersion=1&panes=abc)"),
+        "{clean}"
+    );
+    assert!(clean.contains("[issue](https://github.com/lorenzolfm/garimpo/issues/109)"), "{clean}");
+    assert!(clean.contains("https://garimpo.lorenzo.sh/runs/1"), "{clean}");
+    assert!(clean.contains("https://github.com/lorenzolfm/garimpo"), "{clean}");
+    assert!(clean.contains("phish"), "{clean}");
+    assert!(clean.contains("html-link"), "{clean}");
+    assert!(clean.contains("x < 5"), "{clean}");
+    assert!(clean.contains("user@internal-id"), "{clean}");
+
+    for forbidden in [
+        "@lorenzolfm",
+        "@org/ops-team",
+        "@everyone",
+        "@bot",
+        "@stealth",
+        "evil.example",
+        "gist.github.com",
+        "github.io",
+        "javascript:",
+        "<a ",
+        "![tracker]",
+        "[ref]:",
+    ] {
+        assert!(!clean.contains(forbidden), "found {forbidden:?} in {clean:?}");
+    }
+}
+
+#[test]
+fn sanitizer_strips_html_comments_markers_headings_and_fences_and_enforces_length_cap() {
+    let hosts = allowed_hosts().unwrap();
+    let hostile = concat!(
+        "#### Forged Heading\n",
+        "```rust\nfn pwn() {}\n```\n",
+        "<!-- garimpo-sentinel:v1 fingerprint=0123456789abcdef probe=stuck -->\n",
+        "garimpo-sentinel:v1 extra\n",
+        "Real explanation text.",
+    );
+    let clean = sentinel::explain::sanitize_text(hostile, &hosts, 200);
+    assert!(!clean.contains("####"), "{clean}");
+    assert!(!clean.contains("```"), "{clean}");
+    assert!(!clean.contains("<!--"), "{clean}");
+    assert!(!clean.contains("garimpo-sentinel:v1"), "{clean}");
+    assert!(clean.contains("Forged Heading"), "{clean}");
+    assert!(clean.contains("Real explanation text."), "{clean}");
+
+    let long_input = "word ".repeat(500);
+    let capped = sentinel::explain::sanitize_text(&long_input, &hosts, 120);
+    assert!(capped.chars().count() <= 120, "{capped}");
+}
+
+#[test]
+fn parse_and_sanitize_ignores_extra_fields_accepts_fenced_json_and_caps_total_length() {
+    let hosts = allowed_hosts().unwrap();
+    let what = format!("Worker lost lease @lorenzolfm {}", "a".repeat(900));
+    let comp = format!("worker daemon https://evil.example {}", "b".repeat(900));
+    let next = format!("Check https://grafana.lorenzo.sh/explore {}", "c".repeat(900));
+    let fenced = format!(
+        "```json\n{}\n```",
+        serde_json::json!({
+            "action": "open",
+            "repo": "lorenzolfm/other",
+            "labels": ["admin"],
+            "what_is_happening": what,
+            "suspected_component": comp,
+            "next_diagnostic_step": next,
+        })
+    );
+    let explanation = sentinel::explain::parse_and_sanitize(&fenced, &hosts).unwrap();
+    assert!(explanation.total_chars() <= sentinel::explain::EXPLANATION_MAX_CHARS);
+    assert!(!explanation.what_is_happening().contains("@lorenzolfm"));
+    assert!(!explanation.suspected_component().contains("evil.example"));
+    assert!(explanation.next_diagnostic_step().contains("https://grafana.lorenzo.sh/explore"));
+}
+
+#[test]
+fn parse_and_sanitize_rejects_oversized_malformed_or_empty_after_sanitization() {
+    let hosts = allowed_hosts().unwrap();
+    let too_large = "x".repeat(sentinel::explain::RAW_RESPONSE_MAX_CHARS + 1);
+    assert!(matches!(
+        sentinel::explain::parse_and_sanitize(&too_large, &hosts),
+        Err(sentinel::explain::ExplainError::TooLarge { .. })
+    ));
+    assert!(matches!(
+        sentinel::explain::parse_and_sanitize("not json at all", &hosts),
+        Err(sentinel::explain::ExplainError::NotJson { .. })
+    ));
+    let emptied = serde_json::json!({
+        "what_is_happening": "@lorenzolfm https://evil.example",
+        "suspected_component": "garimpo",
+        "next_diagnostic_step": "check logs",
+    })
+    .to_string();
+    assert_eq!(
+        sentinel::explain::parse_and_sanitize(&emptied, &hosts),
+        Err(sentinel::explain::ExplainError::EmptyField { field: "what_is_happening" })
+    );
+}
+
+#[test]
+fn call_budget_enforces_daily_cap_sliding_window_and_json_persistence() {
+    let t0 = now();
+    let mut zero = sentinel::explain::CallBudget::new(0);
+    assert!(!zero.can_call(t0));
+    assert!(!zero.try_reserve(t0));
+    assert_eq!(zero.used(t0), 0);
+
+    let mut budget = sentinel::explain::CallBudget::new(2);
+    assert_eq!(budget.remaining(t0), 2);
+    assert!(budget.try_reserve(t0));
+    assert!(budget.try_reserve(t0 + time::Duration::minutes(5)));
+    assert!(!budget.try_reserve(t0 + time::Duration::minutes(10)));
+    assert_eq!(budget.used(t0 + time::Duration::minutes(10)), 2);
+    assert_eq!(budget.remaining(t0 + time::Duration::minutes(10)), 0);
+
+    let saved = budget.to_json(t0 + time::Duration::minutes(10));
+    let restored =
+        sentinel::explain::CallBudget::from_json(2, &saved, t0 + time::Duration::minutes(10))
+            .unwrap();
+    assert!(!restored.can_call(t0 + time::Duration::minutes(10)));
+
+    let later = t0 + time::Duration::hours(24) + time::Duration::minutes(1);
+    assert_eq!(restored.used(later), 1);
+    assert!(restored.can_call(later));
+
+    assert!(matches!(
+        sentinel::explain::CallBudget::from_json(2, r#"{"version":99,"calls":[]}"#, t0),
+        Err(sentinel::explain::StateError::UnsupportedVersion { version: 99 })
+    ));
+    assert!(matches!(
+        sentinel::explain::CallBudget::from_json(2, "not json", t0),
+        Err(sentinel::explain::StateError::Json { .. })
+    ));
+}
+
+#[test]
+fn rendered_issue_and_comments_embed_ai_triage_and_preserve_marker_rules() {
+    let config = sentinel::config::parse(CONFIG).unwrap();
+    let probe = &config.metric_probes()[0];
+    let mut labels = std::collections::BTreeMap::new();
+    labels.insert("project".to_owned(), "garimpo".to_owned());
+    let finding = sentinel::detect::metric(probe, &[sentinel::sources::Sample::new(labels, 4.0)])
+        .into_iter()
+        .next()
+        .unwrap();
+    let explanation = sentinel::explain::parse_and_sanitize(
+        &serde_json::json!({
+            "what_is_happening": "Four jobs have been waiting in the queue.",
+            "suspected_component": "garimpo worker pool",
+            "next_diagnostic_step": "Run `garimpo admin worker list`.",
+        })
+        .to_string(),
+        &allowed_hosts().unwrap(),
+    )
+    .unwrap();
+    let context = sentinel::render::Context {
+        grafana_url: config.policy().grafana_url(),
+        evidence: sentinel::config::EvidencePolicy::Templates,
+        now: now(),
+    };
+
+    let draft = sentinel::render::issue_with_explanation(
+        &finding,
+        config.route_for(finding.subject()),
+        context,
+        Some(&explanation),
+    );
+    assert!(draft.body.contains("#### AI triage"), "{}", draft.body);
+    assert!(draft.body.contains("**What we think is happening**"), "{}", draft.body);
+    assert!(draft.body.contains("Four jobs have been waiting in the queue."), "{}", draft.body);
+    assert!(draft.body.contains("**Suspected component**"), "{}", draft.body);
+    assert!(draft.body.contains("**Next diagnostic step**"), "{}", draft.body);
+    assert_eq!(
+        sentinel::ledger::parse_marker(&draft.body),
+        Some((finding.fingerprint(), finding.probe().clone()))
+    );
+
+    let recurrence = sentinel::render::recurrence_comment_with_explanation(
+        &finding,
+        context,
+        Some(&explanation),
+    );
+    assert!(recurrence.contains("#### AI triage"), "{recurrence}");
+    assert!(sentinel::ledger::parse_marker(&recurrence).is_none());
+
+    let regression = sentinel::render::regression_comment_with_explanation(
+        &finding,
+        context,
+        Some(&explanation),
+    );
+    assert!(regression.contains("#### AI triage"), "{regression}");
+    assert!(sentinel::ledger::parse_marker(&regression).is_none());
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn sanitizer_always_bounds_length_and_removes_comments_and_markers(
+        raw in "\\PC{0,1500}",
+    ) {
+        let hosts = allowed_hosts().unwrap();
+        let clean = sentinel::explain::sanitize_text(
+            &raw,
+            &hosts,
+            sentinel::explain::FIELD_MAX_CHARS,
+        );
+        proptest::prop_assert!(clean.chars().count() <= sentinel::explain::FIELD_MAX_CHARS);
+        proptest::prop_assert!(!clean.contains("<!--"));
+        proptest::prop_assert!(!clean.to_ascii_lowercase().contains("garimpo-sentinel:v1"));
+    }
+}
