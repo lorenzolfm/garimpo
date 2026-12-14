@@ -776,6 +776,9 @@ impl crate::grpc::whole::public::RunsService for Runs {
             features::runs::TriggerRunOutcome::ProjectDisabled => {
                 Err(tonic::Status::failed_precondition("project is disabled"))
             },
+            features::runs::TriggerRunOutcome::AppNotInstalled => {
+                Err(tonic::Status::failed_precondition("GitHub App is not installed on project"))
+            },
             features::runs::TriggerRunOutcome::TargetNotFound(target_id) => {
                 Err(tonic::Status::not_found(format!("target {} not found", *target_id)))
             },

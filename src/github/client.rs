@@ -6,6 +6,7 @@ pub const GITHUB_API_VERSION: &str = "2022-11-28";
 pub const GITHUB_ACCEPT: &str = "application/vnd.github+json";
 
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2_500);
+const OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(8_000);
 const TOKEN_CACHE_TTL: std::time::Duration = std::time::Duration::from_mins(50);
 const TOKEN_CACHE_ENTRIES_MAX: usize = 64;
 const INSTALLATION_CACHE_ENTRIES_MAX: usize = 512;
@@ -23,8 +24,9 @@ const CA_BUNDLE_CANDIDATES: &[&str] = &[
 ];
 const USER_AGENT: &str = "garimpo";
 
+const _: () = assert!(OPERATION_TIMEOUT.as_millis() >= REQUEST_TIMEOUT.as_millis() * 3);
 const _: () =
-    assert!(REQUEST_TIMEOUT.as_millis() * 3 < database::queries::outbox::HANDLING_MAX.as_millis());
+    assert!(OPERATION_TIMEOUT.as_millis() < database::queries::outbox::HANDLING_MAX.as_millis());
 const _: () = assert!(RESPONSE_BODY_MAX_BYTES > 0);
 const _: () = assert!(RESPONSE_FRAMES_MAX > 0);
 const _: () = assert!(TOKEN_CACHE_TTL.as_secs() > 0);
@@ -520,6 +522,35 @@ pub struct CreatedCheckRun {
     pub refreshed_installation_id: Option<database::types::PositiveBigint>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitialInstallation {
+    FromHint(database::types::PositiveBigint),
+    FromCache(database::types::PositiveBigint),
+    FreshlyResolved(database::types::PositiveBigint),
+}
+
+impl InitialInstallation {
+    const fn id(self) -> database::types::PositiveBigint {
+        match self {
+            Self::FromHint(id) | Self::FromCache(id) | Self::FreshlyResolved(id) => id,
+        }
+    }
+
+    const fn refreshed_id(self) -> Option<database::types::PositiveBigint> {
+        match self {
+            Self::FromHint(_) => None,
+            Self::FromCache(id) | Self::FreshlyResolved(id) => Some(id),
+        }
+    }
+
+    const fn can_refresh_on_auth_failure(self) -> bool {
+        match self {
+            Self::FromHint(_) | Self::FromCache(_) => true,
+            Self::FreshlyResolved(_) => false,
+        }
+    }
+}
+
 struct CachedToken {
     token: zeroize::Zeroizing<String>,
     expires_at: tokio::time::Instant,
@@ -605,6 +636,7 @@ impl Client {
         let key = repo_cache_key(owner, repo);
         {
             let guard = self.installation_ids.lock().await;
+            assert!(guard.len() <= INSTALLATION_CACHE_ENTRIES_MAX);
             if let Some(entry) = guard.get(&key) {
                 return Ok(RepoInstallation::Installed(entry.installation_id));
             }
@@ -645,10 +677,8 @@ impl Client {
         let mut guard = self.installation_ids.lock().await;
         if !guard.contains_key(&key)
             && guard.len() >= INSTALLATION_CACHE_ENTRIES_MAX
-            && let Some((oldest_key, _)) = guard
-                .iter()
-                .min_by_key(|(_, entry)| entry.cached_at)
-                .map(|(k, v)| (k.clone(), v.cached_at))
+            && let Some(oldest_key) =
+                guard.iter().min_by_key(|(_, entry)| entry.cached_at).map(|(k, _)| k.clone())
         {
             guard.remove(&oldest_key);
         }
@@ -672,23 +702,24 @@ impl Client {
         owner: &database::types::ci::GithubLogin,
         repo: &database::types::ci::GithubRepoName,
         hint: Option<database::types::PositiveBigint>,
-    ) -> Result<(database::types::PositiveBigint, bool), GithubError> {
+    ) -> Result<InitialInstallation, GithubError> {
+        if let Some(hint_id) = hint {
+            return Ok(InitialInstallation::FromHint(hint_id));
+        }
         let key = repo_cache_key(owner, repo);
-        let cached = {
+        {
             let guard = self.installation_ids.lock().await;
-            guard.get(&key).map(|entry| entry.installation_id)
-        };
-        match (hint, cached) {
-            (Some(hint_id), Some(cached_id)) if cached_id != hint_id => Ok((cached_id, true)),
-            (Some(hint_id), _) => Ok((hint_id, false)),
-            (None, Some(cached_id)) => Ok((cached_id, true)),
-            (None, None) => match self.refresh_repo_installation(owner, repo).await? {
-                RepoInstallation::Installed(id) => Ok((id, true)),
-                RepoInstallation::NotInstalled => Err(GithubError::AppNotInstalled {
-                    owner: owner.as_str().to_owned(),
-                    repo: repo.as_str().to_owned(),
-                }),
-            },
+            assert!(guard.len() <= INSTALLATION_CACHE_ENTRIES_MAX);
+            if let Some(entry) = guard.get(&key) {
+                return Ok(InitialInstallation::FromCache(entry.installation_id));
+            }
+        }
+        match self.refresh_repo_installation(owner, repo).await? {
+            RepoInstallation::Installed(id) => Ok(InitialInstallation::FreshlyResolved(id)),
+            RepoInstallation::NotInstalled => Err(GithubError::AppNotInstalled {
+                owner: owner.as_str().to_owned(),
+                repo: repo.as_str().to_owned(),
+            }),
         }
     }
 
@@ -716,22 +747,37 @@ impl Client {
         repository: &database::types::ci::GithubRepoName,
         hint_installation_id: Option<database::types::PositiveBigint>,
     ) -> Result<features::github::MintedCloneToken, GithubError> {
-        let (installation_id, resolved) =
-            self.initial_installation_id(owner, repository, hint_installation_id).await?;
+        tokio::time::timeout(
+            OPERATION_TIMEOUT,
+            self.mint_clone_token_for_repo_inner(owner, repository, hint_installation_id),
+        )
+        .await
+        .map_err(|_| GithubError::Timeout)?
+    }
+
+    async fn mint_clone_token_for_repo_inner(
+        &self,
+        owner: &database::types::ci::GithubLogin,
+        repository: &database::types::ci::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+    ) -> Result<features::github::MintedCloneToken, GithubError> {
+        let initial = self.initial_installation_id(owner, repository, hint_installation_id).await?;
+        let installation_id = initial.id();
         match self.mint_clone_token(installation_id, repository).await {
             Ok(token) => Ok(features::github::MintedCloneToken {
                 token,
-                installation_id,
-                refreshed: resolved,
+                refreshed_installation_id: initial.refreshed_id(),
             }),
-            Err(error @ GithubError::HttpStatus { status: 401 | 404, .. }) => {
+            Err(error @ GithubError::HttpStatus { status: 401 | 404, .. })
+                if initial.can_refresh_on_auth_failure() =>
+            {
+                self.evict_cached_token(installation_id).await;
                 match self.refresh_repo_installation(owner, repository).await? {
                     RepoInstallation::Installed(fresh_id) if fresh_id != installation_id => {
                         let token = self.mint_clone_token(fresh_id, repository).await?;
                         Ok(features::github::MintedCloneToken {
                             token,
-                            installation_id: fresh_id,
-                            refreshed: true,
+                            refreshed_installation_id: Some(fresh_id),
                         })
                     },
                     RepoInstallation::Installed(_) => Err(error),
@@ -821,11 +867,41 @@ impl Client {
         Req: serde::Serialize,
         Resp: serde::de::DeserializeOwned,
     {
-        let (installation_id, resolved) =
-            self.initial_installation_id(owner, repo, hint_installation_id).await?;
+        tokio::time::timeout(
+            OPERATION_TIMEOUT,
+            self.send_with_installation_token_inner(
+                owner,
+                repo,
+                hint_installation_id,
+                method,
+                path,
+                payload,
+            ),
+        )
+        .await
+        .map_err(|_| GithubError::Timeout)?
+    }
+
+    async fn send_with_installation_token_inner<Req, Resp>(
+        &self,
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        method: http::Method,
+        path: &str,
+        payload: &Req,
+    ) -> Result<(Resp, Option<database::types::PositiveBigint>), GithubError>
+    where
+        Req: serde::Serialize,
+        Resp: serde::de::DeserializeOwned,
+    {
+        let initial = self.initial_installation_id(owner, repo, hint_installation_id).await?;
+        let installation_id = initial.id();
         match self.send_with_checks_token(installation_id, method.clone(), path, payload).await {
-            Ok(response) => Ok((response, resolved.then_some(installation_id))),
-            Err(error @ GithubError::HttpStatus { status: 401 | 404, .. }) => {
+            Ok(response) => Ok((response, initial.refreshed_id())),
+            Err(error @ GithubError::HttpStatus { status: 401 | 404, .. })
+                if initial.can_refresh_on_auth_failure() =>
+            {
                 self.evict_cached_token(installation_id).await;
                 match self.refresh_repo_installation(owner, repo).await? {
                     RepoInstallation::Installed(fresh_id) if fresh_id != installation_id => {

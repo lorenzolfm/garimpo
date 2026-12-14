@@ -191,16 +191,14 @@ impl std::error::Error for CloneTokenError {}
 #[derive(Clone, PartialEq, Eq)]
 pub struct MintedCloneToken {
     pub token: zeroize::Zeroizing<String>,
-    pub installation_id: database::types::PositiveBigint,
-    pub refreshed: bool,
+    pub refreshed_installation_id: Option<database::types::PositiveBigint>,
 }
 
 impl std::fmt::Debug for MintedCloneToken {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("MintedCloneToken")
-            .field("installation_id", &*self.installation_id)
-            .field("refreshed", &self.refreshed)
+            .field("refreshed_installation_id", &self.refreshed_installation_id.map(|id| *id))
             .finish_non_exhaustive()
     }
 }
@@ -1039,6 +1037,7 @@ async fn ingest_github_webhook_inner(
             database::queries::ci_runs::CreateRunOutcome::Created(run_with_jobs) => run_with_jobs,
             database::queries::ci_runs::CreateRunOutcome::ProjectNotFound
             | database::queries::ci_runs::CreateRunOutcome::ProjectDisabled
+            | database::queries::ci_runs::CreateRunOutcome::AppNotInstalled
             | database::queries::ci_runs::CreateRunOutcome::InvalidTriggerRef
             | database::queries::ci_runs::CreateRunOutcome::InvalidDag => {
                 let reason = format!("unable to create run: {created:?}");

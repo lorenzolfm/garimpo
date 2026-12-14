@@ -1059,7 +1059,9 @@ fn declared_project(
         github_owner: database::types::ci::GithubLogin::parse(owner)?,
         github_repo: database::types::ci::GithubRepoName::parse(repo)?,
         github_repo_id: database::types::PositiveBigint::try_from(github_repo_id)?,
-        installation_id: Some(database::types::PositiveBigint::try_from(99)?),
+        installation: database::queries::ci_projects::DeclaredInstallation::Explicit(
+            database::types::PositiveBigint::try_from(99)?,
+        ),
         default_branch: database::types::NonEmptyText::try_from("main".to_owned())?,
         visibility: database::types::ci::ProjectVisibility::Private,
         trust_policy: database::types::ci::TrustPolicy::trusted_only(authors),
@@ -1256,4 +1258,107 @@ async fn pairing_token_machine_name_is_immutable_and_enforced_by_store_trigger()
     );
     drop(client);
     drive.await.unwrap();
+}
+
+#[tokio::test]
+async fn update_project_installation_id_uses_cas_and_create_run_rejects_uninstalled() {
+    let setup = Setup::new().await;
+    let mut entry = declared_project("cas-repo", "lorenzolfm", "cas-repo", 3001).unwrap();
+    entry.installation = database::queries::ci_projects::DeclaredInstallation::NotInstalled;
+    let declared = database::queries::ci_projects::DeclaredProjects::try_new(vec![entry]).unwrap();
+    let database::queries::ci_projects::ReconcileGitProjectsOutcome::Reconciled {
+        upserted, ..
+    } = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::reconcile_git_projects(connection, &declared).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reconciled");
+    };
+    let project_id = upserted[0].id;
+    assert_eq!(upserted[0].installation_id, None);
+
+    let run_input = database::queries::ci_runs::CreateRunInput {
+        project_id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+        head_sha: database::types::ci::GitCommit::parse("a".repeat(40)).unwrap(),
+        actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+        jobs: vec![database::queries::ci_runs::NewJobSpec {
+            name: database::types::ci::JobName::parse("flake-check").unwrap(),
+            kind: database::types::ci::JobKind::Step,
+            depends_on: database::types::ci::JobDependencies::empty(),
+            required_arch: database::types::ci::WorkerArch::X86_64,
+            required_labels: database::types::ci::Labels::empty(),
+            spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
+            max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+        }],
+    };
+    let rejected = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(rejected, database::queries::ci_runs::CreateRunOutcome::AppNotInstalled);
+
+    let id_one = database::types::PositiveBigint::try_from(101).unwrap();
+    let id_two = database::types::PositiveBigint::try_from(202).unwrap();
+    let first = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::update_project_installation_id(
+                connection,
+                project_id,
+                None,
+                Some(id_one),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(first, database::queries::ci_projects::UpdateInstallationIdOutcome::Updated);
+
+    let stale_set = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::update_project_installation_id(
+                connection,
+                project_id,
+                None,
+                Some(id_two),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(stale_set, database::queries::ci_projects::UpdateInstallationIdOutcome::Unchanged);
+
+    let stale_clear = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::update_project_installation_id(
+                connection,
+                project_id,
+                Some(id_two),
+                None,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(stale_clear, database::queries::ci_projects::UpdateInstallationIdOutcome::Unchanged);
+
+    let current = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_projects::get_project(connection, project_id).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(current.installation_id, Some(id_one));
 }

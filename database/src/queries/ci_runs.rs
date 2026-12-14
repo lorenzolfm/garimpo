@@ -624,6 +624,7 @@ pub enum CreateRunOutcome {
     Created(Box<RunWithJobs>),
     ProjectNotFound,
     ProjectDisabled,
+    AppNotInstalled,
     InvalidTriggerRef,
     InvalidDag,
 }
@@ -712,6 +713,13 @@ async fn notify_run_changed(
     crate::listen::notify(connection, crate::listen::Channel::Watch, &payload).await
 }
 
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+struct ProjectRunEligibilityRow {
+    enabled: bool,
+    installation_id: Option<crate::types::PositiveBigint>,
+}
+
 pub async fn create_run(
     connection: &mut crate::WriteConnection<'_>,
     input: &CreateRunInput,
@@ -724,15 +732,20 @@ pub async fn create_run(
     if !validate_dag(&[], &input.jobs) {
         return Ok(CreateRunOutcome::InvalidDag);
     }
-    let enabled: Option<bool> = crate::schema::projects::table
+    let project_state: Option<ProjectRunEligibilityRow> = crate::schema::projects::table
         .filter(crate::schema::projects::id.eq(input.project_id))
-        .select(crate::schema::projects::enabled)
+        .select(ProjectRunEligibilityRow::as_select())
         .load_at_most_one(connection)
         .await?;
-    match enabled {
+    match project_state {
         None => return Ok(CreateRunOutcome::ProjectNotFound),
-        Some(false) => return Ok(CreateRunOutcome::ProjectDisabled),
-        Some(true) => {},
+        Some(ProjectRunEligibilityRow { enabled: false, .. }) => {
+            return Ok(CreateRunOutcome::ProjectDisabled);
+        },
+        Some(ProjectRunEligibilityRow { enabled: true, installation_id: None }) => {
+            return Ok(CreateRunOutcome::AppNotInstalled);
+        },
+        Some(ProjectRunEligibilityRow { enabled: true, installation_id: Some(_) }) => {},
     }
     let now = connection.now();
     let one = crate::types::PositiveBigint::try_from(1).unwrap_or_else(|_| unreachable!());

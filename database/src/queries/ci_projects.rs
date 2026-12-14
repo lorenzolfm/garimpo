@@ -252,13 +252,39 @@ pub async fn upsert_project(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeclaredInstallation {
+    Explicit(crate::types::PositiveBigint),
+    Resolved(crate::types::PositiveBigint),
+    NotInstalled,
+    Unresolved,
+}
+
+impl DeclaredInstallation {
+    #[must_use]
+    pub const fn explicit_id(self) -> Option<crate::types::PositiveBigint> {
+        match self {
+            Self::Explicit(id) => Some(id),
+            Self::Resolved(_) | Self::NotInstalled | Self::Unresolved => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn installation_id(self) -> Option<crate::types::PositiveBigint> {
+        match self {
+            Self::Explicit(id) | Self::Resolved(id) => Some(id),
+            Self::NotInstalled | Self::Unresolved => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclaredProject {
     pub slug: crate::types::ci::CiSlug,
     pub github_owner: crate::types::ci::GithubLogin,
     pub github_repo: crate::types::ci::GithubRepoName,
     pub github_repo_id: crate::types::PositiveBigint,
-    pub installation_id: Option<crate::types::PositiveBigint>,
+    pub installation: DeclaredInstallation,
     pub default_branch: crate::types::NonEmptyText,
     pub visibility: crate::types::ci::ProjectVisibility,
     pub trust_policy: crate::types::ci::TrustPolicy,
@@ -352,12 +378,9 @@ impl DeclaredProjects {
         self.0.is_empty()
     }
 
-    pub fn set_installation_id(
-        &mut self,
-        index: usize,
-        installation_id: Option<crate::types::PositiveBigint>,
-    ) {
-        self.0[index].installation_id = installation_id;
+    pub fn set_installation(&mut self, index: usize, installation: DeclaredInstallation) {
+        assert!(index < self.0.len(), "declared project index {index} out of bounds");
+        self.0[index].installation = installation;
     }
 }
 
@@ -438,16 +461,13 @@ pub async fn reconcile_git_projects(
         let trusted_authors = entry.trust_policy.stored_authors();
         let allow_forks = entry.trust_policy.allow_forks();
         let row: ProjectRow = if let Some(project_id) = existing_id {
-            diesel::update(
-                crate::schema::projects::table
-                    .filter(crate::schema::projects::id.eq(project_id))
-                    .filter(crate::schema::projects::github_repo_id.eq(entry.github_repo_id)),
-            )
-            .set((
+            let target = crate::schema::projects::table
+                .filter(crate::schema::projects::id.eq(project_id))
+                .filter(crate::schema::projects::github_repo_id.eq(entry.github_repo_id));
+            let base = (
                 crate::schema::projects::slug.eq(&entry.slug),
                 crate::schema::projects::github_owner.eq(&entry.github_owner),
                 crate::schema::projects::github_repo.eq(&entry.github_repo),
-                crate::schema::projects::installation_id.eq(entry.installation_id),
                 crate::schema::projects::default_branch.eq(&entry.default_branch),
                 crate::schema::projects::visibility.eq(entry.visibility),
                 crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
@@ -459,11 +479,33 @@ pub async fn reconcile_git_projects(
                 crate::schema::projects::enabled.eq(entry.enabled),
                 crate::schema::projects::managed_in_git.eq(Some(crate::types::Tautology)),
                 crate::schema::projects::updated_at.eq(now),
-            ))
-            .returning(ProjectRow::as_select())
-            .get_one(connection)
-            .await
-            .map_err(map_reconcile_project_conflict)?
+            );
+            match entry.installation {
+                DeclaredInstallation::Explicit(id) | DeclaredInstallation::Resolved(id) => {
+                    diesel::update(target)
+                        .set((base, crate::schema::projects::installation_id.eq(Some(id))))
+                        .returning(ProjectRow::as_select())
+                        .get_one(connection)
+                        .await
+                        .map_err(map_reconcile_project_conflict)?
+                },
+                DeclaredInstallation::NotInstalled => diesel::update(target)
+                    .set((
+                        base,
+                        crate::schema::projects::installation_id
+                            .eq(None::<crate::types::PositiveBigint>),
+                    ))
+                    .returning(ProjectRow::as_select())
+                    .get_one(connection)
+                    .await
+                    .map_err(map_reconcile_project_conflict)?,
+                DeclaredInstallation::Unresolved => diesel::update(target)
+                    .set(base)
+                    .returning(ProjectRow::as_select())
+                    .get_one(connection)
+                    .await
+                    .map_err(map_reconcile_project_conflict)?,
+            }
         } else {
             let public_id = crate::types::Uuidv7::new(now);
             diesel::insert_into(crate::schema::projects::table)
@@ -473,7 +515,8 @@ pub async fn reconcile_git_projects(
                     crate::schema::projects::github_owner.eq(&entry.github_owner),
                     crate::schema::projects::github_repo.eq(&entry.github_repo),
                     crate::schema::projects::github_repo_id.eq(entry.github_repo_id),
-                    crate::schema::projects::installation_id.eq(entry.installation_id),
+                    crate::schema::projects::installation_id
+                        .eq(entry.installation.installation_id()),
                     crate::schema::projects::default_branch.eq(&entry.default_branch),
                     crate::schema::projects::visibility.eq(entry.visibility),
                     crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
@@ -562,29 +605,92 @@ pub async fn find_project_by_github_repo_id(
 #[must_use]
 pub enum UpdateInstallationIdOutcome {
     Updated,
-    NotFound,
+    Unchanged,
 }
 
 pub async fn update_project_installation_id(
     connection: &mut crate::WriteConnection<'_>,
     project_id: crate::types::ProjectId,
-    installation_id: Option<crate::types::PositiveBigint>,
+    expected_installation_id: Option<crate::types::PositiveBigint>,
+    next_installation_id: Option<crate::types::PositiveBigint>,
 ) -> Result<UpdateInstallationIdOutcome, crate::Error> {
+    assert_ne!(
+        expected_installation_id, next_installation_id,
+        "update_project_installation_id requires a distinct target installation_id"
+    );
     let now = connection.now();
-    let updated = diesel::update(
-        crate::schema::projects::table.filter(crate::schema::projects::id.eq(project_id)),
-    )
-    .set((
-        crate::schema::projects::installation_id.eq(installation_id),
-        crate::schema::projects::updated_at.eq(now),
-    ))
-    .execute_at_most_one(connection)
-    .await?;
+    let updated = match expected_installation_id {
+        Some(expected_id) => {
+            diesel::update(
+                crate::schema::projects::table
+                    .filter(crate::schema::projects::id.eq(project_id))
+                    .filter(crate::schema::projects::installation_id.eq(Some(expected_id))),
+            )
+            .set((
+                crate::schema::projects::installation_id.eq(next_installation_id),
+                crate::schema::projects::updated_at.eq(now),
+            ))
+            .execute_at_most_one(connection)
+            .await?
+        },
+        None => {
+            diesel::update(
+                crate::schema::projects::table
+                    .filter(crate::schema::projects::id.eq(project_id))
+                    .filter(crate::schema::projects::installation_id.is_null()),
+            )
+            .set((
+                crate::schema::projects::installation_id.eq(next_installation_id),
+                crate::schema::projects::updated_at.eq(now),
+            ))
+            .execute_at_most_one(connection)
+            .await?
+        },
+    };
     Ok(if updated {
         UpdateInstallationIdOutcome::Updated
     } else {
-        UpdateInstallationIdOutcome::NotFound
+        UpdateInstallationIdOutcome::Unchanged
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingInstallationProject {
+    pub id: crate::types::ProjectId,
+    pub slug: crate::types::ci::CiSlug,
+    pub github_owner: crate::types::ci::GithubLogin,
+    pub github_repo: crate::types::ci::GithubRepoName,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+struct MissingInstallationProjectRow {
+    id: crate::types::ProjectId,
+    slug: crate::types::ci::CiSlug,
+    github_owner: crate::types::ci::GithubLogin,
+    github_repo: crate::types::ci::GithubRepoName,
+}
+
+pub async fn list_git_projects_without_installation(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<MissingInstallationProject>, crate::Error> {
+    let rows: Vec<MissingInstallationProjectRow> = crate::schema::projects::table
+        .filter(crate::schema::projects::managed_in_git.is_not_null())
+        .filter(crate::schema::projects::enabled.eq(true))
+        .filter(crate::schema::projects::installation_id.is_null())
+        .select(MissingInstallationProjectRow::as_select())
+        .order(crate::schema::projects::id.asc())
+        .load_at_most(connection, DECLARED_PROJECTS_MAX)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| MissingInstallationProject {
+            id: row.id,
+            slug: row.slug,
+            github_owner: row.github_owner,
+            github_repo: row.github_repo,
+        })
+        .collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

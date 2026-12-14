@@ -303,21 +303,40 @@ async fn report_check_run_inner(
                 }),
                 stage,
             );
-            if check_context.project.installation_id.is_some() {
+            if let Some(expected_id) = check_context.project.installation_id {
                 let cleared = pool
                     .write(async move |connection| {
                         database::queries::ci_projects::update_project_installation_id(
-                            connection, project_id, None,
+                            connection,
+                            project_id,
+                            Some(expected_id),
+                            None,
                         )
                         .await
                     })
                     .await;
-                if let Err(error) = cleared {
-                    tracing::warn!(
-                        project_id = *project_id,
-                        %error,
-                        "failed to clear installation ID for uninstalled GitHub App"
-                    );
+                match cleared {
+                    Ok(database::queries::ci_projects::UpdateInstallationIdOutcome::Updated) => {
+                        tracing::info!(
+                            outbox_id = *id,
+                            project_id = *project_id,
+                            "cleared installation ID for uninstalled GitHub App"
+                        );
+                    },
+                    Ok(database::queries::ci_projects::UpdateInstallationIdOutcome::Unchanged) => {
+                        tracing::debug!(
+                            outbox_id = *id,
+                            project_id = *project_id,
+                            "skipped clearing installation ID because project changed concurrently"
+                        );
+                    },
+                    Err(error) => {
+                        tracing::warn!(
+                            project_id = *project_id,
+                            %error,
+                            "failed to clear installation ID for uninstalled GitHub App"
+                        );
+                    },
                 }
             }
             return Ok(());
@@ -325,6 +344,8 @@ async fn report_check_run_inner(
         Err(error) => return Err(error.into()),
     };
 
+    let refreshed_installation_id =
+        refreshed_installation_id.filter(|&fresh_id| Some(fresh_id) != installation_id);
     if created_check_run_id.is_some() || refreshed_installation_id.is_some() {
         let project_id = check_context.project.id;
         let (check_outcome, install_outcome) = pool
@@ -345,6 +366,7 @@ async fn report_check_run_inner(
                         database::queries::ci_projects::update_project_installation_id(
                             connection,
                             project_id,
+                            installation_id,
                             Some(fresh_id),
                         )
                         .await?,

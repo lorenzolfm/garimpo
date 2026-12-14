@@ -716,18 +716,23 @@ fn proto_log_chunk(chunk: &database::queries::ci_runs::JobLogChunk) -> crate::pr
 async fn persist_project_installation_id(
     database: &database::Pool,
     project: &mut database::queries::ci_projects::Project,
-    installation_id: Option<database::types::PositiveBigint>,
+    next_installation_id: Option<database::types::PositiveBigint>,
 ) {
+    let expected_installation_id = project.installation_id;
+    if expected_installation_id == next_installation_id {
+        return;
+    }
     let outcome = features::ci_projects::update_project_installation_id(
         database,
         project.id,
-        installation_id,
+        expected_installation_id,
+        next_installation_id,
     )
     .await;
     match outcome {
         Ok(database::queries::ci_projects::UpdateInstallationIdOutcome::Updated) => {
-            project.installation_id = installation_id;
-            if let Some(id) = installation_id {
+            project.installation_id = next_installation_id;
+            if let Some(id) = next_installation_id {
                 tracing::info!(
                     project_id = *project.id,
                     installation_id = *id,
@@ -735,10 +740,11 @@ async fn persist_project_installation_id(
                 );
             }
         },
-        Ok(database::queries::ci_projects::UpdateInstallationIdOutcome::NotFound) => {
-            tracing::warn!(
+        Ok(database::queries::ci_projects::UpdateInstallationIdOutcome::Unchanged) => {
+            tracing::debug!(
                 project_id = *project.id,
-                "project vanished while updating GitHub App installation ID"
+                "skipped GitHub App installation ID update because database row changed \
+                 concurrently"
             );
         },
         Err(error) => {
@@ -899,11 +905,11 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         .await
                     {
                         Ok(minted) => {
-                            if minted.refreshed {
+                            if let Some(fresh_id) = minted.refreshed_installation_id {
                                 persist_project_installation_id(
                                     &self.state.database,
                                     &mut project,
-                                    Some(minted.installation_id),
+                                    Some(fresh_id),
                                 )
                                 .await;
                             }
@@ -1620,6 +1626,9 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             },
             database::queries::ci_runs::CreateRunOutcome::ProjectDisabled => {
                 Err(tonic::Status::failed_precondition("project is disabled"))
+            },
+            database::queries::ci_runs::CreateRunOutcome::AppNotInstalled => {
+                Err(tonic::Status::failed_precondition("GitHub App is not installed on project"))
             },
             database::queries::ci_runs::CreateRunOutcome::InvalidTriggerRef => Err(
                 tonic::Status::invalid_argument("pull_request runs must use a refs/pull/ ref_name"),
