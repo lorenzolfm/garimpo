@@ -175,9 +175,31 @@ async fn handle_run_check_run(
     run_id: database::types::RunId,
     stage: features::github::CheckRunStage,
 ) -> Result<(), crate::outbox::Error> {
+    let wait_for_jobs = stage == features::github::CheckRunStage::Completed;
     let loaded = match pool
         .read(async move |connection| {
-            database::queries::ci_runs::get_run_check_context(connection, run_id).await
+            let Some(check_context) =
+                database::queries::ci_runs::get_run_check_context(connection, run_id).await?
+            else {
+                return Ok(None);
+            };
+            let has_pending_job_completions =
+                if wait_for_jobs && terminal_run_info(&check_context.run.lifecycle).is_some() {
+                    let job_ids: Vec<String> =
+                        check_context.jobs.iter().map(|job| (*job.id).to_string()).collect();
+                    database::queries::outbox::has_live_matching(
+                        connection,
+                        <features::github::ReportCheckRun as features::outbox::Message>::ADDRESS,
+                        "job_id",
+                        &job_ids,
+                        "stage",
+                        features::github::CheckRunStage::Completed.as_str(),
+                    )
+                    .await?
+                } else {
+                    false
+                };
+            Ok(Some((check_context, has_pending_job_completions)))
         })
         .await
     {
@@ -187,7 +209,7 @@ async fn handle_run_check_run(
             return Err(error.into());
         },
     };
-    let Some(check_context) = loaded else {
+    let Some((check_context, has_pending_job_completions)) = loaded else {
         tracing::warn!(
             outbox_id = *id,
             run_id = *run_id,
@@ -195,6 +217,14 @@ async fn handle_run_check_run(
         );
         return Ok(());
     };
+    if has_pending_job_completions {
+        tracing::debug!(
+            outbox_id = *id,
+            run_id = *run_id,
+            "deferring aggregate completed check run until per-job check runs finish"
+        );
+        return Err("waiting for per-job check runs to finish".into());
+    }
 
     let metric_name = features::github::aggregate_metric_job_name();
     let reported =

@@ -38,6 +38,14 @@ pub(crate) mod sql_functions {
             value: crate::schema::sql_types::NonNegativeBigint,
         ) -> diesel::sql_types::Nullable<crate::schema::sql_types::NonNegativeBigint>;
     }
+
+    diesel::define_sql_function! {
+        #[sql_name = "jsonb_extract_path_text"]
+        fn jsonb_extract_path_text(
+            target: diesel::sql_types::Jsonb,
+            path: diesel::sql_types::Text,
+        ) -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
+    }
 }
 
 pub(crate) const fn is_words(text: &str, size_max: usize) -> bool {
