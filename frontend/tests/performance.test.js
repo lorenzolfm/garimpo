@@ -37,6 +37,8 @@ describe("performance helpers", () => {
     assert.equal(perfLib.formatPercent(0.125), "12.5%");
     assert.equal(perfLib.formatDeltaPercent(100, 75), "-25.0%");
     assert.equal(perfLib.formatDeltaPercent(100, 120), "+20.0%");
+    assert.equal(perfLib.formatDeltaPercent(0, 0.15, "flaky_rate"), "+15.0pp");
+    assert.equal(perfLib.formatDeltaPercent(0, 45, "job_duration_p95"), "+45s");
     assert.equal(perfLib.formatScope({ kind: "project" }), "project");
     assert.equal(perfLib.formatScope({ kind: "check", name: "clippy" }), "check:clippy");
     assert.equal(perfLib.formatScope({ kind: "machine", name: "homelab-2" }), "machine:homelab-2");

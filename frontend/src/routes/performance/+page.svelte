@@ -580,7 +580,7 @@
                 <div>
                   <div class="text-[10px] uppercase tracking-wider text-fg-muted">Delta</div>
                   <div class="mt-0.5 text-sm font-semibold text-fg-primary">
-                    {formatDeltaPercent(insight.baselineValue, insight.resultValue)}
+                    {formatDeltaPercent(insight.baselineValue, insight.resultValue, insight.metric)}
                   </div>
                   <div class="text-[10px] text-fg-muted">
                     ±{formatPercent(insight.thresholdRatio)} threshold

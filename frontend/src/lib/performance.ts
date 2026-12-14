@@ -209,12 +209,19 @@ export function formatMetricValue(metric: InsightMetricName, value: number | nul
   return isRatioMetric(metric) ? formatPercent(value) : formatSeconds(value);
 }
 
-export function formatDeltaPercent(baseline: number, result: number | null): string {
+export function formatDeltaPercent(
+  baseline: number,
+  result: number | null,
+  metric?: InsightMetricName,
+): string {
   if (result === null || !Number.isFinite(baseline) || !Number.isFinite(result)) {
     return "—";
   }
   if (baseline === 0) {
     if (result === 0) return "0.0%";
+    if (metric !== undefined && !isRatioMetric(metric)) {
+      return `+${formatSeconds(result)}`;
+    }
     return `+${(result * 100).toFixed(1)}pp`;
   }
   const pct = ((result - baseline) / baseline) * 100;
