@@ -495,14 +495,14 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
             }
             let value = next_flag_value(arg, args, &mut index)
                 .ok_or(UsageError::InvalidWorkerArgs("--max-concurrency requires a value"))?;
-            let parsed = value
+            let slots = value
                 .parse::<i16>()
                 .ok()
                 .and_then(|n| database::types::ci::MaxConcurrency::try_new(n).ok())
                 .ok_or(UsageError::InvalidWorkerArgs(
                     "--max-concurrency must be an integer in 1..=256",
                 ))?;
-            max_concurrency = Some(parsed);
+            max_concurrency = Some(slots);
         } else if arg == "--label" || arg.starts_with("--label=") {
             if labels_raw.len() >= database::types::ci::LABELS_COUNT_MAX {
                 return Err(UsageError::InvalidWorkerArgs(

@@ -174,7 +174,7 @@ describe("machines page", () => {
     assert.match(workerStatusTone("offline"), /zinc/);
   });
 
-  it("renders inline controls per worker state and hides mutation buttons for revoked workers", () => {
+  it("renders inline worker controls and hides mutations for revoked workers", () => {
     const { body } = render(machinesPage, {
       props: {
         data: {

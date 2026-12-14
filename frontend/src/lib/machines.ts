@@ -72,7 +72,9 @@ export function parseLabelsInput(raw: string): ParseResult<string[]> {
     if (label.length > LABEL_SIZE_MAX || !LABEL_PATTERN.test(label)) {
       return {
         ok: false,
-        problem: `Invalid label "${label}": use lowercase alphanumeric words joined by '.', '_', or '-' (at most ${LABEL_SIZE_MAX} chars).`,
+        problem:
+          `Invalid label "${label}": use lowercase alphanumeric words joined by ` +
+          `'.', '_', or '-' (at most ${LABEL_SIZE_MAX} chars).`,
       };
     }
     if (seen.has(label)) {
@@ -83,13 +85,14 @@ export function parseLabelsInput(raw: string): ParseResult<string[]> {
   return { ok: true, value: items };
 }
 
+const SLOTS_RANGE_PROBLEM =
+  `Slots must be an integer between ${WORKER_MAX_CONCURRENCY_MIN} ` +
+  `and ${WORKER_MAX_CONCURRENCY_MAX}.`;
+
 export function parseMaxConcurrency(raw: string): ParseResult<number> {
   const trimmed = raw.trim();
   if (!/^[0-9]+$/.test(trimmed)) {
-    return {
-      ok: false,
-      problem: `Slots must be an integer between ${WORKER_MAX_CONCURRENCY_MIN} and ${WORKER_MAX_CONCURRENCY_MAX}.`,
-    };
+    return { ok: false, problem: SLOTS_RANGE_PROBLEM };
   }
   const value = Number(trimmed);
   if (
@@ -97,10 +100,7 @@ export function parseMaxConcurrency(raw: string): ParseResult<number> {
     value < WORKER_MAX_CONCURRENCY_MIN ||
     value > WORKER_MAX_CONCURRENCY_MAX
   ) {
-    return {
-      ok: false,
-      problem: `Slots must be an integer between ${WORKER_MAX_CONCURRENCY_MIN} and ${WORKER_MAX_CONCURRENCY_MAX}.`,
-    };
+    return { ok: false, problem: SLOTS_RANGE_PROBLEM };
   }
   return { ok: true, value };
 }

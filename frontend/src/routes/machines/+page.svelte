@@ -152,8 +152,24 @@
 
   const rowButtonClass =
     "rounded border border-border-default px-2 py-1 font-mono text-[11px] text-fg-secondary " +
-    "transition-colors hover:border-border-strong hover:bg-surface-elevated hover:text-fg-primary " +
-    "disabled:cursor-not-allowed disabled:opacity-50";
+    "transition-colors hover:border-border-strong hover:bg-surface-elevated " +
+    "hover:text-fg-primary disabled:cursor-not-allowed disabled:opacity-50";
+
+  const editActiveButtonClass =
+    "rounded border border-accent/50 bg-accent/10 px-2 py-1 font-mono text-[11px] " +
+    "text-accent transition-colors disabled:cursor-not-allowed disabled:opacity-50";
+
+  const editLabelClass = "font-mono text-[11px] uppercase tracking-wider text-fg-secondary";
+
+  const hasEditError = $derived(
+    Boolean(activeEditErrors.maxConcurrency || activeEditErrors.labels || activeEditErrors.problem),
+  );
+
+  const hasEditProblemOnly = $derived(
+    Boolean(
+      !activeEditErrors.maxConcurrency && !activeEditErrors.labels && activeEditErrors.problem,
+    ),
+  );
 </script>
 
 <section class="space-y-6">
@@ -576,11 +592,7 @@
                         disabled={busy}
                         aria-expanded={isEditing}
                         onclick={() => startEdit(worker)}
-                        class={isEditing
-                          ? "rounded border border-accent/50 bg-accent/10 px-2 py-1 font-mono " +
-                            "text-[11px] text-accent transition-colors disabled:cursor-not-allowed " +
-                            "disabled:opacity-50"
-                          : rowButtonClass}
+                        class={isEditing ? editActiveButtonClass : rowButtonClass}
                       >
                         Edit
                       </button>
@@ -623,10 +635,7 @@
                       <div class="flex flex-wrap items-center justify-between gap-4">
                         <div class="flex flex-wrap items-center gap-4">
                           <div class="flex items-center gap-2">
-                            <label
-                              for={`edit-slots-${worker.id}`}
-                              class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
-                            >
+                            <label for={`edit-slots-${worker.id}`} class={editLabelClass}>
                               Slots
                             </label>
                             <input
@@ -643,10 +652,7 @@
                             />
                           </div>
                           <div class="flex items-center gap-2">
-                            <label
-                              for={`edit-labels-${worker.id}`}
-                              class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
-                            >
+                            <label for={`edit-labels-${worker.id}`} class={editLabelClass}>
                               Labels
                             </label>
                             <input
@@ -688,7 +694,7 @@
                         </div>
                       </div>
 
-                      {#if activeEditErrors.maxConcurrency || activeEditErrors.labels || activeEditErrors.problem}
+                      {#if hasEditError}
                         <div role="alert" class="space-y-1 text-xs text-rose-300">
                           {#if activeEditErrors.maxConcurrency}
                             <p>{activeEditErrors.maxConcurrency}</p>
@@ -696,7 +702,7 @@
                           {#if activeEditErrors.labels}
                             <p>{activeEditErrors.labels}</p>
                           {/if}
-                          {#if !activeEditErrors.maxConcurrency && !activeEditErrors.labels && activeEditErrors.problem}
+                          {#if hasEditProblemOnly}
                             <p>{activeEditErrors.problem}</p>
                           {/if}
                         </div>
