@@ -1042,11 +1042,11 @@ pub async fn evaluate_flake(
         let outcome = match joined {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(error)) => {
-                running.abort_all();
+                running.shutdown().await;
                 return Err(error);
             },
             Err(error) => {
-                running.abort_all();
+                running.shutdown().await;
                 return Err(NixError::Io(format!("nix eval task failed: {error}")));
             },
         };

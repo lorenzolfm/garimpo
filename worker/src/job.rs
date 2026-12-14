@@ -376,28 +376,6 @@ async fn check_out(
                 drop(guard);
                 return Some(ending);
             }
-            let allow_sha = vec![
-                "git".to_owned(),
-                "--git-dir".to_owned(),
-                mirror_str.clone(),
-                "config".to_owned(),
-                "uploadpack.allowAnySHA1InWant".to_owned(),
-                "true".to_owned(),
-            ];
-            if let Some(ending) = run_git_step(
-                &allow_sha,
-                checkout.parent,
-                &local_env,
-                &masker,
-                logs,
-                stopper,
-                job_timeout,
-            )
-            .await
-            {
-                drop(guard);
-                return Some(ending);
-            }
         }
         let commit_ref = format!("{MIRROR_REF_PREFIX}/{}", checkout.sha);
         if mirror_has_commit(mirror_dir, checkout.sha, &local_env).await {
@@ -473,7 +451,7 @@ async fn check_out(
             "--no-tags".to_owned(),
             "--quiet".to_owned(),
             mirror_str,
-            checkout.sha.to_owned(),
+            commit_ref,
         ];
         let local_fetch_ending = run_git_step(
             &fetch_local,
@@ -1440,6 +1418,22 @@ mod tests {
         for secret in auth.git.mask_secrets() {
             assert!(!mirror_config.contains(secret.expose()));
         }
+
+        let preexisting = scratch.join("preexisting-mirror.git");
+        git(&scratch, &["init", "--bare", "--quiet", &preexisting.to_string_lossy()]);
+        let job4 = scratch.join("job4");
+        std::fs::create_dir(&job4).unwrap();
+        let (ending, log) = check_out_with_mirror(
+            &job4,
+            preexisting,
+            Some(std::sync::Arc::clone(&lock)),
+            &base,
+            &sha2,
+            Some(&auth.git),
+        )
+        .await;
+        assert_eq!(ending, None, "{log}");
+        assert_eq!(std::fs::read_to_string(job4.join("src/README")).unwrap(), "v2\n");
 
         std::fs::remove_dir_all(&scratch).unwrap();
     }
