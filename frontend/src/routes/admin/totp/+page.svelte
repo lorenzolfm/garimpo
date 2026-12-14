@@ -1,11 +1,12 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { CopyButton, FormField, SelectField, TextInput } from "$lib/components/ui";
-  import type { ActionData } from "./$types";
+  import { encodeQrSvg } from "$lib/qr";
+  import type { ActionData, PageData } from "./$types";
 
   type EnrollmentData = NonNullable<NonNullable<ActionData>["enrollment"]>;
 
-  let { form }: { form: ActionData } = $props();
+  let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let persistedEnrollment = $state<EnrollmentData | null>(null);
   const enrollment = $derived.by((): EnrollmentData | null => {
@@ -22,6 +23,29 @@
   let confirming = $state(false);
   let removing = $state(false);
 
+  const totpEnabled = $derived(
+    form?.removed
+      ? false
+      : form?.recoveryCodes || form?.alreadyEnabled
+        ? true
+        : Boolean(data?.totpEnabled),
+  );
+  const activeEnrollment = $derived(
+    form?.recoveryCodes || form?.removed || form?.alreadyEnabled
+      ? null
+      : (enrollment ?? form?.enrollment ?? null),
+  );
+  const qr = $derived.by(() => {
+    if (!activeEnrollment?.otpauthUri) {
+      return null;
+    }
+    try {
+      return encodeQrSvg(activeEnrollment.otpauthUri);
+    } catch {
+      return null;
+    }
+  });
+
   $effect(() => {
     if (form?.enrollment) {
       persistedEnrollment = form.enrollment;
@@ -37,7 +61,24 @@
 <section class="mx-auto max-w-2xl space-y-8">
   <div class="flex flex-wrap items-start justify-between gap-4">
     <div>
-      <h1 class="text-2xl font-semibold tracking-tight">Two-Factor Authentication (TOTP)</h1>
+      <div class="flex flex-wrap items-center gap-2.5">
+        <h1 class="text-2xl font-semibold tracking-tight">Two-Factor Authentication (TOTP)</h1>
+        <span
+          class={totpEnabled
+            ? "inline-flex items-center gap-1.5 rounded border border-emerald-500/40 " +
+              "bg-emerald-950/50 px-2 py-0.5 font-mono text-xs text-emerald-300"
+            : "inline-flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-900 " +
+              "px-2 py-0.5 font-mono text-xs text-zinc-400"}
+        >
+          <span
+            aria-hidden="true"
+            class={totpEnabled
+              ? "h-1.5 w-1.5 rounded-full bg-emerald-400"
+              : "h-1.5 w-1.5 rounded-full bg-zinc-500"}
+          ></span>
+          {totpEnabled ? "TOTP enabled" : "TOTP not enabled"}
+        </span>
+      </div>
       <p class="mt-1 text-sm text-zinc-400">
         Protect password sign-ins and sensitive actions with an authenticator app.
       </p>
@@ -153,23 +194,43 @@
       >
         {enrolling
           ? "Starting enrollment..."
-          : enrollment
+          : activeEnrollment
             ? "Generate a new secret"
             : "Start TOTP enrollment"}
       </button>
     </form>
 
-    {#if enrollment}
+    {#if activeEnrollment}
       <div class="space-y-4 border-t border-zinc-800 pt-5">
         <div class="space-y-3">
-          {#if enrollment.secret}
+          {#if qr}
+            <div class="space-y-2">
+              <span class="block text-xs font-medium uppercase tracking-wider text-zinc-400">
+                Scan QR Code
+              </span>
+              <div class="inline-block rounded-lg bg-white p-3">
+                <svg
+                  role="img"
+                  aria-label="Authenticator app QR code"
+                  viewBox={`0 0 ${qr.size} ${qr.size}`}
+                  class="h-44 w-44"
+                  shape-rendering="crispEdges"
+                >
+                  <rect width={qr.size} height={qr.size} fill="#ffffff" />
+                  <path d={qr.path} fill="#000000" />
+                </svg>
+              </div>
+            </div>
+          {/if}
+
+          {#if activeEnrollment.secret}
             <div class="space-y-1">
               <div class="flex items-center justify-between gap-2">
                 <span class="text-xs font-medium uppercase tracking-wider text-zinc-400">
                   Secret Key (Base32)
                 </span>
                 <CopyButton
-                  value={enrollment.secret}
+                  value={activeEnrollment.secret}
                   label="Copy secret"
                   statusMessage="Secret key copied"
                   errorMessage="Could not copy secret key"
@@ -181,7 +242,7 @@
                 class="break-all rounded border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono
                        text-sm tracking-widest text-amber-300"
               >
-                {enrollment.secret}
+                {activeEnrollment.secret}
               </div>
             </div>
           {/if}
@@ -192,7 +253,7 @@
                 otpauth URI
               </span>
               <CopyButton
-                value={enrollment.otpauthUri}
+                value={activeEnrollment.otpauthUri}
                 label="Copy URI"
                 statusMessage="otpauth URI copied"
                 errorMessage="Could not copy otpauth URI"
@@ -204,7 +265,7 @@
               class="break-all rounded border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono
                      text-xs text-zinc-300"
             >
-              {enrollment.otpauthUri}
+              {activeEnrollment.otpauthUri}
             </div>
           </div>
         </div>

@@ -46,6 +46,7 @@
   } from "$lib/run-detail-controls";
   import type { ActionData, PageData } from "./$types";
 
+  const MAX_SSE_RETRIES = 3;
   const PENDING_CHUNKS_MAX = 256;
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
@@ -57,7 +58,7 @@
   let timings = $state<Record<string, JobTestTimings>>({});
   type LiveLog = JobLog & { cargo: CargoLog; commands: CargoTiming[] };
   let logs = $state<Record<string, LiveLog>>({});
-  let connection = $state<StreamConnection>("connecting");
+  let connection = $state<StreamConnection | "disconnected">("connecting");
   let streamProblem = $state<string | null>(null);
   let now = $state(new Date());
   let paused = $state(false);
@@ -181,6 +182,7 @@
     connection = "connecting";
     now = new Date();
     let active = true;
+    let retries = 0;
     const source = new EventSource(`/runs/${currentRunId}/events`);
     const timer = setInterval(() => {
       now = new Date();
@@ -189,6 +191,7 @@
       if (!active) {
         return;
       }
+      retries = 0;
       connection = "live";
     });
     source.addEventListener("reset", () => {
@@ -255,7 +258,17 @@
       if (!active) {
         return;
       }
-      connection = "retrying";
+      retries += 1;
+      if (source.readyState === EventSource.CLOSED || retries > MAX_SSE_RETRIES) {
+        active = false;
+        source.close();
+        clearInterval(timer);
+        connection = "disconnected";
+        unfollowed = {};
+        statusAnnouncement = "Stream disconnected.";
+      } else {
+        connection = "retrying";
+      }
     });
     return () => {
       active = false;
@@ -266,7 +279,7 @@
   });
 
   function togglePause() {
-    if (connection === "ended") {
+    if (connection === "ended" || connection === "disconnected") {
       return;
     }
     paused = !paused;
@@ -441,6 +454,32 @@
     <div class="flex flex-wrap items-center gap-3">
       {#if connection === "ended"}
         <span class="font-mono text-xs text-fg-muted">stream ended</span>
+      {:else if connection === "disconnected"}
+        <span class="font-mono text-xs text-fg-muted" aria-live="polite">
+          <span class="text-rose-400">●</span> disconnected
+        </span>
+        <div class="flex items-center gap-2">
+          <a
+            href={`/login?next=${encodeURIComponent(`/runs/${data.run.id}`)}`}
+            class="inline-flex min-h-9 items-center rounded border border-zinc-700 bg-zinc-900
+                   px-2.5 text-xs font-medium text-zinc-200 transition-colors
+                   hover:border-amber-400/60 hover:text-amber-300"
+          >
+            Sign in again
+          </a>
+          <button
+            type="button"
+            onclick={() => {
+              connection = "connecting";
+              streamGeneration += 1;
+            }}
+            class="inline-flex min-h-9 items-center rounded border border-zinc-700 bg-zinc-900
+                   px-2.5 text-xs font-medium text-zinc-300 transition-colors
+                   hover:border-zinc-600 hover:text-zinc-100"
+          >
+            Reload stream
+          </button>
+        </div>
       {:else}
         <LiveRefreshControl
           paused={connection === "paused"}
@@ -640,7 +679,7 @@
         {job}
         {log}
         {flushed}
-        {connection}
+        connection={connection === "disconnected" ? "ended" : connection}
         unfollowed={unfollowed[job.id] === true}
         onUnfollowedChange={(value) => setUnfollowed(job, value)}
       />

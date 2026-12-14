@@ -36,7 +36,8 @@ function isAdminApiRoute(routeId: RouteId): boolean {
     routeId === "/admin/passkeys/finish" ||
     routeId === "/admin/passkeys/step-up" ||
     routeId === "/admin/permissions/grant" ||
-    routeId === "/admin/permissions/revoke"
+    routeId === "/admin/permissions/revoke" ||
+    routeId === "/runs/[id]/events"
   );
 }
 
@@ -95,6 +96,7 @@ export const handle: Handle = async ({ event, resolve }) => {
         event.locals.session = {
           status: "authenticated",
           publicId: identity.publicId,
+          totpEnabled: identity.totpEnabled,
           token: cookie.token,
         };
       } else if (identity.status === "must_change_password") {
