@@ -19,6 +19,12 @@ commands:
   admin worker revoke --machine <name>
                           revoke an active worker so it cannot lease jobs \
                           (frees name for re-pairing)
+  admin insight create --project <slug> --metric <metric> --scope <scope> \
+[--issue <n>] [--title <text>] [--action <text>] [--baseline-days <n>] \
+[--window-days <n>] [--min-runs <n>] [--threshold <ratio>]
+                          create a tracked CI performance insight from baseline runs
+  admin insight list [--project <slug>]
+                          list tracked insights
   sentinel sweep [--act] [--bodies]
                           run one Sentinel sweep against Grafana and GitHub
   --version               print garimpo version
@@ -60,6 +66,25 @@ pub(crate) enum WorkerCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InsightCreateArgs {
+    pub(crate) project: database::types::ci::CiSlug,
+    pub(crate) target: database::types::insights::InsightTarget,
+    pub(crate) title: database::types::insights::InsightTitle,
+    pub(crate) action: database::types::insights::InsightAction,
+    pub(crate) issue: Option<database::types::PositiveInteger>,
+    pub(crate) baseline_days: u16,
+    pub(crate) threshold_ratio: database::types::insights::ThresholdRatio,
+    pub(crate) reflect_window_days: database::types::insights::ReflectWindowDays,
+    pub(crate) reflect_min_runs: database::types::insights::ReflectMinRuns,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InsightCommand {
+    Create(InsightCreateArgs),
+    List { project: Option<database::types::ci::CiSlug> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum McpTokenCommand {
     Create {
         name: database::types::mcp::McpTokenName,
@@ -97,6 +122,7 @@ pub(crate) enum AdminCommand {
     McpToken(McpTokenCommand),
     PairingToken(PairingTokenCommand),
     Worker(WorkerCommand),
+    Insight(InsightCommand),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +142,9 @@ pub(crate) enum UsageError {
     MissingWorkerSubcommand,
     UnknownWorkerSubcommand,
     InvalidWorkerArgs(&'static str),
+    MissingInsightSubcommand,
+    UnknownInsightSubcommand,
+    InvalidInsightArgs(&'static str),
     MissingSentinelSubcommand,
     UnknownSentinelSubcommand,
     InvalidSentinelSweepArgs(&'static str),
@@ -157,6 +186,15 @@ impl std::fmt::Display for UsageError {
             Self::UnknownWorkerSubcommand => write!(f, "unknown worker subcommand\n\n{USAGE}"),
             Self::InvalidWorkerArgs(reason) => {
                 write!(f, "invalid arguments for 'admin worker': {reason}\n\n{USAGE}")
+            },
+            Self::MissingInsightSubcommand => {
+                write!(f, "missing insight subcommand\n\n{USAGE}")
+            },
+            Self::UnknownInsightSubcommand => {
+                write!(f, "unknown insight subcommand\n\n{USAGE}")
+            },
+            Self::InvalidInsightArgs(reason) => {
+                write!(f, "invalid arguments for 'admin insight': {reason}\n\n{USAGE}")
             },
             Self::MissingSentinelSubcommand => {
                 write!(f, "missing sentinel subcommand\n\n{USAGE}")
@@ -437,6 +475,190 @@ fn parse_worker_revoke(args: &[&str]) -> Result<database::types::ci::WorkerName,
     })
 }
 
+fn parse_insight_create(args: &[&str]) -> Result<InsightCreateArgs, UsageError> {
+    let mut project_raw: Option<&str> = None;
+    let mut metric_raw: Option<&str> = None;
+    let mut scope_raw: Option<&str> = None;
+    let mut issue_raw: Option<&str> = None;
+    let mut title_raw: Option<&str> = None;
+    let mut action_raw: Option<&str> = None;
+    let mut baseline_days_raw: Option<&str> = None;
+    let mut window_days_raw: Option<&str> = None;
+    let mut min_runs_raw: Option<&str> = None;
+    let mut threshold_raw: Option<&str> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index];
+        let flag = arg.split_once('=').map_or(arg, |(name, _)| name);
+        let target_slot: &mut Option<&str> = match flag {
+            "--project" => &mut project_raw,
+            "--metric" => &mut metric_raw,
+            "--scope" => &mut scope_raw,
+            "--issue" => &mut issue_raw,
+            "--title" => &mut title_raw,
+            "--action" => &mut action_raw,
+            "--baseline-days" => &mut baseline_days_raw,
+            "--window-days" => &mut window_days_raw,
+            "--min-runs" => &mut min_runs_raw,
+            "--threshold" => &mut threshold_raw,
+            _ => return Err(UsageError::InvalidInsightArgs("unknown flag or positional argument")),
+        };
+        if target_slot.is_some() {
+            return Err(UsageError::InvalidInsightArgs("duplicate flag"));
+        }
+        let value = next_flag_value(arg, args, &mut index)
+            .ok_or(UsageError::InvalidInsightArgs("flag requires a value"))?;
+        *target_slot = Some(value);
+        index += 1;
+    }
+    let project = project_raw
+        .ok_or(UsageError::InvalidInsightArgs("--project <slug> is required"))
+        .and_then(|raw| {
+            database::types::ci::CiSlug::parse(raw.to_owned()).map_err(|_| {
+                UsageError::InvalidInsightArgs(
+                    "--project must be lowercase alphanumeric words joined by '-'",
+                )
+            })
+        })?;
+    let metric = metric_raw
+        .ok_or(UsageError::InvalidInsightArgs("--metric <metric> is required"))
+        .and_then(|raw| {
+            raw.parse::<database::types::insights::InsightMetric>().map_err(|_| {
+                UsageError::InvalidInsightArgs(
+                    "--metric must be one of run_duration_p50, run_duration_p95, \
+                     job_duration_p50, job_duration_p95, queue_wait_p50, queue_wait_p95, \
+                     worker_utilisation, failure_rate, infra_failure_rate, code_failure_rate, \
+                     flaky_rate",
+                )
+            })
+        })?;
+    let scope = scope_raw
+        .ok_or(UsageError::InvalidInsightArgs("--scope <scope> is required"))
+        .and_then(|raw| {
+            raw.parse::<database::types::insights::InsightScope>().map_err(|_| {
+                UsageError::InvalidInsightArgs(
+                    "--scope must be 'project', 'check:<name>', or 'machine:<name>'",
+                )
+            })
+        })?;
+    let target = database::types::insights::InsightTarget::try_new(metric, scope)
+        .map_err(|_| UsageError::InvalidInsightArgs("--metric and --scope are not compatible"))?;
+    let issue = match issue_raw {
+        Some(raw) => {
+            let trimmed = raw.strip_prefix('#').unwrap_or(raw);
+            let parsed_i32: i32 = trimmed
+                .parse()
+                .map_err(|_| UsageError::InvalidInsightArgs("--issue must be a positive number"))?;
+            let positive = database::types::PositiveInteger::try_from(parsed_i32)
+                .map_err(|_| UsageError::InvalidInsightArgs("--issue must be a positive number"))?;
+            Some(positive)
+        },
+        None => None,
+    };
+    let default_title = format!("Track {} on {}", target.metric(), target.scope());
+    let title_text = title_raw.unwrap_or(&default_title);
+    let title = database::types::insights::InsightTitle::parse(title_text.to_owned())
+        .map_err(|_| UsageError::InvalidInsightArgs("--title must be 1..=200 printable bytes"))?;
+    let default_action = format!("Improve {} for {}", target.metric(), target.scope());
+    let action_text = action_raw.unwrap_or(&default_action);
+    let action = database::types::insights::InsightAction::parse(action_text.to_owned())
+        .map_err(|_| UsageError::InvalidInsightArgs("--action must be 1..=1024 printable bytes"))?;
+    let baseline_days = match baseline_days_raw {
+        Some(raw) => {
+            let parsed: u16 = raw.parse().map_err(|_| {
+                UsageError::InvalidInsightArgs("--baseline-days must be an integer in 1..=365")
+            })?;
+            if !(1..=features::insights::BASELINE_DAYS_MAX).contains(&parsed) {
+                return Err(UsageError::InvalidInsightArgs(
+                    "--baseline-days must be an integer in 1..=365",
+                ));
+            }
+            parsed
+        },
+        None => features::insights::BASELINE_DAYS_DEFAULT,
+    };
+    let reflect_window_days = match window_days_raw {
+        Some(raw) => {
+            let parsed: i16 = raw.parse().map_err(|_| {
+                UsageError::InvalidInsightArgs("--window-days must be an integer in 1..=365")
+            })?;
+            database::types::insights::ReflectWindowDays::try_new(parsed).map_err(|_| {
+                UsageError::InvalidInsightArgs("--window-days must be an integer in 1..=365")
+            })?
+        },
+        None => database::types::insights::ReflectWindowDays::default_days(),
+    };
+    let reflect_min_runs = match min_runs_raw {
+        Some(raw) => {
+            let parsed: i32 = raw.parse().map_err(|_| {
+                UsageError::InvalidInsightArgs("--min-runs must be an integer in 1..=100000")
+            })?;
+            database::types::insights::ReflectMinRuns::try_new(parsed).map_err(|_| {
+                UsageError::InvalidInsightArgs("--min-runs must be an integer in 1..=100000")
+            })?
+        },
+        None => database::types::insights::ReflectMinRuns::default_runs(),
+    };
+    let threshold_ratio = match threshold_raw {
+        Some(raw) => {
+            let parsed: f64 = raw.parse().map_err(|_| {
+                UsageError::InvalidInsightArgs("--threshold must be a number in (0.0, 1.0]")
+            })?;
+            database::types::insights::ThresholdRatio::try_new(parsed).map_err(|_| {
+                UsageError::InvalidInsightArgs("--threshold must be a number in (0.0, 1.0]")
+            })?
+        },
+        None => database::types::insights::ThresholdRatio::DEFAULT,
+    };
+    Ok(InsightCreateArgs {
+        project,
+        target,
+        title,
+        action,
+        issue,
+        baseline_days,
+        threshold_ratio,
+        reflect_window_days,
+        reflect_min_runs,
+    })
+}
+
+fn parse_insight_list(args: &[&str]) -> Result<Option<database::types::ci::CiSlug>, UsageError> {
+    let mut project_raw: Option<&str> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index];
+        if arg == "--project" || arg.starts_with("--project=") {
+            if project_raw.is_some() {
+                return Err(UsageError::InvalidInsightArgs("--project specified twice"));
+            }
+            let value = next_flag_value(arg, args, &mut index)
+                .ok_or(UsageError::InvalidInsightArgs("--project requires a value"))?;
+            project_raw = Some(value);
+        } else {
+            return Err(UsageError::InvalidInsightArgs("unknown flag or positional argument"));
+        }
+        index += 1;
+    }
+    match project_raw {
+        Some(raw) => database::types::ci::CiSlug::parse(raw.to_owned()).map(Some).map_err(|_| {
+            UsageError::InvalidInsightArgs(
+                "--project must be lowercase alphanumeric words joined by '-'",
+            )
+        }),
+        None => Ok(None),
+    }
+}
+
+fn parse_insight(args: &[&str]) -> Result<InsightCommand, UsageError> {
+    match args {
+        [] => Err(UsageError::MissingInsightSubcommand),
+        ["create", rest @ ..] => Ok(InsightCommand::Create(parse_insight_create(rest)?)),
+        ["list", rest @ ..] => Ok(InsightCommand::List { project: parse_insight_list(rest)? }),
+        [_, ..] => Err(UsageError::UnknownInsightSubcommand),
+    }
+}
+
 fn parse_sentinel_sweep(args: &[&str]) -> Result<garimpo::sentinel::sweep::Options, UsageError> {
     let mut options = garimpo::sentinel::sweep::Options::default();
     for &flag in args {
@@ -488,6 +710,9 @@ impl Command {
                 Ok(Self::Admin(AdminCommand::Worker(WorkerCommand::Revoke { machine })))
             },
             ["admin", "worker", _, ..] => Err(UsageError::UnknownWorkerSubcommand),
+            ["admin", "insight", rest @ ..] => {
+                Ok(Self::Admin(AdminCommand::Insight(parse_insight(rest)?)))
+            },
             ["admin", subcommand, rest @ ..] => {
                 let (admin, email_cmd) = match *subcommand {
                     "create" => (AdminCommand::Create, EmailAdminCommand::Create),
@@ -1036,6 +1261,151 @@ async fn worker_revoke(
             Err("admin worker revoke: no worker has that machine name".to_owned())
         },
     }
+}
+
+pub(crate) async fn admin_insight(
+    settings: crate::environment::Settings,
+    command: InsightCommand,
+) -> Result<(), String> {
+    let crate::environment::Settings { database_url, .. } = settings;
+    let (database, close_pool) =
+        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
+    drop(database_url);
+    let mut out = std::io::stdout().lock();
+    let outcome = match command {
+        InsightCommand::Create(args) => insight_create(&database, &sessions, &args, &mut out).await,
+        InsightCommand::List { project } => {
+            insight_list(&database, &sessions, project.as_ref(), &mut out).await
+        },
+    };
+    close_pool.close();
+    close_sessions.close();
+    outcome
+}
+
+async fn insight_create(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    args: &InsightCreateArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    let pool = database.pool();
+    let input = features::insights::CreateInsightInput {
+        project_slug: args.project.clone(),
+        target: args.target.clone(),
+        title: args.title.clone(),
+        action: args.action.clone(),
+        github_issue_number: args.issue,
+        baseline_days: args.baseline_days,
+        threshold_ratio: args.threshold_ratio,
+        reflect_window_days: args.reflect_window_days,
+        reflect_min_runs: args.reflect_min_runs,
+    };
+    let outcome = database::within(
+        database::Budget::of(1),
+        features::insights::create_insight_for_project(&pool, &input),
+    )
+    .await
+    .map_err(|error| format!("admin insight create: {error}"))?;
+    match outcome {
+        features::insights::CreateInsightOutcome::Created(insight) => {
+            let issue_text = match insight.lifecycle.github_issue_number() {
+                Some(number) => format!("#{}", *number),
+                None => "-".to_owned(),
+            };
+            writeln!(
+                out,
+                "created insight #{} ({}) metric={} scope={} baseline={:.4} samples={} issue={}",
+                *insight.id,
+                insight.lifecycle.state(),
+                insight.target.metric(),
+                insight.target.scope(),
+                insight.baseline_value.get(),
+                *insight.baseline_sample_count,
+                issue_text,
+            )
+            .and_then(|()| out.flush())
+            .map_err(|error| format!("the insight was created, and it wasn't shown: {error}"))
+        },
+        features::insights::CreateInsightOutcome::ProjectNotFound => {
+            Err(format!("admin insight create: no project has slug '{}'", args.project.as_str()))
+        },
+    }
+}
+
+async fn insight_list(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    project: Option<&database::types::ci::CiSlug>,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    let pool = database.pool();
+    let limit = std::num::NonZeroU16::new(database::queries::insights::LIST_LIMIT_MAX)
+        .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX is positive"));
+    let insights = match project {
+        Some(slug) => {
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::insights::list_insights_for_project_slug(&pool, slug, limit),
+            )
+            .await
+            .map_err(|error| format!("admin insight list: {error}"))?;
+            match outcome {
+                features::insights::ListProjectInsightsOutcome::Listed(items) => items,
+                features::insights::ListProjectInsightsOutcome::ProjectNotFound => {
+                    return Err(format!(
+                        "admin insight list: no project has slug '{}'",
+                        slug.as_str()
+                    ));
+                },
+            }
+        },
+        None => database::within(
+            database::Budget::of(1),
+            features::insights::list_insights(&pool, None, limit),
+        )
+        .await
+        .map_err(|error| format!("admin insight list: {error}"))?,
+    };
+    for insight in insights {
+        let issue = match insight.lifecycle.github_issue_number() {
+            Some(number) => format!("#{}", *number),
+            None => "-".to_owned(),
+        };
+        let result = match insight.lifecycle.evaluation() {
+            Some(eval) => format!("{:.4}", eval.result_value.get()),
+            None => "-".to_owned(),
+        };
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}",
+            *insight.id,
+            insight.lifecycle.state(),
+            insight.target.metric(),
+            insight.target.scope(),
+            issue,
+            insight.baseline_value.get(),
+            result,
+            insight.title.as_str(),
+        )
+        .map_err(|error| format!("admin insight list: {error}"))?;
+    }
+    out.flush().map_err(|error| format!("admin insight list: {error}"))
 }
 
 const NO_EMAIL: &str = "read no email from stdin";
@@ -2075,5 +2445,128 @@ mod tests {
         assert!(parent_err.contains("parent directory"), "{parent_err}");
 
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn parses_admin_insight_create_and_list_commands() {
+        let parse = |args: &[&str]| {
+            crate::commands::Command::parse(args.iter().map(std::ffi::OsString::from))
+        };
+
+        let created = parse(&[
+            "admin",
+            "insight",
+            "create",
+            "--project",
+            "garimpo",
+            "--metric",
+            "job_duration_p95",
+            "--scope",
+            "check:nix-flake-check",
+            "--issue",
+            "42",
+        ])
+        .unwrap();
+        let crate::commands::Command::Admin(crate::commands::AdminCommand::Insight(
+            crate::commands::InsightCommand::Create(args),
+        )) = created
+        else {
+            panic!("expected insight create command, got {created:?}");
+        };
+        assert_eq!(args.project.as_str(), "garimpo");
+        assert_eq!(args.target.metric(), database::types::insights::InsightMetric::JobDurationP95);
+        assert_eq!(args.target.scope().to_string(), "check:nix-flake-check");
+        assert_eq!(args.issue.map(|n| *n), Some(42));
+        assert_eq!(args.reflect_window_days.days(), 7);
+        assert_eq!(args.reflect_min_runs.runs(), 50);
+
+        let machine_cmd = parse(&[
+            "admin",
+            "insight",
+            "create",
+            "--project=garimpo",
+            "--metric=worker_utilisation",
+            "--scope=machine:homelab-2",
+            "--issue=#99",
+            "--title=Reduce worker saturation",
+            "--action=Split heavy flake checks",
+            "--window-days=14",
+            "--min-runs=25",
+            "--threshold=0.15",
+            "--baseline-days=21",
+        ])
+        .unwrap();
+        let crate::commands::Command::Admin(crate::commands::AdminCommand::Insight(
+            crate::commands::InsightCommand::Create(args),
+        )) = machine_cmd
+        else {
+            panic!("expected insight create command");
+        };
+        assert_eq!(args.target.scope().to_string(), "machine:homelab-2");
+        assert_eq!(args.issue.map(|n| *n), Some(99));
+        assert_eq!(args.title.as_str(), "Reduce worker saturation");
+        assert_eq!(args.action.as_str(), "Split heavy flake checks");
+        assert_eq!(args.baseline_days, 21);
+        assert_eq!(args.reflect_window_days.days(), 14);
+        assert_eq!(args.reflect_min_runs.runs(), 25);
+
+        let listed = parse(&["admin", "insight", "list", "--project", "garimpo"]).unwrap();
+        assert!(matches!(
+            listed,
+            crate::commands::Command::Admin(crate::commands::AdminCommand::Insight(
+                crate::commands::InsightCommand::List { project: Some(_) }
+            ))
+        ));
+        let listed_all = parse(&["admin", "insight", "list"]).unwrap();
+        assert!(matches!(
+            listed_all,
+            crate::commands::Command::Admin(crate::commands::AdminCommand::Insight(
+                crate::commands::InsightCommand::List { project: None }
+            ))
+        ));
+
+        for bad in [
+            &["admin", "insight"][..],
+            &["admin", "insight", "delete"][..],
+            &["admin", "insight", "create", "--project", "garimpo"][..],
+            &[
+                "admin",
+                "insight",
+                "create",
+                "--project",
+                "garimpo",
+                "--metric",
+                "worker_utilisation",
+                "--scope",
+                "check:clippy",
+            ][..],
+            &[
+                "admin",
+                "insight",
+                "create",
+                "--project",
+                "garimpo",
+                "--metric",
+                "run_duration_p95",
+                "--scope",
+                "machine:homelab-2",
+            ][..],
+            &[
+                "admin",
+                "insight",
+                "create",
+                "--project",
+                "garimpo",
+                "--metric",
+                "flaky_rate",
+                "--scope",
+                "project",
+                "--issue",
+                "0",
+            ][..],
+        ] {
+            let error = parse(bad).unwrap_err();
+            assert!(error.to_string().ends_with(crate::commands::USAGE), "{bad:?}: {error}");
+        }
     }
 }

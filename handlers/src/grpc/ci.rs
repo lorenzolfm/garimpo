@@ -1249,6 +1249,8 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const RERUN_JOB_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const WATCH_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const STREAM_JOB_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const GET_PROJECT_PERFORMANCE_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_INSIGHTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
 
     type WatchRunStream = ChannelStream<crate::proto::WatchRunResponse>;
     type StreamJobLogsStream = ChannelStream<crate::proto::StreamJobLogsResponse>;
@@ -1866,6 +1868,336 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             }
         });
         Ok(tonic::Response::new(ChannelStream::new(receiver)))
+    }
+
+    async fn get_project_performance(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetProjectPerformanceRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetProjectPerformanceResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let project_id = database::types::ProjectId::try_from(request.project_id)
+            .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
+        let window_days = match request.window_days {
+            None => features::performance::WINDOW_DAYS_DEFAULT,
+            Some(raw) => {
+                let days = u16::try_from(raw).map_err(|_| {
+                    tonic::Status::invalid_argument(format!(
+                        "window_days must be in 1..={}",
+                        features::performance::WINDOW_DAYS_MAX
+                    ))
+                })?;
+                if days == 0 || days > features::performance::WINDOW_DAYS_MAX {
+                    return Err(tonic::Status::invalid_argument(format!(
+                        "window_days must be in 1..={}",
+                        features::performance::WINDOW_DAYS_MAX
+                    )));
+                }
+                days
+            },
+        };
+        match features::performance::get_project_performance(
+            &self.state.database,
+            project_id,
+            window_days,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            features::performance::GetProjectPerformanceOutcome::Found(performance) => {
+                Ok(tonic::Response::new(proto_project_performance(&performance)))
+            },
+            features::performance::GetProjectPerformanceOutcome::ProjectNotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+        }
+    }
+
+    async fn list_insights(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListInsightsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListInsightsResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let project_id = request
+            .project_id
+            .map(|raw| {
+                database::types::ProjectId::try_from(raw)
+                    .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))
+            })
+            .transpose()?;
+        let limit = parse_limit(
+            request.limit,
+            database::queries::insights::LIST_LIMIT_MAX,
+            database::queries::insights::LIST_LIMIT_MAX,
+        )?;
+        let insights = features::insights::list_insights(&self.state.database, project_id, limit)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        Ok(tonic::Response::new(crate::proto::ListInsightsResponse {
+            insights: insights.iter().map(proto_insight).collect(),
+        }))
+    }
+}
+
+fn format_date_iso(date: time::Date) -> String {
+    format!("{:04}-{:02}-{:02}", date.year(), u8::from(date.month()), date.day())
+}
+
+fn proto_insight_metric(metric: database::types::insights::InsightMetric) -> i32 {
+    let value = match metric {
+        database::types::insights::InsightMetric::RunDurationP50 => {
+            crate::proto::InsightMetric::RunDurationP50
+        },
+        database::types::insights::InsightMetric::RunDurationP95 => {
+            crate::proto::InsightMetric::RunDurationP95
+        },
+        database::types::insights::InsightMetric::JobDurationP50 => {
+            crate::proto::InsightMetric::JobDurationP50
+        },
+        database::types::insights::InsightMetric::JobDurationP95 => {
+            crate::proto::InsightMetric::JobDurationP95
+        },
+        database::types::insights::InsightMetric::QueueWaitP50 => {
+            crate::proto::InsightMetric::QueueWaitP50
+        },
+        database::types::insights::InsightMetric::QueueWaitP95 => {
+            crate::proto::InsightMetric::QueueWaitP95
+        },
+        database::types::insights::InsightMetric::WorkerUtilisation => {
+            crate::proto::InsightMetric::WorkerUtilisation
+        },
+        database::types::insights::InsightMetric::FailureRate => {
+            crate::proto::InsightMetric::FailureRate
+        },
+        database::types::insights::InsightMetric::InfraFailureRate => {
+            crate::proto::InsightMetric::InfraFailureRate
+        },
+        database::types::insights::InsightMetric::CodeFailureRate => {
+            crate::proto::InsightMetric::CodeFailureRate
+        },
+        database::types::insights::InsightMetric::FlakyRate => {
+            crate::proto::InsightMetric::FlakyRate
+        },
+    };
+    value.into()
+}
+
+fn proto_insight_scope(
+    scope: &database::types::insights::InsightScope,
+) -> crate::proto::InsightScope {
+    let inner = match scope {
+        database::types::insights::InsightScope::Project => {
+            crate::proto::insight_scope::Scope::Project(())
+        },
+        database::types::insights::InsightScope::Check(name) => {
+            crate::proto::insight_scope::Scope::CheckName(name.as_str().to_owned())
+        },
+        database::types::insights::InsightScope::Machine(name) => {
+            crate::proto::insight_scope::Scope::MachineName(name.as_str().to_owned())
+        },
+    };
+    crate::proto::InsightScope { scope: Some(inner) }
+}
+
+fn proto_insight_evaluation(
+    evaluation: &database::types::insights::InsightEvaluation,
+) -> crate::proto::InsightEvaluation {
+    crate::proto::InsightEvaluation {
+        result_value: evaluation.result_value.get(),
+        window_start: Some(timestamp_of(evaluation.window_start)),
+        window_end: Some(timestamp_of(evaluation.window_end)),
+        sample_count: u32::try_from(*evaluation.sample_count)
+            .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32")),
+        evaluated_at: Some(timestamp_of(evaluation.evaluated_at)),
+    }
+}
+
+fn proto_insight(insight: &database::queries::insights::Insight) -> crate::proto::Insight {
+    let lifecycle = match &insight.lifecycle {
+        database::types::insights::InsightLifecycle::Open { github_issue_number } => {
+            crate::proto::insight::Lifecycle::Open(crate::proto::InsightOpenState {
+                github_issue_number: github_issue_number.map(|number| {
+                    u32::try_from(*number)
+                        .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32"))
+                }),
+            })
+        },
+        database::types::insights::InsightLifecycle::Tracking {
+            github_issue_number,
+            tracking_started_at,
+        } => crate::proto::insight::Lifecycle::Tracking(crate::proto::InsightTrackingState {
+            github_issue_number: u32::try_from(**github_issue_number)
+                .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
+            tracking_started_at: Some(timestamp_of(*tracking_started_at)),
+        }),
+        database::types::insights::InsightLifecycle::Improved {
+            github_issue_number,
+            tracking_started_at,
+            evaluation,
+        } => crate::proto::insight::Lifecycle::Improved(crate::proto::InsightResolvedState {
+            github_issue_number: u32::try_from(**github_issue_number)
+                .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
+            tracking_started_at: Some(timestamp_of(*tracking_started_at)),
+            evaluation: Some(proto_insight_evaluation(evaluation)),
+        }),
+        database::types::insights::InsightLifecycle::NoChange {
+            github_issue_number,
+            tracking_started_at,
+            evaluation,
+        } => crate::proto::insight::Lifecycle::NoChange(crate::proto::InsightResolvedState {
+            github_issue_number: u32::try_from(**github_issue_number)
+                .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
+            tracking_started_at: Some(timestamp_of(*tracking_started_at)),
+            evaluation: Some(proto_insight_evaluation(evaluation)),
+        }),
+        database::types::insights::InsightLifecycle::Worse {
+            github_issue_number,
+            tracking_started_at,
+            evaluation,
+        } => crate::proto::insight::Lifecycle::Worse(crate::proto::InsightResolvedState {
+            github_issue_number: u32::try_from(**github_issue_number)
+                .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
+            tracking_started_at: Some(timestamp_of(*tracking_started_at)),
+            evaluation: Some(proto_insight_evaluation(evaluation)),
+        }),
+    };
+    crate::proto::Insight {
+        id: *insight.id,
+        project_id: *insight.project_id,
+        metric: proto_insight_metric(insight.target.metric()),
+        scope: Some(proto_insight_scope(insight.target.scope())),
+        title: insight.title.as_str().to_owned(),
+        action: insight.action.as_str().to_owned(),
+        baseline_value: insight.baseline_value.get(),
+        baseline_window_start: Some(timestamp_of(insight.baseline_window_start)),
+        baseline_window_end: Some(timestamp_of(insight.baseline_window_end)),
+        baseline_sample_count: u32::try_from(*insight.baseline_sample_count)
+            .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32")),
+        threshold_ratio: insight.threshold_ratio.get(),
+        reflect_window_days: u32::try_from(insight.reflect_window_days.days())
+            .unwrap_or_else(|_| unreachable!("ReflectWindowDays fits in u32")),
+        reflect_min_runs: insight.reflect_min_runs.runs(),
+        lifecycle: Some(lifecycle),
+        created_at: Some(timestamp_of(insight.created_at)),
+        updated_at: Some(timestamp_of(insight.updated_at)),
+    }
+}
+
+fn proto_daily_duration(
+    point: &features::performance::DailyDurationPoint,
+) -> crate::proto::DailyDurationPoint {
+    crate::proto::DailyDurationPoint {
+        date: format_date_iso(point.date),
+        sample_count: point.sample_count,
+        p50_seconds: point.p50_seconds,
+        p95_seconds: point.p95_seconds,
+    }
+}
+
+fn proto_worker_status(status: database::types::ci::WorkerStatus) -> i32 {
+    let value = match status {
+        database::types::ci::WorkerStatus::Online => crate::proto::WorkerStatus::Online,
+        database::types::ci::WorkerStatus::Offline => crate::proto::WorkerStatus::Offline,
+        database::types::ci::WorkerStatus::Draining => crate::proto::WorkerStatus::Draining,
+        database::types::ci::WorkerStatus::Revoked => crate::proto::WorkerStatus::Revoked,
+    };
+    value.into()
+}
+
+fn proto_project_performance(
+    perf: &features::performance::ProjectPerformance,
+) -> crate::proto::GetProjectPerformanceResponse {
+    crate::proto::GetProjectPerformanceResponse {
+        project: Some(proto_project(&perf.project)),
+        window_start: Some(timestamp_of(perf.window_start)),
+        window_end: Some(timestamp_of(perf.window_end)),
+        summary: Some(crate::proto::PerformanceSummary {
+            total_runs: perf.summary.total_runs,
+            run_p50_seconds: perf.summary.run_p50_seconds,
+            run_p95_seconds: perf.summary.run_p95_seconds,
+            queue_wait_p50_seconds: perf.summary.queue_wait_p50_seconds,
+            queue_wait_p95_seconds: perf.summary.queue_wait_p95_seconds,
+            total_terminal_jobs: perf.summary.total_terminal_jobs,
+            infra_failures: perf.summary.infra_failures,
+            code_failures: perf.summary.code_failures,
+            infra_failure_rate: perf.summary.infra_failure_rate,
+            code_failure_rate: perf.summary.code_failure_rate,
+            flaky_pairs: perf.summary.flaky_pairs,
+            evaluated_pairs: perf.summary.evaluated_pairs,
+            flaky_rate: perf.summary.flaky_rate,
+        }),
+        run_duration_daily: perf.run_duration_daily.iter().map(proto_daily_duration).collect(),
+        check_duration_series: perf
+            .check_duration_series
+            .iter()
+            .map(|series| crate::proto::CheckDurationSeries {
+                check_name: series.check_name.clone(),
+                sample_count: series.sample_count,
+                p50_seconds: series.p50_seconds,
+                p95_seconds: series.p95_seconds,
+                infra_failures: series.infra_failures,
+                code_failures: series.code_failures,
+                evaluated_commits: series.evaluated_commits,
+                flaky_commits: series.flaky_commits,
+                daily: series.daily.iter().map(proto_daily_duration).collect(),
+            })
+            .collect(),
+        queue_wait_daily: perf.queue_wait_daily.iter().map(proto_daily_duration).collect(),
+        worker_utilisation: perf
+            .worker_utilisation
+            .iter()
+            .map(|series| crate::proto::WorkerUtilisationSeries {
+                worker_id: *series.worker_id,
+                worker_name: series.worker_name.clone(),
+                status: proto_worker_status(series.status),
+                max_concurrency: series.max_concurrency,
+                total_busy_seconds: series.total_busy_seconds,
+                overall_utilisation: series.overall_utilisation,
+                daily: series
+                    .daily
+                    .iter()
+                    .map(|point| crate::proto::DailyWorkerUtilisation {
+                        date: format_date_iso(point.date),
+                        busy_seconds: point.busy_seconds,
+                        capacity_seconds: point.capacity_seconds,
+                        utilisation: point.utilisation,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        failure_rate_daily: perf
+            .failure_rate_daily
+            .iter()
+            .map(|point| crate::proto::DailyFailurePoint {
+                date: format_date_iso(point.date),
+                total_jobs: point.total_jobs,
+                succeeded_jobs: point.succeeded_jobs,
+                infra_failures: point.infra_failures,
+                code_failures: point.code_failures,
+                infra_failure_rate: point.infra_failure_rate,
+                code_failure_rate: point.code_failure_rate,
+            })
+            .collect(),
+        flaky_rate_daily: perf
+            .flaky_rate_daily
+            .iter()
+            .map(|point| crate::proto::DailyFlakyPoint {
+                date: format_date_iso(point.date),
+                evaluated_pairs: point.evaluated_pairs,
+                flaky_pairs: point.flaky_pairs,
+                flaky_rate: point.flaky_rate,
+            })
+            .collect(),
+        flaky_checks: perf
+            .flaky_checks
+            .iter()
+            .map(|item| crate::proto::FlakyCheckSummary {
+                check_name: item.check_name.clone(),
+                evaluated_commits: item.evaluated_commits,
+                flaky_commits: item.flaky_commits,
+                flaky_rate: item.flaky_rate,
+            })
+            .collect(),
+        insights: perf.insights.iter().map(proto_insight).collect(),
     }
 }
 

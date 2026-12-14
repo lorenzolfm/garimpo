@@ -1,8 +1,16 @@
 import { env } from "$env/dynamic/private";
 import type { WorkerStatusName, WorkerView } from "$lib/machines";
+import type {
+  InsightMetricName,
+  InsightScopeView,
+  InsightView,
+  ProjectPerformanceView,
+} from "$lib/performance";
 import type { LogChunkView, LogStreamName, JobView, RunView } from "$lib/runs";
-import type { Job, JobLogChunk, Project, Run, Worker } from "$lib/proto/garimpo/v1/types";
+import type { GetProjectPerformanceResponse } from "$lib/proto/garimpo/v1/control";
+import type { Insight, Job, JobLogChunk, Project, Run, Worker } from "$lib/proto/garimpo/v1/types";
 import {
+  InsightMetric,
   JobKind,
   JobLogStream,
   JobState,
@@ -274,4 +282,228 @@ export async function projectSlugs(): Promise<Record<string, string>> {
     slugs[project.id.toString()] = project.slug;
   }
   return slugs;
+}
+
+function insightMetricName(metric: InsightMetric): InsightMetricName {
+  switch (metric) {
+    case InsightMetric.RUN_DURATION_P50:
+      return "run_duration_p50";
+    case InsightMetric.RUN_DURATION_P95:
+      return "run_duration_p95";
+    case InsightMetric.JOB_DURATION_P50:
+      return "job_duration_p50";
+    case InsightMetric.JOB_DURATION_P95:
+      return "job_duration_p95";
+    case InsightMetric.QUEUE_WAIT_P50:
+      return "queue_wait_p50";
+    case InsightMetric.QUEUE_WAIT_P95:
+      return "queue_wait_p95";
+    case InsightMetric.WORKER_UTILISATION:
+      return "worker_utilisation";
+    case InsightMetric.FAILURE_RATE:
+      return "failure_rate";
+    case InsightMetric.INFRA_FAILURE_RATE:
+      return "infra_failure_rate";
+    case InsightMetric.CODE_FAILURE_RATE:
+      return "code_failure_rate";
+    case InsightMetric.FLAKY_RATE:
+      return "flaky_rate";
+    default:
+      return "run_duration_p95";
+  }
+}
+
+function insightScopeView(scope: Insight["scope"]): InsightScopeView {
+  switch (scope?.scope.oneofKind) {
+    case "checkName":
+      return { kind: "check", name: scope.scope.checkName };
+    case "machineName":
+      return { kind: "machine", name: scope.scope.machineName };
+    default:
+      return { kind: "project" };
+  }
+}
+
+export function insightView(insight: Insight): InsightView {
+  let state: InsightView["state"] = "open";
+  let githubIssueNumber: number | null = null;
+  let trackingStartedAt: string | null = null;
+  let resultValue: number | null = null;
+  let resultWindowStart: string | null = null;
+  let resultWindowEnd: string | null = null;
+  let resultSampleCount: number | null = null;
+  let evaluatedAt: string | null = null;
+
+  switch (insight.lifecycle.oneofKind) {
+    case "open":
+      state = "open";
+      githubIssueNumber = insight.lifecycle.open.githubIssueNumber ?? null;
+      break;
+    case "tracking":
+      state = "tracking";
+      githubIssueNumber = insight.lifecycle.tracking.githubIssueNumber;
+      trackingStartedAt = iso(insight.lifecycle.tracking.trackingStartedAt);
+      break;
+    case "improved":
+    case "noChange":
+    case "worse": {
+      const resolved =
+        insight.lifecycle.oneofKind === "improved"
+          ? insight.lifecycle.improved
+          : insight.lifecycle.oneofKind === "noChange"
+            ? insight.lifecycle.noChange
+            : insight.lifecycle.worse;
+      state =
+        insight.lifecycle.oneofKind === "improved"
+          ? "improved"
+          : insight.lifecycle.oneofKind === "noChange"
+            ? "no_change"
+            : "worse";
+      githubIssueNumber = resolved.githubIssueNumber;
+      trackingStartedAt = iso(resolved.trackingStartedAt);
+      if (resolved.evaluation) {
+        resultValue = resolved.evaluation.resultValue;
+        resultWindowStart = iso(resolved.evaluation.windowStart);
+        resultWindowEnd = iso(resolved.evaluation.windowEnd);
+        resultSampleCount = resolved.evaluation.sampleCount;
+        evaluatedAt = iso(resolved.evaluation.evaluatedAt);
+      }
+      break;
+    }
+    default:
+      break;
+  }
+
+  return {
+    id: insight.id.toString(),
+    projectId: insight.projectId.toString(),
+    metric: insightMetricName(insight.metric),
+    scope: insightScopeView(insight.scope),
+    title: insight.title,
+    action: insight.action,
+    baselineValue: insight.baselineValue,
+    baselineWindowStart: iso(insight.baselineWindowStart),
+    baselineWindowEnd: iso(insight.baselineWindowEnd),
+    baselineSampleCount: insight.baselineSampleCount,
+    thresholdRatio: insight.thresholdRatio,
+    reflectWindowDays: insight.reflectWindowDays,
+    reflectMinRuns: insight.reflectMinRuns,
+    state,
+    githubIssueNumber,
+    trackingStartedAt,
+    resultValue,
+    resultWindowStart,
+    resultWindowEnd,
+    resultSampleCount,
+    evaluatedAt,
+    createdAt: iso(insight.createdAt),
+    updatedAt: iso(insight.updatedAt),
+  };
+}
+
+export function projectPerformanceView(
+  response: GetProjectPerformanceResponse,
+): ProjectPerformanceView {
+  const project = response.project;
+  const summary = response.summary;
+  return {
+    project: {
+      id: (project?.id ?? 0n).toString(),
+      slug: project?.slug ?? "",
+      repository: project ? `${project.githubOwner}/${project.githubRepo}` : "",
+    },
+    windowStart: iso(response.windowStart),
+    windowEnd: iso(response.windowEnd),
+    summary: {
+      totalRuns: summary?.totalRuns ?? 0,
+      runP50Seconds: summary?.runP50Seconds ?? null,
+      runP95Seconds: summary?.runP95Seconds ?? null,
+      queueWaitP50Seconds: summary?.queueWaitP50Seconds ?? null,
+      queueWaitP95Seconds: summary?.queueWaitP95Seconds ?? null,
+      totalTerminalJobs: summary?.totalTerminalJobs ?? 0,
+      infraFailures: summary?.infraFailures ?? 0,
+      codeFailures: summary?.codeFailures ?? 0,
+      infraFailureRate: summary?.infraFailureRate ?? 0,
+      codeFailureRate: summary?.codeFailureRate ?? 0,
+      flakyPairs: summary?.flakyPairs ?? 0,
+      evaluatedPairs: summary?.evaluatedPairs ?? 0,
+      flakyRate: summary?.flakyRate ?? 0,
+    },
+    runDurationDaily: response.runDurationDaily.map((d) => ({
+      date: d.date,
+      sampleCount: d.sampleCount,
+      p50Seconds: d.p50Seconds ?? null,
+      p95Seconds: d.p95Seconds ?? null,
+    })),
+    checkDurationSeries: response.checkDurationSeries.map((c) => ({
+      checkName: c.checkName,
+      sampleCount: c.sampleCount,
+      p50Seconds: c.p50Seconds ?? null,
+      p95Seconds: c.p95Seconds ?? null,
+      infraFailures: c.infraFailures,
+      codeFailures: c.codeFailures,
+      evaluatedCommits: c.evaluatedCommits,
+      flakyCommits: c.flakyCommits,
+      daily: c.daily.map((d) => ({
+        date: d.date,
+        sampleCount: d.sampleCount,
+        p50Seconds: d.p50Seconds ?? null,
+        p95Seconds: d.p95Seconds ?? null,
+      })),
+    })),
+    queueWaitDaily: response.queueWaitDaily.map((d) => ({
+      date: d.date,
+      sampleCount: d.sampleCount,
+      p50Seconds: d.p50Seconds ?? null,
+      p95Seconds: d.p95Seconds ?? null,
+    })),
+    workerUtilisation: response.workerUtilisation.map((w) => ({
+      workerId: w.workerId.toString(),
+      workerName: w.workerName,
+      status: workerStatusName(w.status),
+      maxConcurrency: w.maxConcurrency,
+      totalBusySeconds: w.totalBusySeconds,
+      overallUtilisation: w.overallUtilisation,
+      daily: w.daily.map((d) => ({
+        date: d.date,
+        busySeconds: d.busySeconds,
+        capacitySeconds: d.capacitySeconds,
+        utilisation: d.utilisation,
+      })),
+    })),
+    failureRateDaily: response.failureRateDaily.map((d) => ({
+      date: d.date,
+      totalJobs: d.totalJobs,
+      succeededJobs: d.succeededJobs,
+      infraFailures: d.infraFailures,
+      codeFailures: d.codeFailures,
+      infraFailureRate: d.infraFailureRate,
+      codeFailureRate: d.codeFailureRate,
+    })),
+    flakyRateDaily: response.flakyRateDaily.map((d) => ({
+      date: d.date,
+      evaluatedPairs: d.evaluatedPairs,
+      flakyPairs: d.flakyPairs,
+      flakyRate: d.flakyRate,
+    })),
+    flakyChecks: response.flakyChecks.map((item) => ({
+      checkName: item.checkName,
+      evaluatedCommits: item.evaluatedCommits,
+      flakyCommits: item.flakyCommits,
+      flakyRate: item.flakyRate,
+    })),
+    insights: response.insights.map(insightView),
+  };
+}
+
+export async function getProjectPerformance(
+  projectId: bigint,
+  windowDays: number,
+): Promise<ProjectPerformanceView> {
+  const client = control();
+  const response = await unary(client, client.getProjectPerformance, {
+    projectId,
+    windowDays,
+  });
+  return projectPerformanceView(response);
 }

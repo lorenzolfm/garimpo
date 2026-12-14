@@ -102,7 +102,12 @@ impl Scheduler {
         let mut tasks = stop::Tasks::new();
         let (draining, drain) = stop::Draining::within(&tasks);
         tasks.spawn("crons", |stop| {
-            garimpo::cron::run(schedule, garimpo::cron::Context { database }, draining, stop)
+            garimpo::cron::run(
+                schedule,
+                garimpo::cron::Context { database, github: None },
+                draining,
+                stop,
+            )
         });
         Self { drain: Some(drain), tasks }
     }

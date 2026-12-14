@@ -93,6 +93,10 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 .await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Insight(command)) => {
+            crate::commands::admin_insight(crate::environment::Settings::read()?, command).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
         crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(options)) => {
             let settings = crate::environment::SentinelSettings::read()?;
             Ok(crate::commands::sentinel_sweep(settings, options).await?)
@@ -296,8 +300,13 @@ async fn serve(
         });
         let (leader_outbox, leader_sessions, leader_draining) =
             (databases.outbox.clone(), databases.sessions.clone(), draining.clone());
-        let (cron_context, crons_draining) =
-            (garimpo::cron::Context { database: databases.crons.clone() }, draining.clone());
+        let (cron_context, crons_draining) = (
+            garimpo::cron::Context {
+                database: databases.crons.clone(),
+                github: github_client.clone(),
+            },
+            draining.clone(),
+        );
         tasks.spawn("crons", |stop| {
             garimpo::cron::run(schedule, cron_context, crons_draining, stop)
         });

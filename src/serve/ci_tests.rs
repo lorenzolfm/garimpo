@@ -977,3 +977,182 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
     assert_eq!(completed.job.unwrap().state, i32::from(crate::proto::JobState::Succeeded));
     assert_eq!(completed.run.unwrap().state, i32::from(crate::proto::RunState::Succeeded));
 }
+
+#[tokio::test]
+async fn control_grpc_returns_project_performance_and_insights() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker_client = WorkerClient::new(channel);
+
+    let issued = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec![],
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: Some("homelab-2".to_owned()),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: issued.token,
+            name: "homelab-2".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 16,
+                memory_mib: 32_768,
+                disk_free_mib: 100_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: true,
+                podman: true,
+                docker: false,
+                attic: true,
+            }),
+            labels: vec![],
+            max_concurrency: 4,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "garimpo".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "garimpo".to_owned(),
+            github_repo_id: 9001,
+            installation_id: 8001,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: vec![],
+            config_override_toml: None,
+            enabled: true,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let triggered = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "nix-flake-check".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: vec![],
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: vec![],
+                spec_json: "{}".to_owned(),
+                max_attempts: None,
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(triggered.jobs.len(), 1);
+
+    let leased = worker_client
+        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    let job_id = leased.job.unwrap().id;
+    let lease_id = leased.lease_id;
+    let renewed = worker_client
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id,
+                lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!renewed.cancel_requested);
+    let completed = worker_client
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+                stats: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(completed.run.unwrap().state, i32::from(crate::proto::RunState::Succeeded));
+
+    let perf = control
+        .get_project_performance(crate::proto::GetProjectPerformanceRequest {
+            project_id: project.id,
+            window_days: Some(7),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(perf.project.unwrap().slug, "garimpo");
+    assert_eq!(perf.summary.unwrap().total_runs, 1);
+    assert_eq!(perf.check_duration_series.len(), 1);
+    assert_eq!(perf.check_duration_series[0].check_name, "nix-flake-check");
+    assert_eq!(perf.worker_utilisation.len(), 1);
+    assert_eq!(perf.worker_utilisation[0].worker_name, "homelab-2");
+
+    let listed = control
+        .list_insights(crate::proto::ListInsightsRequest {
+            project_id: Some(project.id),
+            limit: Some(50),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.insights.len(), 0);
+
+    let missing = control
+        .get_project_performance(crate::proto::GetProjectPerformanceRequest {
+            project_id: 999_999,
+            window_days: Some(7),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), tonic::Code::NotFound);
+
+    let bad_window = control
+        .get_project_performance(crate::proto::GetProjectPerformanceRequest {
+            project_id: project.id,
+            window_days: Some(365),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_window.code(), tonic::Code::InvalidArgument);
+}

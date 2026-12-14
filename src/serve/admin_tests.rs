@@ -1412,7 +1412,24 @@ fn the_oneofs_of_a_response_are_a_permission_s_and_a_cron_s() {
             (path("ListCrons"), "crons.switch".to_owned()),
         ]
     );
-    assert_eq!(public, Vec::<(String, String)>::new());
+    assert_eq!(
+        public,
+        [
+            (
+                "/garimpo.v1.ControlService/GetProjectPerformance".to_owned(),
+                "insights.lifecycle".to_owned(),
+            ),
+            (
+                "/garimpo.v1.ControlService/GetProjectPerformance".to_owned(),
+                "insights.scope.scope".to_owned(),
+            ),
+            ("/garimpo.v1.ControlService/ListInsights".to_owned(), "insights.lifecycle".to_owned()),
+            (
+                "/garimpo.v1.ControlService/ListInsights".to_owned(),
+                "insights.scope.scope".to_owned(),
+            ),
+        ]
+    );
 }
 
 #[tokio::test]
