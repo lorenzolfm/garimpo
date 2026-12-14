@@ -2,6 +2,8 @@ use http_body_util::BodyExt as _;
 use rustls_pki_types::pem::PemObject as _;
 
 pub const DEFAULT_API_BASE_URL: &str = "https://api.github.com";
+pub const GITHUB_API_VERSION: &str = "2022-11-28";
+pub const GITHUB_ACCEPT: &str = "application/vnd.github+json";
 
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2_500);
 const TOKEN_CACHE_TTL: std::time::Duration = std::time::Duration::from_mins(50);
@@ -9,6 +11,7 @@ const TOKEN_CACHE_ENTRIES_MAX: usize = 64;
 const ACCESS_TOKEN_BYTES_MAX: usize = 4_096;
 const RESPONSE_BODY_MAX_BYTES: usize = 1024 * 1024;
 const RESPONSE_FRAMES_MAX: usize = 4_096;
+const URL_MAX_LEN: usize = 2_048;
 const ERROR_BODY_SNIPPET_MAX_BYTES: usize = 512;
 const CA_CERT_PEM_BYTES_MAX: usize = 4 * 1024 * 1024;
 const CA_BUNDLE_CANDIDATES: &[&str] = &[
@@ -18,8 +21,6 @@ const CA_BUNDLE_CANDIDATES: &[&str] = &[
     "/etc/ssl/cert.pem",
 ];
 const USER_AGENT: &str = "garimpo";
-const GITHUB_API_VERSION: &str = "2022-11-28";
-const GITHUB_ACCEPT: &str = "application/vnd.github+json";
 
 const _: () =
     assert!(REQUEST_TIMEOUT.as_millis() * 3 < database::queries::outbox::HANDLING_MAX.as_millis());
@@ -69,6 +70,16 @@ impl ApiBaseUrl {
     }
 
     #[must_use]
+    pub fn host_header(&self) -> &str {
+        &self.authority
+    }
+
+    #[must_use]
+    pub fn connect_authority(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
+    #[must_use]
     fn full_path(&self, suffix: &str) -> String {
         assert!(suffix.starts_with('/'));
         if self.base_path.is_empty() {
@@ -90,6 +101,9 @@ impl std::str::FromStr for ApiBaseUrl {
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         let trimmed = raw.trim();
+        if trimmed.len() > URL_MAX_LEN {
+            return Err(format!("must be at most {URL_MAX_LEN} bytes"));
+        }
         let (scheme, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
             (Scheme::Https, rest)
         } else if let Some(rest) = trimmed.strip_prefix("http://") {
@@ -100,8 +114,8 @@ impl std::str::FromStr for ApiBaseUrl {
         if !rest.bytes().all(|byte| byte.is_ascii_graphic()) {
             return Err("must contain only printable ASCII characters".to_owned());
         }
-        if rest.contains('?') || rest.contains('#') || rest.contains('@') {
-            return Err("must not contain query, fragment, or userinfo".to_owned());
+        if rest.contains(['?', '#', '@', '\\']) {
+            return Err("must not contain query, fragment, userinfo, or backslash".to_owned());
         }
         let (authority, path) = match rest.split_once('/') {
             Some((authority, path)) => (authority, format!("/{}", path.trim_end_matches('/'))),
@@ -195,6 +209,196 @@ impl std::str::FromStr for DetailsBaseUrl {
 }
 
 #[derive(Debug)]
+pub enum TransportError {
+    TlsConfig(String),
+    Transport(String),
+    Timeout { after: std::time::Duration },
+    InvalidResponse(String),
+}
+
+impl std::fmt::Display for TransportError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TlsConfig(message) => write!(formatter, "TLS config error: {message}"),
+            Self::Transport(message) => write!(formatter, "HTTP transport error: {message}"),
+            Self::Timeout { after } => write!(formatter, "no answer within {after:?}"),
+            Self::InvalidResponse(message) => write!(formatter, "invalid HTTP response: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for TransportError {}
+
+pub struct TransportRequest<'a> {
+    pub method: http::Method,
+    pub path_and_query: &'a str,
+    pub authorization: http::HeaderValue,
+    pub accept: &'static str,
+    pub user_agent: &'static str,
+    pub extra_headers: &'a [(http::HeaderName, http::HeaderValue)],
+    pub json_body: Option<bytes::Bytes>,
+}
+
+#[derive(Clone)]
+pub struct HttpTransport {
+    base_url: ApiBaseUrl,
+    tls: Option<std::sync::Arc<rustls::ClientConfig>>,
+    request_timeout: std::time::Duration,
+    response_body_max_bytes: usize,
+    response_frames_max: usize,
+}
+
+impl std::fmt::Debug for HttpTransport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HttpTransport")
+            .field("base_url", &self.base_url)
+            .field("request_timeout", &self.request_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HttpTransport {
+    pub fn new(
+        base_url: ApiBaseUrl,
+        ca_cert_file: Option<&std::path::Path>,
+        request_timeout: std::time::Duration,
+        response_body_max_bytes: usize,
+    ) -> Result<Self, TransportError> {
+        assert!(!request_timeout.is_zero());
+        assert!(response_body_max_bytes > 0);
+        let tls = match base_url.scheme {
+            Scheme::Http => None,
+            Scheme::Https => Some(std::sync::Arc::new(load_tls_config(ca_cert_file)?)),
+        };
+        let response_frames_max = response_body_max_bytes.div_ceil(256).max(RESPONSE_FRAMES_MAX);
+        Ok(Self { base_url, tls, request_timeout, response_body_max_bytes, response_frames_max })
+    }
+
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        assert!(!timeout.is_zero());
+        self.request_timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub const fn base_url(&self) -> &ApiBaseUrl {
+        &self.base_url
+    }
+
+    pub async fn send(
+        &self,
+        request: TransportRequest<'_>,
+    ) -> Result<(http::StatusCode, bytes::Bytes), TransportError> {
+        assert!(request.path_and_query.starts_with('/'));
+        let uri_path = self.base_url.full_path(request.path_and_query);
+        let mut builder = http::Request::builder()
+            .method(request.method)
+            .uri(&uri_path)
+            .header(http::header::HOST, &self.base_url.authority)
+            .header(http::header::AUTHORIZATION, request.authorization)
+            .header(http::header::ACCEPT, request.accept)
+            .header(http::header::USER_AGENT, request.user_agent)
+            .header(http::header::CONNECTION, "close");
+        for (name, value) in request.extra_headers {
+            builder = builder.header(name, value);
+        }
+        let payload = match request.json_body {
+            Some(bytes) => {
+                builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+                bytes
+            },
+            None => bytes::Bytes::new(),
+        };
+        let http_request = builder
+            .body(http_body_util::Full::new(payload))
+            .map_err(|error| TransportError::Transport(format!("request build failed: {error}")))?;
+
+        tokio::time::timeout(self.request_timeout, self.execute(http_request))
+            .await
+            .map_err(|_| TransportError::Timeout { after: self.request_timeout })?
+    }
+
+    async fn execute(
+        &self,
+        request: http::Request<http_body_util::Full<bytes::Bytes>>,
+    ) -> Result<(http::StatusCode, bytes::Bytes), TransportError> {
+        let connect_host =
+            self.base_url.host.trim_start_matches('[').trim_end_matches(']').to_owned();
+        let tcp = tokio::net::TcpStream::connect((connect_host.as_str(), self.base_url.port))
+            .await
+            .map_err(|error| TransportError::Transport(format!("connect failed: {error}")))?;
+        drop(tcp.set_nodelay(true));
+
+        let (response, driver) = if let Some(tls_config) = self.tls.as_ref() {
+            let server_name = rustls_pki_types::ServerName::try_from(connect_host)
+                .map_err(|error| TransportError::TlsConfig(format!("invalid host: {error}")))?;
+            let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::clone(tls_config));
+            let tls_stream = connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|error| TransportError::Transport(format!("TLS handshake: {error}")))?;
+            let io = hyper_util::rt::TokioIo::new(tls_stream);
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+                .await
+                .map_err(|error| TransportError::Transport(format!("HTTP handshake: {error}")))?;
+            let driver = AbortOnDrop(tokio::spawn(async move {
+                drop(conn.await);
+            }));
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|error| TransportError::Transport(format!("HTTP send: {error}")))?;
+            (response, driver)
+        } else {
+            let io = hyper_util::rt::TokioIo::new(tcp);
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+                .await
+                .map_err(|error| TransportError::Transport(format!("HTTP handshake: {error}")))?;
+            let driver = AbortOnDrop(tokio::spawn(async move {
+                drop(conn.await);
+            }));
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|error| TransportError::Transport(format!("HTTP send: {error}")))?;
+            (response, driver)
+        };
+
+        let status = response.status();
+        let mut body = Vec::new();
+        let mut incoming = response.into_body();
+        let mut frames: usize = 0;
+        while let Some(frame) = incoming
+            .frame()
+            .await
+            .transpose()
+            .map_err(|error| TransportError::Transport(format!("body read: {error}")))?
+        {
+            frames += 1;
+            if frames > self.response_frames_max {
+                return Err(TransportError::InvalidResponse(format!(
+                    "response exceeded {} HTTP frames",
+                    self.response_frames_max
+                )));
+            }
+            if let Some(chunk) = frame.data_ref() {
+                if body.len().saturating_add(chunk.len()) > self.response_body_max_bytes {
+                    return Err(TransportError::InvalidResponse(format!(
+                        "response body exceeded {} bytes",
+                        self.response_body_max_bytes
+                    )));
+                }
+                body.extend_from_slice(chunk);
+            }
+        }
+        drop(driver);
+        Ok((status, bytes::Bytes::from(body)))
+    }
+}
+
+#[derive(Debug)]
 pub enum GithubError {
     Jwt(crate::github::jwt::JwtError),
     TlsConfig(String),
@@ -226,6 +430,17 @@ impl std::error::Error for GithubError {}
 impl From<crate::github::jwt::JwtError> for GithubError {
     fn from(error: crate::github::jwt::JwtError) -> Self {
         Self::Jwt(error)
+    }
+}
+
+impl From<TransportError> for GithubError {
+    fn from(error: TransportError) -> Self {
+        match error {
+            TransportError::TlsConfig(message) => Self::TlsConfig(message),
+            TransportError::Transport(message) => Self::Transport(message),
+            TransportError::Timeout { .. } => Self::Timeout,
+            TransportError::InvalidResponse(message) => Self::InvalidResponse(message),
+        }
     }
 }
 
@@ -299,10 +514,8 @@ impl Drop for AbortOnDrop {
 pub struct Client {
     app_id: database::types::PositiveBigint,
     private_key: crate::github::jwt::AppPrivateKey,
-    api_base: ApiBaseUrl,
+    transport: HttpTransport,
     details_base_url: DetailsBaseUrl,
-    tls: Option<std::sync::Arc<rustls::ClientConfig>>,
-    request_timeout: std::time::Duration,
     check_tokens: std::sync::Arc<tokio::sync::Mutex<std::collections::BTreeMap<i64, CachedToken>>>,
 }
 
@@ -311,7 +524,7 @@ impl std::fmt::Debug for Client {
         formatter
             .debug_struct("GithubClient")
             .field("app_id", &*self.app_id)
-            .field("api_base", &self.api_base)
+            .field("api_base", self.transport.base_url())
             .field("details_base_url", &self.details_base_url)
             .finish_non_exhaustive()
     }
@@ -325,17 +538,13 @@ impl Client {
         details_base_url: DetailsBaseUrl,
         ca_cert_file: Option<&std::path::Path>,
     ) -> Result<Self, GithubError> {
-        let tls = match api_base.scheme {
-            Scheme::Http => None,
-            Scheme::Https => Some(std::sync::Arc::new(load_tls_config(ca_cert_file)?)),
-        };
+        let transport =
+            HttpTransport::new(api_base, ca_cert_file, REQUEST_TIMEOUT, RESPONSE_BODY_MAX_BYTES)?;
         Ok(Self {
             app_id,
             private_key,
-            api_base,
+            transport,
             details_base_url,
-            tls,
-            request_timeout: REQUEST_TIMEOUT,
             check_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
             )),
@@ -483,24 +692,28 @@ impl Client {
     {
         let encoded = serde_json::to_vec(payload)
             .map_err(|error| GithubError::Transport(format!("JSON encode failed: {error}")))?;
-        let uri_path = self.api_base.full_path(path);
         let auth_header = zeroize::Zeroizing::new(format!("Bearer {bearer}"));
-        let request = http::Request::builder()
-            .method(method)
-            .uri(&uri_path)
-            .header(http::header::HOST, &self.api_base.authority)
-            .header(http::header::AUTHORIZATION, auth_header.as_str())
-            .header(http::header::ACCEPT, GITHUB_ACCEPT)
-            .header(http::header::USER_AGENT, USER_AGENT)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .header("x-github-api-version", GITHUB_API_VERSION)
-            .body(http_body_util::Full::new(bytes::Bytes::from(encoded)))
-            .map_err(|error| GithubError::Transport(format!("request build failed: {error}")))?;
+        let mut authorization = http::HeaderValue::from_str(auth_header.as_str())
+            .map_err(|error| GithubError::Transport(format!("invalid bearer token: {error}")))?;
+        authorization.set_sensitive(true);
         drop(auth_header);
+        let extra_headers = [(
+            http::HeaderName::from_static("x-github-api-version"),
+            http::HeaderValue::from_static(GITHUB_API_VERSION),
+        )];
 
-        let (status, body) = tokio::time::timeout(self.request_timeout, self.execute(request))
-            .await
-            .map_err(|_| GithubError::Timeout)??;
+        let (status, body) = self
+            .transport
+            .send(TransportRequest {
+                method,
+                path_and_query: path,
+                authorization,
+                accept: GITHUB_ACCEPT,
+                user_agent: USER_AGENT,
+                extra_headers: &extra_headers,
+                json_body: Some(bytes::Bytes::from(encoded)),
+            })
+            .await?;
 
         if !status.is_success() {
             let snippet = truncate_snippet(&body, ERROR_BODY_SNIPPET_MAX_BYTES);
@@ -509,81 +722,6 @@ impl Client {
 
         serde_json::from_slice(&body)
             .map_err(|error| GithubError::InvalidResponse(format!("JSON decode failed: {error}")))
-    }
-
-    async fn execute(
-        &self,
-        request: http::Request<http_body_util::Full<bytes::Bytes>>,
-    ) -> Result<(http::StatusCode, Vec<u8>), GithubError> {
-        let connect_host =
-            self.api_base.host.trim_start_matches('[').trim_end_matches(']').to_owned();
-        let tcp = tokio::net::TcpStream::connect((connect_host.as_str(), self.api_base.port))
-            .await
-            .map_err(|error| GithubError::Transport(format!("connect failed: {error}")))?;
-        drop(tcp.set_nodelay(true));
-
-        let (response, driver) = if let Some(tls_config) = self.tls.as_ref() {
-            let server_name = rustls_pki_types::ServerName::try_from(connect_host)
-                .map_err(|error| GithubError::TlsConfig(format!("invalid host: {error}")))?;
-            let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::clone(tls_config));
-            let tls_stream = connector
-                .connect(server_name, tcp)
-                .await
-                .map_err(|error| GithubError::Transport(format!("TLS handshake: {error}")))?;
-            let io = hyper_util::rt::TokioIo::new(tls_stream);
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-                .await
-                .map_err(|error| GithubError::Transport(format!("HTTP handshake: {error}")))?;
-            let driver = AbortOnDrop(tokio::spawn(async move {
-                drop(conn.await);
-            }));
-            let response = sender
-                .send_request(request)
-                .await
-                .map_err(|error| GithubError::Transport(format!("HTTP send: {error}")))?;
-            (response, driver)
-        } else {
-            let io = hyper_util::rt::TokioIo::new(tcp);
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-                .await
-                .map_err(|error| GithubError::Transport(format!("HTTP handshake: {error}")))?;
-            let driver = AbortOnDrop(tokio::spawn(async move {
-                drop(conn.await);
-            }));
-            let response = sender
-                .send_request(request)
-                .await
-                .map_err(|error| GithubError::Transport(format!("HTTP send: {error}")))?;
-            (response, driver)
-        };
-
-        let status = response.status();
-        let mut body = Vec::new();
-        let mut incoming = response.into_body();
-        let mut frames: usize = 0;
-        while let Some(frame) = incoming
-            .frame()
-            .await
-            .transpose()
-            .map_err(|error| GithubError::Transport(format!("body read: {error}")))?
-        {
-            frames += 1;
-            if frames > RESPONSE_FRAMES_MAX {
-                return Err(GithubError::InvalidResponse(format!(
-                    "response exceeded {RESPONSE_FRAMES_MAX} HTTP frames"
-                )));
-            }
-            if let Some(chunk) = frame.data_ref() {
-                if body.len().saturating_add(chunk.len()) > RESPONSE_BODY_MAX_BYTES {
-                    return Err(GithubError::InvalidResponse(format!(
-                        "response body exceeded {RESPONSE_BODY_MAX_BYTES} bytes"
-                    )));
-                }
-                body.extend_from_slice(chunk);
-            }
-        }
-        drop(driver);
-        Ok((status, body))
     }
 }
 
@@ -630,7 +768,7 @@ impl features::github::CloneTokenMinter for Client {
 
 fn load_tls_config(
     ca_cert_file: Option<&std::path::Path>,
-) -> Result<rustls::ClientConfig, GithubError> {
+) -> Result<rustls::ClientConfig, TransportError> {
     let pem_bytes = if let Some(path) = ca_cert_file {
         read_ca_file(path)?
     } else {
@@ -643,7 +781,9 @@ fn load_tls_config(
             }
         }
         loaded.ok_or_else(|| {
-            GithubError::TlsConfig("no CA certificate bundle found; set SSL_CERT_FILE".to_owned())
+            TransportError::TlsConfig(
+                "no CA certificate bundle found; set SSL_CERT_FILE".to_owned(),
+            )
         })?
     };
 
@@ -651,15 +791,15 @@ fn load_tls_config(
     let mut added: usize = 0;
     for parsed in rustls_pki_types::CertificateDer::pem_slice_iter(&pem_bytes) {
         let cert = parsed.map_err(|error| {
-            GithubError::TlsConfig(format!("failed to parse CA certificate PEM: {error}"))
+            TransportError::TlsConfig(format!("failed to parse CA certificate PEM: {error}"))
         })?;
-        roots
-            .add(cert)
-            .map_err(|error| GithubError::TlsConfig(format!("invalid CA certificate: {error}")))?;
+        roots.add(cert).map_err(|error| {
+            TransportError::TlsConfig(format!("invalid CA certificate: {error}"))
+        })?;
         added += 1;
     }
     if added == 0 {
-        return Err(GithubError::TlsConfig(
+        return Err(TransportError::TlsConfig(
             "CA certificate bundle contained zero certificates".to_owned(),
         ));
     }
@@ -667,7 +807,7 @@ fn load_tls_config(
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|error| GithubError::TlsConfig(format!("TLS protocol setup: {error}")))?
+        .map_err(|error| TransportError::TlsConfig(format!("TLS protocol setup: {error}")))?
         .with_root_certificates(roots)
         .with_no_client_auth()
         .pipe(Ok)
@@ -681,20 +821,20 @@ trait Pipe: Sized {
 
 impl<T> Pipe for T {}
 
-fn read_ca_file(path: &std::path::Path) -> Result<Vec<u8>, GithubError> {
+fn read_ca_file(path: &std::path::Path) -> Result<Vec<u8>, TransportError> {
     use std::io::Read as _;
 
     let file = std::fs::File::open(path).map_err(|error| {
-        GithubError::TlsConfig(format!("cannot open CA bundle {}: {error}", path.display()))
+        TransportError::TlsConfig(format!("cannot open CA bundle {}: {error}", path.display()))
     })?;
     let limit = u64::try_from(CA_CERT_PEM_BYTES_MAX + 1)
         .unwrap_or_else(|_| unreachable!("CA_CERT_PEM_BYTES_MAX fits in u64"));
     let mut bytes = Vec::new();
     file.take(limit).read_to_end(&mut bytes).map_err(|error| {
-        GithubError::TlsConfig(format!("cannot read CA bundle {}: {error}", path.display()))
+        TransportError::TlsConfig(format!("cannot read CA bundle {}: {error}", path.display()))
     })?;
     if bytes.len() > CA_CERT_PEM_BYTES_MAX {
-        return Err(GithubError::TlsConfig(format!(
+        return Err(TransportError::TlsConfig(format!(
             "CA bundle {} exceeds {CA_CERT_PEM_BYTES_MAX} bytes",
             path.display()
         )));
