@@ -223,6 +223,38 @@ impl<W: Watch> Hub<W> {
         builder.hub()
     }
 
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn available_permits(&self) -> usize {
+        self.0.bounds.streams.available_permits()
+    }
+
+    #[cfg(feature = "testing")]
+    pub fn open_for_test(&self, key: &W::Key, first: W::Value) -> Opened<W> {
+        let bounds = &self.0.bounds;
+        if bounds.stop.is_closed() {
+            return Opened::Refused(Refused::Stopping);
+        }
+        let Ok(permit) = std::sync::Arc::clone(&bounds.streams).try_acquire_owned() else {
+            return Opened::Refused(Refused::Full);
+        };
+        let mut subscription = self.subscribe(key.clone(), permit);
+        let versioned = Versioned { version: Version::new(1), value: first };
+        let held = self.0.lock();
+        let Some(sender) = held.sender(key) else {
+            unreachable!("a key is held while it has a watcher: {key:?}");
+        };
+        offer(sender, Some(versioned));
+        drop(held);
+        let first = match &*subscription.receiver().borrow_and_update() {
+            Slot::Present(first) => first.clone(),
+            Slot::Gone => return Opened::NotFound,
+            Slot::Unread => unreachable!("an offer of a value leaves one held"),
+        };
+        let sent = Sent::after_sending::<W>(&first, self.0.bounds.idle_max);
+        Opened::Watching { first: first.value, watcher: Watcher { subscription, sent } }
+    }
+
     pub async fn open(
         &self,
         database: &database::Pool,

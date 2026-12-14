@@ -41,6 +41,7 @@
   let unfollowed = $state<Record<string, boolean>>({});
 
   const decoders = new Map<string, TextDecoder>();
+  const lastSeq = new Map<string, bigint>();
 
   function decoderFor(jobId: string, stream: LogStreamName): TextDecoder {
     const key = `${jobId}:${stream}`;
@@ -53,6 +54,12 @@
   }
 
   function append(chunk: LogChunkView) {
+    const seq = BigInt(chunk.seq);
+    const previous = lastSeq.get(chunk.jobId);
+    if (previous !== undefined && seq <= previous) {
+      return;
+    }
+    lastSeq.set(chunk.jobId, seq);
     const binary = atob(chunk.data);
     const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
     const text = decoderFor(chunk.jobId, chunk.stream)
@@ -78,6 +85,7 @@
     source.addEventListener("reset", () => {
       logs = {};
       decoders.clear();
+      lastSeq.clear();
       problems = [];
     });
     source.addEventListener("run", (event) => {

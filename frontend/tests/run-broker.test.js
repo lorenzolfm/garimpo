@@ -1,0 +1,611 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { after, before, describe, it } from "node:test";
+import { createServer } from "vite";
+
+/** @type {import("vite").ViteDevServer} */
+let vite;
+/** @type {typeof import("../src/lib/server/run-broker")} */
+let brokerMod;
+/** @type {typeof import("../src/lib/proto/garimpo/v1/types")} */
+let protoTypes;
+
+/**
+ * Minimal EventEmitter-backed mock matching @grpc/grpc-js ClientReadableStream
+ * for watchRun and streamJobLogs.
+ */
+class MockGrpcStream extends EventEmitter {
+  constructor() {
+    super();
+    this.cancelled = false;
+    this.ended = false;
+  }
+
+  /** @param {unknown} message */
+  pushData(message) {
+    if (!this.cancelled && !this.ended) {
+      this.emit("data", message);
+    }
+  }
+
+  finish() {
+    if (!this.cancelled && !this.ended) {
+      this.ended = true;
+      this.emit("end");
+    }
+  }
+
+  /** @param {unknown} error */
+  fail(error) {
+    if (!this.cancelled && !this.ended) {
+      this.ended = true;
+      this.emit("error", error);
+    }
+  }
+
+  cancel() {
+    if (this.cancelled || this.ended) {
+      return;
+    }
+    this.cancelled = true;
+    this.ended = true;
+    const err = Object.assign(new Error("1 CANCELLED: Cancelled on client"), {
+      code: 1,
+      details: "Cancelled on client",
+    });
+    this.emit("error", err);
+  }
+}
+
+/**
+ * @param {number | bigint} id
+ * @param {number} state
+ */
+function makeRun(id, state) {
+  return {
+    id: BigInt(id),
+    projectId: 1n,
+    triggerEvent: protoTypes.RunTriggerEvent.PUSH,
+    refName: "refs/heads/main",
+    headSha: "a".repeat(40),
+    actor: "lorenzolfm",
+    state,
+    createdAt: undefined,
+    startedAt: undefined,
+    finishedAt: undefined,
+    cancelReason: undefined,
+  };
+}
+
+/**
+ * @param {number | bigint} id
+ * @param {number} state
+ * @param {string} [name]
+ */
+function makeJob(id, state, name = `job-${id}`) {
+  return {
+    id: BigInt(id),
+    name,
+    kind: protoTypes.JobKind.STEP,
+    state,
+    attempt: 1,
+    maxAttempts: 1,
+    workerId: 1n,
+    exitCode: undefined,
+    summaryMarkdown: undefined,
+    leaseExpiresAt: undefined,
+    startedAt: undefined,
+    finishedAt: undefined,
+  };
+}
+
+/**
+ * @param {number | bigint} jobId
+ * @param {number | bigint} seq
+ * @param {string} [text]
+ */
+function makeChunk(jobId, seq, text = `line-${seq}\n`) {
+  return {
+    jobId: BigInt(jobId),
+    seq: BigInt(seq),
+    stream: protoTypes.JobLogStream.STDOUT,
+    data: new TextEncoder().encode(text),
+  };
+}
+
+class MockControlClient {
+  /** @param {Map<string, Array<{ jobId: bigint, seq: bigint, stream: number, data: Uint8Array }>>} [historicalChunksByJob] */
+  constructor(historicalChunksByJob = new Map()) {
+    /** @type {Array<{ request: any, stream: MockGrpcStream }>} */
+    this.watchCalls = [];
+    /** @type {Array<{ request: any, stream: MockGrpcStream }>} */
+    this.logCalls = [];
+    this.historicalChunksByJob = historicalChunksByJob;
+    this.replayedChunkCount = 0;
+  }
+
+  /** @param {import("../src/lib/proto/garimpo/v1/control").WatchRunRequest} request */
+  watchRun(request) {
+    const stream = new MockGrpcStream();
+    this.watchCalls.push({ request, stream });
+    return /** @type {any} */ (stream);
+  }
+
+  /** @param {import("../src/lib/proto/garimpo/v1/control").StreamJobLogsRequest} request */
+  streamJobLogs(request) {
+    const stream = new MockGrpcStream();
+    this.logCalls.push({ request, stream });
+    const history = this.historicalChunksByJob.get(request.jobId.toString());
+    if (history !== undefined) {
+      queueMicrotask(() => {
+        for (const chunk of history) {
+          if (request.afterSeq === undefined || chunk.seq > request.afterSeq) {
+            this.replayedChunkCount += 1;
+            stream.pushData({ chunk });
+          }
+        }
+        if (!request.follow) {
+          stream.finish();
+        }
+      });
+    }
+    return /** @type {any} */ (stream);
+  }
+
+  get followLogCalls() {
+    return this.logCalls.filter((call) => call.request.follow === true);
+  }
+
+  get drainLogCalls() {
+    return this.logCalls.filter((call) => call.request.follow === false);
+  }
+}
+
+/**
+ * @typedef {{ id?: string, event: string, data: any }} ParsedSseEvent
+ */
+
+/**
+ * Parses raw SSE frames from a ReadableStreamDefaultReader.
+ */
+class SseCollector {
+  /** @param {Response} response */
+  constructor(response) {
+    assert.ok(response.body !== null, "SSE response must have a body");
+    this.reader = response.body.getReader();
+    this.decoder = new TextDecoder();
+    this.buffer = "";
+    /** @type {ParsedSseEvent[]} */
+    this.events = [];
+    this.done = false;
+    this.pumpPromise = this.pump();
+  }
+
+  async pump() {
+    try {
+      while (true) {
+        const { value, done } = await this.reader.read();
+        if (done) {
+          this.done = true;
+          break;
+        }
+        this.buffer += this.decoder.decode(value, { stream: true });
+        let boundary = this.buffer.indexOf("\n\n");
+        while (boundary !== -1) {
+          const raw = this.buffer.slice(0, boundary);
+          this.buffer = this.buffer.slice(boundary + 2);
+          this.parseFrame(raw);
+          boundary = this.buffer.indexOf("\n\n");
+        }
+      }
+    } catch {
+      this.done = true;
+    }
+  }
+
+  /** @param {string} raw */
+  parseFrame(raw) {
+    if (raw.startsWith(":")) {
+      return;
+    }
+    let id;
+    let event = "message";
+    let dataStr = "";
+    for (const line of raw.split("\n")) {
+      if (line.startsWith("id: ")) {
+        id = line.slice(4);
+      } else if (line.startsWith("event: ")) {
+        event = line.slice(7);
+      } else if (line.startsWith("data: ")) {
+        dataStr += line.slice(6);
+      }
+    }
+    if (dataStr.length > 0) {
+      this.events.push({ id, event, data: JSON.parse(dataStr) });
+    }
+  }
+
+  /**
+   * @param {(events: ParsedSseEvent[]) => boolean} predicate
+   * @param {number} [timeoutMs]
+   */
+  async waitFor(predicate, timeoutMs = 2_000) {
+    const start = Date.now();
+    while (!predicate(this.events)) {
+      if (Date.now() - start > timeoutMs) {
+        throw new Error(`Timed out waiting for SSE events (got ${this.events.length})`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  }
+
+  async close() {
+    await this.reader.cancel();
+    await this.pumpPromise;
+  }
+}
+
+before(async () => {
+  vite = await createServer({
+    logLevel: "error",
+    server: { middlewareMode: true, hmr: false },
+    appType: "custom",
+  });
+  brokerMod = /** @type {typeof brokerMod} */ (
+    await vite.ssrLoadModule("/src/lib/server/run-broker.ts")
+  );
+  protoTypes = /** @type {typeof protoTypes} */ (
+    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts")
+  );
+});
+
+after(async () => {
+  await vite.close();
+});
+
+describe("parseLastEventId & serializeCursors", () => {
+  it("parses valid jobId:seq cursor maps including seq 0 and rejects malformed values", () => {
+    const parsed = brokerMod.parseLastEventId("102:0,101:42");
+    assert.ok(parsed !== null);
+    assert.equal(parsed.get("101"), 42n);
+    assert.equal(parsed.get("102"), 0n);
+    assert.equal(brokerMod.serializeCursors(parsed), "101:42,102:0");
+
+    assert.equal(brokerMod.parseLastEventId(null), null);
+    assert.equal(brokerMod.parseLastEventId(""), null);
+    assert.equal(brokerMod.parseLastEventId("0:5"), null);
+    assert.equal(brokerMod.parseLastEventId("101:-1"), null);
+    assert.equal(brokerMod.parseLastEventId("abc:1"), null);
+    assert.equal(brokerMod.parseLastEventId("101:1:2"), null);
+  });
+});
+
+describe("RunBrokerRegistry multiplexing and permit bounds", () => {
+  it("multiplexes 16 concurrent subscribers on a 64-job active run into <= 65 upstream streams", async () => {
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const client = new MockControlClient();
+    const runId = 77n;
+
+    const jobs = Array.from({ length: 64 }, (_, i) =>
+      makeJob(1000 + i, protoTypes.JobState.RUNNING),
+    );
+
+    const controllers = [];
+    const collectors = [];
+    for (let i = 0; i < 16; i += 1) {
+      const ac = new AbortController();
+      controllers.push(ac);
+      const request = new Request("http://localhost/runs/77/events", { signal: ac.signal });
+      const response = registry.openEventStream(runId, request, client);
+      collectors.push(new SseCollector(response));
+    }
+
+    assert.equal(client.watchCalls.length, 1, "only 1 WatchRun stream for 16 tabs");
+    assert.equal(registry.brokerCount, 1);
+    assert.equal(registry.subscriberCount(runId), 16);
+
+    client.watchCalls[0].stream.pushData({
+      run: makeRun(runId, protoTypes.RunState.RUNNING),
+      jobs,
+    });
+
+    assert.equal(client.logCalls.length, 64, "at most 1 StreamJobLogs call per active job");
+    assert.equal(client.followLogCalls.length, 64);
+    const peakPermits = client.watchCalls.length + client.followLogCalls.length;
+    assert.ok(peakPermits <= 65, `peak watch permits (${peakPermits}) must be <= 65`);
+
+    // Fan out a log chunk from job 1000 to all 16 subscribers.
+    client.logCalls[0].stream.pushData({ chunk: makeChunk(1000, 0, "hello all\n") });
+
+    await Promise.all(
+      collectors.map((c) => c.waitFor((events) => events.some((e) => e.event === "log"))),
+    );
+
+    for (const collector of collectors) {
+      assert.equal(collector.events[0].event, "reset");
+      const logEvent = collector.events.find((e) => e.event === "log");
+      assert.ok(logEvent);
+      assert.equal(logEvent.id, "1000:0");
+      assert.equal(logEvent.data.jobId, "1000");
+      assert.equal(logEvent.data.seq, "0");
+    }
+
+    // Disconnect all 16 subscribers and confirm immediate idle broker eviction.
+    for (const ac of controllers) {
+      ac.abort();
+    }
+    await Promise.all(collectors.map((c) => c.close()));
+
+    assert.equal(registry.brokerCount, 0, "idle broker must be evicted after last disconnect");
+    assert.equal(client.watchCalls[0].stream.cancelled, true);
+    assert.ok(client.logCalls.every((c) => c.stream.cancelled));
+  });
+
+  it("drains a finished 64-job run with follow: false (0 watch permits) and closes cleanly", async () => {
+    const history = new Map();
+    const jobs = [];
+    for (let i = 0; i < 64; i += 1) {
+      const jobId = 2000 + i;
+      jobs.push(makeJob(jobId, protoTypes.JobState.SUCCEEDED));
+      history.set(String(jobId), [makeChunk(jobId, 0, `done-${i}\n`)]);
+    }
+
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const client = new MockControlClient(history);
+    const runId = 88n;
+
+    const request = new Request("http://localhost/runs/88/events");
+    const response = registry.openEventStream(runId, request, client);
+    const collector = new SseCollector(response);
+
+    client.watchCalls[0].stream.pushData({
+      run: makeRun(runId, protoTypes.RunState.SUCCEEDED),
+      jobs,
+    });
+    client.watchCalls[0].stream.finish();
+
+    await collector.pumpPromise;
+
+    assert.equal(client.followLogCalls.length, 0, "finished run must open 0 follow: true streams");
+    assert.equal(
+      client.drainLogCalls.length,
+      64,
+      "finished run drains all 64 jobs with follow: false",
+    );
+    assert.equal(
+      collector.events.filter((e) => e.event === "log").length,
+      64,
+      "all 64 drained chunks delivered",
+    );
+    assert.equal(collector.events.at(-1)?.event, "end");
+    assert.equal(registry.brokerCount, 0, "broker evicted once stream ends");
+  });
+
+  it("defers QUEUED jobs until active, uses follow: false for terminal jobs, and removes settled handles", async () => {
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const client = new MockControlClient();
+    const runId = 99n;
+
+    const ac = new AbortController();
+    const request = new Request("http://localhost/runs/99/events", { signal: ac.signal });
+    const response = registry.openEventStream(runId, request, client);
+    const collector = new SseCollector(response);
+
+    // Snapshot 1: job 1 is QUEUED, job 2 is FAILED (terminal).
+    client.watchCalls[0].stream.pushData({
+      run: makeRun(runId, protoTypes.RunState.RUNNING),
+      jobs: [makeJob(1, protoTypes.JobState.QUEUED), makeJob(2, protoTypes.JobState.FAILED)],
+    });
+
+    assert.equal(client.logCalls.length, 1, "QUEUED job 1 must not open streamJobLogs");
+    assert.equal(client.logCalls[0].request.jobId, 2n);
+    assert.equal(client.logCalls[0].request.follow, false);
+    assert.equal(registry.activeCallCount(runId), 2, "watchRun + job 2 drain active");
+
+    // Settle job 2 drain call -> handle must be removed from active Set.
+    client.logCalls[0].stream.finish();
+    assert.equal(registry.activeCallCount(runId), 1, "settled handle removed on end");
+
+    // Snapshot 2: job 1 transitions from QUEUED to RUNNING.
+    client.watchCalls[0].stream.pushData({
+      run: makeRun(runId, protoTypes.RunState.RUNNING),
+      jobs: [makeJob(1, protoTypes.JobState.RUNNING), makeJob(2, protoTypes.JobState.FAILED)],
+    });
+
+    assert.equal(client.logCalls.length, 2, "job 1 opens streamJobLogs once active");
+    assert.equal(client.logCalls[1].request.jobId, 1n);
+    assert.equal(client.logCalls[1].request.follow, true);
+    assert.equal(registry.activeCallCount(runId), 2);
+
+    // Settle job 1 and watchRun -> activeCallCount drops to 0.
+    client.logCalls[1].stream.finish();
+    assert.equal(registry.activeCallCount(runId), 1);
+
+    ac.abort();
+    await collector.close();
+    assert.equal(registry.brokerCount, 0);
+  });
+});
+
+describe("Cursor resume via Last-Event-ID", () => {
+  it("resumes after 1,000 chunks without event: reset and replays 0 previously seen chunks (broker evicted)", async () => {
+    const history = new Map();
+    const chunks = Array.from({ length: 1_005 }, (_, seq) => makeChunk(501, seq, `chunk-${seq}\n`));
+    history.set("501", chunks);
+
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0, ringBufferMaxChunks: 128 });
+    const client = new MockControlClient(history);
+    const runId = 500n;
+
+    // Simulate reconnect after tab already saw seq 0..999 (Last-Event-ID: 501:999).
+    const ac = new AbortController();
+    const request = new Request("http://localhost/runs/500/events", {
+      headers: { "last-event-id": "501:999" },
+      signal: ac.signal,
+    });
+    const response = registry.openEventStream(runId, request, client);
+    const collector = new SseCollector(response);
+
+    client.watchCalls[0].stream.pushData({
+      run: makeRun(runId, protoTypes.RunState.RUNNING),
+      jobs: [makeJob(501, protoTypes.JobState.RUNNING)],
+    });
+
+    await collector.waitFor((events) => events.filter((e) => e.event === "log").length === 5);
+
+    assert.equal(
+      collector.events.some((e) => e.event === "reset"),
+      false,
+      "cursor-resumed reconnect must omit event: reset",
+    );
+    assert.equal(client.logCalls.length, 1);
+    assert.equal(client.logCalls[0].request.afterSeq, 999n);
+    assert.equal(client.replayedChunkCount, 5, "0 previously seen chunks transferred from DB");
+
+    const receivedSeqs = collector.events.filter((e) => e.event === "log").map((e) => e.data.seq);
+    assert.deepEqual(receivedSeqs, ["1000", "1001", "1002", "1003", "1004"]);
+    assert.equal(collector.events.at(-1)?.id, "501:1004");
+
+    ac.abort();
+    await collector.close();
+  });
+
+  it("serves missed chunks from the broker ring buffer when covered, or runs one-shot catch-up when evicted", async () => {
+    const history = new Map();
+    const fullHistory = Array.from({ length: 20 }, (_, seq) => makeChunk(601, seq, `c-${seq}\n`));
+    history.set("601", fullHistory);
+
+    // Small ring buffer of 5 chunks to test both hit and miss paths.
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0, ringBufferMaxChunks: 5 });
+    const client = new MockControlClient(history);
+    const runId = 600n;
+
+    // Tab 1 stays connected so broker remains alive.
+    const ac1 = new AbortController();
+    const res1 = registry.openEventStream(
+      runId,
+      new Request("http://localhost/runs/600/events", { signal: ac1.signal }),
+      client,
+    );
+    const col1 = new SseCollector(res1);
+
+    client.watchCalls[0].stream.pushData({
+      run: makeRun(runId, protoTypes.RunState.RUNNING),
+      jobs: [makeJob(601, protoTypes.JobState.RUNNING)],
+    });
+
+    await col1.waitFor((events) => events.filter((e) => e.event === "log").length === 20);
+    assert.equal(client.logCalls.length, 1);
+    const replaysBeforeReconnect = client.replayedChunkCount;
+
+    // Tab 2 reconnects at seq 17 (within ring buffer [15..19]) -> ring buffer hit, 0 DB calls!
+    const ac2 = new AbortController();
+    const res2 = registry.openEventStream(
+      runId,
+      new Request("http://localhost/runs/600/events", {
+        headers: { "last-event-id": "601:17" },
+        signal: ac2.signal,
+      }),
+      client,
+    );
+    const col2 = new SseCollector(res2);
+
+    await col2.waitFor((events) => events.filter((e) => e.event === "log").length === 2);
+    assert.equal(client.logCalls.length, 1, "ring buffer hit must not open a new DB stream");
+    assert.equal(client.replayedChunkCount, replaysBeforeReconnect);
+    assert.equal(
+      col2.events.some((e) => e.event === "reset"),
+      false,
+    );
+    assert.deepEqual(
+      col2.events.filter((e) => e.event === "log").map((e) => e.data.seq),
+      ["18", "19"],
+    );
+
+    // Tab 3 reconnects at seq 10 (evicted from ring buffer [15..19]) -> one-shot follow: false catch-up!
+    const ac3 = new AbortController();
+    const res3 = registry.openEventStream(
+      runId,
+      new Request("http://localhost/runs/600/events", {
+        headers: { "last-event-id": "601:10" },
+        signal: ac3.signal,
+      }),
+      client,
+    );
+    const col3 = new SseCollector(res3);
+
+    await col3.waitFor((events) => events.filter((e) => e.event === "log").length === 9);
+    assert.equal(client.logCalls.length, 2, "ring buffer miss opens one-shot catch-up");
+    assert.equal(client.logCalls[1].request.follow, false);
+    assert.equal(client.logCalls[1].request.afterSeq, 10n);
+    assert.deepEqual(
+      col3.events.filter((e) => e.event === "log").map((e) => e.data.seq),
+      ["11", "12", "13", "14", "15", "16", "17", "18", "19"],
+    );
+
+    // New live chunk arrives and is delivered once to all 3 tabs.
+    client.logCalls[0].stream.pushData({ chunk: makeChunk(601, 20, "live-20\n") });
+    await Promise.all([
+      col1.waitFor((e) => e.some((ev) => ev.event === "log" && ev.data.seq === "20")),
+      col2.waitFor((e) => e.some((ev) => ev.event === "log" && ev.data.seq === "20")),
+      col3.waitFor((e) => e.some((ev) => ev.event === "log" && ev.data.seq === "20")),
+    ]);
+
+    ac1.abort();
+    ac2.abort();
+    ac3.abort();
+    await Promise.all([col1.close(), col2.close(), col3.close()]);
+    assert.equal(registry.brokerCount, 0);
+  });
+});
+
+describe("Slow subscriber eviction", () => {
+  it("evicts a subscriber whose pending queue exceeds maxPendingEvents without affecting healthy subscribers", async () => {
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0, maxPendingEvents: 4 });
+    const client = new MockControlClient();
+    const runId = 700n;
+
+    // Healthy subscriber actively reads.
+    const acHealthy = new AbortController();
+    const resHealthy = registry.openEventStream(
+      runId,
+      new Request("http://localhost/runs/700/events", { signal: acHealthy.signal }),
+      client,
+    );
+    const colHealthy = new SseCollector(resHealthy);
+
+    // Slow subscriber never reads from its Response body.
+    const acSlow = new AbortController();
+    registry.openEventStream(
+      runId,
+      new Request("http://localhost/runs/700/events", { signal: acSlow.signal }),
+      client,
+    );
+
+    assert.equal(registry.subscriberCount(runId), 2);
+
+    client.watchCalls[0].stream.pushData({
+      run: makeRun(runId, protoTypes.RunState.RUNNING),
+      jobs: [makeJob(701, protoTypes.JobState.RUNNING)],
+    });
+
+    // Push more events than maxPendingEvents (4), yielding between chunks so the
+    // healthy reader drains while the slow subscriber accumulates unread frames.
+    for (let seq = 0; seq < 10; seq += 1) {
+      client.logCalls[0].stream.pushData({ chunk: makeChunk(701, seq, `line-${seq}\n`) });
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+
+    await colHealthy.waitFor((events) => events.filter((e) => e.event === "log").length === 10);
+
+    assert.equal(
+      registry.subscriberCount(runId),
+      1,
+      "slow subscriber must be evicted while healthy subscriber remains attached",
+    );
+
+    acHealthy.abort();
+    await colHealthy.close();
+    assert.equal(registry.brokerCount, 0);
+  });
+});

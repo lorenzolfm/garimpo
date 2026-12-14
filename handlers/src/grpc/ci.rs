@@ -1741,7 +1741,11 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             run: Some(proto_run(&first.run)),
             jobs: first.jobs.iter().map(proto_job).collect(),
         };
-        if sender.send(Ok(first_response)).await.is_ok() {
+        let is_last = <features::ci_watch::RunWatch as features::watch::Watch>::is_last(&first);
+        if is_last {
+            drop(watcher);
+            let _ = sender.send(Ok(first_response)).await;
+        } else if sender.send(Ok(first_response)).await.is_ok() {
             tokio::spawn(async move {
                 loop {
                     let next = tokio::select! {
@@ -1788,32 +1792,21 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         let request = request.into_inner();
         let job_id = database::types::JobId::try_from(request.job_id)
             .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
-        let mut cursor = request
+        let cursor = request
             .after_seq
             .map(|seq| {
                 database::types::NonNegativeBigint::try_from(seq)
                     .map_err(|_| tonic::Status::invalid_argument("after_seq must be non-negative"))
             })
             .transpose()?;
-        let mut watcher = if request.follow {
+        let watcher = if request.follow {
             let opened = self
                 .state
                 .job_logs_watch
                 .open(&self.state.database, job_id)
                 .await
                 .map_err(|error| crate::grpc::database_status(&error))?;
-            match opened {
-                features::watch::Opened::Watching { first: _, watcher } => Some(watcher),
-                features::watch::Opened::NotFound => {
-                    return Err(tonic::Status::not_found("job not found"));
-                },
-                features::watch::Opened::Refused(features::watch::Refused::Full) => {
-                    return Err(tonic::Status::resource_exhausted("log stream limit reached"));
-                },
-                features::watch::Opened::Refused(features::watch::Refused::Stopping) => {
-                    return Err(tonic::Status::unavailable("server is shutting down"));
-                },
-            }
+            job_logs_watcher(opened)?
         } else {
             match features::ci_runs::check_job_exists(&self.state.database, job_id)
                 .await
@@ -1827,45 +1820,94 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         };
         let (sender, receiver) = tokio::sync::mpsc::channel(WATCH_BUFFER);
         let pool = self.state.database.clone();
+        let drain = DatabaseLogDrainer { pool, job_id, cursor, sender: sender.clone() };
         tokio::spawn(async move {
-            if !drain_log_pages(&pool, job_id, &mut cursor, &sender).await {
-                return;
-            }
-            let Some(mut watcher) = watcher.take() else {
-                return;
-            };
-            loop {
-                let next = tokio::select! {
-                    biased;
-                    () = sender.closed() => return,
-                    next = watcher.next() => next,
-                };
-                match next {
-                    Ok(_) => {
-                        if !drain_log_pages(&pool, job_id, &mut cursor, &sender).await {
-                            return;
-                        }
-                    },
-                    Err(features::watch::End::Last) => {
-                        let drained = drain_log_pages(&pool, job_id, &mut cursor, &sender).await;
-                        tracing::debug!(job_id = *job_id, drained, "job log stream finished");
-                        return;
-                    },
-                    Err(features::watch::End::Stopped) => {
-                        if sender
-                            .send(Err(tonic::Status::unavailable("server is shutting down")))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        return;
-                    },
-                    Err(features::watch::End::Idle | features::watch::End::Gone) => return,
-                }
-            }
+            drive_job_logs_stream(watcher, job_id, sender, drain).await;
         });
         Ok(tonic::Response::new(ChannelStream::new(receiver)))
+    }
+}
+
+trait DrainLogs: Send {
+    fn drain(&mut self) -> impl std::future::Future<Output = bool> + Send;
+}
+
+struct DatabaseLogDrainer {
+    pool: database::Pool,
+    job_id: database::types::JobId,
+    cursor: Option<database::types::NonNegativeBigint>,
+    sender: tokio::sync::mpsc::Sender<Result<crate::proto::StreamJobLogsResponse, tonic::Status>>,
+}
+
+impl DrainLogs for DatabaseLogDrainer {
+    async fn drain(&mut self) -> bool {
+        drain_log_pages(&self.pool, self.job_id, &mut self.cursor, &self.sender).await
+    }
+}
+
+fn job_logs_watcher(
+    opened: features::watch::Opened<features::ci_watch::JobLogsWatch>,
+) -> Result<Option<features::watch::Watcher<features::ci_watch::JobLogsWatch>>, tonic::Status> {
+    match opened {
+        features::watch::Opened::Watching { first, watcher } => {
+            if <features::ci_watch::JobLogsWatch as features::watch::Watch>::is_last(&first) {
+                drop(watcher);
+                Ok(None)
+            } else {
+                Ok(Some(watcher))
+            }
+        },
+        features::watch::Opened::NotFound => Err(tonic::Status::not_found("job not found")),
+        features::watch::Opened::Refused(features::watch::Refused::Full) => {
+            Err(tonic::Status::resource_exhausted("log stream limit reached"))
+        },
+        features::watch::Opened::Refused(features::watch::Refused::Stopping) => {
+            Err(tonic::Status::unavailable("server is shutting down"))
+        },
+    }
+}
+
+async fn drive_job_logs_stream<D: DrainLogs>(
+    mut watcher: Option<features::watch::Watcher<features::ci_watch::JobLogsWatch>>,
+    job_id: database::types::JobId,
+    sender: tokio::sync::mpsc::Sender<Result<crate::proto::StreamJobLogsResponse, tonic::Status>>,
+    mut log_sink: D,
+) {
+    if !log_sink.drain().await {
+        return;
+    }
+    let Some(mut watcher) = watcher.take() else {
+        return;
+    };
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = sender.closed() => return,
+            next = watcher.next() => next,
+        };
+        match next {
+            Ok(_) => {
+                if !log_sink.drain().await {
+                    return;
+                }
+            },
+            Err(features::watch::End::Last) => {
+                let drained = log_sink.drain().await;
+                tracing::debug!(job_id = *job_id, drained, "job log stream finished");
+                return;
+            },
+            Err(features::watch::End::Stopped) => {
+                if sender
+                    .send(Err(tonic::Status::unavailable("server is shutting down")))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                return;
+            },
+            Err(features::watch::End::Idle | features::watch::End::Gone) => return,
+        }
     }
 }
 
@@ -1908,4 +1950,104 @@ async fn drain_log_pages(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DrainLogs, drive_job_logs_stream, job_logs_watcher};
+
+    struct CheckPermitDrainer {
+        hub: features::watch::Hub<features::ci_watch::JobLogsWatch>,
+        permit_free_during_drain: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl DrainLogs for CheckPermitDrainer {
+        fn drain(&mut self) -> impl std::future::Future<Output = bool> + Send {
+            self.permit_free_during_drain
+                .store(self.hub.available_permits() == 1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(true)
+        }
+    }
+
+    fn cursor_for(
+        job_state: database::types::ci::JobState,
+    ) -> database::queries::ci_runs::JobLogCursor {
+        database::queries::ci_runs::JobLogCursor {
+            job_state,
+            run_version: database::types::PositiveBigint::try_from(1).unwrap(),
+            latest_seq: Some(database::types::NonNegativeBigint::try_from(42).unwrap()),
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_job_logs_releases_permit_before_draining_terminal_job() {
+        let terminal_states = [
+            database::types::ci::JobState::Succeeded,
+            database::types::ci::JobState::Failed,
+            database::types::ci::JobState::Cancelled,
+            database::types::ci::JobState::TimedOut,
+            database::types::ci::JobState::WorkerLost,
+        ];
+
+        for state in terminal_states {
+            let mut builder = features::watch::Builder::bounded(
+                std::num::NonZeroUsize::new(1).unwrap(),
+                std::time::Duration::from_secs(60),
+            );
+            let hub = builder.hub::<features::ci_watch::JobLogsWatch>();
+            let _watches = builder.build();
+            let job_id = database::types::JobId::try_from(101).unwrap();
+
+            assert_eq!(hub.available_permits(), 1);
+            let opened = hub.open_for_test(&job_id, cursor_for(state));
+            assert_eq!(hub.available_permits(), 0, "open holds the single watch permit");
+
+            let watcher = job_logs_watcher(opened).unwrap();
+            assert!(watcher.is_none(), "terminal state {state:?} must drop watcher immediately");
+            assert_eq!(
+                hub.available_permits(),
+                1,
+                "terminal state {state:?} must release watch permit before drain_log_pages starts"
+            );
+
+            let (sender, _receiver) = tokio::sync::mpsc::channel(4);
+            let permit_free_during_drain =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let drainer = CheckPermitDrainer {
+                hub: hub.clone(),
+                permit_free_during_drain: std::sync::Arc::clone(&permit_free_during_drain),
+            };
+            drive_job_logs_stream(watcher, job_id, sender, drainer).await;
+            assert!(
+                permit_free_during_drain.load(std::sync::atomic::Ordering::SeqCst),
+                "watch permit must already be available while draining terminal state {state:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_job_logs_keeps_permit_for_active_job_until_watcher_dropped() {
+        let active_states = [
+            database::types::ci::JobState::Queued,
+            database::types::ci::JobState::Leased,
+            database::types::ci::JobState::Running,
+        ];
+
+        for state in active_states {
+            let mut builder = features::watch::Builder::bounded(
+                std::num::NonZeroUsize::new(1).unwrap(),
+                std::time::Duration::from_secs(60),
+            );
+            let hub = builder.hub::<features::ci_watch::JobLogsWatch>();
+            let _watches = builder.build();
+            let job_id = database::types::JobId::try_from(202).unwrap();
+
+            let opened = hub.open_for_test(&job_id, cursor_for(state));
+            let watcher = job_logs_watcher(opened).unwrap();
+            assert!(watcher.is_some(), "active state {state:?} must retain watcher");
+            assert_eq!(hub.available_permits(), 0, "active state {state:?} must hold permit");
+            drop(watcher);
+            assert_eq!(hub.available_permits(), 1, "dropping watcher must release permit");
+        }
+    }
 }
