@@ -1,14 +1,21 @@
+import { requireAuthenticatedSession } from "$lib/server/auth";
 import { RUNS_LIMIT, grpcProblem, projectSlugs, runView } from "$lib/server/ci";
-import { control, unary } from "$lib/server/grpc";
+import { authMetadata, control, unary } from "$lib/server/grpc";
 import type { PageServerLoad } from "./$types";
 
-export const load: PageServerLoad = async ({ depends }) => {
+export const load: PageServerLoad = async ({ depends, locals }) => {
+  const session = requireAuthenticatedSession(locals);
   depends("garimpo:runs");
   try {
     const client = control();
     const [response, slugs] = await Promise.all([
-      unary(client, client.listRuns, { limit: RUNS_LIMIT }),
-      projectSlugs(),
+      unary(
+        client,
+        client.listRuns,
+        { limit: RUNS_LIMIT },
+        { metadata: authMetadata(session.token) },
+      ),
+      projectSlugs(session.token),
     ]);
     return { pageTitle: "Runs", runs: response.runs.map(runView), slugs, problem: null };
   } catch (caught) {

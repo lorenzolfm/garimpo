@@ -120,7 +120,8 @@ const _: () = {
         index += 1;
     }
     assert!(
-        permissioned == database::queries::admin_user_permissions::PermissionMethod::ALL.len(),
+        permissioned + Permission::CONTROL_PLANE.len()
+            == database::queries::admin_user_permissions::PermissionMethod::ALL.len(),
         "every permission method is a permissioned RPC's"
     );
 };
@@ -141,6 +142,119 @@ impl Permission {
     pub const LIST_CRONS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ListCrons);
 
+    pub const CONTROL_CREATE_PAIRING_TOKEN: Self = Self(
+        database::queries::admin_user_permissions::PermissionMethod::ControlCreatePairingToken,
+    );
+
+    pub const CONTROL_LIST_WORKERS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlListWorkers);
+
+    pub const CONTROL_UPDATE_WORKER: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlUpdateWorker);
+
+    pub const CONTROL_REVOKE_WORKER: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlRevokeWorker);
+
+    pub const CONTROL_LIST_PROJECTS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlListProjects);
+
+    pub const CONTROL_UPSERT_PROJECT: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlUpsertProject);
+
+    pub const CONTROL_UPSERT_PROJECT_SECRET: Self = Self(
+        database::queries::admin_user_permissions::PermissionMethod::ControlUpsertProjectSecret,
+    );
+
+    pub const CONTROL_LIST_RUNS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlListRuns);
+
+    pub const CONTROL_GET_RUN: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlGetRun);
+
+    pub const CONTROL_TRIGGER_RUN: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlTriggerRun);
+
+    pub const CONTROL_CANCEL_RUN: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlCancelRun);
+
+    pub const CONTROL_RERUN_JOB: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlRerunJob);
+
+    pub const CONTROL_WATCH_RUN: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlWatchRun);
+
+    pub const CONTROL_STREAM_JOB_LOGS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlStreamJobLogs);
+
+    pub const PROJECTS_UPSERT_DOMAIN_PROJECT: Self = Self(
+        database::queries::admin_user_permissions::PermissionMethod::ProjectsUpsertDomainProject,
+    );
+
+    pub const PROJECTS_SYNC_PROJECT_CONFIG: Self = Self(
+        database::queries::admin_user_permissions::PermissionMethod::ProjectsSyncProjectConfig,
+    );
+
+    pub const PROJECTS_LIST_DOMAIN_PROJECTS: Self = Self(
+        database::queries::admin_user_permissions::PermissionMethod::ProjectsListDomainProjects,
+    );
+
+    pub const PROJECTS_GET_PROJECT: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ProjectsGetProject);
+
+    pub const PROJECTS_SET_PROJECT_ENABLED: Self = Self(
+        database::queries::admin_user_permissions::PermissionMethod::ProjectsSetProjectEnabled,
+    );
+
+    pub const PROJECTS_SET_TARGET_ENABLED: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ProjectsSetTargetEnabled);
+
+    pub const RUNS_TRIGGER_RUN: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::RunsTriggerRun);
+
+    pub const RUNS_CANCEL_RUN: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::RunsCancelRun);
+
+    pub const RUNS_LIST_RUNS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::RunsListRuns);
+
+    pub const RUNS_GET_RUN: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::RunsGetRun);
+
+    pub const RUNS_LIST_ARTIFACTS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::RunsListArtifacts);
+
+    pub const RUNS_ACKNOWLEDGE_CRASH: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::RunsAcknowledgeCrash);
+
+    pub const CONTROL_PLANE: [Self; 26] = [
+        Self::CONTROL_CREATE_PAIRING_TOKEN,
+        Self::CONTROL_LIST_WORKERS,
+        Self::CONTROL_UPDATE_WORKER,
+        Self::CONTROL_REVOKE_WORKER,
+        Self::CONTROL_LIST_PROJECTS,
+        Self::CONTROL_UPSERT_PROJECT,
+        Self::CONTROL_UPSERT_PROJECT_SECRET,
+        Self::CONTROL_LIST_RUNS,
+        Self::CONTROL_GET_RUN,
+        Self::CONTROL_TRIGGER_RUN,
+        Self::CONTROL_CANCEL_RUN,
+        Self::CONTROL_RERUN_JOB,
+        Self::CONTROL_WATCH_RUN,
+        Self::CONTROL_STREAM_JOB_LOGS,
+        Self::PROJECTS_UPSERT_DOMAIN_PROJECT,
+        Self::PROJECTS_SYNC_PROJECT_CONFIG,
+        Self::PROJECTS_LIST_DOMAIN_PROJECTS,
+        Self::PROJECTS_GET_PROJECT,
+        Self::PROJECTS_SET_PROJECT_ENABLED,
+        Self::PROJECTS_SET_TARGET_ENABLED,
+        Self::RUNS_TRIGGER_RUN,
+        Self::RUNS_CANCEL_RUN,
+        Self::RUNS_LIST_RUNS,
+        Self::RUNS_GET_RUN,
+        Self::RUNS_LIST_ARTIFACTS,
+        Self::RUNS_ACKNOWLEDGE_CRASH,
+    ];
+
     #[must_use]
     pub const fn from_rpc(rpc: Rpc) -> Option<Self> {
         match rpc.permission() {
@@ -150,6 +264,11 @@ impl Permission {
     }
 
     pub fn from_path(path: &str) -> Result<Self, NotAPermission> {
+        if let Some(method) =
+            database::queries::admin_user_permissions::PermissionMethod::from_path(path)
+        {
+            return Ok(Self(method));
+        }
         let name = database::queries::admin_logs::Method::name_of_path(path);
         let rpc = name.and_then(Rpc::named).ok_or(NotAPermission::NoRpc)?;
         Self::from_rpc(rpc).ok_or(NotAPermission::SelfService)
@@ -216,6 +335,22 @@ pub(crate) enum Gated {
     NoSession,
     Ended(database::types::AdminSessionId),
     Checked { session_id: database::types::AdminSessionId, checked: Checked },
+}
+
+pub async fn check(
+    database: &database::Pool,
+    token: &crate::admin_sessions::Token,
+    permission: Permission,
+) -> Result<Check, database::Error> {
+    let digest = token.digest();
+    database
+        .write(async move |connection| {
+            Ok(match gate(connection, &digest, permission).await? {
+                Gated::NoSession | Gated::Ended(_) => Check::NoSession,
+                Gated::Checked { checked, .. } => checked.into(),
+            })
+        })
+        .await
 }
 
 pub(crate) async fn gate(

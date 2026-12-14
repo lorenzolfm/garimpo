@@ -1,10 +1,12 @@
+import { requireAuthenticatedSession } from "$lib/server/auth";
 import { grpcCode, grpcProblem, jobView, listProjects, parseId, runView } from "$lib/server/ci";
-import { control, unary } from "$lib/server/grpc";
+import { authMetadata, control, unary } from "$lib/server/grpc";
 import { status as GrpcStatus } from "@grpc/grpc-js";
 import { error, fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
-export const load: PageServerLoad = async ({ params }) => {
+export const load: PageServerLoad = async ({ locals, params }) => {
+  const session = requireAuthenticatedSession(locals);
   const runId = parseId(params.id);
   if (runId === null) {
     error(404, "No such run.");
@@ -12,8 +14,8 @@ export const load: PageServerLoad = async ({ params }) => {
   try {
     const client = control();
     const [response, projects] = await Promise.all([
-      unary(client, client.getRun, { runId }),
-      listProjects(),
+      unary(client, client.getRun, { runId }, { metadata: authMetadata(session.token) }),
+      listProjects(session.token),
     ]);
     if (response.run === undefined) {
       error(502, "GetRun returned no run.");
@@ -41,17 +43,23 @@ export const load: PageServerLoad = async ({ params }) => {
 };
 
 export const actions: Actions = {
-  cancel: async ({ params }) => {
+  cancel: async ({ locals, params }) => {
+    const session = requireAuthenticatedSession(locals);
     const runId = parseId(params.id);
     if (runId === null) {
       return fail(404, { problem: "No such run." });
     }
     try {
       const client = control();
-      await unary(client, client.cancelRun, {
-        runId,
-        reason: { oneofKind: "userRequested", userRequested: {} },
-      });
+      await unary(
+        client,
+        client.cancelRun,
+        {
+          runId,
+          reason: { oneofKind: "userRequested", userRequested: {} },
+        },
+        { metadata: authMetadata(session.token) },
+      );
     } catch (caught) {
       console.error("CancelRun failed:", caught);
       return fail(502, { problem: grpcProblem(caught) });

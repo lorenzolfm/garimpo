@@ -97,7 +97,11 @@ export function ci(): GarimpoServiceClient {
 export function control(): ControlServiceClient {
   if (!controlClient) {
     controlClient = new ControlServiceClient(
-      parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
+      parseEndpoint(
+        "GARIMPO_ADMIN_GRPC_URL",
+        env.GARIMPO_ADMIN_GRPC_URL,
+        DEV_GARIMPO_ADMIN_GRPC_TARGET,
+      ),
       credentials.createInsecure(),
       CHANNEL_OPTIONS,
     );

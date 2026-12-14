@@ -13,6 +13,13 @@ const ADMIN_PACKAGE: &str = "garimpo.admin.v1";
 
 const ADMIN_SERVICE: &str = "AdminService";
 
+const CONTROL_SERVICES: &[&str] = &["ControlService", "ProjectsService", "RunsService"];
+
+const CONTROL_PROTO_FILES: &[&str] =
+    &["garimpo/v1/control.proto", "garimpo/v1/projects.proto", "garimpo/v1/runs.proto"];
+
+const PUBLIC_PROTO_FILES: &[&str] = &["garimpo/v1/garimpo.proto", "garimpo/v1/worker.proto"];
+
 const ADMIN_STEP_UP_PROOF: &str = ".garimpo.admin.v1.StepUpProof";
 
 const PROTO_ROOT: &str = "../proto";
@@ -118,6 +125,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let descriptors = std::fs::read(&descriptors_path)?;
         whole_package(&mut whole, package, &descriptors)?;
+        if package.name == "garimpo.v1" {
+            let set = prost_types::FileDescriptorSet::decode(&*descriptors)?;
+            let public_set = prost_types::FileDescriptorSet {
+                file: set
+                    .file
+                    .iter()
+                    .filter(|file| !CONTROL_PROTO_FILES.contains(&file.name()))
+                    .cloned()
+                    .collect(),
+            };
+            let control_set = prost_types::FileDescriptorSet {
+                file: set
+                    .file
+                    .into_iter()
+                    .filter(|file| !PUBLIC_PROTO_FILES.contains(&file.name()))
+                    .collect(),
+            };
+            std::fs::write(&descriptors_path, public_set.encode_to_vec())?;
+            std::fs::write(out_dir.join("garimpo.v1.control.bin"), control_set.encode_to_vec())?;
+        }
         if package.name == ADMIN_PACKAGE {
             let set = prost_types::FileDescriptorSet::decode(&*descriptors)?;
             let mut admin_messages = std::collections::BTreeMap::new();
@@ -794,6 +821,15 @@ fn service_trait(
     Ok(())
 }
 
+fn permission_prefix(service: &str) -> Option<&'static str> {
+    match service {
+        "ControlService" => Some("CONTROL"),
+        "ProjectsService" => Some("PROJECTS"),
+        "RunsService" => Some("RUNS"),
+        _ => None,
+    }
+}
+
 fn service_adapter(
     out: &mut String,
     paths: &Paths<'_>,
@@ -802,8 +838,13 @@ fn service_adapter(
     let Paths { proto, whole, .. } = paths;
     let name = service.name();
     let server = format!("{proto}::{}_server::{name}", name.to_snake_case());
+    let control_prefix = permission_prefix(name);
     writeln!(out, "#[tonic::async_trait]")?;
-    writeln!(out, "impl<T: {whole}::{name}> {server} for {HELPERS}::Adapted<T> {{")?;
+    if control_prefix.is_some() {
+        writeln!(out, "impl<T: {whole}::{name}> {server} for {HELPERS}::ControlAdapted<T> {{")?;
+    } else {
+        writeln!(out, "impl<T: {whole}::{name}> {server} for {HELPERS}::Adapted<T> {{")?;
+    }
     for rpc in served(paths, service)? {
         if rpc.streamed {
             let stream = format!("{}Stream", rpc.name);
@@ -820,7 +861,17 @@ fn service_adapter(
             rpc.function,
             answered(&rpc)
         )?;
-        writeln!(out, "        let Self(service) = self;")?;
+        if let Some(prefix) = control_prefix {
+            let perm = format!("{prefix}_{}", rpc.function.to_uppercase());
+            writeln!(out, "        let Self {{ service, gate }} = self;")?;
+            writeln!(
+                out,
+                "        gate.authorize(request.metadata(), \
+                 features::admin_permissions::Permission::{perm}).await?;",
+            )?;
+        } else {
+            writeln!(out, "        let Self(service) = self;")?;
+        }
         let made = if rpc.client_streamed {
             format!("{HELPERS}::stream_request(request)")
         } else {
@@ -843,7 +894,11 @@ fn routes(
     services: &[prost_types::ServiceDescriptorProto],
 ) -> std::fmt::Result {
     let Paths { proto, whole, .. } = paths;
-    let parameters: Vec<String> = services
+    let public_services: Vec<_> =
+        services.iter().filter(|service| !CONTROL_SERVICES.contains(&service.name())).collect();
+    let control_services: Vec<_> =
+        services.iter().filter(|service| CONTROL_SERVICES.contains(&service.name())).collect();
+    let parameters: Vec<String> = public_services
         .iter()
         .map(|service| {
             format!("{}: impl {whole}::{}", service.name().to_snake_case(), service.name())
@@ -851,7 +906,7 @@ fn routes(
         .collect();
     let parameters = parameters.join(", ");
     writeln!(out, "pub(crate) fn routes({parameters}) -> tonic::service::Routes {{")?;
-    for (index, service) in services.iter().enumerate() {
+    for (index, service) in public_services.iter().enumerate() {
         let name = service.name();
         let snake = name.to_snake_case();
         let server = format!("{proto}::{snake}_server::{name}Server");
@@ -863,5 +918,37 @@ fn routes(
         }
     }
     writeln!(out, "}}")?;
-    writeln!(out)
+    writeln!(out)?;
+    if !control_services.is_empty() {
+        let mut control_params = vec![
+            "routes: tonic::service::Routes".to_owned(),
+            "gate: &crate::grpc::admin::ControlGate".to_owned(),
+        ];
+        for service in &control_services {
+            control_params.push(format!(
+                "{}: impl {whole}::{}",
+                service.name().to_snake_case(),
+                service.name()
+            ));
+        }
+        let control_params = control_params.join(", ");
+        writeln!(
+            out,
+            "pub(crate) fn add_control_routes({control_params}) -> tonic::service::Routes {{"
+        )?;
+        writeln!(out, "    routes")?;
+        for service in &control_services {
+            let name = service.name();
+            let snake = name.to_snake_case();
+            let server = format!("{proto}::{snake}_server::{name}Server");
+            let made = format!(
+                "{server}::new({HELPERS}::ControlAdapted {{ service: {snake}, gate: gate.clone() \
+                 }})"
+            );
+            writeln!(out, "        .add_service({made})")?;
+        }
+        writeln!(out, "}}")?;
+        writeln!(out)?;
+    }
+    Ok(())
 }

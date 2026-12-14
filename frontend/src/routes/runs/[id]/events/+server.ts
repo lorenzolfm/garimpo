@@ -1,6 +1,6 @@
 import type { RunSnapshot } from "$lib/runs";
 import { grpcCode, grpcProblem, jobView, logChunkView, parseId, runView } from "$lib/server/ci";
-import { control } from "$lib/server/grpc";
+import { authMetadata, control } from "$lib/server/grpc";
 import type { StreamJobLogsResponse, WatchRunResponse } from "$lib/proto/garimpo/v1/control";
 import { status as GrpcStatus, type ClientReadableStream } from "@grpc/grpc-js";
 import { error } from "@sveltejs/kit";
@@ -9,7 +9,11 @@ import type { RequestHandler } from "./$types";
 const PING_MS = 15_000;
 const JOBS_FOLLOWED_MAX = 64;
 
-export const GET: RequestHandler = ({ params, request }) => {
+export const GET: RequestHandler = ({ locals, params, request }) => {
+  if (locals.session?.status !== "authenticated") {
+    error(401, "Authentication required.");
+  }
+  const sessionToken = locals.session.token;
   const runId = parseId(params.id);
   if (runId === null) {
     error(404, "No such run.");
@@ -76,7 +80,7 @@ export const GET: RequestHandler = ({ params, request }) => {
       logsOpen -= 1;
       endIfDone();
     };
-    const call = client.streamJobLogs({ jobId, follow: true });
+    const call = client.streamJobLogs({ jobId, follow: true }, authMetadata(sessionToken));
     calls.push(call);
     call.on("data", (response: StreamJobLogsResponse) => {
       if (response.chunk !== undefined) {
@@ -99,7 +103,7 @@ export const GET: RequestHandler = ({ params, request }) => {
           controller.enqueue(encoder.encode(": ping\n\n"));
         }
       }, PING_MS);
-      const watch = client.watchRun({ runId });
+      const watch = client.watchRun({ runId }, authMetadata(sessionToken));
       calls.push(watch);
       watch.on("data", (response: WatchRunResponse) => {
         if (response.run === undefined) {

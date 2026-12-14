@@ -39,11 +39,8 @@ fn database_status(error: &database::Error) -> tonic::Status {
 
 #[must_use]
 pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
-    let worker = crate::grpc::ci::WorkerGrpc::new(state.clone());
-    let control = crate::grpc::ci::ControlGrpc::new(state.clone());
-    let projects = crate::grpc::domain::Projects { state: state.clone() };
-    let runs = crate::grpc::domain::Runs { state };
-    crate::grpc::whole::public::routes(Ci, control, worker, projects, runs)
+    let worker = crate::grpc::ci::WorkerGrpc::new(state);
+    crate::grpc::whole::public::routes(Ci, worker)
 }
 
 #[cfg(test)]

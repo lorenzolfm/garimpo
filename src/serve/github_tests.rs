@@ -2,8 +2,24 @@ use base64::Engine as _;
 use hmac::Mac as _;
 use http_body_util::BodyExt as _;
 
-type ControlClient =
-    crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>;
+#[derive(Clone)]
+struct BearerInterceptor {
+    value: tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+}
+
+impl tonic::service::Interceptor for BearerInterceptor {
+    fn call(
+        &mut self,
+        mut request: tonic::Request<()>,
+    ) -> Result<tonic::Request<()>, tonic::Status> {
+        request.metadata_mut().insert("authorization", self.value.clone());
+        Ok(request)
+    }
+}
+
+type ControlClient = crate::proto::control_service_client::ControlServiceClient<
+    tonic::service::interceptor::InterceptedService<tonic::transport::Channel, BearerInterceptor>,
+>;
 type WorkerClient =
     crate::proto::worker_service_client::WorkerServiceClient<tonic::transport::Channel>;
 
@@ -313,6 +329,8 @@ struct WalkingHarness {
     github_client: std::sync::Arc<garimpo::github::Client>,
     webhook_addr: std::net::SocketAddr,
     grpc_url: String,
+    admin_url: String,
+    admin_token: String,
     mock_state: std::sync::Arc<MockGithubState>,
     _mock_handle: tokio::task::JoinHandle<()>,
     _drain: stop::Drain,
@@ -366,6 +384,18 @@ impl WalkingHarness {
 
         let cloned = std::sync::Arc::clone(&github_client);
         let minter: std::sync::Arc<dyn features::github::CloneTokenMinter> = cloned;
+        let schedule =
+            std::sync::Arc::new(garimpo::cron::Schedule::new(garimpo::crons::CRONS).unwrap());
+        let admin_state = handlers::grpc::admin::AdminState {
+            database: public_db.pool(),
+            cipher: std::sync::Arc::clone(&cipher),
+            indexes: std::sync::Arc::clone(&indexes),
+            hasher: std::sync::Arc::new(password::Hasher::new(std::num::NonZeroU8::MIN)),
+            error_floor: "1".parse().unwrap(),
+            trusted_proxies: std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
+            relying_party: std::sync::Arc::new(crate::testing::relying_party()),
+            schedule,
+        };
         let app_state = handlers::state::AppState {
             database: public_db.pool(),
             cipher,
@@ -382,6 +412,8 @@ impl WalkingHarness {
 
         let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let grpc_addr = grpc_listener.local_addr().unwrap();
+        let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin_addr = admin_listener.local_addr().unwrap();
         let webhook_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let webhook_addr = webhook_listener.local_addr().unwrap();
 
@@ -397,14 +429,33 @@ impl WalkingHarness {
         let (draining, drain) = stop::Draining::within(&tasks);
         let watch_sessions = sessions.clone();
         let watch_db = public_db.clone();
+        let admin_app_state = app_state.clone();
+        let admin_draining = draining.clone();
         tasks.spawn("watch", |stop| garimpo::watch::run(watches, watch_db, watch_sessions, stop));
         tasks.spawn("outbox", |stop| garimpo::outbox::run(outbox, outbox_context, sessions, stop));
         tasks.spawn("gRPC", |stop| {
             crate::serve::grpc(grpc_listener, app_state, draining, stop.closed())
         });
+        tasks.spawn("admin gRPC", |stop| {
+            crate::serve::admin_grpc(
+                admin_listener,
+                admin_state,
+                admin_app_state,
+                admin_draining,
+                stop.closed(),
+            )
+        });
         tasks.spawn("webhook", |stop| {
             crate::serve::webhook(webhook_listener, webhook_state, stop.closed())
         });
+
+        let admin_url = format!("http://{admin_addr}");
+        let admin_token = crate::testing::control_admin_token(
+            test_database.database_url(),
+            &admin_url,
+            &features::admin_permissions::Permission::CONTROL_PLANE,
+        )
+        .await;
 
         Self {
             _test_database: test_database,
@@ -412,11 +463,26 @@ impl WalkingHarness {
             github_client,
             webhook_addr,
             grpc_url: format!("http://{grpc_addr}"),
+            admin_url,
+            admin_token,
             mock_state,
             _mock_handle: mock_handle,
             _drain: drain,
             _tasks: tasks,
         }
+    }
+
+    async fn control_client(&self) -> ControlClient {
+        let channel = tonic::transport::Endpoint::from_shared(self.admin_url.clone())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let value = format!("Bearer {}", self.admin_token).parse().unwrap();
+        crate::proto::control_service_client::ControlServiceClient::with_interceptor(
+            channel,
+            BearerInterceptor { value },
+        )
     }
 
     async fn register_garimpo_project(&self, control: &mut ControlClient) -> i64 {
@@ -518,12 +584,7 @@ fn pr_payload(
 #[tokio::test]
 async fn webhook_listener_enforces_route_isolation_hmac_dedup_and_fail_closed_trust() {
     let harness = WalkingHarness::start(false).await;
-    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let mut control = harness.control_client().await;
     let project_id = harness.register_garimpo_project(&mut control).await;
 
     for hidden_path in ["/healthz", "/readyz", "/", "/runs"] {
@@ -825,7 +886,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = harness.control_client().await;
     let mut worker = WorkerClient::new(channel);
     let project_id = harness.register_garimpo_project(&mut control).await;
     assert!(project_id > 0);
@@ -1151,7 +1212,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = harness.control_client().await;
     let mut worker = WorkerClient::new(channel);
     let project_id = harness.register_garimpo_project(&mut control).await;
     assert!(project_id > 0);
@@ -1519,7 +1580,7 @@ installation_id = 777001
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = harness.control_client().await;
     let mut worker = WorkerClient::new(channel);
 
     let listed = control
@@ -1779,7 +1840,7 @@ github_repo_id = 620001
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = harness.control_client().await;
     let mut worker = WorkerClient::new(channel);
 
     {
@@ -1944,12 +2005,7 @@ github_repo_id = 630001
             .unwrap();
     let mut watch_state = initial.into_watch_state();
 
-    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let mut control = harness.control_client().await;
 
     {
         harness
@@ -2102,12 +2158,7 @@ async fn explicit_upsert_installation_id_is_not_overridden_by_stale_cache() {
         )
     );
 
-    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let mut control = harness.control_client().await;
     control
         .upsert_project(crate::proto::UpsertProjectRequest {
             slug: "cached-override".to_owned(),

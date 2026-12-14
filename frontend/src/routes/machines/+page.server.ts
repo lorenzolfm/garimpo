@@ -1,10 +1,12 @@
+import { requireAuthenticatedSession } from "$lib/server/auth";
 import { grpcProblem, listWorkers, workerView } from "$lib/server/ci";
 import type { PageServerLoad } from "./$types";
 
-export const load: PageServerLoad = async ({ depends }) => {
+export const load: PageServerLoad = async ({ depends, locals }) => {
+  const session = requireAuthenticatedSession(locals);
   depends("garimpo:machines");
   try {
-    const workers = await listWorkers();
+    const workers = await listWorkers(session.token);
     return {
       pageTitle: "Machines",
       workers: workers.map(workerView),

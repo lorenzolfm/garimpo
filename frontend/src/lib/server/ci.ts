@@ -14,7 +14,7 @@ import {
   WorkerStatus,
 } from "$lib/proto/garimpo/v1/types";
 import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
-import { control, unary } from "$lib/server/grpc";
+import { authMetadata, control, unary } from "$lib/server/grpc";
 import { status as GrpcStatus, type ServiceError } from "@grpc/grpc-js";
 
 export const MANUAL_JOB_NAME = "flake-check";
@@ -201,15 +201,25 @@ export async function resolveCommit(project: Project, branch: string): Promise<R
   return { ok: true, sha };
 }
 
-export async function listProjects(): Promise<Project[]> {
+export async function listProjects(sessionToken: string): Promise<Project[]> {
   const client = control();
-  const response = await unary(client, client.listProjects, { limit: PROJECTS_LIMIT });
+  const response = await unary(
+    client,
+    client.listProjects,
+    { limit: PROJECTS_LIMIT },
+    { metadata: authMetadata(sessionToken) },
+  );
   return response.projects;
 }
 
-export async function listWorkers(): Promise<Worker[]> {
+export async function listWorkers(sessionToken: string): Promise<Worker[]> {
   const client = control();
-  const response = await unary(client, client.listWorkers, { limit: WORKERS_LIMIT });
+  const response = await unary(
+    client,
+    client.listWorkers,
+    { limit: WORKERS_LIMIT },
+    { metadata: authMetadata(sessionToken) },
+  );
   return response.workers;
 }
 
@@ -268,9 +278,9 @@ export function workerView(worker: Worker): WorkerView {
   };
 }
 
-export async function projectSlugs(): Promise<Record<string, string>> {
+export async function projectSlugs(sessionToken: string): Promise<Record<string, string>> {
   const slugs: Record<string, string> = {};
-  for (const project of await listProjects()) {
+  for (const project of await listProjects(sessionToken)) {
     slugs[project.id.toString()] = project.slug;
   }
   return slugs;

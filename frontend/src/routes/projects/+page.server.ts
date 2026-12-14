@@ -1,3 +1,4 @@
+import { requireAuthenticatedSession } from "$lib/server/auth";
 import {
   MANUAL_JOB_NAME,
   grpcProblem,
@@ -9,7 +10,7 @@ import {
   runActor,
 } from "$lib/server/ci";
 import { ProjectVisibility } from "$lib/proto/garimpo/v1/types";
-import { control, unary } from "$lib/server/grpc";
+import { authMetadata, control, unary } from "$lib/server/grpc";
 import { fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
@@ -17,9 +18,10 @@ const SLUG_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const LOGIN_PATTERN = /^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const REPO_PATTERN = /^[A-Za-z0-9._-]{1,100}$/;
 
-export const load: PageServerLoad = async () => {
+export const load: PageServerLoad = async ({ locals }) => {
+  const session = requireAuthenticatedSession(locals);
   try {
-    const projects = await listProjects();
+    const projects = await listProjects(session.token);
     return {
       pageTitle: "Projects",
       projects: projects.map((project) => ({
@@ -70,7 +72,8 @@ function text(form: FormData, name: string): string {
 }
 
 export const actions: Actions = {
-  run: async ({ request }) => {
+  run: async ({ locals, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const form = await request.formData();
     const projectId = parseId(text(form, "projectId"));
     if (projectId === null) {
@@ -83,7 +86,7 @@ export const actions: Actions = {
     const pasted = text(form, "sha").trim();
     let projects;
     try {
-      projects = await listProjects();
+      projects = await listProjects(session.token);
     } catch (caught) {
       return runFail(502, projectId, grpcProblem(caught));
     }
@@ -115,24 +118,29 @@ export const actions: Actions = {
     let runId: string;
     try {
       const client = control();
-      const response = await unary(client, client.triggerRun, {
-        projectId,
-        trigger: { oneofKind: "manual", manual: {} },
-        refName: `refs/heads/${branch}`,
-        headSha,
-        actor: runActor(),
-        jobs: [
-          {
-            name: MANUAL_JOB_NAME,
-            kind: { kind: { oneofKind: "step", step: {} } },
-            dependsOn: [],
-            requiredArch: { arch: { oneofKind: "x8664", x8664: {} } },
-            requiredLabels: project.defaultLabels,
-            specJson: "{}",
-            maxAttempts: 1,
-          },
-        ],
-      });
+      const response = await unary(
+        client,
+        client.triggerRun,
+        {
+          projectId,
+          trigger: { oneofKind: "manual", manual: {} },
+          refName: `refs/heads/${branch}`,
+          headSha,
+          actor: runActor(),
+          jobs: [
+            {
+              name: MANUAL_JOB_NAME,
+              kind: { kind: { oneofKind: "step", step: {} } },
+              dependsOn: [],
+              requiredArch: { arch: { oneofKind: "x8664", x8664: {} } },
+              requiredLabels: project.defaultLabels,
+              specJson: "{}",
+              maxAttempts: 1,
+            },
+          ],
+        },
+        { metadata: authMetadata(session.token) },
+      );
       if (response.run === undefined) {
         return runFail(502, projectId, "TriggerRun returned no run.");
       }
@@ -144,7 +152,8 @@ export const actions: Actions = {
     redirect(303, `/runs/${runId}`);
   },
 
-  upsert: async ({ request }) => {
+  upsert: async ({ locals, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const form = await request.formData();
     const slug = text(form, "slug").trim();
     const owner = text(form, "owner").trim();
@@ -177,22 +186,27 @@ export const actions: Actions = {
     }
     try {
       const client = control();
-      await unary(client, client.upsertProject, {
-        slug,
-        githubOwner: owner,
-        githubRepo: repo,
-        githubRepoId: repoId,
-        installationId,
-        visibility: isPrivate
-          ? { oneofKind: "private", private: {} }
-          : { oneofKind: "public", public: {} },
-        trustPolicy: {
-          oneofKind: "trustedAuthorsOnly",
-          trustedAuthorsOnly: { trustedAuthors: [owner], allowForks: false },
+      await unary(
+        client,
+        client.upsertProject,
+        {
+          slug,
+          githubOwner: owner,
+          githubRepo: repo,
+          githubRepoId: repoId,
+          installationId,
+          visibility: isPrivate
+            ? { oneofKind: "private", private: {} }
+            : { oneofKind: "public", public: {} },
+          trustPolicy: {
+            oneofKind: "trustedAuthorsOnly",
+            trustedAuthorsOnly: { trustedAuthors: [owner], allowForks: false },
+          },
+          defaultLabels: [],
+          enabled: true,
         },
-        defaultLabels: [],
-        enabled: true,
-      });
+        { metadata: authMetadata(session.token) },
+      );
     } catch (caught) {
       console.error("UpsertProject failed:", caught);
       return upsertFail(502, values, grpcProblem(caught));

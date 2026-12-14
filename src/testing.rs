@@ -92,6 +92,7 @@ impl Served {
         let serve_admin = crate::serve::admin_grpc(
             admin_listener,
             admin,
+            state.clone(),
             draining.clone(),
             std::future::pending(),
         );
@@ -121,4 +122,111 @@ impl Served {
         client.batch_execute("SET default_transaction_isolation = 'read committed'").await?;
         Ok(client)
     }
+}
+
+pub(crate) async fn create_admin_account(
+    database_url: &database_runtime::Url,
+    email: &str,
+) -> (database::types::Uuidv7, String) {
+    let (database, _close) = database_runtime::Database::build_with_budgeting(
+        database_url,
+        crate::databases::COMMAND,
+        database::Budgeting::WhenScoped,
+    );
+    let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
+    let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+    let email = features::admins::Email::try_from(email.to_owned()).unwrap();
+    let pool = database.pool();
+    let prepared = features::admins::prepare(&pool, &hasher, &cipher, &indexes, &email);
+    let features::admins::PrepareOutcome::Prepared(prepared) = prepared.await.unwrap() else {
+        panic!("the email is taken");
+    };
+    let initial_password = prepared.password().expose().to_owned();
+    let host = database::queries::admin_users::Host::try_from("garimpo-7d9f8b6c4-x2k8q".to_owned())
+        .unwrap();
+    let features::admins::CreateOutcome::Created(created) =
+        features::admins::create(&pool, prepared, &host).await.unwrap()
+    else {
+        panic!("the email is taken");
+    };
+    (created.public_id, initial_password)
+}
+
+pub(crate) async fn control_admin_token(
+    database_url: &database_runtime::Url,
+    admin_url: &str,
+    grants: &[features::admin_permissions::Permission],
+) -> String {
+    let (granter_public_id, _) =
+        create_admin_account(database_url, "control-granter@example.com").await;
+    let (operator_public_id, initial_password) =
+        create_admin_account(database_url, "control-operator@example.com").await;
+
+    if !grants.is_empty() {
+        let (database, _close) = database_runtime::Database::build_with_budgeting(
+            database_url,
+            crate::databases::COMMAND,
+            database::Budgeting::WhenScoped,
+        );
+        let pool = database.pool();
+        let granter_id = pool
+            .read(async |connection| {
+                database::queries::admin_users::find_by_public_id(connection, granter_public_id)
+                    .await
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let operator_id = pool
+            .read(async |connection| {
+                database::queries::admin_users::find_by_public_id(connection, operator_public_id)
+                    .await
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let methods: Vec<_> = grants.iter().map(|permission| permission.method()).collect();
+        pool.write(async |connection| {
+            for &method in &methods {
+                database::queries::admin_user_permissions::grant(
+                    connection,
+                    operator_id,
+                    method,
+                    granter_id,
+                    None,
+                )
+                .await?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    let mut admin = crate::proto::admin::admin_service_client::AdminServiceClient::connect(
+        admin_url.to_owned(),
+    )
+    .await
+    .unwrap();
+    let signed_in = admin
+        .sign_in(crate::proto::admin::SignInRequest {
+            email: "control-operator@example.com".to_owned(),
+            password: initial_password.clone(),
+            second_factor: Some(crate::proto::admin::sign_in_request::SecondFactor::None(())),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let token = signed_in.session_token;
+    let mut change = tonic::Request::new(crate::proto::admin::ChangePasswordRequest {
+        current_password: initial_password,
+        new_password: "correct horse battery staple".to_owned(),
+        second_factor: Some(crate::proto::admin::change_password_request::SecondFactor::None(())),
+    });
+    let auth = format!("{}{token}", handlers::grpc::admin::BEARER).parse().unwrap();
+    change.metadata_mut().insert("authorization", auth);
+    admin.change_password(change).await.unwrap();
+    token
 }

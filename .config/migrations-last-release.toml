@@ -1,4 +1,5 @@
 migrations = [
   "2026-12-13-120000-0000_admin_user_auth_attempts_counts_toward_lockout",
   "2026-12-13-180000-0000_gitops_projects_and_machine_pairing",
+  "2026-12-14-120000-0000_control_plane_admin_permissions",
 ]
