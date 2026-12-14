@@ -807,14 +807,8 @@ struct ActiveJobLease {
 
 #[must_use]
 enum LeaseReleaseOutcome {
-    Requeued(
-        #[cfg_attr(
-            not(feature = "testing"),
-            expect(dead_code, reason = "read by expire_lease under the testing feature")
-        )]
-        JobRecord,
-    ),
-    WorkerLost(JobRecord),
+    Requeued(#[cfg(feature = "testing")] Box<JobRecord>),
+    WorkerLost(Box<JobRecord>),
 }
 
 async fn release_or_lose_job_lease(
@@ -853,7 +847,14 @@ async fn release_or_lose_job_lease(
         let job = JobRecord::from_row(requeued)?;
         assert_eq!(job.id, lease.job_id);
         assert_eq!(job.lifecycle.state(), crate::types::ci::JobState::Queued);
-        Ok(LeaseReleaseOutcome::Requeued(job))
+        #[cfg(feature = "testing")]
+        {
+            Ok(LeaseReleaseOutcome::Requeued(Box::new(job)))
+        }
+        #[cfg(not(feature = "testing"))]
+        {
+            Ok(LeaseReleaseOutcome::Requeued())
+        }
     } else {
         let lost: JobRow = diesel::update(target)
             .set((
@@ -868,7 +869,7 @@ async fn release_or_lose_job_lease(
         let job = JobRecord::from_row(lost)?;
         assert_eq!(job.id, lease.job_id);
         assert_eq!(job.lifecycle.state(), crate::types::ci::JobState::WorkerLost);
-        Ok(LeaseReleaseOutcome::WorkerLost(job))
+        Ok(LeaseReleaseOutcome::WorkerLost(Box::new(job)))
     }
 }
 
@@ -1955,11 +1956,11 @@ pub async fn expire_lease(
     {
         LeaseReleaseOutcome::Requeued(job) => {
             bump_run_version_locked(connection, &run_row).await?;
-            Ok(ExpireLeaseOutcome::Requeued(job))
+            Ok(ExpireLeaseOutcome::Requeued(*job))
         },
         LeaseReleaseOutcome::WorkerLost(job) => {
             let (run, _) = reconcile_run_state_locked(connection, run_row).await?;
-            Ok(ExpireLeaseOutcome::WorkerLost { job, run })
+            Ok(ExpireLeaseOutcome::WorkerLost { job: *job, run })
         },
     }
 }
@@ -2147,7 +2148,7 @@ pub(crate) async fn release_worker_leases(
             )
             .await?
             {
-                LeaseReleaseOutcome::Requeued(_) => {},
+                LeaseReleaseOutcome::Requeued(..) => {},
                 LeaseReleaseOutcome::WorkerLost(lost) => {
                     let JobLifecycle::WorkerLost { started_at, finished_at, .. } = lost.lifecycle
                     else {
