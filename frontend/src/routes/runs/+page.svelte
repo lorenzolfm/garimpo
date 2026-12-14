@@ -221,7 +221,7 @@
 
   <div
     class="flex flex-wrap items-end justify-between gap-3 rounded-card border border-border-subtle
-           bg-surface px-4 py-3"
+           bg-surface/80 px-4 py-3"
   >
     <div class="flex flex-wrap items-end gap-3">
       <label class="flex flex-col gap-1">
@@ -235,7 +235,7 @@
             void applyFilters({ projectId: raw === "" ? null : raw });
           }}
           class="min-h-9 rounded-control border border-border-default bg-canvas px-2.5 py-1.5
-                 font-mono text-xs text-fg-primary"
+                 font-mono text-xs text-fg-primary transition-colors focus:border-accent"
         >
           <option value="">All projects</option>
           {#if data.unknownProjectSlug}
@@ -257,7 +257,7 @@
           onchange={(event) =>
             void applyFilters({ state: parseRunStateFilter(event.currentTarget.value) })}
           class="min-h-9 rounded-control border border-border-default bg-canvas px-2.5 py-1.5
-                 font-mono text-xs text-fg-primary"
+                 font-mono text-xs text-fg-primary transition-colors focus:border-accent"
         >
           <option value="">All states</option>
           {#each RUN_STATES as state (state)}
@@ -292,7 +292,7 @@
   {#if data.unknownProjectSlug}
     <AlertBanner tone="warning">
       Project '{data.unknownProjectSlug}' not found.
-      <a href="/runs" class="ml-1 underline underline-offset-4 hover:text-amber-100">
+      <a href="/runs" class="ml-1 underline underline-offset-4 hover:text-fg-primary">
         View all runs
       </a>
     </AlertBanner>
@@ -301,18 +301,18 @@
   {#if data.problem !== null}
     <AlertBanner tone="error">Could not list runs: {data.problem}</AlertBanner>
   {:else if data.unknownProjectSlug}
-    <SurfaceCard>
+    <SurfaceCard as="div" padding="sm">
       <p class="text-sm text-fg-secondary">Select a registered project above to view its runs.</p>
     </SurfaceCard>
   {:else if data.runs.length === 0}
-    <SurfaceCard>
+    <SurfaceCard as="div" padding="sm">
       <p class="text-sm text-fg-secondary">
         {data.filters.projectId === null ? "No runs yet." : "No runs for this project yet."}
       </p>
     </SurfaceCard>
   {:else}
     {#if visibleRuns.length === 0}
-      <SurfaceCard>
+      <SurfaceCard as="div" padding="sm">
         <p class="text-sm text-fg-secondary">
           {#if data.filters.state === null}
             No runs match the current filters.
@@ -327,16 +327,16 @@
         {#each visibleRuns as run (run.id)}
           {@const project = data.projectSummaries[run.projectId]}
           <tr class="transition-colors hover:bg-surface-subtle">
-            <td class="px-4 py-2.5 font-mono">
+            <td class="px-4 py-3 font-mono text-xs">
               <a
                 href={`/runs/${run.id}`}
-                class="inline-flex min-h-7 min-w-7 items-center py-1 text-accent transition-colors
-                       hover:text-accent-hover"
+                class="inline-flex min-h-7 min-w-7 items-center rounded-sm py-1 font-medium
+                       text-accent transition-colors hover:text-accent-hover"
               >
                 #{run.id}
               </a>
             </td>
-            <td class="px-4 py-2.5">
+            <td class="px-4 py-3">
               <StatusBadge
                 tone={stateTone(run.state)}
                 label={runStateLabel(run.state)}
@@ -344,7 +344,7 @@
                 live={false}
               />
             </td>
-            <td class="px-4 py-2.5 font-mono text-xs text-fg-primary">
+            <td class="px-4 py-3 font-mono text-xs text-fg-primary">
               <span class="inline-flex items-center gap-1.5">
                 <span>{project?.slug ?? run.projectId}</span>
                 {#if project?.mode === "shadow"}
@@ -358,17 +358,17 @@
                 {/if}
               </span>
             </td>
-            <td class="px-4 py-2.5 font-mono text-xs text-fg-primary">
+            <td class="px-4 py-3 font-mono text-xs text-fg-primary">
               {run.refName.replace(/^refs\/heads\//, "")}
             </td>
-            <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
-              {shortSha(run.headSha)}
-            </td>
-            <td class="px-4 py-2.5 text-xs text-fg-secondary">
+            <td class="px-4 py-3 font-mono text-xs text-fg-secondary">{shortSha(run.headSha)}</td>
+            <td class="px-4 py-3 text-xs text-fg-secondary">
               {runTriggerLabel(run.trigger)} · {run.actor}
             </td>
-            <td class="px-4 py-2.5 text-xs text-fg-secondary">{formatTime(run.createdAt)}</td>
-            <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+            <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
+              {formatTime(run.createdAt)}
+            </td>
+            <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
               {formatDuration(run.startedAt, run.finishedAt, now)}
             </td>
           </tr>

@@ -301,54 +301,6 @@
 </script>
 
 <section class="space-y-6">
-  <div class="flex flex-wrap items-start justify-between gap-4">
-    <div>
-      <h1 class="text-2xl font-semibold tracking-tight">Admin Permissions</h1>
-      <p class="mt-1 text-sm text-zinc-400">
-        Inspect any admin's RBAC grants, add time-bounded permissions, or revoke active access.
-      </p>
-    </div>
-
-    <nav class="flex flex-wrap items-center gap-2 text-xs" aria-label="Admin sections">
-      <a
-        href="/admin"
-        class="rounded border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-300
-               transition-colors hover:border-zinc-700 hover:text-zinc-100"
-      >
-        Overview
-      </a>
-      <a
-        href="/admin/password"
-        class="rounded border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-300
-               transition-colors hover:border-zinc-700 hover:text-zinc-100"
-      >
-        Password
-      </a>
-      <a
-        href="/admin/totp"
-        class="rounded border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-300
-               transition-colors hover:border-zinc-700 hover:text-zinc-100"
-      >
-        TOTP 2FA
-      </a>
-      <a
-        href="/admin/passkeys"
-        class="rounded border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-300
-               transition-colors hover:border-zinc-700 hover:text-zinc-100"
-      >
-        Passkeys
-      </a>
-      <a
-        href="/admin/permissions"
-        aria-current="page"
-        class="rounded border border-amber-400/50 bg-amber-400/10 px-3 py-1.5 font-medium
-               text-amber-300"
-      >
-        Permissions
-      </a>
-    </nav>
-  </div>
-
   <form
     method="GET"
     action="/admin/permissions"

@@ -2,7 +2,7 @@
   import type { Snippet } from "svelte";
   import type { HTMLAnchorAttributes, HTMLButtonAttributes } from "svelte/elements";
 
-  export type ButtonVariant = "primary" | "secondary" | "destructive" | "success";
+  export type ButtonVariant = "primary" | "secondary" | "danger" | "destructive" | "success";
 
   interface CommonProps {
     variant?: ButtonVariant;
@@ -27,15 +27,18 @@
     ...rest
   }: Props = $props();
 
+  const destructiveClasses =
+    "border border-status-error-border bg-status-error-bg font-medium text-status-error-text " +
+    "hover:border-status-error-dot/60";
+
   const variantClasses: Record<ButtonVariant, string> = {
     primary:
       "border border-transparent bg-accent font-semibold text-canvas " + "hover:bg-accent-hover",
     secondary:
       "border border-border-default bg-surface-subtle font-medium text-fg-primary " +
       "hover:border-border-strong hover:bg-surface-elevated",
-    destructive:
-      "border border-status-error-border bg-status-error-bg font-medium text-status-error-text " +
-      "hover:border-status-error-dot/60",
+    danger: destructiveClasses,
+    destructive: destructiveClasses,
     success:
       "border border-status-ok-border bg-status-ok-bg font-medium text-status-ok-text " +
       "hover:border-status-ok-dot/60",

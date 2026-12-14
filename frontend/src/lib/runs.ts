@@ -1,4 +1,5 @@
 import type { StatusTone } from "$lib/components/ui";
+import { formatDuration as formatDurationSeconds, formatTimestamp } from "$lib/format";
 
 export type RunView = {
   id: string;
@@ -185,29 +186,18 @@ export function shortSha(sha: string): string {
 }
 
 export function formatTime(iso: string | null): string {
-  if (iso === null) {
-    return "—";
-  }
-  return new Date(iso).toLocaleString();
+  return formatTimestamp(iso);
 }
 
 export function formatDuration(startIso: string | null, endIso: string | null, now: Date): string {
   if (startIso === null) {
     return "—";
   }
-  const end = endIso === null ? now : new Date(endIso);
-  const totalSeconds = Math.max(
-    0,
-    Math.floor((end.getTime() - new Date(startIso).getTime()) / 1000),
-  );
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  if (hours > 0) {
-    return `${hours}h ${String(minutes).padStart(2, "0")}m`;
+  const startMs = new Date(startIso).getTime();
+  const endMs = endIso === null ? now.getTime() : new Date(endIso).getTime();
+  if (Number.isNaN(startMs) || Number.isNaN(endMs)) {
+    return "—";
   }
-  if (minutes > 0) {
-    return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
-  }
-  return `${seconds}s`;
+  const totalSeconds = Math.max(0, Math.floor((endMs - startMs) / 1000));
+  return formatDurationSeconds(totalSeconds);
 }
