@@ -1,5 +1,6 @@
 <script lang="ts">
   import { invalidate } from "$app/navigation";
+  import { AlertBanner, Button, PageHeader, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import { formatDuration, formatTime, isTerminalRun, shortSha, stateTone } from "$lib/runs";
   import type { PageData } from "./$types";
 
@@ -20,72 +21,77 @@
   });
 </script>
 
-<section class="space-y-6">
-  <div class="flex flex-wrap items-end justify-between gap-4">
-    <div>
-      <h1 class="text-2xl font-semibold tracking-tight">Runs</h1>
-      <p class="mt-1 text-sm text-zinc-400">The latest runs, newest first.</p>
-    </div>
-    <a
-      href="/projects"
-      class="rounded bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950
-             transition-colors hover:bg-amber-300"
-    >
-      Run a project
-    </a>
-  </div>
+<div class="space-y-6">
+  <PageHeader title="Runs">
+    The latest runs, newest first.
+    {#snippet status()}
+      <Button href="/projects" variant="primary" size="sm">Run a project</Button>
+    {/snippet}
+  </PageHeader>
 
   {#if data.problem}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      Could not list runs: {data.problem}
-    </p>
+    <AlertBanner tone="error">Could not list runs: {data.problem}</AlertBanner>
   {:else if data.runs.length === 0}
-    <p class="text-sm text-zinc-400">No runs yet.</p>
+    <SurfaceCard>
+      <p class="text-sm text-fg-secondary">No runs yet.</p>
+    </SurfaceCard>
   {:else}
-    <div class="overflow-x-auto rounded-lg border border-zinc-800">
-      <table class="w-full text-left text-sm">
-        <thead class="bg-zinc-900/80 font-mono text-[11px] uppercase tracking-wider text-zinc-500">
-          <tr>
-            <th class="px-4 py-2.5">run</th>
-            <th class="px-4 py-2.5">state</th>
-            <th class="px-4 py-2.5">project</th>
-            <th class="px-4 py-2.5">ref</th>
-            <th class="px-4 py-2.5">commit</th>
-            <th class="px-4 py-2.5">trigger</th>
-            <th class="px-4 py-2.5">created</th>
-            <th class="px-4 py-2.5">took</th>
-          </tr>
-        </thead>
-        <tbody class="divide-y divide-zinc-800 bg-zinc-900/40">
-          {#each data.runs as run (run.id)}
-            <tr class="hover:bg-zinc-900">
-              <td class="px-4 py-2.5 font-mono">
-                <a href={`/runs/${run.id}`} class="text-amber-300 hover:text-amber-200">#{run.id}</a
-                >
-              </td>
-              <td class="px-4 py-2.5">
-                <span
-                  class={`rounded border px-2 py-0.5 font-mono text-xs ${stateTone(run.state)}`}
-                >
-                  {run.state}
-                </span>
-              </td>
-              <td class="px-4 py-2.5 font-mono text-xs"
-                >{data.slugs[run.projectId] ?? run.projectId}</td
-              >
-              <td class="px-4 py-2.5 font-mono text-xs text-zinc-300">
-                {run.refName.replace(/^refs\/heads\//, "")}
-              </td>
-              <td class="px-4 py-2.5 font-mono text-xs text-zinc-400">{shortSha(run.headSha)}</td>
-              <td class="px-4 py-2.5 text-xs text-zinc-400">{run.trigger} · {run.actor}</td>
-              <td class="px-4 py-2.5 text-xs text-zinc-400">{formatTime(run.createdAt)}</td>
-              <td class="px-4 py-2.5 font-mono text-xs text-zinc-400">
-                {formatDuration(run.startedAt, run.finishedAt, now)}
-              </td>
+    <SurfaceCard as="section" padding="none" class="overflow-hidden">
+      <div class="overflow-x-auto">
+        <table class="w-full text-left text-sm">
+          <thead
+            class="border-b border-border-subtle bg-surface-elevated/60 font-mono text-[11px]
+                   uppercase tracking-wider text-fg-muted"
+          >
+            <tr>
+              <th class="px-4 py-3">run</th>
+              <th class="px-4 py-3">state</th>
+              <th class="px-4 py-3">project</th>
+              <th class="px-4 py-3">ref</th>
+              <th class="px-4 py-3">commit</th>
+              <th class="px-4 py-3">trigger</th>
+              <th class="px-4 py-3">created</th>
+              <th class="px-4 py-3">took</th>
             </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
+          </thead>
+          <tbody class="divide-y divide-border-subtle">
+            {#each data.runs as run (run.id)}
+              <tr class="transition-colors hover:bg-surface-subtle">
+                <td class="px-4 py-3 font-mono">
+                  <a
+                    href={`/runs/${run.id}`}
+                    class="text-accent transition-colors hover:text-accent-hover"
+                  >
+                    #{run.id}
+                  </a>
+                </td>
+                <td class="px-4 py-3">
+                  <StatusBadge
+                    tone={stateTone(run.state)}
+                    label={run.state}
+                    size="sm"
+                    live={false}
+                  />
+                </td>
+                <td class="px-4 py-3 font-mono text-xs text-fg-primary">
+                  {data.slugs[run.projectId] ?? run.projectId}
+                </td>
+                <td class="px-4 py-3 font-mono text-xs text-fg-primary">
+                  {run.refName.replace(/^refs\/heads\//, "")}
+                </td>
+                <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
+                  {shortSha(run.headSha)}
+                </td>
+                <td class="px-4 py-3 text-xs text-fg-secondary">{run.trigger} · {run.actor}</td>
+                <td class="px-4 py-3 text-xs text-fg-secondary">{formatTime(run.createdAt)}</td>
+                <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
+                  {formatDuration(run.startedAt, run.finishedAt, now)}
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    </SurfaceCard>
   {/if}
-</section>
+</div>

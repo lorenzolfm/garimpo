@@ -161,8 +161,10 @@ describe("machines page", () => {
     assert.equal(formatMib("-1"), "—");
     assert.equal(formatMib(512), "512 MiB");
     assert.equal(formatMib("2048"), "2.0 GiB");
-    assert.match(workerStatusTone("online"), /emerald/);
-    assert.match(workerStatusTone("revoked"), /rose/);
-    assert.match(workerStatusTone("offline"), /zinc/);
+    assert.equal(workerStatusTone("online"), "ok");
+    assert.equal(workerStatusTone("draining"), "warning");
+    assert.equal(workerStatusTone("revoked"), "error");
+    assert.equal(workerStatusTone("offline"), "neutral");
+    assert.equal(workerStatusTone("unknown"), "neutral");
   });
 });

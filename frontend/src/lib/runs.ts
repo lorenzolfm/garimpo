@@ -1,3 +1,5 @@
+import type { StatusTone } from "$lib/components/ui";
+
 export type RunView = {
   id: string;
   projectId: string;
@@ -47,21 +49,21 @@ export function isTerminalRun(state: string): boolean {
   return TERMINAL_RUN_STATES.has(state);
 }
 
-export function stateTone(state: string): string {
+export function stateTone(state: string): StatusTone {
   switch (state) {
     case "succeeded":
-      return "border-emerald-500/40 bg-emerald-500/10 text-emerald-300";
+      return "ok";
     case "failed":
     case "timed_out":
     case "worker_lost":
-      return "border-rose-500/40 bg-rose-500/10 text-rose-300";
+      return "error";
     case "cancelled":
-      return "border-zinc-600 bg-zinc-800 text-zinc-300";
+      return "neutral";
     case "running":
     case "leased":
-      return "border-sky-500/40 bg-sky-500/10 text-sky-300";
+      return "info";
     default:
-      return "border-amber-500/40 bg-amber-500/10 text-amber-300";
+      return "warning";
   }
 }
 
