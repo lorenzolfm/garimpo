@@ -24,6 +24,15 @@ mod upload;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[must_use]
+pub fn proto_duration(duration: std::time::Duration) -> prost_types::Duration {
+    prost_types::Duration {
+        seconds: i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+        nanos: i32::try_from(duration.subsec_nanos())
+            .unwrap_or_else(|_| unreachable!("subsec_nanos < 1_000_000_000 fits in i32")),
+    }
+}
+
 const USAGE: &str = "\
 usage: garimpo-worker <command> [options]
 

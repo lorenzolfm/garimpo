@@ -5,6 +5,10 @@ pub const JOB_QUEUE_WAIT: &str = "garimpo.job.queue.wait";
 pub const JOB_RUN_DURATION: &str = "garimpo.job.run.duration";
 pub const GITHUB_WEBHOOKS: &str = "garimpo.github.webhooks";
 pub const GITHUB_CHECK_RUN_FAILURES: &str = "garimpo.github.check_run.failures";
+pub const WORKER_NIX_BUILDS: &str = "garimpo.worker.nix.builds";
+pub const WORKER_EVAL_CACHE: &str = "garimpo.worker.eval.cache";
+pub const WORKER_PHASE_DURATION: &str = "garimpo.worker.phase.duration";
+pub const WORKER_LOG_BYTES_LOST: &str = "garimpo.worker.log.bytes_lost";
 
 pub const ATTR_PROJECT_SLUG: &str = "project.slug";
 pub const ATTR_CHECK_NAME: &str = "check.name";
@@ -13,12 +17,25 @@ pub const ATTR_JOB_STATE: &str = "job.state";
 pub const ATTR_WORKER_STATUS: &str = "worker.status";
 pub const ATTR_WEBHOOK_RESULT: &str = "webhook.result";
 pub const ATTR_CHECK_RUN_STAGE: &str = "check_run.stage";
+pub const ATTR_NIX_BUILD_RESULT: &str = "nix.build.result";
+pub const ATTR_EVAL_CACHE_STATUS: &str = "eval.cache.status";
+pub const ATTR_WORKER_PHASE: &str = "worker.phase";
 
 pub const QUEUE_WAIT_BUCKETS: [f64; 13] =
     [0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0];
 
 pub const JOB_RUN_DURATION_BUCKETS: [f64; 13] =
     [1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0, 1800.0, 3600.0, 7200.0, 14400.0];
+
+pub const WORKER_PHASE_DURATION_BUCKETS: [f64; 16] = [
+    0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
+    14400.0,
+];
+
+pub const WORKER_NIX_BUILDS_MAX: u32 = 65_536;
+pub const WORKER_EVAL_DERIVATIONS_MAX: u32 = 65_536;
+pub const WORKER_PHASE_DURATION_MAX: std::time::Duration = std::time::Duration::from_hours(48);
+pub const WORKER_LOG_BYTES_LOST_MAX: u64 = 16 * 1024 * 1024 * 1024;
 
 pub const SHOWN_JOBS_MAX: usize = 2048;
 
@@ -42,6 +59,11 @@ const fn buckets_are_strictly_increasing_positive(buckets: &[f64]) -> bool {
 
 const _: () = assert!(buckets_are_strictly_increasing_positive(&QUEUE_WAIT_BUCKETS));
 const _: () = assert!(buckets_are_strictly_increasing_positive(&JOB_RUN_DURATION_BUCKETS));
+const _: () = assert!(buckets_are_strictly_increasing_positive(&WORKER_PHASE_DURATION_BUCKETS));
+const _: () = assert!(WORKER_NIX_BUILDS_MAX > 0);
+const _: () = assert!(WORKER_EVAL_DERIVATIONS_MAX > 0);
+const _: () = assert!(WORKER_PHASE_DURATION_MAX.as_secs() > 0);
+const _: () = assert!(WORKER_LOG_BYTES_LOST_MAX > 0);
 #[expect(
     clippy::as_conversions,
     reason = "widening u16 in const assert against usize where From is not const"
@@ -105,12 +127,250 @@ pub struct TerminalJob<'a> {
     pub finished_at: time::OffsetDateTime,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NixBuildResult {
+    Built,
+    Cached,
+}
+
+impl NixBuildResult {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Built => "built",
+            Self::Cached => "cached",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalCacheStatus {
+    Local,
+    Cached,
+    NotBuilt,
+    Unknown,
+}
+
+impl EvalCacheStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Cached => "cached",
+            Self::NotBuilt => "not_built",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerPhase {
+    Checkout,
+    Eval,
+    Build,
+    Upload,
+}
+
+impl WorkerPhase {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Checkout => "checkout",
+            Self::Eval => "eval",
+            Self::Build => "build",
+            Self::Upload => "upload",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerStatsError {
+    NixBuildsOutOfRange { total: u64, max: u32 },
+    EvalCacheCountsOutOfRange { total: u64, max: u32 },
+    PhaseDurationOutOfRange { duration: std::time::Duration, max: std::time::Duration },
+    LogBytesLostOutOfRange { bytes: u64, max: u64 },
+}
+
+impl std::fmt::Display for WorkerStatsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::NixBuildsOutOfRange { total, max } => {
+                write!(formatter, "nix_builds total {total} exceeds maximum {max}")
+            },
+            Self::EvalCacheCountsOutOfRange { total, max } => {
+                write!(formatter, "eval_cache_status total {total} exceeds maximum {max}")
+            },
+            Self::PhaseDurationOutOfRange { duration, max } => write!(
+                formatter,
+                "phase duration {}s exceeds maximum {}s",
+                duration.as_secs(),
+                max.as_secs()
+            ),
+            Self::LogBytesLostOutOfRange { bytes, max } => {
+                write!(formatter, "log_bytes_lost {bytes} exceeds maximum {max}")
+            },
+        }
+    }
+}
+
+impl std::error::Error for WorkerStatsError {}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NixBuildCounts {
+    built: u32,
+    cached: u32,
+}
+
+impl NixBuildCounts {
+    pub fn try_new(built: u32, cached: u32) -> Result<Self, WorkerStatsError> {
+        let total = u64::from(built) + u64::from(cached);
+        if total > u64::from(WORKER_NIX_BUILDS_MAX) {
+            return Err(WorkerStatsError::NixBuildsOutOfRange {
+                total,
+                max: WORKER_NIX_BUILDS_MAX,
+            });
+        }
+        Ok(Self { built, cached })
+    }
+
+    #[must_use]
+    pub const fn built(self) -> u32 {
+        self.built
+    }
+
+    #[must_use]
+    pub const fn cached(self) -> u32 {
+        self.cached
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EvalCacheStatusCounts {
+    local: u32,
+    cached: u32,
+    not_built: u32,
+    unknown: u32,
+}
+
+impl EvalCacheStatusCounts {
+    pub fn try_new(
+        local: u32,
+        cached: u32,
+        not_built: u32,
+        unknown: u32,
+    ) -> Result<Self, WorkerStatsError> {
+        let total =
+            u64::from(local) + u64::from(cached) + u64::from(not_built) + u64::from(unknown);
+        if total > u64::from(WORKER_EVAL_DERIVATIONS_MAX) {
+            return Err(WorkerStatsError::EvalCacheCountsOutOfRange {
+                total,
+                max: WORKER_EVAL_DERIVATIONS_MAX,
+            });
+        }
+        Ok(Self { local, cached, not_built, unknown })
+    }
+
+    #[must_use]
+    pub const fn local(self) -> u32 {
+        self.local
+    }
+
+    #[must_use]
+    pub const fn cached(self) -> u32 {
+        self.cached
+    }
+
+    #[must_use]
+    pub const fn not_built(self) -> u32 {
+        self.not_built
+    }
+
+    #[must_use]
+    pub const fn unknown(self) -> u32 {
+        self.unknown
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhaseDuration(std::time::Duration);
+
+impl PhaseDuration {
+    pub fn try_new(duration: std::time::Duration) -> Result<Self, WorkerStatsError> {
+        if duration > WORKER_PHASE_DURATION_MAX {
+            return Err(WorkerStatsError::PhaseDurationOutOfRange {
+                duration,
+                max: WORKER_PHASE_DURATION_MAX,
+            });
+        }
+        Ok(Self(duration))
+    }
+
+    #[must_use]
+    pub const fn as_duration(self) -> std::time::Duration {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogBytesLost(u64);
+
+impl LogBytesLost {
+    pub const fn try_new(bytes: u64) -> Result<Self, WorkerStatsError> {
+        if bytes > WORKER_LOG_BYTES_LOST_MAX {
+            return Err(WorkerStatsError::LogBytesLostOutOfRange {
+                bytes,
+                max: WORKER_LOG_BYTES_LOST_MAX,
+            });
+        }
+        Ok(Self(bytes))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkerJobStats {
+    pub nix_builds: Option<NixBuildCounts>,
+    pub eval_cache_status: Option<EvalCacheStatusCounts>,
+    pub checkout_duration: Option<PhaseDuration>,
+    pub eval_duration: Option<PhaseDuration>,
+    pub build_duration: Option<PhaseDuration>,
+    pub upload_duration: Option<PhaseDuration>,
+    pub log_bytes_lost: Option<LogBytesLost>,
+}
+
+impl WorkerJobStats {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.nix_builds.is_none()
+            && self.eval_cache_status.is_none()
+            && self.checkout_duration.is_none()
+            && self.eval_duration.is_none()
+            && self.build_duration.is_none()
+            && self.upload_duration.is_none()
+            && self.log_bytes_lost.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerStatsTarget<'a> {
+    pub worker_name: &'a database::types::WorkerName,
+    pub project_slug: &'a database::types::ProjectSlug,
+}
+
 struct Instruments {
     jobs_completed: opentelemetry::metrics::Counter<u64>,
     job_queue_wait: opentelemetry::metrics::Histogram<f64>,
     job_run_duration: opentelemetry::metrics::Histogram<f64>,
     github_webhooks: opentelemetry::metrics::Counter<u64>,
     github_check_run_failures: opentelemetry::metrics::Counter<u64>,
+    worker_nix_builds: opentelemetry::metrics::Counter<u64>,
+    worker_eval_cache: opentelemetry::metrics::Counter<u64>,
+    worker_phase_duration: opentelemetry::metrics::Histogram<f64>,
+    worker_log_bytes_lost: opentelemetry::metrics::Counter<u64>,
 }
 
 fn instruments() -> &'static Instruments {
@@ -148,12 +408,39 @@ fn instruments() -> &'static Instruments {
             )
             .with_unit("{failure}")
             .build();
+        let worker_nix_builds = meter
+            .u64_counter(WORKER_NIX_BUILDS)
+            .with_description(
+                "Nix builds completed on workers, split by built vs served from cache",
+            )
+            .with_unit("{build}")
+            .build();
+        let worker_eval_cache = meter
+            .u64_counter(WORKER_EVAL_CACHE)
+            .with_description("Nix derivations evaluated on workers, by eval cache status")
+            .with_unit("{derivation}")
+            .build();
+        let worker_phase_duration = meter
+            .f64_histogram(WORKER_PHASE_DURATION)
+            .with_description("Duration of worker execution phases (checkout, eval, build, upload)")
+            .with_unit("s")
+            .with_boundaries(WORKER_PHASE_DURATION_BUCKETS.to_vec())
+            .build();
+        let worker_log_bytes_lost = meter
+            .u64_counter(WORKER_LOG_BYTES_LOST)
+            .with_description("Job log bytes dropped on workers before reaching the server")
+            .with_unit("By")
+            .build();
         Instruments {
             jobs_completed,
             job_queue_wait,
             job_run_duration,
             github_webhooks,
             github_check_run_failures,
+            worker_nix_builds,
+            worker_eval_cache,
+            worker_phase_duration,
+            worker_log_bytes_lost,
         }
     })
 }
@@ -393,6 +680,76 @@ pub fn record_check_run_failure(
     instruments().github_check_run_failures.add(1, &attributes);
 }
 
+pub fn record_worker_job_stats(target: WorkerStatsTarget<'_>, stats: &WorkerJobStats) {
+    if stats.is_empty() {
+        return;
+    }
+    let metrics = instruments();
+    let worker_name = (**target.worker_name).to_owned();
+    let project_slug = (**target.project_slug).to_owned();
+
+    if let Some(builds) = stats.nix_builds {
+        for (result, count) in
+            [(NixBuildResult::Built, builds.built()), (NixBuildResult::Cached, builds.cached())]
+        {
+            if count > 0 {
+                let attributes = [
+                    opentelemetry::KeyValue::new(ATTR_WORKER_NAME, worker_name.clone()),
+                    opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, project_slug.clone()),
+                    opentelemetry::KeyValue::new(ATTR_NIX_BUILD_RESULT, result.as_str()),
+                ];
+                metrics.worker_nix_builds.add(u64::from(count), &attributes);
+            }
+        }
+    }
+
+    if let Some(eval_cache) = stats.eval_cache_status {
+        for (status, count) in [
+            (EvalCacheStatus::Local, eval_cache.local()),
+            (EvalCacheStatus::Cached, eval_cache.cached()),
+            (EvalCacheStatus::NotBuilt, eval_cache.not_built()),
+            (EvalCacheStatus::Unknown, eval_cache.unknown()),
+        ] {
+            if count > 0 {
+                let attributes = [
+                    opentelemetry::KeyValue::new(ATTR_WORKER_NAME, worker_name.clone()),
+                    opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, project_slug.clone()),
+                    opentelemetry::KeyValue::new(ATTR_EVAL_CACHE_STATUS, status.as_str()),
+                ];
+                metrics.worker_eval_cache.add(u64::from(count), &attributes);
+            }
+        }
+    }
+
+    for (phase, duration) in [
+        (WorkerPhase::Checkout, stats.checkout_duration),
+        (WorkerPhase::Eval, stats.eval_duration),
+        (WorkerPhase::Build, stats.build_duration),
+        (WorkerPhase::Upload, stats.upload_duration),
+    ] {
+        if let Some(duration) = duration {
+            let seconds = duration.as_duration().as_secs_f64();
+            assert!(seconds.is_finite() && seconds >= 0.0, "phase duration must be finite >= 0");
+            let attributes = [
+                opentelemetry::KeyValue::new(ATTR_WORKER_NAME, worker_name.clone()),
+                opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, project_slug.clone()),
+                opentelemetry::KeyValue::new(ATTR_WORKER_PHASE, phase.as_str()),
+            ];
+            metrics.worker_phase_duration.record(seconds, &attributes);
+        }
+    }
+
+    if let Some(bytes_lost) = stats.log_bytes_lost
+        && bytes_lost.get() > 0
+    {
+        let attributes = [
+            opentelemetry::KeyValue::new(ATTR_WORKER_NAME, worker_name),
+            opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, project_slug),
+        ];
+        metrics.worker_log_bytes_lost.add(bytes_lost.get(), &attributes);
+    }
+}
+
 pub type JobGaugePoint =
     (database::types::ProjectSlug, database::types::JobName, database::types::JobState);
 
@@ -629,5 +986,59 @@ mod tests {
         let t1 = t0 + time::Duration::milliseconds(2500);
         assert!((crate::metrics::duration_seconds(t0, t1) - 2.5).abs() < 1e-9);
         assert!((crate::metrics::duration_seconds(t1, t0) - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn worker_stats_constructors_enforce_bounds() {
+        let builds =
+            crate::metrics::NixBuildCounts::try_new(crate::metrics::WORKER_NIX_BUILDS_MAX, 0)
+                .unwrap();
+        assert_eq!(builds.built(), crate::metrics::WORKER_NIX_BUILDS_MAX);
+        assert_eq!(builds.cached(), 0);
+        assert!(
+            crate::metrics::NixBuildCounts::try_new(crate::metrics::WORKER_NIX_BUILDS_MAX, 1)
+                .is_err()
+        );
+        assert!(crate::metrics::NixBuildCounts::try_new(u32::MAX, u32::MAX).is_err());
+
+        let eval = crate::metrics::EvalCacheStatusCounts::try_new(
+            1,
+            2,
+            3,
+            crate::metrics::WORKER_EVAL_DERIVATIONS_MAX - 6,
+        )
+        .unwrap();
+        assert_eq!(eval.local(), 1);
+        assert_eq!(eval.cached(), 2);
+        assert_eq!(eval.not_built(), 3);
+        assert!(
+            crate::metrics::EvalCacheStatusCounts::try_new(
+                crate::metrics::WORKER_EVAL_DERIVATIONS_MAX,
+                1,
+                0,
+                0,
+            )
+            .is_err()
+        );
+
+        assert!(
+            crate::metrics::PhaseDuration::try_new(crate::metrics::WORKER_PHASE_DURATION_MAX)
+                .is_ok()
+        );
+        assert!(
+            crate::metrics::PhaseDuration::try_new(
+                crate::metrics::WORKER_PHASE_DURATION_MAX + std::time::Duration::from_nanos(1),
+            )
+            .is_err()
+        );
+
+        assert!(
+            crate::metrics::LogBytesLost::try_new(crate::metrics::WORKER_LOG_BYTES_LOST_MAX)
+                .is_ok()
+        );
+        assert!(
+            crate::metrics::LogBytesLost::try_new(crate::metrics::WORKER_LOG_BYTES_LOST_MAX + 1)
+                .is_err()
+        );
     }
 }

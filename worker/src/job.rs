@@ -266,6 +266,12 @@ async fn check_out(
     None
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ExecutionTimings {
+    checkout: Option<std::time::Duration>,
+    build: Option<std::time::Duration>,
+}
+
 async fn execute(
     context: &crate::agent::Context,
     assignment: &crate::proto::LeasedJobAssignment,
@@ -274,13 +280,17 @@ async fn execute(
     scratch: &std::path::Path,
     logs: &crate::upload::Sender,
     stopper: &mut crate::process::Stopper,
-) -> Ending {
+) -> (Ending, ExecutionTimings) {
+    let mut timings = ExecutionTimings::default();
     let (Some(run), Some(project)) = (assignment.run.as_ref(), assignment.project.as_ref()) else {
-        return failed(
-            None,
-            "garimpo leased this job without its run or project; is it older than this \
-             garimpo-worker?"
-                .to_owned(),
+        return (
+            failed(
+                None,
+                "garimpo leased this job without its run or project; is it older than this \
+                 garimpo-worker?"
+                    .to_owned(),
+            ),
+            timings,
         );
     };
     logs.system(&format!(
@@ -304,18 +314,24 @@ async fn execute(
         .await;
     }
     if job.kind != i32::from(crate::proto::JobKind::Step) {
-        return failed(
-            None,
-            "garimpo-worker runs `step` jobs only; nix_eval and nix_build jobs come later."
-                .to_owned(),
+        return (
+            failed(
+                None,
+                "garimpo-worker runs `step` jobs only; nix_eval and nix_build jobs come later."
+                    .to_owned(),
+            ),
+            timings,
         );
     }
     if !is_commit(&run.head_sha) {
-        return failed(None, format!("`{}` is not a full commit SHA.", run.head_sha));
+        return (failed(None, format!("`{}` is not a full commit SHA.", run.head_sha)), timings);
     }
     for dir in [scratch.to_path_buf(), scratch.join("home"), scratch.join("tmp")] {
         if let Err(error) = std::fs::create_dir(&dir) {
-            return failed(None, format!("Could not create {}: {error}.", dir.display()));
+            return (
+                failed(None, format!("Could not create {}: {error}.", dir.display())),
+                timings,
+            );
         }
     }
     let auth = match clone_auth(
@@ -325,7 +341,10 @@ async fn execute(
     ) {
         Ok(auth) => auth,
         Err(reason) => {
-            return failed(None, format!("Could not set up git's clone credential: {reason}."));
+            return (
+                failed(None, format!("Could not set up git's clone credential: {reason}.")),
+                timings,
+            );
         },
     };
     let env = job_env(&context.options.state_dir, scratch);
@@ -340,11 +359,13 @@ async fn execute(
     };
     let with = auth.as_ref().map_or("no credential", |auth| auth.credential.describe());
     logs.system(&format!("fetching {} at {} with {with}", checkout.url, checkout.sha)).await;
+    let checkout_started = tokio::time::Instant::now();
     let fetched = check_out(&checkout, logs, stopper, context.options.job_timeout).await;
+    timings.checkout = Some(checkout_started.elapsed());
     drop(checkout);
     drop(auth);
     if let Some(ending) = fetched {
-        return ending;
+        return (ending, timings);
     }
     let command = context.options.command.join(" ");
     logs.system(&format!("running `{command}`")).await;
@@ -358,8 +379,10 @@ async fn execute(
         masker: &std::sync::Arc::new(crate::secrets::SecretMasker::empty()),
     };
     let end = crate::process::run(&step, logs, stopper).await;
-    let elapsed = elapsed_text(started.elapsed());
-    match end {
+    let build_elapsed = started.elapsed();
+    timings.build = Some(build_elapsed);
+    let elapsed = elapsed_text(build_elapsed);
+    let ending = match end {
         crate::process::StepEnd::Exited(status) => exited(status, &command, &elapsed),
         crate::process::StepEnd::SpawnFailed(error) => {
             failed(None, format!("Could not start `{command}`: {error}."))
@@ -368,7 +391,8 @@ async fn execute(
             failed(None, format!("Lost track of `{command}`: {error}."))
         },
         crate::process::StepEnd::Stopped(cause) => stopped(cause, context.options.job_timeout),
-    }
+    };
+    (ending, timings)
 }
 
 fn ending_line(ending: &Ending) -> String {
@@ -394,8 +418,14 @@ async fn complete(
     job_id: i64,
     lease_id: i64,
     outcome: crate::proto::complete_job_request::Outcome,
+    execution_stats: Option<crate::proto::JobExecutionStats>,
 ) {
-    let message = crate::proto::CompleteJobRequest { job_id, lease_id, outcome: Some(outcome) };
+    let message = crate::proto::CompleteJobRequest {
+        job_id,
+        lease_id,
+        outcome: Some(outcome),
+        stats: execution_stats,
+    };
     for attempt in 1..=COMPLETE_ATTEMPTS {
         let mut request = tonic::Request::new(message.clone());
         request.set_timeout(crate::agent::RPC_TIMEOUT);
@@ -450,23 +480,41 @@ pub async fn run(
             tokio::time::Instant::now() + context.options.job_timeout,
             keeper,
         );
-        let ending =
+        let (ending, timings) =
             execute(context, &assignment, clone_token, &job, &scratch, &logs, &mut stopper).await;
         drop(assignment);
         let line = ending_line(&ending);
         tracing::info!(ending = line, "the job ended");
         logs.system(&line).await;
         drop(logs);
-        match tokio::time::timeout(LOGS_WAIT, uploaded).await {
-            Ok(Ok(summary)) if summary.dropped_bytes > 0 => {
-                tracing::warn!(?summary, "some of the job's log did not reach garimpo");
-            },
-            Ok(Ok(_)) => {},
-            Ok(Err(error)) => tracing::error!(%error, "the log upload task failed"),
-            Err(_) => tracing::error!("the log upload did not finish in time"),
-        }
+        let (upload_duration, log_bytes_lost) =
+            match tokio::time::timeout(LOGS_WAIT, uploaded).await {
+                Ok(Ok(summary)) => {
+                    if summary.dropped_bytes > 0 {
+                        tracing::warn!(?summary, "some of the job's log did not reach garimpo");
+                    }
+                    (Some(summary.duration), Some(summary.dropped_bytes))
+                },
+                Ok(Err(error)) => {
+                    tracing::error!(%error, "the log upload task failed");
+                    (None, None)
+                },
+                Err(_) => {
+                    tracing::error!("the log upload did not finish in time");
+                    (None, None)
+                },
+            };
+        let stats = crate::proto::JobExecutionStats {
+            nix_builds: None,
+            eval_cache_status: None,
+            checkout_duration: timings.checkout.map(crate::proto_duration),
+            eval_duration: None,
+            build_duration: timings.build.map(crate::proto_duration),
+            upload_duration: upload_duration.map(crate::proto_duration),
+            log_bytes_lost,
+        };
         if let Ending::Complete(outcome) = ending {
-            complete(context, job.id, lease_id, outcome).await;
+            complete(context, job.id, lease_id, outcome, Some(stats)).await;
         }
         drop(stopper);
         match crate::agent::remove_tree(&scratch) {

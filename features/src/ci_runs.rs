@@ -352,6 +352,7 @@ pub async fn complete_job(
     job_id: database::types::JobId,
     lease_id: database::types::LeaseId,
     completion: &database::queries::ci_runs::JobCompletion,
+    worker_stats: Option<&crate::metrics::WorkerJobStats>,
 ) -> Result<database::queries::ci_runs::CompleteJobOutcome, database::Error> {
     let completion = completion.clone();
     let (outcome, events) = pool
@@ -492,6 +493,20 @@ pub async fn complete_job(
         })
         .await?;
     crate::metrics::record_terminal_events(&events);
+    if let Some(worker_stats) = worker_stats
+        && let Some(primary) = events.first()
+    {
+        let Some(execution) = primary.execution.as_ref() else {
+            unreachable!("completed job always has a leased worker");
+        };
+        crate::metrics::record_worker_job_stats(
+            crate::metrics::WorkerStatsTarget {
+                worker_name: &execution.worker_name,
+                project_slug: &primary.project_slug,
+            },
+            worker_stats,
+        );
+    }
     Ok(outcome)
 }
 
