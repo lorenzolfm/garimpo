@@ -642,6 +642,7 @@ pub struct WorkerRuntimeEnv {
     pub path: String,
     pub nix_remote: Option<String>,
     pub ssl_cert_file: Option<String>,
+    pub xdg_cache_home: Option<String>,
 }
 
 impl Default for WorkerRuntimeEnv {
@@ -650,8 +651,75 @@ impl Default for WorkerRuntimeEnv {
             path: DEFAULT_SAFE_PATH.to_owned(),
             nix_remote: Some("daemon".to_owned()),
             ssl_cert_file: None,
+            xdg_cache_home: None,
         }
     }
+}
+
+fn is_writable_dir(dir: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.permissions().readonly() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        rustix::fs::accessat(
+            rustix::fs::CWD,
+            dir,
+            rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+            rustix::fs::AtFlags::EACCESS,
+        )
+        .is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn is_usable_home_dir(path: &str) -> bool {
+    let dir = std::path::Path::new(path);
+    if !dir.is_absolute() {
+        return false;
+    }
+    let cache_dir = dir.join(".cache");
+    match std::fs::symlink_metadata(&cache_dir) {
+        Ok(_) => is_writable_dir(&cache_dir),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => is_writable_dir(dir),
+        Err(_) => false,
+    }
+}
+
+fn resolve_xdg_cache_home(
+    xdg_cache_home: Option<String>,
+    worker_state_dir: Option<String>,
+    home: Option<String>,
+) -> Option<String> {
+    let resolved = xdg_cache_home
+        .filter(|path| std::path::Path::new(path).is_absolute())
+        .or_else(|| {
+            worker_state_dir.filter(|path| std::path::Path::new(path).is_absolute()).map(
+                |state_dir| {
+                    std::path::PathBuf::from(state_dir)
+                        .join(crate::agent::CACHE_DIR)
+                        .display()
+                        .to_string()
+                },
+            )
+        })
+        .or_else(|| {
+            home.filter(|path| std::path::Path::new(path).is_absolute())
+                .map(|home| std::path::PathBuf::from(home).join(".cache").display().to_string())
+        });
+    if let Some(path) = &resolved {
+        assert!(
+            std::path::Path::new(path).is_absolute(),
+            "resolved XDG_CACHE_HOME must be absolute"
+        );
+    }
+    resolved
 }
 
 impl WorkerRuntimeEnv {
@@ -659,14 +727,19 @@ impl WorkerRuntimeEnv {
     pub fn from_host_minimal() -> Self {
         #[expect(
             clippy::disallowed_methods,
-            reason = "captures only PATH, NIX_REMOTE, and SSL_CERT_FILE for child env"
+            reason = "captures PATH, NIX_REMOTE, SSL_CERT_FILE, and XDG_CACHE_HOME for child env"
         )]
         let read = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
 
         let path = read("PATH").unwrap_or_else(|| DEFAULT_SAFE_PATH.to_owned());
         let nix_remote = read("NIX_REMOTE").or_else(|| Some("daemon".to_owned()));
         let ssl_cert_file = read("NIX_SSL_CERT_FILE").or_else(|| read("SSL_CERT_FILE"));
-        Self { path, nix_remote, ssl_cert_file }
+        let xdg_cache_home = resolve_xdg_cache_home(
+            read("XDG_CACHE_HOME"),
+            read("GARIMPO_WORKER_STATE_DIR"),
+            read("HOME").filter(|home| is_usable_home_dir(home)),
+        );
+        Self { path, nix_remote, ssl_cert_file, xdg_cache_home }
     }
 }
 
@@ -710,6 +783,9 @@ impl ScrubbedEnv {
         if include_nix_vars {
             if let Some(nix_remote) = &runtime.nix_remote {
                 vars.insert("NIX_REMOTE".to_owned(), nix_remote.clone());
+            }
+            if let Some(xdg_cache_home) = &runtime.xdg_cache_home {
+                vars.insert("XDG_CACHE_HOME".to_owned(), xdg_cache_home.clone());
             }
             if let Some(cert_file) = &runtime.ssl_cert_file {
                 vars.insert("NIX_SSL_CERT_FILE".to_owned(), cert_file.clone());
@@ -1044,5 +1120,109 @@ mod tests {
             combined.extend_from_slice(&stream.finish());
             assert_eq!(combined, expected, "mismatch for chunk_size={chunk_size}");
         }
+    }
+
+    #[test]
+    fn scrubbed_env_forwards_xdg_cache_home_for_nix_invocations() {
+        let runtime = crate::secrets::WorkerRuntimeEnv {
+            xdg_cache_home: Some("/var/lib/garimpo-worker/cache".to_owned()),
+            ..crate::secrets::WorkerRuntimeEnv::default()
+        };
+        let with_nix = crate::secrets::ScrubbedEnv::build(
+            &runtime,
+            std::path::Path::new("/tmp/home"),
+            std::path::Path::new("/tmp/tmp"),
+            &std::collections::BTreeMap::new(),
+            &[],
+            true,
+        );
+        assert_eq!(
+            with_nix.vars().get("XDG_CACHE_HOME").map(String::as_str),
+            Some("/var/lib/garimpo-worker/cache")
+        );
+        let without_nix = crate::secrets::ScrubbedEnv::build(
+            &runtime,
+            std::path::Path::new("/tmp/home"),
+            std::path::Path::new("/tmp/tmp"),
+            &std::collections::BTreeMap::new(),
+            &[],
+            false,
+        );
+        assert!(!without_nix.vars().contains_key("XDG_CACHE_HOME"));
+    }
+
+    #[test]
+    fn resolve_xdg_cache_home_prefers_explicit_then_state_dir_then_home() {
+        assert_eq!(
+            crate::secrets::resolve_xdg_cache_home(
+                Some("/explicit/cache".to_owned()),
+                Some("/var/lib/garimpo-worker".to_owned()),
+                Some("/home/user".to_owned()),
+            ),
+            Some("/explicit/cache".to_owned()),
+        );
+        assert_eq!(
+            crate::secrets::resolve_xdg_cache_home(
+                None,
+                Some("/var/lib/garimpo-worker".to_owned()),
+                Some("/var/empty".to_owned()),
+            ),
+            Some("/var/lib/garimpo-worker/cache".to_owned()),
+        );
+        assert_eq!(
+            crate::secrets::resolve_xdg_cache_home(None, None, Some("/home/user".to_owned())),
+            Some("/home/user/.cache".to_owned()),
+        );
+        assert_eq!(
+            crate::secrets::resolve_xdg_cache_home(
+                Some("relative/cache".to_owned()),
+                Some("relative/state".to_owned()),
+                Some("relative/home".to_owned()),
+            ),
+            None,
+        );
+        assert_eq!(crate::secrets::resolve_xdg_cache_home(None, None, None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usable_home_dir_rejects_missing_and_readonly_directories() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!("garimpo-home-{}", uuid::Uuid::new_v4()));
+        let writable = root.join("writable");
+        let readonly = root.join("readonly");
+        let readonly_cache = root.join("readonly-cache");
+        let file_cache = root.join("file-cache");
+        let missing = root.join("homeless-shelter");
+        std::fs::create_dir_all(&writable).unwrap();
+        std::fs::create_dir_all(&readonly).unwrap();
+        std::fs::create_dir_all(readonly_cache.join(".cache")).unwrap();
+        std::fs::create_dir_all(&file_cache).unwrap();
+        std::fs::write(file_cache.join(".cache"), b"not a dir").unwrap();
+        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(
+            readonly_cache.join(".cache"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+
+        assert!(crate::secrets::is_usable_home_dir(&writable.display().to_string()));
+        assert!(!crate::secrets::is_usable_home_dir(&readonly.display().to_string()));
+        assert!(!crate::secrets::is_usable_home_dir(&readonly_cache.display().to_string()));
+        assert!(!crate::secrets::is_usable_home_dir(&file_cache.display().to_string()));
+        assert!(!crate::secrets::is_usable_home_dir(&missing.display().to_string()));
+        assert!(!crate::secrets::is_usable_home_dir("relative/home"));
+        if !rustix::process::geteuid().is_root() {
+            assert!(!crate::secrets::is_usable_home_dir("/"));
+        }
+
+        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            readonly_cache.join(".cache"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
