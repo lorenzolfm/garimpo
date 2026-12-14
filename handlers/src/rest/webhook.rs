@@ -70,6 +70,10 @@ async fn handle_github_webhook(
         HeaderLookup::Present(value) => Some(value),
         HeaderLookup::Missing => None,
         HeaderLookup::Duplicate | HeaderLookup::NotAscii => {
+            features::metrics::record_webhook_delivery(
+                features::metrics::WebhookResult::InvalidSignature,
+                None,
+            );
             return Err(crate::rest::Refusal::new(
                 axum::http::StatusCode::UNAUTHORIZED,
                 "invalid webhook signature",
@@ -80,12 +84,20 @@ async fn handle_github_webhook(
         HeaderLookup::Present(value) => Some(value),
         HeaderLookup::Missing => None,
         HeaderLookup::Duplicate => {
+            features::metrics::record_webhook_delivery(
+                features::metrics::WebhookResult::BadRequest,
+                None,
+            );
             return Err(crate::rest::Refusal::new(
                 axum::http::StatusCode::BAD_REQUEST,
                 "duplicate X-GitHub-Delivery header",
             ));
         },
         HeaderLookup::NotAscii => {
+            features::metrics::record_webhook_delivery(
+                features::metrics::WebhookResult::BadRequest,
+                None,
+            );
             return Err(crate::rest::Refusal::new(
                 axum::http::StatusCode::BAD_REQUEST,
                 "X-GitHub-Delivery: must be valid ASCII",
@@ -96,12 +108,20 @@ async fn handle_github_webhook(
         HeaderLookup::Present(value) => Some(value),
         HeaderLookup::Missing => None,
         HeaderLookup::Duplicate => {
+            features::metrics::record_webhook_delivery(
+                features::metrics::WebhookResult::BadRequest,
+                None,
+            );
             return Err(crate::rest::Refusal::new(
                 axum::http::StatusCode::BAD_REQUEST,
                 "duplicate X-GitHub-Event header",
             ));
         },
         HeaderLookup::NotAscii => {
+            features::metrics::record_webhook_delivery(
+                features::metrics::WebhookResult::BadRequest,
+                None,
+            );
             return Err(crate::rest::Refusal::new(
                 axum::http::StatusCode::BAD_REQUEST,
                 "X-GitHub-Event: must be valid ASCII",

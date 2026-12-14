@@ -48,30 +48,90 @@ pub async fn cancel_run(
     run_id: database::types::RunId,
     reason: database::types::ci::RunCancelReason,
 ) -> Result<database::queries::ci_runs::CancelRunOutcome, database::Error> {
-    pool.write(async move |connection| {
-        let outcome = database::queries::ci_runs::cancel_run(connection, run_id, reason).await?;
-        if let database::queries::ci_runs::CancelRunOutcome::Cancelled(ref run_with_jobs) = outcome
-        {
-            let github_triggered =
-                crate::github::is_github_triggered(run_with_jobs.run.trigger.event());
-            for job in &run_with_jobs.jobs {
-                if matches!(
-                    job.lifecycle,
-                    database::queries::ci_runs::JobLifecycle::Cancelled { .. }
-                ) && (github_triggered || job.github_check_run_id.is_some())
-                {
-                    crate::github::enqueue_check_run_report(
-                        connection,
-                        job.id,
-                        crate::github::CheckRunStage::Completed,
-                    )
-                    .await?;
-                }
+    let (outcome, events) = pool
+        .write(async move |connection| {
+            let detailed =
+                database::queries::ci_runs::cancel_run_detailed(connection, run_id, reason).await?;
+            match detailed {
+                database::queries::ci_runs::CancelRunDetailedOutcome::Cancelled {
+                    run,
+                    newly_cancelled,
+                } => {
+                    let github_triggered =
+                        crate::github::is_github_triggered(run.run.trigger.event());
+                    for job in &run.jobs {
+                        if matches!(
+                            job.lifecycle,
+                            database::queries::ci_runs::JobLifecycle::Cancelled { .. }
+                        ) && (github_triggered || job.github_check_run_id.is_some())
+                        {
+                            crate::github::enqueue_check_run_report(
+                                connection,
+                                job.id,
+                                crate::github::CheckRunStage::Completed,
+                            )
+                            .await?;
+                        }
+                    }
+                    let mut events = Vec::with_capacity(newly_cancelled.len());
+                    if !newly_cancelled.is_empty() {
+                        let project_slug = database::queries::metrics::get_project_slug(
+                            connection,
+                            run.run.project_id,
+                        )
+                        .await?;
+                        let worker_ids: Vec<database::types::WorkerId> = newly_cancelled
+                            .iter()
+                            .filter_map(|job| match job.lifecycle {
+                                database::queries::ci_runs::JobLifecycle::Cancelled {
+                                    leased_by,
+                                    ..
+                                } => leased_by.map(|(worker_id, _)| worker_id),
+                                _ => None,
+                            })
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
+                        let worker_names = database::queries::metrics::get_worker_names_by_ids(
+                            connection,
+                            &worker_ids,
+                        )
+                        .await?;
+                        for job in &newly_cancelled {
+                            let database::queries::ci_runs::JobLifecycle::Cancelled {
+                                leased_by,
+                                started_at,
+                                finished_at,
+                                ..
+                            } = job.lifecycle
+                            else {
+                                unreachable!("newly cancelled job holds Cancelled lifecycle");
+                            };
+                            let worker_name =
+                                leased_by.and_then(|(id, _)| worker_names.get(&id).cloned());
+                            events.push(crate::metrics::TerminalJobEvent {
+                                project_slug: project_slug.clone(),
+                                check_name: job.name.as_str().to_owned(),
+                                worker_name,
+                                state: database::types::JobState::Cancelled,
+                                started_at,
+                                finished_at,
+                            });
+                        }
+                    }
+                    Ok((database::queries::ci_runs::CancelRunOutcome::Cancelled(run), events))
+                },
+                database::queries::ci_runs::CancelRunDetailedOutcome::AlreadyTerminal => {
+                    Ok((database::queries::ci_runs::CancelRunOutcome::AlreadyTerminal, Vec::new()))
+                },
+                database::queries::ci_runs::CancelRunDetailedOutcome::NotFound => {
+                    Ok((database::queries::ci_runs::CancelRunOutcome::NotFound, Vec::new()))
+                },
             }
-        }
-        Ok(outcome)
-    })
-    .await
+        })
+        .await?;
+    crate::metrics::record_terminal_events(&events);
+    Ok(outcome)
 }
 
 pub async fn rerun_job(
@@ -176,7 +236,18 @@ pub async fn lease_job(
         })
         .await;
     match written {
-        Ok(outcome) => Ok(outcome),
+        Ok(outcome) => {
+            if let LeaseAssignmentOutcome::Assigned { ref leased, ref project, .. } = outcome {
+                crate::metrics::record_job_queue_wait(
+                    project.slug.as_str(),
+                    leased.job.name.as_str(),
+                    leased.worker_name.as_str(),
+                    leased.queued_at,
+                    leased.job.updated_at,
+                );
+            }
+            Ok(outcome)
+        },
         Err(error) => {
             if let Some(open_err) =
                 open_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
@@ -195,31 +266,36 @@ pub struct Reaped {
 }
 
 pub async fn reap_stale(pool: &database::Pool) -> Result<Reaped, database::Error> {
-    pool.write(async move |connection| {
-        let offline_workers = database::queries::ci_workers::mark_stale_workers_offline(
-            connection,
-            database::queries::ci_workers::WORKER_OFFLINE_AFTER_DEFAULT,
-            REAP_BATCH,
-        )
-        .await?;
-        let expired =
-            database::queries::ci_runs::expire_stale_leases_detailed(connection, REAP_BATCH)
-                .await?;
-        for terminated in &expired.terminated {
-            if crate::github::is_github_triggered(terminated.trigger_event)
-                || terminated.github_check_run_id.is_some()
-            {
-                crate::github::enqueue_check_run_report(
-                    connection,
-                    terminated.job_id,
-                    crate::github::CheckRunStage::Completed,
-                )
-                .await?;
+    let (reaped, events) = pool
+        .write(async move |connection| {
+            let offline_workers = database::queries::ci_workers::mark_stale_workers_offline(
+                connection,
+                database::queries::ci_workers::WORKER_OFFLINE_AFTER_DEFAULT,
+                REAP_BATCH,
+            )
+            .await?;
+            let expired =
+                database::queries::ci_runs::expire_stale_leases_detailed(connection, REAP_BATCH)
+                    .await?;
+            for terminated in &expired.terminated {
+                if crate::github::is_github_triggered(terminated.trigger_event)
+                    || terminated.github_check_run_id.is_some()
+                {
+                    crate::github::enqueue_check_run_report(
+                        connection,
+                        terminated.job_id,
+                        crate::github::CheckRunStage::Completed,
+                    )
+                    .await?;
+                }
             }
-        }
-        Ok(Reaped { offline_workers, expired_leases: expired.total })
-    })
-    .await
+            let events =
+                crate::metrics::resolve_terminated_events(connection, &expired.terminated).await?;
+            Ok((Reaped { offline_workers, expired_leases: expired.total }, events))
+        })
+        .await?;
+    crate::metrics::record_terminal_events(&events);
+    Ok(reaped)
 }
 
 pub async fn renew_lease(
@@ -289,44 +365,139 @@ pub async fn complete_job(
     completion: &database::queries::ci_runs::JobCompletion,
 ) -> Result<database::queries::ci_runs::CompleteJobOutcome, database::Error> {
     let completion = completion.clone();
-    pool.write(async move |connection| {
-        let outcome = database::queries::ci_runs::complete_job(
-            connection,
-            worker_id,
-            job_id,
-            lease_id,
-            &completion,
-        )
-        .await?;
-        if let database::queries::ci_runs::CompleteJobOutcome::Completed {
-            ref job,
-            ref run,
-            ref cascaded,
-        } = outcome
-        {
-            let github_triggered = crate::github::is_github_triggered(run.trigger.event());
-            if github_triggered || job.github_check_run_id.is_some() {
-                crate::github::enqueue_check_run_report(
-                    connection,
-                    job.id,
-                    crate::github::CheckRunStage::Completed,
-                )
-                .await?;
-            }
-            for cancelled in cascaded {
-                if github_triggered || cancelled.github_check_run_id.is_some() {
+    let (outcome, events) = pool
+        .write(async move |connection| {
+            let outcome = database::queries::ci_runs::complete_job(
+                connection,
+                worker_id,
+                job_id,
+                lease_id,
+                &completion,
+            )
+            .await?;
+            let mut events = Vec::new();
+            if let database::queries::ci_runs::CompleteJobOutcome::Completed {
+                ref job,
+                ref run,
+                ref cascaded,
+            } = outcome
+            {
+                let github_triggered = crate::github::is_github_triggered(run.trigger.event());
+                if github_triggered || job.github_check_run_id.is_some() {
                     crate::github::enqueue_check_run_report(
                         connection,
-                        cancelled.job_id,
+                        job.id,
                         crate::github::CheckRunStage::Completed,
                     )
                     .await?;
                 }
+                for cancelled in cascaded {
+                    if github_triggered || cancelled.github_check_run_id.is_some() {
+                        crate::github::enqueue_check_run_report(
+                            connection,
+                            cancelled.job_id,
+                            crate::github::CheckRunStage::Completed,
+                        )
+                        .await?;
+                    }
+                }
+                let project_slug =
+                    database::queries::metrics::get_project_slug(connection, run.project_id)
+                        .await?;
+                let (state, assigned_worker, started_at, finished_at) = match job.lifecycle {
+                    database::queries::ci_runs::JobLifecycle::Succeeded {
+                        worker_id,
+                        started_at,
+                        finished_at,
+                        ..
+                    } => (
+                        database::types::JobState::Succeeded,
+                        Some(worker_id),
+                        Some(started_at),
+                        finished_at,
+                    ),
+                    database::queries::ci_runs::JobLifecycle::Failed {
+                        worker_id,
+                        started_at,
+                        finished_at,
+                        ..
+                    } => (
+                        database::types::JobState::Failed,
+                        Some(worker_id),
+                        started_at,
+                        finished_at,
+                    ),
+                    database::queries::ci_runs::JobLifecycle::Cancelled {
+                        leased_by,
+                        started_at,
+                        finished_at,
+                        ..
+                    } => (
+                        database::types::JobState::Cancelled,
+                        leased_by.map(|(worker_id, _)| worker_id),
+                        started_at,
+                        finished_at,
+                    ),
+                    database::queries::ci_runs::JobLifecycle::TimedOut {
+                        worker_id,
+                        started_at,
+                        finished_at,
+                        ..
+                    } => (
+                        database::types::JobState::TimedOut,
+                        Some(worker_id),
+                        started_at,
+                        finished_at,
+                    ),
+                    database::queries::ci_runs::JobLifecycle::WorkerLost {
+                        worker_id,
+                        started_at,
+                        finished_at,
+                        ..
+                    } => (
+                        database::types::JobState::WorkerLost,
+                        Some(worker_id),
+                        started_at,
+                        finished_at,
+                    ),
+                    database::queries::ci_runs::JobLifecycle::Queued { .. }
+                    | database::queries::ci_runs::JobLifecycle::Leased { .. }
+                    | database::queries::ci_runs::JobLifecycle::Running { .. } => {
+                        unreachable!("complete_job returns a terminal lifecycle")
+                    },
+                };
+                let worker_name = match assigned_worker {
+                    Some(id) => {
+                        database::queries::metrics::get_worker_names_by_ids(connection, &[id])
+                            .await?
+                            .remove(&id)
+                    },
+                    None => None,
+                };
+                events.push(crate::metrics::TerminalJobEvent {
+                    project_slug: project_slug.clone(),
+                    check_name: job.name.as_str().to_owned(),
+                    worker_name,
+                    state,
+                    started_at,
+                    finished_at,
+                });
+                for cancelled in cascaded {
+                    events.push(crate::metrics::TerminalJobEvent {
+                        project_slug: project_slug.clone(),
+                        check_name: cancelled.job_name.as_str().to_owned(),
+                        worker_name: None,
+                        state: crate::metrics::from_ci_job_state(cancelled.state),
+                        started_at: cancelled.started_at,
+                        finished_at: cancelled.finished_at,
+                    });
+                }
             }
-        }
-        Ok(outcome)
-    })
-    .await
+            Ok((outcome, events))
+        })
+        .await?;
+    crate::metrics::record_terminal_events(&events);
+    Ok(outcome)
 }
 
 pub async fn release_unstarted_lease(
@@ -335,31 +506,38 @@ pub async fn release_unstarted_lease(
     job_id: database::types::JobId,
     lease_id: database::types::LeaseId,
 ) -> Result<database::queries::ci_runs::ReleaseUnstartedLeaseOutcome, database::Error> {
-    pool.write(async move |connection| {
-        let outcome = database::queries::ci_runs::release_unstarted_lease(
-            connection, worker_id, job_id, lease_id,
-        )
-        .await?;
-        if let database::queries::ci_runs::ReleaseUnstartedLeaseOutcome::WorkerLost {
-            ref terminated,
-        } = outcome
-        {
-            for job in terminated {
-                if crate::github::is_github_triggered(job.trigger_event)
-                    || job.github_check_run_id.is_some()
+    let (outcome, events) = pool
+        .write(async move |connection| {
+            let outcome = database::queries::ci_runs::release_unstarted_lease(
+                connection, worker_id, job_id, lease_id,
+            )
+            .await?;
+            let events =
+                if let database::queries::ci_runs::ReleaseUnstartedLeaseOutcome::WorkerLost {
+                    ref terminated,
+                } = outcome
                 {
-                    crate::github::enqueue_check_run_report(
-                        connection,
-                        job.job_id,
-                        crate::github::CheckRunStage::Completed,
-                    )
-                    .await?;
-                }
-            }
-        }
-        Ok(outcome)
-    })
-    .await
+                    for job in terminated {
+                        if crate::github::is_github_triggered(job.trigger_event)
+                            || job.github_check_run_id.is_some()
+                        {
+                            crate::github::enqueue_check_run_report(
+                                connection,
+                                job.job_id,
+                                crate::github::CheckRunStage::Completed,
+                            )
+                            .await?;
+                        }
+                    }
+                    crate::metrics::resolve_terminated_events(connection, terminated).await?
+                } else {
+                    Vec::new()
+                };
+            Ok((outcome, events))
+        })
+        .await?;
+    crate::metrics::record_terminal_events(&events);
+    Ok(outcome)
 }
 
 pub async fn append_log_chunk(

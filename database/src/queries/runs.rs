@@ -36,7 +36,7 @@ pub struct JobGroupRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CancelRunResult {
-    Cancelled { run: Box<RunRow>, jobs: Vec<JobRow> },
+    Cancelled { run: Box<RunRow>, jobs: Vec<JobRow>, newly_cancelled: Vec<JobRow> },
     AlreadyTerminal(Box<RunRow>),
     NotFound,
 }
@@ -346,7 +346,11 @@ pub async fn cancel_run(
                 .select(JobRow::as_select())
                 .load_at_most(connection, JOBS_PER_RUN_MAX)
                 .await?;
-            return Ok(CancelRunResult::Cancelled { run: Box::new(run), jobs });
+            return Ok(CancelRunResult::Cancelled {
+                run: Box::new(run),
+                jobs,
+                newly_cancelled: Vec::new(),
+            });
         },
         crate::types::RunState::Succeeded | crate::types::RunState::Failed => {
             return Ok(CancelRunResult::AlreadyTerminal(Box::new(run)));
@@ -359,7 +363,7 @@ pub async fn cancel_run(
         crate::types::JobState::Running,
         crate::types::JobState::Stopping,
     ];
-    let cancelled_jobs = diesel::update(
+    let newly_cancelled: Vec<JobRow> = diesel::update(
         crate::schema::jobs::table.filter(
             crate::schema::jobs::run_id
                 .eq(updated_run.id)
@@ -372,9 +376,10 @@ pub async fn cancel_run(
         crate::schema::jobs::finished_at.eq(Some(now)),
         crate::schema::jobs::updated_at.eq(now),
     ))
-    .execute_at_most(connection, usize::from(JOBS_PER_RUN_MAX))
+    .returning(JobRow::as_returning())
+    .get_at_most(connection, JOBS_PER_RUN_MAX)
     .await?;
-    assert!(cancelled_jobs <= usize::from(JOBS_PER_RUN_MAX));
+    assert!(newly_cancelled.len() <= usize::from(JOBS_PER_RUN_MAX));
 
     let jobs = crate::schema::jobs::table
         .filter(crate::schema::jobs::run_id.eq(updated_run.id))
@@ -383,7 +388,7 @@ pub async fn cancel_run(
         .load_at_most(connection, JOBS_PER_RUN_MAX)
         .await?;
 
-    Ok(CancelRunResult::Cancelled { run: Box::new(updated_run), jobs })
+    Ok(CancelRunResult::Cancelled { run: Box::new(updated_run), jobs, newly_cancelled })
 }
 
 pub async fn insert_job_artifact(
@@ -469,9 +474,19 @@ pub async fn acknowledge_crash(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreemptedJob {
+    pub run_id: crate::types::RunId,
+    pub name: crate::types::JobName,
+    pub worker_id: Option<crate::types::WorkerId>,
+    pub started_at: Option<time::OffsetDateTime>,
+    pub finished_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchTickSummary {
     pub moved_to_stopping: usize,
     pub preempted: usize,
+    pub preempted_jobs: Vec<PreemptedJob>,
 }
 
 pub async fn tick_expired_batch_jobs(
@@ -499,6 +514,7 @@ pub async fn tick_expired_batch_jobs(
 
     let mut moved_to_stopping = 0_usize;
     let mut preempted = 0_usize;
+    let mut preempted_jobs = Vec::new();
     let mut preempted_run_ids = std::collections::BTreeSet::new();
 
     for job in expired {
@@ -545,6 +561,13 @@ pub async fn tick_expired_batch_jobs(
                 .await?;
                 if updated > 0 {
                     preempted_run_ids.insert(job.run_id);
+                    preempted_jobs.push(PreemptedJob {
+                        run_id: job.run_id,
+                        name: job.name,
+                        worker_id: job.worker_id,
+                        started_at: job.started_at,
+                        finished_at: now.get(),
+                    });
                 }
                 preempted = preempted.saturating_add(updated);
             },
@@ -615,7 +638,7 @@ pub async fn tick_expired_batch_jobs(
         }
     }
 
-    Ok(BatchTickSummary { moved_to_stopping, preempted })
+    Ok(BatchTickSummary { moved_to_stopping, preempted, preempted_jobs })
 }
 
 pub async fn list_retention_artifacts(

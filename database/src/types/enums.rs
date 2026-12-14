@@ -59,6 +59,8 @@ macro_rules! impl_pg_enum {
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
@@ -72,7 +74,7 @@ pub enum WorkerStatus {
 }
 
 impl WorkerStatus {
-    const ALL: &[Self] = &[Self::Online, Self::Offline, Self::Draining, Self::Revoked];
+    pub const ALL: &[Self] = &[Self::Online, Self::Offline, Self::Draining, Self::Revoked];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -333,6 +335,8 @@ impl_pg_enum!(JobKind as "job_kind" over JobKind);
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
@@ -354,7 +358,7 @@ pub enum JobState {
 }
 
 impl JobState {
-    const ALL: &[Self] = &[
+    pub const ALL: &[Self] = &[
         Self::Queued,
         Self::Leased,
         Self::Running,

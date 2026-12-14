@@ -15,10 +15,52 @@ pub async fn tick_batch_scheduler(
     let grace_secs = u64::try_from(grace_period.as_duration().whole_seconds())
         .unwrap_or_else(|_| unreachable!("GracePeriod duration is positive"));
     let grace = std::time::Duration::from_secs(grace_secs);
-    pool.write(async move |connection| {
-        database::queries::runs::tick_expired_batch_jobs(connection, grace).await
-    })
-    .await
+    let (summary, events) = pool
+        .write(async move |connection| {
+            let summary =
+                database::queries::runs::tick_expired_batch_jobs(connection, grace).await?;
+            let mut events = Vec::with_capacity(summary.preempted_jobs.len());
+            if !summary.preempted_jobs.is_empty() {
+                let run_ids: Vec<database::types::RunId> = summary
+                    .preempted_jobs
+                    .iter()
+                    .map(|job| job.run_id)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let worker_ids: Vec<database::types::WorkerId> = summary
+                    .preempted_jobs
+                    .iter()
+                    .filter_map(|job| job.worker_id)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let project_slugs =
+                    database::queries::metrics::get_project_slugs_by_run_ids(connection, &run_ids)
+                        .await?;
+                let worker_names =
+                    database::queries::metrics::get_worker_names_by_ids(connection, &worker_ids)
+                        .await?;
+                for job in &summary.preempted_jobs {
+                    let Some(project_slug) = project_slugs.get(&job.run_id) else {
+                        unreachable!("preempted job run_id references an existing run and project");
+                    };
+                    let worker_name = job.worker_id.and_then(|id| worker_names.get(&id).cloned());
+                    events.push(crate::metrics::TerminalJobEvent {
+                        project_slug: project_slug.clone(),
+                        check_name: (*job.name).to_owned(),
+                        worker_name,
+                        state: database::types::JobState::Preempted,
+                        started_at: job.started_at,
+                        finished_at: job.finished_at,
+                    });
+                }
+            }
+            Ok((summary, events))
+        })
+        .await?;
+    crate::metrics::record_terminal_events(&events);
+    Ok(summary)
 }
 
 pub async fn prune_expired_artifacts(
