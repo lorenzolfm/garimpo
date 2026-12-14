@@ -29,6 +29,17 @@ export type JobView = {
 
 export type LogStreamName = "stdout" | "stderr" | "system";
 
+export function streamLabel(stream: LogStreamName): string | null {
+  switch (stream) {
+    case "stderr":
+      return "[stderr]";
+    case "system":
+      return "[system]";
+    default:
+      return null;
+  }
+}
+
 export type LogChunkView = {
   jobId: string;
   seq: string;
