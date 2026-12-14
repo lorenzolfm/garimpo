@@ -369,6 +369,34 @@ pub async fn list_targets_for_project(
         .await
 }
 
+pub async fn list_targets_for_projects(
+    connection: &mut crate::ReadConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
+) -> Result<Vec<TargetRow>, crate::Error> {
+    if project_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(
+        project_ids.len() <= usize::from(LIST_LIMIT_MAX),
+        "list_targets_for_projects exceeded LIST_LIMIT_MAX: {}",
+        project_ids.len(),
+    );
+    let limit = u16::try_from(project_ids.len())
+        .unwrap_or_else(|_| unreachable!("checked <= LIST_LIMIT_MAX"))
+        .checked_mul(TARGETS_PER_PROJECT_MAX)
+        .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX * TARGETS_PER_PROJECT_MAX <= u16::MAX"));
+    crate::schema::targets::table
+        .filter(crate::schema::targets::project_id.eq_any(project_ids))
+        .order((
+            crate::schema::targets::project_id.asc(),
+            crate::schema::targets::kind.asc(),
+            crate::schema::targets::name.asc(),
+        ))
+        .select(TargetRow::as_select())
+        .load_at_most(connection, limit)
+        .await
+}
+
 pub async fn set_target_enabled(
     connection: &mut crate::WriteConnection<'_>,
     public_id: crate::types::Uuidv7,

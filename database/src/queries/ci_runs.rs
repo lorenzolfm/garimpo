@@ -725,11 +725,11 @@ async fn insert_queued_jobs(
     let zero_lease =
         crate::types::NonNegativeBigint::try_from(0).unwrap_or_else(|_| unreachable!());
     let empty_summary = serde_json::json!({});
-    let mut jobs = Vec::with_capacity(specs.len());
-    for job in specs {
-        let job_public_id = crate::types::Uuidv7::new(now);
-        let row: JobRow = diesel::insert_into(crate::schema::jobs::table)
-            .values((
+    let rows: Vec<_> = specs
+        .iter()
+        .map(|job| {
+            let job_public_id = crate::types::Uuidv7::new(now);
+            (
                 crate::schema::jobs::public_id.eq(job_public_id),
                 crate::schema::jobs::run_id.eq(run_id),
                 crate::schema::jobs::target_id.eq(None::<crate::types::TargetId>),
@@ -754,12 +754,18 @@ async fn insert_queued_jobs(
                 crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::finished_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::updated_at.eq(now),
-            ))
-            .returning(JobRow::as_select())
-            .get_one(connection)
-            .await?;
-        jobs.push(JobRecord::from_row(row)?);
-    }
+            )
+        })
+        .collect();
+    let count =
+        u16::try_from(rows.len()).unwrap_or_else(|_| unreachable!("checked <= RUN_JOBS_MAX"));
+    let inserted: Vec<JobRow> = diesel::insert_into(crate::schema::jobs::table)
+        .values(rows)
+        .returning(JobRow::as_select())
+        .get_exact(connection, count)
+        .await?;
+    let jobs: Vec<JobRecord> =
+        inserted.into_iter().map(JobRecord::from_row).collect::<Result<_, _>>()?;
     assert_eq!(jobs.len(), specs.len());
     Ok(jobs)
 }
