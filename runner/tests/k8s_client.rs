@@ -1021,7 +1021,7 @@ async fn k8s_client_caches_terminal_logs_across_chunked_reads_and_clones() {
     assert_eq!(zero_at_eof.next_offset, u64::try_from(expected_len).unwrap());
     assert!(zero_at_eof.complete);
 
-    let recorded = server.await.unwrap().unwrap();
+    let recorded = server.await.unwrap().unwrap().recorded;
     assert_eq!(recorded.len(), 2);
     assert_eq!(recorded[0].method, "GET");
     assert!(recorded[0].path.contains("/pods?labelSelector="));
@@ -1036,7 +1036,6 @@ async fn k8s_client_bypasses_cache_for_running_pods_errors_and_evicts_on_cancel(
     let pod_name = format!("{}-edge", handle.as_str());
 
     let replies = vec![
-        // 1-2: running pod, first log read
         MockReply {
             status: 200,
             content_type: "application/json",
@@ -1046,7 +1045,6 @@ async fn k8s_client_bypasses_cache_for_running_pods_errors_and_evicts_on_cancel(
             .to_string(),
         },
         MockReply { status: 200, content_type: "text/plain", body: "part1\n".to_owned() },
-        // 3-4: running pod, second log read sees newly appended bytes
         MockReply {
             status: 200,
             content_type: "application/json",
@@ -1056,7 +1054,6 @@ async fn k8s_client_bypasses_cache_for_running_pods_errors_and_evicts_on_cancel(
             .to_string(),
         },
         MockReply { status: 200, content_type: "text/plain", body: "part1\npart2\n".to_owned() },
-        // 5-6: terminal pod returns 400 Bad Request (must not be cached)
         MockReply {
             status: 200,
             content_type: "application/json",
@@ -1071,7 +1068,6 @@ async fn k8s_client_bypasses_cache_for_running_pods_errors_and_evicts_on_cancel(
             body: serde_json::json!({ "reason": "BadRequest", "message": "log unavailable" })
                 .to_string(),
         },
-        // 7-8: terminal pod succeeds (cached)
         MockReply {
             status: 200,
             content_type: "application/json",
@@ -1081,13 +1077,11 @@ async fn k8s_client_bypasses_cache_for_running_pods_errors_and_evicts_on_cancel(
             .to_string(),
         },
         MockReply { status: 200, content_type: "text/plain", body: "final-log".to_owned() },
-        // 9: cancel evicts cached entry
         MockReply {
             status: 200,
             content_type: "application/json",
             body: serde_json::json!({ "status": "Success" }).to_string(),
         },
-        // 10-11: post-cancel read_logs must hit backend again
         MockReply {
             status: 200,
             content_type: "application/json",
@@ -1133,6 +1127,6 @@ async fn k8s_client_bypasses_cache_for_running_pods_errors_and_evicts_on_cancel(
     assert_eq!(after_cancel.text_lossy(), "post-cancel");
     assert!(after_cancel.complete);
 
-    let recorded = server.await.unwrap().unwrap();
+    let recorded = server.await.unwrap().unwrap().recorded;
     assert_eq!(recorded.len(), 11);
 }

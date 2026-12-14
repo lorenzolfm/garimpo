@@ -209,7 +209,6 @@ async fn podman_runner_caches_terminal_logs_across_chunked_reads_and_preserves_t
     let podman = runner::PodmanRunner::new(config).unwrap();
     let cloned = podman.clone();
 
-    // Case 1: multi-chunk stdout + stderr ordering with exactly 1 inspect and 1 logs call.
     let handle = runner::JobHandle::for_run(uuid::Uuid::new_v4());
     let stdout_bytes = vec![b'A'; CHUNK_BYTES * 3 + 17];
     let stderr_bytes = b"stderr-tail-line\n".to_vec();
@@ -254,7 +253,6 @@ async fn podman_runner_caches_terminal_logs_across_chunked_reads_and_preserves_t
     let lines: Vec<&str> = invocations.lines().collect();
     assert_eq!(lines, vec!["inspect", "logs"]);
 
-    // Case 2: MAX_LOGS_OUTPUT_BYTES truncation (stdout prioritized before stderr).
     std::fs::write(state_dir.join("invocations.log"), b"").unwrap();
     let big_handle = runner::JobHandle::for_run(uuid::Uuid::new_v4());
     let big_stdout = vec![b'S'; MAX_LOGS_BYTES - 10];
@@ -299,7 +297,6 @@ async fn podman_runner_bypasses_cache_for_running_containers_and_evicts_on_cance
     let state_path = state_dir.join(format!("{}.state", handle.as_str()));
     let stdout_path = state_dir.join(format!("{}.stdout", handle.as_str()));
 
-    // Running container: must bypass cache and observe newly appended bytes.
     std::fs::write(&state_path, b"running|0|false\n").unwrap();
     std::fs::write(&stdout_path, b"alpha\n").unwrap();
     let chunk1 = podman.read_logs(&handle, 0, 100).await.unwrap();
@@ -311,7 +308,6 @@ async fn podman_runner_bypasses_cache_for_running_containers_and_evicts_on_cance
     assert_eq!(chunk2.text_lossy(), "beta\n");
     assert!(!chunk2.complete);
 
-    // Transition to terminal: first read caches snapshot, second read uses cache.
     std::fs::write(&state_path, b"exited|0|false\n").unwrap();
     std::fs::write(&stdout_path, b"alpha\nbeta\ngamma\n").unwrap();
     let term1 = podman.read_logs(&handle, 0, 11).await.unwrap();
@@ -322,7 +318,6 @@ async fn podman_runner_bypasses_cache_for_running_containers_and_evicts_on_cance
     assert_eq!(term2.text_lossy(), "gamma\n");
     assert!(term2.complete);
 
-    // Cancel evicts from cache; subsequent read invokes podman inspect + logs again.
     podman.cancel(&handle).await.unwrap();
     std::fs::write(&stdout_path, b"reloaded\n").unwrap();
     let after_cancel = podman.read_logs(&handle, 0, 100).await.unwrap();
@@ -333,13 +328,7 @@ async fn podman_runner_bypasses_cache_for_running_containers_and_evicts_on_cance
     let lines: Vec<&str> = invocations.lines().collect();
     assert_eq!(
         lines,
-        vec![
-            "inspect", "logs", // running #1
-            "inspect", "logs", // running #2
-            "inspect", "logs", // terminal #1 (cached; terminal #2 served from cache)
-            "stop", // cancel
-            "inspect", "logs", // post-cancel reload
-        ],
+        vec!["inspect", "logs", "inspect", "logs", "inspect", "logs", "stop", "inspect", "logs",],
     );
 
     drop(std::fs::remove_dir_all(&dir));
