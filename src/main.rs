@@ -30,7 +30,10 @@ const _: () =
 const _: () =
     assert!(garimpo::outbox::FINISHED_WITHIN.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
 
-const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < crate::shutdown::FLUSH_MAX.as_nanos());
+const _: () = assert!(
+    telemetry::EXPORT_TIMEOUT.as_nanos() + crate::shutdown::STDOUT_FLUSH_MIN.as_nanos()
+        < crate::shutdown::FLUSH_MAX.as_nanos()
+);
 
 #[tokio::main]
 async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
@@ -95,7 +98,7 @@ async fn serve(
     let databases = crate::databases::Databases::build(database_url.expose());
     drop(database_url);
 
-    let mut telemetry = telemetry::init(telemetry)?;
+    let telemetry = telemetry::init(telemetry)?;
     let mut watches = garimpo::watch::Builder::new();
     let run_watch = watches.hub::<features::ci_watch::RunWatch>();
     let job_logs_watch = watches.hub::<features::ci_watch::JobLogsWatch>();
@@ -256,25 +259,22 @@ async fn serve(
         Ran::Failed { flush_by } => (std::process::ExitCode::FAILURE, flush_by),
         Ran::Interrupted(signal) => {
             tracing::error!(signal = signal.name(), "a second signal, so the process exits now");
-            if let Some(stdout) = telemetry.take_stdout() {
-                drop(
-                    tokio::task::spawn_blocking(move || {
-                        stdout.shutdown(std::time::Duration::from_millis(200))
-                    })
-                    .await,
-                );
-            }
+            let (exporters, stdout) = telemetry.split();
+            let flush = crate::shutdown::STDOUT_FLUSH_MIN;
+            drop(tokio::task::spawn_blocking(move || stdout.shutdown(flush)).await);
+            std::mem::forget(exporters);
             std::process::exit(1);
         },
     };
 
     databases.close();
     let within = flush_by.saturating_duration_since(tokio::time::Instant::now());
-    if within.is_zero() {
+    let otlp_within = within.saturating_sub(crate::shutdown::STDOUT_FLUSH_MIN);
+    if otlp_within.is_zero() {
         tracing::warn!("no time left to flush the telemetry");
     }
-    let stdout = telemetry.take_stdout();
-    let flushed = tokio::task::spawn_blocking(move || telemetry.shutdown(within)).await;
+    let (exporters, stdout) = telemetry.split();
+    let flushed = tokio::task::spawn_blocking(move || exporters.shutdown(otlp_within)).await;
     match flushed {
         Ok(Ok(())) => {},
         Ok(Err(error)) => {
@@ -284,12 +284,10 @@ async fn serve(
             tracing::warn!(target: telemetry::STDOUT_ALONE, %error, "telemetry's shutdown failed");
         },
     }
-    if let Some(stdout) = stdout {
-        let left = flush_by
-            .saturating_duration_since(tokio::time::Instant::now())
-            .max(std::time::Duration::from_millis(200));
-        drop(tokio::task::spawn_blocking(move || stdout.shutdown(left)).await);
-    }
+    let left = flush_by
+        .saturating_duration_since(tokio::time::Instant::now())
+        .max(crate::shutdown::STDOUT_FLUSH_MIN);
+    drop(tokio::task::spawn_blocking(move || stdout.shutdown(left)).await);
     Ok(code)
 }
 

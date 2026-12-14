@@ -26,7 +26,7 @@ note: |
   tokio::fs, tokio::net, tokio::os, tokio::process and tokio::signal;
   axum::serve;
   tonic::client and tonic::transport;
-  telemetry::init and telemetry::Telemetry;
+  telemetry::init, telemetry::Telemetry, telemetry::Exporters and telemetry::StdoutGuard;
   database::testing;
   and non-test `impl ... Schedule` blocks.
   A macro's arguments and bodies are tokens, so paths, attributes, `impl ... Schedule` and
@@ -53,7 +53,7 @@ utils:
   tonic-forbidden-module:
     regex: ^(client|transport)$
   telemetry-forbidden:
-    regex: ^(init|Telemetry)$
+    regex: ^(init|Telemetry|Exporters|StdoutGuard)$
   scoped-path:
     any:
       - kind: scoped_identifier
