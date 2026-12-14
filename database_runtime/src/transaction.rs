@@ -133,58 +133,77 @@ impl<T> Attempt<T> {
     }
 }
 
+#[must_use = "a begun transaction holds a connection until it runs"]
+pub(crate) struct Begun<M: Mode> {
+    connection: diesel_async::pooled_connection::deadpool::Object<crate::Connection>,
+    mode: std::marker::PhantomData<M>,
+}
+
 pub(crate) enum BeginError {
-    Broken(diesel::result::Error),
-    Query(diesel::result::Error),
+    Broken { error: diesel::result::Error, recycled: bool },
+    TimedOut { recycled: bool },
+    Refused(diesel::result::Error),
 }
 
-async fn is_broken_begin(
-    connection: &mut crate::Connection,
-    error: &diesel::result::Error,
-) -> bool {
-    if diesel_async::pooled_connection::PoolableConnection::is_broken(connection)
-        || matches!(
-            error,
-            diesel::result::Error::DatabaseError(
-                diesel::result::DatabaseErrorKind::ClosedConnection
-                    | diesel::result::DatabaseErrorKind::UnableToSendCommand,
-                _,
-            )
-        )
-    {
-        return true;
-    }
-    if matches!(
-        error,
-        diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::Unknown, _)
-    ) {
-        tokio::task::yield_now().await;
-        return diesel_async::pooled_connection::PoolableConnection::is_broken(connection);
-    }
-    false
-}
-
-pub(crate) async fn begin<M: Mode>(connection: &mut crate::Connection) -> Result<(), BeginError> {
-    let depth = transaction_depth(connection);
+pub(crate) async fn begin<M: Mode>(
+    mut connection: diesel_async::pooled_connection::deadpool::Object<crate::Connection>,
+    timeout: std::time::Duration,
+) -> Result<Begun<M>, BeginError> {
+    assert!(!timeout.is_zero(), "a begin timeout is non-zero");
+    let depth = transaction_depth(&mut connection);
     assert!(matches!(depth, Ok(None)), "an attempt starts outside a transaction: {depth:?}");
-    if let Err(error) =
-        diesel_async::AnsiTransactionManager::begin_transaction_sql(connection, M::BEGIN).await
-    {
-        if is_broken_begin(connection, &error).await {
-            return Err(BeginError::Broken(error));
-        }
-        return Err(BeginError::Query(error));
+    let recycled =
+        diesel_async::pooled_connection::deadpool::Object::metrics(&connection).recycle_count > 0;
+    let began = tokio::time::timeout(
+        timeout,
+        diesel_async::AnsiTransactionManager::begin_transaction_sql(&mut *connection, M::BEGIN),
+    )
+    .await;
+    match began {
+        Ok(Ok(())) => {
+            let depth = transaction_depth(&mut connection);
+            let one_deep = matches!(depth, Ok(Some(level)) if level.get() == 1);
+            assert!(one_deep, "begin opens one transaction, not nested: {depth:?}");
+            Ok(Begun { connection, mode: std::marker::PhantomData })
+        },
+        Ok(Err(error)) => {
+            let transport_error = matches!(
+                error,
+                diesel::result::Error::DatabaseError(
+                    diesel::result::DatabaseErrorKind::ClosedConnection
+                        | diesel::result::DatabaseErrorKind::UnableToSendCommand
+                        | diesel::result::DatabaseErrorKind::Unknown,
+                    _,
+                )
+            );
+            if diesel_async::pooled_connection::PoolableConnection::is_broken(&mut *connection)
+                || transport_error
+            {
+                drop(diesel_async::pooled_connection::deadpool::Object::take(connection));
+                return Err(BeginError::Broken { error, recycled });
+            }
+            let depth = transaction_depth(&mut connection);
+            assert!(
+                matches!(depth, Ok(None)),
+                "a refused begin leaves no open transaction: {depth:?}"
+            );
+            Err(BeginError::Refused(error))
+        },
+        Err(_) => {
+            drop(diesel_async::pooled_connection::deadpool::Object::take(connection));
+            Err(BeginError::TimedOut { recycled })
+        },
     }
-    Ok(())
 }
 
 pub(crate) async fn run<M: Mode, T>(
     _spent: crate::budget::Spent,
-    connection: &mut crate::Connection,
+    mut begun: Begun<M>,
     clock: &Clock,
     metrics: &crate::metrics::Metrics,
     body: impl AsyncFn(&mut M::Session<'_>) -> Result<T, crate::Error>,
 ) -> Result<T, crate::Error> {
+    let connection: &mut crate::Connection = &mut begun.connection;
     let mut attempt: u8 = 1;
     loop {
         assert!((1..=ATTEMPTS_MAX).contains(&attempt), "attempt {attempt}");
