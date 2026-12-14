@@ -1,5 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { AlertBanner } from "$lib/components/ui";
   import {
     formatDuration,
     formatTime,
@@ -196,14 +197,10 @@
   </div>
 
   {#if form?.problem}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      {form.problem}
-    </p>
+    <AlertBanner tone="error">{form.problem}</AlertBanner>
   {/if}
   {#each problems as message, index (index)}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      {message}
-    </p>
+    <AlertBanner tone="error">{message}</AlertBanner>
   {/each}
 
   {#each jobs as job (job.id)}

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { AlertBanner } from "$lib/components/ui";
   import { formatDuration, formatTimestamp, shortId } from "$lib/format";
   import type { ActionData, PageData } from "./$types";
 
@@ -159,9 +160,7 @@
         </p>
       </div>
     {:else if data.crons.status === "error"}
-      <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-rose-300">
-        {data.crons.message}
-      </div>
+      <AlertBanner tone="error">{data.crons.message}</AlertBanner>
     {:else if data.crons.items.length === 0}
       <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-zinc-400">
         No background crons are registered.
@@ -279,9 +278,7 @@
         </p>
       </div>
     {:else if data.permissions.status === "error"}
-      <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-rose-300">
-        {data.permissions.message}
-      </div>
+      <AlertBanner tone="error">{data.permissions.message}</AlertBanner>
     {:else if data.permissions.items.length === 0}
       <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-zinc-400">
         No explicit RPC permissions granted.

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { invalidate } from "$app/navigation";
   import {
+    AlertBanner,
     PageHeader,
     SectionHeading,
     StatusBadge,
@@ -52,26 +53,24 @@
 </PageHeader>
 
 {#if settled?.status.state === "error"}
-  <div
-    class="mt-6 flex flex-col gap-3 rounded-card border border-status-error-border
-           bg-status-error-bg px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between"
-  >
+  <AlertBanner tone="error" class="mt-6">
     <div class="space-y-0.5">
       <p class="text-sm font-medium text-fg-primary">{settled.status.label}</p>
       <p class="text-xs text-fg-secondary">{settled.status.guidance}</p>
     </div>
-    <button
-      type="button"
-      onclick={retry}
-      aria-disabled={checking}
-      class="shrink-0 self-start rounded-control border border-border-default bg-surface-elevated
-             px-3 py-1.5 text-xs font-medium text-fg-primary transition-colors
-             hover:border-border-strong hover:bg-surface aria-disabled:cursor-wait
-             aria-disabled:opacity-70 sm:self-auto"
-    >
-      {checking ? "Retrying…" : "Retry"}
-    </button>
-  </div>
+    {#snippet action()}
+      <button
+        type="button"
+        onclick={retry}
+        aria-disabled={checking}
+        class="rounded-control border border-border-default bg-surface-elevated px-3 py-1.5
+               text-xs font-medium text-fg-primary transition-colors hover:border-border-strong
+               hover:bg-surface aria-disabled:cursor-wait aria-disabled:opacity-70"
+      >
+        {checking ? "Retrying…" : "Retry"}
+      </button>
+    {/snippet}
+  </AlertBanner>
 {/if}
 
 <section aria-label="Fleet Overview" class="mt-6 grid grid-cols-1 gap-5 md:grid-cols-3">
