@@ -354,10 +354,10 @@ impl StreamMasker<'_> {
 
     fn discard_candidates_before(&mut self, offset: usize) {
         while self.short_candidates.front().is_some_and(|&pos| pos < offset) {
-            let _ = self.short_candidates.pop_front();
+            self.short_candidates.pop_front();
         }
         while self.long_candidates.front().is_some_and(|&pos| pos < offset) {
-            let _ = self.long_candidates.pop_front();
+            self.long_candidates.pop_front();
         }
     }
 
