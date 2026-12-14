@@ -55,5 +55,7 @@ BEGIN
 END
 $$;
 
+DROP INDEX runs_github_check_run_id_unique;
+
 ALTER TABLE runs
   DROP COLUMN github_check_run_id;

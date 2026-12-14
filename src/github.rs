@@ -517,14 +517,19 @@ async fn report_run_check_run_inner(
             {
                 return Ok(());
             }
-            let (title, summary, text) = features::github::run_check_run_output(check_context);
+            let title = format!("{check_name}: queued");
+            let summary = format!(
+                "Run #{} queued for `{}`.",
+                *check_context.run.id,
+                check_context.run.ref_name.as_str()
+            );
             let request = crate::github::client::CreateCheckRunRequest {
                 name: check_name,
                 head_sha: check_context.run.head_sha.as_str().to_owned(),
                 external_id,
                 details_url,
                 state: crate::github::client::CheckRunState::Queued,
-                output: crate::github::client::CheckRunOutput { title, summary, text },
+                output: crate::github::client::CheckRunOutput { title, summary, text: None },
             };
             github
                 .create_check_run(installation_id, owner, repo, &request)

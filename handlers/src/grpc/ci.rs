@@ -1171,7 +1171,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         .await
         .map_err(|error| crate::grpc::database_status(&error))?
         {
-            database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { jobs, .. } => {
+            database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { jobs, .. }
+            | database::queries::ci_runs::ReportEvalJobsOutcome::AlreadyReported { jobs, .. } => {
                 Ok(tonic::Response::new(crate::proto::ReportEvalJobsResponse {
                     jobs: jobs.iter().map(proto_job).collect(),
                 }))

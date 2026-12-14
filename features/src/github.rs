@@ -1,5 +1,11 @@
 pub const CHECK_RUN_OUTPUT_BYTES_MAX: usize = 65_535;
 pub const CHECK_RUN_LOG_TAIL_READ_BYTES: usize = 131_072;
+const AGGREGATE_CELL_SUMMARY_BYTES_MAX: usize = 256;
+const AGGREGATE_TABLE_TRUNCATION_NOTE: &str = "\n… (table truncated)\n";
+
+const _: () = assert!(AGGREGATE_CELL_SUMMARY_BYTES_MAX > 0);
+const _: () = assert!(AGGREGATE_CELL_SUMMARY_BYTES_MAX < CHECK_RUN_OUTPUT_BYTES_MAX);
+const _: () = assert!(AGGREGATE_TABLE_TRUNCATION_NOTE.len() < CHECK_RUN_OUTPUT_BYTES_MAX);
 pub const DEFAULT_JOB_NAME: &str = "nix-eval";
 pub const DEFAULT_CHECK_RUN_NAME: &str = "garimpo / nix-eval";
 pub const AGGREGATE_CHECK_RUN_NAME: &str = "garimpo / all";
@@ -544,6 +550,7 @@ pub fn run_check_run_output(
         }
     }
     let finished = succeeded + failed + cancelled + timed_out;
+    assert!(finished <= total, "finished job count {finished} exceeds total {total}");
 
     let (title, summary, include_table) = match context.run.lifecycle {
         database::queries::ci_runs::RunLifecycle::Pending => (
@@ -569,18 +576,28 @@ pub fn run_check_run_output(
             ),
             true,
         ),
-        database::queries::ci_runs::RunLifecycle::Failed { .. } => (
-            format!(
-                "{AGGREGATE_CHECK_RUN_NAME}: failed ({failed} failed, {succeeded}/{total} passed)"
-            ),
-            format!(
-                "Run #{} failed on `{}`: {succeeded} passed, {failed} failed, \
-                 {timed_out} timed out, {cancelled} cancelled.",
-                *context.run.id,
-                context.run.ref_name.as_str(),
-            ),
-            true,
-        ),
+        database::queries::ci_runs::RunLifecycle::Failed { .. } => {
+            let reason_label = if failed > 0 {
+                format!("{failed} failed")
+            } else if timed_out > 0 {
+                format!("{timed_out} timed out")
+            } else {
+                format!("{cancelled} cancelled")
+            };
+            (
+                format!(
+                    "{AGGREGATE_CHECK_RUN_NAME}: failed ({reason_label}, {succeeded}/{total} \
+                     passed)"
+                ),
+                format!(
+                    "Run #{} failed on `{}`: {succeeded} passed, {failed} failed, \
+                     {timed_out} timed out, {cancelled} cancelled.",
+                    *context.run.id,
+                    context.run.ref_name.as_str(),
+                ),
+                true,
+            )
+        },
         database::queries::ci_runs::RunLifecycle::Cancelled {
             reason: database::types::ci::RunCancelReason::Timeout,
             ..
@@ -610,6 +627,8 @@ pub fn run_check_run_output(
     let text = if include_table {
         let mut table =
             String::from("| Job | Kind | State | Summary |\n| --- | --- | --- | --- |\n");
+        let max_body = CHECK_RUN_OUTPUT_BYTES_MAX - AGGREGATE_TABLE_TRUNCATION_NOTE.len();
+        let mut truncated = false;
         for job in &context.jobs {
             let (state_label, job_summary) = match &job.lifecycle {
                 database::queries::ci_runs::JobLifecycle::Queued { .. } => ("queued", ""),
@@ -636,21 +655,28 @@ pub fn run_check_run_output(
                 database::types::ci::JobKind::NixBuild => "nix_build",
                 database::types::ci::JobKind::Step => "step",
             };
-            let clean_cell = strip_ansi(job_summary).replace('\n', " ").replace('|', "\\|");
+            let stripped = strip_ansi(job_summary).replace(['\r', '\n'], " ").replace('|', "\\|");
+            let clean_cell = truncate_prefix_utf8(&stripped, AGGREGATE_CELL_SUMMARY_BYTES_MAX);
             let line = format!(
                 "| `{}` | `{kind_label}` | `{state_label}` | {clean_cell} |\n",
                 job.name.as_str(),
             );
-            if table.len().saturating_add(line.len()) > CHECK_RUN_OUTPUT_BYTES_MAX {
+            if table.len().saturating_add(line.len()) > max_body {
+                truncated = true;
                 break;
             }
             table.push_str(&line);
         }
-        Some(truncate_prefix_utf8(&table, CHECK_RUN_OUTPUT_BYTES_MAX))
+        if truncated {
+            table.push_str(AGGREGATE_TABLE_TRUNCATION_NOTE);
+        }
+        assert!(table.len() <= CHECK_RUN_OUTPUT_BYTES_MAX);
+        Some(table)
     } else {
         None
     };
 
+    assert!(clean_summary.len() <= CHECK_RUN_OUTPUT_BYTES_MAX);
     (title, clean_summary, text)
 }
 
@@ -1537,5 +1563,103 @@ mod tests {
             crate::github::details_url("https://garimpo.tail174781.ts.net/", run_id),
             "https://garimpo.tail174781.ts.net/runs/42"
         );
+    }
+
+    #[test]
+    fn run_check_run_output_handles_timeout_failure_and_truncates_large_job_cells() {
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        let project = database::queries::ci_projects::Project {
+            id: database::types::ProjectId::try_from(1).unwrap(),
+            slug: database::types::ci::CiSlug::parse("garimpo").unwrap(),
+            github_owner: database::types::ci::GithubLogin::parse("lorenzolfm").unwrap(),
+            github_repo: database::types::ci::GithubRepoName::parse("garimpo").unwrap(),
+            github_repo_id: database::types::PositiveBigint::try_from(100).unwrap(),
+            installation_id: Some(database::types::PositiveBigint::try_from(200).unwrap()),
+            visibility: database::types::ci::ProjectVisibility::Private,
+            trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+            default_labels: database::types::ci::Labels::empty(),
+            config_override_toml: None,
+            enabled: true,
+            managed_in_git: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let run = database::queries::ci_runs::RunRecord {
+            id: database::types::RunId::try_from(7).unwrap(),
+            project_id: project.id,
+            trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+            head_sha: database::types::ci::GitCommit::parse("a".repeat(40)).unwrap(),
+            actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+            lifecycle: database::queries::ci_runs::RunLifecycle::Failed {
+                started_at: now,
+                finished_at: now,
+            },
+            version: database::types::PositiveBigint::try_from(2).unwrap(),
+            github_check_run_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let run_id = run.id;
+        let make_job = |id: i64, name: &str, lifecycle| database::queries::ci_runs::JobRecord {
+            id: database::types::JobId::try_from(id).unwrap(),
+            run_id,
+            name: database::types::ci::JobName::parse(name).unwrap(),
+            kind: database::types::ci::JobKind::Step,
+            depends_on: database::types::ci::JobDependencies::parse(
+                Vec::new(),
+                &database::types::ci::JobName::parse(name).unwrap(),
+            )
+            .unwrap(),
+            required_arch: database::types::ci::WorkerArch::X86_64,
+            required_labels: database::types::ci::Labels::empty(),
+            spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
+            lifecycle,
+            attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
+            max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
+            github_check_run_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let huge_summary = database::types::ci::SummaryMarkdown::parse("x".repeat(40_000)).unwrap();
+        let worker_id = database::types::WorkerId::try_from(1).unwrap();
+        let lease_id = database::types::LeaseId::try_from(1).unwrap();
+        let context = database::queries::ci_runs::RunCheckContext {
+            project,
+            run,
+            jobs: vec![
+                make_job(
+                    1,
+                    "slow-step",
+                    database::queries::ci_runs::JobLifecycle::TimedOut {
+                        worker_id,
+                        lease_id,
+                        started_at: Some(now),
+                        finished_at: now,
+                        summary_markdown: Some(huge_summary),
+                    },
+                ),
+                make_job(
+                    2,
+                    "fast-step",
+                    database::queries::ci_runs::JobLifecycle::Succeeded {
+                        worker_id,
+                        lease_id,
+                        started_at: now,
+                        finished_at: now,
+                        summary_markdown: Some(
+                            database::types::ci::SummaryMarkdown::parse("ok").unwrap(),
+                        ),
+                    },
+                ),
+            ],
+        };
+        let (title, summary, text) = crate::github::run_check_run_output(&context);
+        assert_eq!(title, "garimpo / all: failed (1 timed out, 1/2 passed)");
+        assert!(summary.contains("1 timed out"));
+        let table = text.expect("terminal run includes table");
+        assert!(table.len() <= crate::github::CHECK_RUN_OUTPUT_BYTES_MAX);
+        assert!(table.contains("`slow-step`"));
+        assert!(table.contains("`fast-step`"));
     }
 }

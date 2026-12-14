@@ -635,6 +635,8 @@ enum VisitState {
     Visited,
 }
 
+const RESERVED_AGGREGATE_JOB_NAME: &str = "all";
+
 fn validate_dag(
     existing: &[(crate::types::ci::JobName, crate::types::ci::JobDependencies)],
     incoming: &[NewJobSpec],
@@ -650,7 +652,8 @@ fn validate_dag(
         );
     }
     for job in incoming {
-        if edges.contains_key(job.name.as_str()) {
+        if job.name.as_str() == RESERVED_AGGREGATE_JOB_NAME || edges.contains_key(job.name.as_str())
+        {
             return false;
         }
         edges.insert(
@@ -1566,16 +1569,52 @@ pub async fn renew_lease(
 #[must_use]
 pub enum ReportEvalJobsOutcome {
     Inserted { jobs: Vec<JobRecord>, run: Box<RunRecord> },
+    AlreadyReported { jobs: Vec<JobRecord>, run: Box<RunRecord> },
     StaleLease,
     NotEvalJob,
     InvalidDag,
 }
 
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
-struct JobNameDepsRow {
-    name: crate::types::ci::JobName,
-    depends_on: crate::types::ci::JobDependencies,
+fn match_idempotent_eval_jobs(
+    existing_rows: Vec<JobRow>,
+    eval_job_name: &crate::types::ci::JobName,
+    new_jobs: &[NewJobSpec],
+) -> Result<Result<Vec<JobRecord>, Vec<JobRow>>, crate::Error> {
+    if new_jobs.is_empty() {
+        return Ok(Err(existing_rows));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut matched_indices = Vec::with_capacity(new_jobs.len());
+    for spec in new_jobs {
+        if spec.name == *eval_job_name || !seen.insert(spec.name.as_str()) {
+            return Ok(Err(existing_rows));
+        }
+        let Some((index, existing)) =
+            existing_rows.iter().enumerate().find(|(_, row)| row.name == spec.name)
+        else {
+            return Ok(Err(existing_rows));
+        };
+        let same_spec = existing.kind == spec.kind
+            && existing.depends_on == spec.depends_on
+            && existing.required_arch == spec.required_arch
+            && existing.required_labels == spec.required_labels
+            && existing.spec_json == spec.spec_json
+            && existing.max_attempts.get() >= spec.max_attempts.get();
+        if !same_spec {
+            return Ok(Err(existing_rows));
+        }
+        matched_indices.push(index);
+    }
+    let mut slots: Vec<Option<JobRow>> = existing_rows.into_iter().map(Some).collect();
+    let mut matched = Vec::with_capacity(matched_indices.len());
+    for index in matched_indices {
+        let Some(row) = slots[index].take() else {
+            unreachable!("matched_indices are unique because seen rejects duplicate names");
+        };
+        matched.push(JobRecord::from_row(row)?);
+    }
+    assert_eq!(matched.len(), new_jobs.len());
+    Ok(Ok(matched))
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -1665,11 +1704,22 @@ pub async fn report_eval_jobs(
     if eval_row.kind != crate::types::ci::JobKind::NixEval {
         return Ok(ReportEvalJobsOutcome::NotEvalJob);
     }
-    let existing_rows: Vec<JobNameDepsRow> = crate::schema::jobs::table
+    let existing_rows: Vec<JobRow> = crate::schema::jobs::table
         .filter(crate::schema::jobs::run_id.eq(eval_row.run_id))
-        .select(JobNameDepsRow::as_select())
+        .select(JobRow::as_select())
+        .order(crate::schema::jobs::id.asc())
         .load_at_most(connection, RUN_JOBS_MAX)
         .await?;
+    let existing_rows = match match_idempotent_eval_jobs(existing_rows, &eval_row.name, new_jobs)? {
+        Ok(matched) => {
+            let run = RunRecord::from_row(run_row)?;
+            return Ok(ReportEvalJobsOutcome::AlreadyReported {
+                jobs: matched,
+                run: Box::new(run),
+            });
+        },
+        Err(existing_rows) => existing_rows,
+    };
     let existing_pairs: Vec<(crate::types::ci::JobName, crate::types::ci::JobDependencies)> =
         existing_rows.into_iter().map(|row| (row.name, row.depends_on)).collect();
     if !validate_dag(&existing_pairs, new_jobs) {
@@ -2841,6 +2891,7 @@ pub async fn get_run_check_context(
     };
     let project =
         crate::queries::ci_projects::get_project(connection, run_with_jobs.run.project_id).await?;
+    assert_eq!(project.id, run_with_jobs.run.project_id);
     Ok(Some(RunCheckContext { project, run: run_with_jobs.run, jobs: run_with_jobs.jobs }))
 }
 

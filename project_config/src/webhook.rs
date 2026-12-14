@@ -863,6 +863,10 @@ fn parse_push_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParse
     assert!(branch.len() <= crate::validate::BRANCH_MAX_LEN);
     assert_eq!(commit_sha.len(), COMMIT_SHA_HEX_LEN);
     assert_ne!(commit_sha, ZERO_COMMIT_SHA);
+    if let Some(ref before) = before_sha {
+        assert_eq!(before.len(), COMMIT_SHA_HEX_LEN);
+        assert_ne!(before, ZERO_COMMIT_SHA);
+    }
     Ok(ParsedWebhookEvent::Event(WebhookEvent::Push(PushEvent {
         repo_url,
         repository_id,

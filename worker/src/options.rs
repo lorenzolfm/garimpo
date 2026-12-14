@@ -241,20 +241,20 @@ impl RunOptions {
         };
         let nix_binary = match given.nix_binary {
             None => NIX_BINARY_DEFAULT.to_owned(),
-            Some(raw) if raw.trim().is_empty() => {
+            Some(raw) if raw.trim().is_empty() || raw.contains('\0') => {
                 return Err(OptionError::Invalid {
                     flag: "--nix-binary",
-                    reason: "must not be empty",
+                    reason: "must not be empty or contain NUL",
                 });
             },
             Some(raw) => raw,
         };
         let nix_eval_jobs_binary = match given.nix_eval_jobs_binary {
             None => NIX_EVAL_JOBS_BINARY_DEFAULT.to_owned(),
-            Some(raw) if raw.trim().is_empty() => {
+            Some(raw) if raw.trim().is_empty() || raw.contains('\0') => {
                 return Err(OptionError::Invalid {
                     flag: "--nix-eval-jobs",
-                    reason: "must not be empty",
+                    reason: "must not be empty or contain NUL",
                 });
             },
             Some(raw) => raw,
@@ -339,6 +339,12 @@ mod tests {
             "15",
             "--job-timeout-secs",
             "60",
+            "--nix-binary",
+            "/run/current-system/sw/bin/nix",
+            "--nix-eval-jobs",
+            "/run/current-system/sw/bin/nix-eval-jobs",
+            "--memory-ceiling-mib",
+            "4096",
         ]);
         let options = parse(&arguments).unwrap();
         assert_eq!(options.max_concurrency.get(), 2);
@@ -348,6 +354,9 @@ mod tests {
         assert_eq!(options.git_base_url, "file:///srv/git");
         assert_eq!(options.lease_ttl, std::time::Duration::from_secs(15));
         assert_eq!(options.job_timeout, std::time::Duration::from_mins(1));
+        assert_eq!(options.nix_binary, "/run/current-system/sw/bin/nix");
+        assert_eq!(options.nix_eval_jobs_binary, "/run/current-system/sw/bin/nix-eval-jobs");
+        assert_eq!(options.memory_ceiling_mib.get(), 4096);
     }
 
     #[test]
@@ -378,6 +387,13 @@ mod tests {
             ["--git-base-url", "ssh://github.com"],
             ["--token-file", "relative/token"],
             ["--label", ""],
+            ["--nix-binary", "   "],
+            ["--nix-binary", "nix\0bad"],
+            ["--nix-eval-jobs", ""],
+            ["--nix-eval-jobs", "nix-eval-jobs\0bad"],
+            ["--memory-ceiling-mib", "0"],
+            ["--memory-ceiling-mib", "511"],
+            ["--memory-ceiling-mib", "not-a-number"],
         ] {
             assert!(
                 matches!(refused(&extra), crate::options::OptionError::Invalid { .. }),

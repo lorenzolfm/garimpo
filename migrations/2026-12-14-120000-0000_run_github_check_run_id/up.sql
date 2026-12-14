@@ -1,6 +1,9 @@
 ALTER TABLE runs
   ADD COLUMN github_check_run_id positive_bigint;
 
+CREATE UNIQUE INDEX runs_github_check_run_id_unique
+  ON runs (github_check_run_id) WHERE github_check_run_id IS NOT NULL;
+
 CREATE OR REPLACE FUNCTION runs_state_transition() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
   IF NEW.project_id <> OLD.project_id

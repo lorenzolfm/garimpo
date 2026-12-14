@@ -9,6 +9,8 @@ const REPORT_EVAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(
 const INITIAL_RENEW_ATTEMPTS: u32 = 3;
 const INITIAL_RENEW_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
 const RUN_JOBS_MAX: usize = 512;
+const JOB_DEPENDENCIES_MAX: usize = 64;
+const RESERVED_AGGREGATE_JOB_NAME: &str = "all";
 const LOGS_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 const RENEWS_PER_TTL: u32 = 3;
 const MIRROR_REF_PREFIX: &str = "refs/garimpo/commits";
@@ -25,6 +27,7 @@ const _: () = assert!(RUN_JOBS_MAX > 0);
 const _: () = assert!(MIRROR_COMMIT_REFS_MAX > 0);
 const _: () = assert!(MIRROR_PRUNE_BATCH_MAX > 0);
 const _: () = assert!(MIRROR_REF_LIST_BYTES_MAX > 0);
+const _: () = assert!(JOB_DEPENDENCIES_MAX > 0);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ending {
@@ -102,7 +105,10 @@ async fn start_lease(
     ttl: std::time::Duration,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<(), crate::process::StopCause> {
+    assert!(job_id > 0);
+    assert!(lease_id > 0);
     let every = ttl / RENEWS_PER_TTL;
+    assert!(!every.is_zero());
     let timeout = every.min(crate::agent::RPC_TIMEOUT);
     for attempt in 1..=INITIAL_RENEW_ATTEMPTS {
         if shutdown.is_cancelled() {
@@ -150,7 +156,10 @@ async fn keep_lease(
     lease_id: i64,
     ttl: std::time::Duration,
 ) -> crate::process::StopCause {
+    assert!(job_id > 0);
+    assert!(lease_id > 0);
     let every = ttl / RENEWS_PER_TTL;
+    assert!(!every.is_zero());
     let mut valid_until = tokio::time::Instant::now() + ttl;
     loop {
         tokio::time::sleep(every).await;
@@ -162,7 +171,7 @@ async fn keep_lease(
                 seconds: i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX),
                 nanos: 0,
             }),
-            mark_running: true,
+            mark_running: false,
         });
         request.set_timeout(every.min(crate::agent::RPC_TIMEOUT));
         match client.renew_lease(request).await {
@@ -750,11 +759,51 @@ struct ExecutionStats {
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
-struct StepJobSpec {
+struct RawStepJobSpec {
     #[serde(default)]
     ci_toml_step: Option<String>,
     #[serde(default)]
     command: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StepJobTarget {
+    CiTomlStep(crate::config::StepName),
+    Command(Vec<String>),
+    DefaultCommand,
+}
+
+impl StepJobTarget {
+    fn parse(spec_json: &str) -> Result<Self, String> {
+        let raw: RawStepJobSpec = if spec_json.trim().is_empty() {
+            RawStepJobSpec::default()
+        } else {
+            serde_json::from_str(spec_json)
+                .map_err(|error| format!("Invalid step spec_json: {error}."))?
+        };
+        match (raw.ci_toml_step, raw.command) {
+            (Some(_), Some(_)) => {
+                Err("Step spec_json cannot specify both `ci_toml_step` and `command`.".to_owned())
+            },
+            (Some(step_name), None) => {
+                let parsed = crate::config::StepName::parse(&step_name)
+                    .map_err(|error| format!("Invalid ci_toml_step in spec_json: {error}."))?;
+                Ok(Self::CiTomlStep(parsed))
+            },
+            (None, Some(argv)) => {
+                if argv.is_empty() || argv.len() > crate::options::COMMAND_ARGS_MAX {
+                    return Err("Step command must hold 1..=64 arguments.".to_owned());
+                }
+                if argv[0].trim().is_empty() || argv.iter().any(|arg| arg.contains('\0')) {
+                    return Err(
+                        "Step command must have a non-empty program and no NUL bytes.".to_owned()
+                    );
+                }
+                Ok(Self::Command(argv))
+            },
+            (None, None) => Ok(Self::DefaultCommand),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -764,6 +813,8 @@ enum NixBuildPlan {
 }
 
 fn select_nix_build_plan(spec: &crate::nix::NixBuildJobSpec, drv_exists: bool) -> NixBuildPlan {
+    assert_ne!(spec.drv_path, "");
+    assert_ne!(spec.flake_attr, "");
     if drv_exists {
         NixBuildPlan::FromDrv {
             drv_path: spec.drv_path.clone(),
@@ -793,7 +844,7 @@ fn proto_worker_arch_from_nix_system(system: crate::NixSystem) -> crate::proto::
 fn proto_worker_arch_from_step_arch(
     step_arch: Option<crate::config::StepArch>,
     fallback_proto_arch: i32,
-) -> crate::proto::WorkerArchInput {
+) -> Result<crate::proto::WorkerArchInput, String> {
     let arch = match step_arch {
         Some(crate::config::StepArch::X86_64) => crate::proto::worker_arch_input::Arch::X8664(()),
         Some(crate::config::StepArch::Aarch64) => {
@@ -801,31 +852,84 @@ fn proto_worker_arch_from_step_arch(
         },
         Some(crate::config::StepArch::I686) => crate::proto::worker_arch_input::Arch::I686(()),
         Some(crate::config::StepArch::System(system)) => {
-            return proto_worker_arch_from_nix_system(system);
+            return Ok(proto_worker_arch_from_nix_system(system));
         },
         None => match crate::proto::WorkerArch::try_from(fallback_proto_arch) {
+            Ok(crate::proto::WorkerArch::X8664) => crate::proto::worker_arch_input::Arch::X8664(()),
             Ok(crate::proto::WorkerArch::Aarch64) => {
                 crate::proto::worker_arch_input::Arch::Aarch64(())
             },
             Ok(crate::proto::WorkerArch::I686) => crate::proto::worker_arch_input::Arch::I686(()),
-            Ok(crate::proto::WorkerArch::X8664 | crate::proto::WorkerArch::Unspecified)
-            | Err(_) => crate::proto::worker_arch_input::Arch::X8664(()),
+            Ok(crate::proto::WorkerArch::Unspecified) | Err(_) => {
+                return Err(format!(
+                    "eval job carries unspecified or unknown required_arch {fallback_proto_arch}"
+                ));
+            },
         },
     };
-    crate::proto::WorkerArchInput { arch: Some(arch) }
+    Ok(crate::proto::WorkerArchInput { arch: Some(arch) })
 }
 
-fn run_context_from_proto(run: &crate::proto::Run) -> crate::config::RunContext {
+fn run_context_from_proto(run: &crate::proto::Run) -> Result<crate::config::RunContext, String> {
     let event = match crate::proto::RunTriggerEvent::try_from(run.trigger_event) {
+        Ok(crate::proto::RunTriggerEvent::Push) => crate::config::TriggerEvent::Push,
         Ok(crate::proto::RunTriggerEvent::PullRequest) => crate::config::TriggerEvent::PullRequest,
         Ok(crate::proto::RunTriggerEvent::Manual) => crate::config::TriggerEvent::WorkflowDispatch,
         Ok(crate::proto::RunTriggerEvent::Schedule | crate::proto::RunTriggerEvent::Idle) => {
             crate::config::TriggerEvent::Schedule
         },
-        Ok(crate::proto::RunTriggerEvent::Push | crate::proto::RunTriggerEvent::Unspecified)
-        | Err(_) => crate::config::TriggerEvent::Push,
+        Ok(crate::proto::RunTriggerEvent::Unspecified) | Err(_) => {
+            return Err(format!(
+                "run carries unspecified or unknown trigger_event {}",
+                run.trigger_event
+            ));
+        },
     };
-    crate::config::RunContext { ref_name: run.ref_name.clone(), event }
+    Ok(crate::config::RunContext { ref_name: run.ref_name.clone(), event })
+}
+
+fn is_valid_server_job_name(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len() > crate::config::MAX_IDENTIFIER_LEN {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes[1..].iter().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
+    })
+}
+
+fn validate_planned_job_name(name: &str, kind: &str) -> Result<(), String> {
+    if name == RESERVED_AGGREGATE_JOB_NAME {
+        return Err(format!(
+            "{kind} `{name}` is reserved for the aggregate check run `garimpo / all`"
+        ));
+    }
+    if !is_valid_server_job_name(name) {
+        return Err(format!(
+            "{kind} `{name}` is not a valid job name (must be 1..=128 ASCII chars starting with \
+             an alphanumeric and containing only [A-Za-z0-9._:/-])"
+        ));
+    }
+    Ok(())
+}
+
+fn is_valid_server_label(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len() > crate::config::MAX_LABEL_LEN {
+        return false;
+    }
+    let mut word_starts = true;
+    for &byte in bytes {
+        match byte {
+            b'a'..=b'z' | b'0'..=b'9' => word_starts = false,
+            b'.' | b'_' | b'-' if !word_starts => word_starts = true,
+            _ => return false,
+        }
+    }
+    !word_starts
 }
 
 fn load_ci_config(
@@ -840,20 +944,34 @@ fn load_ci_config(
     crate::config::CiConfig::load_from_repo(source, host_system)
 }
 
-fn merge_labels(base: &[String], extra: &[crate::config::Label]) -> Vec<String> {
+fn merge_labels(base: &[String], extra: &[crate::config::Label]) -> Result<Vec<String>, String> {
     let mut merged = Vec::with_capacity(base.len() + extra.len());
     for label in base {
+        if !is_valid_server_label(label) {
+            return Err(format!("invalid inherited worker label `{label}`"));
+        }
         if !merged.contains(label) {
             merged.push(label.clone());
         }
     }
     for label in extra {
         let value = label.as_str();
+        if !is_valid_server_label(value) {
+            return Err(format!("invalid step label `{value}`"));
+        }
         if !merged.iter().any(|existing| existing == value) {
             merged.push(value.to_owned());
         }
     }
-    merged
+    if merged.len() > crate::options::LABELS_MAX {
+        return Err(format!(
+            "merged labels count {} exceeds maximum of {}",
+            merged.len(),
+            crate::options::LABELS_MAX
+        ));
+    }
+    assert!(merged.len() <= crate::options::LABELS_MAX);
+    Ok(merged)
 }
 
 struct PlannedEvalJobs {
@@ -877,6 +995,7 @@ fn plan_eval_jobs(
     seen_names.insert(eval_job.name.clone());
 
     for nix_job in discovered {
+        validate_planned_job_name(&nix_job.job_name, "flake check")?;
         if !seen_names.insert(nix_job.job_name.clone()) {
             return Err(format!(
                 "flake check `{}` collides with an existing job name",
@@ -931,6 +1050,7 @@ fn plan_eval_jobs(
             skipped_list.push(step_name.to_owned());
             continue;
         }
+        validate_planned_job_name(step_name, "ci.toml step")?;
         if !seen_names.insert(step_name.to_owned()) {
             return Err(format!(
                 "ci.toml step `{step_name}` collides with a flake check or eval job name"
@@ -953,7 +1073,16 @@ fn plan_eval_jobs(
                 depends_on.push(resolved);
             }
         }
+        if depends_on.len() > JOB_DEPENDENCIES_MAX {
+            return Err(format!(
+                "ci.toml step `{step_name}` has {} dependencies, exceeding maximum of \
+                 {JOB_DEPENDENCIES_MAX}",
+                depends_on.len()
+            ));
+        }
 
+        let required_arch = proto_worker_arch_from_step_arch(step.arch, eval_job.required_arch)?;
+        let required_labels = merge_labels(&eval_job.required_labels, &step.labels)?;
         let spec_json = serde_json::json!({ "ci_toml_step": step_name }).to_string();
         planned.push(crate::proto::NewJobInput {
             name: step_name.to_owned(),
@@ -961,11 +1090,8 @@ fn plan_eval_jobs(
                 kind: Some(crate::proto::job_kind_input::Kind::Step(())),
             }),
             depends_on,
-            required_arch: Some(proto_worker_arch_from_step_arch(
-                step.arch,
-                eval_job.required_arch,
-            )),
-            required_labels: merge_labels(&eval_job.required_labels, &step.labels),
+            required_arch: Some(required_arch),
+            required_labels,
             spec_json,
             max_attempts: Some(1),
         });
@@ -979,6 +1105,8 @@ fn plan_eval_jobs(
             planned.len() + 1,
         ));
     }
+    assert_eq!(planned.len(), discovered.len() + step_count);
+    assert!(planned.len() < RUN_JOBS_MAX);
 
     Ok(PlannedEvalJobs {
         jobs: planned,
@@ -993,12 +1121,25 @@ async fn report_eval_jobs_with_retry(
     eval_job_id: i64,
     lease_id: i64,
     jobs: Vec<crate::proto::NewJobInput>,
+    stopper: &mut crate::process::Stopper,
 ) -> Result<usize, Ending> {
+    assert!(eval_job_id > 0);
+    assert!(lease_id > 0);
+    assert_ne!(jobs.len(), 0);
     let payload = crate::proto::ReportEvalJobsRequest { eval_job_id, lease_id, jobs };
     for attempt in 1..=REPORT_EVAL_ATTEMPTS {
         let mut request = tonic::Request::new(payload.clone());
         request.set_timeout(crate::agent::RPC_TIMEOUT);
-        match context.client.clone().report_eval_jobs(request).await {
+        let mut client = context.client.clone();
+        let outcome = tokio::select! {
+            response = client.report_eval_jobs(request) => Ok(response),
+            cause = stopper.wait() => Err(cause),
+        };
+        let response = match outcome {
+            Ok(response) => response,
+            Err(cause) => return Err(stopped(cause, context.options.job_timeout)),
+        };
+        match response {
             Ok(response) => return Ok(response.into_inner().jobs.len()),
             Err(status) if status.code() == tonic::Code::FailedPrecondition => {
                 tracing::warn!(%status, "garimpo refused ReportEvalJobs: lease lost");
@@ -1012,7 +1153,12 @@ async fn report_eval_jobs_with_retry(
             },
             Err(status) if attempt < REPORT_EVAL_ATTEMPTS => {
                 tracing::warn!(attempt, %status, "ReportEvalJobs failed; retrying");
-                tokio::time::sleep(REPORT_EVAL_BACKOFF * attempt).await;
+                tokio::select! {
+                    cause = stopper.wait() => {
+                        return Err(stopped(cause, context.options.job_timeout));
+                    },
+                    () = tokio::time::sleep(REPORT_EVAL_BACKOFF * attempt) => {},
+                }
             },
             Err(status) => {
                 return Err(failed(
@@ -1026,6 +1172,7 @@ async fn report_eval_jobs_with_retry(
 }
 
 fn prepare_scratch(scratch: &std::path::Path) -> Result<(), Ending> {
+    assert!(scratch.is_absolute());
     for dir in [scratch.to_path_buf(), scratch.join("home"), scratch.join("tmp")] {
         if let Err(error) = std::fs::create_dir(&dir) {
             return Err(failed(None, format!("Could not create {}: {error}.", dir.display())));
@@ -1175,6 +1322,17 @@ async fn execute_nix_eval(
 
         let eval_result = match eval_outcome {
             Ok(Ok(result)) => result,
+            Ok(Err(error @ crate::nix::NixError::EvalTimedOut { .. })) => {
+                logs.system(&format!("nix-eval-jobs error: {error}")).await;
+                return (
+                    Ending::Complete(crate::proto::complete_job_request::Outcome::TimedOut(
+                        crate::proto::JobTimedOutInput {
+                            summary_markdown: Some(format!("Flake evaluation timed out: {error}.")),
+                        },
+                    )),
+                    stats,
+                );
+            },
             Ok(Err(error)) => {
                 logs.system(&format!("nix-eval-jobs error: {error}")).await;
                 return (failed(None, format!("Flake evaluation failed: {error}.")), stats);
@@ -1214,8 +1372,7 @@ async fn execute_nix_eval(
         drop(eval_result.gc_roots);
     }
 
-    if !eval_errors.is_empty() {
-        let first = &eval_errors[0];
+    if let Some(first) = eval_errors.first() {
         return (
             failed(
                 None,
@@ -1230,7 +1387,10 @@ async fn execute_nix_eval(
         );
     }
 
-    let run_context = run_context_from_proto(run);
+    let run_context = match run_context_from_proto(run) {
+        Ok(context) => context,
+        Err(reason) => return (failed(None, reason), stats),
+    };
     let planned = match plan_eval_jobs(job, &discovered, &config, &run_context) {
         Ok(planned) => planned,
         Err(reason) => return (failed(None, reason), stats),
@@ -1244,7 +1404,9 @@ async fn execute_nix_eval(
         logs.system("no flake checks or matching ci.toml steps discovered").await;
     } else {
         let reported_count =
-            match report_eval_jobs_with_retry(context, job.id, lease_id, planned.jobs).await {
+            match report_eval_jobs_with_retry(context, job.id, lease_id, planned.jobs, stopper)
+                .await
+            {
                 Ok(count) => count,
                 Err(ending) => return (ending, stats),
             };
@@ -1292,11 +1454,48 @@ async fn execute_nix_build(
             stats,
         );
     }
+    if spec.flake_attr.contains(['{', '}']) {
+        return (
+            failed(
+                None,
+                format!(
+                    "Invalid flake attribute in nix_build spec: `{}` contains an unexpanded \
+                     placeholder.",
+                    spec.flake_attr
+                ),
+            ),
+            stats,
+        );
+    }
     if let Err(error) = crate::config::FlakeAttr::parse(&spec.flake_attr) {
         return (
             failed(None, format!("Invalid flake attribute in nix_build spec: {error}.")),
             stats,
         );
+    }
+    let host_system = context.host.nix_system();
+    match crate::NixSystem::from_nix_str(&spec.system) {
+        Some(target_system) if target_system == host_system => {},
+        Some(target_system) => {
+            return (
+                failed(
+                    None,
+                    format!(
+                        "nix_build targets `{target_system}` but worker host is `{host_system}`."
+                    ),
+                ),
+                stats,
+            );
+        },
+        None => {
+            return (
+                failed(
+                    None,
+                    format!("Unsupported Nix system `{}` in nix_build spec.", spec.system),
+                ),
+                stats,
+            );
+        },
     }
     if let Err(ending) = prepare_scratch(scratch) {
         return (ending, stats);
@@ -1405,15 +1604,9 @@ async fn execute_step(
     stopper: &mut crate::process::Stopper,
 ) -> (Ending, ExecutionStats) {
     let mut stats = ExecutionStats::default();
-    let spec: StepJobSpec = if job.spec_json.trim().is_empty() {
-        StepJobSpec::default()
-    } else {
-        match serde_json::from_str(&job.spec_json) {
-            Ok(spec) => spec,
-            Err(error) => {
-                return (failed(None, format!("Invalid step spec_json: {error}.")), stats);
-            },
-        }
+    let target = match StepJobTarget::parse(&job.spec_json) {
+        Ok(target) => target,
+        Err(reason) => return (failed(None, reason), stats),
     };
     if !is_commit(&run.head_sha) {
         return (failed(None, format!("`{}` is not a full commit SHA.", run.head_sha)), stats);
@@ -1448,111 +1641,138 @@ async fn execute_step(
         return (ending, stats);
     }
 
-    let (argv, step_env, command_label, effective_timeout) = if let Some(step_name) =
-        spec.ci_toml_step.as_deref()
-    {
-        let host_system = context.host.nix_system();
-        let config = match load_ci_config(&source, project, host_system) {
-            Ok(
-                crate::config::ConfigLoadOutcome::FromFile(config)
-                | crate::config::ConfigLoadOutcome::ZeroConfigFlake(config),
-            ) => config,
-            Ok(crate::config::ConfigLoadOutcome::NoConfig) => {
-                return (
-                    failed(None, format!("ci.toml not found while loading step `{step_name}`.")),
-                    stats,
-                );
-            },
-            Err(error) => {
-                return (
-                    failed(None, format!("Could not load ci.toml for `{step_name}`: {error}.")),
-                    stats,
-                );
-            },
-        };
-        let Some(step_cfg) = config.steps.iter().find(|item| item.name.as_str() == step_name)
-        else {
-            return (failed(None, format!("Step `{step_name}` not found in ci.toml.")), stats);
-        };
-        if !step_cfg.secrets.is_empty() {
-            return (
-                failed(
-                    None,
-                    format!(
-                        "Step `{step_name}` requests secrets, which garimpo-worker does not \
-                         provide to steps."
-                    ),
-                ),
-                stats,
-            );
-        }
-        let is_container = matches!(step_cfg.sandbox, crate::config::SandboxMode::Container(_));
-        if is_container {
-            let rendered = source.display().to_string();
-            if rendered.contains(':') || rendered.contains('\0') {
+    let (argv, step_env, command_label, effective_timeout) = match target {
+        StepJobTarget::CiTomlStep(step_name) => {
+            let step_name = step_name.as_str();
+            let host_system = context.host.nix_system();
+            let config = match load_ci_config(&source, project, host_system) {
+                Ok(
+                    crate::config::ConfigLoadOutcome::FromFile(config)
+                    | crate::config::ConfigLoadOutcome::ZeroConfigFlake(config),
+                ) => config,
+                Ok(crate::config::ConfigLoadOutcome::NoConfig) => {
+                    return (
+                        failed(
+                            None,
+                            format!("ci.toml not found while loading step `{step_name}`."),
+                        ),
+                        stats,
+                    );
+                },
+                Err(error) => {
+                    return (
+                        failed(None, format!("Could not load ci.toml for `{step_name}`: {error}.")),
+                        stats,
+                    );
+                },
+            };
+            let Some(step_cfg) = config.steps.iter().find(|item| item.name.as_str() == step_name)
+            else {
+                return (failed(None, format!("Step `{step_name}` not found in ci.toml.")), stats);
+            };
+            if let Some(required_arch) = step_cfg.arch
+                && !required_arch.matches(host_system)
+            {
                 return (
                     failed(
                         None,
-                        format!("Workspace path `{rendered}` cannot be mounted into container."),
+                        format!(
+                            "Step `{step_name}` requires `{}` but worker host is `{host_system}`.",
+                            required_arch.as_str()
+                        ),
                     ),
                     stats,
                 );
             }
-        }
-        let step_timeout = context.options.job_timeout.min(step_cfg.timeout.as_duration());
-        stopper.tighten_deadline(tokio::time::Instant::now() + step_timeout);
-
-        let mut forwarded_env_keys: Vec<String> =
-            step_cfg.env.keys().map(|key| key.as_str().to_owned()).collect();
-        if base_sha.is_some() {
-            forwarded_env_keys.push(BASE_SHA_ENV_KEY.to_owned());
-        }
-        let mut runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
-        if !is_container {
-            let cache = context.options.state_dir.join(crate::agent::CACHE_DIR);
-            runtime_env.xdg_cache_home = Some(cache.to_string_lossy().into_owned());
-        }
-        let mut step_exec = crate::step::StepExecutorConfig::new(host_system, runtime_env);
-        step_exec.nix_binary.clone_from(&context.options.nix_binary);
-        let invocation =
-            crate::step::build_step_invocation(step_cfg, &source, &step_exec, &forwarded_env_keys);
-        let include_nix_vars = !is_container;
-        let scrubbed = crate::secrets::ScrubbedEnv::build(
-            &step_exec.runtime_env,
-            &scratch.join("home"),
-            &scratch.join("tmp"),
-            &step_cfg.env,
-            &[],
-            include_nix_vars,
-        );
-        let mut env: Vec<(String, String)> =
-            scrubbed.vars().iter().map(|(key, value)| (key.clone(), value.clone())).collect();
-        if let Some(base) = base_sha {
-            env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
-        }
-        let mut argv = Vec::with_capacity(1 + invocation.args.len());
-        argv.push(invocation.program);
-        argv.extend(invocation.args);
-        (argv, env, format!("step {step_name}"), step_timeout)
-    } else {
-        let argv = match spec.command {
-            Some(argv) => {
-                if argv.is_empty() || argv.len() > crate::options::COMMAND_ARGS_MAX {
+            if !step_cfg.secrets.is_empty() {
+                return (
+                    failed(
+                        None,
+                        format!(
+                            "Step `{step_name}` requests secrets, which garimpo-worker does not \
+                             provide to steps."
+                        ),
+                    ),
+                    stats,
+                );
+            }
+            let is_container = matches!(step_cfg.sandbox, crate::config::SandboxMode::Container(_));
+            if is_container {
+                let rendered = source.display().to_string();
+                if rendered.contains(':') || rendered.contains('\0') {
                     return (
-                        failed(None, "Step command must hold 1..=64 arguments.".to_owned()),
+                        failed(
+                            None,
+                            format!(
+                                "Workspace path `{rendered}` cannot be mounted into container."
+                            ),
+                        ),
                         stats,
                     );
                 }
-                argv
-            },
-            None => context.options.command.clone(),
-        };
-        let mut env = base_env;
-        if let Some(base) = base_sha {
-            env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
-        }
-        let label = argv.join(" ");
-        (argv, env, label, context.options.job_timeout)
+            }
+            let step_timeout = context.options.job_timeout.min(step_cfg.timeout.as_duration());
+            stopper.tighten_deadline(tokio::time::Instant::now() + step_timeout);
+
+            let mut forwarded_env_keys: Vec<String> =
+                step_cfg.env.keys().map(|key| key.as_str().to_owned()).collect();
+            if base_sha.is_some() {
+                forwarded_env_keys.push(BASE_SHA_ENV_KEY.to_owned());
+            }
+            let mut step_exec = crate::step::StepExecutorConfig::new(
+                host_system,
+                crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+            );
+            step_exec.nix_binary.clone_from(&context.options.nix_binary);
+            let invocation = crate::step::build_step_invocation(
+                step_cfg,
+                &source,
+                &step_exec,
+                &forwarded_env_keys,
+            );
+            let include_nix_vars = !is_container;
+            let mut scrubbed = crate::secrets::ScrubbedEnv::build(
+                &step_exec.runtime_env,
+                &scratch.join("home"),
+                &scratch.join("tmp"),
+                &step_cfg.env,
+                &[],
+                include_nix_vars,
+            );
+            if matches!(step_cfg.sandbox, crate::config::SandboxMode::ReadOnly) {
+                scrubbed.set_worker_var("GARIMPO_SANDBOX", "read_only".to_owned());
+            }
+            if !is_container {
+                let cache = context.options.state_dir.join(crate::agent::CACHE_DIR);
+                scrubbed.set_worker_var("XDG_CACHE_HOME", cache.to_string_lossy().into_owned());
+            }
+            if let Some(base) = base_sha {
+                scrubbed.set_worker_var(BASE_SHA_ENV_KEY, base.to_owned());
+            }
+            let env: Vec<(String, String)> =
+                scrubbed.vars().iter().map(|(key, value)| (key.clone(), value.clone())).collect();
+            let mut argv = Vec::with_capacity(1 + invocation.args.len());
+            argv.push(invocation.program);
+            argv.extend(invocation.args);
+            (argv, env, format!("step {step_name}"), step_timeout)
+        },
+        StepJobTarget::Command(argv) => {
+            let mut env = base_env;
+            if let Some(base) = base_sha {
+                env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
+            }
+            let label = argv.join(" ");
+            (argv, env, label, context.options.job_timeout)
+        },
+        StepJobTarget::DefaultCommand => {
+            let argv = context.options.command.clone();
+            let mut env = base_env;
+            if let Some(base) = base_sha {
+                env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
+            }
+            let label = argv.join(" ");
+            (argv, env, label, context.options.job_timeout)
+        },
     };
 
     logs.system(&format!("running `{command_label}`")).await;
@@ -2847,12 +3067,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn nix_build_selects_drv_fast_path_and_falls_back_to_flake_attr() {
+        let host = crate::HostInfo::detect().unwrap().nix_system();
         let spec = crate::nix::NixBuildJobSpec {
             flake_ref: ".".to_owned(),
-            flake_attr: "checks.x86_64-linux.fmtRust".to_owned(),
+            flake_attr: format!("checks.{host}.fmtRust"),
             drv_path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-fmtRust.drv".to_owned(),
             derivation_name: "fmtRust".to_owned(),
-            system: "x86_64-linux".to_owned(),
+            system: host.as_str().to_owned(),
             outputs: std::collections::BTreeMap::new(),
             cache_status: crate::nix::EvalCacheStatus::NotBuilt,
             rebuild: false,
@@ -3000,9 +3221,9 @@ mod tests {
         let log_text = String::from_utf8(log_bytes).unwrap();
         assert_eq!(summary(&ending).0, "succeeded", "{log_text}");
         assert!(
-            log_text.contains(
-                "FAKE_NIX_ARGS:build --no-link --print-build-logs .#checks.x86_64-linux.fmtRust"
-            ),
+            log_text.contains(&format!(
+                "FAKE_NIX_ARGS:build --no-link --print-build-logs .#checks.{host}.fmtRust"
+            )),
             "{log_text}"
         );
         assert_eq!(stats.nix_builds, Some(crate::proto::NixBuildCounts { built: 1, cached: 0 }));
@@ -3010,5 +3231,114 @@ mod tests {
         assert!(stats.build_duration.is_some());
 
         std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[test]
+    fn step_job_target_rejects_ambiguous_and_malformed_specs() {
+        assert_eq!(
+            crate::job::StepJobTarget::parse(""),
+            Ok(crate::job::StepJobTarget::DefaultCommand)
+        );
+        assert_eq!(
+            crate::job::StepJobTarget::parse("{}"),
+            Ok(crate::job::StepJobTarget::DefaultCommand)
+        );
+        assert!(crate::job::StepJobTarget::parse(r#"{"ci_toml_step":"lint"}"#).is_ok());
+        assert!(crate::job::StepJobTarget::parse(r#"{"command":["echo","ok"]}"#).is_ok());
+        assert!(
+            crate::job::StepJobTarget::parse(r#"{"ci_toml_step":"lint","command":["echo"]}"#)
+                .is_err()
+        );
+        assert!(crate::job::StepJobTarget::parse(r#"{"ci_toml_step":""}"#).is_err());
+        assert!(crate::job::StepJobTarget::parse(r#"{"command":[]}"#).is_err());
+        assert!(crate::job::StepJobTarget::parse(r#"{"command":["   "]}"#).is_err());
+    }
+
+    #[test]
+    fn rejects_unspecified_proto_enums_and_reserved_or_invalid_eval_job_names() {
+        let host = crate::HostInfo::detect().unwrap().nix_system();
+        let bad_run = crate::proto::Run {
+            id: 1,
+            project_id: 1,
+            trigger_event: i32::from(crate::proto::RunTriggerEvent::Unspecified),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "a".repeat(40),
+            base_sha: None,
+            pr_number: None,
+            actor: "lorenzolfm".to_owned(),
+            state: i32::from(crate::proto::RunState::Running),
+            cancel_reason: None,
+            version: 1,
+            created_at: None,
+            started_at: None,
+            finished_at: None,
+            updated_at: None,
+        };
+        assert!(crate::job::run_context_from_proto(&bad_run).is_err());
+        assert!(
+            crate::job::proto_worker_arch_from_step_arch(
+                None,
+                i32::from(crate::proto::WorkerArch::Unspecified),
+            )
+            .is_err()
+        );
+
+        let eval_job = crate::proto::Job {
+            id: 1,
+            run_id: 1,
+            name: "nix-eval".to_owned(),
+            kind: i32::from(crate::proto::JobKind::NixEval),
+            depends_on: Vec::new(),
+            required_arch: i32::from(crate::proto::WorkerArch::X8664),
+            required_labels: vec!["homelab-2".to_owned()],
+            spec_json: "{}".to_owned(),
+            state: i32::from(crate::proto::JobState::Running),
+            attempt: 1,
+            max_attempts: 1,
+            worker_id: Some(1),
+            lease_id: 1,
+            lease_expires_at: None,
+            github_check_run_id: None,
+            summary_markdown: None,
+            exit_code: None,
+            created_at: None,
+            started_at: None,
+            finished_at: None,
+            updated_at: None,
+        };
+        let reserved_nix = vec![crate::nix::DiscoveredNixJob {
+            job_name: "all".to_owned(),
+            short_name: "all".to_owned(),
+            flake_attr: format!("checks.{host}.all"),
+            drv_path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-all.drv".to_owned(),
+            derivation_name: "all".to_owned(),
+            system: host,
+            outputs: std::collections::BTreeMap::new(),
+            cache_status: crate::nix::EvalCacheStatus::NotBuilt,
+            rebuild: false,
+            required_system_features: Vec::new(),
+            eval_stats: None,
+        }];
+        let empty_cfg = crate::config::CiConfig::zero_config_flake(host);
+        let ctx = crate::config::RunContext::push("refs/heads/main");
+        assert!(crate::job::plan_eval_jobs(&eval_job, &reserved_nix, &empty_cfg, &ctx).is_err());
+
+        let reserved_step_cfg = crate::config::CiConfig::parse_toml(
+            "[[steps]]\nname = \"all\"\ncommand = \"echo hi\"\n",
+        )
+        .unwrap();
+        assert!(crate::job::plan_eval_jobs(&eval_job, &[], &reserved_step_cfg, &ctx).is_err());
+
+        let leading_underscore_cfg = crate::config::CiConfig::parse_toml(
+            "[[steps]]\nname = \"_internal\"\ncommand = \"echo hi\"\n",
+        )
+        .unwrap();
+        assert!(crate::job::plan_eval_jobs(&eval_job, &[], &leading_underscore_cfg, &ctx).is_err());
+
+        let bad_label_cfg = crate::config::CiConfig::parse_toml(
+            "[[steps]]\nname = \"lint\"\nlabels = [\"-bad\"]\ncommand = \"echo hi\"\n",
+        )
+        .unwrap();
+        assert!(crate::job::plan_eval_jobs(&eval_job, &[], &bad_label_cfg, &ctx).is_err());
     }
 }
