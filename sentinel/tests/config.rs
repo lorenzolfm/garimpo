@@ -340,7 +340,7 @@ fn repositories_follow_github_naming_rules() {
     for good in ["lorenzolfm/garimpo", "a-b/c.d_e", "x/.github"] {
         assert!(sentinel::config::Repo::parse(good).is_ok(), "{good}");
     }
-    for bad in ["garimpo", "/x", "a/", "-a/b", "a/..", "a b/c", "a/b/c", &"a".repeat(40)] {
+    for bad in ["garimpo", "/x", "a/", "-a/b", "a-/b", "a/..", "a b/c", "a/b/c", &"a".repeat(40)] {
         let bad = if bad.contains('/') { bad.to_owned() } else { format!("{bad}/x") };
         let bad = if bad.starts_with("garimpo") { "garimpo".to_owned() } else { bad };
         assert!(sentinel::config::Repo::parse(&bad).is_err(), "{bad}");
@@ -764,7 +764,7 @@ fn titles_are_bounded_and_name_only_known_placeholders() {
     for good in [&"t".repeat(120), "{value} on {subject} at {instance}"] {
         assert!(sentinel::config::parse(&input(good)).is_ok(), "{good}");
     }
-    for bad in [&"t".repeat(121), "   ", "{1bad}", "{value} {}", "closed}"] {
+    for bad in [&"t".repeat(121), "   ", "{1bad}", "{value} {}", "closed}", "bad} {value}"] {
         assert!(rejects_only(&input(bad), "metric_probe[0].title"), "{bad}");
     }
 }
@@ -849,8 +849,18 @@ fn grafana_urls_are_bounded_and_carry_no_query_or_control_characters() {
     assert!(sentinel::config::GrafanaUrl::parse(&over).is_err());
     let way_over = format!("https://{}", "g".repeat(600));
     assert!(sentinel::config::GrafanaUrl::parse(&way_over).is_err());
-    for bad in ["https://g/x?y", "https://g/#x", "https://u@g", "https://g/a b", "https://g/\u{7}"]
-    {
+    for bad in [
+        "https://g/x?y",
+        "https://g/#x",
+        "https://u@g",
+        "https://g/a b",
+        "https://g/\u{7}",
+        "https://g/a)b",
+        "https://g/a(b",
+        "https://g/a'b",
+        "https://g/a\u{a0}b",
+        "https://g/a\u{200b}b",
+    ] {
         assert!(sentinel::config::GrafanaUrl::parse(bad).is_err(), "{bad:?}");
     }
 }
@@ -892,7 +902,54 @@ fn values_keep_the_zeros_of_their_integer_part() {
     assert_eq!(sentinel::config::format_value(100.0), "100");
     assert_eq!(sentinel::config::format_value(-30.0), "-30");
     assert_eq!(sentinel::config::format_value(0.0), "0");
+    assert_eq!(sentinel::config::format_value(-0.0), "0");
+    assert_eq!(sentinel::config::format_value(-0.0001), "0");
     assert_eq!(sentinel::config::format_value(1e15), "1000000000000000");
     assert_eq!(sentinel::config::format_value(2.500), "2.5");
     assert_eq!(sentinel::config::format_value(f64::INFINITY), "inf");
+}
+
+#[test]
+fn conflicting_evidence_policies_for_one_repo_are_refused() {
+    let input = r#"
+[sentinel]
+default_repo = "a/b"
+default_evidence = "raw"
+
+[[route]]
+subjects = ["x"]
+repo = "a/b"
+evidence = "templates"
+
+[[alert_probe]]
+name = "alerts"
+"#;
+    assert!(rejects_only(input, "route[0].evidence"));
+}
+
+#[test]
+fn mutes_collect_all_field_errors_and_see_probes_whose_other_fields_failed() {
+    let input = r#"
+[sentinel]
+default_repo = "a/b"
+
+[[metric_probe]]
+name = "broken-probe"
+datasource_uid = "mimir"
+promql = ""
+op = ">"
+threshold = 0
+subject_label = "job"
+title = "down"
+
+[[mute]]
+fingerprint = "not-hex"
+probe = "broken-probe"
+reason = "   "
+"#;
+    let paths = invalid_paths(input);
+    assert!(paths.iter().any(|path| path == "metric_probe[0].promql"), "{paths:?}");
+    assert!(paths.iter().any(|path| path == "mute[0].fingerprint"), "{paths:?}");
+    assert!(paths.iter().any(|path| path == "mute[0].reason"), "{paths:?}");
+    assert!(!paths.iter().any(|path| path == "mute[0].probe"), "{paths:?}");
 }

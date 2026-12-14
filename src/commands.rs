@@ -543,8 +543,7 @@ pub(crate) async fn sentinel_sweep(
         .map_err(|error| format!("SENTINEL_CONFIG={}: {error}", settings.config.display()))?;
     let ca_cert = settings.ca_cert_file.as_deref();
     let grafana = garimpo::sentinel::http::Client::new(
-        garimpo::sentinel::http::parse_endpoint(&settings.grafana_url)
-            .map_err(|error| format!("GRAFANA_URL: {error}"))?,
+        settings.grafana_url,
         ca_cert,
         garimpo::sentinel::http::Token::read(&settings.grafana_token_file)
             .map_err(|error| format!("GRAFANA_TOKEN_FILE: {error}"))?,
@@ -552,8 +551,7 @@ pub(crate) async fn sentinel_sweep(
     )
     .map_err(|error| error.to_string())?;
     let github = garimpo::sentinel::http::Client::new(
-        garimpo::sentinel::http::parse_endpoint(&settings.github_api)
-            .map_err(|error| format!("SENTINEL_GITHUB_API: {error}"))?,
+        settings.github_api,
         ca_cert,
         garimpo::sentinel::http::Token::read(&settings.github_token_file)
             .map_err(|error| format!("GITHUB_TOKEN_FILE: {error}"))?,
@@ -579,6 +577,8 @@ pub(crate) async fn sentinel_sweep(
     let outcome = garimpo::sentinel::sweep::sweep(&config, &clients, now, options, &mut out)
         .await
         .map_err(|error| format!("sentinel sweep: {error}"))?;
+    std::io::Write::flush(&mut out)
+        .map_err(|error| format!("sentinel sweep: flushing output: {error}"))?;
     if outcome.clean() {
         return Ok(std::process::ExitCode::SUCCESS);
     }
@@ -587,14 +587,14 @@ pub(crate) async fn sentinel_sweep(
 
 fn read_bounded(path: &std::path::Path, max: usize) -> Result<String, String> {
     let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
-    std::io::Read::read_to_string(&mut std::io::Read::take(file, limit), &mut text)
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, limit), &mut bytes)
         .map_err(|error| error.to_string())?;
-    if text.len() > max {
+    if bytes.len() > max {
         return Err(format!("over {max} bytes"));
     }
-    Ok(text)
+    String::from_utf8(bytes).map_err(|error| error.to_string())
 }
 
 pub(crate) async fn admin_create(settings: crate::environment::Settings) -> Result<(), String> {
@@ -1886,6 +1886,9 @@ mod tests {
         assert_eq!(crate::commands::read_bounded(&exact, 5).unwrap(), "abcde");
         let over = crate::commands::read_bounded(&exact, 4).unwrap_err();
         assert_eq!(over, "over 4 bytes");
+        let utf8 = directory.join("utf8.toml");
+        std::fs::write(&utf8, "aaaé").unwrap();
+        assert_eq!(crate::commands::read_bounded(&utf8, 3).unwrap_err(), "over 3 bytes");
         assert!(crate::commands::read_bounded(&directory.join("missing.toml"), 10).is_err());
         std::fs::remove_dir_all(&directory).unwrap();
     }

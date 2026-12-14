@@ -309,7 +309,7 @@ fn alert_states_and_generator_links_are_kept() {
         alert("unprocessed", "https://grafana.example/alerting/x"),
         alert("suppressed", "http://grafana.local/x"),
         alert("active", "ftp://grafana.example/x"),
-        alert("anything-else", ""),
+        alert("anything-else", "httpx://grafana.example/x"),
     ])
     .to_string();
     let alerts = sentinel::sources::parse_alerts(body.as_bytes()).unwrap();
@@ -324,7 +324,7 @@ fn alert_states_and_generator_links_are_kept() {
             ),
             (sentinel::sources::AlertState::Suppressed, Some("http://grafana.local/x")),
             (sentinel::sources::AlertState::Active, None),
-            (sentinel::sources::AlertState::Active, None),
+            (sentinel::sources::AlertState::Unknown, None),
         ]
     );
 }

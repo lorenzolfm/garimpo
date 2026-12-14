@@ -110,7 +110,10 @@ pub fn entry(issue: &IssueSnapshot<'_>, own_login: &str) -> Result<LedgerEntry, 
     if !issue.has_label {
         return Err(Skipped::NoLabel);
     }
-    if !issue.author.eq_ignore_ascii_case(own_login) {
+    if own_login.is_empty()
+        || issue.author.is_empty()
+        || !issue.author.eq_ignore_ascii_case(own_login)
+    {
         return Err(Skipped::OtherAuthor);
     }
     let Some((fingerprint, probe)) = parse_marker(issue.body) else {

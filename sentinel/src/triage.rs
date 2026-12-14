@@ -117,7 +117,9 @@ pub fn plan<'p>(
     order.sort_by(|left, right| {
         right.severity.cmp(&left.severity).then_with(|| left.fingerprint.cmp(&right.fingerprint))
     });
-    order.dedup_by(|left, right| left.fingerprint == right.fingerprint);
+    let mut seen: std::collections::BTreeSet<crate::fingerprint::Fingerprint> =
+        std::collections::BTreeSet::new();
+    order.retain(|finding| seen.insert(finding.fingerprint));
     let mut opened_this_sweep = 0_u32;
     let mut comments_this_sweep = 0_u32;
     let mut items = Vec::with_capacity(order.len());
@@ -135,6 +137,10 @@ pub fn plan<'p>(
     }
     assert!(opened_this_sweep <= policy.max_opened_per_sweep);
     assert!(comments_this_sweep <= policy.max_comments_per_sweep);
+    if opened_this_sweep > 0 {
+        assert!(opened_last_day.saturating_add(opened_this_sweep) <= policy.max_opened_per_day);
+    }
+    assert_eq!(items.len(), seen.len());
     Plan { items, opened_last_day }
 }
 
@@ -168,13 +174,15 @@ fn decide<'p>(
     let Some(entry) = crate::ledger::best(ledger, finding.fingerprint) else {
         return spend_opening(Decision::Open { route });
     };
+    let entry_route =
+        crate::config::ResolvedRoute { evidence: config.evidence_for_repo(&entry.repo), ..route };
     match entry.state {
         crate::ledger::IssueState::ClosedNotPlanned => Decision::Held(Hold::MutedByHuman {
             repo: entry.repo.to_string(),
             number: entry.number,
         }),
         crate::ledger::IssueState::ClosedCompleted => {
-            spend_opening(Decision::Reopen { entry, route })
+            spend_opening(Decision::Reopen { entry, route: entry_route })
         },
         crate::ledger::IssueState::Open => {
             if now - entry.updated_at < policy.recurrence_after() {
@@ -184,7 +192,7 @@ fn decide<'p>(
                 return Decision::Held(Hold::CommentBudget);
             }
             *comments_this_sweep += 1;
-            Decision::Comment { entry, route }
+            Decision::Comment { entry, route: entry_route }
         },
     }
 }

@@ -233,3 +233,113 @@ fn the_longest_marker_a_probe_name_allows_round_trips() {
         Some((fingerprint, probe))
     );
 }
+
+#[test]
+fn non_adjacent_duplicate_fingerprints_keep_only_the_highest_severity() {
+    let config = config(10, 5).unwrap();
+    let probe = config.alert_probes().first().unwrap();
+    let make = |name: &str, severity: &str| {
+        let body = serde_json::json!([{
+            "labels": {"alertname": name, "severity": severity},
+            "startsAt": "2026-12-12T00:00:00Z",
+            "status": {"state": "active"},
+        }])
+        .to_string();
+        let parsed = sentinel::sources::parse_alerts(body.as_bytes()).unwrap();
+        sentinel::detect::alerts(probe, &parsed, now()).remove(0)
+    };
+    let critical = make("disk-full", "critical");
+    let warning = make("disk-full", "warning");
+    let other = make("cpu-hot", "critical");
+    assert_eq!(critical.fingerprint(), warning.fingerprint());
+    let findings = [warning, other, critical];
+    let plan = sentinel::triage::plan(&findings, &[], &config, now());
+    assert_eq!(plan.items().len(), 2);
+    assert_eq!(plan.tally().opened, 2);
+    let disk = plan.items().iter().find(|item| item.finding.title() == "disk-full").unwrap();
+    assert_eq!(disk.finding.severity(), sentinel::finding::Severity::Critical);
+}
+
+#[test]
+fn comments_and_reopens_respect_the_existing_issues_repo_evidence_policy() {
+    let config = sentinel::config::parse(
+        r#"
+[sentinel]
+default_repo = "acme/private"
+default_evidence = "raw"
+
+[[route]]
+subjects = ["other-*"]
+repo = "acme/public"
+evidence = "templates"
+
+[[alert_probe]]
+name = "alerts"
+"#,
+    )
+    .unwrap();
+    let finding = alert(&config, "moved-service").unwrap();
+    assert_eq!(config.route_for(finding.subject()).evidence, sentinel::config::EvidencePolicy::Raw);
+    let public_repo = sentinel::config::Repo::parse("acme/public").unwrap();
+    let body =
+        format!("words\n\n{}\n", sentinel::ledger::marker(finding.fingerprint(), finding.probe()));
+    let make_entry = |state: &str, reason: Option<&str>| {
+        sentinel::ledger::entry(
+            &sentinel::ledger::IssueSnapshot {
+                repo: &public_repo,
+                number: 12,
+                url: "https://github.com/acme/public/issues/12",
+                author: OWN,
+                body: &body,
+                has_label: true,
+                is_pull_request: false,
+                state,
+                state_reason: reason,
+                created_at: now() - time::Duration::days(3),
+                updated_at: now() - time::Duration::days(2),
+            },
+            OWN,
+        )
+        .unwrap()
+    };
+    let findings = [finding];
+    let open_ledger = [make_entry("open", None)];
+    let comment_plan = sentinel::triage::plan(&findings, &open_ledger, &config, now());
+    let sentinel::triage::Decision::Comment { route, .. } = comment_plan.items()[0].decision else {
+        panic!("expected comment");
+    };
+    assert_eq!(route.evidence, sentinel::config::EvidencePolicy::Templates);
+
+    let closed_ledger = [make_entry("closed", Some("completed"))];
+    let reopen_plan = sentinel::triage::plan(&findings, &closed_ledger, &config, now());
+    let sentinel::triage::Decision::Reopen { route, .. } = reopen_plan.items()[0].decision else {
+        panic!("expected reopen");
+    };
+    assert_eq!(route.evidence, sentinel::config::EvidencePolicy::Templates);
+}
+
+#[test]
+fn empty_own_login_never_matches_a_deleted_user_issue() {
+    let config = config(10, 5).unwrap();
+    let finding = alert(&config, "disk-full").unwrap();
+    let repo = sentinel::config::Repo::parse("acme/ops").unwrap();
+    let body =
+        format!("words\n\n{}\n", sentinel::ledger::marker(finding.fingerprint(), finding.probe()));
+    let skipped = sentinel::ledger::entry(
+        &sentinel::ledger::IssueSnapshot {
+            repo: &repo,
+            number: 1,
+            url: "https://github.com/acme/ops/issues/1",
+            author: "",
+            body: &body,
+            has_label: true,
+            is_pull_request: false,
+            state: "open",
+            state_reason: None,
+            created_at: now(),
+            updated_at: now(),
+        },
+        "",
+    );
+    assert_eq!(skipped, Err(sentinel::ledger::Skipped::OtherAuthor));
+}

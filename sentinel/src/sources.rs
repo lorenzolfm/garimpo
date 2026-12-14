@@ -97,6 +97,7 @@ pub enum AlertState {
     Active,
     Suppressed,
     Unprocessed,
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,6 +257,7 @@ pub fn parse_vector(body: &[u8]) -> Result<Vec<Sample>, SourceError> {
                 let value = parse_value(&item.value.1)?;
                 samples.push(Sample { labels: item.metric, value });
             }
+            assert!(samples.len() <= SERIES_MAX);
             Ok(samples)
         },
         "scalar" => {
@@ -297,6 +299,7 @@ pub fn parse_streams(body: &[u8]) -> Result<Vec<LogLine>, SourceError> {
             .cmp(&left.timestamp_ns.len())
             .then_with(|| right.timestamp_ns.cmp(&left.timestamp_ns))
     });
+    assert!(lines.len() <= LINES_MAX);
     Ok(lines)
 }
 
@@ -315,9 +318,10 @@ pub fn parse_alerts(body: &[u8]) -> Result<Vec<Alert>, SourceError> {
         )
         .map_err(|_| SourceError::InvalidTime { value: alert.starts_at.clone() })?;
         let state = match alert.status.and_then(|status| status.state).as_deref() {
+            Some("active") => AlertState::Active,
             Some("suppressed") => AlertState::Suppressed,
             Some("unprocessed") => AlertState::Unprocessed,
-            _ => AlertState::Active,
+            _ => AlertState::Unknown,
         };
         let annotations = alert
             .annotations
@@ -328,9 +332,12 @@ pub fn parse_alerts(body: &[u8]) -> Result<Vec<Alert>, SourceError> {
             labels: alert.labels,
             annotations,
             starts_at,
-            generator_url: alert.generator_url.filter(|url| url.starts_with("http")),
+            generator_url: alert
+                .generator_url
+                .filter(|url| url.starts_with("https://") || url.starts_with("http://")),
             state,
         });
     }
+    assert!(alerts.len() <= ALERTS_MAX);
     Ok(alerts)
 }

@@ -114,6 +114,7 @@ pub fn metric(
         }
     }
     keep_unique(&mut findings);
+    assert!(findings.len() <= FINDINGS_PER_PROBE_MAX);
     findings
 }
 
@@ -153,7 +154,7 @@ pub fn log_flags(
     let label = probe.subject_label.as_str();
     let mut before: std::collections::BTreeMap<&str, f64> = std::collections::BTreeMap::new();
     for sample in baseline {
-        if !sample.value.is_finite() {
+        if !sample.value.is_finite() || sample.value < 0.0 {
             continue;
         }
         let key = sample.label(label).unwrap_or(NO_LABEL);
@@ -161,16 +162,18 @@ pub fn log_flags(
     }
     let mut now: std::collections::BTreeMap<&str, f64> = std::collections::BTreeMap::new();
     for sample in current {
-        if !sample.value.is_finite() {
+        if !sample.value.is_finite() || sample.value < 0.0 {
             continue;
         }
         let key = sample.label(label).unwrap_or(NO_LABEL);
         *now.entry(key).or_insert(0.0) += sample.value;
     }
     let min_count = f64::from(probe.min_count);
+    let mut seen_subjects: std::collections::BTreeSet<crate::finding::Subject> =
+        std::collections::BTreeSet::new();
     let mut flags = Vec::new();
     for (label_value, count) in now {
-        if count < min_count {
+        if !count.is_finite() || count < min_count {
             continue;
         }
         let earlier = before.get(label_value).copied().unwrap_or(0.0);
@@ -181,8 +184,12 @@ pub fn log_flags(
         } else {
             continue;
         };
+        let subject = crate::finding::Subject::from_label(Some(label_value));
+        if !seen_subjects.insert(subject.clone()) {
+            continue;
+        }
         flags.push(LogFlag {
-            subject: crate::finding::Subject::from_label(Some(label_value)),
+            subject,
             label_value: label_value.to_owned(),
             current: count,
             baseline: earlier,
@@ -192,6 +199,7 @@ pub fn log_flags(
             break;
         }
     }
+    assert!(flags.len() <= FINDINGS_PER_PROBE_MAX);
     flags
 }
 
@@ -214,10 +222,16 @@ pub fn log_finding(
     );
     let what = match flag.verdict {
         crate::finding::LogVerdict::New => "started logging errors".to_owned(),
-        crate::finding::LogVerdict::Spike => format!(
-            "error logs up {}x",
-            crate::config::format_value((flag.current / flag.baseline).floor())
-        ),
+        crate::finding::LogVerdict::Spike => {
+            assert!(flag.baseline.is_finite());
+            assert!(flag.baseline > 0.0);
+            let ratio = (flag.current / flag.baseline).floor();
+            if ratio.is_finite() {
+                format!("error logs up {}x", crate::config::format_value(ratio))
+            } else {
+                "error logs spiked".to_owned()
+            }
+        },
     };
     let title = match templates.first() {
         Some(first) => format!("{what}: {}", first.template),
@@ -311,5 +325,6 @@ pub fn alerts(
     }
     findings.sort_by_key(|finding| std::cmp::Reverse(finding.severity));
     keep_unique(&mut findings);
+    assert!(findings.len() <= FINDINGS_PER_PROBE_MAX);
     findings
 }

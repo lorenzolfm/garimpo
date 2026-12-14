@@ -170,13 +170,29 @@ pub async fn sweep(
     let mut action_failures = 0_usize;
     for item in plan.items() {
         describe(config, item, now, options, out)?;
-        if options.act && item.decision.writes() {
-            match carry_out(config, clients.github, item, now).await {
-                Ok(url) => writeln!(out, "    -> {url}")?,
-                Err(error) => {
-                    action_failures += 1;
-                    writeln!(out, "    ! {error}")?;
+        if options.act {
+            let action = match &item.decision {
+                sentinel::triage::Decision::Open { route } => {
+                    Some(WriteAction::Open { route: *route })
                 },
+                sentinel::triage::Decision::Comment { entry, .. } => {
+                    Some(WriteAction::Comment { entry })
+                },
+                sentinel::triage::Decision::Reopen { entry, .. } => {
+                    Some(WriteAction::Reopen { entry })
+                },
+                sentinel::triage::Decision::Keep { .. } | sentinel::triage::Decision::Held(_) => {
+                    None
+                },
+            };
+            if let Some(action) = action {
+                match carry_out(config, clients.github, item.finding, action, now).await {
+                    Ok(url) => writeln!(out, "    -> {url}")?,
+                    Err(error) => {
+                        action_failures += 1;
+                        writeln!(out, "    ! {error}")?;
+                    },
+                }
             }
         }
     }
@@ -199,16 +215,18 @@ pub async fn sweep(
     })
 }
 
-fn context<'c>(
-    config: &'c sentinel::config::Config,
-    route: sentinel::config::ResolvedRoute<'_>,
+fn context(
+    config: &sentinel::config::Config,
+    evidence: sentinel::config::EvidencePolicy,
     now: time::OffsetDateTime,
-) -> sentinel::render::Context<'c> {
-    sentinel::render::Context {
-        grafana_url: config.policy().grafana_url(),
-        evidence: route.evidence,
-        now,
-    }
+) -> sentinel::render::Context<'_> {
+    sentinel::render::Context { grafana_url: config.policy().grafana_url(), evidence, now }
+}
+
+enum WriteAction<'p> {
+    Open { route: sentinel::config::ResolvedRoute<'p> },
+    Comment { entry: &'p sentinel::ledger::LedgerEntry },
+    Reopen { entry: &'p sentinel::ledger::LedgerEntry },
 }
 
 fn describe(
@@ -226,7 +244,9 @@ fn describe(
         sentinel::triage::Decision::Open { route } => {
             writeln!(out, "  open     {} [{severity}] {title} ({fingerprint})", route.repo)?;
             if options.bodies {
-                let draft = sentinel::render::issue(finding, *route, context(config, *route, now));
+                let evidence = config.evidence_for_repo(route.repo);
+                let draft =
+                    sentinel::render::issue(finding, *route, context(config, evidence, now));
                 writeln!(out, "    labels: {}", draft.labels.join(", "))?;
                 for line in draft.body.lines() {
                     writeln!(out, "    | {line}")?;
@@ -252,25 +272,28 @@ fn describe(
 async fn carry_out(
     config: &sentinel::config::Config,
     github: &crate::sentinel::github::GitHub,
-    item: &sentinel::triage::PlanItem<'_>,
+    finding: &sentinel::finding::Finding,
+    action: WriteAction<'_>,
     now: time::OffsetDateTime,
 ) -> Result<String, crate::sentinel::github::Error> {
-    let finding = item.finding;
-    match &item.decision {
-        sentinel::triage::Decision::Open { route } => {
-            let draft = sentinel::render::issue(finding, *route, context(config, *route, now));
+    match action {
+        WriteAction::Open { route } => {
+            let evidence = config.evidence_for_repo(route.repo);
+            let draft = sentinel::render::issue(finding, route, context(config, evidence, now));
             Ok(github.open(route.repo, &draft).await?.url)
         },
-        sentinel::triage::Decision::Comment { entry, route } => {
-            let text = sentinel::render::recurrence_comment(finding, context(config, *route, now));
+        WriteAction::Comment { entry } => {
+            let evidence = config.evidence_for_repo(entry.repo());
+            let text =
+                sentinel::render::recurrence_comment(finding, context(config, evidence, now));
             Ok(github.comment(entry.repo(), entry.number(), &text).await?.url)
         },
-        sentinel::triage::Decision::Reopen { entry, route } => {
+        WriteAction::Reopen { entry } => {
             github.reopen(entry.repo(), entry.number()).await?;
-            let text = sentinel::render::regression_comment(finding, context(config, *route, now));
+            let evidence = config.evidence_for_repo(entry.repo());
+            let text =
+                sentinel::render::regression_comment(finding, context(config, evidence, now));
             Ok(github.comment(entry.repo(), entry.number(), &text).await?.url)
         },
-        sentinel::triage::Decision::Keep { entry } => Ok(entry.url().to_owned()),
-        sentinel::triage::Decision::Held(_) => Ok(String::new()),
     }
 }

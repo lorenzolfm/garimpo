@@ -41,19 +41,28 @@ pub struct Token(zeroize::Zeroizing<String>);
 
 impl Token {
     pub fn read(path: &std::path::Path) -> Result<Self, Error> {
-        let file = std::fs::File::open(path)
+        let mut file = std::fs::File::open(path)
             .map_err(|error| Error::Token { reason: format!("{}: {error}", path.display()) })?;
-        let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(TOKEN_FILE_BYTES_MAX + 1));
-        let limit = u64::try_from(TOKEN_FILE_BYTES_MAX + 1).unwrap_or(u64::MAX);
-        file.take(limit)
-            .read_to_end(&mut bytes)
-            .map_err(|error| Error::Token { reason: format!("{}: {error}", path.display()) })?;
-        if bytes.len() > TOKEN_FILE_BYTES_MAX {
+        let mut bytes = zeroize::Zeroizing::new(vec![0_u8; TOKEN_FILE_BYTES_MAX + 1]);
+        let capacity = bytes.capacity();
+        let mut len = 0_usize;
+        while len < bytes.len() {
+            match file.read(&mut bytes[len..]) {
+                Ok(0) => break,
+                Ok(read) => len += read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {},
+                Err(error) => {
+                    return Err(Error::Token { reason: format!("{}: {error}", path.display()) });
+                },
+            }
+        }
+        assert_eq!(bytes.capacity(), capacity);
+        if len > TOKEN_FILE_BYTES_MAX {
             return Err(Error::Token {
                 reason: format!("{}: over {TOKEN_FILE_BYTES_MAX} bytes", path.display()),
             });
         }
-        let text = std::str::from_utf8(&bytes)
+        let text = std::str::from_utf8(&bytes[..len])
             .map_err(|_| Error::Token { reason: format!("{}: not UTF-8", path.display()) })?;
         Self::new(text.trim())
     }
@@ -62,9 +71,12 @@ impl Token {
         if value.is_empty() {
             return Err(Error::Token { reason: "empty".to_owned() });
         }
-        if value.chars().any(|character| character.is_whitespace() || character.is_control()) {
+        if value.len() > TOKEN_FILE_BYTES_MAX {
+            return Err(Error::Token { reason: format!("over {TOKEN_FILE_BYTES_MAX} bytes") });
+        }
+        if !value.bytes().all(|byte| byte.is_ascii_graphic()) {
             return Err(Error::Token {
-                reason: "holds whitespace or control characters".to_owned(),
+                reason: "holds whitespace, control or non-ASCII characters".to_owned(),
             });
         }
         let header = zeroize::Zeroizing::new(format!("Bearer {value}"));
@@ -74,11 +86,11 @@ impl Token {
         Ok(Self(header))
     }
 
-    fn header(&self) -> Result<http::HeaderValue, Error> {
+    fn header(&self) -> http::HeaderValue {
         let mut value = http::HeaderValue::from_str(&self.0)
-            .map_err(|_| Error::Token { reason: "is not a valid header value".to_owned() })?;
+            .unwrap_or_else(|_| unreachable!("Token::new verified the Authorization header"));
         value.set_sensitive(true);
-        Ok(value)
+        value
     }
 }
 
@@ -173,7 +185,7 @@ impl Client {
             .send(crate::github::client::TransportRequest {
                 method,
                 path_and_query,
-                authorization: self.token.header()?,
+                authorization: self.token.header(),
                 accept: self.accept,
                 user_agent: USER_AGENT,
                 extra_headers: &self.extra,

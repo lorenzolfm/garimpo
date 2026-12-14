@@ -289,6 +289,13 @@ fn tokens_never_print_and_refuse_whitespace() {
     assert!(crate::sentinel::http::Token::new("").is_err());
     assert!(crate::sentinel::http::Token::new("a b").is_err());
     assert!(crate::sentinel::http::Token::new("a\nb").is_err());
+    assert!(crate::sentinel::http::Token::new("é").is_err());
+    assert!(
+        crate::sentinel::http::Token::new(
+            &"a".repeat(crate::sentinel::http::TOKEN_FILE_BYTES_MAX + 1)
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -618,4 +625,94 @@ fn a_client_prints_its_endpoint_and_never_its_token() {
     assert!(printed.contains("grafana.local"), "{printed}");
     assert!(printed.contains("Token([REDACTED])"), "{printed}");
     assert!(!printed.contains("s3cret-token"), "{printed}");
+}
+
+#[tokio::test]
+async fn an_empty_github_login_response_is_refused() {
+    let fake = Fake::start(|_, _, _| (200, r#"{"login":""}"#.to_owned())).await;
+    let github = crate::sentinel::github::GitHub::new(client(&fake.url, "application/json"));
+    let error = github.login().await.unwrap_err().to_string();
+    assert!(error.contains("login must be 1..=64 visible characters"), "{error}");
+}
+
+#[tokio::test]
+async fn commenting_on_a_templates_repo_never_leaks_raw_lines_after_route_change() {
+    const MOVED_CONFIG: &str = r#"
+[sentinel]
+default_repo = "lorenzolfm/homelab"
+default_evidence = "raw"
+
+[[route]]
+subjects = ["other-*"]
+repo = "lorenzolfm/garimpo"
+evidence = "templates"
+
+[[log_probe]]
+name = "errors"
+datasource_uid = "loki"
+selector = '{namespace="default"}'
+"#;
+    fn route(method: &str, target: &str, body: &str) -> (u16, String) {
+        let path = target.split('?').next().unwrap_or_default();
+        match (method, path) {
+            ("GET", "/api/datasources/proxy/uid/loki/loki/api/v1/query") => {
+                if target.contains("offset") {
+                    (200, vector(&[]))
+                } else {
+                    (200, vector(&[("service_name", "attic", "26")]))
+                }
+            },
+            ("GET", "/api/datasources/proxy/uid/loki/loki/api/v1/query_range") => (
+                200,
+                serde_json::json!({"status": "success", "data": {"resultType": "streams",
+                    "result": [{"stream": {}, "values": [
+                        ["1", "ERROR token=hunter2secret99 failed"]]}]}})
+                .to_string(),
+            ),
+            ("GET", "/repos/lorenzolfm/garimpo/issues") => {
+                let config = sentinel::config::parse(MOVED_CONFIG).unwrap();
+                let probe = &config.log_probes()[0];
+                let subject = sentinel::finding::Subject::from_label(Some("attic"));
+                let fingerprint = sentinel::fingerprint::Fingerprint::of(
+                    sentinel::finding::ProbeKind::Logs,
+                    probe.name(),
+                    &subject,
+                    &[],
+                );
+                let issue_body =
+                    format!("attic\n\n{}", sentinel::ledger::marker(fingerprint, probe.name()));
+                (
+                    200,
+                    serde_json::json!([{"number": 9,
+                        "html_url": "https://github.com/lorenzolfm/garimpo/issues/9",
+                        "body": issue_body, "user": {"login": LOGIN},
+                        "labels": [{"name": "sentinel"}],
+                        "state": "open", "state_reason": null,
+                        "created_at": "2026-12-01T00:00:00Z",
+                        "updated_at": "2026-12-11T00:00:00Z"}])
+                    .to_string(),
+                )
+            },
+            ("POST", "/repos/lorenzolfm/garimpo/issues/9/comments") => {
+                let sent: serde_json::Value = serde_json::from_str(body).unwrap();
+                let text = sent["body"].as_str().unwrap();
+                assert!(!text.contains("hunter2secret99"), "{text}");
+                let url = "https://github.com/lorenzolfm/garimpo/issues/9#issuecomment-1";
+                (201, serde_json::json!({"html_url": url}).to_string())
+            },
+            _ => homelab(method, target, body),
+        }
+    }
+    let fake = Fake::start(route).await;
+    let config = sentinel::config::parse(MOVED_CONFIG).unwrap();
+    let grafana = crate::sentinel::grafana::Grafana::new(client(&fake.url, "application/json"));
+    let github = crate::sentinel::github::GitHub::new(client(&fake.url, "application/json"));
+    let clients =
+        crate::sentinel::sweep::Clients { grafana: &grafana, github: &github, login: Some(LOGIN) };
+    let mut out = Vec::new();
+    let options = crate::sentinel::sweep::Options { act: true, bodies: false };
+    let outcome =
+        crate::sentinel::sweep::sweep(&config, &clients, now(), options, &mut out).await.unwrap();
+    assert!(outcome.clean());
+    assert_eq!(outcome.tally.commented, 1);
 }

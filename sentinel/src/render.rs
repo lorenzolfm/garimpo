@@ -109,12 +109,24 @@ fn facts(finding: &crate::finding::Finding, now: time::OffsetDateTime) -> String
     format!(
         "| | |\n| --- | --- |\n| **Subject** | {} |\n| **Severity** | {} |\n| **Probe** | {} \
          ({}) |\n| **Seen** | {} |\n",
-        code(finding.subject.as_str()),
+        table_code(finding.subject.as_str()),
         finding.severity,
-        code(finding.probe.as_str()),
+        table_code(finding.probe.as_str()),
         finding.kind,
         when(now),
     )
+}
+
+fn table_code(text: &str) -> String {
+    let flat = crate::finding::one_line(text, crate::finding::EVIDENCE_TEXT_MAX_CHARS);
+    let escaped = flat.replace('|', "\\|");
+    let fence = "`".repeat(longest_backtick_run(&escaped) + 1);
+    let pad = if escaped.starts_with('`') || escaped.ends_with('`') || escaped.is_empty() {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{escaped}{pad}{fence}")
 }
 
 fn footer(finding: &crate::finding::Finding) -> String {
@@ -129,6 +141,18 @@ fn finish(body: String, marker: &str) -> String {
     let limit = BODY_MAX_CHARS - reserved;
     let mut out = if body.chars().count() > limit {
         let mut cut: String = body.chars().take(limit).collect();
+        if let Some(fence_len) = open_fence(&cut) {
+            let shortened_limit = limit.saturating_sub(fence_len + 1);
+            cut = body.chars().take(shortened_limit).collect();
+            if let Some(still_open) = open_fence(&cut)
+                && still_open <= fence_len
+            {
+                cut.push('\n');
+                for _ in 0..still_open {
+                    cut.push('`');
+                }
+            }
+        }
         cut.push_str(TRUNCATED);
         cut
     } else {
@@ -141,6 +165,23 @@ fn finish(body: String, marker: &str) -> String {
     }
     assert!(out.chars().count() <= BODY_MAX_CHARS);
     out
+}
+
+fn open_fence(text: &str) -> Option<usize> {
+    let mut open: Option<usize> = None;
+    for line in text.split('\n') {
+        let ticks = line.bytes().take_while(|byte| *byte == b'`').count();
+        if ticks < 3 {
+            continue;
+        }
+        let rest = &line[ticks..];
+        match open {
+            None if !rest.contains('`') => open = Some(ticks),
+            Some(need) if ticks >= need && rest.trim().is_empty() => open = None,
+            _ => {},
+        }
+    }
+    open
 }
 
 fn evidence(finding: &crate::finding::Finding, context: Context<'_>) -> String {
@@ -290,10 +331,17 @@ fn links(finding: &crate::finding::Finding, context: Context<'_>) -> String {
 }
 
 fn is_safe_url(url: &str) -> bool {
-    (url.starts_with("https://") || url.starts_with("http://"))
+    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !host.is_empty()
         && url.len() <= crate::config::URL_MAX_LEN * 4
         && !url.chars().any(|character| {
-            character.is_whitespace() || character.is_control() || "()<>\"'`".contains(character)
+            character.is_whitespace()
+                || character.is_control()
+                || crate::finding::is_invisible(character)
+                || "()<>\"'`\\".contains(character)
         })
 }
 

@@ -70,6 +70,7 @@ pub fn clean(line: &str) -> String {
         count += 1;
     }
     let stripped = strip_timestamp(&out);
+    assert!(stripped.chars().count() <= LINE_MAX_CHARS);
     if stripped.len() == out.len() {
         return out;
     }
@@ -293,5 +294,6 @@ pub fn cluster<'l>(lines: impl IntoIterator<Item = &'l str>, top: usize) -> Vec<
             example: String::new(),
         });
     }
+    assert!(ranked.len() <= top);
     ranked
 }

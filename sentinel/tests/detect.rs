@@ -292,3 +292,21 @@ fn an_alert_probe_scans_twice_its_cap_before_it_stops() {
     let found = sentinel::detect::alerts(probe, &alerts(&beyond).unwrap(), now().unwrap());
     assert_eq!(found.len(), 1);
 }
+
+#[test]
+fn log_flags_ignore_negative_and_overflowing_samples_and_deduplicate_subjects() {
+    let config = config().unwrap();
+    let probe = &config.log_probes()[0];
+    let current = [
+        sample(&[("app", "neg")], -50.0),
+        sample(&[("app", "overflow")], f64::MAX),
+        sample(&[("app", "overflow")], f64::MAX),
+        sample(&[("app", "svc")], 30.0),
+        sample(&[("app", " svc ")], 40.0),
+        sample(&[("app", "steady")], 25.0),
+    ];
+    let baseline = [sample(&[("app", "steady")], 25.0), sample(&[("app", "steady")], -100.0)];
+    let flags = sentinel::detect::log_flags(probe, &current, &baseline);
+    assert_eq!(flags.len(), 1);
+    assert_eq!(flags[0].subject().as_str(), "svc");
+}

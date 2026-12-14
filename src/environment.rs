@@ -124,11 +124,11 @@ impl Settings {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SentinelSettings {
     pub(crate) config: std::path::PathBuf,
-    pub(crate) grafana_url: String,
+    pub(crate) grafana_url: garimpo::github::ApiBaseUrl,
     pub(crate) grafana_token_file: std::path::PathBuf,
     pub(crate) github_token_file: std::path::PathBuf,
     pub(crate) github_login: Option<String>,
-    pub(crate) github_api: String,
+    pub(crate) github_api: garimpo::github::ApiBaseUrl,
     pub(crate) ca_cert_file: Option<std::path::PathBuf>,
 }
 
@@ -149,14 +149,39 @@ impl SentinelSettings {
             }
         };
         let required = |key: &str| read(key)?.ok_or_else(|| format!("{key}: not set"));
+        let config = std::path::PathBuf::from(required("SENTINEL_CONFIG")?);
+        let grafana_url_raw = required("GRAFANA_URL")?;
+        let grafana_url = garimpo::sentinel::http::parse_endpoint(&grafana_url_raw)
+            .map_err(|error| format!("GRAFANA_URL: {error}"))?;
+        let grafana_token_file = std::path::PathBuf::from(required("GRAFANA_TOKEN_FILE")?);
+        let github_token_file = std::path::PathBuf::from(required("GITHUB_TOKEN_FILE")?);
+        let github_login = match read("SENTINEL_GITHUB_LOGIN")? {
+            Some(login) => {
+                if login.len() > 64
+                    || login
+                        .chars()
+                        .any(|character| character.is_whitespace() || character.is_control())
+                {
+                    return Err(
+                        "SENTINEL_GITHUB_LOGIN: must be 1..=64 visible characters".to_owned()
+                    );
+                }
+                Some(login)
+            },
+            None => None,
+        };
+        let github_api = match read("SENTINEL_GITHUB_API")? {
+            Some(raw) => garimpo::sentinel::http::parse_endpoint(&raw)
+                .map_err(|error| format!("SENTINEL_GITHUB_API: {error}"))?,
+            None => garimpo::github::ApiBaseUrl::default_github(),
+        };
         Ok(Self {
-            config: std::path::PathBuf::from(required("SENTINEL_CONFIG")?),
-            grafana_url: required("GRAFANA_URL")?,
-            grafana_token_file: std::path::PathBuf::from(required("GRAFANA_TOKEN_FILE")?),
-            github_token_file: std::path::PathBuf::from(required("GITHUB_TOKEN_FILE")?),
-            github_login: read("SENTINEL_GITHUB_LOGIN")?,
-            github_api: read("SENTINEL_GITHUB_API")?
-                .unwrap_or_else(|| garimpo::sentinel::github::API.to_owned()),
+            config,
+            grafana_url,
+            grafana_token_file,
+            github_token_file,
+            github_login,
+            github_api,
             ca_cert_file: read("SSL_CERT_FILE")?.map(std::path::PathBuf::from),
         })
     }
@@ -1223,7 +1248,8 @@ D=postgres://host/db?options=-c%20x=y
             ("GITHUB_TOKEN_FILE", "/run/secrets/github"),
         ];
         let settings = crate::environment::SentinelSettings::from_process(process(&all)).unwrap();
-        assert_eq!(settings.github_api, "https://api.github.com");
+        assert_eq!(settings.github_api.to_string(), "https://api.github.com");
+        assert_eq!(settings.grafana_url.to_string(), "http://grafana.monitoring:3000");
         assert_eq!(settings.github_login, None);
         assert_eq!(settings.ca_cert_file, None);
         for missing in 0..all.len() {
@@ -1253,6 +1279,27 @@ D=postgres://host/db?options=-c%20x=y
         let settings = crate::environment::SentinelSettings::from_process(process(&blank)).unwrap();
         assert_eq!(settings.github_login, None);
         assert_eq!(settings.ca_cert_file, None);
+        let mut bad_url = all.to_vec();
+        bad_url[1] = ("GRAFANA_URL", "ftp://grafana.local");
+        assert!(
+            crate::environment::SentinelSettings::from_process(process(&bad_url))
+                .unwrap_err()
+                .starts_with("GRAFANA_URL:")
+        );
+        let mut bad_api = all.to_vec();
+        bad_api.push(("SENTINEL_GITHUB_API", "https://user:pass@api.github.com"));
+        assert!(
+            crate::environment::SentinelSettings::from_process(process(&bad_api))
+                .unwrap_err()
+                .starts_with("SENTINEL_GITHUB_API:")
+        );
+        let mut bad_login = all.to_vec();
+        bad_login.push(("SENTINEL_GITHUB_LOGIN", "a b"));
+        assert!(
+            crate::environment::SentinelSettings::from_process(process(&bad_login))
+                .unwrap_err()
+                .starts_with("SENTINEL_GITHUB_LOGIN:")
+        );
         let not_unicode = |_: &str| Err(std::env::VarError::NotUnicode("\u{FFFD}".into()));
         assert_eq!(
             crate::environment::SentinelSettings::from_process(not_unicode).unwrap_err(),

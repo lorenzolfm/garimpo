@@ -318,11 +318,14 @@ fn only_plain_http_rule_links_within_the_length_bound_are_shown() {
     let mut unsafe_urls = vec![
         too_long,
         "httpx://grafana.example/x".to_owned(),
+        "https://".to_owned(),
+        "https:///path".to_owned(),
         "https://grafana.example/a b".to_owned(),
         "https://grafana.example/a\u{7}b".to_owned(),
         "https://grafana.example/a\u{a0}b".to_owned(),
+        "https://grafana.example/a\u{200b}b".to_owned(),
     ];
-    unsafe_urls.extend("()<>\"'`".chars().map(|bad| format!("https://grafana.example/a{bad}b")));
+    unsafe_urls.extend("()<>\"'`\\".chars().map(|bad| format!("https://grafana.example/a{bad}b")));
     for url in &unsafe_urls {
         assert!(!rule_link_shown(&config, url).unwrap(), "{url}");
     }
@@ -383,6 +386,54 @@ fn an_oversized_issue_is_cut_to_exactly_the_body_limit_and_keeps_its_marker_last
     let marker = sentinel::ledger::marker(finding.fingerprint(), finding.probe());
     assert_eq!(draft.body.chars().count(), sentinel::render::BODY_MAX_CHARS);
     assert!(draft.body.ends_with(&format!("{NOTICE}\n{marker}\n")));
+    assert_eq!(
+        sentinel::ledger::parse_marker(&draft.body),
+        Some((finding.fingerprint(), finding.probe().clone()))
+    );
+}
+
+#[test]
+fn pipe_characters_in_a_subject_stay_escaped_inside_the_facts_table() {
+    let config = sentinel::config::parse(DISK).unwrap();
+    let finding = metric_finding(
+        &config,
+        0,
+        &[("host", "@everyone [phish](https://evil.example) | x"), ("mount", "/var")],
+    )
+    .unwrap();
+    let draft = sentinel::render::issue(&finding, config.route_for(finding.subject()), bare());
+    let row = draft.body.lines().find(|line| line.starts_with("| **Subject** |")).unwrap();
+    assert_eq!(row, "| **Subject** | `@everyone [phish](https://evil.example) \\| x` |");
+}
+
+#[test]
+fn truncating_inside_a_fenced_code_block_closes_the_fence_before_the_marker() {
+    let config = sentinel::config::parse(&format!(
+        r#"
+[sentinel]
+default_repo = "acme/ops"
+grafana_url = "https://grafana.example"
+
+[[metric_probe]]
+name = "wide"
+datasource_uid = "mimir"
+promql = "{}"
+op = ">"
+threshold = 0
+subject_label = "host"
+title = "wide"
+runbook = "{}"
+"#,
+        "`".repeat(3_780),
+        "r".repeat(1_024),
+    ))
+    .unwrap();
+    let finding = wide_finding(&config, 1).unwrap();
+    let draft =
+        sentinel::render::issue(&finding, config.route_for(finding.subject()), linked(&config));
+    assert!(draft.body.chars().count() <= sentinel::render::BODY_MAX_CHARS);
+    assert!(draft.body.contains("#### Runbook\n\n```text\n"), "{}", draft.body);
+    assert!(draft.body.contains("\n```\n\n_(evidence truncated)_\n\n"), "{}", draft.body);
     assert_eq!(
         sentinel::ledger::parse_marker(&draft.body),
         Some((finding.fingerprint(), finding.probe().clone()))

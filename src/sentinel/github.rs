@@ -115,7 +115,17 @@ impl GitHub {
 
     pub async fn login(&self) -> Result<String, Error> {
         let response = self.client.get("/user").await?;
-        Ok(decode::<User>("user", &response.body)?.login)
+        let login = decode::<User>("user", &response.body)?.login;
+        if login.is_empty()
+            || login.len() > 64
+            || login.chars().any(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err(Error::Json {
+                what: "user",
+                message: "login must be 1..=64 visible characters".to_owned(),
+            });
+        }
+        Ok(login)
     }
 
     pub async fn ledger(

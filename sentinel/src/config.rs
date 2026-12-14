@@ -139,14 +139,7 @@ pub fn parse(input: &str) -> Result<Config, ParseError> {
             assert!(config.probe_count() > 0);
             Ok(config)
         },
-        _ => {
-            if errors.list.is_empty() {
-                errors.list.push(ValidationError::Syntax {
-                    message: "the configuration did not validate".to_owned(),
-                });
-            }
-            Err(ParseError::new(errors.list))
-        },
+        _ => Err(ParseError::new(errors.list)),
     }
 }
 
@@ -212,6 +205,23 @@ impl Config {
             labels: &[],
             evidence: self.policy.default_evidence,
         }
+    }
+
+    #[must_use]
+    pub fn evidence_for_repo(&self, repo: &Repo) -> EvidencePolicy {
+        let mut matched = false;
+        let mut all_raw = true;
+        if &self.policy.default_repo == repo {
+            matched = true;
+            all_raw &= self.policy.default_evidence == EvidencePolicy::Raw;
+        }
+        for route in &self.routes {
+            if &route.repo == repo {
+                matched = true;
+                all_raw &= route.evidence == EvidencePolicy::Raw;
+            }
+        }
+        if matched && all_raw { EvidencePolicy::Raw } else { EvidencePolicy::Templates }
     }
 
     #[must_use]
@@ -553,32 +563,44 @@ impl AlertProbe {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum MuteTarget {
+    Fingerprint {
+        fingerprint: crate::fingerprint::Fingerprint,
+        probe: Option<ProbeName>,
+        subject: Option<SubjectPattern>,
+    },
+    Probe {
+        probe: ProbeName,
+        subject: Option<SubjectPattern>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Mute {
-    pub(crate) fingerprint: Option<crate::fingerprint::Fingerprint>,
-    pub(crate) probe: Option<ProbeName>,
-    pub(crate) subject: Option<SubjectPattern>,
+    #[serde(flatten)]
+    pub(crate) target: MuteTarget,
     pub(crate) reason: String,
 }
 
 impl Mute {
     #[must_use]
     pub fn matches(&self, finding: &crate::finding::Finding) -> bool {
-        if let Some(fingerprint) = self.fingerprint
-            && fingerprint != finding.fingerprint()
-        {
-            return false;
+        match &self.target {
+            MuteTarget::Fingerprint { fingerprint, probe, subject } => {
+                *fingerprint == finding.fingerprint()
+                    && probe.as_ref().is_none_or(|name| name == finding.probe())
+                    && subject
+                        .as_ref()
+                        .is_none_or(|pattern| pattern.matches(finding.subject().as_str()))
+            },
+            MuteTarget::Probe { probe, subject } => {
+                probe == finding.probe()
+                    && subject
+                        .as_ref()
+                        .is_none_or(|pattern| pattern.matches(finding.subject().as_str()))
+            },
         }
-        if let Some(probe) = &self.probe
-            && probe != finding.probe()
-        {
-            return false;
-        }
-        if let Some(subject) = &self.subject
-            && !subject.matches(finding.subject().as_str())
-        {
-            return false;
-        }
-        true
     }
 
     #[must_use]
@@ -801,9 +823,10 @@ impl Repo {
         let owner_ok = !owner.is_empty()
             && owner.len() <= REPO_OWNER_MAX_LEN
             && !owner.starts_with('-')
+            && !owner.ends_with('-')
             && owner.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
         if !owner_ok {
-            return Err("a repository owner is 1..=39 letters, digits or '-', not first");
+            return Err("a repository owner is 1..=39 letters, digits or '-', not first or last");
         }
         let name_ok = !name.is_empty()
             && name.len() <= REPO_NAME_MAX_LEN
@@ -928,9 +951,12 @@ impl GrafanaUrl {
         if host.is_empty() {
             return Err("a Grafana URL names a host");
         }
-        if trimmed.contains(['?', '#', '@', ' ', '"', '<', '>', '\\', '`'])
-            || trimmed.chars().any(char::is_control)
-        {
+        if trimmed.chars().any(|character| {
+            character.is_whitespace()
+                || character.is_control()
+                || crate::finding::is_invisible(character)
+                || "?#@\"'<>\\`()".contains(character)
+        }) {
             return Err("a Grafana URL holds no query, fragment, credentials or spaces");
         }
         Ok(Self(trimmed.to_owned()))
@@ -957,6 +983,9 @@ impl TitleTemplate {
         }
         let mut rest = value;
         while let Some(open) = rest.find('{') {
+            if rest[..open].contains('}') {
+                return Err("a title's '}' closes a placeholder");
+            }
             let after = &rest[open..];
             let Some(close) = after.find('}') else {
                 return Err("a title's '{' is closed by '}'");
@@ -1006,7 +1035,8 @@ pub fn format_value(value: f64) -> String {
         return value.to_string();
     }
     let shown = format!("{value:.3}");
-    shown.trim_end_matches('0').trim_end_matches('.').to_owned()
+    let trimmed = shown.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" { "0".to_owned() } else { trimmed.to_owned() }
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -1217,46 +1247,59 @@ impl Errors {
             .enumerate()
             .filter_map(|(index, route)| self.route(index, &route))
             .collect();
+        let mut repo_evidence: std::collections::BTreeMap<&Repo, EvidencePolicy> =
+            std::collections::BTreeMap::new();
+        if let Some(ref policy) = policy {
+            repo_evidence.insert(&policy.default_repo, policy.default_evidence);
+        }
+        for (index, route) in routes.iter().enumerate() {
+            if let Some(&previous) = repo_evidence.get(&route.repo) {
+                if previous != route.evidence {
+                    self.list.push(ValidationError::Invalid {
+                        path: format!("route[{index}].evidence"),
+                        reason: "every route to one repo uses the same evidence policy",
+                    });
+                }
+            } else {
+                repo_evidence.insert(&route.repo, route.evidence);
+            }
+        }
         let probes = raw.metric_probe.len() + raw.log_probe.len() + raw.alert_probe.len();
         self.count("probes", probes, PROBES_MAX);
         if probes == 0 {
             self.list.push(ValidationError::NoProbes);
         }
+        let mut declared_names: Vec<ProbeName> = Vec::with_capacity(probes.min(PROBES_MAX));
         let metric_probes: Vec<MetricProbe> = raw
             .metric_probe
             .into_iter()
             .take(PROBES_MAX)
             .enumerate()
-            .filter_map(|(index, probe)| self.metric_probe(index, probe))
+            .filter_map(|(index, probe)| self.metric_probe(index, probe, &mut declared_names))
             .collect();
         let log_probes: Vec<LogProbe> = raw
             .log_probe
             .into_iter()
             .take(PROBES_MAX)
             .enumerate()
-            .filter_map(|(index, probe)| self.log_probe(index, probe))
+            .filter_map(|(index, probe)| self.log_probe(index, probe, &mut declared_names))
             .collect();
         let alert_probes: Vec<AlertProbe> = raw
             .alert_probe
             .into_iter()
             .take(PROBES_MAX)
             .enumerate()
-            .filter_map(|(index, probe)| self.alert_probe(index, probe))
+            .filter_map(|(index, probe)| self.alert_probe(index, probe, &mut declared_names))
             .collect();
-        let mut names: Vec<&ProbeName> = Vec::with_capacity(probes);
-        let all_names = metric_probes
-            .iter()
-            .map(|probe| &probe.name)
-            .chain(log_probes.iter().map(|probe| &probe.name))
-            .chain(alert_probes.iter().map(|probe| &probe.name));
-        for name in all_names {
-            if names.contains(&name) {
+        let mut seen_names: Vec<&ProbeName> = Vec::with_capacity(declared_names.len());
+        for name in &declared_names {
+            if seen_names.contains(&name) {
                 self.list.push(ValidationError::Duplicate {
                     path: "probes.name".to_owned(),
                     value: name.as_str().to_owned(),
                 });
             }
-            names.push(name);
+            seen_names.push(name);
         }
         self.count("mute", raw.mute.len(), MUTES_MAX);
         let mutes: Vec<Mute> = raw
@@ -1264,7 +1307,7 @@ impl Errors {
             .into_iter()
             .take(MUTES_MAX)
             .enumerate()
-            .filter_map(|(index, mute)| self.mute(index, mute, &names))
+            .filter_map(|(index, mute)| self.mute(index, mute, &declared_names))
             .collect();
         let policy = policy?;
         Some(Config { policy, routes, metric_probes, log_probes, alert_probes, mutes })
@@ -1355,9 +1398,17 @@ impl Errors {
         })
     }
 
-    fn metric_probe(&mut self, index: usize, raw: RawMetricProbe) -> Option<MetricProbe> {
+    fn metric_probe(
+        &mut self,
+        index: usize,
+        raw: RawMetricProbe,
+        declared_names: &mut Vec<ProbeName>,
+    ) -> Option<MetricProbe> {
         let path = format!("metric_probe[{index}]");
         let name = self.check(|| format!("{path}.name"), ProbeName::parse(&raw.name));
+        if let Some(ref parsed) = name {
+            declared_names.push(parsed.clone());
+        }
         let datasource_uid = self
             .check(|| format!("{path}.datasource_uid"), DatasourceUid::parse(&raw.datasource_uid));
         let promql = self.check(|| format!("{path}.promql"), Query::parse(&raw.promql));
@@ -1391,9 +1442,17 @@ impl Errors {
         })
     }
 
-    fn log_probe(&mut self, index: usize, raw: RawLogProbe) -> Option<LogProbe> {
+    fn log_probe(
+        &mut self,
+        index: usize,
+        raw: RawLogProbe,
+        declared_names: &mut Vec<ProbeName>,
+    ) -> Option<LogProbe> {
         let path = format!("log_probe[{index}]");
         let name = self.check(|| format!("{path}.name"), ProbeName::parse(&raw.name));
+        if let Some(ref parsed) = name {
+            declared_names.push(parsed.clone());
+        }
         let datasource_uid = self
             .check(|| format!("{path}.datasource_uid"), DatasourceUid::parse(&raw.datasource_uid));
         let selector =
@@ -1489,9 +1548,17 @@ impl Errors {
         })
     }
 
-    fn alert_probe(&mut self, index: usize, raw: RawAlertProbe) -> Option<AlertProbe> {
+    fn alert_probe(
+        &mut self,
+        index: usize,
+        raw: RawAlertProbe,
+        declared_names: &mut Vec<ProbeName>,
+    ) -> Option<AlertProbe> {
         let path = format!("alert_probe[{index}]");
         let name = self.check(|| format!("{path}.name"), ProbeName::parse(&raw.name));
+        if let Some(ref parsed) = name {
+            declared_names.push(parsed.clone());
+        }
         self.count(&format!("{path}.matchers"), raw.matchers.len(), MATCHERS_MAX);
         let mut matchers = Vec::with_capacity(raw.matchers.len().min(MATCHERS_MAX));
         for (key, value) in raw.matchers.iter().take(MATCHERS_MAX) {
@@ -1542,46 +1609,69 @@ impl Errors {
         })
     }
 
-    fn mute(&mut self, index: usize, raw: RawMute, probes: &[&ProbeName]) -> Option<Mute> {
+    fn mute(&mut self, index: usize, raw: RawMute, probes: &[ProbeName]) -> Option<Mute> {
         let path = format!("mute[{index}]");
-        if raw.fingerprint.is_none() && raw.probe.is_none() {
+        let has_target = raw.fingerprint.is_some() || raw.probe.is_some();
+        if !has_target {
             self.list.push(ValidationError::Invalid {
-                path,
+                path: path.clone(),
                 reason: "a mute names a fingerprint or a probe",
             });
-            return None;
         }
+        let mut ok = has_target;
         let fingerprint = match raw.fingerprint.as_deref() {
-            Some(hex) => Some(
-                self.check(
+            Some(hex) => {
+                let parsed = self.check(
                     || format!("{path}.fingerprint"),
                     crate::fingerprint::Fingerprint::parse(hex)
                         .map_err(|_| "a fingerprint is 16 lowercase hex characters"),
-                )?,
-            ),
+                );
+                if parsed.is_none() {
+                    ok = false;
+                }
+                parsed
+            },
             None => None,
         };
         let probe = match raw.probe.as_deref() {
-            Some(name) => {
-                let parsed = self.check(|| format!("{path}.probe"), ProbeName::parse(name))?;
-                if !probes.contains(&&parsed) {
+            Some(name) => match self.check(|| format!("{path}.probe"), ProbeName::parse(name)) {
+                Some(parsed) if probes.contains(&parsed) => Some(parsed),
+                Some(_) => {
                     self.list.push(ValidationError::Invalid {
                         path: format!("{path}.probe"),
                         reason: "a mute names a probe this file declares",
                     });
-                    return None;
-                }
-                Some(parsed)
+                    ok = false;
+                    None
+                },
+                None => {
+                    ok = false;
+                    None
+                },
             },
             None => None,
         };
         let subject = match raw.subject.as_deref() {
             Some(pattern) => {
-                Some(self.check(|| format!("{path}.subject"), SubjectPattern::parse(pattern))?)
+                let parsed =
+                    self.check(|| format!("{path}.subject"), SubjectPattern::parse(pattern));
+                if parsed.is_none() {
+                    ok = false;
+                }
+                parsed
             },
             None => None,
         };
-        let reason = self.text(&format!("{path}.reason"), Some(raw.reason), REASON_MAX_CHARS)?;
-        Some(Mute { fingerprint, probe, subject, reason })
+        let reason = self.text(&format!("{path}.reason"), Some(raw.reason), REASON_MAX_CHARS);
+        if !ok {
+            return None;
+        }
+        let reason = reason?;
+        let target = match (fingerprint, probe) {
+            (Some(fingerprint), probe) => MuteTarget::Fingerprint { fingerprint, probe, subject },
+            (None, Some(probe)) => MuteTarget::Probe { probe, subject },
+            (None, None) => unreachable!("has_target proved fingerprint or probe is Some"),
+        };
+        Some(Mute { target, reason })
     }
 }
