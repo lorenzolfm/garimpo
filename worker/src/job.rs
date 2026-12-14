@@ -601,11 +601,16 @@ pub async fn run(
             complete(context, job.id, lease_id, outcome, has_any_stat.then_some(stats)).await;
         }
         drop(stopper);
-        match crate::agent::remove_tree(&scratch) {
-            Ok(_) => {},
+        let scratch_to_remove = scratch;
+        match tokio::task::spawn_blocking(move || crate::agent::remove_tree(&scratch_to_remove))
+            .await
+        {
+            Ok(Ok(_)) => {},
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "could not remove the scratch dir");
+            },
             Err(error) => {
-                let path = scratch.display();
-                tracing::warn!(%error, %path, "could not remove the scratch dir");
+                tracing::warn!(%error, "the scratch dir cleanup task failed");
             },
         }
     }
