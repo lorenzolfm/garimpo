@@ -22,7 +22,8 @@ let
     || gate.maxRootDiskPercent != null;
 
   builtinGateScript = common.mkBuiltinGateScript {
-    inherit pkgs gate customGateExecutable;
+    inherit pkgs customGateExecutable;
+    inherit (gate) inhibitFile maxRootDiskPercent;
     name = "garimpo-darwin-availability-gate";
     checksBeforeDisk = ''
       ${lib.optionalString gate.requireAcPower ''
@@ -103,7 +104,9 @@ let
     inherit pkgs cfg gatePath;
     name = "garimpo-worker-darwin-launch";
     runtimeInputs = [ pkgs.coreutils ];
-    stateDirExpr = ''"$state_dir"'';
+    stateDir = {
+      shellVar = "state_dir";
+    };
     tokenMode = "direct-file";
     preLaunch = ''
       umask 077
@@ -133,14 +136,13 @@ let
       chmod 700 "$state_dir"
       cd "$state_dir"
     '';
-    extraExports = ''
-      ${lib.optionalString (res.nixCores != null) ''
-        export GARIMPO_WORKER_NIX_CORES=${lib.escapeShellArg (toString res.nixCores)}
-      ''}
-      ${lib.optionalString (res.nixMaxJobs != null) ''
-        export GARIMPO_WORKER_NIX_MAX_JOBS=${lib.escapeShellArg (toString res.nixMaxJobs)}
-      ''}
-    '';
+    extraExports =
+      lib.optionalAttrs (res.nixCores != null) {
+        GARIMPO_WORKER_NIX_CORES = toString res.nixCores;
+      }
+      // lib.optionalAttrs (res.nixMaxJobs != null) {
+        GARIMPO_WORKER_NIX_MAX_JOBS = toString res.nixMaxJobs;
+      };
   };
 
   launchdServiceConfig = {

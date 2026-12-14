@@ -59,7 +59,8 @@ let
   ignoredClientsList = lib.concatStringsSep "\n" gate.nvidia.ignoredClients;
 
   builtinGateScript = common.mkBuiltinGateScript {
-    inherit pkgs gate customGateExecutable;
+    inherit pkgs customGateExecutable;
+    inherit (gate) inhibitFile maxRootDiskPercent;
     name = "garimpo-availability-gate";
     extraRuntimeInputs =
       lib.optionals (gate.checkSystemdInhibit || gate.conflictUnits != [ ]) [ pkgs.systemd ]
@@ -180,7 +181,9 @@ let
   launcherScript = common.mkLauncherScript {
     inherit pkgs cfg gatePath;
     name = "garimpo-worker-launch";
-    stateDirExpr = lib.escapeShellArg cfg.stateDir;
+    stateDir = {
+      literal = cfg.stateDir;
+    };
     tokenMode = "systemd-credentials";
   };
 

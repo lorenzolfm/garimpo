@@ -242,7 +242,53 @@ let
         environment.NIX_CONFIG = "cores = 16";
       };
     }))
+    (assertSomeFailed "darwin-empty-gate" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.tail174781.ts.net";
+        availabilityGate = {
+          enable = true;
+          inhibitFile = null;
+          requireAcPower = false;
+          minIdleSeconds = null;
+          maxRootDiskPercent = null;
+        };
+      };
+    }))
+    (assertSomeFailed "darwin-relative-gate-command" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.tail174781.ts.net";
+        availabilityGate = {
+          enable = true;
+          command = "relative/gate.sh";
+        };
+      };
+    }))
   ];
+
+  darwinCustomAppGate = pkgs.writeShellApplication {
+    name = "custom-darwin-gate-app";
+    text = "exit 0";
+  };
+
+  darwinCustomOnlyGateEval = assertAllPassed "darwin-custom-only-gate" (evalDarwin {
+    services.garimpo-worker = {
+      enable = true;
+      package = fakeWorker;
+      serverUrl = "https://garimpo.tail174781.ts.net";
+      availabilityGate = {
+        enable = true;
+        inhibitFile = null;
+        requireAcPower = false;
+        minIdleSeconds = null;
+        maxRootDiskPercent = null;
+        command = darwinCustomAppGate;
+      };
+    };
+  });
 
   darwinAgentCfg = darwinAgentEval.config;
   darwinAgentSvc = darwinAgentCfg.launchd.user.agents.garimpo-worker.serviceConfig;
@@ -325,6 +371,23 @@ let
     assert lib.assertMsg (
       !(darwinDaemonSvc ? StartInterval)
     ) "ungated daemon must not set StartInterval";
+    assert lib.assertMsg (
+      let
+        common = import ./common.nix { inherit lib; };
+        resolvedPath = common.resolveCustomGateExecutable ./common.nix;
+        resolvedApp = common.resolveCustomGateExecutable darwinCustomAppGate;
+      in
+      common.isUnderDir builtins.storeDir resolvedPath
+      && builtins.getContext resolvedPath != { }
+      && resolvedApp == lib.getExe darwinCustomAppGate
+      && builtins.getContext resolvedApp != { }
+    ) "resolveCustomGateExecutable must copy paths with store context and resolve mainProgram";
+    assert lib.assertMsg (
+      let
+        args = darwinCustomOnlyGateEval.config.launchd.user.agents.garimpo-worker.serviceConfig;
+      in
+      builtins.length args.ProgramArguments == 1
+    ) "custom-only darwin gate must produce a valid launcher ProgramArguments";
     assert lib.assertMsg (lib.all lib.id darwinNegativeChecks) "negative Darwin checks must fail";
     true;
 
@@ -757,7 +820,44 @@ let
             environment.XDG_RUNTIME_DIR = "/var/run/custom";
           };
         }))
+        (assertSomeFailed "nixos-empty-gate" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            availabilityGate = {
+              enable = true;
+              inhibitFile = null;
+              checkSystemdInhibit = false;
+            };
+          };
+        }))
+        (assertSomeFailed "nixos-relative-gate-command" (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            availabilityGate = {
+              enable = true;
+              command = "relative/gate.sh";
+            };
+          };
+        }))
       ];
+
+      nixosPathGateEval = assertAllPassed "nixos-path-gate" (evalNixos {
+        services.garimpo-worker = {
+          enable = true;
+          package = fakeWorker;
+          serverUrl = "https://garimpo.tail174781.ts.net";
+          availabilityGate = {
+            enable = true;
+            inhibitFile = null;
+            checkSystemdInhibit = false;
+            command = ./common.nix;
+          };
+        };
+      });
 
       nixosAlwaysOnCfg = nixosAlwaysOnEval.config;
       nixosAlwaysOnSvc = nixosAlwaysOnCfg.systemd.services.garimpo-worker;
@@ -884,6 +984,14 @@ let
           gateHarnessEval.config.systemd.timers ? garimpo-worker
           && gateHarnessEval.config.systemd.timers.garimpo-worker.timerConfig.Persistent == false
         ) "gated always-on worker must define a non-persistent retry timer";
+        assert lib.assertMsg (
+          let
+            common = import ./common.nix { inherit lib; };
+            svc = nixosPathGateEval.config.systemd.services.garimpo-worker;
+            cond = svc.serviceConfig.ExecCondition;
+          in
+          common.isUnderDir builtins.storeDir cond && builtins.getContext cond != { }
+        ) "custom-only path gate ExecCondition must reside in store with context";
         assert lib.assertMsg (lib.all lib.id nixosNegativeChecks) "negative NixOS checks must fail";
         true;
 
