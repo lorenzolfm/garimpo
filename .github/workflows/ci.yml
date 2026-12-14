@@ -20,13 +20,10 @@ jobs:
     runs-on: >-
       ${{
         (vars.SELF_HOSTED_RUNNER != ''
-         && github.actor == 'lorenzolfm'
-         && github.triggering_actor == 'lorenzolfm'
          && (github.event_name == 'push'
              || github.event_name == 'workflow_dispatch'
              || (github.event_name == 'pull_request'
-                 && github.event.pull_request.head.repo.full_name == github.repository
-                 && github.event.pull_request.user.login == 'lorenzolfm')))
+                 && github.event.pull_request.head.repo.full_name == github.repository)))
         && fromJSON(vars.SELF_HOSTED_RUNNER)
         || 'ubuntu-latest'
       }}
@@ -37,13 +34,10 @@ jobs:
       TRUSTED_SELF_HOSTED: >-
         ${{
           vars.SELF_HOSTED_RUNNER != ''
-          && github.actor == 'lorenzolfm'
-          && github.triggering_actor == 'lorenzolfm'
           && (github.event_name == 'push'
               || github.event_name == 'workflow_dispatch'
               || (github.event_name == 'pull_request'
-                  && github.event.pull_request.head.repo.full_name == github.repository
-                  && github.event.pull_request.user.login == 'lorenzolfm'))
+                  && github.event.pull_request.head.repo.full_name == github.repository))
         }}
     steps:
       - name: Validate workflow variables
