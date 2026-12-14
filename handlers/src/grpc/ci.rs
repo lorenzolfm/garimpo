@@ -74,6 +74,60 @@ fn parse_duration(
     Ok(std::time::Duration::new(seconds, nanos))
 }
 
+fn parse_phase_duration(
+    duration: Option<prost_types::Duration>,
+    field: &str,
+) -> Result<Option<features::metrics::PhaseDuration>, tonic::Status> {
+    let Some(duration) = duration else {
+        return Ok(None);
+    };
+    let parsed = parse_duration(duration, field)?;
+    features::metrics::PhaseDuration::try_new(parsed)
+        .map(Some)
+        .map_err(|error| tonic::Status::invalid_argument(format!("{field}: {error}")))
+}
+
+fn parse_worker_stats(
+    raw: crate::grpc::whole::public::JobExecutionStats,
+) -> Result<features::metrics::WorkerJobStats, tonic::Status> {
+    let nix_builds = raw
+        .nix_builds
+        .map(|counts| features::metrics::NixBuildCounts::try_new(counts.built, counts.cached))
+        .transpose()
+        .map_err(|error| tonic::Status::invalid_argument(format!("stats.nix_builds: {error}")))?;
+    let eval_cache_status = raw
+        .eval_cache_status
+        .map(|counts| {
+            features::metrics::EvalCacheStatusCounts::try_new(
+                counts.local,
+                counts.cached,
+                counts.not_built,
+                counts.unknown,
+            )
+        })
+        .transpose()
+        .map_err(|error| {
+            tonic::Status::invalid_argument(format!("stats.eval_cache_status: {error}"))
+        })?;
+    let checkout_duration = parse_phase_duration(raw.checkout_duration, "stats.checkout_duration")?;
+    let eval_duration = parse_phase_duration(raw.eval_duration, "stats.eval_duration")?;
+    let build_duration = parse_phase_duration(raw.build_duration, "stats.build_duration")?;
+    let upload_duration = parse_phase_duration(raw.upload_duration, "stats.upload_duration")?;
+    let log_bytes_lost =
+        raw.log_bytes_lost.map(features::metrics::LogBytesLost::try_new).transpose().map_err(
+            |error| tonic::Status::invalid_argument(format!("stats.log_bytes_lost: {error}")),
+        )?;
+    Ok(features::metrics::WorkerJobStats {
+        nix_builds,
+        eval_cache_status,
+        checkout_duration,
+        eval_duration,
+        build_duration,
+        upload_duration,
+        log_bytes_lost,
+    })
+}
+
 fn parse_limit(
     raw: Option<u32>,
     default: u16,
@@ -1058,12 +1112,14 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 }
             },
         };
+        let stats = request.stats.map(parse_worker_stats).transpose()?;
         match features::ci_runs::complete_job(
             &self.state.database,
             worker.id,
             job_id,
             lease_id,
             &completion,
+            stats.as_ref(),
         )
         .await
         .map_err(|error| crate::grpc::database_status(&error))?

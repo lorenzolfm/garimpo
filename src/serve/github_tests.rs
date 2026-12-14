@@ -934,6 +934,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
                         summary_markdown: Some("`nix flake check -L` passed in 12.3s.".to_owned()),
                     },
                 )),
+                stats: None,
             },
             &bearer,
         ))
@@ -1023,6 +1024,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
                             ),
                         },
                     )),
+                    stats: None,
                 },
                 &bearer,
             ))
@@ -1216,6 +1218,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
                     outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
                         crate::proto::JobSucceededInput { summary_markdown: None },
                     )),
+                    stats: None,
                 },
                 &bearer,
             ))

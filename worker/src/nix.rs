@@ -533,16 +533,49 @@ pub enum AtticSkipReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AtticPushOutcome {
-    Pushed { store_paths: Vec<String>, duration: std::time::Duration },
-    Skipped { reason: AtticSkipReason },
-    Failed { exit_code: Option<i32>, log_summary: crate::logs::LogSummary },
-    TimedOut { log_summary: crate::logs::LogSummary },
+    Pushed {
+        store_paths: Vec<String>,
+        duration: std::time::Duration,
+        log_summary: crate::logs::LogSummary,
+    },
+    Skipped {
+        reason: AtticSkipReason,
+    },
+    Failed {
+        exit_code: Option<i32>,
+        duration: std::time::Duration,
+        log_summary: crate::logs::LogSummary,
+    },
+    TimedOut {
+        duration: std::time::Duration,
+        log_summary: crate::logs::LogSummary,
+    },
 }
 
 impl AtticPushOutcome {
     #[must_use]
     pub const fn is_ok(&self) -> bool {
         matches!(self, Self::Pushed { .. } | Self::Skipped { .. })
+    }
+
+    #[must_use]
+    pub const fn duration(&self) -> Option<std::time::Duration> {
+        match *self {
+            Self::Pushed { duration, .. }
+            | Self::Failed { duration, .. }
+            | Self::TimedOut { duration, .. } => Some(duration),
+            Self::Skipped { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn log_bytes_lost(&self) -> u64 {
+        match self {
+            Self::Pushed { log_summary, .. }
+            | Self::Failed { log_summary, .. }
+            | Self::TimedOut { log_summary, .. } => log_summary.dropped_bytes,
+            Self::Skipped { .. } => 0,
+        }
     }
 }
 
@@ -1209,15 +1242,18 @@ pub async fn push_to_attic(
     )
     .await
     .map_err(|error| NixError::Io(error.to_string()))?;
+    let duration = started.elapsed();
     let outcome = match exit {
         crate::logs::ChildExit::Exited(exit_status) if exit_status.success() => {
             AtticPushOutcome::Pushed {
                 store_paths: store_paths.to_vec(),
-                duration: started.elapsed(),
+                duration,
+                log_summary: recorder.finish(),
             }
         },
         crate::logs::ChildExit::Exited(exit_status) => AtticPushOutcome::Failed {
             exit_code: exit_status.code(),
+            duration,
             log_summary: recorder.finish(),
         },
         crate::logs::ChildExit::TimedOut => {
@@ -1225,7 +1261,7 @@ pub async fn push_to_attic(
                 &masker,
                 &format!("attic push timed out after {}s", attic.timeout.as_secs()),
             );
-            AtticPushOutcome::TimedOut { log_summary: recorder.finish() }
+            AtticPushOutcome::TimedOut { duration, log_summary: recorder.finish() }
         },
     };
 

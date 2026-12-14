@@ -284,6 +284,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                         summary_markdown: Some("eval passed".to_owned()),
                     },
                 )),
+                stats: None,
             },
             &bearer,
         ))
@@ -621,6 +622,7 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
                 outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
                     crate::proto::JobSucceededInput { summary_markdown: None },
                 )),
+                stats: None,
             },
             &paired.bearer_token,
         ))
@@ -768,4 +770,210 @@ default_labels = [\"nix\"]
         .into_inner();
     assert_eq!(paired.worker.unwrap().name, "homelab-2");
     close_pool.close();
+}
+
+#[tokio::test]
+async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stats() {
+    use prost::Message as _;
+
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker_client = WorkerClient::new(channel);
+
+    let issued = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: Vec::new(),
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: issued.token,
+            name: "legacy-and-new-worker".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8_192,
+                disk_free_mib: 10_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: true,
+                podman: false,
+                docker: false,
+                attic: true,
+            }),
+            labels: Vec::new(),
+            max_concurrency: 2,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "stats-check".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "stats-check".to_owned(),
+            github_repo_id: 99_107,
+            installation_id: 42_107,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+            trust_policy: Some(
+                crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                    crate::proto::TrustedAuthorsPolicyInput {
+                        trusted_authors: vec!["lorenzolfm".to_owned()],
+                        allow_forks: false,
+                    },
+                ),
+            ),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let triggered = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "legacy-job".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: Vec::new(),
+                spec_json: "{}".to_owned(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(triggered.jobs.len(), 1);
+
+    let leased = worker_client
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    let job_id = leased.job.unwrap().id;
+    let lease_id = leased.lease_id;
+    worker_client
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id,
+                lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    let invalid_cases = [
+        crate::proto::JobExecutionStats {
+            checkout_duration: Some(prost_types::Duration { seconds: -1, nanos: 0 }),
+            ..Default::default()
+        },
+        crate::proto::JobExecutionStats {
+            build_duration: Some(prost_types::Duration {
+                seconds: i64::try_from(features::metrics::WORKER_PHASE_DURATION_MAX.as_secs())
+                    .unwrap()
+                    + 1,
+                nanos: 0,
+            }),
+            ..Default::default()
+        },
+        crate::proto::JobExecutionStats {
+            nix_builds: Some(crate::proto::NixBuildCounts {
+                built: features::metrics::WORKER_NIX_BUILDS_MAX,
+                cached: 1,
+            }),
+            ..Default::default()
+        },
+        crate::proto::JobExecutionStats {
+            eval_cache_status: Some(crate::proto::EvalCacheStatusCounts {
+                local: features::metrics::WORKER_EVAL_DERIVATIONS_MAX,
+                cached: 1,
+                not_built: 0,
+                unknown: 0,
+            }),
+            ..Default::default()
+        },
+        crate::proto::JobExecutionStats {
+            log_bytes_lost: Some(features::metrics::WORKER_LOG_BYTES_LOST_MAX + 1),
+            ..Default::default()
+        },
+    ];
+    for bad_stats in invalid_cases {
+        let status = worker_client
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id,
+                    lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                        crate::proto::JobSucceededInput { summary_markdown: None },
+                    )),
+                    stats: Some(bad_stats),
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    }
+
+    let wire_without_stats = crate::proto::CompleteJobRequest {
+        job_id,
+        lease_id,
+        outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+            crate::proto::JobSucceededInput { summary_markdown: Some("old worker ok".to_owned()) },
+        )),
+        stats: None,
+    }
+    .encode_to_vec();
+    let decoded_old =
+        crate::proto::CompleteJobRequest::decode(wire_without_stats.as_slice()).unwrap();
+    assert_eq!(decoded_old.stats, None);
+
+    let completed = worker_client
+        .complete_job(bearer_request(decoded_old, &bearer))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(completed.job.unwrap().state, i32::from(crate::proto::JobState::Succeeded));
+    assert_eq!(completed.run.unwrap().state, i32::from(crate::proto::RunState::Succeeded));
 }

@@ -352,9 +352,10 @@ pub async fn complete_job(
     job_id: database::types::JobId,
     lease_id: database::types::LeaseId,
     completion: &database::queries::ci_runs::JobCompletion,
+    worker_stats: Option<&crate::metrics::WorkerJobStats>,
 ) -> Result<database::queries::ci_runs::CompleteJobOutcome, database::Error> {
     let completion = completion.clone();
-    let (outcome, events) = pool
+    let (outcome, completed_metrics) = pool
         .write(async move |connection| {
             let outcome = database::queries::ci_runs::complete_job(
                 connection,
@@ -364,7 +365,7 @@ pub async fn complete_job(
                 &completion,
             )
             .await?;
-            let mut events = Vec::new();
+            let mut completed_metrics = None;
             if let database::queries::ci_runs::CompleteJobOutcome::Completed {
                 ref job,
                 ref run,
@@ -481,17 +482,25 @@ pub async fn complete_job(
                         finished_at: cancelled.finished_at,
                     });
                 }
-                events = crate::metrics::resolve_project_terminal_events(
-                    connection,
-                    run.project_id,
-                    &lookups,
-                )
-                .await?;
+                completed_metrics = Some(
+                    crate::metrics::resolve_completed_job_metrics(
+                        connection,
+                        run.project_id,
+                        worker_id,
+                        &lookups,
+                    )
+                    .await?,
+                );
             }
-            Ok((outcome, events))
+            Ok((outcome, completed_metrics))
         })
         .await?;
-    crate::metrics::record_terminal_events(&events);
+    if let Some((events, worker_target)) = completed_metrics {
+        crate::metrics::record_terminal_events(&events);
+        if let Some(worker_stats) = worker_stats {
+            crate::metrics::record_worker_job_stats(worker_target.as_target(), worker_stats);
+        }
+    }
     Ok(outcome)
 }
 

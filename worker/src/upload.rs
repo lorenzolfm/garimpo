@@ -105,6 +105,7 @@ pub enum End {
 pub struct Uploaded {
     pub end: End,
     pub dropped_bytes: u64,
+    pub duration: Option<std::time::Duration>,
 }
 
 pub type Receiver = tokio::sync::mpsc::Receiver<(Stream, Vec<u8>)>;
@@ -132,6 +133,7 @@ struct Upload {
     end: End,
     dropped_bytes: u64,
     unreported_drop: u64,
+    duration: Option<std::time::Duration>,
 }
 
 impl Upload {
@@ -164,7 +166,12 @@ impl Upload {
             .collect();
         let mut request = tonic::Request::new(tokio_stream::iter(requests));
         request.set_timeout(UPLOAD_TIMEOUT);
-        match self.client.stream_logs(request).await {
+        let started = tokio::time::Instant::now();
+        let response = self.client.stream_logs(request).await;
+        let elapsed = started.elapsed();
+        self.duration =
+            Some(self.duration.unwrap_or(std::time::Duration::ZERO).saturating_add(elapsed));
+        match response {
             Ok(response) => {
                 self.unreported_drop = 0;
                 if response.into_inner().truncated {
@@ -199,6 +206,7 @@ async fn pump(
         end: End::Uploaded,
         dropped_bytes: 0,
         unreported_drop: 0,
+        duration: None,
     };
     let mut pending = Pending::default();
     let mut tick = tokio::time::interval(FLUSH_EVERY);
@@ -218,7 +226,7 @@ async fn pump(
             _ = tick.tick() => upload.flush(&mut pending).await,
         }
     }
-    Uploaded { end: upload.end, dropped_bytes: upload.dropped_bytes }
+    Uploaded { end: upload.end, dropped_bytes: upload.dropped_bytes, duration: upload.duration }
 }
 
 #[cfg(test)]
