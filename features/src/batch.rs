@@ -19,43 +19,25 @@ pub async fn tick_batch_scheduler(
         .write(async move |connection| {
             let summary =
                 database::queries::runs::tick_expired_batch_jobs(connection, grace).await?;
-            let mut events = Vec::with_capacity(summary.preempted_jobs.len());
-            if !summary.preempted_jobs.is_empty() {
-                let run_ids: Vec<database::types::RunId> = summary
-                    .preempted_jobs
-                    .iter()
-                    .map(|job| job.run_id)
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                let worker_ids: Vec<database::types::WorkerId> = summary
-                    .preempted_jobs
-                    .iter()
-                    .filter_map(|job| job.worker_id)
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                let project_slugs =
-                    database::queries::metrics::get_project_slugs_by_run_ids(connection, &run_ids)
-                        .await?;
-                let worker_names =
-                    database::queries::metrics::get_worker_names_by_ids(connection, &worker_ids)
-                        .await?;
-                for job in &summary.preempted_jobs {
-                    let Some(project_slug) = project_slugs.get(&job.run_id) else {
-                        unreachable!("preempted job run_id references an existing run and project");
-                    };
-                    let worker_name = job.worker_id.and_then(|id| worker_names.get(&id).cloned());
-                    events.push(crate::metrics::TerminalJobEvent {
-                        project_slug: project_slug.clone(),
-                        check_name: (*job.name).to_owned(),
-                        worker_name,
-                        state: database::types::JobState::Preempted,
-                        started_at: job.started_at,
-                        finished_at: job.finished_at,
-                    });
-                }
-            }
+            let lookups: Vec<(database::types::RunId, crate::metrics::TerminalJobLookup)> = summary
+                .preempted_jobs
+                .iter()
+                .map(|job| {
+                    (
+                        job.run_id,
+                        crate::metrics::TerminalJobLookup {
+                            check_name: job.name.clone(),
+                            state: database::types::TerminalJobState::Preempted,
+                            worker: Some(database::queries::ci_runs::TerminatedJobWorker {
+                                worker_id: job.worker_id,
+                                started_at: Some(job.started_at),
+                            }),
+                            finished_at: job.finished_at,
+                        },
+                    )
+                })
+                .collect();
+            let events = crate::metrics::resolve_run_terminal_events(connection, &lookups).await?;
             Ok((summary, events))
         })
         .await?;

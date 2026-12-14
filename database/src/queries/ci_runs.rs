@@ -1029,6 +1029,13 @@ pub enum LeaseJobOutcome {
     AtCapacity,
 }
 
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+struct JobDependencyStateRow {
+    state: crate::types::ci::JobState,
+    finished_at: Option<time::OffsetDateTime>,
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "Diesel projection of workers table capability and control columns"
@@ -1124,24 +1131,30 @@ pub async fn lease_next_job(
         ) {
             continue;
         }
+        let mut deps_finished_at = None;
         if !candidate.depends_on.as_slice().is_empty() {
-            let dep_states: Vec<crate::types::ci::JobState> = crate::schema::jobs::table
+            let dep_rows: Vec<JobDependencyStateRow> = crate::schema::jobs::table
                 .filter(crate::schema::jobs::run_id.eq(candidate.run_id))
                 .filter(crate::schema::jobs::name.eq_any(candidate.depends_on.as_slice()))
-                .select(crate::schema::jobs::state)
+                .select(JobDependencyStateRow::as_select())
                 .load_at_most(connection, RUN_JOBS_MAX)
                 .await?;
-            let all_succeeded = dep_states.len() == candidate.depends_on.as_slice().len()
-                && dep_states.iter().all(|state| *state == crate::types::ci::JobState::Succeeded);
+            let all_succeeded = dep_rows.len() == candidate.depends_on.as_slice().len()
+                && dep_rows.iter().all(|row| row.state == crate::types::ci::JobState::Succeeded);
             if !all_succeeded {
                 continue;
             }
+            deps_finished_at = dep_rows.iter().filter_map(|row| row.finished_at).max();
+            assert!(
+                deps_finished_at.is_some(),
+                "succeeded dependency jobs must have finished_at set"
+            );
         }
-        chosen = Some(candidate);
+        chosen = Some((candidate, deps_finished_at));
         break;
     }
 
-    let Some(candidate) = chosen else {
+    let Some((candidate, deps_finished_at)) = chosen else {
         return Ok(LeaseJobOutcome::NoEligibleJob);
     };
 
@@ -1158,8 +1171,13 @@ pub async fn lease_next_job(
         return Ok(LeaseJobOutcome::NoEligibleJob);
     }
 
+    let base_queued_at = if *candidate.attempt == 0 && candidate.github_check_run_id.is_some() {
+        candidate.created_at
+    } else {
+        candidate.updated_at
+    };
     let queued_at =
-        if *candidate.attempt == 0 { candidate.created_at } else { candidate.updated_at };
+        deps_finished_at.map_or(base_queued_at, |finished| base_queued_at.max(finished));
     let next_lease_raw = (*candidate.lease_id).checked_add(1).ok_or_else(|| {
         crate::Error::Query(diesel::result::Error::DeserializationError("lease_id overflow".into()))
     })?;
@@ -1401,7 +1419,6 @@ struct WorkerActiveJobRow {
     attempt: crate::types::NonNegativeSmallint,
     max_attempts: crate::types::ci::MaxAttempts,
     github_check_run_id: Option<crate::types::PositiveBigint>,
-    started_at: Option<time::OffsetDateTime>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -1530,14 +1547,19 @@ pub enum JobCompletion {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminatedJobWorker {
+    pub worker_id: crate::types::WorkerId,
+    pub started_at: Option<time::OffsetDateTime>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminatedJobRef {
     pub job_id: crate::types::JobId,
     pub run_id: crate::types::RunId,
     pub job_name: crate::types::ci::JobName,
-    pub state: crate::types::ci::JobState,
-    pub worker_id: Option<crate::types::WorkerId>,
-    pub started_at: Option<time::OffsetDateTime>,
+    pub state: crate::types::TerminalJobState,
+    pub worker: Option<TerminatedJobWorker>,
     pub finished_at: time::OffsetDateTime,
     pub trigger_event: crate::types::ci::RunTriggerEvent,
     pub github_check_run_id: Option<crate::types::PositiveBigint>,
@@ -1730,9 +1752,8 @@ pub async fn release_unstarted_lease(
             job_id: row.id,
             run_id: row.run_id,
             job_name: row.name,
-            state: crate::types::ci::JobState::WorkerLost,
-            worker_id: Some(worker_id),
-            started_at: None,
+            state: crate::types::TerminalJobState::WorkerLost,
+            worker: Some(TerminatedJobWorker { worker_id, started_at: None }),
             finished_at: now.get(),
             trigger_event,
             github_check_run_id: row.github_check_run_id,
@@ -1908,9 +1929,8 @@ pub async fn expire_stale_leases_detailed(
                     job_id: job.id,
                     run_id: job.run_id,
                     job_name: job.name,
-                    state: crate::types::ci::JobState::WorkerLost,
-                    worker_id: Some(worker_id),
-                    started_at,
+                    state: crate::types::TerminalJobState::WorkerLost,
+                    worker: Some(TerminatedJobWorker { worker_id, started_at }),
                     finished_at,
                     trigger_event: run.trigger.event(),
                     github_check_run_id: job.github_check_run_id,
@@ -1978,7 +1998,7 @@ pub(crate) async fn release_worker_leases(
                 .execute_one(connection)
                 .await?;
             } else {
-                diesel::update(
+                let started_at: Option<time::OffsetDateTime> = diesel::update(
                     crate::schema::jobs::table
                         .filter(crate::schema::jobs::id.eq(job.id))
                         .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
@@ -1994,15 +2014,15 @@ pub(crate) async fn release_worker_leases(
                     crate::schema::jobs::finished_at.eq(Some(now.get())),
                     crate::schema::jobs::updated_at.eq(now),
                 ))
-                .execute_one(connection)
+                .returning(crate::schema::jobs::started_at)
+                .get_one(connection)
                 .await?;
                 terminated.push(TerminatedJobRef {
                     job_id: job.id,
                     run_id,
                     job_name: job.name,
-                    state: crate::types::ci::JobState::WorkerLost,
-                    worker_id: Some(worker_id),
-                    started_at: job.started_at,
+                    state: crate::types::TerminalJobState::WorkerLost,
+                    worker: Some(TerminatedJobWorker { worker_id, started_at }),
                     finished_at: now.get(),
                     trigger_event,
                     github_check_run_id: job.github_check_run_id,
@@ -2228,9 +2248,8 @@ async fn reconcile_run_state_locked(
                     job_id: job.id,
                     run_id,
                     job_name: job.name.clone(),
-                    state: crate::types::ci::JobState::Cancelled,
-                    worker_id: None,
-                    started_at: None,
+                    state: crate::types::TerminalJobState::Cancelled,
+                    worker: None,
                     finished_at: now.get(),
                     trigger_event,
                     github_check_run_id: job.github_check_run_id,

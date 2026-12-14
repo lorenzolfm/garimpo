@@ -20,6 +20,35 @@ pub const QUEUE_WAIT_BUCKETS: [f64; 13] =
 pub const JOB_RUN_DURATION_BUCKETS: [f64; 13] =
     [1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0, 1800.0, 3600.0, 7200.0, 14400.0];
 
+pub const SHOWN_JOBS_MAX: usize = 2048;
+
+const fn buckets_are_strictly_increasing_positive(buckets: &[f64]) -> bool {
+    if buckets.is_empty() {
+        return false;
+    }
+    let mut index = 0;
+    while index < buckets.len() {
+        let value = buckets[index];
+        if !value.is_finite() || value <= 0.0 {
+            return false;
+        }
+        if index > 0 && value <= buckets[index - 1] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const _: () = assert!(buckets_are_strictly_increasing_positive(&QUEUE_WAIT_BUCKETS));
+const _: () = assert!(buckets_are_strictly_increasing_positive(&JOB_RUN_DURATION_BUCKETS));
+#[expect(
+    clippy::as_conversions,
+    reason = "widening u16 in const assert against usize where From is not const"
+)]
+const _: () =
+    assert!(SHOWN_JOBS_MAX >= database::queries::metrics::COUNTED_JOB_GROUPS_MAX.get() as usize);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebhookResult {
     Accepted,
@@ -44,6 +73,36 @@ impl WebhookResult {
             Self::Error => "error",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobQueueWait<'a> {
+    pub project_slug: &'a database::types::ci::CiSlug,
+    pub check_name: &'a database::types::ci::JobName,
+    pub worker_name: &'a database::types::ci::WorkerName,
+    pub queued_at: time::OffsetDateTime,
+    pub leased_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckRunTarget<'a> {
+    pub project_slug: &'a database::types::ci::CiSlug,
+    pub check_name: &'a database::types::ci::JobName,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerExecution<'a> {
+    pub worker_name: &'a database::types::WorkerName,
+    pub started_at: Option<time::OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalJob<'a> {
+    pub project_slug: &'a database::types::ProjectSlug,
+    pub check_name: &'a database::types::JobName,
+    pub state: database::types::TerminalJobState,
+    pub execution: Option<WorkerExecution<'a>>,
+    pub finished_at: time::OffsetDateTime,
 }
 
 struct Instruments {
@@ -100,160 +159,249 @@ fn instruments() -> &'static Instruments {
 }
 
 #[must_use]
-pub const fn from_ci_job_state(state: database::types::ci::JobState) -> database::types::JobState {
-    match state {
-        database::types::ci::JobState::Queued => database::types::JobState::Queued,
-        database::types::ci::JobState::Leased => database::types::JobState::Leased,
-        database::types::ci::JobState::Running => database::types::JobState::Running,
-        database::types::ci::JobState::Succeeded => database::types::JobState::Succeeded,
-        database::types::ci::JobState::Failed => database::types::JobState::Failed,
-        database::types::ci::JobState::Cancelled => database::types::JobState::Cancelled,
-        database::types::ci::JobState::TimedOut => database::types::JobState::TimedOut,
-        database::types::ci::JobState::WorkerLost => database::types::JobState::WorkerLost,
+fn duration_seconds(start: time::OffsetDateTime, end: time::OffsetDateTime) -> f64 {
+    let raw = (end - start).as_seconds_f64();
+    assert!(raw.is_finite(), "timestamp delta must be finite");
+    if raw < 0.0 {
+        tracing::warn!(
+            %start,
+            %end,
+            delta_seconds = raw,
+            "clamped negative metric duration to zero"
+        );
+        return 0.0;
     }
+    raw
 }
 
 #[must_use]
-fn duration_seconds(start: time::OffsetDateTime, end: time::OffsetDateTime) -> f64 {
-    (end - start).as_seconds_f64().max(0.0)
+pub(crate) fn job_name_from_ci(name: &database::types::ci::JobName) -> database::types::JobName {
+    database::types::JobName::try_from(name.as_str().to_owned())
+        .unwrap_or_else(|error| unreachable!("ci::JobName satisfies job_name domain: {error}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnedWorkerExecution {
+    pub(crate) worker_name: database::types::WorkerName,
+    pub(crate) started_at: Option<time::OffsetDateTime>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TerminalJobEvent {
-    pub(crate) project_slug: String,
-    pub(crate) check_name: String,
-    pub(crate) worker_name: Option<String>,
-    pub(crate) state: database::types::JobState,
-    pub(crate) started_at: Option<time::OffsetDateTime>,
+    pub(crate) project_slug: database::types::ProjectSlug,
+    pub(crate) check_name: database::types::JobName,
+    pub(crate) state: database::types::TerminalJobState,
+    pub(crate) execution: Option<OwnedWorkerExecution>,
+    pub(crate) finished_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TerminalJobLookup {
+    pub(crate) check_name: database::types::JobName,
+    pub(crate) state: database::types::TerminalJobState,
+    pub(crate) worker: Option<database::queries::ci_runs::TerminatedJobWorker>,
     pub(crate) finished_at: time::OffsetDateTime,
 }
 
 pub(crate) fn record_terminal_events(events: &[TerminalJobEvent]) {
     for event in events {
-        record_job_terminal(
-            &event.project_slug,
-            &event.check_name,
-            event.worker_name.as_deref(),
-            event.state,
-            event.started_at,
-            event.finished_at,
-        );
+        let execution = event.execution.as_ref().map(|exec| WorkerExecution {
+            worker_name: &exec.worker_name,
+            started_at: exec.started_at,
+        });
+        record_job_terminal(TerminalJob {
+            project_slug: &event.project_slug,
+            check_name: &event.check_name,
+            state: event.state,
+            execution,
+            finished_at: event.finished_at,
+        });
     }
+}
+
+fn collect_worker_ids(
+    items: impl Iterator<Item = Option<database::types::WorkerId>>,
+) -> Vec<database::types::WorkerId> {
+    items.flatten().collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+}
+
+fn resolve_execution(
+    worker: Option<database::queries::ci_runs::TerminatedJobWorker>,
+    worker_names: &database::queries::metrics::WorkerNameById,
+) -> Option<OwnedWorkerExecution> {
+    worker.map(|assigned| {
+        let Some(worker_name) = worker_names.get(&assigned.worker_id) else {
+            unreachable!("job worker_id {} references an existing worker row", *assigned.worker_id);
+        };
+        OwnedWorkerExecution { worker_name: worker_name.clone(), started_at: assigned.started_at }
+    })
+}
+
+pub(crate) async fn resolve_project_terminal_events(
+    connection: &mut database::WriteConnection<'_>,
+    project_id: database::types::ProjectId,
+    jobs: &[TerminalJobLookup],
+) -> Result<Vec<TerminalJobEvent>, database::Error> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let project_slug = database::queries::metrics::get_project_slug(connection, project_id).await?;
+    let worker_ids = collect_worker_ids(jobs.iter().map(|job| job.worker.map(|w| w.worker_id)));
+    let worker_names =
+        database::queries::metrics::get_worker_names_by_ids(connection, &worker_ids).await?;
+    assert_eq!(worker_names.len(), worker_ids.len(), "every job worker_id must exist in workers");
+    let mut events = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        events.push(TerminalJobEvent {
+            project_slug: project_slug.clone(),
+            check_name: job.check_name.clone(),
+            state: job.state,
+            execution: resolve_execution(job.worker, &worker_names),
+            finished_at: job.finished_at,
+        });
+    }
+    assert_eq!(events.len(), jobs.len());
+    Ok(events)
+}
+
+pub(crate) async fn resolve_run_terminal_events(
+    connection: &mut database::WriteConnection<'_>,
+    jobs: &[(database::types::RunId, TerminalJobLookup)],
+) -> Result<Vec<TerminalJobEvent>, database::Error> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let run_ids: Vec<database::types::RunId> = jobs
+        .iter()
+        .map(|(run_id, _)| *run_id)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let worker_ids =
+        collect_worker_ids(jobs.iter().map(|(_, job)| job.worker.map(|w| w.worker_id)));
+    let project_slugs: database::queries::metrics::ProjectSlugByRun =
+        database::queries::metrics::get_project_slugs_by_run_ids(connection, &run_ids).await?;
+    assert_eq!(project_slugs.len(), run_ids.len(), "every job run_id must resolve to a project");
+    let worker_names =
+        database::queries::metrics::get_worker_names_by_ids(connection, &worker_ids).await?;
+    assert_eq!(worker_names.len(), worker_ids.len(), "every job worker_id must exist in workers");
+    let mut events = Vec::with_capacity(jobs.len());
+    for (run_id, job) in jobs {
+        let Some(project_slug) = project_slugs.get(run_id) else {
+            unreachable!(
+                "terminated job run_id {} references an existing run and project",
+                **run_id
+            );
+        };
+        events.push(TerminalJobEvent {
+            project_slug: project_slug.clone(),
+            check_name: job.check_name.clone(),
+            state: job.state,
+            execution: resolve_execution(job.worker, &worker_names),
+            finished_at: job.finished_at,
+        });
+    }
+    assert_eq!(events.len(), jobs.len());
+    Ok(events)
 }
 
 pub(crate) async fn resolve_terminated_events(
     connection: &mut database::WriteConnection<'_>,
     terminated: &[database::queries::ci_runs::TerminatedJobRef],
 ) -> Result<Vec<TerminalJobEvent>, database::Error> {
-    if terminated.is_empty() {
-        return Ok(Vec::new());
-    }
-    let run_ids: Vec<database::types::RunId> = terminated
+    let lookups: Vec<(database::types::RunId, TerminalJobLookup)> = terminated
         .iter()
-        .map(|job| job.run_id)
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
+        .map(|job| {
+            (
+                job.run_id,
+                TerminalJobLookup {
+                    check_name: job_name_from_ci(&job.job_name),
+                    state: job.state,
+                    worker: job.worker,
+                    finished_at: job.finished_at,
+                },
+            )
+        })
         .collect();
-    let worker_ids: Vec<database::types::WorkerId> = terminated
-        .iter()
-        .filter_map(|job| job.worker_id)
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let project_slugs =
-        database::queries::metrics::get_project_slugs_by_run_ids(connection, &run_ids).await?;
-    let worker_names =
-        database::queries::metrics::get_worker_names_by_ids(connection, &worker_ids).await?;
-    let mut events = Vec::with_capacity(terminated.len());
-    for job in terminated {
-        let Some(project_slug) = project_slugs.get(&job.run_id) else {
-            unreachable!("terminated job run_id references an existing run and project");
-        };
-        let worker_name = job.worker_id.and_then(|id| worker_names.get(&id).cloned());
-        events.push(TerminalJobEvent {
-            project_slug: project_slug.clone(),
-            check_name: job.job_name.as_str().to_owned(),
-            worker_name,
-            state: from_ci_job_state(job.state),
-            started_at: job.started_at,
-            finished_at: job.finished_at,
-        });
-    }
-    Ok(events)
+    resolve_run_terminal_events(connection, &lookups).await
 }
 
-pub fn record_job_queue_wait(
-    project_slug: &str,
-    check_name: &str,
-    worker_name: &str,
-    queued_at: time::OffsetDateTime,
-    leased_at: time::OffsetDateTime,
-) {
-    let seconds = duration_seconds(queued_at, leased_at);
+pub fn record_job_queue_wait(wait: JobQueueWait<'_>) {
+    let seconds = duration_seconds(wait.queued_at, wait.leased_at);
     let attributes = [
-        opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, project_slug.to_owned()),
-        opentelemetry::KeyValue::new(ATTR_CHECK_NAME, check_name.to_owned()),
-        opentelemetry::KeyValue::new(ATTR_WORKER_NAME, worker_name.to_owned()),
+        opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, wait.project_slug.as_str().to_owned()),
+        opentelemetry::KeyValue::new(ATTR_CHECK_NAME, wait.check_name.as_str().to_owned()),
+        opentelemetry::KeyValue::new(ATTR_WORKER_NAME, wait.worker_name.as_str().to_owned()),
     ];
     instruments().job_queue_wait.record(seconds, &attributes);
 }
 
-pub fn record_job_terminal(
-    project_slug: &str,
-    check_name: &str,
-    worker_name: Option<&str>,
-    state: database::types::JobState,
-    started_at: Option<time::OffsetDateTime>,
-    finished_at: time::OffsetDateTime,
-) {
-    assert!(state.is_terminal(), "job state {state:?} is not terminal");
+pub fn record_job_terminal(job: TerminalJob<'_>) {
     let mut attributes = Vec::with_capacity(4);
-    attributes.push(opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, project_slug.to_owned()));
-    attributes.push(opentelemetry::KeyValue::new(ATTR_CHECK_NAME, check_name.to_owned()));
-    attributes.push(opentelemetry::KeyValue::new(ATTR_JOB_STATE, state.as_str()));
-    if let Some(worker_name) = worker_name {
-        attributes.push(opentelemetry::KeyValue::new(ATTR_WORKER_NAME, worker_name.to_owned()));
-    }
+    attributes
+        .push(opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, (**job.project_slug).to_owned()));
+    attributes.push(opentelemetry::KeyValue::new(ATTR_CHECK_NAME, (**job.check_name).to_owned()));
+    attributes.push(opentelemetry::KeyValue::new(ATTR_JOB_STATE, job.state.as_str()));
+    let started_at = if let Some(execution) = job.execution {
+        attributes.push(opentelemetry::KeyValue::new(
+            ATTR_WORKER_NAME,
+            (**execution.worker_name).to_owned(),
+        ));
+        execution.started_at
+    } else {
+        None
+    };
     let metrics = instruments();
     metrics.jobs_completed.add(1, &attributes);
     if let Some(started_at) = started_at {
-        let seconds = duration_seconds(started_at, finished_at);
+        let seconds = duration_seconds(started_at, job.finished_at);
         metrics.job_run_duration.record(seconds, &attributes);
     }
 }
 
-pub fn record_webhook_delivery(result: WebhookResult, project_slug: Option<&str>) {
+pub fn record_webhook_delivery(
+    result: WebhookResult,
+    project_slug: Option<&database::types::ci::CiSlug>,
+) {
     let mut attributes = Vec::with_capacity(2);
     attributes.push(opentelemetry::KeyValue::new(ATTR_WEBHOOK_RESULT, result.as_str()));
     if let Some(project_slug) = project_slug {
-        attributes.push(opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, project_slug.to_owned()));
+        attributes.push(opentelemetry::KeyValue::new(
+            ATTR_PROJECT_SLUG,
+            project_slug.as_str().to_owned(),
+        ));
     }
     instruments().github_webhooks.add(1, &attributes);
 }
 
 pub fn record_check_run_failure(
-    project_slug: Option<&str>,
-    check_name: Option<&str>,
+    target: Option<CheckRunTarget<'_>>,
     stage: crate::github::CheckRunStage,
 ) {
     let mut attributes = Vec::with_capacity(3);
     attributes.push(opentelemetry::KeyValue::new(ATTR_CHECK_RUN_STAGE, stage.as_str()));
-    if let Some(project_slug) = project_slug {
-        attributes.push(opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, project_slug.to_owned()));
-    }
-    if let Some(check_name) = check_name {
-        attributes.push(opentelemetry::KeyValue::new(ATTR_CHECK_NAME, check_name.to_owned()));
+    if let Some(target) = target {
+        attributes.push(opentelemetry::KeyValue::new(
+            ATTR_PROJECT_SLUG,
+            target.project_slug.as_str().to_owned(),
+        ));
+        attributes.push(opentelemetry::KeyValue::new(
+            ATTR_CHECK_NAME,
+            target.check_name.as_str().to_owned(),
+        ));
     }
     instruments().github_check_run_failures.add(1, &attributes);
 }
 
-pub type JobGaugePoint = (String, String, database::types::JobState);
+pub type JobGaugePoint =
+    (database::types::ProjectSlug, database::types::JobName, database::types::JobState);
 
 #[must_use]
 pub fn job_gauge_points(
     counts: database::queries::metrics::JobCounts,
     shown: &std::collections::BTreeSet<JobGaugePoint>,
 ) -> std::collections::BTreeMap<JobGaugePoint, u64> {
+    assert!(shown.len() <= SHOWN_JOBS_MAX);
     let database::queries::metrics::JobCounts { groups, more } = counts;
     let mut points: std::collections::BTreeMap<JobGaugePoint, u64> = if more {
         std::collections::BTreeMap::new()
@@ -272,20 +420,34 @@ pub fn job_gauge_held(
     points: &std::collections::BTreeMap<JobGaugePoint, u64>,
     shown: &std::collections::BTreeSet<JobGaugePoint>,
 ) -> std::collections::BTreeSet<JobGaugePoint> {
-    let unrecorded = shown.iter().filter(|point| !points.contains_key(*point)).cloned();
-    let nonzero = points.iter().filter(|(_, count)| **count > 0).map(|(point, _)| point.clone());
-    nonzero.chain(unrecorded).collect()
+    assert!(shown.len() <= SHOWN_JOBS_MAX);
+    let mut held: std::collections::BTreeSet<JobGaugePoint> = points
+        .iter()
+        .filter(|(_, count)| **count > 0)
+        .map(|(point, _)| point.clone())
+        .take(SHOWN_JOBS_MAX)
+        .collect();
+    let remaining = SHOWN_JOBS_MAX.saturating_sub(held.len());
+    if remaining > 0 {
+        held.extend(
+            shown.iter().filter(|point| !points.contains_key(*point)).take(remaining).cloned(),
+        );
+    }
+    assert!(held.len() <= SHOWN_JOBS_MAX);
+    held
 }
 
 #[must_use]
 pub fn worker_gauge_points(
     counts: &[database::queries::metrics::WorkerStatusCount],
 ) -> std::collections::BTreeMap<database::types::WorkerStatus, u64> {
+    assert!(counts.len() <= database::types::WorkerStatus::ALL.len());
     let mut points: std::collections::BTreeMap<database::types::WorkerStatus, u64> =
         database::types::WorkerStatus::ALL.iter().copied().map(|status| (status, 0)).collect();
     for &database::queries::metrics::WorkerStatusCount { status, workers } in counts {
         points.insert(status, workers);
     }
+    assert_eq!(points.len(), database::types::WorkerStatus::ALL.len());
     points
 }
 
@@ -334,8 +496,8 @@ impl DomainGauges {
         let job_points = job_gauge_points(jobs, &self.shown_jobs);
         for ((project_slug, check_name, state), count) in &job_points {
             let attributes = [
-                opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, project_slug.clone()),
-                opentelemetry::KeyValue::new(ATTR_CHECK_NAME, check_name.clone()),
+                opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, (**project_slug).to_owned()),
+                opentelemetry::KeyValue::new(ATTR_CHECK_NAME, (**check_name).to_owned()),
                 opentelemetry::KeyValue::new(ATTR_JOB_STATE, state.as_str()),
             ];
             self.jobs.record(*count, &attributes);
@@ -367,18 +529,26 @@ pub async fn sample_domain_gauges(
 
 #[cfg(test)]
 mod tests {
+    fn slug(value: &str) -> database::types::ProjectSlug {
+        value.parse().unwrap()
+    }
+
+    fn job_name(value: &str) -> database::types::JobName {
+        value.parse().unwrap()
+    }
+
     #[test]
     fn job_gauge_zeros_points_that_dropped_to_zero_and_keeps_overflow_points() {
         let group =
-            |slug: &str, name: &str, state, jobs| database::queries::metrics::JobStateCount {
-                project_slug: slug.to_owned(),
-                job_name: name.to_owned(),
+            |project: &str, name: &str, state, jobs| database::queries::metrics::JobStateCount {
+                project_slug: slug(project),
+                job_name: job_name(name),
                 state,
                 jobs,
             };
         let before = std::collections::BTreeSet::from([
-            ("garimpo".to_owned(), "clippy".to_owned(), database::types::JobState::Queued),
-            ("garimpo".to_owned(), "clippy".to_owned(), database::types::JobState::Running),
+            (slug("garimpo"), job_name("clippy"), database::types::JobState::Queued),
+            (slug("garimpo"), job_name("clippy"), database::types::JobState::Running),
         ]);
         let counts = database::queries::metrics::JobCounts {
             groups: vec![group("garimpo", "clippy", database::types::JobState::Succeeded, 1)],
@@ -388,27 +558,17 @@ mod tests {
         assert_eq!(
             points,
             std::collections::BTreeMap::from([
-                (("garimpo".to_owned(), "clippy".to_owned(), database::types::JobState::Queued), 0),
-                (
-                    ("garimpo".to_owned(), "clippy".to_owned(), database::types::JobState::Running),
-                    0,
-                ),
-                (
-                    (
-                        "garimpo".to_owned(),
-                        "clippy".to_owned(),
-                        database::types::JobState::Succeeded,
-                    ),
-                    1,
-                ),
+                ((slug("garimpo"), job_name("clippy"), database::types::JobState::Queued), 0),
+                ((slug("garimpo"), job_name("clippy"), database::types::JobState::Running), 0),
+                ((slug("garimpo"), job_name("clippy"), database::types::JobState::Succeeded), 1),
             ])
         );
         let held = crate::metrics::job_gauge_held(&points, &before);
         assert_eq!(
             held,
             std::collections::BTreeSet::from([(
-                "garimpo".to_owned(),
-                "clippy".to_owned(),
+                slug("garimpo"),
+                job_name("clippy"),
                 database::types::JobState::Succeeded,
             )])
         );
@@ -421,11 +581,28 @@ mod tests {
         assert_eq!(
             overflow_points,
             std::collections::BTreeMap::from([(
-                ("garimpo".to_owned(), "clippy".to_owned(), database::types::JobState::Queued),
+                (slug("garimpo"), job_name("clippy"), database::types::JobState::Queued),
                 2,
             )])
         );
         assert_eq!(crate::metrics::job_gauge_held(&overflow_points, &before), before);
+    }
+
+    #[test]
+    fn job_gauge_held_caps_retained_series_under_repeated_overflow() {
+        let mut shown = std::collections::BTreeSet::new();
+        for index in 0..crate::metrics::SHOWN_JOBS_MAX {
+            shown.insert((
+                slug("garimpo"),
+                job_name(&format!("old-{index}")),
+                database::types::JobState::Succeeded,
+            ));
+        }
+        let fresh = (slug("garimpo"), job_name("fresh-job"), database::types::JobState::Running);
+        let points = std::collections::BTreeMap::from([(fresh.clone(), 3)]);
+        let held = crate::metrics::job_gauge_held(&points, &shown);
+        assert_eq!(held.len(), crate::metrics::SHOWN_JOBS_MAX);
+        assert!(held.contains(&fresh));
     }
 
     #[test]

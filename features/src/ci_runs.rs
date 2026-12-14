@@ -73,31 +73,9 @@ pub async fn cancel_run(
                             .await?;
                         }
                     }
-                    let mut events = Vec::with_capacity(newly_cancelled.len());
-                    if !newly_cancelled.is_empty() {
-                        let project_slug = database::queries::metrics::get_project_slug(
-                            connection,
-                            run.run.project_id,
-                        )
-                        .await?;
-                        let worker_ids: Vec<database::types::WorkerId> = newly_cancelled
-                            .iter()
-                            .filter_map(|job| match job.lifecycle {
-                                database::queries::ci_runs::JobLifecycle::Cancelled {
-                                    leased_by,
-                                    ..
-                                } => leased_by.map(|(worker_id, _)| worker_id),
-                                _ => None,
-                            })
-                            .collect::<std::collections::BTreeSet<_>>()
-                            .into_iter()
-                            .collect();
-                        let worker_names = database::queries::metrics::get_worker_names_by_ids(
-                            connection,
-                            &worker_ids,
-                        )
-                        .await?;
-                        for job in &newly_cancelled {
+                    let lookups: Vec<crate::metrics::TerminalJobLookup> = newly_cancelled
+                        .iter()
+                        .map(|job| {
                             let database::queries::ci_runs::JobLifecycle::Cancelled {
                                 leased_by,
                                 started_at,
@@ -107,18 +85,29 @@ pub async fn cancel_run(
                             else {
                                 unreachable!("newly cancelled job holds Cancelled lifecycle");
                             };
-                            let worker_name =
-                                leased_by.and_then(|(id, _)| worker_names.get(&id).cloned());
-                            events.push(crate::metrics::TerminalJobEvent {
-                                project_slug: project_slug.clone(),
-                                check_name: job.name.as_str().to_owned(),
-                                worker_name,
-                                state: database::types::JobState::Cancelled,
-                                started_at,
-                                finished_at,
+                            let worker = leased_by.map(|(worker_id, _)| {
+                                database::queries::ci_runs::TerminatedJobWorker {
+                                    worker_id,
+                                    started_at,
+                                }
                             });
-                        }
-                    }
+                            if started_at.is_some() {
+                                assert!(worker.is_some(), "started job must have a worker_id");
+                            }
+                            crate::metrics::TerminalJobLookup {
+                                check_name: crate::metrics::job_name_from_ci(&job.name),
+                                state: database::types::TerminalJobState::Cancelled,
+                                worker,
+                                finished_at,
+                            }
+                        })
+                        .collect();
+                    let events = crate::metrics::resolve_project_terminal_events(
+                        connection,
+                        run.run.project_id,
+                        &lookups,
+                    )
+                    .await?;
                     Ok((database::queries::ci_runs::CancelRunOutcome::Cancelled(run), events))
                 },
                 database::queries::ci_runs::CancelRunDetailedOutcome::AlreadyTerminal => {
@@ -238,13 +227,13 @@ pub async fn lease_job(
     match written {
         Ok(outcome) => {
             if let LeaseAssignmentOutcome::Assigned { ref leased, ref project, .. } = outcome {
-                crate::metrics::record_job_queue_wait(
-                    project.slug.as_str(),
-                    leased.job.name.as_str(),
-                    leased.worker_name.as_str(),
-                    leased.queued_at,
-                    leased.job.updated_at,
-                );
+                crate::metrics::record_job_queue_wait(crate::metrics::JobQueueWait {
+                    project_slug: &project.slug,
+                    check_name: &leased.job.name,
+                    worker_name: &leased.worker_name,
+                    queued_at: leased.queued_at,
+                    leased_at: leased.job.updated_at,
+                });
             }
             Ok(outcome)
         },
@@ -401,19 +390,18 @@ pub async fn complete_job(
                         .await?;
                     }
                 }
-                let project_slug =
-                    database::queries::metrics::get_project_slug(connection, run.project_id)
-                        .await?;
-                let (state, assigned_worker, started_at, finished_at) = match job.lifecycle {
+                let (state, worker, finished_at) = match job.lifecycle {
                     database::queries::ci_runs::JobLifecycle::Succeeded {
                         worker_id,
                         started_at,
                         finished_at,
                         ..
                     } => (
-                        database::types::JobState::Succeeded,
-                        Some(worker_id),
-                        Some(started_at),
+                        database::types::TerminalJobState::Succeeded,
+                        Some(database::queries::ci_runs::TerminatedJobWorker {
+                            worker_id,
+                            started_at: Some(started_at),
+                        }),
                         finished_at,
                     ),
                     database::queries::ci_runs::JobLifecycle::Failed {
@@ -422,9 +410,11 @@ pub async fn complete_job(
                         finished_at,
                         ..
                     } => (
-                        database::types::JobState::Failed,
-                        Some(worker_id),
-                        started_at,
+                        database::types::TerminalJobState::Failed,
+                        Some(database::queries::ci_runs::TerminatedJobWorker {
+                            worker_id,
+                            started_at,
+                        }),
                         finished_at,
                     ),
                     database::queries::ci_runs::JobLifecycle::Cancelled {
@@ -432,21 +422,29 @@ pub async fn complete_job(
                         started_at,
                         finished_at,
                         ..
-                    } => (
-                        database::types::JobState::Cancelled,
-                        leased_by.map(|(worker_id, _)| worker_id),
-                        started_at,
-                        finished_at,
-                    ),
+                    } => {
+                        let worker = leased_by.map(|(worker_id, _)| {
+                            database::queries::ci_runs::TerminatedJobWorker {
+                                worker_id,
+                                started_at,
+                            }
+                        });
+                        if started_at.is_some() {
+                            assert!(worker.is_some(), "started job must have a worker_id");
+                        }
+                        (database::types::TerminalJobState::Cancelled, worker, finished_at)
+                    },
                     database::queries::ci_runs::JobLifecycle::TimedOut {
                         worker_id,
                         started_at,
                         finished_at,
                         ..
                     } => (
-                        database::types::JobState::TimedOut,
-                        Some(worker_id),
-                        started_at,
+                        database::types::TerminalJobState::TimedOut,
+                        Some(database::queries::ci_runs::TerminatedJobWorker {
+                            worker_id,
+                            started_at,
+                        }),
                         finished_at,
                     ),
                     database::queries::ci_runs::JobLifecycle::WorkerLost {
@@ -455,9 +453,11 @@ pub async fn complete_job(
                         finished_at,
                         ..
                     } => (
-                        database::types::JobState::WorkerLost,
-                        Some(worker_id),
-                        started_at,
+                        database::types::TerminalJobState::WorkerLost,
+                        Some(database::queries::ci_runs::TerminatedJobWorker {
+                            worker_id,
+                            started_at,
+                        }),
                         finished_at,
                     ),
                     database::queries::ci_runs::JobLifecycle::Queued { .. }
@@ -466,32 +466,27 @@ pub async fn complete_job(
                         unreachable!("complete_job returns a terminal lifecycle")
                     },
                 };
-                let worker_name = match assigned_worker {
-                    Some(id) => {
-                        database::queries::metrics::get_worker_names_by_ids(connection, &[id])
-                            .await?
-                            .remove(&id)
-                    },
-                    None => None,
-                };
-                events.push(crate::metrics::TerminalJobEvent {
-                    project_slug: project_slug.clone(),
-                    check_name: job.name.as_str().to_owned(),
-                    worker_name,
+                let mut lookups = Vec::with_capacity(1 + cascaded.len());
+                lookups.push(crate::metrics::TerminalJobLookup {
+                    check_name: crate::metrics::job_name_from_ci(&job.name),
                     state,
-                    started_at,
+                    worker,
                     finished_at,
                 });
                 for cancelled in cascaded {
-                    events.push(crate::metrics::TerminalJobEvent {
-                        project_slug: project_slug.clone(),
-                        check_name: cancelled.job_name.as_str().to_owned(),
-                        worker_name: None,
-                        state: crate::metrics::from_ci_job_state(cancelled.state),
-                        started_at: cancelled.started_at,
+                    lookups.push(crate::metrics::TerminalJobLookup {
+                        check_name: crate::metrics::job_name_from_ci(&cancelled.job_name),
+                        state: cancelled.state,
+                        worker: cancelled.worker,
                         finished_at: cancelled.finished_at,
                     });
                 }
+                events = crate::metrics::resolve_project_terminal_events(
+                    connection,
+                    run.project_id,
+                    &lookups,
+                )
+                .await?;
             }
             Ok((outcome, events))
         })

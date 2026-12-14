@@ -897,3 +897,148 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
         ])
     );
 }
+
+#[tokio::test]
+async fn dag_child_queue_wait_excludes_upstream_runtime() {
+    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+    let meters =
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+    opentelemetry::global::set_meter_provider(meters.clone());
+
+    let test_database = database::testing::test_database().await;
+    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+    let pool =
+        database::testing::pool(test_database.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+            .unwrap();
+    let cipher = std::sync::Arc::new(seal::testing::cipher());
+
+    let database::queries::ci_projects::UpsertProjectOutcome::Upserted(project) =
+        features::ci_projects::upsert_project(
+            &pool,
+            &database::queries::ci_projects::UpsertProjectInput {
+                slug: database::types::ci::CiSlug::parse("dag-proj").unwrap(),
+                github_owner: database::types::ci::GithubLogin::parse("lorenzolfm").unwrap(),
+                github_repo: database::types::ci::GithubRepoName::parse("dag-proj").unwrap(),
+                github_repo_id: database::types::PositiveBigint::try_from(REPO_ID + 2).unwrap(),
+                installation_id: database::types::PositiveBigint::try_from(INSTALLATION_ID)
+                    .unwrap(),
+                visibility: database::types::ci::ProjectVisibility::Public,
+                trust_policy: database::types::ci::TrustPolicy::TrustedAuthorsOnly {
+                    authors: database::types::ci::TrustedAuthors::parse(vec![
+                        "lorenzolfm".to_owned(),
+                    ])
+                    .unwrap(),
+                    allow_forks: false,
+                },
+                default_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+                config_override_toml: None,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("project upsert must succeed");
+    };
+
+    let issued = features::ci_workers::create_pairing_token(
+        &pool,
+        &database::types::ci::Labels::empty(),
+        None,
+        database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_secs(
+            600,
+        ))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let features::ci_workers::PairOutcome::Paired { worker, .. } =
+        features::ci_workers::pair_worker(
+            &pool,
+            issued.token.as_str(),
+            database::types::ci::WorkerName::parse("dag-worker").unwrap(),
+            database::types::ci::WorkerTarget::X86_64Linux,
+            database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(4).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(8_192).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(20_000).unwrap(),
+            },
+            database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Available { eval_jobs: false },
+                false,
+                false,
+                false,
+            ),
+            database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+            database::types::ci::MaxConcurrency::try_new(2).unwrap(),
+            true,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("worker pairing must succeed");
+    };
+
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .batch_execute(&format!(
+            "INSERT INTO runs (
+               public_id, project_id, trigger_event, ref_name, head_sha, actor, state, version,
+               created_at, started_at, updated_at
+             ) VALUES (
+               '01950000-0000-7000-8000-000000000301', {}, 'manual', 'refs/heads/main',
+               '{HEAD_SHA}', 'lorenzolfm', 'running', 1,
+               now() - interval '10 minutes', now() - interval '10 minutes', now()
+             );
+             INSERT INTO jobs (
+               public_id, run_id, name, kind, depends_on, required_arch, required_labels,
+               spec_json, state, attempt, max_attempts, worker_id, lease_id, exit_code,
+               summary_json, created_at, started_at, finished_at, updated_at
+             ) VALUES (
+               '01950000-0000-7000-8000-000000000302',
+               (SELECT id FROM runs WHERE public_id = '01950000-0000-7000-8000-000000000301'),
+               'build', 'step', '{{}}', 'x86_64', '{{nix}}', '{{}}',
+               'succeeded', 1, 1, {}, 1, 0, '{{}}',
+               now() - interval '10 minutes', now() - interval '10 minutes',
+               now() - interval '2 seconds', now() - interval '2 seconds'
+             );
+             INSERT INTO jobs (
+               public_id, run_id, name, kind, depends_on, required_arch, required_labels,
+               spec_json, state, attempt, max_attempts, lease_id, summary_json,
+               created_at, updated_at
+             ) VALUES (
+               '01950000-0000-7000-8000-000000000303',
+               (SELECT id FROM runs WHERE public_id = '01950000-0000-7000-8000-000000000301'),
+               'deploy', 'step', '{{build}}', 'x86_64', '{{nix}}', '{{}}',
+               'queued', 0, 1, 0, '{{}}',
+               now() - interval '10 minutes', now() - interval '10 minutes'
+             );",
+            *project.id, *worker.id
+        ))
+        .await
+        .unwrap();
+
+    let lease_ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60)).unwrap();
+    let features::ci_runs::LeaseAssignmentOutcome::Assigned { leased, .. } =
+        features::ci_runs::lease_job(&pool, std::sync::Arc::clone(&cipher), worker.id, lease_ttl)
+            .await
+            .unwrap()
+    else {
+        panic!("expected worker to lease the ready DAG child job");
+    };
+    assert_eq!(leased.job.name.as_str(), "deploy");
+
+    let snapshot = latest_resource_metrics(&meters, &exporter);
+    let queue_wait = f64_histogram_points(&snapshot, features::metrics::JOB_QUEUE_WAIT);
+    assert_eq!(queue_wait.len(), 1);
+    assert_eq!(queue_wait[0].count, 1);
+    assert!(
+        queue_wait[0].sum < 60.0,
+        "DAG child queue wait must exclude upstream 10-minute build runtime, got {}s",
+        queue_wait[0].sum
+    );
+}

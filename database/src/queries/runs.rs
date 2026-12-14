@@ -477,8 +477,8 @@ pub async fn acknowledge_crash(
 pub struct PreemptedJob {
     pub run_id: crate::types::RunId,
     pub name: crate::types::JobName,
-    pub worker_id: Option<crate::types::WorkerId>,
-    pub started_at: Option<time::OffsetDateTime>,
+    pub worker_id: crate::types::WorkerId,
+    pub started_at: time::OffsetDateTime,
     pub finished_at: time::OffsetDateTime,
 }
 
@@ -560,12 +560,26 @@ pub async fn tick_expired_batch_jobs(
                 .execute_at_most(connection, 1)
                 .await?;
                 if updated > 0 {
+                    let Some(worker_id) = job.worker_id else {
+                        return Err(crate::Error::Query(
+                            diesel::result::Error::DeserializationError(
+                                format!("stopping job {} missing worker_id", *job.id).into(),
+                            ),
+                        ));
+                    };
+                    let Some(started_at) = job.started_at else {
+                        return Err(crate::Error::Query(
+                            diesel::result::Error::DeserializationError(
+                                format!("stopping job {} missing started_at", *job.id).into(),
+                            ),
+                        ));
+                    };
                     preempted_run_ids.insert(job.run_id);
                     preempted_jobs.push(PreemptedJob {
                         run_id: job.run_id,
                         name: job.name,
-                        worker_id: job.worker_id,
-                        started_at: job.started_at,
+                        worker_id,
+                        started_at,
                         finished_at: now.get(),
                     });
                 }
@@ -638,6 +652,7 @@ pub async fn tick_expired_batch_jobs(
         }
     }
 
+    assert_eq!(preempted, preempted_jobs.len());
     Ok(BatchTickSummary { moved_to_stopping, preempted, preempted_jobs })
 }
 

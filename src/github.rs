@@ -104,7 +104,7 @@ impl crate::outbox::Outside for features::github::ReportCheckRun {
         {
             Ok(loaded) => loaded,
             Err(error) => {
-                features::metrics::record_check_run_failure(None, None, stage);
+                features::metrics::record_check_run_failure(None, stage);
                 return Err(error.into());
             },
         };
@@ -117,15 +117,15 @@ impl crate::outbox::Outside for features::github::ReportCheckRun {
             return Ok(());
         };
 
-        let project_slug = check_context.project.slug.as_str().to_owned();
-        let job_name = check_context.job.name.as_str().to_owned();
         let reported =
             report_check_run_inner(&pool, &github, id, job_id, stage, &check_context, log_tail)
                 .await;
         if let Err(error) = reported {
             features::metrics::record_check_run_failure(
-                Some(&project_slug),
-                Some(&job_name),
+                Some(features::metrics::CheckRunTarget {
+                    project_slug: &check_context.project.slug,
+                    check_name: &check_context.job.name,
+                }),
                 stage,
             );
             return Err(error);

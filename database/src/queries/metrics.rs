@@ -10,7 +10,7 @@ diesel::allow_columns_to_appear_in_same_group_by_clause!(
     crate::schema::jobs::state,
 );
 
-const COUNTED_JOB_GROUPS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1024).unwrap();
+pub const COUNTED_JOB_GROUPS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1024).unwrap();
 const WORKER_STATUS_COUNT_MAX: u16 = 4;
 const LOOKUP_IDS_MAX: u16 = 512;
 
@@ -19,11 +19,14 @@ const LOOKUP_IDS_MAX: u16 = 512;
     reason = "widening u16 in const assert against slice len where From is not const"
 )]
 const _: () = assert!((WORKER_STATUS_COUNT_MAX as usize) == crate::types::WorkerStatus::ALL.len());
+const _: () = assert!(LOOKUP_IDS_MAX >= crate::queries::ci_runs::RUN_JOBS_MAX);
+const _: () = assert!(LOOKUP_IDS_MAX >= crate::queries::runs::JOBS_PER_RUN_MAX);
+const _: () = assert!(LOOKUP_IDS_MAX >= crate::queries::runs::BATCH_TICK_LIMIT);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobStateCount {
-    pub project_slug: String,
-    pub job_name: String,
+    pub project_slug: crate::types::ProjectSlug,
+    pub job_name: crate::types::JobName,
     pub state: crate::types::JobState,
     pub jobs: u64,
 }
@@ -72,7 +75,7 @@ struct WorkerStatusCountRow {
 #[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
 struct WorkerIdNameRow {
     id: crate::types::WorkerId,
-    name: crate::types::ci::WorkerName,
+    name: crate::types::WorkerName,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -109,19 +112,24 @@ pub async fn count_jobs_by_state(
         .load_page(connection, COUNTED_JOB_GROUPS_MAX)
         .await?;
     let more = page.more_after().is_some();
-    let groups = page
+    let groups: Vec<JobStateCount> = page
         .into_rows()
         .into_iter()
         .map(|row| {
             let jobs = u64::try_from(row.jobs).unwrap_or_else(|_| unreachable!("{}", row.jobs));
+            assert!(jobs > 0, "GROUP BY count_star is always positive");
             JobStateCount {
-                project_slug: row.project_slug.into_string(),
-                job_name: row.name.into_string(),
+                project_slug: row.project_slug,
+                job_name: row.name,
                 state: row.state,
                 jobs,
             }
         })
         .collect();
+    assert!(groups.len() <= usize::from(COUNTED_JOB_GROUPS_MAX.get()));
+    if more {
+        assert_eq!(groups.len(), usize::from(COUNTED_JOB_GROUPS_MAX.get()));
+    }
     Ok(JobCounts { groups, more })
 }
 
@@ -134,11 +142,13 @@ pub async fn count_workers_by_status(
         .order(crate::schema::workers::status.asc())
         .load_at_most(connection, WORKER_STATUS_COUNT_MAX)
         .await?;
+    assert!(rows.len() <= crate::types::WorkerStatus::ALL.len());
     Ok(rows
         .into_iter()
         .map(|row| {
             let workers =
                 u64::try_from(row.workers).unwrap_or_else(|_| unreachable!("{}", row.workers));
+            assert!(workers > 0, "GROUP BY count_star is always positive");
             WorkerStatusCount { status: row.status, workers }
         })
         .collect())
@@ -147,61 +157,74 @@ pub async fn count_workers_by_status(
 pub async fn get_project_slug(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
-) -> Result<String, crate::Error> {
+) -> Result<crate::types::ProjectSlug, crate::Error> {
     let row: ProjectSlugRow = crate::schema::projects::table
         .find(project_id)
         .select(ProjectSlugRow::as_select())
         .load_one(connection)
         .await?;
-    Ok(row.slug.into_string())
+    Ok(row.slug)
 }
+
+pub type ProjectSlugByRun =
+    std::collections::BTreeMap<crate::types::RunId, crate::types::ProjectSlug>;
+pub type WorkerNameById =
+    std::collections::BTreeMap<crate::types::WorkerId, crate::types::WorkerName>;
 
 pub async fn get_project_slugs_by_run_ids(
     connection: &mut crate::ReadConnection<'_>,
     run_ids: &[crate::types::RunId],
-) -> Result<std::collections::BTreeMap<crate::types::RunId, String>, crate::Error> {
+) -> Result<ProjectSlugByRun, crate::Error> {
     if run_ids.is_empty() {
         return Ok(std::collections::BTreeMap::new());
     }
+    assert!(
+        run_ids.len() <= usize::from(LOOKUP_IDS_MAX),
+        "run_ids len {} exceeds LOOKUP_IDS_MAX ({LOOKUP_IDS_MAX})",
+        run_ids.len()
+    );
+    let limit = u16::try_from(run_ids.len())
+        .unwrap_or_else(|_| unreachable!("run_ids len bounded by LOOKUP_IDS_MAX"));
+    let rows: Vec<RunProjectSlugRow> = crate::schema::runs::table
+        .inner_join(
+            crate::schema::projects::table
+                .on(crate::schema::runs::project_id.eq(crate::schema::projects::id)),
+        )
+        .filter(crate::schema::runs::id.eq_any(run_ids))
+        .select(RunProjectSlugRow::as_select())
+        .load_at_most(connection, limit)
+        .await?;
     let mut out = std::collections::BTreeMap::new();
-    for chunk in run_ids.chunks(usize::from(LOOKUP_IDS_MAX)) {
-        let limit = u16::try_from(chunk.len())
-            .unwrap_or_else(|_| unreachable!("chunk len bounded by LOOKUP_IDS_MAX"));
-        let rows: Vec<RunProjectSlugRow> = crate::schema::runs::table
-            .inner_join(
-                crate::schema::projects::table
-                    .on(crate::schema::runs::project_id.eq(crate::schema::projects::id)),
-            )
-            .filter(crate::schema::runs::id.eq_any(chunk))
-            .select(RunProjectSlugRow::as_select())
-            .load_at_most(connection, limit)
-            .await?;
-        for row in rows {
-            out.insert(row.id, row.project.slug.into_string());
-        }
+    for row in rows {
+        out.insert(row.id, row.project.slug);
     }
+    assert!(out.len() <= run_ids.len());
     Ok(out)
 }
 
 pub async fn get_worker_names_by_ids(
     connection: &mut crate::ReadConnection<'_>,
     worker_ids: &[crate::types::WorkerId],
-) -> Result<std::collections::BTreeMap<crate::types::WorkerId, String>, crate::Error> {
+) -> Result<WorkerNameById, crate::Error> {
     if worker_ids.is_empty() {
         return Ok(std::collections::BTreeMap::new());
     }
+    assert!(
+        worker_ids.len() <= usize::from(LOOKUP_IDS_MAX),
+        "worker_ids len {} exceeds LOOKUP_IDS_MAX ({LOOKUP_IDS_MAX})",
+        worker_ids.len()
+    );
+    let limit = u16::try_from(worker_ids.len())
+        .unwrap_or_else(|_| unreachable!("worker_ids len bounded by LOOKUP_IDS_MAX"));
+    let rows: Vec<WorkerIdNameRow> = crate::schema::workers::table
+        .filter(crate::schema::workers::id.eq_any(worker_ids))
+        .select(WorkerIdNameRow::as_select())
+        .load_at_most(connection, limit)
+        .await?;
     let mut out = std::collections::BTreeMap::new();
-    for chunk in worker_ids.chunks(usize::from(LOOKUP_IDS_MAX)) {
-        let limit = u16::try_from(chunk.len())
-            .unwrap_or_else(|_| unreachable!("chunk len bounded by LOOKUP_IDS_MAX"));
-        let rows: Vec<WorkerIdNameRow> = crate::schema::workers::table
-            .filter(crate::schema::workers::id.eq_any(chunk))
-            .select(WorkerIdNameRow::as_select())
-            .load_at_most(connection, limit)
-            .await?;
-        for row in rows {
-            out.insert(row.id, row.name.into_string());
-        }
+    for row in rows {
+        out.insert(row.id, row.name);
     }
+    assert!(out.len() <= worker_ids.len());
     Ok(out)
 }
