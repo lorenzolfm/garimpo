@@ -185,11 +185,14 @@ async fn hardware(
     })
 }
 
-async fn has_nix() -> bool {
+async fn has_nix(home: &std::path::Path) -> bool {
+    assert!(home.is_absolute(), "nix probe HOME must be an absolute path: {}", home.display());
+    assert!(home.is_dir(), "nix probe HOME must be an existing directory: {}", home.display());
     let probed = tokio::time::timeout(
         PROBE_TIMEOUT,
         tokio::process::Command::new("nix")
             .arg("--version")
+            .env("HOME", home)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -198,7 +201,11 @@ async fn has_nix() -> bool {
     )
     .await;
     match probed {
-        Ok(Ok(status)) => status.success(),
+        Ok(Ok(status)) if status.success() => true,
+        Ok(Ok(status)) => {
+            tracing::warn!(%status, "nix --version failed; pairing without the nix capability");
+            false
+        },
         Ok(Err(error)) => {
             tracing::warn!(%error, "no nix on PATH; pairing without the nix capability");
             false
@@ -474,7 +481,7 @@ fn signals(shutdown: tokio_util::sync::CancellationToken) -> Result<(), Error> {
 pub async fn serve(options: crate::options::RunOptions) -> Result<(), Error> {
     let host = crate::HostInfo::detect().map_err(Error::Detect)?;
     let jobs_dir = prepare_state_dir(&options.state_dir)?;
-    let probe = Probe { host, nix: has_nix().await };
+    let probe = Probe { host, nix: has_nix(&jobs_dir).await };
     let channel = tonic::transport::Endpoint::from_shared(options.server.clone())
         .map_err(Error::Endpoint)?
         .connect_timeout(CONNECT_TIMEOUT)
