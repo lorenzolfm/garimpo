@@ -86,10 +86,44 @@ pub const REAP_CI_LEASES: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
+pub const REFLECT_INSIGHTS: crate::cron::Cron = crate::cron::Cron::new(
+    "reflect-insights",
+    std::time::Duration::from_mins(5),
+    std::time::Duration::from_secs(60),
+    database::Budget::of(3),
+    |context, _stop| {
+        Box::pin(async move {
+            let fetcher: Option<&dyn features::insights::IssueStatusFetcher> =
+                match context.github.as_deref() {
+                    Some(client) => Some(client),
+                    None => None,
+                };
+            let summary =
+                features::insights::reflect_once(&context.database.pool(), fetcher).await?;
+            if summary.started_tracking > 0
+                || summary.evaluated > 0
+                || summary.rechecked > 0
+                || summary.fetch_errors > 0
+            {
+                tracing::info!(
+                    started_tracking = summary.started_tracking,
+                    evaluated = summary.evaluated,
+                    rechecked = summary.rechecked,
+                    regressed = summary.regressed,
+                    fetch_errors = summary.fetch_errors,
+                    "reflected tracked insights"
+                );
+            }
+            Ok(crate::cron::JobEnd::Finished)
+        })
+    },
+);
+
 pub static CRONS: &[crate::cron::Cron] = &[
     EXPIRE_ENROLMENTS,
     EXPIRE_CHALLENGES,
     BATCH_SCHEDULER_TICK,
     ARTIFACT_RETENTION,
     REAP_CI_LEASES,
+    REFLECT_INSIGHTS,
 ];

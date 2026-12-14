@@ -113,6 +113,7 @@ diesel_ids!(
     JobId(i64) as BigInt,
     JobArtifactId(i64) as BigInt,
     McpTokenId(i64) as BigInt,
+    InsightId(i64) as BigInt,
 );
 
 diesel_ids!(
@@ -128,6 +129,7 @@ positive_ids!(
     JobId,
     JobArtifactId,
     McpTokenId,
+    InsightId,
     LeaseId,
 );
 

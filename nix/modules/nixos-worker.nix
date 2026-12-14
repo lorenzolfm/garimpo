@@ -11,6 +11,7 @@ let
   podman = cfg.rootlessPodman;
   res = cfg.resources;
   sched = cfg.schedule;
+  workstationMode = sched.enable || gate.enable;
 
   common = import ./common.nix { inherit lib; };
 
@@ -441,8 +442,12 @@ in
       resources = {
         cpuWeight = lib.mkOption {
           type = lib.types.ints.between 1 10000;
-          default = 10;
-          description = "cgroup v2 CPUWeight for garimpo-worker.slice (default 10 vs 100).";
+          default = if workstationMode then 10 else 100;
+          defaultText = lib.literalExpression "if workstationMode then 10 else 100";
+          description = ''
+            cgroup v2 CPUWeight for garimpo-worker.slice (100 for dedicated hosts,
+            10 when schedule or availabilityGate is enabled).
+          '';
         };
 
         cpuQuota = lib.mkOption {
@@ -454,8 +459,12 @@ in
 
         ioWeight = lib.mkOption {
           type = lib.types.ints.between 1 10000;
-          default = 10;
-          description = "cgroup v2 IOWeight for garimpo-worker.slice.";
+          default = if workstationMode then 10 else 100;
+          defaultText = lib.literalExpression "if workstationMode then 10 else 100";
+          description = ''
+            cgroup v2 IOWeight for garimpo-worker.slice (100 for dedicated hosts,
+            10 when schedule or availabilityGate is enabled).
+          '';
         };
 
         ioSchedulingClass = lib.mkOption {
@@ -465,7 +474,8 @@ in
             "best-effort"
             "idle"
           ];
-          default = "idle";
+          default = if workstationMode then "idle" else "best-effort";
+          defaultText = lib.literalExpression ''if workstationMode then "idle" else "best-effort"'';
           description = "systemd IOSchedulingClass for the worker service.";
         };
 
@@ -475,13 +485,15 @@ in
             "batch"
             "idle"
           ];
-          default = "idle";
+          default = if workstationMode then "idle" else "other";
+          defaultText = lib.literalExpression ''if workstationMode then "idle" else "other"'';
           description = "systemd CPUSchedulingPolicy for the worker service.";
         };
 
         nice = lib.mkOption {
           type = lib.types.ints.between (-20) 19;
-          default = 19;
+          default = if workstationMode then 19 else 0;
+          defaultText = lib.literalExpression "if workstationMode then 19 else 0";
           description = "Process nice priority for the worker service.";
         };
 
@@ -665,7 +677,8 @@ in
 
         intervalSeconds = lib.mkOption {
           type = lib.types.ints.positive;
-          default = 5;
+          default = if gate.nvidia.enable then 15 else 5;
+          defaultText = lib.literalExpression "if availabilityGate.nvidia.enable then 15 else 5";
           description = "Polling interval in seconds for in-flight gate re-checks.";
         };
 
