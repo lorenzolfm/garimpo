@@ -213,6 +213,67 @@ export async function listWorkers(): Promise<Worker[]> {
   return response.workers;
 }
 
+export type CreatePairingTokenInput = {
+  machineName?: string;
+  labels: string[];
+  ttlSeconds?: number;
+};
+
+export type CreatedPairingToken = {
+  tokenId: string;
+  token: string;
+  expiresAt: string | null;
+};
+
+export async function createPairingToken(
+  input: CreatePairingTokenInput,
+): Promise<CreatedPairingToken> {
+  const client = control();
+  const response = await unary(client, client.createPairingToken, {
+    labels: input.labels,
+    machineName: input.machineName,
+    ttl:
+      input.ttlSeconds === undefined ? undefined : { seconds: BigInt(input.ttlSeconds), nanos: 0 },
+  });
+  return {
+    tokenId: response.tokenId.toString(),
+    token: response.token,
+    expiresAt: iso(response.expiresAt),
+  };
+}
+
+export type UpdateWorkerInput = {
+  workerId: bigint;
+  paused?: boolean;
+  maxConcurrency?: number;
+  labels?: string[];
+  drain?: boolean;
+};
+
+export async function updateWorker(input: UpdateWorkerInput): Promise<Worker> {
+  const client = control();
+  const response = await unary(client, client.updateWorker, {
+    workerId: input.workerId,
+    paused: input.paused,
+    maxConcurrency: input.maxConcurrency,
+    labels: input.labels === undefined ? undefined : { labels: input.labels },
+    drain: input.drain,
+  });
+  if (response.worker === undefined) {
+    throw new Error("UpdateWorker returned no worker.");
+  }
+  return response.worker;
+}
+
+export async function revokeWorker(workerId: bigint): Promise<Worker> {
+  const client = control();
+  const response = await unary(client, client.revokeWorker, { workerId });
+  if (response.worker === undefined) {
+    throw new Error("RevokeWorker returned no worker.");
+  }
+  return response.worker;
+}
+
 function workerCapabilities(worker: Worker): string[] {
   const caps: string[] = [];
   if (worker.capabilities?.nix) {
