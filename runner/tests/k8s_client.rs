@@ -944,3 +944,189 @@ async fn k8s_client_does_not_retry_non_idempotent_post_on_transport_error() {
     let post_count = server.await.unwrap().unwrap();
     assert_eq!(post_count, 1);
 }
+
+#[tokio::test]
+async fn k8s_client_caches_terminal_logs_across_chunked_reads_and_clones() {
+    const CHUNK_BYTES: usize = 65_536;
+
+    let spec = sample_k8s_spec();
+    let handle = runner::JobHandle::for_run(spec.run_id);
+    let pod_name = format!("{}-term", handle.as_str());
+
+    let expected_len = CHUNK_BYTES * 3 + 123;
+    let expected_body: String = (0..expected_len)
+        .map(|idx| match idx % 4 {
+            0 => 'a',
+            1 => 'b',
+            2 => 'c',
+            _ => '\n',
+        })
+        .collect();
+
+    let replies = vec![
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "items": [{ "metadata": { "name": pod_name }, "status": { "phase": "Succeeded" } }]
+            })
+            .to_string(),
+        },
+        MockReply { status: 200, content_type: "text/plain", body: expected_body.clone() },
+    ];
+
+    let (addr, server) = spawn_mock_k8s(replies).await.unwrap();
+    let client = runner::K8sClient::new_http(
+        &addr.ip().to_string(),
+        addr.port(),
+        "sa-jwt".to_owned(),
+        runner::K8sRunnerConfig::default(),
+    )
+    .unwrap();
+    let cloned = client.clone();
+
+    let mut collected = Vec::with_capacity(expected_len);
+    let mut offset = 0_u64;
+    let mut step = 0_usize;
+    loop {
+        let reader = if step % 2 == 0 { &client } else { &cloned };
+        let chunk = reader.read_logs(&handle, offset, CHUNK_BYTES).await.unwrap();
+        collected.extend_from_slice(&chunk.bytes);
+        offset = chunk.next_offset;
+        step += 1;
+        if chunk.complete {
+            assert_eq!(offset, u64::try_from(expected_len).unwrap());
+            break;
+        }
+        assert_eq!(chunk.bytes.len(), CHUNK_BYTES);
+    }
+
+    assert_eq!(step, 4);
+    assert_eq!(collected, expected_body.as_bytes());
+
+    let zero_at_start = cloned.read_logs(&handle, 0, 0).await.unwrap();
+    assert_eq!(zero_at_start.bytes, b"");
+    assert_eq!(zero_at_start.next_offset, 0);
+    assert!(!zero_at_start.complete);
+
+    let past_eof_offset = u64::try_from(expected_len + 50).unwrap();
+    let past_eof = client.read_logs(&handle, past_eof_offset, CHUNK_BYTES).await.unwrap();
+    assert_eq!(past_eof.bytes, b"");
+    assert_eq!(past_eof.next_offset, past_eof_offset);
+    assert!(past_eof.complete);
+
+    let zero_at_eof =
+        client.read_logs(&handle, u64::try_from(expected_len).unwrap(), 0).await.unwrap();
+    assert_eq!(zero_at_eof.bytes, b"");
+    assert_eq!(zero_at_eof.next_offset, u64::try_from(expected_len).unwrap());
+    assert!(zero_at_eof.complete);
+
+    let recorded = server.await.unwrap().unwrap().recorded;
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].method, "GET");
+    assert!(recorded[0].path.contains("/pods?labelSelector="));
+    assert_eq!(recorded[1].method, "GET");
+    assert!(recorded[1].path.contains("/log?container="));
+}
+
+#[tokio::test]
+async fn k8s_client_bypasses_cache_for_running_pods_errors_and_evicts_on_cancel() {
+    let spec = sample_k8s_spec();
+    let handle = runner::JobHandle::for_run(spec.run_id);
+    let pod_name = format!("{}-edge", handle.as_str());
+
+    let replies = vec![
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "items": [{ "metadata": { "name": pod_name }, "status": { "phase": "Running" } }]
+            })
+            .to_string(),
+        },
+        MockReply { status: 200, content_type: "text/plain", body: "part1\n".to_owned() },
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "items": [{ "metadata": { "name": pod_name }, "status": { "phase": "Running" } }]
+            })
+            .to_string(),
+        },
+        MockReply { status: 200, content_type: "text/plain", body: "part1\npart2\n".to_owned() },
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "items": [{ "metadata": { "name": pod_name }, "status": { "phase": "Failed" } }]
+            })
+            .to_string(),
+        },
+        MockReply {
+            status: 400,
+            content_type: "application/json",
+            body: serde_json::json!({ "reason": "BadRequest", "message": "log unavailable" })
+                .to_string(),
+        },
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "items": [{ "metadata": { "name": pod_name }, "status": { "phase": "Failed" } }]
+            })
+            .to_string(),
+        },
+        MockReply { status: 200, content_type: "text/plain", body: "final-log".to_owned() },
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({ "status": "Success" }).to_string(),
+        },
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "items": [{ "metadata": { "name": pod_name }, "status": { "phase": "Failed" } }]
+            })
+            .to_string(),
+        },
+        MockReply { status: 200, content_type: "text/plain", body: "post-cancel".to_owned() },
+    ];
+
+    let (addr, server) = spawn_mock_k8s(replies).await.unwrap();
+    let client = runner::K8sClient::new_http(
+        &addr.ip().to_string(),
+        addr.port(),
+        "sa-jwt".to_owned(),
+        runner::K8sRunnerConfig::default(),
+    )
+    .unwrap();
+
+    let run1 = client.read_logs(&handle, 0, 100).await.unwrap();
+    assert_eq!(run1.text_lossy(), "part1\n");
+    assert!(!run1.complete);
+
+    let run2 = client.read_logs(&handle, run1.next_offset, 100).await.unwrap();
+    assert_eq!(run2.text_lossy(), "part2\n");
+    assert!(!run2.complete);
+
+    let err = client.read_logs(&handle, 0, 100).await.unwrap_err();
+    assert!(matches!(err, runner::RunnerError::KubernetesApi { status: 400, .. }), "{err:?}");
+
+    let term1 = client.read_logs(&handle, 0, 5).await.unwrap();
+    assert_eq!(term1.text_lossy(), "final");
+    assert!(!term1.complete);
+
+    let term2 = client.read_logs(&handle, 5, 100).await.unwrap();
+    assert_eq!(term2.text_lossy(), "-log");
+    assert!(term2.complete);
+
+    client.cancel(&handle).await.unwrap();
+
+    let after_cancel = client.read_logs(&handle, 0, 100).await.unwrap();
+    assert_eq!(after_cancel.text_lossy(), "post-cancel");
+    assert!(after_cancel.complete);
+
+    let recorded = server.await.unwrap().unwrap().recorded;
+    assert_eq!(recorded.len(), 11);
+}

@@ -208,6 +208,7 @@ pub struct K8sClient {
     request_timeout: std::time::Duration,
     submit_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     pool: ConnectionPool,
+    log_cache: crate::log_cache::TerminalLogCache,
 }
 
 impl K8sClient {
@@ -311,6 +312,7 @@ impl K8sClient {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             submit_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             pool: ConnectionPool::new(),
+            log_cache: crate::log_cache::TerminalLogCache::new(),
         })
     }
 
@@ -330,6 +332,7 @@ impl K8sClient {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             submit_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             pool: ConnectionPool::new(),
+            log_cache: crate::log_cache::TerminalLogCache::new(),
         })
     }
 
@@ -675,6 +678,7 @@ impl crate::spec::Runner for K8sClient {
         &self,
         handle: &crate::spec::JobHandle,
     ) -> Result<(), crate::error::RunnerError> {
+        self.log_cache.evict(handle);
         let path = format!(
             "/apis/batch/v1/namespaces/{}/jobs/{}?propagationPolicy=Background",
             self.config.namespace,
@@ -694,7 +698,10 @@ impl crate::spec::Runner for K8sClient {
         offset: u64,
         max_bytes: usize,
     ) -> Result<crate::spec::LogChunk, crate::error::RunnerError> {
-        let capped = max_bytes.min(crate::spec::LOG_READ_MAX_BYTES);
+        if let Some(cached) = self.log_cache.get(handle) {
+            return Ok(crate::log_cache::slice_log_chunk(&cached, offset, max_bytes, true));
+        }
+
         let pods = self.list_job_pods(handle).await?;
         let Some(pod) = pods.first() else {
             return Ok(crate::spec::LogChunk {
@@ -739,18 +746,10 @@ impl crate::spec::Runner for K8sClient {
             return Err(parse_api_error(status, &body));
         }
 
-        let total_len = body.len();
-        let start = usize::try_from(offset).unwrap_or(total_len).min(total_len);
-        let end = start.saturating_add(capped).min(total_len);
-        assert!(start <= end);
-        assert!(end <= total_len);
-        let chunk = body.slice(start..end).to_vec();
-        assert!(chunk.len() <= capped);
-        let delta = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-        let next_offset = offset.saturating_add(delta);
-        assert!(next_offset >= offset);
-        let complete = pod_terminal && end >= total_len;
-        Ok(crate::spec::LogChunk { bytes: chunk, next_offset, complete })
+        if pod_terminal {
+            self.log_cache.insert(handle.clone(), body.clone());
+        }
+        Ok(crate::log_cache::slice_log_chunk(&body, offset, max_bytes, pod_terminal))
     }
 }
 
