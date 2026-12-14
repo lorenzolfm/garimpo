@@ -761,7 +761,7 @@ async fn persist_project_installation_id(
 impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     const PAIR_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const HEARTBEAT_TRANSACTIONS: database::Budget = database::Budget::of(2);
-    const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(5);
+    const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(4);
     const RENEW_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const STREAM_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(
         1 + STREAM_LOGS_CHUNKS_MAX.div_ceil(database::queries::ci_runs::LOG_CHUNKS_APPEND_MAX),

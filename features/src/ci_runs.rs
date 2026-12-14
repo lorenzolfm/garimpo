@@ -149,15 +149,6 @@ pub async fn lease_job(
     worker_id: database::types::WorkerId,
     lease_ttl: database::queries::ci_runs::LeaseTtl,
 ) -> Result<LeaseAssignmentOutcome, crate::ci_projects::SecretError> {
-    let reaped = reap_stale(pool).await?;
-    if reaped.offline_workers > 0 || reaped.expired_leases > 0 {
-        tracing::debug!(
-            offline_workers = reaped.offline_workers,
-            expired_leases = reaped.expired_leases,
-            "reaped stale workers and leases"
-        );
-    }
-
     let secret_limit = std::num::NonZeroU16::new(crate::ci_projects::SECRETS_PER_PROJECT_MAX)
         .unwrap_or_else(|| unreachable!());
     let open_error: std::sync::Arc<std::sync::Mutex<Option<seal::OpenError>>> =
