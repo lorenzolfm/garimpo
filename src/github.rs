@@ -10,6 +10,7 @@ pub use crate::github::client::CreatedCheckRun;
 pub use crate::github::client::DEFAULT_API_BASE_URL;
 pub use crate::github::client::DetailsBaseUrl;
 pub use crate::github::client::GithubError;
+pub use crate::github::client::RepoIdLookup;
 pub use crate::github::client::RepoInstallation;
 pub use crate::github::client::UpdateCheckRunRequest;
 pub use crate::github::jwt::AppPrivateKey;

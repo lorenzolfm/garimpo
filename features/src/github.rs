@@ -214,6 +214,45 @@ pub trait CloneTokenMinter: Send + Sync + 'static {
     >;
 }
 
+pub const ACCESSIBLE_REPOS_MAX: usize = 500;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessibleRepo {
+    pub github_owner: database::types::ci::GithubLogin,
+    pub github_repo: database::types::ci::GithubRepoName,
+    pub github_repo_id: database::types::PositiveBigint,
+    pub installation_id: database::types::PositiveBigint,
+    pub visibility: database::types::ci::ProjectVisibility,
+    pub default_branch: database::types::NonEmptyText,
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessibleReposError(String);
+
+impl AccessibleReposError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl std::fmt::Display for AccessibleReposError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AccessibleReposError {}
+
+pub trait AccessibleRepoLister: Send + Sync + 'static {
+    fn list_accessible_repos<'a>(
+        &'a self,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<Vec<AccessibleRepo>, AccessibleReposError>> + Send + 'a>,
+    >;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckRunStage {

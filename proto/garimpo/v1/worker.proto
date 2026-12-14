@@ -139,6 +139,7 @@ message JobExecutionStats {
   optional google.protobuf.Duration build_duration = 5;
   optional google.protobuf.Duration upload_duration = 6;
   optional uint64 log_bytes_lost = 7;
+  optional bool root_flake_has_x86_64_linux_checks = 8;
 }
 
 message CompleteJobRequest {
