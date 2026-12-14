@@ -21,6 +21,8 @@ service ControlService {
   rpc RerunJob(RerunJobRequest) returns (RerunJobResponse);
   rpc WatchRun(WatchRunRequest) returns (stream WatchRunResponse);
   rpc StreamJobLogs(StreamJobLogsRequest) returns (stream StreamJobLogsResponse);
+  rpc GetProjectPerformance(GetProjectPerformanceRequest) returns (GetProjectPerformanceResponse);
+  rpc ListInsights(ListInsightsRequest) returns (ListInsightsResponse);
 }
 
 message CreatePairingTokenRequest {
@@ -209,4 +211,33 @@ message StreamJobLogsRequest {
 
 message StreamJobLogsResponse {
   JobLogChunk chunk = 1;
+}
+
+message GetProjectPerformanceRequest {
+  int64 project_id = 1;
+  optional uint32 window_days = 2;
+}
+
+message GetProjectPerformanceResponse {
+  Project project = 1;
+  google.protobuf.Timestamp window_start = 2;
+  google.protobuf.Timestamp window_end = 3;
+  PerformanceSummary summary = 4;
+  repeated DailyDurationPoint run_duration_daily = 5;
+  repeated CheckDurationSeries check_duration_series = 6;
+  repeated DailyDurationPoint queue_wait_daily = 7;
+  repeated WorkerUtilisationSeries worker_utilisation = 8;
+  repeated DailyFailurePoint failure_rate_daily = 9;
+  repeated DailyFlakyPoint flaky_rate_daily = 10;
+  repeated FlakyCheckSummary flaky_checks = 11;
+  repeated Insight insights = 12;
+}
+
+message ListInsightsRequest {
+  optional int64 project_id = 1;
+  optional uint32 limit = 2;
+}
+
+message ListInsightsResponse {
+  repeated Insight insights = 1;
 }

@@ -1,7 +1,7 @@
 pub const CHUNK_BYTES_MAX: usize = 65_536;
 pub const FLUSH_BYTES: usize = 256 * 1024;
 pub const FLUSH_EVERY: std::time::Duration = std::time::Duration::from_millis(300);
-pub const CHUNKS_PER_UPLOAD_MAX: usize = 64;
+pub const CHUNKS_PER_UPLOAD_MAX: usize = 512;
 const QUEUE_PIECES: usize = 64;
 const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 

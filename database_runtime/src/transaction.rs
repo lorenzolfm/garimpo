@@ -133,13 +133,77 @@ impl<T> Attempt<T> {
     }
 }
 
+#[must_use = "a begun transaction holds a connection until it runs"]
+pub(crate) struct Begun<M: Mode> {
+    connection: diesel_async::pooled_connection::deadpool::Object<crate::Connection>,
+    mode: std::marker::PhantomData<M>,
+}
+
+pub(crate) enum BeginError {
+    Broken { error: diesel::result::Error, recycled: bool },
+    TimedOut { recycled: bool },
+    Refused(diesel::result::Error),
+}
+
+pub(crate) async fn begin<M: Mode>(
+    mut connection: diesel_async::pooled_connection::deadpool::Object<crate::Connection>,
+    timeout: std::time::Duration,
+) -> Result<Begun<M>, BeginError> {
+    assert!(!timeout.is_zero(), "a begin timeout is non-zero");
+    let depth = transaction_depth(&mut connection);
+    assert!(matches!(depth, Ok(None)), "an attempt starts outside a transaction: {depth:?}");
+    let recycled =
+        diesel_async::pooled_connection::deadpool::Object::metrics(&connection).recycle_count > 0;
+    let began = tokio::time::timeout(
+        timeout,
+        diesel_async::AnsiTransactionManager::begin_transaction_sql(&mut *connection, M::BEGIN),
+    )
+    .await;
+    match began {
+        Ok(Ok(())) => {
+            let depth = transaction_depth(&mut connection);
+            let one_deep = matches!(depth, Ok(Some(level)) if level.get() == 1);
+            assert!(one_deep, "begin opens one transaction, not nested: {depth:?}");
+            Ok(Begun { connection, mode: std::marker::PhantomData })
+        },
+        Ok(Err(error)) => {
+            let transport_error = matches!(
+                error,
+                diesel::result::Error::DatabaseError(
+                    diesel::result::DatabaseErrorKind::ClosedConnection
+                        | diesel::result::DatabaseErrorKind::UnableToSendCommand
+                        | diesel::result::DatabaseErrorKind::Unknown,
+                    _,
+                )
+            );
+            if diesel_async::pooled_connection::PoolableConnection::is_broken(&mut *connection)
+                || transport_error
+            {
+                drop(diesel_async::pooled_connection::deadpool::Object::take(connection));
+                return Err(BeginError::Broken { error, recycled });
+            }
+            let depth = transaction_depth(&mut connection);
+            assert!(
+                matches!(depth, Ok(None)),
+                "a refused begin leaves no open transaction: {depth:?}"
+            );
+            Err(BeginError::Refused(error))
+        },
+        Err(_) => {
+            drop(diesel_async::pooled_connection::deadpool::Object::take(connection));
+            Err(BeginError::TimedOut { recycled })
+        },
+    }
+}
+
 pub(crate) async fn run<M: Mode, T>(
     _spent: crate::budget::Spent,
-    connection: &mut crate::Connection,
+    mut begun: Begun<M>,
     clock: &Clock,
     metrics: &crate::metrics::Metrics,
     body: impl AsyncFn(&mut M::Session<'_>) -> Result<T, crate::Error>,
 ) -> Result<T, crate::Error> {
+    let connection: &mut crate::Connection = &mut begun.connection;
     let mut attempt: u8 = 1;
     loop {
         assert!((1..=ATTEMPTS_MAX).contains(&attempt), "attempt {attempt}");
@@ -156,17 +220,21 @@ pub(crate) async fn run<M: Mode, T>(
         );
         let now = crate::TransactionAt::new(clock());
         let attempted = async {
-            let depth = transaction_depth(connection);
-            assert!(
-                matches!(depth, Ok(None)),
-                "an attempt starts outside a transaction: {depth:?}"
-            );
+            if attempt > 1 {
+                let depth = transaction_depth(connection);
+                assert!(
+                    matches!(depth, Ok(None)),
+                    "an attempt starts outside a transaction: {depth:?}"
+                );
 
-            if let Err(error) =
-                diesel_async::AnsiTransactionManager::begin_transaction_sql(connection, M::BEGIN)
-                    .await
-            {
-                return Attempt::Done(Err(crate::Error::Query(error)));
+                if let Err(error) = diesel_async::AnsiTransactionManager::begin_transaction_sql(
+                    connection,
+                    M::BEGIN,
+                )
+                .await
+                {
+                    return Attempt::Done(Err(crate::Error::Query(error)));
+                }
             }
             let depth = transaction_depth(connection);
             let one_deep = matches!(depth, Ok(Some(level)) if level.get() == 1);

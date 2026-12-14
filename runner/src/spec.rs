@@ -944,5 +944,11 @@ mod tests {
             max_cap,
             crate::spec::LogChunk { bytes: b"abcdef".to_vec(), next_offset: 6, complete: true },
         );
+
+        let empty_zero = crate::spec::slice_log_buffer(b"", 0, 0, true);
+        assert_eq!(
+            empty_zero,
+            crate::spec::LogChunk { bytes: Vec::new(), next_offset: 0, complete: true },
+        );
     }
 }

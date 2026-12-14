@@ -49,6 +49,16 @@ pub const URL_BYTES_MAX: usize = 4096;
 
 pub const HOSTS_MAX: usize = 16;
 
+const KEEPALIVES_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+
+const KEEPALIVES_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+const KEEPALIVES_RETRIES: u32 = 3;
+
+const _: () = assert!(!KEEPALIVES_IDLE.is_zero());
+const _: () = assert!(!KEEPALIVES_INTERVAL.is_zero());
+const _: () = assert!(KEEPALIVES_RETRIES >= 1);
+
 #[must_use]
 pub const fn is_words(text: &str, size_max: usize) -> bool {
     let bytes = text.as_bytes();
@@ -386,6 +396,8 @@ impl Sessions {
 #[derive(Clone)]
 pub struct Pool {
     connections: diesel_async::pooled_connection::deadpool::Pool<Connection>,
+    connections_max: std::num::NonZeroU16,
+    wait_max: WaitTimeout,
     clock: std::sync::Arc<crate::transaction::Clock>,
     metrics: metrics::Recorder,
     #[cfg(feature = "testing")]
@@ -393,14 +405,91 @@ pub struct Pool {
 }
 
 impl Pool {
-    async fn connection(
+    async fn begin<M: transaction::Mode>(
         &self,
-    ) -> Result<diesel_async::pooled_connection::deadpool::Object<Connection>, crate::error::Error>
-    {
+    ) -> Result<transaction::Begun<M>, crate::error::Error> {
         let waited = std::time::Instant::now();
-        let connection = self.connections.get().await;
+        let begun = self.begin_within::<M>(waited).await;
         self.metrics.get().waited(waited.elapsed().as_secs_f64());
-        connection.map_err(crate::error::Error::Pool)
+        begun
+    }
+
+    async fn begin_within<M: transaction::Mode>(
+        &self,
+        waited: std::time::Instant,
+    ) -> Result<transaction::Begun<M>, crate::error::Error> {
+        let attempts_max = usize::from(self.connections_max.get()) + 1;
+        let per_phase = self.wait_max.get();
+        let deadline = self.wait_max.checkout_max();
+        assert!(attempts_max >= 2);
+        assert!(attempts_max <= usize::from(CONNECTIONS_MAX) + 1);
+        assert!(!per_phase.is_zero());
+        assert!(deadline >= per_phase);
+
+        let mut attempt: usize = 1;
+        loop {
+            assert!((1..=attempts_max).contains(&attempt), "attempt {attempt} of {attempts_max}");
+            let remaining = deadline.checked_sub(waited.elapsed()).filter(|left| !left.is_zero());
+            let Some(remaining) = remaining else {
+                return Err(crate::error::Error::Pool(crate::error::PoolError::Timeout(
+                    deadpool::managed::TimeoutType::Recycle,
+                )));
+            };
+            let phase_timeout = per_phase.min(remaining);
+            assert!(!phase_timeout.is_zero());
+            let mut timeouts = self.connections.timeouts();
+            timeouts.wait = Some(phase_timeout);
+            timeouts.create = Some(phase_timeout);
+            timeouts.recycle = Some(phase_timeout);
+            let connection = match tokio::time::timeout(
+                remaining,
+                self.connections.timeout_get(&timeouts),
+            )
+            .await
+            {
+                Ok(Ok(connection)) => connection,
+                Ok(Err(error)) => return Err(crate::error::Error::Pool(error)),
+                Err(_) => {
+                    return Err(crate::error::Error::Pool(crate::error::PoolError::Timeout(
+                        deadpool::managed::TimeoutType::Recycle,
+                    )));
+                },
+            };
+
+            let remaining = deadline.checked_sub(waited.elapsed()).filter(|left| !left.is_zero());
+            let Some(remaining) = remaining else {
+                return Err(crate::error::Error::Pool(crate::error::PoolError::Timeout(
+                    deadpool::managed::TimeoutType::Recycle,
+                )));
+            };
+            let begin_timeout = per_phase.min(remaining);
+            match transaction::begin::<M>(connection, begin_timeout).await {
+                Ok(begun) => return Ok(begun),
+                Err(transaction::BeginError::Broken { error, recycled }) => {
+                    if !recycled || attempt == attempts_max {
+                        return Err(crate::error::Error::Pool(crate::error::PoolError::Backend(
+                            diesel_async::pooled_connection::PoolError::QueryError(error),
+                        )));
+                    }
+                },
+                Err(transaction::BeginError::TimedOut { recycled }) => {
+                    if !recycled {
+                        return Err(crate::error::Error::Pool(crate::error::PoolError::Timeout(
+                            deadpool::managed::TimeoutType::Create,
+                        )));
+                    }
+                    if attempt == attempts_max {
+                        return Err(crate::error::Error::Pool(crate::error::PoolError::Timeout(
+                            deadpool::managed::TimeoutType::Recycle,
+                        )));
+                    }
+                },
+                Err(transaction::BeginError::Refused(error)) => {
+                    return Err(crate::error::Error::Query(error));
+                },
+            }
+            attempt += 1;
+        }
     }
 
     #[must_use]
@@ -416,10 +505,10 @@ impl Pool {
             #[cfg(feature = "testing")]
             self.budgeting,
         );
-        let mut connection = self.connection().await?;
+        let begun = self.begin::<transaction::Read>().await?;
         transaction::run::<transaction::Read, T>(
             spent,
-            &mut connection,
+            begun,
             &*self.clock,
             self.metrics.get(),
             body,
@@ -436,16 +525,42 @@ impl Pool {
             #[cfg(feature = "testing")]
             self.budgeting,
         );
-        let mut connection = self.connection().await?;
+        let begun = self.begin::<transaction::Write>().await?;
         transaction::run::<transaction::Write, T>(
             spent,
-            &mut connection,
+            begun,
             &*self.clock,
             self.metrics.get(),
             body,
         )
         .await
     }
+}
+
+fn pool_config(url: &Url, name: PoolName) -> tokio_postgres::Config {
+    let mut config = url.config();
+    if config.get_application_name().is_none() {
+        config.application_name(name.get());
+    }
+    if config.get_keepalives() {
+        let default_idle = tokio_postgres::Config::new().get_keepalives_idle();
+        if config.get_keepalives_idle() == default_idle {
+            config.keepalives_idle(KEEPALIVES_IDLE);
+        }
+        if config.get_keepalives_interval().is_none() {
+            config.keepalives_interval(KEEPALIVES_INTERVAL);
+        }
+        if config.get_keepalives_retries().is_none() {
+            config.keepalives_retries(KEEPALIVES_RETRIES);
+        }
+    }
+    assert!(config.get_application_name().is_some());
+    if config.get_keepalives() {
+        assert!(!config.get_keepalives_idle().is_zero());
+        assert!(config.get_keepalives_interval().is_some());
+        assert!(config.get_keepalives_retries().is_some());
+    }
+    config
 }
 
 fn production_clock() -> std::sync::Arc<crate::transaction::Clock> {
@@ -500,15 +615,10 @@ impl Database {
         clock: std::sync::Arc<crate::transaction::Clock>,
         #[cfg(feature = "testing")] budgeting: crate::budget::Budgeting,
     ) -> (Self, Closer) {
-        let mut pool_config = url.config();
-        if pool_config.get_application_name().is_none() {
-            pool_config.application_name(options.name.get());
-        }
-        let pool_config = std::sync::Arc::new(pool_config);
+        let pool_config = std::sync::Arc::new(pool_config(url, options.name));
 
         let mut manager_config = diesel_async::pooled_connection::ManagerConfig::default();
-        manager_config.recycling_method =
-            diesel_async::pooled_connection::RecyclingMethod::Verified;
+        manager_config.recycling_method = diesel_async::pooled_connection::RecyclingMethod::Fast;
         manager_config.custom_setup = Box::new(move |_| {
             let config = std::sync::Arc::clone(&pool_config);
             Box::pin(connect(config))
@@ -542,6 +652,8 @@ impl Database {
             Self {
                 pool: Pool {
                     connections: pool,
+                    connections_max: options.connections_max,
+                    wait_max: options.wait_max,
                     clock,
                     metrics,
                     #[cfg(feature = "testing")]

@@ -178,51 +178,78 @@ pub async fn insert_run(
         .await
 }
 
-pub async fn insert_job(
+struct PreparedJobInsert<'a> {
+    public_id: crate::types::Uuidv7,
+    depends_on: Vec<Option<&'a str>>,
+    required_labels: Vec<Option<&'a str>>,
+}
+
+pub async fn insert_jobs(
     connection: &mut crate::WriteConnection<'_>,
-    input: &NewJob,
-) -> Result<JobRow, crate::Error> {
+    inputs: &[NewJob],
+) -> Result<Vec<JobRow>, crate::Error> {
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(
+        inputs.len() <= usize::from(JOBS_PER_RUN_MAX),
+        "insert_jobs exceeded JOBS_PER_RUN_MAX: {}",
+        inputs.len(),
+    );
     let now = connection.now();
-    let public_id = crate::types::Uuidv7::new(now);
     let zero_attempt = crate::types::NonNegativeSmallint::try_from(0_i16)
         .unwrap_or_else(|_| unreachable!("0 is non-negative"));
     let zero_lease = crate::types::NonNegativeBigint::try_from(0_i64)
         .unwrap_or_else(|_| unreachable!("0 is non-negative"));
     let empty_summary = serde_json::json!({});
-    let depends_on: Vec<Option<&str>> =
-        input.depends_on.iter().map(String::as_str).map(Some).collect();
-    let required_labels: Vec<Option<&str>> =
-        input.required_labels.iter().map(String::as_str).map(Some).collect();
+    let prepared: Vec<PreparedJobInsert<'_>> = inputs
+        .iter()
+        .map(|input| PreparedJobInsert {
+            public_id: crate::types::Uuidv7::new(now),
+            depends_on: input.depends_on.iter().map(String::as_str).map(Some).collect(),
+            required_labels: input.required_labels.iter().map(String::as_str).map(Some).collect(),
+        })
+        .collect();
+    let rows: Vec<_> = inputs
+        .iter()
+        .zip(prepared.iter())
+        .map(|(input, item)| {
+            (
+                crate::schema::jobs::public_id.eq(item.public_id),
+                crate::schema::jobs::run_id.eq(input.run_id),
+                crate::schema::jobs::target_id.eq(input.target_id),
+                crate::schema::jobs::name.eq(&input.name),
+                crate::schema::jobs::kind.eq(input.kind),
+                crate::schema::jobs::depends_on.eq(&item.depends_on),
+                crate::schema::jobs::required_arch.eq(input.required_arch),
+                crate::schema::jobs::required_labels.eq(&item.required_labels),
+                crate::schema::jobs::spec_json.eq(&input.spec_json),
+                crate::schema::jobs::state.eq(crate::types::JobState::Queued),
+                crate::schema::jobs::attempt.eq(zero_attempt),
+                crate::schema::jobs::max_attempts.eq(input.max_attempts),
+                crate::schema::jobs::worker_id.eq(Option::<crate::types::WorkerId>::None),
+                crate::schema::jobs::lease_id.eq(zero_lease),
+                crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
+                crate::schema::jobs::github_check_run_id
+                    .eq(Option::<crate::types::PositiveBigint>::None),
+                crate::schema::jobs::summary_markdown
+                    .eq(Option::<crate::types::SummaryMarkdown>::None),
+                crate::schema::jobs::summary_json.eq(&empty_summary),
+                crate::schema::jobs::exit_code.eq(Option::<i32>::None),
+                crate::schema::jobs::created_at.eq(now),
+                crate::schema::jobs::started_at.eq(Option::<time::OffsetDateTime>::None),
+                crate::schema::jobs::stopping_at.eq(Option::<time::OffsetDateTime>::None),
+                crate::schema::jobs::finished_at.eq(Option::<time::OffsetDateTime>::None),
+                crate::schema::jobs::updated_at.eq(now),
+            )
+        })
+        .collect();
+    let count =
+        u16::try_from(rows.len()).unwrap_or_else(|_| unreachable!("checked <= JOBS_PER_RUN_MAX"));
     diesel::insert_into(crate::schema::jobs::table)
-        .values((
-            crate::schema::jobs::public_id.eq(public_id),
-            crate::schema::jobs::run_id.eq(input.run_id),
-            crate::schema::jobs::target_id.eq(input.target_id),
-            crate::schema::jobs::name.eq(&input.name),
-            crate::schema::jobs::kind.eq(input.kind),
-            crate::schema::jobs::depends_on.eq(&depends_on),
-            crate::schema::jobs::required_arch.eq(input.required_arch),
-            crate::schema::jobs::required_labels.eq(&required_labels),
-            crate::schema::jobs::spec_json.eq(&input.spec_json),
-            crate::schema::jobs::state.eq(crate::types::JobState::Queued),
-            crate::schema::jobs::attempt.eq(zero_attempt),
-            crate::schema::jobs::max_attempts.eq(input.max_attempts),
-            crate::schema::jobs::worker_id.eq(Option::<crate::types::WorkerId>::None),
-            crate::schema::jobs::lease_id.eq(zero_lease),
-            crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
-            crate::schema::jobs::github_check_run_id
-                .eq(Option::<crate::types::PositiveBigint>::None),
-            crate::schema::jobs::summary_markdown.eq(Option::<crate::types::SummaryMarkdown>::None),
-            crate::schema::jobs::summary_json.eq(empty_summary),
-            crate::schema::jobs::exit_code.eq(Option::<i32>::None),
-            crate::schema::jobs::created_at.eq(now),
-            crate::schema::jobs::started_at.eq(Option::<time::OffsetDateTime>::None),
-            crate::schema::jobs::stopping_at.eq(Option::<time::OffsetDateTime>::None),
-            crate::schema::jobs::finished_at.eq(Option::<time::OffsetDateTime>::None),
-            crate::schema::jobs::updated_at.eq(now),
-        ))
+        .values(rows)
         .returning(JobRow::as_returning())
-        .get_one(connection)
+        .get_exact(connection, count)
         .await
 }
 
