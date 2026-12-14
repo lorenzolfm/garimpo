@@ -8,7 +8,7 @@
 
   const inputClass =
     "w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs " +
-    "text-zinc-100 placeholder:text-zinc-600 focus:border-amber-400 focus:outline-none";
+    "text-zinc-100 placeholder:text-fg-muted focus:border-amber-400 focus:outline-none";
 </script>
 
 <section class="space-y-6">
@@ -69,26 +69,27 @@
               {#if !project.enabled}
                 <span
                   class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
-                         uppercase text-zinc-500"
+                         uppercase text-fg-muted"
                 >
                   disabled
                 </span>
               {/if}
             </div>
-            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-400">
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-secondary">
               <a
                 href={`https://github.com/${project.repository}`}
-                class="font-mono text-zinc-400 hover:text-zinc-200"
+                class="inline-flex min-h-7 items-center py-1 font-mono text-fg-secondary
+                       hover:text-fg-primary"
                 rel="noreferrer"
                 target="_blank">{project.repository}</a
               >
               {#if project.trustedAuthors.length > 0}
-                <span class="font-mono text-[11px] text-zinc-500">
+                <span class="font-mono text-[11px] text-fg-muted">
                   trusted: {project.trustedAuthors.join(", ")}
                 </span>
               {/if}
               {#if project.labels.length > 0}
-                <span class="font-mono text-[11px] text-zinc-500">
+                <span class="font-mono text-[11px] text-fg-muted">
                   labels: {project.labels.join(", ")}
                 </span>
               {/if}
@@ -101,8 +102,8 @@
               </p>
             {/if}
             {#if project.managedInGit}
-              <p class="text-[11px] text-zinc-500">
-                Read-only; edit <code class="font-mono text-zinc-400">projects.toml</code> in git.
+              <p class="text-[11px] text-fg-muted">
+                Read-only; edit <code class="font-mono text-fg-secondary">projects.toml</code> in git.
               </p>
             {/if}
             {#if form?.action === "run" && form.projectId === project.id && form.problem}
@@ -123,11 +124,11 @@
             }}
           >
             <input type="hidden" name="projectId" value={project.id} />
-            <label class="flex flex-col gap-1 text-[11px] text-zinc-500">
+            <label class="flex flex-col gap-1 text-[11px] text-fg-secondary">
               branch
               <input name="branch" value="main" required class={`${inputClass} w-32`} />
             </label>
-            <label class="flex flex-col gap-1 text-[11px] text-zinc-500">
+            <label class="flex flex-col gap-1 text-[11px] text-fg-secondary">
               commit (optional)
               <input
                 name="sha"
@@ -213,7 +214,7 @@
         <input type="checkbox" name="private" class="accent-amber-400" />
         private repository
       </label>
-      <p class="text-xs text-zinc-500 sm:col-span-2">
+      <p class="text-xs text-fg-muted sm:col-span-2">
         Saved with the trust policy "trusted authors only: the owner, no forks".
       </p>
       {#if form?.action === "upsert" && form.problem}

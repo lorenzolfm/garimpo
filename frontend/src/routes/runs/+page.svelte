@@ -44,7 +44,9 @@
   {:else}
     <div class="overflow-x-auto rounded-lg border border-zinc-800">
       <table class="w-full text-left text-sm">
-        <thead class="bg-zinc-900/80 font-mono text-[11px] uppercase tracking-wider text-zinc-500">
+        <thead
+          class="bg-zinc-900/80 font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+        >
           <tr>
             <th class="px-4 py-2.5">run</th>
             <th class="px-4 py-2.5">state</th>
@@ -60,7 +62,10 @@
           {#each data.runs as run (run.id)}
             <tr class="hover:bg-zinc-900">
               <td class="px-4 py-2.5 font-mono">
-                <a href={`/runs/${run.id}`} class="text-amber-300 hover:text-amber-200">#{run.id}</a
+                <a
+                  href={`/runs/${run.id}`}
+                  class="inline-flex min-h-7 min-w-7 items-center py-1 text-amber-300
+                         hover:text-amber-200">#{run.id}</a
                 >
               </td>
               <td class="px-4 py-2.5">

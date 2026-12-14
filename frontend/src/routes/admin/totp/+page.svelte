@@ -181,7 +181,8 @@
                 <button
                   type="button"
                   onclick={() => copyText("secret", enrollment?.secret ?? "")}
-                  class="text-xs text-amber-400 hover:text-amber-300"
+                  class="inline-flex min-h-9 items-center rounded px-2 text-xs font-medium
+                         text-amber-400 transition-colors hover:bg-zinc-800/60 hover:text-amber-300"
                 >
                   {copiedLabel === "secret" ? "Copied" : "Copy secret"}
                 </button>
@@ -203,7 +204,8 @@
               <button
                 type="button"
                 onclick={() => copyText("uri", enrollment?.otpauthUri ?? "")}
-                class="text-xs text-amber-400 hover:text-amber-300"
+                class="inline-flex min-h-9 items-center rounded px-2 text-xs font-medium
+                       text-amber-400 transition-colors hover:bg-zinc-800/60 hover:text-amber-300"
               >
                 {copiedLabel === "uri" ? "Copied" : "Copy URI"}
               </button>
@@ -273,7 +275,8 @@
               autocomplete="one-time-code"
               placeholder="123456"
               class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-sm
-                     text-zinc-100 placeholder-zinc-500 focus:border-amber-400 focus:outline-none"
+                     text-zinc-100 placeholder:text-fg-muted focus:border-amber-400
+                     focus:outline-none"
             />
           </div>
 
@@ -382,7 +385,8 @@
             autocomplete={removeSecondFactorKind === "totp" ? "one-time-code" : "off"}
             placeholder={removeSecondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
             class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-sm
-                   text-zinc-100 placeholder-zinc-500 focus:border-amber-400 focus:outline-none"
+                   text-zinc-100 placeholder:text-fg-muted focus:border-amber-400
+                   focus:outline-none"
           />
         </div>
       </div>

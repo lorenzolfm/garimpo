@@ -40,7 +40,9 @@
   {:else}
     <div class="overflow-x-auto rounded-lg border border-zinc-800">
       <table class="w-full text-left text-sm">
-        <thead class="bg-zinc-900/80 font-mono text-[11px] uppercase tracking-wider text-zinc-500">
+        <thead
+          class="bg-zinc-900/80 font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+        >
           <tr>
             <th class="px-4 py-2.5">machine</th>
             <th class="px-4 py-2.5">status</th>
