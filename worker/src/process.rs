@@ -188,13 +188,12 @@ pub(crate) struct PipedChild {
     pub(crate) stderr: tokio::process::ChildStderr,
 }
 
-pub(crate) fn spawn_scrubbed_piped<I, S>(
+fn build_scrubbed_piped_command<I, S>(
     program: &str,
     args: I,
     current_dir: Option<&std::path::Path>,
     env: &crate::secrets::ScrubbedEnv,
-    label: &str,
-) -> Result<PipedChild, String>
+) -> tokio::process::Command
 where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
@@ -210,7 +209,14 @@ where
         command.current_dir(dir);
     }
     env.apply_to_tokio_command(&mut command);
+    command
+}
 
+fn spawn_piped_command(
+    mut command: tokio::process::Command,
+    program: &str,
+    label: &str,
+) -> Result<PipedChild, String> {
     let mut child =
         command.spawn().map_err(|error| format!("failed to spawn {program}: {error}"))?;
     let Some(stdout) = child.stdout.take() else {
@@ -220,6 +226,41 @@ where
         return Err(format!("{label} stderr was not piped"));
     };
     Ok(PipedChild { child, stdout, stderr })
+}
+
+pub(crate) fn spawn_scrubbed_piped<I, S>(
+    program: &str,
+    args: I,
+    current_dir: Option<&std::path::Path>,
+    env: &crate::secrets::ScrubbedEnv,
+    label: &str,
+) -> Result<PipedChild, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let command = build_scrubbed_piped_command(program, args, current_dir, env);
+    spawn_piped_command(command, program, label)
+}
+
+pub(crate) fn spawn_scrubbed_piped_in_process_group<I, S>(
+    program: &str,
+    args: I,
+    current_dir: Option<&std::path::Path>,
+    env: &crate::secrets::ScrubbedEnv,
+    label: &str,
+) -> Result<PipedChild, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    #[cfg(unix)]
+    let mut command = build_scrubbed_piped_command(program, args, current_dir, env);
+    #[cfg(not(unix))]
+    let command = build_scrubbed_piped_command(program, args, current_dir, env);
+    #[cfg(unix)]
+    command.process_group(0);
+    spawn_piped_command(command, program, label)
 }
 
 #[cfg(test)]

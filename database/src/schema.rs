@@ -126,6 +126,26 @@ pub mod sql_types {
     pub struct Hostname;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "insight_action"))]
+    pub struct InsightAction;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "insight_metric"))]
+    pub struct InsightMetric;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "insight_scope_kind"))]
+    pub struct InsightScopeKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "insight_state"))]
+    pub struct InsightState;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "insight_title"))]
+    pub struct InsightTitle;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "job_kind"))]
     pub struct JobKind;
 
@@ -535,6 +555,48 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
+    use super::sql_types::InsightMetric;
+    use super::sql_types::InsightScopeKind;
+    use super::sql_types::NonEmptyText;
+    use super::sql_types::InsightTitle;
+    use super::sql_types::InsightAction;
+    use super::sql_types::NonNegativeInteger;
+    use super::sql_types::PositiveSmallint;
+    use super::sql_types::PositiveInteger;
+    use super::sql_types::InsightState;
+
+    insights (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        project_id -> Int8,
+        metric -> InsightMetric,
+        scope_kind -> InsightScopeKind,
+        scope_value -> Nullable<NonEmptyText>,
+        title -> InsightTitle,
+        action -> InsightAction,
+        baseline_value -> Float8,
+        baseline_window_start -> Timestamptz,
+        baseline_window_end -> Timestamptz,
+        baseline_sample_count -> NonNegativeInteger,
+        threshold_ratio -> Float8,
+        reflect_window_days -> PositiveSmallint,
+        reflect_min_runs -> PositiveInteger,
+        github_issue_number -> Nullable<PositiveInteger>,
+        state -> InsightState,
+        tracking_started_at -> Nullable<Timestamptz>,
+        result_value -> Nullable<Float8>,
+        result_window_start -> Nullable<Timestamptz>,
+        result_window_end -> Nullable<Timestamptz>,
+        result_sample_count -> Nullable<NonNegativeInteger>,
+        evaluated_at -> Nullable<Timestamptz>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
     use super::sql_types::ArtifactKind;
     use super::sql_types::ArtifactRelativePath;
     use super::sql_types::NonNegativeBigint;
@@ -863,6 +925,7 @@ diesel::joinable!(admin_user_totps -> admin_user_totp_enrolments (enrolment_id))
 diesel::joinable!(admin_user_totps -> admin_users (admin_user_id));
 diesel::joinable!(cron_runs -> crons (key));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
+diesel::joinable!(insights -> projects (project_id));
 diesel::joinable!(job_artifacts -> jobs (job_id));
 diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(jobs -> runs (run_id));

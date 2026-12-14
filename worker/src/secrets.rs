@@ -124,10 +124,62 @@ impl SecretStore {
     }
 }
 
+const PREFIX_BLOOM_WORDS: usize = 64;
+const STREAM_COMPACT_MIN_BYTES: usize = 4096;
+
+#[derive(Debug, Clone)]
+struct PrefixFilter {
+    has_short: bool,
+    short_first_bytes: [bool; 256],
+    has_long: bool,
+    long_bloom: [u64; PREFIX_BLOOM_WORDS],
+}
+
+impl PrefixFilter {
+    fn from_patterns(patterns: &[Vec<u8>]) -> Self {
+        let mut has_short = false;
+        let mut short_first_bytes = [false; 256];
+        let mut has_long = false;
+        let mut long_bloom = [0_u64; PREFIX_BLOOM_WORDS];
+        for pattern in patterns {
+            if let Some(&prefix) = pattern.first_chunk::<4>() {
+                has_long = true;
+                let (word, bit) = Self::long_bit(prefix);
+                long_bloom[word] |= bit;
+            } else if let Some(&first) = pattern.first() {
+                has_short = true;
+                short_first_bytes[usize::from(first)] = true;
+            }
+        }
+        Self { has_short, short_first_bytes, has_long, long_bloom }
+    }
+
+    fn long_bit(prefix: [u8; 4]) -> (usize, u64) {
+        let hash = u32::from_ne_bytes(prefix).wrapping_mul(0x9e37_79b1) >> 20;
+        let index = usize::try_from(hash).unwrap_or(0);
+        let word = index >> 6;
+        assert!(word < PREFIX_BLOOM_WORDS);
+        (word, 1_u64 << (index & 63))
+    }
+
+    fn matches_short(&self, byte: u8) -> bool {
+        self.short_first_bytes[usize::from(byte)]
+    }
+
+    fn matches_long(&self, prefix: [u8; 4]) -> bool {
+        let (word, bit) = Self::long_bit(prefix);
+        (self.long_bloom[word] & bit) != 0
+    }
+}
+
 #[derive(Debug, Clone)]
 enum MaskerEngine {
     Empty,
-    Active { automaton: aho_corasick::AhoCorasick, max_pattern_len: std::num::NonZeroUsize },
+    Active {
+        automaton: aho_corasick::AhoCorasick,
+        max_pattern_len: std::num::NonZeroUsize,
+        prefix_filter: Box<PrefixFilter>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -159,12 +211,25 @@ impl SecretMasker {
                 || SecretMaskerError("non-empty secret set had zero length".to_owned()),
             )?;
         let pattern_list: Vec<Vec<u8>> = patterns.into_iter().collect();
+        let prefix_filter = PrefixFilter::from_patterns(&pattern_list);
         let automaton = aho_corasick::AhoCorasickBuilder::new()
             .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+            .kind(Some(aho_corasick::AhoCorasickKind::DFA))
             .build(&pattern_list)
+            .or_else(|_| {
+                aho_corasick::AhoCorasickBuilder::new()
+                    .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+                    .build(&pattern_list)
+            })
             .map_err(|error| SecretMaskerError(error.to_string()))?;
 
-        Ok(Self { engine: MaskerEngine::Active { automaton, max_pattern_len: max_len } })
+        Ok(Self {
+            engine: MaskerEngine::Active {
+                automaton,
+                max_pattern_len: max_len,
+                prefix_filter: Box::new(prefix_filter),
+            },
+        })
     }
 
     #[must_use]
@@ -198,7 +263,13 @@ impl SecretMasker {
 
     #[must_use]
     pub fn new_stream(&self) -> StreamMasker<'_> {
-        StreamMasker { masker: self, pending: Vec::new() }
+        StreamMasker {
+            masker: self,
+            pending: Vec::new(),
+            head: 0,
+            short_candidates: std::collections::VecDeque::new(),
+            long_candidates: std::collections::VecDeque::new(),
+        }
     }
 }
 
@@ -242,6 +313,9 @@ fn collect_secret_patterns(raw: &str, patterns: &mut std::collections::BTreeSet<
 pub struct StreamMasker<'a> {
     masker: &'a SecretMasker,
     pending: Vec<u8>,
+    head: usize,
+    short_candidates: std::collections::VecDeque<usize>,
+    long_candidates: std::collections::VecDeque<usize>,
 }
 
 impl Drop for StreamMasker<'_> {
@@ -251,39 +325,122 @@ impl Drop for StreamMasker<'_> {
 }
 
 impl StreamMasker<'_> {
+    fn record_candidates(&mut self, prefix_filter: &PrefixFilter, old_len: usize) {
+        if prefix_filter.has_short {
+            for pos in old_len..self.pending.len() {
+                if prefix_filter.matches_short(self.pending[pos]) {
+                    self.short_candidates.push_back(pos);
+                }
+            }
+        }
+        if prefix_filter.has_long && self.pending.len() >= 4 {
+            let start = old_len.saturating_sub(3).max(self.head);
+            let last = self.pending.len() - 4;
+            if start <= last {
+                for pos in start..=last {
+                    let prefix = [
+                        self.pending[pos],
+                        self.pending[pos + 1],
+                        self.pending[pos + 2],
+                        self.pending[pos + 3],
+                    ];
+                    if prefix_filter.matches_long(prefix) {
+                        self.long_candidates.push_back(pos);
+                    }
+                }
+            }
+        }
+    }
+
+    fn discard_candidates_before(&mut self, offset: usize) {
+        while self.short_candidates.front().is_some_and(|&pos| pos < offset) {
+            self.short_candidates.pop_front();
+        }
+        while self.long_candidates.front().is_some_and(|&pos| pos < offset) {
+            self.long_candidates.pop_front();
+        }
+    }
+
+    fn next_candidate(&self) -> Option<usize> {
+        match (self.short_candidates.front().copied(), self.long_candidates.front().copied()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn compact_if_needed(&mut self, hold: usize) {
+        let threshold = hold.max(STREAM_COMPACT_MIN_BYTES);
+        if self.head < threshold || self.head.saturating_mul(2) < self.pending.len() {
+            return;
+        }
+        let shift = self.head;
+        let remaining = self.pending.len() - shift;
+        self.pending.copy_within(shift.., 0);
+        self.pending[remaining..].zeroize();
+        self.pending.truncate(remaining);
+        for pos in &mut self.short_candidates {
+            *pos -= shift;
+        }
+        for pos in &mut self.long_candidates {
+            *pos -= shift;
+        }
+        self.head = 0;
+    }
+
     #[must_use]
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
-        let MaskerEngine::Active { automaton, max_pattern_len } = &self.masker.engine else {
+        let MaskerEngine::Active { automaton, max_pattern_len, prefix_filter } =
+            &self.masker.engine
+        else {
             return chunk.to_vec();
         };
         if chunk.is_empty() {
             return Vec::new();
         }
 
+        let old_len = self.pending.len();
         self.pending.extend_from_slice(chunk);
+        self.record_candidates(prefix_filter, old_len);
+
         let hold = max_pattern_len.get().saturating_sub(1);
-        if self.pending.len() <= hold {
+        let available = self.pending.len() - self.head;
+        if available <= hold {
             return Vec::new();
         }
         let safe_end = self.pending.len() - hold;
-        assert!(safe_end > 0);
+        assert!(safe_end > self.head);
         assert!(safe_end <= self.pending.len());
 
-        let mut output = Vec::with_capacity(safe_end);
-        let mut cursor = 0usize;
+        self.discard_candidates_before(self.head);
+        let Some(first_candidate) = self.next_candidate().filter(|&pos| pos < safe_end) else {
+            let output = self.pending[self.head..safe_end].to_vec();
+            self.head = safe_end;
+            self.discard_candidates_before(self.head);
+            self.compact_if_needed(hold);
+            return output;
+        };
+
+        assert!(first_candidate >= self.head);
+        let mut output = Vec::with_capacity(safe_end - self.head);
+        output.extend_from_slice(&self.pending[self.head..first_candidate]);
+        let mut cursor = first_candidate;
         let mut remainder_start = safe_end;
 
-        for mat in automaton.find_iter(&self.pending) {
-            if mat.start() >= safe_end {
+        for mat in automaton.find_iter(&self.pending[first_candidate..]) {
+            let abs_start = first_candidate + mat.start();
+            let abs_end = first_candidate + mat.end();
+            if abs_start >= safe_end {
                 break;
             }
-            if mat.end() <= safe_end {
-                output.extend_from_slice(&self.pending[cursor..mat.start()]);
+            if abs_end <= safe_end {
+                output.extend_from_slice(&self.pending[cursor..abs_start]);
                 output.extend_from_slice(REDACTED_BYTES);
-                cursor = mat.end();
+                cursor = abs_end;
             } else {
-                output.extend_from_slice(&self.pending[cursor..mat.start()]);
-                remainder_start = mat.start();
+                output.extend_from_slice(&self.pending[cursor..abs_start]);
+                remainder_start = abs_start;
                 cursor = remainder_start;
                 break;
             }
@@ -296,20 +453,28 @@ impl StreamMasker<'_> {
             output.extend_from_slice(&self.pending[cursor..remainder_start]);
         }
 
-        let remaining = self.pending.split_off(remainder_start);
-        self.pending.zeroize();
-        self.pending = remaining;
+        self.head = remainder_start;
+        self.discard_candidates_before(self.head);
+        self.compact_if_needed(hold);
         output
     }
 
     #[must_use]
     pub fn finish(&mut self) -> Vec<u8> {
-        if self.pending.is_empty() {
+        if self.head >= self.pending.len() {
+            self.pending.zeroize();
+            self.pending.clear();
+            self.head = 0;
+            self.short_candidates.clear();
+            self.long_candidates.clear();
             return Vec::new();
         }
-        let mut tail = std::mem::take(&mut self.pending);
-        let masked = self.masker.mask_bytes(&tail);
-        tail.zeroize();
+        let masked = self.masker.mask_bytes(&self.pending[self.head..]);
+        self.pending.zeroize();
+        self.pending.clear();
+        self.head = 0;
+        self.short_candidates.clear();
+        self.long_candidates.clear();
         masked
     }
 }
@@ -499,6 +664,7 @@ pub struct WorkerRuntimeEnv {
     pub path: String,
     pub nix_remote: Option<String>,
     pub ssl_cert_file: Option<String>,
+    pub xdg_cache_home: Option<String>,
 }
 
 impl Default for WorkerRuntimeEnv {
@@ -507,8 +673,75 @@ impl Default for WorkerRuntimeEnv {
             path: DEFAULT_SAFE_PATH.to_owned(),
             nix_remote: Some("daemon".to_owned()),
             ssl_cert_file: None,
+            xdg_cache_home: None,
         }
     }
+}
+
+fn is_writable_dir(dir: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.permissions().readonly() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        rustix::fs::accessat(
+            rustix::fs::CWD,
+            dir,
+            rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+            rustix::fs::AtFlags::EACCESS,
+        )
+        .is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn is_usable_home_dir(path: &str) -> bool {
+    let dir = std::path::Path::new(path);
+    if !dir.is_absolute() {
+        return false;
+    }
+    let cache_dir = dir.join(".cache");
+    match std::fs::symlink_metadata(&cache_dir) {
+        Ok(_) => is_writable_dir(&cache_dir),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => is_writable_dir(dir),
+        Err(_) => false,
+    }
+}
+
+fn resolve_xdg_cache_home(
+    xdg_cache_home: Option<String>,
+    worker_state_dir: Option<String>,
+    home: Option<String>,
+) -> Option<String> {
+    let resolved = xdg_cache_home
+        .filter(|path| std::path::Path::new(path).is_absolute())
+        .or_else(|| {
+            worker_state_dir.filter(|path| std::path::Path::new(path).is_absolute()).map(
+                |state_dir| {
+                    std::path::PathBuf::from(state_dir)
+                        .join(crate::agent::CACHE_DIR)
+                        .display()
+                        .to_string()
+                },
+            )
+        })
+        .or_else(|| {
+            home.filter(|path| std::path::Path::new(path).is_absolute())
+                .map(|home| std::path::PathBuf::from(home).join(".cache").display().to_string())
+        });
+    if let Some(path) = &resolved {
+        assert!(
+            std::path::Path::new(path).is_absolute(),
+            "resolved XDG_CACHE_HOME must be absolute"
+        );
+    }
+    resolved
 }
 
 impl WorkerRuntimeEnv {
@@ -516,14 +749,19 @@ impl WorkerRuntimeEnv {
     pub fn from_host_minimal() -> Self {
         #[expect(
             clippy::disallowed_methods,
-            reason = "captures only PATH, NIX_REMOTE, and SSL_CERT_FILE for child env"
+            reason = "captures PATH, NIX_REMOTE, SSL_CERT_FILE, and XDG_CACHE_HOME for child env"
         )]
         let read = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
 
         let path = read("PATH").unwrap_or_else(|| DEFAULT_SAFE_PATH.to_owned());
         let nix_remote = read("NIX_REMOTE").or_else(|| Some("daemon".to_owned()));
         let ssl_cert_file = read("NIX_SSL_CERT_FILE").or_else(|| read("SSL_CERT_FILE"));
-        Self { path, nix_remote, ssl_cert_file }
+        let xdg_cache_home = resolve_xdg_cache_home(
+            read("XDG_CACHE_HOME"),
+            read("GARIMPO_WORKER_STATE_DIR"),
+            read("HOME").filter(|home| is_usable_home_dir(home)),
+        );
+        Self { path, nix_remote, ssl_cert_file, xdg_cache_home }
     }
 }
 
@@ -567,6 +805,9 @@ impl ScrubbedEnv {
         if include_nix_vars {
             if let Some(nix_remote) = &runtime.nix_remote {
                 vars.insert("NIX_REMOTE".to_owned(), nix_remote.clone());
+            }
+            if let Some(xdg_cache_home) = &runtime.xdg_cache_home {
+                vars.insert("XDG_CACHE_HOME".to_owned(), xdg_cache_home.clone());
             }
             if let Some(cert_file) = &runtime.ssl_cert_file {
                 vars.insert("NIX_SSL_CERT_FILE".to_owned(), cert_file.clone());
@@ -892,5 +1133,152 @@ mod tests {
             "### `build`\n\n#### Failure Logs\n\n````text\n\
              has ``` ticks and [REDACTED]\n````\n"
         );
+    }
+
+    #[test]
+    fn streams_large_payload_with_short_and_multiline_secrets_identically_to_mask_bytes() {
+        let short = crate::secrets::SecretValue::new("x9z");
+        let multiline = crate::secrets::SecretValue::new(format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----",
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC".repeat(60)
+        ));
+        let token = crate::secrets::SecretValue::new("ghp_StreamingCompactionSecret_987654321");
+        let masker =
+            crate::secrets::SecretMasker::from_secrets([&short, &multiline, &token]).unwrap();
+
+        let filler = "Compiling serde_json v1.0.154 (/build/source)\n";
+        let mut payload = String::new();
+        for i in 0..400 {
+            payload.push_str(filler);
+            if i == 100 {
+                payload.push_str("short=");
+                payload.push_str(short.expose());
+                payload.push('\n');
+            }
+            if i == 200 {
+                payload.push_str("token=");
+                payload.push_str(token.expose());
+                payload.push('\n');
+            }
+            if i == 300 {
+                payload.push_str(multiline.expose());
+                payload.push('\n');
+            }
+        }
+
+        let expected = masker.mask_bytes(payload.as_bytes());
+        for chunk_size in [1usize, 7, 37, 97, 4096] {
+            let mut stream = masker.new_stream();
+            let mut combined = Vec::with_capacity(expected.len());
+            for chunk in payload.as_bytes().chunks(chunk_size) {
+                combined.extend_from_slice(&stream.push(chunk));
+            }
+            combined.extend_from_slice(&stream.finish());
+            assert_eq!(combined, expected, "mismatch for chunk_size={chunk_size}");
+        }
+    }
+
+    #[test]
+    fn scrubbed_env_forwards_xdg_cache_home_for_nix_invocations() {
+        let runtime = crate::secrets::WorkerRuntimeEnv {
+            xdg_cache_home: Some("/var/lib/garimpo-worker/cache".to_owned()),
+            ..crate::secrets::WorkerRuntimeEnv::default()
+        };
+        let with_nix = crate::secrets::ScrubbedEnv::build(
+            &runtime,
+            std::path::Path::new("/tmp/home"),
+            std::path::Path::new("/tmp/tmp"),
+            &std::collections::BTreeMap::new(),
+            &[],
+            true,
+        );
+        assert_eq!(
+            with_nix.vars().get("XDG_CACHE_HOME").map(String::as_str),
+            Some("/var/lib/garimpo-worker/cache")
+        );
+        let without_nix = crate::secrets::ScrubbedEnv::build(
+            &runtime,
+            std::path::Path::new("/tmp/home"),
+            std::path::Path::new("/tmp/tmp"),
+            &std::collections::BTreeMap::new(),
+            &[],
+            false,
+        );
+        assert!(!without_nix.vars().contains_key("XDG_CACHE_HOME"));
+    }
+
+    #[test]
+    fn resolve_xdg_cache_home_prefers_explicit_then_state_dir_then_home() {
+        assert_eq!(
+            crate::secrets::resolve_xdg_cache_home(
+                Some("/explicit/cache".to_owned()),
+                Some("/var/lib/garimpo-worker".to_owned()),
+                Some("/home/user".to_owned()),
+            ),
+            Some("/explicit/cache".to_owned()),
+        );
+        assert_eq!(
+            crate::secrets::resolve_xdg_cache_home(
+                None,
+                Some("/var/lib/garimpo-worker".to_owned()),
+                Some("/var/empty".to_owned()),
+            ),
+            Some("/var/lib/garimpo-worker/cache".to_owned()),
+        );
+        assert_eq!(
+            crate::secrets::resolve_xdg_cache_home(None, None, Some("/home/user".to_owned())),
+            Some("/home/user/.cache".to_owned()),
+        );
+        assert_eq!(
+            crate::secrets::resolve_xdg_cache_home(
+                Some("relative/cache".to_owned()),
+                Some("relative/state".to_owned()),
+                Some("relative/home".to_owned()),
+            ),
+            None,
+        );
+        assert_eq!(crate::secrets::resolve_xdg_cache_home(None, None, None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usable_home_dir_rejects_missing_and_readonly_directories() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!("garimpo-home-{}", uuid::Uuid::new_v4()));
+        let writable = root.join("writable");
+        let readonly = root.join("readonly");
+        let readonly_cache = root.join("readonly-cache");
+        let file_cache = root.join("file-cache");
+        let missing = root.join("homeless-shelter");
+        std::fs::create_dir_all(&writable).unwrap();
+        std::fs::create_dir_all(&readonly).unwrap();
+        std::fs::create_dir_all(readonly_cache.join(".cache")).unwrap();
+        std::fs::create_dir_all(&file_cache).unwrap();
+        std::fs::write(file_cache.join(".cache"), b"not a dir").unwrap();
+        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(
+            readonly_cache.join(".cache"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+
+        assert!(crate::secrets::is_usable_home_dir(&writable.display().to_string()));
+        assert!(!crate::secrets::is_usable_home_dir(&readonly.display().to_string()));
+        assert!(!crate::secrets::is_usable_home_dir(&readonly_cache.display().to_string()));
+        assert!(!crate::secrets::is_usable_home_dir(&file_cache.display().to_string()));
+        assert!(!crate::secrets::is_usable_home_dir(&missing.display().to_string()));
+        assert!(!crate::secrets::is_usable_home_dir("relative/home"));
+        if !rustix::process::geteuid().is_root() {
+            assert!(!crate::secrets::is_usable_home_dir("/"));
+        }
+
+        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            readonly_cache.join(".cache"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
