@@ -390,6 +390,28 @@ pub fn markdown_fence_for(content: &str) -> String {
 }
 
 #[must_use]
+pub(crate) fn finalize_check_run_summary(
+    mut summary: String,
+    include_failure_logs: bool,
+    tail_text: &str,
+    masker: &SecretMasker,
+) -> String {
+    if include_failure_logs && !tail_text.trim().is_empty() {
+        let fence = markdown_fence_for(tail_text);
+        summary.push_str("\n#### Failure Logs\n\n");
+        summary.push_str(&fence);
+        summary.push_str("text\n");
+        summary.push_str(tail_text);
+        if !summary.ends_with('\n') {
+            summary.push('\n');
+        }
+        summary.push_str(&fence);
+        summary.push('\n');
+    }
+    sanitize_check_run_summary(&summary, masker, CHECK_RUN_MAX_BYTES)
+}
+
+#[must_use]
 pub fn truncate_utf8_markdown(input: &str, max_bytes: usize) -> String {
     const NOTICE: &str = "\n...[truncated]";
 
@@ -835,6 +857,40 @@ mod tests {
                 crate::secrets::SecretValue::new("ghs_validtoken"),
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn finalize_check_run_summary_conditionally_appends_fenced_masked_failure_logs() {
+        let secret = crate::secrets::SecretValue::new("ghs_FailureLogSecret12345");
+        let masker = crate::secrets::SecretMasker::from_secrets([&secret]).unwrap();
+
+        let excluded = crate::secrets::finalize_check_run_summary(
+            "### `build`\n".to_owned(),
+            false,
+            "error line",
+            &masker,
+        );
+        assert_eq!(excluded, "### `build`\n");
+
+        let blank_tail = crate::secrets::finalize_check_run_summary(
+            "### `build`\n".to_owned(),
+            true,
+            "   \n\t ",
+            &masker,
+        );
+        assert_eq!(blank_tail, "### `build`\n");
+
+        let included = crate::secrets::finalize_check_run_summary(
+            "### `build`\n".to_owned(),
+            true,
+            "has ``` ticks and ghs_FailureLogSecret12345",
+            &masker,
+        );
+        assert_eq!(
+            included,
+            "### `build`\n\n#### Failure Logs\n\n````text\n\
+             has ``` ticks and [REDACTED]\n````\n"
         );
     }
 }

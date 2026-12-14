@@ -181,6 +181,47 @@ pub async fn run(step: &Step<'_>, logs: &crate::upload::Sender, stopper: &mut St
     end
 }
 
+#[derive(Debug)]
+pub(crate) struct PipedChild {
+    pub(crate) child: tokio::process::Child,
+    pub(crate) stdout: tokio::process::ChildStdout,
+    pub(crate) stderr: tokio::process::ChildStderr,
+}
+
+pub(crate) fn spawn_scrubbed_piped<I, S>(
+    program: &str,
+    args: I,
+    current_dir: Option<&std::path::Path>,
+    env: &crate::secrets::ScrubbedEnv,
+    label: &str,
+) -> Result<PipedChild, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(dir) = current_dir {
+        command.current_dir(dir);
+    }
+    env.apply_to_tokio_command(&mut command);
+
+    let mut child =
+        command.spawn().map_err(|error| format!("failed to spawn {program}: {error}"))?;
+    let Some(stdout) = child.stdout.take() else {
+        return Err(format!("{label} stdout was not piped"));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        return Err(format!("{label} stderr was not piped"));
+    };
+    Ok(PipedChild { child, stdout, stderr })
+}
+
 #[cfg(test)]
 mod tests {
     #[tokio::test]
@@ -217,5 +258,50 @@ mod tests {
             log.extend_from_slice(&bytes);
         }
         assert_eq!(String::from_utf8(log).unwrap(), "token [REDACTED] done\n");
+    }
+
+    #[tokio::test]
+    async fn spawn_scrubbed_piped_runs_with_scrubbed_env_and_formats_spawn_error() {
+        use tokio::io::AsyncReadExt as _;
+
+        let runtime = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let scrubbed = crate::secrets::ScrubbedEnv::build(
+            &runtime,
+            std::path::Path::new("/tmp"),
+            std::path::Path::new("/tmp"),
+            &std::collections::BTreeMap::new(),
+            &[],
+            false,
+        );
+        let crate::process::PipedChild { mut child, mut stdout, mut stderr } =
+            crate::process::spawn_scrubbed_piped(
+                "sh",
+                ["-c", "printf 'ok:%s' \"$GARIMPO\"; printf 'err' >&2"],
+                Some(std::path::Path::new("/")),
+                &scrubbed,
+                "test-step",
+            )
+            .unwrap();
+        let mut out = String::new();
+        let mut err = String::new();
+        stdout.read_to_string(&mut out).await.unwrap();
+        stderr.read_to_string(&mut err).await.unwrap();
+        let status = child.wait().await.unwrap();
+        assert!(status.success());
+        assert_eq!(out, "ok:true");
+        assert_eq!(err, "err");
+
+        let spawn_err = crate::process::spawn_scrubbed_piped(
+            "/nonexistent/garimpo-binary",
+            std::iter::empty::<&str>(),
+            None,
+            &scrubbed,
+            "missing",
+        )
+        .unwrap_err();
+        assert!(
+            spawn_err.starts_with("failed to spawn /nonexistent/garimpo-binary: "),
+            "unexpected error: {spawn_err}"
+        );
     }
 }
