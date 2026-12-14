@@ -763,8 +763,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     const HEARTBEAT_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(5);
     const RENEW_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
-    const STREAM_LOGS_TRANSACTIONS: database::Budget =
-        database::Budget::of(1 + STREAM_LOGS_CHUNKS_MAX);
+    const STREAM_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(
+        1 + STREAM_LOGS_CHUNKS_MAX.div_ceil(database::queries::ci_runs::LOG_CHUNKS_APPEND_MAX),
+    );
     const REPORT_EVAL_JOBS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const COMPLETE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(2);
 
@@ -1054,12 +1055,15 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
         let mut stream = request.into_inner();
         let mut bound_lease: Option<(database::types::JobId, database::types::LeaseId)> = None;
+        let batch_max = usize::from(database::queries::ci_runs::LOG_CHUNKS_APPEND_MAX);
+        let mut batch = Vec::with_capacity(batch_max);
+        let mut chunks_received = 0_u64;
         let mut chunks_accepted = 0_u64;
         let mut last_seq = None;
         let mut total_bytes = 0_u32;
         let mut truncated = false;
         while let Some(chunk) = stream.message().await? {
-            if chunks_accepted >= u64::from(STREAM_LOGS_CHUNKS_MAX) {
+            if chunks_received >= u64::from(STREAM_LOGS_CHUNKS_MAX) {
                 return Err(tonic::Status::resource_exhausted(
                     "stream exceeded maximum chunk count per RPC",
                 ));
@@ -1080,37 +1084,60 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             let log_stream = parse_log_stream(&chunk.stream);
             let data = database::types::ci::JobLogChunkData::try_new(chunk.data)
                 .map_err(|error| tonic::Status::invalid_argument(format!("data: {error}")))?;
-            let chunk_len = u32::try_from(data.as_bytes().len())
-                .unwrap_or_else(|_| unreachable!("log chunk max size 65536 fits in u32"));
-            match features::ci_runs::append_log_chunk(
+            batch.push(database::queries::ci_runs::LogChunkInput { stream: log_stream, data });
+            chunks_received += 1;
+            if batch.len() == batch_max {
+                let outcome = features::ci_runs::append_log_chunks(
+                    &self.state.database,
+                    worker.id,
+                    job_id,
+                    lease_id,
+                    &batch,
+                )
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+                batch.clear();
+                match outcome {
+                    database::queries::ci_runs::AppendLogChunksOutcome::Appended(appended) => {
+                        chunks_accepted += appended.chunks_accepted;
+                        last_seq = appended.last_seq.map(|seq| *seq);
+                        total_bytes = u32::try_from(*appended.total_bytes)
+                            .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32"));
+                        if appended.truncated {
+                            truncated = true;
+                            break;
+                        }
+                    },
+                    database::queries::ci_runs::AppendLogChunksOutcome::StaleLease => {
+                        return Err(tonic::Status::failed_precondition(
+                            "stale or inactive job lease",
+                        ));
+                    },
+                }
+            }
+        }
+        if !truncated && !batch.is_empty() {
+            let Some((job_id, lease_id)) = bound_lease else {
+                unreachable!("non-empty batch always binds job_id and lease_id");
+            };
+            match features::ci_runs::append_log_chunks(
                 &self.state.database,
                 worker.id,
                 job_id,
                 lease_id,
-                log_stream,
-                &data,
+                &batch,
             )
             .await
             .map_err(|error| crate::grpc::database_status(&error))?
             {
-                database::queries::ci_runs::AppendLogChunkOutcome::Appended(appended) => {
-                    chunks_accepted += 1;
-                    last_seq = Some(*appended.seq);
-                    total_bytes = u32::try_from(*appended.byte_offset)
-                        .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32"))
-                        .saturating_add(chunk_len);
-                },
-                database::queries::ci_runs::AppendLogChunkOutcome::ByteCapExceeded {
-                    last_seq: cap_seq,
-                    total_bytes: cap_bytes,
-                } => {
-                    last_seq = cap_seq.map(|seq| *seq);
-                    total_bytes = u32::try_from(*cap_bytes)
+                database::queries::ci_runs::AppendLogChunksOutcome::Appended(appended) => {
+                    chunks_accepted += appended.chunks_accepted;
+                    last_seq = appended.last_seq.map(|seq| *seq);
+                    total_bytes = u32::try_from(*appended.total_bytes)
                         .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32"));
-                    truncated = true;
-                    break;
+                    truncated = appended.truncated;
                 },
-                database::queries::ci_runs::AppendLogChunkOutcome::StaleLease => {
+                database::queries::ci_runs::AppendLogChunksOutcome::StaleLease => {
                     return Err(tonic::Status::failed_precondition("stale or inactive job lease"));
                 },
             }
