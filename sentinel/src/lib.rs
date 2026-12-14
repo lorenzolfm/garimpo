@@ -1,5 +1,6 @@
 pub mod config;
 pub mod detect;
+pub mod explain;
 pub mod finding;
 pub mod fingerprint;
 pub mod ledger;

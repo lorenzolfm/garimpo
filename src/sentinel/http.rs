@@ -79,18 +79,28 @@ impl Token {
                 reason: "holds whitespace, control or non-ASCII characters".to_owned(),
             });
         }
-        let header = zeroize::Zeroizing::new(format!("Bearer {value}"));
-        if http::HeaderValue::from_str(&header).is_err() {
+        let bearer = zeroize::Zeroizing::new(format!("Bearer {value}"));
+        if http::HeaderValue::from_str(&bearer).is_err()
+            || http::HeaderValue::from_str(value).is_err()
+        {
             return Err(Error::Token { reason: "is not a valid header value".to_owned() });
         }
-        Ok(Self(header))
+        Ok(Self(zeroize::Zeroizing::new(value.to_owned())))
     }
 
-    fn header(&self) -> http::HeaderValue {
-        let mut value = http::HeaderValue::from_str(&self.0)
+    fn bearer_header(&self) -> (http::HeaderName, http::HeaderValue) {
+        let formatted = zeroize::Zeroizing::new(format!("Bearer {}", self.0.as_str()));
+        let mut value = http::HeaderValue::from_str(&formatted)
             .unwrap_or_else(|_| unreachable!("Token::new verified the Authorization header"));
         value.set_sensitive(true);
-        value
+        (http::header::AUTHORIZATION, value)
+    }
+
+    fn named_header(&self, name: http::HeaderName) -> (http::HeaderName, http::HeaderValue) {
+        let mut value = http::HeaderValue::from_str(&self.0)
+            .unwrap_or_else(|_| unreachable!("Token::new verified the raw header value"));
+        value.set_sensitive(true);
+        (name, value)
     }
 }
 
@@ -109,9 +119,16 @@ pub struct Response {
     pub body: bytes::Bytes,
 }
 
+#[derive(Debug, Clone)]
+enum AuthHeader {
+    Bearer,
+    Raw(http::HeaderName),
+}
+
 pub struct Client {
     transport: crate::github::client::HttpTransport,
     token: Token,
+    auth_header: AuthHeader,
     accept: &'static str,
     extra: Vec<(http::HeaderName, http::HeaderValue)>,
 }
@@ -139,7 +156,13 @@ impl Client {
             TIMEOUT,
             RESPONSE_BYTES_MAX,
         )?;
-        Ok(Self { transport, token, accept, extra: Vec::new() })
+        Ok(Self { transport, token, auth_header: AuthHeader::Bearer, accept, extra: Vec::new() })
+    }
+
+    #[must_use]
+    pub fn with_auth_header(mut self, name: &'static str) -> Self {
+        self.auth_header = AuthHeader::Raw(http::HeaderName::from_static(name));
+        self
     }
 
     #[must_use]
@@ -180,12 +203,16 @@ impl Client {
         body: Option<Vec<u8>>,
     ) -> Result<Response, Error> {
         assert!(path_and_query.starts_with('/'));
+        let auth_header = match &self.auth_header {
+            AuthHeader::Raw(name) => self.token.named_header(name.clone()),
+            AuthHeader::Bearer => self.token.bearer_header(),
+        };
         let (status, response_body) = self
             .transport
             .send(crate::github::client::TransportRequest {
                 method,
                 path_and_query,
-                authorization: self.token.header(),
+                auth_header,
                 accept: self.accept,
                 user_agent: USER_AGENT,
                 extra_headers: &self.extra,

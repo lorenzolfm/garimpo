@@ -21,6 +21,7 @@ pub const MATCHER_VALUE_MAX_LEN: usize = 256;
 pub const OPENED_PER_SWEEP_MAX: u32 = 50;
 pub const OPENED_PER_DAY_MAX: u32 = 200;
 pub const COMMENTS_PER_SWEEP_MAX: u32 = 100;
+pub const MODEL_CALLS_PER_DAY_MAX: u32 = 200;
 pub const RECURRENCE_HOURS_MIN: u32 = 1;
 pub const RECURRENCE_HOURS_MAX: u32 = 24 * 30;
 pub const WINDOW_MINUTES_MIN: u32 = 1;
@@ -37,6 +38,7 @@ pub const LOG_TEMPLATES_MAX: u32 = 20;
 const DEFAULT_OPENED_PER_SWEEP: u32 = 3;
 const DEFAULT_OPENED_PER_DAY: u32 = 10;
 const DEFAULT_COMMENTS_PER_SWEEP: u32 = 5;
+const DEFAULT_MODEL_CALLS_PER_DAY: u32 = 20;
 const DEFAULT_RECURRENCE_HOURS: u32 = 24;
 const DEFAULT_WINDOW_MINUTES: u32 = 60;
 const DEFAULT_BASELINE_OFFSET_HOURS: u32 = 24;
@@ -53,6 +55,7 @@ const DEFAULT_ALERT_IDENTITY_LABELS: [&str; 1] = ["alertname"];
 const _: () = assert!(DEFAULT_OPENED_PER_SWEEP <= OPENED_PER_SWEEP_MAX);
 const _: () = assert!(DEFAULT_OPENED_PER_DAY <= OPENED_PER_DAY_MAX);
 const _: () = assert!(DEFAULT_COMMENTS_PER_SWEEP <= COMMENTS_PER_SWEEP_MAX);
+const _: () = assert!(DEFAULT_MODEL_CALLS_PER_DAY <= MODEL_CALLS_PER_DAY_MAX);
 const _: () = assert!(DEFAULT_SAMPLE_LINES <= SAMPLE_LINES_MAX);
 const _: () = assert!(DEFAULT_LOG_TEMPLATES <= LOG_TEMPLATES_MAX);
 const _: () = assert!(DEFAULT_LEVELS.len() <= LEVELS_MAX);
@@ -247,10 +250,12 @@ pub struct Policy {
     pub(crate) default_repo: Repo,
     pub(crate) default_evidence: EvidencePolicy,
     pub(crate) grafana_url: Option<GrafanaUrl>,
+    pub(crate) garimpo_url: Option<GarimpoUrl>,
     pub(crate) min_severity: crate::finding::Severity,
     pub(crate) max_opened_per_sweep: u32,
     pub(crate) max_opened_per_day: u32,
     pub(crate) max_comments_per_sweep: u32,
+    pub(crate) max_model_calls_per_day: u32,
     pub(crate) recurrence_after_hours: u32,
 }
 
@@ -271,6 +276,11 @@ impl Policy {
     }
 
     #[must_use]
+    pub const fn garimpo_url(&self) -> Option<&GarimpoUrl> {
+        self.garimpo_url.as_ref()
+    }
+
+    #[must_use]
     pub const fn min_severity(&self) -> crate::finding::Severity {
         self.min_severity
     }
@@ -288,6 +298,11 @@ impl Policy {
     #[must_use]
     pub const fn max_comments_per_sweep(&self) -> u32 {
         self.max_comments_per_sweep
+    }
+
+    #[must_use]
+    pub const fn max_model_calls_per_day(&self) -> u32 {
+        self.max_model_calls_per_day
     }
 
     #[must_use]
@@ -939,33 +954,87 @@ pub struct GrafanaUrl(String);
 
 impl GrafanaUrl {
     pub fn parse(value: &str) -> Result<Self, &'static str> {
-        let trimmed = value.trim_end_matches('/');
-        if trimmed.len() > URL_MAX_LEN {
-            return Err("a Grafana URL is at most 512 bytes");
-        }
-        let rest = trimmed
-            .strip_prefix("https://")
-            .or_else(|| trimmed.strip_prefix("http://"))
-            .ok_or("a Grafana URL starts with https:// or http://")?;
-        let host = rest.split('/').next().unwrap_or_default();
-        if host.is_empty() {
-            return Err("a Grafana URL names a host");
-        }
-        if trimmed.chars().any(|character| {
-            character.is_whitespace()
-                || character.is_control()
-                || crate::finding::is_invisible(character)
-                || "?#@\"'<>\\`()".contains(character)
-        }) {
-            return Err("a Grafana URL holds no query, fragment, credentials or spaces");
-        }
-        Ok(Self(trimmed.to_owned()))
+        parse_service_url(
+            value,
+            "a Grafana URL is at most 512 bytes",
+            "a Grafana URL starts with https:// or http://",
+            "a Grafana URL names a host",
+            "a Grafana URL holds no query, fragment, credentials or spaces",
+        )
+        .map(Self)
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    #[must_use]
+    pub fn authority(&self) -> &str {
+        url_authority(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(transparent)]
+pub struct GarimpoUrl(String);
+
+impl GarimpoUrl {
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
+        parse_service_url(
+            value,
+            "a garimpo URL is at most 512 bytes",
+            "a garimpo URL starts with https:// or http://",
+            "a garimpo URL names a host",
+            "a garimpo URL holds no query, fragment, credentials or spaces",
+        )
+        .map(Self)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn authority(&self) -> &str {
+        url_authority(&self.0)
+    }
+}
+
+fn parse_service_url(
+    value: &str,
+    too_long: &'static str,
+    bad_scheme: &'static str,
+    missing_host: &'static str,
+    bad_chars: &'static str,
+) -> Result<String, &'static str> {
+    let trimmed = value.trim_end_matches('/');
+    if trimmed.len() > URL_MAX_LEN {
+        return Err(too_long);
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or(bad_scheme)?;
+    let host = rest.split('/').next().unwrap_or_default();
+    if host.is_empty() || host.starts_with(':') || host.ends_with(':') {
+        return Err(missing_host);
+    }
+    if trimmed.chars().any(|character| {
+        character.is_whitespace()
+            || character.is_control()
+            || crate::finding::is_invisible(character)
+            || "?#@\"'<>\\`()".contains(character)
+    }) {
+        return Err(bad_chars);
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn url_authority(url: &str) -> &str {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or("");
+    rest.split('/').next().unwrap_or_default()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -1061,10 +1130,12 @@ struct RawPolicy {
     default_repo: String,
     default_evidence: Option<EvidencePolicy>,
     grafana_url: Option<String>,
+    garimpo_url: Option<String>,
     min_severity: Option<String>,
     max_opened_per_sweep: Option<u32>,
     max_opened_per_day: Option<u32>,
     max_comments_per_sweep: Option<u32>,
+    max_model_calls_per_day: Option<u32>,
     recurrence_after_hours: Option<u32>,
 }
 
@@ -1320,6 +1391,10 @@ impl Errors {
             Some(url) => self.check(|| "sentinel.grafana_url".to_owned(), GrafanaUrl::parse(url)),
             None => None,
         };
+        let garimpo_url = match raw.garimpo_url.as_deref() {
+            Some(url) => self.check(|| "sentinel.garimpo_url".to_owned(), GarimpoUrl::parse(url)),
+            None => None,
+        };
         let min_severity = self.severity("sentinel.min_severity", raw.min_severity.as_deref());
         let max_opened_per_sweep = self.bounded(
             "sentinel.max_opened_per_sweep",
@@ -1342,6 +1417,13 @@ impl Errors {
             0,
             COMMENTS_PER_SWEEP_MAX,
         );
+        let max_model_calls_per_day = self.bounded(
+            "sentinel.max_model_calls_per_day",
+            raw.max_model_calls_per_day,
+            DEFAULT_MODEL_CALLS_PER_DAY,
+            0,
+            MODEL_CALLS_PER_DAY_MAX,
+        );
         let recurrence_after_hours = self.bounded(
             "sentinel.recurrence_after_hours",
             raw.recurrence_after_hours,
@@ -1353,10 +1435,12 @@ impl Errors {
             default_repo: default_repo?,
             default_evidence: raw.default_evidence.unwrap_or(EvidencePolicy::Templates),
             grafana_url,
+            garimpo_url,
             min_severity,
             max_opened_per_sweep,
             max_opened_per_day,
             max_comments_per_sweep,
+            max_model_calls_per_day,
             recurrence_after_hours,
         })
     }

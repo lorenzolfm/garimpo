@@ -122,6 +122,21 @@ impl Settings {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SentinelMcpSettings {
+    pub(crate) url: garimpo::github::ApiBaseUrl,
+    pub(crate) token_file: std::path::PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SentinelModelSettings {
+    pub(crate) provider: garimpo::sentinel::model::Provider,
+    pub(crate) api_url: garimpo::github::ApiBaseUrl,
+    pub(crate) api_key_file: std::path::PathBuf,
+    pub(crate) model: garimpo::sentinel::model::ModelName,
+    pub(crate) state_file: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SentinelSettings {
     pub(crate) config: std::path::PathBuf,
     pub(crate) grafana_url: garimpo::github::ApiBaseUrl,
@@ -129,6 +144,8 @@ pub(crate) struct SentinelSettings {
     pub(crate) github_token_file: std::path::PathBuf,
     pub(crate) github_login: Option<String>,
     pub(crate) github_api: garimpo::github::ApiBaseUrl,
+    pub(crate) mcp: Option<SentinelMcpSettings>,
+    pub(crate) model: Option<SentinelModelSettings>,
     pub(crate) ca_cert_file: Option<std::path::PathBuf>,
 }
 
@@ -175,6 +192,71 @@ impl SentinelSettings {
                 .map_err(|error| format!("SENTINEL_GITHUB_API: {error}"))?,
             None => garimpo::github::ApiBaseUrl::default_github(),
         };
+        let mcp_url = read("GARIMPO_MCP_URL")?;
+        let mcp_token_file = read("GARIMPO_MCP_TOKEN_FILE")?;
+        let mcp = match (mcp_url, mcp_token_file) {
+            (None, None) => None,
+            (Some(_), None) => {
+                return Err(
+                    "GARIMPO_MCP_TOKEN_FILE: required when GARIMPO_MCP_URL is set".to_owned()
+                );
+            },
+            (None, Some(_)) => {
+                return Err(
+                    "GARIMPO_MCP_URL: required when GARIMPO_MCP_TOKEN_FILE is set".to_owned()
+                );
+            },
+            (Some(raw_url), Some(token_file)) => {
+                let normalized = raw_url.trim_end_matches('/');
+                let base = normalized.strip_suffix("/mcp").unwrap_or(normalized);
+                let url = garimpo::sentinel::http::parse_endpoint(base)
+                    .map_err(|error| format!("GARIMPO_MCP_URL: {error}"))?;
+                Some(SentinelMcpSettings { url, token_file: std::path::PathBuf::from(token_file) })
+            },
+        };
+        let model_api_key_file = read("MODEL_API_KEY_FILE")?;
+        let model_name_raw = read("MODEL_NAME")?;
+        let model_provider_raw = read("MODEL_PROVIDER")?;
+        let model_api_url_raw = read("MODEL_API_URL")?;
+        let model_state_file = read("SENTINEL_MODEL_STATE_FILE")?.map(std::path::PathBuf::from);
+        let model = match model_api_key_file {
+            None => {
+                if model_name_raw.is_some() {
+                    return Err("MODEL_NAME: set, and MODEL_API_KEY_FILE is not set".to_owned());
+                }
+                if model_provider_raw.is_some() {
+                    return Err("MODEL_PROVIDER: set, and MODEL_API_KEY_FILE is not set".to_owned());
+                }
+                if model_api_url_raw.is_some() {
+                    return Err("MODEL_API_URL: set, and MODEL_API_KEY_FILE is not set".to_owned());
+                }
+                None
+            },
+            Some(api_key_file) => {
+                let raw_name = model_name_raw.ok_or_else(|| {
+                    "MODEL_NAME: required when MODEL_API_KEY_FILE is set".to_owned()
+                })?;
+                let model = garimpo::sentinel::model::ModelName::parse(&raw_name)
+                    .map_err(|error| format!("MODEL_NAME: {error}"))?;
+                let provider = match model_provider_raw {
+                    Some(raw) => garimpo::sentinel::model::Provider::parse(&raw)
+                        .map_err(|error| format!("MODEL_PROVIDER: {error}"))?,
+                    None => garimpo::sentinel::model::Provider::Anthropic,
+                };
+                let api_url = match model_api_url_raw {
+                    Some(raw) => garimpo::sentinel::http::parse_endpoint(&raw)
+                        .map_err(|error| format!("MODEL_API_URL: {error}"))?,
+                    None => provider.default_api_url(),
+                };
+                Some(SentinelModelSettings {
+                    provider,
+                    api_url,
+                    api_key_file: std::path::PathBuf::from(api_key_file),
+                    model,
+                    state_file: model_state_file,
+                })
+            },
+        };
         Ok(Self {
             config,
             grafana_url,
@@ -182,6 +264,8 @@ impl SentinelSettings {
             github_token_file,
             github_login,
             github_api,
+            mcp,
+            model,
             ca_cert_file: read("SSL_CERT_FILE")?.map(std::path::PathBuf::from),
         })
     }
@@ -1308,5 +1392,68 @@ D=postgres://host/db?options=-c%20x=y
         assert!(SENTINEL_KEYS.iter().all(|key| {
             !include_str!("../.env").lines().any(|line| line.starts_with(&format!("{key}=")))
         }));
+    }
+
+    #[test]
+    fn sentinel_settings_validate_optional_mcp_and_model_groups() {
+        let base = [
+            ("SENTINEL_CONFIG", "/etc/sentinel/sentinel.toml"),
+            ("GRAFANA_URL", "http://grafana.monitoring:3000"),
+            ("GRAFANA_TOKEN_FILE", "/run/secrets/grafana"),
+            ("GITHUB_TOKEN_FILE", "/run/secrets/github"),
+        ];
+        let defaults = crate::environment::SentinelSettings::from_process(process(&base)).unwrap();
+        assert_eq!(defaults.mcp, None);
+        assert_eq!(defaults.model, None);
+
+        let mut with_mcp_and_model = base.to_vec();
+        with_mcp_and_model.extend([
+            ("GARIMPO_MCP_URL", "http://garimpo:8082/mcp/"),
+            ("GARIMPO_MCP_TOKEN_FILE", "/run/secrets/mcp"),
+            ("MODEL_API_KEY_FILE", "/run/secrets/model"),
+            ("MODEL_NAME", "claude-sonnet-4-20250514"),
+            ("SENTINEL_MODEL_STATE_FILE", "/var/lib/sentinel/model-calls.json"),
+        ]);
+        let parsed =
+            crate::environment::SentinelSettings::from_process(process(&with_mcp_and_model))
+                .unwrap();
+        let mcp = parsed.mcp.unwrap();
+        assert_eq!(mcp.url.to_string(), "http://garimpo:8082");
+        assert_eq!(mcp.token_file, std::path::PathBuf::from("/run/secrets/mcp"));
+        let model = parsed.model.unwrap();
+        assert_eq!(model.provider, garimpo::sentinel::model::Provider::Anthropic);
+        assert_eq!(model.api_url.to_string(), "https://api.anthropic.com");
+        assert_eq!(model.model.as_str(), "claude-sonnet-4-20250514");
+        assert_eq!(
+            model.state_file,
+            Some(std::path::PathBuf::from("/var/lib/sentinel/model-calls.json"))
+        );
+
+        let mut openai = base.to_vec();
+        openai.extend([
+            ("MODEL_API_KEY_FILE", "/run/secrets/model"),
+            ("MODEL_NAME", "gpt-4o-mini"),
+            ("MODEL_PROVIDER", "openai"),
+        ]);
+        let parsed_openai =
+            crate::environment::SentinelSettings::from_process(process(&openai)).unwrap();
+        let model = parsed_openai.model.unwrap();
+        assert_eq!(model.provider, garimpo::sentinel::model::Provider::OpenAi);
+        assert_eq!(model.api_url.to_string(), "https://api.openai.com");
+
+        for (bad_extra, expected_prefix) in [
+            (&[("GARIMPO_MCP_URL", "http://garimpo:8082")][..], "GARIMPO_MCP_TOKEN_FILE:"),
+            (&[("GARIMPO_MCP_TOKEN_FILE", "/run/secrets/mcp")][..], "GARIMPO_MCP_URL:"),
+            (&[("MODEL_API_KEY_FILE", "/run/secrets/model")][..], "MODEL_NAME:"),
+            (&[("MODEL_NAME", "claude-sonnet-4-20250514")][..], "MODEL_NAME:"),
+            (&[("MODEL_PROVIDER", "openai")][..], "MODEL_PROVIDER:"),
+            (&[("MODEL_API_URL", "https://api.openai.com")][..], "MODEL_API_URL:"),
+        ] {
+            let mut env = base.to_vec();
+            env.extend_from_slice(bad_extra);
+            let error =
+                crate::environment::SentinelSettings::from_process(process(&env)).unwrap_err();
+            assert!(error.starts_with(expected_prefix), "{error}");
+        }
     }
 }

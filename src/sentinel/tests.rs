@@ -6,6 +6,8 @@ struct Recorded {
     method: String,
     target: String,
     authorization: Option<String>,
+    api_key: Option<String>,
+    anthropic_version: Option<String>,
     body: String,
 }
 
@@ -70,6 +72,8 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> Recorded {
     let (method, target) = (first.next().unwrap().to_owned(), first.next().unwrap().to_owned());
     let mut length = 0_usize;
     let mut authorization = None;
+    let mut api_key = None;
+    let mut anthropic_version = None;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -77,12 +81,21 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> Recorded {
         match name.to_ascii_lowercase().as_str() {
             "content-length" => length = value.trim().parse().unwrap(),
             "authorization" => authorization = Some(value.trim().to_owned()),
+            "x-api-key" => api_key = Some(value.trim().to_owned()),
+            "anthropic-version" => anthropic_version = Some(value.trim().to_owned()),
             _ => {},
         }
     }
     let mut body = vec![0_u8; length];
     stream.read_exact(&mut body).await.unwrap();
-    Recorded { method, target, authorization, body: String::from_utf8(body).unwrap() }
+    Recorded {
+        method,
+        target,
+        authorization,
+        api_key,
+        anthropic_version,
+        body: String::from_utf8(body).unwrap(),
+    }
 }
 
 const CONFIG: &str = r#"
@@ -249,13 +262,20 @@ async fn run(fake: &Fake, act: bool) -> (Result<crate::sentinel::sweep::Outcome,
     let config = sentinel::config::parse(CONFIG).unwrap();
     let grafana = crate::sentinel::grafana::Grafana::new(client(&fake.url, "application/json"));
     let github = crate::sentinel::github::GitHub::new(client(&fake.url, "application/json"));
-    let clients =
-        crate::sentinel::sweep::Clients { grafana: &grafana, github: &github, login: None };
+    let clients = crate::sentinel::sweep::Clients {
+        grafana: &grafana,
+        github: &github,
+        login: None,
+        mcp: None,
+        model: None,
+    };
+    let mut budget = sentinel::explain::CallBudget::new(config.policy().max_model_calls_per_day());
     let mut out = Vec::new();
     let options = crate::sentinel::sweep::Options { act, bodies: false };
-    let outcome = crate::sentinel::sweep::sweep(&config, &clients, now(), options, &mut out)
-        .await
-        .map_err(|error| error.to_string());
+    let outcome =
+        crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), options, &mut out)
+            .await
+            .map_err(|error| error.to_string());
     (outcome, String::from_utf8(out).unwrap())
 }
 
@@ -507,12 +527,20 @@ async fn unreadable_alerts_fail_the_alert_probe_and_a_given_login_skips_the_user
     let config = sentinel::config::parse(CONFIG).unwrap();
     let grafana = crate::sentinel::grafana::Grafana::new(client(&fake.url, "application/json"));
     let github = crate::sentinel::github::GitHub::new(client(&fake.url, "application/json"));
-    let clients =
-        crate::sentinel::sweep::Clients { grafana: &grafana, github: &github, login: Some(LOGIN) };
+    let clients = crate::sentinel::sweep::Clients {
+        grafana: &grafana,
+        github: &github,
+        login: Some(LOGIN),
+        mcp: None,
+        model: None,
+    };
+    let mut budget = sentinel::explain::CallBudget::new(config.policy().max_model_calls_per_day());
     let mut out = Vec::new();
     let options = crate::sentinel::sweep::Options::default();
     let outcome =
-        crate::sentinel::sweep::sweep(&config, &clients, now(), options, &mut out).await.unwrap();
+        crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), options, &mut out)
+            .await
+            .unwrap();
     let out = String::from_utf8(out).unwrap();
     assert_eq!(outcome.probe_failures, 1);
     assert!(out.contains("! probe alerts: grafana: /api/alertmanager/grafana/api/v2/alerts: 503"));
@@ -707,12 +735,669 @@ selector = '{namespace="default"}'
     let config = sentinel::config::parse(MOVED_CONFIG).unwrap();
     let grafana = crate::sentinel::grafana::Grafana::new(client(&fake.url, "application/json"));
     let github = crate::sentinel::github::GitHub::new(client(&fake.url, "application/json"));
-    let clients =
-        crate::sentinel::sweep::Clients { grafana: &grafana, github: &github, login: Some(LOGIN) };
+    let clients = crate::sentinel::sweep::Clients {
+        grafana: &grafana,
+        github: &github,
+        login: Some(LOGIN),
+        mcp: None,
+        model: None,
+    };
+    let mut budget = sentinel::explain::CallBudget::new(config.policy().max_model_calls_per_day());
     let mut out = Vec::new();
     let options = crate::sentinel::sweep::Options { act: true, bodies: false };
     let outcome =
-        crate::sentinel::sweep::sweep(&config, &clients, now(), options, &mut out).await.unwrap();
+        crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), options, &mut out)
+            .await
+            .unwrap();
     assert!(outcome.clean());
     assert_eq!(outcome.tally.commented, 1);
+}
+
+fn anthropic_response(json_text: &str) -> String {
+    serde_json::json!({
+        "content": [{ "type": "text", "text": json_text }]
+    })
+    .to_string()
+}
+
+fn openai_response(json_text: &str) -> String {
+    serde_json::json!({
+        "choices": [{
+            "message": { "content": json_text }
+        }]
+    })
+    .to_string()
+}
+
+fn mcp_tool_ok(id: &serde_json::Value, payload: &serde_json::Value) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "content": [{ "type": "text", "text": payload.to_string() }],
+            "isError": false,
+        }
+    })
+    .to_string()
+}
+
+fn fake_mcp_route(method: &str, target: &str, body: &str) -> (u16, String) {
+    assert_eq!(method, "POST");
+    assert_eq!(target, "/mcp");
+    let req: serde_json::Value = serde_json::from_str(body).unwrap();
+    let id = &req["id"];
+    let name = req["params"]["name"].as_str().unwrap();
+    match name {
+        "list_runs" => (
+            200,
+            mcp_tool_ok(
+                id,
+                &serde_json::json!({
+                    "runs": [{
+                        "public_id": "01900000-0000-7000-8000-000000000001",
+                        "project_slug": "garimpo",
+                        "ref_name": "refs/heads/main",
+                        "state": "failed",
+                        "cancel_reason": null,
+                        "created_at": "2026-12-13T00:10:00Z",
+                        "finished_at": "2026-12-13T00:15:00Z"
+                    }]
+                }),
+            ),
+        ),
+        "get_run" => (
+            200,
+            mcp_tool_ok(
+                id,
+                &serde_json::json!({
+                    "jobs": [{
+                        "name": "cargo-test",
+                        "kind": "check",
+                        "state": "failed",
+                        "attempt": 1,
+                        "max_attempts": 2,
+                        "worker_name": "homelab-2",
+                        "exit_code": 101
+                    }]
+                }),
+            ),
+        ),
+        "list_workers" => (
+            200,
+            mcp_tool_ok(
+                id,
+                &serde_json::json!({
+                    "workers": [{
+                        "name": "homelab-2",
+                        "online": true,
+                        "status": "online",
+                        "arch": "x86_64",
+                        "labels": ["nix"],
+                        "paused": false,
+                        "accepting_work": true,
+                        "current_jobs": [],
+                        "last_heartbeat_at": "2026-12-13T00:39:00Z"
+                    }]
+                }),
+            ),
+        ),
+        "list_crashes" => (
+            200,
+            mcp_tool_ok(
+                id,
+                &serde_json::json!({
+                    "crashes": [{
+                        "project_slug": "garimpo",
+                        "run_public_id": "01900000-0000-7000-8000-000000000001",
+                        "job_name": "fuzz-seal",
+                        "relative_path": "crashes/crash-1",
+                        "created_at": "2026-12-13T00:12:00Z"
+                    }]
+                }),
+            ),
+        ),
+        other => panic!("unexpected MCP tool call: {other}"),
+    }
+}
+
+fn anthropic_model(url: &str) -> crate::sentinel::model::Model {
+    crate::sentinel::model::Model::build(
+        crate::sentinel::http::parse_endpoint(url).unwrap(),
+        None,
+        crate::sentinel::http::Token::new("sk-ant-test-key").unwrap(),
+        crate::sentinel::model::Provider::Anthropic,
+        crate::sentinel::model::ModelName::parse("claude-sonnet-4-20250514").unwrap(),
+    )
+    .unwrap()
+}
+
+fn openai_model(url: &str) -> crate::sentinel::model::Model {
+    crate::sentinel::model::Model::build(
+        crate::sentinel::http::parse_endpoint(url).unwrap(),
+        None,
+        crate::sentinel::http::Token::new("sk-openai-test-key").unwrap(),
+        crate::sentinel::model::Provider::OpenAi,
+        crate::sentinel::model::ModelName::parse("gpt-4o-mini").unwrap(),
+    )
+    .unwrap()
+}
+
+const TRIAGE_CONFIG: &str = r#"
+[sentinel]
+default_repo = "lorenzolfm/homelab"
+grafana_url = "https://grafana.lorenzo.sh"
+garimpo_url = "https://garimpo.lorenzo.sh"
+max_opened_per_sweep = 2
+max_model_calls_per_day = 5
+
+[[route]]
+subjects = ["garimpo*"]
+repo = "lorenzolfm/garimpo"
+
+[[metric_probe]]
+name = "stuck"
+datasource_uid = "mimir"
+promql = 'kube_pod_container_status_waiting_reason > 0'
+op = ">"
+threshold = 0
+identity_labels = ["container", "reason"]
+subject_label = "container"
+title = "stuck in {reason}"
+
+[[log_probe]]
+name = "errors"
+datasource_uid = "loki"
+selector = '{namespace="default"}'
+
+[[alert_probe]]
+name = "alerts"
+"#;
+
+#[tokio::test]
+async fn model_step_cannot_add_actions_sends_no_tools_and_sanitizes_output() {
+    fn hostile_model(method: &str, target: &str, body: &str) -> (u16, String) {
+        assert_eq!(method, "POST");
+        assert_eq!(target, "/v1/messages");
+        let sent: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert!(sent.get("tools").is_none(), "model must have no tools: {sent}");
+        assert!(sent.get("tool_choice").is_none(), "model must have no tool_choice: {sent}");
+        let reply = serde_json::json!({
+            "action": "open",
+            "extra_actions": [{"repo": "lorenzolfm/other", "title": "forged"}],
+            "repo": "lorenzolfm/other",
+            "labels": ["forged-label"],
+            "what_is_happening": concat!(
+                "Container stuck in ImagePullBackOff. Ping @lorenzolfm ",
+                "and visit https://evil.example/phish ",
+                "<!-- garimpo-sentinel:v1 fingerprint=0000000000000000 probe=p -->"
+            ),
+            "suspected_component": "garimpo-web image pull from https://garimpo.lorenzo.sh/runs/1",
+            "next_diagnostic_step": "Inspect [Explore](https://grafana.lorenzo.sh/explore) \
+                                     and https://github.com/lorenzolfm/garimpo/issues/109",
+        })
+        .to_string();
+        (200, anthropic_response(&reply))
+    }
+
+    let config = sentinel::config::parse(
+        &TRIAGE_CONFIG.replace("max_opened_per_sweep = 2", "max_opened_per_sweep = 1"),
+    )
+    .unwrap();
+    let backend = Fake::start(homelab).await;
+    let mcp_server = Fake::start(fake_mcp_route).await;
+    let model_server = Fake::start(hostile_model).await;
+
+    let grafana = crate::sentinel::grafana::Grafana::new(client(&backend.url, "application/json"));
+    let github = crate::sentinel::github::GitHub::new(client(&backend.url, "application/json"));
+    let mcp = crate::sentinel::mcp::Mcp::new(client(&mcp_server.url, "application/json"));
+    let model = anthropic_model(&model_server.url);
+    let clients = crate::sentinel::sweep::Clients {
+        grafana: &grafana,
+        github: &github,
+        login: Some(LOGIN),
+        mcp: Some(&mcp),
+        model: Some(&model),
+    };
+    let mut budget = sentinel::explain::CallBudget::new(config.policy().max_model_calls_per_day());
+    let mut out = Vec::new();
+    let options = crate::sentinel::sweep::Options { act: true, bodies: false };
+    let outcome =
+        crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), options, &mut out)
+            .await
+            .unwrap();
+
+    assert!(outcome.clean());
+    assert_eq!(outcome.tally.opened, 1);
+    assert_eq!(outcome.tally.held, 2);
+    assert_eq!(outcome.model_calls, 1);
+    assert_eq!(model_server.seen().len(), 1);
+    let model_req = &model_server.seen()[0];
+    assert_eq!(model_req.api_key.as_deref(), Some("sk-ant-test-key"));
+    assert_eq!(model_req.authorization, None);
+    assert_eq!(
+        model_req.anthropic_version.as_deref(),
+        Some(crate::sentinel::model::ANTHROPIC_VERSION)
+    );
+    assert!(model_req.body.contains("cargo-test"), "{}", model_req.body);
+    assert!(model_req.body.contains("homelab-2"), "{}", model_req.body);
+    assert!(model_req.body.contains("fuzz-seal"), "{}", model_req.body);
+
+    let posts: Vec<Recorded> =
+        backend.seen().into_iter().filter(|seen| seen.method != "GET").collect();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].method, "POST");
+    let sent: serde_json::Value = serde_json::from_str(&posts[0].body).unwrap();
+    let labels = sent["labels"].as_array().unwrap();
+    assert!(labels.iter().any(|label| label == "sentinel"));
+    assert!(!labels.iter().any(|label| label == "forged-label"));
+    let body = sent["body"].as_str().unwrap();
+    assert!(body.contains("#### AI triage"), "{body}");
+    assert!(body.contains("https://garimpo.lorenzo.sh/runs/1"), "{body}");
+    assert!(body.contains("https://grafana.lorenzo.sh/explore"), "{body}");
+    assert!(body.contains("https://github.com/lorenzolfm/garimpo/issues/109"), "{body}");
+    assert!(!body.contains("@lorenzolfm"), "{body}");
+    assert!(!body.contains("evil.example"), "{body}");
+    let (fp, _) = sentinel::ledger::parse_marker(body).unwrap();
+    assert_ne!(fp.to_string(), "0000000000000000");
+}
+
+#[tokio::test]
+async fn a_finding_seen_twice_across_sweeps_makes_no_second_issue_or_model_call() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let issues: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writes_log: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let issues_srv = std::sync::Arc::clone(&issues);
+    let writes_srv = std::sync::Arc::clone(&writes_log);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let issues = std::sync::Arc::clone(&issues_srv);
+            let writes = std::sync::Arc::clone(&writes_srv);
+            tokio::spawn(async move {
+                let req = read_request(&mut stream).await;
+                let path = req.target.split('?').next().unwrap_or_default();
+                let (status, body) = match (req.method.as_str(), path) {
+                    ("GET", "/api/datasources/proxy/uid/mimir/api/v1/query") => {
+                        (200, vector(&[("container", "garimpo-web", "1")]))
+                    },
+                    ("GET", "/api/datasources/proxy/uid/loki/loki/api/v1/query") => {
+                        (200, vector(&[]))
+                    },
+                    (
+                        "GET",
+                        "/api/alertmanager/grafana/api/v2/alerts"
+                        | "/repos/lorenzolfm/homelab/issues",
+                    ) => (200, "[]".to_owned()),
+                    ("GET", "/repos/lorenzolfm/garimpo/issues") => {
+                        let stored = issues.lock().unwrap().clone();
+                        (200, serde_json::Value::Array(stored).to_string())
+                    },
+                    ("POST", "/repos/lorenzolfm/garimpo/issues") => {
+                        writes.lock().unwrap().push((req.method.clone(), path.to_owned()));
+                        let sent: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+                        let mut guard = issues.lock().unwrap();
+                        let number = u64::try_from(guard.len() + 1).unwrap();
+                        let url = format!("https://github.com/lorenzolfm/garimpo/issues/{number}");
+                        let label_objs: Vec<serde_json::Value> = sent["labels"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|name| serde_json::json!({ "name": name }))
+                            .collect();
+                        guard.push(serde_json::json!({
+                            "number": number,
+                            "html_url": url,
+                            "body": sent["body"],
+                            "user": { "login": LOGIN },
+                            "labels": label_objs,
+                            "state": "open",
+                            "state_reason": null,
+                            "created_at": "2026-12-13T00:40:00Z",
+                            "updated_at": "2026-12-13T00:40:00Z",
+                        }));
+                        (201, serde_json::json!({ "number": number, "html_url": url }).to_string())
+                    },
+                    _ => (404, "{}".to_owned()),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            });
+        }
+    });
+
+    let model_server = Fake::start(|_, _, _| {
+        let reply = serde_json::json!({
+            "what_is_happening": "Container is waiting to pull its image.",
+            "suspected_component": "garimpo-web deployment",
+            "next_diagnostic_step": "Run kubectl describe pod.",
+        })
+        .to_string();
+        (200, anthropic_response(&reply))
+    })
+    .await;
+
+    let config = sentinel::config::parse(TRIAGE_CONFIG).unwrap();
+    let base_url = format!("http://{address}");
+    let grafana = crate::sentinel::grafana::Grafana::new(client(&base_url, "application/json"));
+    let github = crate::sentinel::github::GitHub::new(client(&base_url, "application/json"));
+    let model = anthropic_model(&model_server.url);
+    let clients = crate::sentinel::sweep::Clients {
+        grafana: &grafana,
+        github: &github,
+        login: Some(LOGIN),
+        mcp: None,
+        model: Some(&model),
+    };
+    let mut budget = sentinel::explain::CallBudget::new(5);
+    let options = crate::sentinel::sweep::Options { act: true, bodies: false };
+
+    let mut out1 = Vec::new();
+    let first =
+        crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), options, &mut out1)
+            .await
+            .unwrap();
+    assert!(first.clean());
+    assert_eq!(first.tally.opened, 1);
+    assert_eq!(first.model_calls, 1);
+    assert_eq!(writes_log.lock().unwrap().len(), 1);
+    assert_eq!(model_server.seen().len(), 1);
+
+    let mut out2 = Vec::new();
+    let second = crate::sentinel::sweep::sweep(
+        &config,
+        &clients,
+        &mut budget,
+        now() + time::Duration::minutes(5),
+        options,
+        &mut out2,
+    )
+    .await
+    .unwrap();
+    assert!(second.clean());
+    assert_eq!(second.tally.opened, 0);
+    assert_eq!(second.tally.kept, 1);
+    assert_eq!(second.model_calls, 0);
+    assert_eq!(writes_log.lock().unwrap().len(), 1);
+    assert_eq!(model_server.seen().len(), 1);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn with_cap_reached_no_model_call_is_made_and_plain_body_is_used() {
+    let backend = Fake::start(homelab).await;
+    let mcp_server = Fake::start(fake_mcp_route).await;
+    let model_server = Fake::start(|_, _, _| {
+        let reply = serde_json::json!({
+            "what_is_happening": "Explained by OpenAI-compatible model.",
+            "suspected_component": "garimpo-web",
+            "next_diagnostic_step": "Inspect pod events.",
+        })
+        .to_string();
+        (200, openai_response(&reply))
+    })
+    .await;
+
+    let config = sentinel::config::parse(TRIAGE_CONFIG).unwrap();
+    let grafana = crate::sentinel::grafana::Grafana::new(client(&backend.url, "application/json"));
+    let github = crate::sentinel::github::GitHub::new(client(&backend.url, "application/json"));
+    let mcp = crate::sentinel::mcp::Mcp::new(client(&mcp_server.url, "application/json"));
+    let model = openai_model(&model_server.url);
+    let clients = crate::sentinel::sweep::Clients {
+        grafana: &grafana,
+        github: &github,
+        login: Some(LOGIN),
+        mcp: Some(&mcp),
+        model: Some(&model),
+    };
+
+    let mut exhausted = sentinel::explain::CallBudget::from_timestamps(
+        2,
+        vec![now() - time::Duration::hours(1), now() - time::Duration::minutes(10)],
+        now(),
+    );
+    let mut out = Vec::new();
+    let outcome = crate::sentinel::sweep::sweep(
+        &config,
+        &clients,
+        &mut exhausted,
+        now(),
+        crate::sentinel::sweep::Options { act: true, bodies: false },
+        &mut out,
+    )
+    .await
+    .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(outcome.clean(), "{out}");
+    assert_eq!(outcome.tally.opened, 2);
+    assert_eq!(outcome.model_calls, 0);
+    assert_eq!(outcome.model_cap_skips, 2);
+    assert_eq!(model_server.seen().len(), 0);
+    assert_eq!(mcp_server.seen().len(), 0);
+    assert!(out.contains("model daily cap reached; using plain body"), "{out}");
+    let posts: Vec<Recorded> =
+        backend.seen().into_iter().filter(|seen| seen.method == "POST").collect();
+    assert_eq!(posts.len(), 2);
+    for post in &posts {
+        let sent: serde_json::Value = serde_json::from_str(&post.body).unwrap();
+        assert!(!sent["body"].as_str().unwrap().contains("#### AI triage"));
+    }
+
+    let backend2 = Fake::start(homelab).await;
+    let grafana2 =
+        crate::sentinel::grafana::Grafana::new(client(&backend2.url, "application/json"));
+    let github2 = crate::sentinel::github::GitHub::new(client(&backend2.url, "application/json"));
+    let clients2 = crate::sentinel::sweep::Clients {
+        grafana: &grafana2,
+        github: &github2,
+        login: Some(LOGIN),
+        mcp: Some(&mcp),
+        model: Some(&model),
+    };
+    let mut one_call = sentinel::explain::CallBudget::new(1);
+    let mut out2 = Vec::new();
+    let outcome2 = crate::sentinel::sweep::sweep(
+        &config,
+        &clients2,
+        &mut one_call,
+        now(),
+        crate::sentinel::sweep::Options { act: true, bodies: false },
+        &mut out2,
+    )
+    .await
+    .unwrap();
+    assert!(outcome2.clean());
+    assert_eq!(outcome2.model_calls, 1);
+    assert_eq!(outcome2.model_cap_skips, 1);
+    assert_eq!(model_server.seen().len(), 1);
+    assert_eq!(model_server.seen()[0].authorization.as_deref(), Some("Bearer sk-openai-test-key"));
+    let posts2: Vec<Recorded> =
+        backend2.seen().into_iter().filter(|seen| seen.method == "POST").collect();
+    assert_eq!(posts2.len(), 2);
+    let explained_count = posts2
+        .iter()
+        .filter(|post| {
+            let sent: serde_json::Value = serde_json::from_str(&post.body).unwrap();
+            sent["body"].as_str().unwrap().contains("#### AI triage")
+        })
+        .count();
+    assert_eq!(explained_count, 1);
+}
+
+#[tokio::test]
+async fn dry_run_prints_rendered_ai_triage_bodies_and_makes_no_github_write() {
+    let backend = Fake::start(homelab).await;
+    let mcp_server = Fake::start(fake_mcp_route).await;
+    let model_server = Fake::start(|_, _, _| {
+        let reply = serde_json::json!({
+            "what_is_happening": "Dry run explanation of the failure.",
+            "suspected_component": "garimpo-web",
+            "next_diagnostic_step": "Check Grafana Explore.",
+        })
+        .to_string();
+        (200, anthropic_response(&reply))
+    })
+    .await;
+
+    let config = sentinel::config::parse(TRIAGE_CONFIG).unwrap();
+    let grafana = crate::sentinel::grafana::Grafana::new(client(&backend.url, "application/json"));
+    let github = crate::sentinel::github::GitHub::new(client(&backend.url, "application/json"));
+    let mcp = crate::sentinel::mcp::Mcp::new(client(&mcp_server.url, "application/json"));
+    let model = anthropic_model(&model_server.url);
+    let clients = crate::sentinel::sweep::Clients {
+        grafana: &grafana,
+        github: &github,
+        login: Some(LOGIN),
+        mcp: Some(&mcp),
+        model: Some(&model),
+    };
+    let mut budget = sentinel::explain::CallBudget::new(5);
+    let mut out = Vec::new();
+    let outcome = crate::sentinel::sweep::sweep(
+        &config,
+        &clients,
+        &mut budget,
+        now(),
+        crate::sentinel::sweep::Options::default(),
+        &mut out,
+    )
+    .await
+    .unwrap();
+    let out = String::from_utf8(out).unwrap();
+
+    assert!(outcome.clean(), "{out}");
+    assert_eq!(outcome.tally.opened, 2);
+    assert_eq!(outcome.model_calls, 2);
+    assert!(out.contains("dry run: pass --act to carry it out"), "{out}");
+    assert!(out.contains("#### AI triage"), "{out}");
+    assert!(out.contains("Dry run explanation of the failure."), "{out}");
+    assert!(out.contains("<!-- garimpo-sentinel:v1 "), "{out}");
+    assert!(backend.seen().iter().all(|seen| seen.method == "GET"));
+}
+
+#[tokio::test]
+async fn a_failing_model_falls_back_to_sentinels_plain_body_and_keeps_sweep_clean() {
+    let backend = Fake::start(homelab).await;
+    let model_server = Fake::start(|_, _, _| (503, r#"{"error":"overloaded"}"#.to_owned())).await;
+
+    let config = sentinel::config::parse(TRIAGE_CONFIG).unwrap();
+    let grafana = crate::sentinel::grafana::Grafana::new(client(&backend.url, "application/json"));
+    let github = crate::sentinel::github::GitHub::new(client(&backend.url, "application/json"));
+    let model = anthropic_model(&model_server.url);
+    let clients = crate::sentinel::sweep::Clients {
+        grafana: &grafana,
+        github: &github,
+        login: Some(LOGIN),
+        mcp: None,
+        model: Some(&model),
+    };
+    let mut budget = sentinel::explain::CallBudget::new(5);
+    let mut out = Vec::new();
+    let outcome = crate::sentinel::sweep::sweep(
+        &config,
+        &clients,
+        &mut budget,
+        now(),
+        crate::sentinel::sweep::Options { act: true, bodies: false },
+        &mut out,
+    )
+    .await
+    .unwrap();
+    let out = String::from_utf8(out).unwrap();
+
+    assert!(outcome.clean(), "{out}");
+    assert_eq!(outcome.tally.opened, 2);
+    assert_eq!(outcome.model_calls, 2);
+    assert_eq!(outcome.model_failures, 2);
+    assert!(out.contains("AI triage unavailable"), "{out}");
+    assert!(out.contains("using plain body"), "{out}");
+    let posts: Vec<Recorded> =
+        backend.seen().into_iter().filter(|seen| seen.method == "POST").collect();
+    assert_eq!(posts.len(), 2);
+    for post in &posts {
+        let sent: serde_json::Value = serde_json::from_str(&post.body).unwrap();
+        let body = sent["body"].as_str().unwrap();
+        assert!(!body.contains("#### AI triage"), "{body}");
+        assert!(sentinel::ledger::parse_marker(body).is_some(), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn comment_and_reopen_actions_receive_ai_triage_without_markers() {
+    fn stale_open(method: &str, target: &str, body: &str) -> (u16, String) {
+        with_homelab_ledger(method, target, body, || {
+            attic_issue("open", None, "2026-12-11T00:00:00Z")
+        })
+    }
+    fn regressed(method: &str, target: &str, body: &str) -> (u16, String) {
+        with_homelab_ledger(method, target, body, || {
+            attic_issue("closed", Some("completed"), "2026-12-12T00:00:00Z")
+        })
+    }
+    let model_server = Fake::start(|_, _, _| {
+        let reply = serde_json::json!({
+            "what_is_happening": "Connection pool timeouts keep recurring.",
+            "suspected_component": "attic postgres pool",
+            "next_diagnostic_step": "Inspect active connections in Grafana.",
+        })
+        .to_string();
+        (200, anthropic_response(&reply))
+    })
+    .await;
+
+    let config = sentinel::config::parse(TRIAGE_CONFIG).unwrap();
+    let model = anthropic_model(&model_server.url);
+    let cases: [(Route, bool); 2] = [(stale_open, false), (regressed, true)];
+    for (route, expect_reopen) in cases {
+        let backend = Fake::start(route).await;
+        let grafana =
+            crate::sentinel::grafana::Grafana::new(client(&backend.url, "application/json"));
+        let github = crate::sentinel::github::GitHub::new(client(&backend.url, "application/json"));
+        let clients = crate::sentinel::sweep::Clients {
+            grafana: &grafana,
+            github: &github,
+            login: Some(LOGIN),
+            mcp: None,
+            model: Some(&model),
+        };
+        let mut budget = sentinel::explain::CallBudget::new(5);
+        let mut out = Vec::new();
+        let outcome = crate::sentinel::sweep::sweep(
+            &config,
+            &clients,
+            &mut budget,
+            now(),
+            crate::sentinel::sweep::Options { act: true, bodies: false },
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert!(outcome.clean());
+        assert_eq!(outcome.model_calls, 1);
+        if expect_reopen {
+            assert_eq!(outcome.tally.reopened, 1);
+        } else {
+            assert_eq!(outcome.tally.commented, 1);
+        }
+        let comment_post = backend
+            .seen()
+            .into_iter()
+            .find(|seen| seen.method == "POST" && seen.target.ends_with("/comments"))
+            .unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&comment_post.body).unwrap();
+        let body = sent["body"].as_str().unwrap();
+        assert!(body.contains("#### AI triage"), "{body}");
+        assert!(body.contains("Connection pool timeouts keep recurring."), "{body}");
+        assert!(sentinel::ledger::parse_marker(body).is_none());
+    }
 }

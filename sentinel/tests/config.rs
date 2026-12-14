@@ -953,3 +953,86 @@ reason = "   "
     assert!(paths.iter().any(|path| path == "mute[0].reason"), "{paths:?}");
     assert!(!paths.iter().any(|path| path == "mute[0].probe"), "{paths:?}");
 }
+
+#[test]
+fn garimpo_url_and_daily_model_call_cap_validate_bounds_and_defaults() {
+    let minimal = r#"
+[sentinel]
+default_repo = "a/b"
+
+[[alert_probe]]
+name = "alerts"
+"#;
+    let parsed = sentinel::config::parse(minimal).unwrap();
+    assert_eq!(parsed.policy().garimpo_url(), None);
+    assert_eq!(parsed.policy().max_model_calls_per_day(), 20);
+
+    let full = format!(
+        r#"
+[sentinel]
+default_repo = "a/b"
+garimpo_url = "https://garimpo.lorenzo.sh/"
+max_model_calls_per_day = {}
+
+[[alert_probe]]
+name = "alerts"
+"#,
+        sentinel::config::MODEL_CALLS_PER_DAY_MAX
+    );
+    let parsed = sentinel::config::parse(&full).unwrap();
+    assert_eq!(
+        parsed.policy().garimpo_url().map(sentinel::config::GarimpoUrl::as_str),
+        Some("https://garimpo.lorenzo.sh")
+    );
+    assert_eq!(
+        parsed.policy().garimpo_url().map(sentinel::config::GarimpoUrl::authority),
+        Some("garimpo.lorenzo.sh")
+    );
+    assert_eq!(
+        parsed.policy().max_model_calls_per_day(),
+        sentinel::config::MODEL_CALLS_PER_DAY_MAX
+    );
+
+    let zero = r#"
+[sentinel]
+default_repo = "a/b"
+max_model_calls_per_day = 0
+
+[[alert_probe]]
+name = "alerts"
+"#;
+    assert_eq!(sentinel::config::parse(zero).unwrap().policy().max_model_calls_per_day(), 0);
+
+    let over = format!(
+        r#"
+[sentinel]
+default_repo = "a/b"
+max_model_calls_per_day = {}
+
+[[alert_probe]]
+name = "alerts"
+"#,
+        sentinel::config::MODEL_CALLS_PER_DAY_MAX + 1
+    );
+    assert!(rejects_only(&over, "sentinel.max_model_calls_per_day"));
+
+    let bad_url = r#"
+[sentinel]
+default_repo = "a/b"
+garimpo_url = "https://garimpo.lorenzo.sh?x=1"
+
+[[alert_probe]]
+name = "alerts"
+"#;
+    assert!(rejects_only(bad_url, "sentinel.garimpo_url"));
+
+    let port_only_url = r#"
+[sentinel]
+default_repo = "a/b"
+garimpo_url = "https://:443"
+
+[[alert_probe]]
+name = "alerts"
+"#;
+    assert!(rejects_only(port_only_url, "sentinel.garimpo_url"));
+}

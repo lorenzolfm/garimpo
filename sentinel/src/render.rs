@@ -28,9 +28,22 @@ pub fn issue(
     route: crate::config::ResolvedRoute<'_>,
     context: Context<'_>,
 ) -> IssueDraft {
+    issue_with_explanation(finding, route, context, None)
+}
+
+#[must_use]
+pub fn issue_with_explanation(
+    finding: &crate::finding::Finding,
+    route: crate::config::ResolvedRoute<'_>,
+    context: Context<'_>,
+    explanation: Option<&crate::explain::Explanation>,
+) -> IssueDraft {
     let marker = crate::ledger::marker(finding.fingerprint, &finding.probe);
     let mut body = String::new();
     body.push_str(&facts(finding, context.now));
+    if let Some(explanation) = explanation {
+        body.push_str(&triage_section(explanation));
+    }
     body.push_str("\n#### What Sentinel saw\n\n");
     body.push_str(&evidence(finding, context));
     body.push_str(&links(finding, context));
@@ -53,7 +66,20 @@ pub fn issue(
 
 #[must_use]
 pub fn recurrence_comment(finding: &crate::finding::Finding, context: Context<'_>) -> String {
-    let mut body = format!("**Still happening** as of {}.\n\n", when(context.now));
+    recurrence_comment_with_explanation(finding, context, None)
+}
+
+#[must_use]
+pub fn recurrence_comment_with_explanation(
+    finding: &crate::finding::Finding,
+    context: Context<'_>,
+    explanation: Option<&crate::explain::Explanation>,
+) -> String {
+    let mut body = format!("**Still happening** as of {}.\n", when(context.now));
+    if let Some(explanation) = explanation {
+        body.push_str(&triage_section(explanation));
+    }
+    body.push('\n');
     body.push_str(&evidence(finding, context));
     body.push_str(&links(finding, context));
     body.push_str(&footer(finding));
@@ -62,15 +88,40 @@ pub fn recurrence_comment(finding: &crate::finding::Finding, context: Context<'_
 
 #[must_use]
 pub fn regression_comment(finding: &crate::finding::Finding, context: Context<'_>) -> String {
+    regression_comment_with_explanation(finding, context, None)
+}
+
+#[must_use]
+pub fn regression_comment_with_explanation(
+    finding: &crate::finding::Finding,
+    context: Context<'_>,
+    explanation: Option<&crate::explain::Explanation>,
+) -> String {
     let mut body = format!(
         "**Regressed.** This was closed as completed, and Sentinel saw it again at {}. \
-         Reopening.\n\n",
+         Reopening.\n",
         when(context.now)
     );
+    if let Some(explanation) = explanation {
+        body.push_str(&triage_section(explanation));
+    }
+    body.push('\n');
     body.push_str(&evidence(finding, context));
     body.push_str(&links(finding, context));
     body.push_str(&footer(finding));
     finish(body, "")
+}
+
+fn triage_section(explanation: &crate::explain::Explanation) -> String {
+    format!(
+        "\n#### AI triage\n\n\
+         **What we think is happening**\n\n{}\n\n\
+         **Suspected component**\n\n{}\n\n\
+         **Next diagnostic step**\n\n{}\n",
+        explanation.what_is_happening(),
+        explanation.suspected_component(),
+        explanation.next_diagnostic_step(),
+    )
 }
 
 #[must_use]
@@ -330,7 +381,7 @@ fn links(finding: &crate::finding::Finding, context: Context<'_>) -> String {
     format!("\n#### Look closer\n\n{}\n", lines.join("\n"))
 }
 
-fn is_safe_url(url: &str) -> bool {
+pub(crate) fn is_safe_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else {
         return false;
     };
