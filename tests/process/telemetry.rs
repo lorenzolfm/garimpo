@@ -524,6 +524,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "expire-totp-enrolments",
         "prune-cron-runs",
         "reap-ci-leases",
+        "reflect-insights",
     ];
     switcher.on(&keys).await.unwrap();
     let booted =

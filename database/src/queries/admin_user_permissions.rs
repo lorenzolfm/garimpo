@@ -52,6 +52,8 @@ pub enum PermissionMethod {
     ControlRerunJob,
     ControlWatchRun,
     ControlStreamJobLogs,
+    ControlGetProjectPerformance,
+    ControlListInsights,
     ProjectsUpsertDomainProject,
     ProjectsSyncProjectConfig,
     ProjectsListDomainProjects,
@@ -67,7 +69,7 @@ pub enum PermissionMethod {
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 33] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -87,6 +89,8 @@ impl PermissionMethod {
         Self::ControlRerunJob,
         Self::ControlWatchRun,
         Self::ControlStreamJobLogs,
+        Self::ControlGetProjectPerformance,
+        Self::ControlListInsights,
         Self::ProjectsUpsertDomainProject,
         Self::ProjectsSyncProjectConfig,
         Self::ProjectsListDomainProjects,
@@ -123,6 +127,8 @@ impl PermissionMethod {
             Self::ControlRerunJob => "ControlService/RerunJob",
             Self::ControlWatchRun => "ControlService/WatchRun",
             Self::ControlStreamJobLogs => "ControlService/StreamJobLogs",
+            Self::ControlGetProjectPerformance => "ControlService/GetProjectPerformance",
+            Self::ControlListInsights => "ControlService/ListInsights",
             Self::ProjectsUpsertDomainProject => "ProjectsService/UpsertDomainProject",
             Self::ProjectsSyncProjectConfig => "ProjectsService/SyncProjectConfig",
             Self::ProjectsListDomainProjects => "ProjectsService/ListDomainProjects",
@@ -160,6 +166,10 @@ impl PermissionMethod {
             Self::ControlRerunJob => "/garimpo.v1.ControlService/RerunJob",
             Self::ControlWatchRun => "/garimpo.v1.ControlService/WatchRun",
             Self::ControlStreamJobLogs => "/garimpo.v1.ControlService/StreamJobLogs",
+            Self::ControlGetProjectPerformance => {
+                "/garimpo.v1.ControlService/GetProjectPerformance"
+            },
+            Self::ControlListInsights => "/garimpo.v1.ControlService/ListInsights",
             Self::ProjectsUpsertDomainProject => "/garimpo.v1.ProjectsService/UpsertDomainProject",
             Self::ProjectsSyncProjectConfig => "/garimpo.v1.ProjectsService/SyncProjectConfig",
             Self::ProjectsListDomainProjects => "/garimpo.v1.ProjectsService/ListDomainProjects",

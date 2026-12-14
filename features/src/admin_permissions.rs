@@ -186,6 +186,13 @@ impl Permission {
     pub const CONTROL_STREAM_JOB_LOGS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ControlStreamJobLogs);
 
+    pub const CONTROL_GET_PROJECT_PERFORMANCE: Self = Self(
+        database::queries::admin_user_permissions::PermissionMethod::ControlGetProjectPerformance,
+    );
+
+    pub const CONTROL_LIST_INSIGHTS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlListInsights);
+
     pub const PROJECTS_UPSERT_DOMAIN_PROJECT: Self = Self(
         database::queries::admin_user_permissions::PermissionMethod::ProjectsUpsertDomainProject,
     );
@@ -226,7 +233,7 @@ impl Permission {
     pub const RUNS_ACKNOWLEDGE_CRASH: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::RunsAcknowledgeCrash);
 
-    pub const CONTROL_PLANE: [Self; 26] = [
+    pub const CONTROL_PLANE: [Self; 28] = [
         Self::CONTROL_CREATE_PAIRING_TOKEN,
         Self::CONTROL_LIST_WORKERS,
         Self::CONTROL_UPDATE_WORKER,
@@ -241,6 +248,8 @@ impl Permission {
         Self::CONTROL_RERUN_JOB,
         Self::CONTROL_WATCH_RUN,
         Self::CONTROL_STREAM_JOB_LOGS,
+        Self::CONTROL_GET_PROJECT_PERFORMANCE,
+        Self::CONTROL_LIST_INSIGHTS,
         Self::PROJECTS_UPSERT_DOMAIN_PROJECT,
         Self::PROJECTS_SYNC_PROJECT_CONFIG,
         Self::PROJECTS_LIST_DOMAIN_PROJECTS,

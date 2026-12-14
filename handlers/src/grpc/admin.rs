@@ -1557,7 +1557,7 @@ impl ControlGate {
                 },
             }
         };
-        self.error_floor.hold_errors(checked).await
+        self.error_floor.hold_errors(Box::pin(checked)).await
     }
 }
 

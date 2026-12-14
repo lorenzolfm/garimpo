@@ -1403,6 +1403,7 @@ fn oneofs_of_each_method(descriptors: &[u8]) -> (Oneofs, Oneofs) {
 fn the_oneofs_of_a_response_are_a_permission_s_and_a_cron_s() {
     let (_, answered) = oneofs_of_each_method(handlers::proto::admin::FILE_DESCRIPTOR_SET);
     let (_, public) = oneofs_of_each_method(handlers::proto::FILE_DESCRIPTOR_SET);
+    let (_, control) = oneofs_of_each_method(handlers::proto::CONTROL_FILE_DESCRIPTOR_SET);
 
     assert_eq!(
         answered,
@@ -1412,7 +1413,25 @@ fn the_oneofs_of_a_response_are_a_permission_s_and_a_cron_s() {
             (path("ListCrons"), "crons.switch".to_owned()),
         ]
     );
-    assert_eq!(public, Vec::<(String, String)>::new());
+    assert_eq!(public, []);
+    assert_eq!(
+        control,
+        [
+            (
+                "/garimpo.v1.ControlService/GetProjectPerformance".to_owned(),
+                "insights.lifecycle".to_owned(),
+            ),
+            (
+                "/garimpo.v1.ControlService/GetProjectPerformance".to_owned(),
+                "insights.scope.scope".to_owned(),
+            ),
+            ("/garimpo.v1.ControlService/ListInsights".to_owned(), "insights.lifecycle".to_owned()),
+            (
+                "/garimpo.v1.ControlService/ListInsights".to_owned(),
+                "insights.scope.scope".to_owned(),
+            ),
+        ]
+    );
 }
 
 #[tokio::test]
