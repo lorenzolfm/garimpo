@@ -12,11 +12,14 @@ nix develop
 ```
 
 `.envrc` runs `use flake`, so loading the directory with `direnv` enters the same
-`devShells.default` shell. Its `shellHook` automatically sets the local git config
-`core.hooksPath` to a Nix-managed `pre-commit` hook without modifying tracked files.
+`devShells.default` shell. Its `shellHook` automatically sets `core.hooksPath` to a
+Nix-managed `pre-commit` hook inside verified `garimpo` checkouts without modifying
+tracked files (preserving any custom non-Nix `core.hooksPath`, and using `--worktree`
+when `extensions.worktreeConfig` is enabled on a linked worktree).
 
 On `git commit`, the `pre-commit` hook runs in strict mode (`errexit`, `nounset`,
-`pipefail`):
+`pipefail`) using the active dev shell's `GARIMPO_DEV` (falling back to the hook's
+pinned `dev`):
 
 1. `dev fmt --check`
 2. `dev lint`
@@ -38,16 +41,14 @@ Check formatting without modifying files (also used by `nix fmt -- --check`):
 dev fmt --check
 ```
 
-`dev fmt` requires `frontend/node_modules` and fails with an error if it is absent.
-Install frontend dependencies once with:
-
-```sh
-npm --prefix frontend ci
-```
+`dev fmt` runs Prettier and `prettier-plugin-svelte` directly from the Nix-pinned
+`frontend/package-lock.json` closure (`webDeps`), so formatting works without
+`frontend/node_modules` and matches `checks.<sys>.webCheck`.
 
 ## Frontend Scripts
 
-Scripts in `frontend/package.json` (run inside `frontend/` or with `npm --prefix frontend`):
+Scripts in `frontend/package.json` (run inside `frontend/` or with `npm --prefix frontend`
+after installing dependencies once with `npm --prefix frontend ci`):
 
 - `npm run proto`: generate TypeScript protobuf stubs into `frontend/src/lib/proto/`
 - `npm run check`: run `npm run proto`, `svelte-kit sync`, and `svelte-check`
@@ -90,7 +91,7 @@ system, for example `x86_64-linux` or `aarch64-darwin`):
   harness self-test)
 - `darwinModule`: `nix build .#checks.<sys>.darwinModule` (`darwinModules.garimpo-worker`
   assertions and gate tests)
-- `nixosModule` (Linux): `nix build .#checks.x86_64-linux.nixosModule`
+- `nixosModule` (Linux): `nix build .#checks.<sys>.nixosModule`
   (`nixosModules.garimpo-worker` assertions and gate tests)
 - Flake assertions: `nix flake check` (`mutants.toml` vs `nextest.toml` timeout
   invariants)

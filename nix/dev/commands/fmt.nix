@@ -2,6 +2,7 @@
   pkgs,
   toolchain,
   lineWidth,
+  webPrettier,
   ...
 }:
 let
@@ -15,25 +16,24 @@ in
   help = "format rust, nix, proto and frontend, and check line width; --check changes nothing";
   tools = [
     toolchain
-    pkgs.bash
     pkgs.buf
     pkgs.diffutils
     pkgs.git
     pkgs.nixfmt
-    pkgs.nodejs_24
     lineWidth
+    webPrettier
   ];
   text = ''
     case "$#:$*" in
       0:)
         check=()
         proto=(--write)
-        web_script=format
+        prettier=(--write)
         ;;
       1:--check)
         check=(--check)
         proto=(--diff --exit-code)
-        web_script=format:check
+        prettier=(--check)
         ;;
       *)
         echo "usage: dev fmt [--check]" >&2
@@ -66,11 +66,10 @@ in
 
     buf format "''${proto[@]}"
 
-    if [ ! -d frontend/node_modules ]; then
-      echo "dev fmt: frontend/node_modules is missing; run 'npm --prefix frontend ci'" >&2
-      exit 1
-    fi
-    npm --prefix frontend run "$web_script"
+    (
+      cd frontend
+      garimpo-prettier "''${prettier[@]}" .
+    )
 
     declare -a tracked_files
     existing_files tracked_files \
