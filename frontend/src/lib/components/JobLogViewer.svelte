@@ -293,17 +293,19 @@
     bind:this={pane}
     onscroll={(event) => onScroll(event.currentTarget)}
     class={LOG_CLASS}
-    aria-label={`log of ${jobName}`}>{#if hasLog}{#if searchResult !== null}{#each searchResult.segments as seg, i (i)}<span
-            class={streamClass(seg.stream)}
-            >{#each seg.parts as part, j (j)}{#if part.matchIndex !== null}<mark
-                  data-match-index={part.matchIndex}
-                  class={part.matchIndex === activeMatch
-                    ? "rounded-xs bg-amber-400 px-0.5 font-semibold text-zinc-950"
-                    : "rounded-xs bg-amber-400/25 text-amber-100"}>{part.text}</mark
-                >{:else}{part.text}{/if}{/each}</span
-          >{/each}{:else}{#each segments as part, i (i)}<span class={streamClass(part.stream)}
-            >{part.text}</span
-          >{/each}{/if}{:else}<span class="text-zinc-600">{placeholder(jobState)}</span>{/if}</pre>
+    aria-label={`log of ${jobName}`}>{#if !hasLog}<span class="text-zinc-600"
+        >{placeholder(jobState)}</span
+      >{:else if searchResult !== null}{#each searchResult.segments as seg, i (i)}<span
+          class={streamClass(seg.stream)}
+          >{#each seg.parts as part, j (j)}{#if part.matchIndex !== null}<mark
+                data-match-index={part.matchIndex}
+                class={part.matchIndex === activeMatch
+                  ? "rounded-xs bg-amber-400 px-0.5 font-semibold text-zinc-950"
+                  : "rounded-xs bg-amber-400/25 text-amber-100"}>{part.text}</mark
+              >{:else}{part.text}{/if}{/each}</span
+        >{/each}{:else}{#each segments as part, i (i)}<span class={streamClass(part.stream)}
+          >{part.text}</span
+        >{/each}{/if}</pre>
 
   {#if unfollowed}
     <button

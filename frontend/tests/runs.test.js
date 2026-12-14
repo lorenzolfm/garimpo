@@ -243,8 +243,15 @@ describe("run detail page", () => {
               maxAttempts: 3,
               workerId: "7",
               exitCode: 1,
-              summary:
-                "### `flake-check`\n\n- **Status:** failed (exit 1)\n\n```text\n<script>alert(1)</script>\n```",
+              summary: [
+                "### `flake-check`",
+                "",
+                "- **Status:** failed (exit 1)",
+                "",
+                "```text",
+                "<script>alert(1)</script>",
+                "```",
+              ].join("\n"),
               leaseExpiresAt: null,
               startedAt: "2026-12-13T10:00:05.000Z",
               finishedAt: "2026-12-13T10:03:47.000Z",
