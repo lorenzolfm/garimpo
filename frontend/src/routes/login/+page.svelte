@@ -54,7 +54,7 @@
         finishRes,
         "Passkey sign-in failed.",
       );
-      await goto(finishData.redirectTo || "/admin", { invalidateAll: true });
+      await goto(finishData.redirectTo || "/", { invalidateAll: true });
     } catch (caught) {
       passkeyError = caught instanceof Error ? caught.message : String(caught);
     } finally {
