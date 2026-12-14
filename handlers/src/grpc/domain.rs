@@ -116,7 +116,7 @@ fn proto_project(row: &database::queries::projects::ProjectRow) -> crate::proto:
         slug: row.slug.clone().into_string(),
         github_owner: row.github_owner.clone().into_string(),
         github_repo: row.github_repo.clone().into_string(),
-        github_repo_id: *row.github_repo_id,
+        github_repo_id: row.github_repo_id.map(|id| *id),
         installation_id: row.installation_id.map(|id| *id),
         default_branch: row.default_branch.clone().into_string(),
         visibility: proto_visibility(row.visibility),

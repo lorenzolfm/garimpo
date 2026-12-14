@@ -1,0 +1,1488 @@
+pub const WINDOW_DAYS_DEFAULT: u16 = 30;
+pub const WINDOW_DAYS_MAX: u16 = 90;
+const DAY_KEYS_MAX: u16 = WINDOW_DAYS_MAX + 2;
+const DAY_SECONDS: f64 = 86_400.0;
+
+const _: () = assert!(WINDOW_DAYS_DEFAULT >= 1);
+const _: () = assert!(WINDOW_DAYS_DEFAULT <= WINDOW_DAYS_MAX);
+const _: () = assert!(DAY_KEYS_MAX > WINDOW_DAYS_MAX);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowDaysError;
+
+impl std::fmt::Display for WindowDaysError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "window_days must be in 1..={WINDOW_DAYS_MAX}")
+    }
+}
+
+impl std::error::Error for WindowDaysError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PerformanceWindowDays(u16);
+
+impl PerformanceWindowDays {
+    pub const DEFAULT: Self = Self(WINDOW_DAYS_DEFAULT);
+
+    pub fn try_new(days: u16) -> Result<Self, WindowDaysError> {
+        if !(1..=WINDOW_DAYS_MAX).contains(&days) {
+            return Err(WindowDaysError);
+        }
+        Ok(Self(days))
+    }
+
+    #[must_use]
+    pub const fn days(self) -> u16 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetMeasurement {
+    Measured {
+        value: database::types::insights::MetricValue,
+        sample_count: database::types::NonNegativeInteger,
+    },
+    NoSamples,
+}
+
+const CACHE_ERROR_PATTERNS: &[&str] = &[
+    "attic push failed",
+    "attic configuration error",
+    "error pushing to attic",
+    "attic: error",
+    "unable to download '",
+    "error: unable to download",
+    "failed to query substituter",
+    "binary cache error",
+    "binary cache unreachable",
+    "cache.nixos.org",
+];
+
+const HTTP_ERROR_PATTERNS: &[&str] = &[
+    "500 internal server error",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "429 too many requests",
+    "http error 5",
+    "http status 5",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "http 429",
+    "returned http 5",
+    "returned status 5",
+    "status code 5",
+    "connection refused",
+    "connection reset by peer",
+    "connection timed out",
+    "operation timed out",
+    "tls handshake",
+    "temporary failure in name resolution",
+    "could not resolve host",
+    "unexpected eof while reading",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfraFailureReason {
+    WorkerLost,
+    TimedOut,
+    Preempted,
+    CacheError,
+    HttpError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobOutcomeClass {
+    Succeeded,
+    Cancelled,
+    Pending,
+    InfrastructureFailure(InfraFailureReason),
+    CodeFailure,
+}
+
+fn contains_any(haystack: &str, patterns: &[&str]) -> bool {
+    patterns.iter().any(|pattern| haystack.contains(pattern))
+}
+
+fn looks_like_cache_error(lower: &str) -> bool {
+    if contains_any(lower, CACHE_ERROR_PATTERNS) {
+        return true;
+    }
+    if lower.contains("narinfo")
+        && (lower.contains("failed")
+            || lower.contains("error")
+            || lower.contains("http")
+            || lower.contains("timed out"))
+    {
+        return true;
+    }
+    if lower.contains("substituter") && (lower.contains("failed") || lower.contains("error")) {
+        return true;
+    }
+    false
+}
+
+#[must_use]
+pub fn classify_job_outcome(
+    state: database::types::JobState,
+    summary_markdown: Option<&str>,
+) -> JobOutcomeClass {
+    match state {
+        database::types::JobState::Succeeded => JobOutcomeClass::Succeeded,
+        database::types::JobState::Cancelled => JobOutcomeClass::Cancelled,
+        database::types::JobState::Queued
+        | database::types::JobState::Leased
+        | database::types::JobState::Running
+        | database::types::JobState::Stopping => JobOutcomeClass::Pending,
+        database::types::JobState::WorkerLost => {
+            JobOutcomeClass::InfrastructureFailure(InfraFailureReason::WorkerLost)
+        },
+        database::types::JobState::TimedOut => {
+            JobOutcomeClass::InfrastructureFailure(InfraFailureReason::TimedOut)
+        },
+        database::types::JobState::Preempted => {
+            JobOutcomeClass::InfrastructureFailure(InfraFailureReason::Preempted)
+        },
+        database::types::JobState::Crashed | database::types::JobState::Incomplete => {
+            JobOutcomeClass::CodeFailure
+        },
+        database::types::JobState::Failed => {
+            let Some(summary) = summary_markdown else {
+                return JobOutcomeClass::CodeFailure;
+            };
+            let lower = summary.to_ascii_lowercase();
+            if looks_like_cache_error(&lower) {
+                return JobOutcomeClass::InfrastructureFailure(InfraFailureReason::CacheError);
+            }
+            if contains_any(&lower, HTTP_ERROR_PATTERNS) {
+                return JobOutcomeClass::InfrastructureFailure(InfraFailureReason::HttpError);
+            }
+            JobOutcomeClass::CodeFailure
+        },
+    }
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "bounded non-negative floor index verified against slice length"
+)]
+fn bounded_floor_index(value: f64, max_index: usize) -> usize {
+    assert!(value.is_finite());
+    assert!(value >= 0.0);
+    let floored = value.floor() as usize;
+    let index = floored.min(max_index);
+    assert!(index <= max_index);
+    index
+}
+
+#[must_use]
+pub fn percentile(samples: &[f64], p: f64) -> Option<f64> {
+    assert!(p.is_finite());
+    assert!(p >= 0.0);
+    assert!(p <= 1.0);
+    let mut finite: Vec<f64> = samples.iter().copied().filter(|val| val.is_finite()).collect();
+    if finite.is_empty() {
+        return None;
+    }
+    finite.sort_by(f64::total_cmp);
+    if finite.len() == 1 {
+        return Some(finite[0]);
+    }
+    let last_idx = finite.len() - 1;
+    let last_u32 = u32::try_from(last_idx)
+        .unwrap_or_else(|_| unreachable!("sample count bounded below u32::MAX"));
+    let pos = p * f64::from(last_u32);
+    let lo = bounded_floor_index(pos, last_idx);
+    let hi = (lo + 1).min(last_idx);
+    let lo_u32 =
+        u32::try_from(lo).unwrap_or_else(|_| unreachable!("lo bounded by last_idx <= u32::MAX"));
+    let frac = (pos - f64::from(lo_u32)).clamp(0.0, 1.0);
+    let result = finite[lo] * (1.0 - frac) + finite[hi] * frac;
+    assert!(result.is_finite());
+    assert!(result >= finite[0]);
+    assert!(result <= finite[last_idx]);
+    Some(result)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DailyDurationPoint {
+    pub date: time::Date,
+    pub sample_count: u32,
+    pub p50_seconds: Option<f64>,
+    pub p95_seconds: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckDurationSeries {
+    pub check_name: String,
+    pub sample_count: u32,
+    pub p50_seconds: Option<f64>,
+    pub p95_seconds: Option<f64>,
+    pub infra_failures: u32,
+    pub code_failures: u32,
+    pub evaluated_commits: u32,
+    pub flaky_commits: u32,
+    pub daily: Vec<DailyDurationPoint>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DailyFailurePoint {
+    pub date: time::Date,
+    pub total_jobs: u32,
+    pub succeeded_jobs: u32,
+    pub infra_failures: u32,
+    pub code_failures: u32,
+    pub infra_failure_rate: f64,
+    pub code_failure_rate: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DailyFlakyPoint {
+    pub date: time::Date,
+    pub evaluated_pairs: u32,
+    pub flaky_pairs: u32,
+    pub flaky_rate: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlakyCheckSummary {
+    pub check_name: String,
+    pub evaluated_commits: u32,
+    pub flaky_commits: u32,
+    pub flaky_rate: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlakyAnalysis {
+    pub by_check: Vec<FlakyCheckSummary>,
+    pub daily: Vec<DailyFlakyPoint>,
+    pub total_evaluated_pairs: u32,
+    pub total_flaky_pairs: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DailyWorkerUtilisation {
+    pub date: time::Date,
+    pub busy_seconds: f64,
+    pub capacity_seconds: f64,
+    pub utilisation: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkerUtilisationSeries {
+    pub worker_id: database::types::WorkerId,
+    pub worker_name: String,
+    pub status: database::types::ci::WorkerStatus,
+    pub max_concurrency: u32,
+    pub total_busy_seconds: f64,
+    pub overall_utilisation: f64,
+    pub daily: Vec<DailyWorkerUtilisation>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PerformanceSummary {
+    pub total_runs: u32,
+    pub run_p50_seconds: Option<f64>,
+    pub run_p95_seconds: Option<f64>,
+    pub queue_wait_p50_seconds: Option<f64>,
+    pub queue_wait_p95_seconds: Option<f64>,
+    pub total_terminal_jobs: u32,
+    pub infra_failures: u32,
+    pub code_failures: u32,
+    pub infra_failure_rate: f64,
+    pub code_failure_rate: f64,
+    pub flaky_pairs: u32,
+    pub evaluated_pairs: u32,
+    pub flaky_rate: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectPerformance {
+    pub project: database::queries::ci_projects::Project,
+    pub window_start: time::OffsetDateTime,
+    pub window_end: time::OffsetDateTime,
+    pub summary: PerformanceSummary,
+    pub run_duration_daily: Vec<DailyDurationPoint>,
+    pub check_duration_series: Vec<CheckDurationSeries>,
+    pub queue_wait_daily: Vec<DailyDurationPoint>,
+    pub worker_utilisation: Vec<WorkerUtilisationSeries>,
+    pub failure_rate_daily: Vec<DailyFailurePoint>,
+    pub flaky_rate_daily: Vec<DailyFlakyPoint>,
+    pub flaky_checks: Vec<FlakyCheckSummary>,
+    pub insights: Vec<database::queries::insights::Insight>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub enum GetProjectPerformanceOutcome {
+    Found(Box<ProjectPerformance>),
+    ProjectNotFound,
+}
+
+fn u32_count(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX)
+}
+
+fn ratio(numerator: u32, denominator: u32) -> f64 {
+    if denominator == 0 {
+        return 0.0;
+    }
+    assert!(numerator <= denominator);
+    let value = (f64::from(numerator) / f64::from(denominator)).clamp(0.0, 1.0);
+    assert!(value.is_finite());
+    assert!(value >= 0.0);
+    assert!(value <= 1.0);
+    value
+}
+
+fn non_negative_seconds(start: time::OffsetDateTime, end: time::OffsetDateTime) -> f64 {
+    let raw = (end - start).as_seconds_f64();
+    if raw.is_finite() && raw > 0.0 { raw } else { 0.0 }
+}
+
+fn build_day_keys(start: time::OffsetDateTime, end: time::OffsetDateTime) -> Vec<time::Date> {
+    assert!(end >= start);
+    let first = start.date();
+    let last = end.date();
+    let mut days = Vec::new();
+    let mut current = first;
+    for _ in 0..DAY_KEYS_MAX {
+        days.push(current);
+        if current == last {
+            break;
+        }
+        let Some(next) = current.next_day() else {
+            break;
+        };
+        current = next;
+    }
+    assert_eq!(days.first().copied(), Some(first));
+    assert!(days.len() <= usize::from(DAY_KEYS_MAX));
+    assert_eq!(days.last().copied(), Some(last));
+    days
+}
+
+fn day_bounds_utc(date: time::Date) -> (time::OffsetDateTime, time::OffsetDateTime) {
+    let start = date.with_hms(0, 0, 0).unwrap_or_else(|_| unreachable!("00:00:00 is valid"));
+    let start_utc = start.assume_utc();
+    let end_utc = start_utc + time::Duration::days(1);
+    (start_utc, end_utc)
+}
+
+fn interval_overlap_seconds(
+    a_start: time::OffsetDateTime,
+    a_end: time::OffsetDateTime,
+    b_start: time::OffsetDateTime,
+    b_end: time::OffsetDateTime,
+) -> f64 {
+    let start = a_start.max(b_start);
+    let end = a_end.min(b_end);
+    if end <= start {
+        return 0.0;
+    }
+    non_negative_seconds(start, end)
+}
+
+#[must_use]
+pub fn analyze_flaky_checks(
+    jobs: &[database::queries::performance::PerformanceJob],
+    day_keys: &[time::Date],
+) -> FlakyAnalysis {
+    let mut by_pair: std::collections::BTreeMap<
+        (&str, &str),
+        Vec<&database::queries::performance::PerformanceJob>,
+    > = std::collections::BTreeMap::new();
+    let mut evaluated_on_day: std::collections::BTreeMap<
+        time::Date,
+        std::collections::BTreeSet<(&str, &str)>,
+    > = std::collections::BTreeMap::new();
+    let mut flaky_on_day: std::collections::BTreeMap<
+        time::Date,
+        std::collections::BTreeSet<(&str, &str)>,
+    > = std::collections::BTreeMap::new();
+
+    for job in jobs {
+        let class = classify_job_outcome(job.state, job.summary_markdown.as_deref());
+        if matches!(class, JobOutcomeClass::Pending | JobOutcomeClass::Cancelled) {
+            continue;
+        }
+        let key = (job.name.as_str(), job.head_sha.as_str());
+        by_pair.entry(key).or_default().push(job);
+        let day = job.finished_at.unwrap_or(job.created_at).date();
+        evaluated_on_day.entry(day).or_default().insert(key);
+    }
+
+    let mut per_check_evaluated: std::collections::BTreeMap<&str, u32> =
+        std::collections::BTreeMap::new();
+    let mut per_check_flaky: std::collections::BTreeMap<&str, u32> =
+        std::collections::BTreeMap::new();
+    let mut total_evaluated_pairs: u32 = 0;
+    let mut total_flaky_pairs: u32 = 0;
+
+    for ((check_name, head_sha), mut group) in by_pair {
+        group.sort_by_key(|job| (job.finished_at.unwrap_or(job.created_at), job.id));
+        total_evaluated_pairs = total_evaluated_pairs.saturating_add(1);
+        let evaluated_entry = per_check_evaluated.entry(check_name).or_insert(0);
+        *evaluated_entry = evaluated_entry.saturating_add(1);
+
+        let mut saw_code_failure = false;
+        let mut flaky_pass_day: Option<time::Date> = None;
+        for job in group {
+            match classify_job_outcome(job.state, job.summary_markdown.as_deref()) {
+                JobOutcomeClass::CodeFailure => {
+                    saw_code_failure = true;
+                },
+                JobOutcomeClass::Succeeded if saw_code_failure => {
+                    if flaky_pass_day.is_none() {
+                        flaky_pass_day = Some(job.finished_at.unwrap_or(job.created_at).date());
+                    }
+                },
+                JobOutcomeClass::Succeeded
+                | JobOutcomeClass::InfrastructureFailure(_)
+                | JobOutcomeClass::Cancelled
+                | JobOutcomeClass::Pending => {},
+            }
+        }
+        if let Some(pass_day) = flaky_pass_day {
+            total_flaky_pairs = total_flaky_pairs.saturating_add(1);
+            let flaky_entry = per_check_flaky.entry(check_name).or_insert(0);
+            *flaky_entry = flaky_entry.saturating_add(1);
+            flaky_on_day.entry(pass_day).or_default().insert((check_name, head_sha));
+        }
+    }
+
+    let mut by_check: Vec<FlakyCheckSummary> = per_check_evaluated
+        .into_iter()
+        .map(|(check_name, evaluated_commits)| {
+            let flaky_commits = per_check_flaky.get(check_name).copied().unwrap_or(0);
+            FlakyCheckSummary {
+                check_name: check_name.to_owned(),
+                evaluated_commits,
+                flaky_commits,
+                flaky_rate: ratio(flaky_commits, evaluated_commits),
+            }
+        })
+        .collect();
+    by_check.sort_by(|left, right| {
+        right
+            .flaky_commits
+            .cmp(&left.flaky_commits)
+            .then_with(|| right.flaky_rate.total_cmp(&left.flaky_rate))
+            .then_with(|| left.check_name.cmp(&right.check_name))
+    });
+
+    let daily: Vec<DailyFlakyPoint> = day_keys
+        .iter()
+        .map(|&date| {
+            let evaluated = evaluated_on_day.get(&date).map_or(0, |set| u32_count(set.len()));
+            let flaky = flaky_on_day.get(&date).map_or(0, |set| u32_count(set.len()));
+            DailyFlakyPoint {
+                date,
+                evaluated_pairs: evaluated,
+                flaky_pairs: flaky,
+                flaky_rate: ratio(flaky, evaluated),
+            }
+        })
+        .collect();
+
+    assert!(total_flaky_pairs <= total_evaluated_pairs);
+    FlakyAnalysis { by_check, daily, total_evaluated_pairs, total_flaky_pairs }
+}
+
+fn compute_queue_wait_samples(
+    jobs: &[database::queries::performance::PerformanceJob],
+) -> Vec<(time::Date, &database::queries::performance::PerformanceJob, f64)> {
+    let mut finished_by_run_and_name: std::collections::BTreeMap<
+        (database::types::RunId, &str),
+        time::OffsetDateTime,
+    > = std::collections::BTreeMap::new();
+    for job in jobs {
+        if let Some(finished_at) = job.finished_at {
+            finished_by_run_and_name.insert((job.run_id, job.name.as_str()), finished_at);
+        }
+    }
+
+    let mut out = Vec::new();
+    for job in jobs {
+        if *job.attempt != 1 {
+            continue;
+        }
+        let Some(started_at) = job.started_at else {
+            continue;
+        };
+        let mut ready_at = job.created_at;
+        for dep in job.depends_on.as_slice() {
+            if let Some(&dep_finished) = finished_by_run_and_name.get(&(job.run_id, dep.as_str()))
+                && dep_finished > ready_at
+            {
+                ready_at = dep_finished;
+            }
+        }
+        let wait_secs = non_negative_seconds(ready_at, started_at);
+        out.push((job.created_at.date(), job, wait_secs));
+    }
+    out
+}
+
+fn compute_worker_utilisation_series(
+    workers: &[database::queries::performance::PerformanceWorker],
+    worker_slices: &[database::queries::performance::WorkerRunSlice],
+    day_keys: &[time::Date],
+    window_start: time::OffsetDateTime,
+    window_end: time::OffsetDateTime,
+) -> Vec<WorkerUtilisationSeries> {
+    assert!(window_end >= window_start);
+    let mut slices_by_worker: std::collections::BTreeMap<
+        database::types::WorkerId,
+        Vec<&database::queries::performance::WorkerRunSlice>,
+    > = std::collections::BTreeMap::new();
+    for slice in worker_slices {
+        slices_by_worker.entry(slice.worker_id).or_default().push(slice);
+    }
+
+    let mut out = Vec::with_capacity(workers.len());
+    for worker in workers {
+        let slots = u32::try_from(worker.max_concurrency.get())
+            .unwrap_or_else(|_| unreachable!("WorkerMaxConcurrency is positive"));
+        let slices = slices_by_worker.get(&worker.id).map_or(&[][..], Vec::as_slice);
+        let mut daily = Vec::with_capacity(day_keys.len());
+        let mut total_busy = 0.0;
+        let mut total_capacity = 0.0;
+        for &date in day_keys {
+            let (day_start, day_end) = day_bounds_utc(date);
+            let eff_start = day_start.max(window_start).max(worker.created_at);
+            let mut eff_end = day_end.min(window_end);
+            if let Some(revoked_at) = worker.revoked_at {
+                eff_end = eff_end.min(revoked_at);
+            }
+            let elapsed = if eff_end > eff_start {
+                non_negative_seconds(eff_start, eff_end).min(DAY_SECONDS)
+            } else {
+                0.0
+            };
+            let capacity = elapsed * f64::from(slots);
+            let mut busy = 0.0;
+            if capacity > 0.0 {
+                for slice in slices {
+                    let slice_end = slice.finished_at.unwrap_or(window_end);
+                    busy +=
+                        interval_overlap_seconds(slice.started_at, slice_end, eff_start, eff_end);
+                }
+            }
+            let utilisation = if capacity > 0.0 { (busy / capacity).clamp(0.0, 1.0) } else { 0.0 };
+            total_busy += busy;
+            total_capacity += capacity;
+            daily.push(DailyWorkerUtilisation {
+                date,
+                busy_seconds: busy,
+                capacity_seconds: capacity,
+                utilisation,
+            });
+        }
+        let overall_utilisation =
+            if total_capacity > 0.0 { (total_busy / total_capacity).clamp(0.0, 1.0) } else { 0.0 };
+        assert!(overall_utilisation.is_finite());
+        assert!(overall_utilisation >= 0.0);
+        assert!(overall_utilisation <= 1.0);
+        out.push(WorkerUtilisationSeries {
+            worker_id: worker.id,
+            worker_name: worker.name.as_str().to_owned(),
+            status: worker.status,
+            max_concurrency: slots,
+            total_busy_seconds: total_busy,
+            overall_utilisation,
+            daily,
+        });
+    }
+    assert_eq!(out.len(), workers.len());
+    out
+}
+
+fn compute_machine_overall_utilisation(
+    matching_workers: &[&database::queries::performance::PerformanceWorker],
+    worker_slices: &[database::queries::performance::WorkerRunSlice],
+    window_start: time::OffsetDateTime,
+    window_end: time::OffsetDateTime,
+) -> Option<(f64, u32)> {
+    assert!(window_end >= window_start);
+    if matching_workers.is_empty() {
+        return None;
+    }
+    let mut slices_by_worker: std::collections::BTreeMap<
+        database::types::WorkerId,
+        Vec<&database::queries::performance::WorkerRunSlice>,
+    > = std::collections::BTreeMap::new();
+    for slice in worker_slices {
+        slices_by_worker.entry(slice.worker_id).or_default().push(slice);
+    }
+
+    let mut total_busy = 0.0;
+    let mut total_capacity = 0.0;
+    let mut slice_count: u32 = 0;
+    for worker in matching_workers {
+        let slots = u32::try_from(worker.max_concurrency.get())
+            .unwrap_or_else(|_| unreachable!("WorkerMaxConcurrency is positive"));
+        let eff_start = window_start.max(worker.created_at);
+        let eff_end = match worker.revoked_at {
+            Some(revoked_at) => window_end.min(revoked_at),
+            None => window_end,
+        };
+        if eff_end <= eff_start {
+            continue;
+        }
+        let elapsed = non_negative_seconds(eff_start, eff_end);
+        let capacity = elapsed * f64::from(slots);
+        if capacity <= 0.0 {
+            continue;
+        }
+        total_capacity += capacity;
+        let slices = slices_by_worker.get(&worker.id).map_or(&[][..], Vec::as_slice);
+        for slice in slices {
+            let slice_end = slice.finished_at.unwrap_or(window_end);
+            let overlap = interval_overlap_seconds(slice.started_at, slice_end, eff_start, eff_end);
+            if overlap > 0.0 {
+                total_busy += overlap;
+                slice_count = slice_count.saturating_add(1);
+            }
+        }
+    }
+    if total_capacity <= 0.0 {
+        return None;
+    }
+    let util = (total_busy / total_capacity).clamp(0.0, 1.0);
+    assert!(util.is_finite());
+    assert!(util >= 0.0);
+    assert!(util <= 1.0);
+    Some((util, slice_count))
+}
+
+#[must_use]
+pub fn compute_project_performance(
+    project: database::queries::ci_projects::Project,
+    runs: &[database::queries::performance::PerformanceRun],
+    jobs: &[database::queries::performance::PerformanceJob],
+    workers: &[database::queries::performance::PerformanceWorker],
+    worker_slices: &[database::queries::performance::WorkerRunSlice],
+    insights: Vec<database::queries::insights::Insight>,
+    window_start: time::OffsetDateTime,
+    window_end: time::OffsetDateTime,
+) -> ProjectPerformance {
+    assert!(window_end >= window_start);
+    let day_keys = build_day_keys(window_start, window_end);
+
+    let mut run_durations_all: Vec<f64> = Vec::new();
+    let mut run_durations_by_day: std::collections::BTreeMap<time::Date, Vec<f64>> =
+        std::collections::BTreeMap::new();
+    for run in runs {
+        if matches!(
+            run.state,
+            database::types::RunState::Succeeded | database::types::RunState::Failed
+        ) && let (Some(started_at), Some(finished_at)) = (run.started_at, run.finished_at)
+        {
+            let secs = non_negative_seconds(started_at, finished_at);
+            run_durations_all.push(secs);
+            run_durations_by_day.entry(run.created_at.date()).or_default().push(secs);
+        }
+    }
+    let run_duration_daily: Vec<DailyDurationPoint> = day_keys
+        .iter()
+        .map(|&date| {
+            let samples = run_durations_by_day.get(&date).map_or(&[][..], Vec::as_slice);
+            DailyDurationPoint {
+                date,
+                sample_count: u32_count(samples.len()),
+                p50_seconds: percentile(samples, 0.50),
+                p95_seconds: percentile(samples, 0.95),
+            }
+        })
+        .collect();
+
+    let queue_waits = compute_queue_wait_samples(jobs);
+    let mut queue_wait_all: Vec<f64> = Vec::with_capacity(queue_waits.len());
+    let mut queue_wait_by_day: std::collections::BTreeMap<time::Date, Vec<f64>> =
+        std::collections::BTreeMap::new();
+    for (day, _, secs) in &queue_waits {
+        queue_wait_all.push(*secs);
+        queue_wait_by_day.entry(*day).or_default().push(*secs);
+    }
+    let queue_wait_daily: Vec<DailyDurationPoint> = day_keys
+        .iter()
+        .map(|&date| {
+            let samples = queue_wait_by_day.get(&date).map_or(&[][..], Vec::as_slice);
+            DailyDurationPoint {
+                date,
+                sample_count: u32_count(samples.len()),
+                p50_seconds: percentile(samples, 0.50),
+                p95_seconds: percentile(samples, 0.95),
+            }
+        })
+        .collect();
+
+    let flaky = analyze_flaky_checks(jobs, &day_keys);
+    let flaky_by_check: std::collections::BTreeMap<&str, (u32, u32)> = flaky
+        .by_check
+        .iter()
+        .map(|entry| (entry.check_name.as_str(), (entry.evaluated_commits, entry.flaky_commits)))
+        .collect();
+
+    let mut check_durations_all: std::collections::BTreeMap<&str, Vec<f64>> =
+        std::collections::BTreeMap::new();
+    let mut check_durations_by_day: std::collections::BTreeMap<
+        &str,
+        std::collections::BTreeMap<time::Date, Vec<f64>>,
+    > = std::collections::BTreeMap::new();
+    let mut check_infra_failures: std::collections::BTreeMap<&str, u32> =
+        std::collections::BTreeMap::new();
+    let mut check_code_failures: std::collections::BTreeMap<&str, u32> =
+        std::collections::BTreeMap::new();
+    let mut daily_succeeded: std::collections::BTreeMap<time::Date, u32> =
+        std::collections::BTreeMap::new();
+    let mut daily_infra: std::collections::BTreeMap<time::Date, u32> =
+        std::collections::BTreeMap::new();
+    let mut daily_code: std::collections::BTreeMap<time::Date, u32> =
+        std::collections::BTreeMap::new();
+    let mut total_succeeded: u32 = 0;
+    let mut total_infra: u32 = 0;
+    let mut total_code: u32 = 0;
+
+    for job in jobs {
+        let name = job.name.as_str();
+        let day = job.created_at.date();
+        let class = classify_job_outcome(job.state, job.summary_markdown.as_deref());
+        if !matches!(class, JobOutcomeClass::Pending | JobOutcomeClass::Cancelled)
+            && let (Some(started_at), Some(finished_at)) = (job.started_at, job.finished_at)
+        {
+            let secs = non_negative_seconds(started_at, finished_at);
+            check_durations_all.entry(name).or_default().push(secs);
+            check_durations_by_day.entry(name).or_default().entry(day).or_default().push(secs);
+        }
+        match class {
+            JobOutcomeClass::Succeeded => {
+                total_succeeded = total_succeeded.saturating_add(1);
+                let entry = daily_succeeded.entry(day).or_insert(0);
+                *entry = entry.saturating_add(1);
+                check_durations_all.entry(name).or_default();
+            },
+            JobOutcomeClass::InfrastructureFailure(_) => {
+                total_infra = total_infra.saturating_add(1);
+                let entry = daily_infra.entry(day).or_insert(0);
+                *entry = entry.saturating_add(1);
+                let check_entry = check_infra_failures.entry(name).or_insert(0);
+                *check_entry = check_entry.saturating_add(1);
+                check_durations_all.entry(name).or_default();
+            },
+            JobOutcomeClass::CodeFailure => {
+                total_code = total_code.saturating_add(1);
+                let entry = daily_code.entry(day).or_insert(0);
+                *entry = entry.saturating_add(1);
+                let check_entry = check_code_failures.entry(name).or_insert(0);
+                *check_entry = check_entry.saturating_add(1);
+                check_durations_all.entry(name).or_default();
+            },
+            JobOutcomeClass::Cancelled | JobOutcomeClass::Pending => {},
+        }
+    }
+
+    let mut check_duration_series: Vec<CheckDurationSeries> = check_durations_all
+        .into_iter()
+        .map(|(check_name, samples)| {
+            let per_day = check_durations_by_day.get(check_name);
+            let daily = day_keys
+                .iter()
+                .map(|&date| {
+                    let day_samples =
+                        per_day.and_then(|map| map.get(&date)).map_or(&[][..], Vec::as_slice);
+                    DailyDurationPoint {
+                        date,
+                        sample_count: u32_count(day_samples.len()),
+                        p50_seconds: percentile(day_samples, 0.50),
+                        p95_seconds: percentile(day_samples, 0.95),
+                    }
+                })
+                .collect();
+            let (evaluated_commits, flaky_commits) =
+                flaky_by_check.get(check_name).copied().unwrap_or((0, 0));
+            CheckDurationSeries {
+                check_name: check_name.to_owned(),
+                sample_count: u32_count(samples.len()),
+                p50_seconds: percentile(&samples, 0.50),
+                p95_seconds: percentile(&samples, 0.95),
+                infra_failures: check_infra_failures.get(check_name).copied().unwrap_or(0),
+                code_failures: check_code_failures.get(check_name).copied().unwrap_or(0),
+                evaluated_commits,
+                flaky_commits,
+                daily,
+            }
+        })
+        .collect();
+    check_duration_series.sort_by(|left, right| {
+        right
+            .p95_seconds
+            .unwrap_or(-1.0)
+            .total_cmp(&left.p95_seconds.unwrap_or(-1.0))
+            .then_with(|| left.check_name.cmp(&right.check_name))
+    });
+
+    let failure_rate_daily: Vec<DailyFailurePoint> = day_keys
+        .iter()
+        .map(|&date| {
+            let succeeded = daily_succeeded.get(&date).copied().unwrap_or(0);
+            let infra = daily_infra.get(&date).copied().unwrap_or(0);
+            let code = daily_code.get(&date).copied().unwrap_or(0);
+            let total = succeeded.saturating_add(infra).saturating_add(code);
+            DailyFailurePoint {
+                date,
+                total_jobs: total,
+                succeeded_jobs: succeeded,
+                infra_failures: infra,
+                code_failures: code,
+                infra_failure_rate: ratio(infra, total),
+                code_failure_rate: ratio(code, total),
+            }
+        })
+        .collect();
+
+    let worker_utilisation = compute_worker_utilisation_series(
+        workers,
+        worker_slices,
+        &day_keys,
+        window_start,
+        window_end,
+    );
+
+    let total_terminal_jobs =
+        total_succeeded.saturating_add(total_infra).saturating_add(total_code);
+    assert!(total_infra.saturating_add(total_code) <= total_terminal_jobs);
+    assert!(flaky.total_flaky_pairs <= flaky.total_evaluated_pairs);
+    let summary = PerformanceSummary {
+        total_runs: u32_count(run_durations_all.len()),
+        run_p50_seconds: percentile(&run_durations_all, 0.50),
+        run_p95_seconds: percentile(&run_durations_all, 0.95),
+        queue_wait_p50_seconds: percentile(&queue_wait_all, 0.50),
+        queue_wait_p95_seconds: percentile(&queue_wait_all, 0.95),
+        total_terminal_jobs,
+        infra_failures: total_infra,
+        code_failures: total_code,
+        infra_failure_rate: ratio(total_infra, total_terminal_jobs),
+        code_failure_rate: ratio(total_code, total_terminal_jobs),
+        flaky_pairs: flaky.total_flaky_pairs,
+        evaluated_pairs: flaky.total_evaluated_pairs,
+        flaky_rate: ratio(flaky.total_flaky_pairs, flaky.total_evaluated_pairs),
+    };
+
+    ProjectPerformance {
+        project,
+        window_start,
+        window_end,
+        summary,
+        run_duration_daily,
+        check_duration_series,
+        queue_wait_daily,
+        worker_utilisation,
+        failure_rate_daily,
+        flaky_rate_daily: flaky.daily,
+        flaky_checks: flaky.by_check,
+        insights,
+    }
+}
+
+fn non_negative_sample_count(raw_count: u32) -> database::types::NonNegativeInteger {
+    let clamped = i32::try_from(raw_count).unwrap_or(i32::MAX);
+    database::types::NonNegativeInteger::try_from(clamped)
+        .unwrap_or_else(|_| unreachable!("clamped non-negative count fits NonNegativeInteger"))
+}
+
+fn measure_failure_rate(
+    scoped_jobs: &[database::queries::performance::PerformanceJob],
+    kind: FailureRateKind,
+) -> Option<(f64, u32)> {
+    let mut succeeded: u32 = 0;
+    let mut infra: u32 = 0;
+    let mut code: u32 = 0;
+    for job in scoped_jobs {
+        match classify_job_outcome(job.state, job.summary_markdown.as_deref()) {
+            JobOutcomeClass::Succeeded => succeeded = succeeded.saturating_add(1),
+            JobOutcomeClass::InfrastructureFailure(_) => infra = infra.saturating_add(1),
+            JobOutcomeClass::CodeFailure => code = code.saturating_add(1),
+            JobOutcomeClass::Cancelled | JobOutcomeClass::Pending => {},
+        }
+    }
+    let total = succeeded.saturating_add(infra).saturating_add(code);
+    if total == 0 {
+        return None;
+    }
+    let numerator = match kind {
+        FailureRateKind::All => infra.saturating_add(code),
+        FailureRateKind::Infra => infra,
+        FailureRateKind::Code => code,
+    };
+    Some((ratio(numerator, total), total))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureRateKind {
+    All,
+    Infra,
+    Code,
+}
+
+#[must_use]
+pub fn compute_target_metric(
+    target: &database::types::insights::InsightTarget,
+    runs: &[database::queries::performance::PerformanceRun],
+    jobs: &[database::queries::performance::PerformanceJob],
+    workers: &[database::queries::performance::PerformanceWorker],
+    worker_slices: &[database::queries::performance::WorkerRunSlice],
+    window_start: time::OffsetDateTime,
+    window_end: time::OffsetDateTime,
+) -> TargetMeasurement {
+    assert!(window_end >= window_start);
+    let metric = target.metric();
+    let mut worker_ids_by_name: std::collections::BTreeMap<
+        &str,
+        std::collections::BTreeSet<database::types::WorkerId>,
+    > = std::collections::BTreeMap::new();
+    for worker in workers {
+        worker_ids_by_name.entry(worker.name.as_str()).or_default().insert(worker.id);
+    }
+    let job_matches_scope = |job: &database::queries::performance::PerformanceJob| match target
+        .scope()
+    {
+        database::types::insights::InsightScope::Project => true,
+        database::types::insights::InsightScope::Check(check_name) => {
+            job.name.as_str() == check_name.as_str()
+        },
+        database::types::insights::InsightScope::Machine(machine_name) => {
+            job.worker_id.is_some_and(|wid| {
+                worker_ids_by_name.get(machine_name.as_str()).is_some_and(|ids| ids.contains(&wid))
+            })
+        },
+    };
+    let scoped_jobs: Vec<database::queries::performance::PerformanceJob> =
+        jobs.iter().filter(|job| job_matches_scope(job)).cloned().collect();
+
+    let measured: Option<(f64, u32)> = match metric {
+        database::types::insights::InsightMetric::RunDurationP50
+        | database::types::insights::InsightMetric::RunDurationP95 => {
+            let samples: Vec<f64> = runs
+                .iter()
+                .filter_map(|run| {
+                    if matches!(
+                        run.state,
+                        database::types::RunState::Succeeded | database::types::RunState::Failed
+                    ) && let (Some(started), Some(finished)) = (run.started_at, run.finished_at)
+                    {
+                        Some(non_negative_seconds(started, finished))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let p = if metric == database::types::insights::InsightMetric::RunDurationP50 {
+                0.50
+            } else {
+                0.95
+            };
+            percentile(&samples, p).map(|value| (value, u32_count(samples.len())))
+        },
+        database::types::insights::InsightMetric::JobDurationP50
+        | database::types::insights::InsightMetric::JobDurationP95 => {
+            let samples: Vec<f64> = scoped_jobs
+                .iter()
+                .filter_map(|job| {
+                    let class = classify_job_outcome(job.state, job.summary_markdown.as_deref());
+                    if !matches!(class, JobOutcomeClass::Pending | JobOutcomeClass::Cancelled)
+                        && let (Some(started), Some(finished)) = (job.started_at, job.finished_at)
+                    {
+                        Some(non_negative_seconds(started, finished))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let p = if metric == database::types::insights::InsightMetric::JobDurationP50 {
+                0.50
+            } else {
+                0.95
+            };
+            percentile(&samples, p).map(|value| (value, u32_count(samples.len())))
+        },
+        database::types::insights::InsightMetric::QueueWaitP50
+        | database::types::insights::InsightMetric::QueueWaitP95 => {
+            let all_waits = compute_queue_wait_samples(jobs);
+            let samples: Vec<f64> = all_waits
+                .into_iter()
+                .filter_map(|(_, job, wait)| job_matches_scope(job).then_some(wait))
+                .collect();
+            let p = if metric == database::types::insights::InsightMetric::QueueWaitP50 {
+                0.50
+            } else {
+                0.95
+            };
+            percentile(&samples, p).map(|value| (value, u32_count(samples.len())))
+        },
+        database::types::insights::InsightMetric::WorkerUtilisation => {
+            let database::types::insights::InsightScope::Machine(machine_name) = target.scope()
+            else {
+                unreachable!("InsightTarget ensures WorkerUtilisation has Machine scope");
+            };
+            let matching_workers: Vec<&database::queries::performance::PerformanceWorker> = workers
+                .iter()
+                .filter(|worker| worker.name.as_str() == machine_name.as_str())
+                .collect();
+            compute_machine_overall_utilisation(
+                &matching_workers,
+                worker_slices,
+                window_start,
+                window_end,
+            )
+        },
+        database::types::insights::InsightMetric::FailureRate => {
+            measure_failure_rate(&scoped_jobs, FailureRateKind::All)
+        },
+        database::types::insights::InsightMetric::InfraFailureRate => {
+            measure_failure_rate(&scoped_jobs, FailureRateKind::Infra)
+        },
+        database::types::insights::InsightMetric::CodeFailureRate => {
+            measure_failure_rate(&scoped_jobs, FailureRateKind::Code)
+        },
+        database::types::insights::InsightMetric::FlakyRate => {
+            let flaky = analyze_flaky_checks(&scoped_jobs, &[]);
+            if flaky.total_evaluated_pairs == 0 {
+                None
+            } else {
+                Some((
+                    ratio(flaky.total_flaky_pairs, flaky.total_evaluated_pairs),
+                    flaky.total_evaluated_pairs,
+                ))
+            }
+        },
+    };
+    match measured {
+        Some((raw_value, sample_count)) => {
+            let value = database::types::insights::MetricValue::try_new(metric, raw_value)
+                .unwrap_or_else(|error| {
+                    unreachable!("computed metric value must be valid: {error}")
+                });
+            assert_eq!(value.metric(), metric);
+            TargetMeasurement::Measured {
+                value,
+                sample_count: non_negative_sample_count(sample_count),
+            }
+        },
+        None => TargetMeasurement::NoSamples,
+    }
+}
+
+pub async fn get_project_performance(
+    pool: &database::Pool,
+    project_id: database::types::ProjectId,
+    window_days: PerformanceWindowDays,
+) -> Result<GetProjectPerformanceOutcome, database::Error> {
+    pool.read(async move |connection| {
+        let Some(project) =
+            database::queries::ci_projects::find_project_by_id(connection, project_id).await?
+        else {
+            return Ok(GetProjectPerformanceOutcome::ProjectNotFound);
+        };
+        let window_end = connection.now().get();
+        let window_start = window_end - time::Duration::days(i64::from(window_days.days()));
+        let runs = database::queries::performance::list_project_runs_in_window(
+            connection,
+            project_id,
+            window_start,
+            window_end,
+        )
+        .await?;
+        let jobs = database::queries::performance::list_project_jobs_in_window(
+            connection,
+            project_id,
+            window_start,
+            window_end,
+        )
+        .await?;
+        let all_workers =
+            database::queries::performance::list_workers_for_performance(connection).await?;
+        let project_worker_ids: std::collections::BTreeSet<database::types::WorkerId> =
+            jobs.iter().filter_map(|job| job.worker_id).collect();
+        let relevant_workers: Vec<database::queries::performance::PerformanceWorker> = all_workers
+            .into_iter()
+            .filter(|worker| {
+                worker.status != database::types::ci::WorkerStatus::Revoked
+                    || project_worker_ids.contains(&worker.id)
+            })
+            .collect();
+        let worker_ids: Vec<database::types::WorkerId> =
+            relevant_workers.iter().map(|worker| worker.id).collect();
+        let worker_slices = database::queries::performance::list_worker_jobs_in_window(
+            connection,
+            &worker_ids,
+            window_start,
+            window_end,
+        )
+        .await?;
+        let insights = database::queries::insights::list_insights(
+            connection,
+            Some(project_id),
+            database::queries::insights::LIST_LIMIT_MAX_NZ,
+        )
+        .await?;
+        Ok(GetProjectPerformanceOutcome::Found(Box::new(compute_project_performance(
+            project,
+            &runs,
+            &jobs,
+            &relevant_workers,
+            &worker_slices,
+            insights,
+            window_start,
+            window_end,
+        ))))
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    fn sample_job(
+        id: i64,
+        run_id: i64,
+        head_sha: &str,
+        name: &str,
+        state: database::types::JobState,
+        summary: Option<&str>,
+        created_at: time::OffsetDateTime,
+        started_at: Option<time::OffsetDateTime>,
+        finished_at: Option<time::OffsetDateTime>,
+    ) -> database::queries::performance::PerformanceJob {
+        database::queries::performance::PerformanceJob {
+            id: database::types::JobId::try_from(id).unwrap(),
+            run_id: database::types::RunId::try_from(run_id).unwrap(),
+            head_sha: database::types::ci::GitCommit::parse(head_sha.to_owned()).unwrap(),
+            name: database::types::ci::JobName::parse(name.to_owned()).unwrap(),
+            depends_on: database::types::ci::JobDependencies::empty(),
+            state,
+            attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
+            worker_id: Some(database::types::WorkerId::try_from(1).unwrap()),
+            summary_markdown: summary
+                .map(|text| database::types::ci::SummaryMarkdown::parse(text.to_owned()).unwrap()),
+            created_at,
+            started_at,
+            finished_at,
+        }
+    }
+
+    #[test]
+    fn infrastructure_vs_code_failure_classification() {
+        assert_eq!(
+            crate::performance::classify_job_outcome(database::types::JobState::Succeeded, None),
+            crate::performance::JobOutcomeClass::Succeeded
+        );
+        assert_eq!(
+            crate::performance::classify_job_outcome(database::types::JobState::Cancelled, None),
+            crate::performance::JobOutcomeClass::Cancelled
+        );
+        assert_eq!(
+            crate::performance::classify_job_outcome(database::types::JobState::WorkerLost, None),
+            crate::performance::JobOutcomeClass::InfrastructureFailure(
+                crate::performance::InfraFailureReason::WorkerLost
+            )
+        );
+        assert_eq!(
+            crate::performance::classify_job_outcome(database::types::JobState::TimedOut, None),
+            crate::performance::JobOutcomeClass::InfrastructureFailure(
+                crate::performance::InfraFailureReason::TimedOut
+            )
+        );
+        assert_eq!(
+            crate::performance::classify_job_outcome(database::types::JobState::Preempted, None),
+            crate::performance::JobOutcomeClass::InfrastructureFailure(
+                crate::performance::InfraFailureReason::Preempted
+            )
+        );
+        assert_eq!(
+            crate::performance::classify_job_outcome(
+                database::types::JobState::Failed,
+                Some("Attic push failed: HTTP 503 Service Unavailable"),
+            ),
+            crate::performance::JobOutcomeClass::InfrastructureFailure(
+                crate::performance::InfraFailureReason::CacheError
+            )
+        );
+        assert_eq!(
+            crate::performance::classify_job_outcome(
+                database::types::JobState::Failed,
+                Some("error: unable to download 'https://cache.nixos.org/abc.narinfo': 502"),
+            ),
+            crate::performance::JobOutcomeClass::InfrastructureFailure(
+                crate::performance::InfraFailureReason::CacheError
+            )
+        );
+        assert_eq!(
+            crate::performance::classify_job_outcome(
+                database::types::JobState::Failed,
+                Some("fatal: unable to access repo: HTTP 502 Bad Gateway"),
+            ),
+            crate::performance::JobOutcomeClass::InfrastructureFailure(
+                crate::performance::InfraFailureReason::HttpError
+            )
+        );
+        assert_eq!(
+            crate::performance::classify_job_outcome(
+                database::types::JobState::Failed,
+                Some("curl: connection refused while fetching index"),
+            ),
+            crate::performance::JobOutcomeClass::InfrastructureFailure(
+                crate::performance::InfraFailureReason::HttpError
+            )
+        );
+        assert_eq!(
+            crate::performance::classify_job_outcome(
+                database::types::JobState::Failed,
+                Some("test http_cache_test ... FAILED\nassertion left == right failed"),
+            ),
+            crate::performance::JobOutcomeClass::CodeFailure
+        );
+        assert_eq!(
+            crate::performance::classify_job_outcome(
+                database::types::JobState::Failed,
+                Some("error[E0308]: mismatched types"),
+            ),
+            crate::performance::JobOutcomeClass::CodeFailure
+        );
+        assert_eq!(
+            crate::performance::classify_job_outcome(database::types::JobState::Failed, None),
+            crate::performance::JobOutcomeClass::CodeFailure
+        );
+        assert_eq!(
+            crate::performance::classify_job_outcome(database::types::JobState::Crashed, None),
+            crate::performance::JobOutcomeClass::CodeFailure
+        );
+    }
+
+    #[test]
+    fn flaky_check_detects_fail_then_pass_on_same_commit_and_ignores_infra_or_pass_then_fail() {
+        let base = time::OffsetDateTime::from_unix_timestamp(1_797_200_000).unwrap();
+        let sha_flaky = "1111111111111111111111111111111111111111";
+        let sha_infra = "2222222222222222222222222222222222222222";
+        let sha_pass_then_fail = "3333333333333333333333333333333333333333";
+        let sha_clean = "4444444444444444444444444444444444444444";
+
+        let jobs = vec![
+            sample_job(
+                1,
+                1,
+                sha_flaky,
+                "nix-flake-check",
+                database::types::JobState::Failed,
+                Some("test flaky_timer ... FAILED"),
+                base,
+                Some(base + time::Duration::seconds(5)),
+                Some(base + time::Duration::seconds(60)),
+            ),
+            sample_job(
+                2,
+                2,
+                sha_flaky,
+                "nix-flake-check",
+                database::types::JobState::Succeeded,
+                None,
+                base + time::Duration::minutes(10),
+                Some(base + time::Duration::minutes(10) + time::Duration::seconds(2)),
+                Some(base + time::Duration::minutes(11)),
+            ),
+            sample_job(
+                3,
+                3,
+                sha_infra,
+                "nix-flake-check",
+                database::types::JobState::WorkerLost,
+                None,
+                base + time::Duration::minutes(20),
+                Some(base + time::Duration::minutes(20) + time::Duration::seconds(2)),
+                Some(base + time::Duration::minutes(21)),
+            ),
+            sample_job(
+                4,
+                4,
+                sha_infra,
+                "nix-flake-check",
+                database::types::JobState::Succeeded,
+                None,
+                base + time::Duration::minutes(30),
+                Some(base + time::Duration::minutes(30) + time::Duration::seconds(2)),
+                Some(base + time::Duration::minutes(31)),
+            ),
+            sample_job(
+                5,
+                5,
+                sha_pass_then_fail,
+                "nix-flake-check",
+                database::types::JobState::Succeeded,
+                None,
+                base + time::Duration::minutes(40),
+                Some(base + time::Duration::minutes(40) + time::Duration::seconds(2)),
+                Some(base + time::Duration::minutes(41)),
+            ),
+            sample_job(
+                6,
+                6,
+                sha_pass_then_fail,
+                "nix-flake-check",
+                database::types::JobState::Failed,
+                Some("assertion failed"),
+                base + time::Duration::minutes(50),
+                Some(base + time::Duration::minutes(50) + time::Duration::seconds(2)),
+                Some(base + time::Duration::minutes(51)),
+            ),
+            sample_job(
+                7,
+                7,
+                sha_clean,
+                "clippy",
+                database::types::JobState::Succeeded,
+                None,
+                base + time::Duration::minutes(60),
+                Some(base + time::Duration::minutes(60) + time::Duration::seconds(2)),
+                Some(base + time::Duration::minutes(61)),
+            ),
+        ];
+
+        let analysis = crate::performance::analyze_flaky_checks(&jobs, &[base.date()]);
+        assert_eq!(analysis.total_evaluated_pairs, 4);
+        assert_eq!(analysis.total_flaky_pairs, 1);
+        assert_eq!(analysis.by_check.len(), 2);
+        let flake = analysis.by_check.iter().find(|c| c.check_name == "nix-flake-check").unwrap();
+        assert_eq!(flake.evaluated_commits, 3);
+        assert_eq!(flake.flaky_commits, 1);
+        assert!((flake.flaky_rate - (1.0 / 3.0)).abs() < 1e-9);
+        let clippy = analysis.by_check.iter().find(|c| c.check_name == "clippy").unwrap();
+        assert_eq!(clippy.evaluated_commits, 1);
+        assert_eq!(clippy.flaky_commits, 0);
+        assert_eq!(analysis.daily.len(), 1);
+        assert_eq!(analysis.daily[0].flaky_pairs, 1);
+        assert_eq!(analysis.daily[0].evaluated_pairs, 4);
+    }
+
+    #[test]
+    fn percentile_interpolates_accurately() {
+        assert_eq!(crate::performance::percentile(&[], 0.50), None);
+        assert_eq!(crate::performance::percentile(&[42.0], 0.95), Some(42.0));
+        let p50 = crate::performance::percentile(&[10.0, 20.0, 30.0, 40.0], 0.50).unwrap();
+        assert!((p50 - 25.0).abs() < 1e-9);
+        let p95 = crate::performance::percentile(&[10.0, 20.0, 30.0, 40.0, 100.0], 0.95).unwrap();
+        assert!((p95 - 88.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn target_metric_aggregates_revoked_and_repaired_workers_with_same_name() {
+        let t0 = time::OffsetDateTime::from_unix_timestamp(1_797_000_000).unwrap();
+        let t_revoke = t0 + time::Duration::hours(1);
+        let t_repair = t0 + time::Duration::hours(2);
+        let t_end = t0 + time::Duration::hours(4);
+
+        let machine_name = database::types::ci::WorkerName::parse("homelab-2".to_owned()).unwrap();
+        let old_id = database::types::WorkerId::try_from(1).unwrap();
+        let new_id = database::types::WorkerId::try_from(5).unwrap();
+        let workers = vec![
+            database::queries::performance::PerformanceWorker {
+                id: old_id,
+                name: machine_name.clone(),
+                status: database::types::ci::WorkerStatus::Revoked,
+                max_concurrency: database::types::ci::MaxConcurrency::try_new(1).unwrap(),
+                created_at: t0 - time::Duration::days(1),
+                revoked_at: Some(t_revoke),
+            },
+            database::queries::performance::PerformanceWorker {
+                id: new_id,
+                name: machine_name.clone(),
+                status: database::types::ci::WorkerStatus::Online,
+                max_concurrency: database::types::ci::MaxConcurrency::try_new(1).unwrap(),
+                created_at: t_repair,
+                revoked_at: None,
+            },
+        ];
+        let slices = vec![
+            database::queries::performance::WorkerRunSlice {
+                worker_id: old_id,
+                started_at: t0,
+                finished_at: Some(t0 + time::Duration::minutes(30)),
+            },
+            database::queries::performance::WorkerRunSlice {
+                worker_id: new_id,
+                started_at: t_repair,
+                finished_at: Some(t_repair + time::Duration::hours(1)),
+            },
+        ];
+        let target_util = database::types::insights::InsightTarget::try_new(
+            database::types::insights::InsightMetric::WorkerUtilisation,
+            database::types::insights::InsightScope::Machine(machine_name.clone()),
+        )
+        .unwrap();
+        let measured = crate::performance::compute_target_metric(
+            &target_util,
+            &[],
+            &[],
+            &workers,
+            &slices,
+            t0,
+            t_end,
+        );
+        let crate::performance::TargetMeasurement::Measured { value, sample_count } = measured
+        else {
+            panic!("expected measured worker utilisation");
+        };
+        assert_eq!(*sample_count, 2);
+        assert!((value.get() - 0.5).abs() < 1e-9, "got {}", value.get());
+
+        let mut old_job = sample_job(
+            1,
+            1,
+            "1111111111111111111111111111111111111111",
+            "clippy",
+            database::types::JobState::Succeeded,
+            None,
+            t0,
+            Some(t0),
+            Some(t0 + time::Duration::seconds(100)),
+        );
+        old_job.worker_id = Some(old_id);
+        let mut new_job = sample_job(
+            2,
+            2,
+            "2222222222222222222222222222222222222222",
+            "clippy",
+            database::types::JobState::Succeeded,
+            None,
+            t_repair,
+            Some(t_repair),
+            Some(t_repair + time::Duration::seconds(200)),
+        );
+        new_job.worker_id = Some(new_id);
+        let target_dur = database::types::insights::InsightTarget::try_new(
+            database::types::insights::InsightMetric::JobDurationP50,
+            database::types::insights::InsightScope::Machine(machine_name),
+        )
+        .unwrap();
+        let dur_measured = crate::performance::compute_target_metric(
+            &target_dur,
+            &[],
+            &[old_job, new_job],
+            &workers,
+            &[],
+            t0,
+            t_end,
+        );
+        let crate::performance::TargetMeasurement::Measured { value: p50, sample_count } =
+            dur_measured
+        else {
+            panic!("expected measured job duration");
+        };
+        assert_eq!(*sample_count, 2);
+        assert!((p50.get() - 150.0).abs() < 1e-9, "got {}", p50.get());
+    }
+}

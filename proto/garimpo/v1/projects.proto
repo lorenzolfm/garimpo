@@ -132,7 +132,7 @@ message DomainProject {
   string slug = 3;
   string github_owner = 4;
   string github_repo = 5;
-  int64 github_repo_id = 6;
+  optional int64 github_repo_id = 6;
   optional int64 installation_id = 7;
   string default_branch = 8;
   ProjectVisibility visibility = 9;

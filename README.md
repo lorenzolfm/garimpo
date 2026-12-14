@@ -10,12 +10,34 @@ Self-hosted Rust + Nix CI, continuous fuzzing and mutation testing for `lorenzol
 4. **Zero DoS / untrusted-code exposure on self-hosted machines:** Never execute fork PRs or PRs not authored by `lorenzolfm` on self-hosted runners.
 5. **Single source of truth for Rust + Nix CI:** Eliminate duplicating workflow fixes across `elo`, `serialmint`, `scaffold`, `lune`, `pg-state-machine`, `wt`, etc.
 
+## Onboarding a Repository
+
+Adding a repository to `garimpo` takes two steps — and configuration always stays in git (`garimpo` never enrolls a repository on its own):
+
+1. **Give the GitHub App access once.** In GitHub (`Settings → Applications → Installed GitHub Apps → garimpo → Configure`), grant repository access to **All repositories** (recommended, so you never repeat this step — `garimpo` still refuses any repository not declared in `projects.toml`) or add the specific repository.
+2. **Add one entry in `projects.toml` in git** (`lorenzolfm/homelab` `apps/garimpo/`):
+
+   ```toml
+   [[projects]]
+   slug = "my-repo"
+   repo = "lorenzolfm/my-repo"
+   ```
+
+   Both `github_repo_id` and `installation_id` are optional: when omitted, `garimpo` reads them from the GitHub App installation at startup/reload and logs them. Open `/projects` to:
+
+   - see any declared repository the App cannot see (which fails loudly instead of silently),
+   - copy the exact ready-to-paste `[[projects]]` block for any repository visible to the App that is not yet declared, and
+   - verify per project whether its root flake exposed `checks.x86_64-linux` on the last run.
+
+See the [GitOps Runbook](docs/gitops-runbook.md) for the full `projects.toml` reference and machine enrollment commands.
+
 ## Documents
 
 - [2026-12-12 Merged CI Audit & Architecture Findings](docs/audit-2026-12-12.md) — empirical data across active repos, root causes (merged from both Antigravity and Claude Code analyses), option comparison, and execution roadmap.
 - [ADR-003: This repo becomes `garimpo` and takes over the standalone `garimpo` project](docs/adr-003-garimpo-takeover.md) — naming, mapping of old `garimpo` concepts to this repo's issues, crate-by-crate port plan, schema merge, and what happens to each open old `garimpo` issue.
 - [GitOps Runbook: Projects and Machine Enrollment](docs/gitops-runbook.md) — adding/removing repos in `projects.toml`, minting CLI pairing tokens, enrolling homelab/NixOS/darwin workers, re-pairing after state-dir loss, and revoking machines.
 - [Observability](docs/observability.md) — OTel metrics, labels, histogram buckets, and local inspection with `dev lgtm`.
+- [`garimpo-worker` container image and Kubernetes deployment](docs/worker.md) — self-contained OCI image layout outside `/nix/store`, homelab-2 pod manifest over `github-runner-nix-daemon`, and local verification runbook.
 
 ## Execution Order
 

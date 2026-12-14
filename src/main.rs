@@ -31,7 +31,10 @@ const _: () =
 const _: () =
     assert!(garimpo::outbox::FINISHED_WITHIN.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
 
-const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < crate::shutdown::FLUSH_MAX.as_nanos());
+const _: () = assert!(
+    telemetry::EXPORT_TIMEOUT.as_nanos() + crate::shutdown::STDOUT_FLUSH_MIN.as_nanos()
+        < crate::shutdown::FLUSH_MAX.as_nanos()
+);
 
 #[tokio::main]
 async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
@@ -91,6 +94,10 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         )) => {
             crate::commands::admin_worker_revoke(crate::environment::Settings::read()?, machine)
                 .await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Insight(command)) => {
+            crate::commands::admin_insight(crate::environment::Settings::read()?, command).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(options)) => {
@@ -166,6 +173,12 @@ async fn serve(
             let minter: std::sync::Arc<dyn features::github::CloneTokenMinter> = cloned;
             minter
         });
+    let accessible_repo_lister: Option<std::sync::Arc<dyn features::github::AccessibleRepoLister>> =
+        github_client.as_ref().map(|client| {
+            let cloned = std::sync::Arc::clone(client);
+            let lister: std::sync::Arc<dyn features::github::AccessibleRepoLister> = cloned;
+            lister
+        });
     let mcp_state = handlers::mcp::McpState::new(databases.public.pool());
     let state = handlers::state::AppState {
         database: databases.public.pool(),
@@ -174,6 +187,7 @@ async fn serve(
         run_watch,
         job_logs_watch,
         clone_token_minter,
+        accessible_repo_lister,
     };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
@@ -296,8 +310,13 @@ async fn serve(
         });
         let (leader_outbox, leader_sessions, leader_draining) =
             (databases.outbox.clone(), databases.sessions.clone(), draining.clone());
-        let (cron_context, crons_draining) =
-            (garimpo::cron::Context { database: databases.crons.clone() }, draining.clone());
+        let (cron_context, crons_draining) = (
+            garimpo::cron::Context {
+                database: databases.crons.clone(),
+                github: github_client.clone(),
+            },
+            draining.clone(),
+        );
         tasks.spawn("crons", |stop| {
             garimpo::cron::run(schedule, cron_context, crons_draining, stop)
         });
@@ -363,16 +382,22 @@ async fn serve(
         Ran::Failed { flush_by } => (std::process::ExitCode::FAILURE, flush_by),
         Ran::Interrupted(signal) => {
             tracing::error!(signal = signal.name(), "a second signal, so the process exits now");
+            let (exporters, stdout) = telemetry.split();
+            let flush = crate::shutdown::STDOUT_FLUSH_MIN;
+            drop(tokio::task::spawn_blocking(move || stdout.shutdown(flush)).await);
+            std::mem::forget(exporters);
             std::process::exit(1);
         },
     };
 
     databases.close();
     let within = flush_by.saturating_duration_since(tokio::time::Instant::now());
-    if within.is_zero() {
+    let otlp_within = within.saturating_sub(crate::shutdown::STDOUT_FLUSH_MIN);
+    if otlp_within.is_zero() {
         tracing::warn!("no time left to flush the telemetry");
     }
-    let flushed = tokio::task::spawn_blocking(move || telemetry.shutdown(within)).await;
+    let (exporters, stdout) = telemetry.split();
+    let flushed = tokio::task::spawn_blocking(move || exporters.shutdown(otlp_within)).await;
     match flushed {
         Ok(Ok(())) => {},
         Ok(Err(error)) => {
@@ -382,6 +407,10 @@ async fn serve(
             tracing::warn!(target: telemetry::STDOUT_ALONE, %error, "telemetry's shutdown failed");
         },
     }
+    let left = flush_by
+        .saturating_duration_since(tokio::time::Instant::now())
+        .max(crate::shutdown::STDOUT_FLUSH_MIN);
+    drop(tokio::task::spawn_blocking(move || stdout.shutdown(left)).await);
     Ok(code)
 }
 
