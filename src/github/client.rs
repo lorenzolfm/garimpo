@@ -510,6 +510,12 @@ struct RepoInstallationResponse {
     id: i64,
 }
 
+#[derive(serde::Deserialize)]
+struct IssueStatusResponse {
+    state: String,
+    closed_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepoInstallation {
     Installed(database::types::PositiveBigint),
@@ -789,6 +795,74 @@ impl Client {
             },
             Err(error) => Err(error),
         }
+    }
+
+    pub async fn fetch_issue_state(
+        &self,
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        issue_number: database::types::PositiveInteger,
+    ) -> Result<features::insights::IssueState, GithubError> {
+        tokio::time::timeout(
+            OPERATION_TIMEOUT,
+            self.fetch_issue_state_inner(owner, repo, hint_installation_id, issue_number),
+        )
+        .await
+        .map_err(|_| GithubError::Timeout)?
+    }
+
+    async fn fetch_issue_state_inner(
+        &self,
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        issue_number: database::types::PositiveInteger,
+    ) -> Result<features::insights::IssueState, GithubError> {
+        let initial = self.initial_installation_id(owner, repo, hint_installation_id).await?;
+        let installation_id = initial.id();
+        let token = match self.mint_issues_read_token(installation_id, repo).await {
+            Ok(token) => token,
+            Err(error @ GithubError::HttpStatus { status: 401 | 404, .. })
+                if initial.can_refresh_on_auth_failure() =>
+            {
+                self.evict_cached_token(installation_id).await;
+                match self.refresh_repo_installation(owner, repo).await? {
+                    RepoInstallation::Installed(fresh_id) if fresh_id != installation_id => {
+                        self.mint_issues_read_token(fresh_id, repo).await?
+                    },
+                    RepoInstallation::Installed(_) => return Err(error),
+                    RepoInstallation::NotInstalled => {
+                        return Err(GithubError::AppNotInstalled {
+                            owner: owner.as_str().to_owned(),
+                            repo: repo.as_str().to_owned(),
+                        });
+                    },
+                }
+            },
+            Err(error) => return Err(error),
+        };
+        let path = format!("/repos/{}/{}/issues/{}", owner.as_str(), repo.as_str(), *issue_number);
+        let response: IssueStatusResponse = self.send_get(&path, token.as_str()).await?;
+        parse_issue_status_response(response)
+    }
+
+    async fn mint_issues_read_token(
+        &self,
+        installation_id: database::types::PositiveBigint,
+        repository: &database::types::ci::GithubRepoName,
+    ) -> Result<zeroize::Zeroizing<String>, GithubError> {
+        let jwt = self.private_key.sign_jwt_now(self.app_id)?;
+        let token_path = format!("/app/installations/{}/access_tokens", *installation_id);
+        let body = serde_json::json!({
+            "repositories": [repository.as_str()],
+            "permissions": {
+                "issues": "read"
+            }
+        });
+        let token_resp: AccessTokenResponse =
+            self.send_json(http::Method::POST, &token_path, jwt.as_str(), &body).await?;
+        parse_access_token(token_resp.token)
     }
 
     pub async fn create_check_run(
@@ -1100,6 +1174,58 @@ impl features::github::CloneTokenMinter for Client {
                 },
             )
         })
+    }
+}
+
+impl features::insights::IssueStatusFetcher for Client {
+    fn fetch_issue_state<'a>(
+        &'a self,
+        owner: &'a database::types::ci::GithubLogin,
+        repo: &'a database::types::ci::GithubRepoName,
+        installation_id: Option<database::types::PositiveBigint>,
+        issue_number: database::types::PositiveInteger,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        features::insights::IssueState,
+                        features::insights::IssueFetchError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            self.fetch_issue_state(owner, repo, installation_id, issue_number)
+                .await
+                .map_err(|error| features::insights::IssueFetchError::new(error.to_string()))
+        })
+    }
+}
+
+fn parse_issue_status_response(
+    response: IssueStatusResponse,
+) -> Result<features::insights::IssueState, GithubError> {
+    match response.state.as_str() {
+        "open" => Ok(features::insights::IssueState::Open),
+        "closed" => {
+            let Some(raw_closed_at) = response.closed_at else {
+                return Err(GithubError::InvalidResponse(
+                    "closed GitHub issue missing closed_at".to_owned(),
+                ));
+            };
+            let closed_at = time::OffsetDateTime::parse(
+                &raw_closed_at,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .map_err(|error| {
+                GithubError::InvalidResponse(format!("invalid issue closed_at: {error}"))
+            })?;
+            Ok(features::insights::IssueState::Closed { closed_at })
+        },
+        other => {
+            Err(GithubError::InvalidResponse(format!("unexpected GitHub issue state {other:?}")))
+        },
     }
 }
 
