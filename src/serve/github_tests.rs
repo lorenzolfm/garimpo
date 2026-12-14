@@ -2840,6 +2840,8 @@ github_repo_id = 810002
     .await;
     assert_eq!(initial_shadow_check.body["head_sha"], shadow_fail_sha);
     assert_eq!(initial_shadow_check.body["conclusion"], "neutral");
+    assert!(initial_shadow_check.body["started_at"].as_str().is_some());
+    assert_eq!(initial_shadow_check.body["started_at"], initial_shadow_check.body["completed_at"]);
     assert!(
         initial_shadow_check.body["output"]["summary"].as_str().unwrap().contains("not gating")
     );

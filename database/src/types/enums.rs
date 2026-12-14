@@ -214,6 +214,14 @@ impl ProjectMode {
     pub const fn is_shadow(self) -> bool {
         matches!(self, Self::Shadow)
     }
+
+    #[must_use]
+    pub const fn from_stored(stored: Option<Self>) -> Self {
+        match stored {
+            Some(mode) => mode,
+            None => Self::Gate,
+        }
+    }
 }
 
 impl_pg_enum!(ProjectMode as "project_mode" over ProjectMode);
@@ -575,6 +583,16 @@ mod tests {
         }
         assert!(!crate::types::enums::ProjectMode::Gate.is_shadow());
         assert!(crate::types::enums::ProjectMode::Shadow.is_shadow());
+        assert_eq!(
+            crate::types::enums::ProjectMode::from_stored(None),
+            crate::types::enums::ProjectMode::Gate
+        );
+        assert_eq!(
+            crate::types::enums::ProjectMode::from_stored(Some(
+                crate::types::enums::ProjectMode::Shadow
+            )),
+            crate::types::enums::ProjectMode::Shadow
+        );
         for event in crate::types::enums::RunTriggerEvent::ALL {
             assert_eq!(event.as_str().parse(), Ok(*event));
         }

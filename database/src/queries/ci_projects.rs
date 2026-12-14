@@ -111,7 +111,7 @@ impl Project {
             github_repo_id,
             installation_id,
             visibility,
-            mode: mode.unwrap_or(crate::types::ProjectMode::Gate),
+            mode: crate::types::ProjectMode::from_stored(mode),
             trust_policy,
             default_labels,
             config_override_toml,

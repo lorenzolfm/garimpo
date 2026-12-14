@@ -34,6 +34,13 @@ pub struct ProjectRow {
     pub updated_at: time::OffsetDateTime,
 }
 
+impl ProjectRow {
+    #[must_use]
+    pub const fn effective_mode(&self) -> crate::types::ProjectMode {
+        crate::types::ProjectMode::from_stored(self.mode)
+    }
+}
+
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]

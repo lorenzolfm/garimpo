@@ -1233,9 +1233,15 @@ async fn find_eligible_candidate(
     worker: &WorkerLeaseEligibilityRow,
     candidates: Vec<JobRow>,
 ) -> Result<Option<(JobRow, Option<time::OffsetDateTime>)>, crate::Error> {
+    assert!(candidates.len() <= usize::from(RUN_JOBS_MAX));
+    assert_eq!(worker.status, crate::types::ci::WorkerStatus::Online);
+    assert!(!worker.paused);
+    assert!(worker.accepting_work);
     let mut dep_candidates: Vec<JobRow> = Vec::new();
     let mut fallback_no_deps: Option<JobRow> = None;
     for candidate in candidates {
+        assert_eq!(candidate.state, crate::types::ci::JobState::Queued);
+        assert_eq!(candidate.required_arch, worker.arch);
         let capability_ok = match candidate.kind {
             crate::types::ci::JobKind::NixEval => worker.cap_nix_eval_jobs,
             crate::types::ci::JobKind::NixBuild => worker.cap_nix,
@@ -1253,7 +1259,6 @@ async fn find_eligible_candidate(
         }
         dep_candidates.push(candidate);
     }
-
     if dep_candidates.is_empty() {
         return Ok(fallback_no_deps.map(|candidate| (candidate, None)));
     }
@@ -1270,7 +1275,7 @@ async fn find_eligible_candidate(
     let run_ids: Vec<crate::types::RunId> = dep_names_by_run.keys().copied().collect();
     let mut succeeded_deps: std::collections::BTreeMap<
         crate::types::RunId,
-        std::collections::BTreeMap<crate::types::ci::JobName, Option<time::OffsetDateTime>>,
+        std::collections::BTreeMap<crate::types::ci::JobName, time::OffsetDateTime>,
     > = std::collections::BTreeMap::new();
     for batch_run_ids in run_ids.chunks(WATCH_RUNS_BATCH_MAX) {
         let mut batch_dep_names: std::collections::BTreeSet<&crate::types::ci::JobName> =
@@ -1281,6 +1286,7 @@ async fn find_eligible_candidate(
             }
         }
         let dep_names_vec: Vec<&crate::types::ci::JobName> = batch_dep_names.into_iter().collect();
+        assert_ne!(dep_names_vec.len(), 0);
         let jobs_limit = u16::try_from(batch_run_ids.len())
             .unwrap_or_else(|_| unreachable!("chunk <= WATCH_RUNS_BATCH_MAX"))
             .checked_mul(RUN_JOBS_MAX)
@@ -1293,10 +1299,16 @@ async fn find_eligible_candidate(
             .load_at_most(connection, jobs_limit)
             .await?;
         for row in dep_rows {
-            succeeded_deps.entry(row.run_id).or_default().insert(row.name, row.finished_at);
+            let finished_at = row.finished_at.unwrap_or_else(|| {
+                unreachable!("succeeded dependency jobs must have finished_at set")
+            });
+            let previous =
+                succeeded_deps.entry(row.run_id).or_default().insert(row.name, finished_at);
+            assert!(previous.is_none(), "jobs (run_id, name) must be unique");
         }
     }
     for candidate in dep_candidates {
+        assert_ne!(candidate.depends_on.as_slice(), []);
         let Some(run_deps) = succeeded_deps.get(&candidate.run_id) else {
             continue;
         };
@@ -1307,9 +1319,9 @@ async fn find_eligible_candidate(
             .depends_on
             .as_slice()
             .iter()
-            .filter_map(|name| run_deps.get(name).copied().flatten())
+            .map(|name| *run_deps.get(name).unwrap_or_else(|| unreachable!()))
             .max();
-        assert!(deps_finished_at.is_some(), "succeeded dependency jobs must have finished_at set");
+        assert!(deps_finished_at.is_some());
         return Ok(Some((candidate, deps_finished_at)));
     }
     Ok(fallback_no_deps.map(|candidate| (candidate, None)))
@@ -1321,6 +1333,7 @@ async fn load_queued_candidates(
     mode: crate::types::ProjectMode,
     limit: std::num::NonZeroU16,
 ) -> Result<Vec<JobRow>, crate::Error> {
+    assert!(limit.get() <= RUN_JOBS_MAX);
     let base = crate::schema::jobs::table
         .inner_join(
             crate::schema::runs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
@@ -1335,7 +1348,7 @@ async fn load_queued_candidates(
             crate::schema::runs::state
                 .eq_any([crate::types::ci::RunState::Pending, crate::types::ci::RunState::Running]),
         );
-    match mode {
+    let rows = match mode {
         crate::types::ProjectMode::Gate => {
             base.filter(
                 crate::schema::projects::mode
@@ -1345,16 +1358,18 @@ async fn load_queued_candidates(
             .select(JobRow::as_select())
             .order((crate::schema::jobs::created_at.asc(), crate::schema::jobs::id.asc()))
             .load_up_to(connection, limit)
-            .await
+            .await?
         },
         crate::types::ProjectMode::Shadow => {
             base.filter(crate::schema::projects::mode.eq(crate::types::ProjectMode::Shadow))
                 .select(JobRow::as_select())
                 .order((crate::schema::jobs::created_at.asc(), crate::schema::jobs::id.asc()))
                 .load_up_to(connection, limit)
-                .await
+                .await?
         },
-    }
+    };
+    assert!(rows.len() <= usize::from(limit.get()));
+    Ok(rows)
 }
 
 pub async fn lease_next_job(

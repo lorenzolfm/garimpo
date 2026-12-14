@@ -18,6 +18,18 @@ const SLUG_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const LOGIN_PATTERN = /^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const REPO_PATTERN = /^[A-Za-z0-9._-]{1,100}$/;
 
+function projectMode(mode: ProjectMode): "gate" | "shadow" {
+  switch (mode) {
+    case ProjectMode.SHADOW:
+      return "shadow";
+    case ProjectMode.GATE:
+    case ProjectMode.UNSPECIFIED:
+      return "gate";
+    default:
+      throw new Error(`unexpected ProjectMode enum value: ${String(mode)}`);
+  }
+}
+
 export const load: PageServerLoad = async () => {
   const [projectsResult, undeclaredResult] = await Promise.allSettled([
     listProjects(),
@@ -30,6 +42,7 @@ export const load: PageServerLoad = async () => {
     repository: string;
     githubRepoId: string | null;
     visibility: string;
+    mode: "gate" | "shadow";
     labels: string[];
     trustedAuthors: string[];
     allowForks: boolean;
@@ -51,7 +64,7 @@ export const load: PageServerLoad = async () => {
         repository: `${project.githubOwner}/${project.githubRepo}`,
         githubRepoId,
         visibility: project.visibility === ProjectVisibility.PRIVATE ? "private" : "public",
-        mode: project.mode === ProjectMode.SHADOW ? "shadow" : "gate",
+        mode: projectMode(project.mode),
         labels: project.defaultLabels,
         trustedAuthors: project.trustPolicy?.trustedAuthors ?? [],
         allowForks: project.trustPolicy?.allowForks ?? false,

@@ -451,14 +451,48 @@ fn format_terminal_summary(
     gate_fallback: impl FnOnce() -> String,
     shadow_fallback: impl FnOnce() -> String,
 ) -> String {
-    match (mode, summary_markdown) {
-        (database::types::ProjectMode::Gate, Some(summary)) => summary.as_str().to_owned(),
+    let cleaned = summary_markdown.map(|summary| strip_ansi(summary.as_str()));
+    let usable = cleaned.as_deref().filter(|text| !text.trim().is_empty());
+    match (mode, usable) {
+        (database::types::ProjectMode::Gate, Some(summary)) => summary.to_owned(),
         (database::types::ProjectMode::Gate, None) => gate_fallback(),
         (database::types::ProjectMode::Shadow, Some(summary)) => {
-            format!("Shadow run (not gating): {}", summary.as_str())
+            format!("Shadow run (not gating): {summary}")
         },
         (database::types::ProjectMode::Shadow, None) => shadow_fallback(),
     }
+}
+
+fn sanitize_check_run_summary(raw: &str) -> String {
+    let clean_summary = strip_ansi(raw);
+    let bounded_summary = truncate_prefix_utf8(&clean_summary, CHECK_RUN_OUTPUT_BYTES_MAX);
+    assert!(bounded_summary.len() <= CHECK_RUN_OUTPUT_BYTES_MAX);
+    bounded_summary
+}
+
+#[must_use]
+pub fn queued_check_run_output_header(
+    mode: database::types::ProjectMode,
+    job_name: &database::types::ci::JobName,
+    run_id: database::types::RunId,
+    ref_name: &database::types::ci::GitRefName,
+) -> (String, String) {
+    let name = check_run_name(job_name);
+    let run_id = *run_id;
+    let ref_name = ref_name.as_str();
+    let (title, raw_summary) = match mode {
+        database::types::ProjectMode::Gate => {
+            (format!("{name}: queued"), format!("Run #{run_id} queued for `{ref_name}`."))
+        },
+        database::types::ProjectMode::Shadow => (
+            format!("{name}: shadow (queued)"),
+            format!("Shadow run #{run_id} queued, not gating (`{ref_name}`)."),
+        ),
+    };
+    let summary = sanitize_check_run_summary(&raw_summary);
+    assert_ne!(title, "");
+    assert_ne!(summary, "");
+    (title, summary)
 }
 
 #[must_use]
@@ -470,14 +504,13 @@ pub fn check_run_output_header(
     let run_id = *context.run.id;
     let ref_name = context.run.ref_name.as_str();
     let (title, fallback_summary) = match &context.job.lifecycle {
-        database::queries::ci_runs::JobLifecycle::Queued { .. } => match mode {
-            database::types::ProjectMode::Gate => {
-                (format!("{name}: queued"), format!("Run #{run_id} queued for `{ref_name}`."))
-            },
-            database::types::ProjectMode::Shadow => (
-                format!("{name}: shadow (queued)"),
-                format!("Shadow run #{run_id} queued, not gating (`{ref_name}`)."),
-            ),
+        database::queries::ci_runs::JobLifecycle::Queued { .. } => {
+            return queued_check_run_output_header(
+                mode,
+                &context.job.name,
+                context.run.id,
+                &context.run.ref_name,
+            );
         },
         database::queries::ci_runs::JobLifecycle::Leased { .. }
         | database::queries::ci_runs::JobLifecycle::Running { .. } => match mode {
@@ -567,9 +600,9 @@ pub fn check_run_output_header(
             (title, summary)
         },
     };
-    let clean_summary = strip_ansi(&fallback_summary);
-    let bounded_summary = truncate_prefix_utf8(&clean_summary, CHECK_RUN_OUTPUT_BYTES_MAX);
-    assert!(bounded_summary.len() <= CHECK_RUN_OUTPUT_BYTES_MAX);
+    let bounded_summary = sanitize_check_run_summary(&fallback_summary);
+    assert_ne!(title, "");
+    assert_ne!(bounded_summary, "");
     (title, bounded_summary)
 }
 
@@ -1426,5 +1459,196 @@ mod tests {
                 Some(crate::github::CheckRunConclusion::Neutral)
             );
         }
+    }
+
+    #[test]
+    fn check_run_output_header_formats_all_lifecycles_for_gate_and_shadow() {
+        let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_797_122_400);
+        let worker_id = database::types::WorkerId::try_from(1).unwrap();
+        let lease_id = database::types::LeaseId::try_from(1).unwrap();
+        let custom_summary =
+            database::types::ci::SummaryMarkdown::parse("custom detail".to_owned()).unwrap();
+        let make_context =
+            |mode: database::types::ProjectMode,
+             lifecycle: database::queries::ci_runs::JobLifecycle| {
+                let project = database::queries::ci_projects::Project {
+                    id: database::types::ProjectId::try_from(1).unwrap(),
+                    slug: database::types::ci::CiSlug::parse("elo".to_owned()).unwrap(),
+                    github_owner: database::types::ci::GithubLogin::parse("lorenzolfm".to_owned())
+                        .unwrap(),
+                    github_repo: database::types::ci::GithubRepoName::parse("elo".to_owned())
+                        .unwrap(),
+                    github_repo_id: Some(database::types::PositiveBigint::try_from(1001).unwrap()),
+                    installation_id: Some(database::types::PositiveBigint::try_from(77).unwrap()),
+                    visibility: database::types::ci::ProjectVisibility::Private,
+                    mode,
+                    trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+                    default_labels: database::types::ci::Labels::empty(),
+                    config_override_toml: None,
+                    enabled: true,
+                    managed_in_git: true,
+                    created_at: now,
+                    updated_at: now,
+                };
+                let run = database::queries::ci_runs::RunRecord {
+                    id: database::types::RunId::try_from(42).unwrap(),
+                    project_id: project.id,
+                    trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+                    ref_name: database::types::ci::GitRefName::parse("refs/heads/main".to_owned())
+                        .unwrap(),
+                    head_sha: database::types::ci::GitCommit::parse("a".repeat(40)).unwrap(),
+                    actor: database::types::ci::GithubActor::parse("lorenzolfm".to_owned())
+                        .unwrap(),
+                    lifecycle: database::queries::ci_runs::RunLifecycle::Running {
+                        started_at: now,
+                    },
+                    version: database::types::PositiveBigint::try_from(1).unwrap(),
+                    root_flake_has_x86_64_linux_checks: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                let job = database::queries::ci_runs::JobRecord {
+                    id: database::types::JobId::try_from(9).unwrap(),
+                    run_id: run.id,
+                    name: database::types::ci::JobName::parse("flake-check".to_owned()).unwrap(),
+                    kind: database::types::ci::JobKind::Step,
+                    depends_on: database::types::ci::JobDependencies::empty(),
+                    required_arch: database::types::ci::WorkerArch::X86_64,
+                    required_labels: database::types::ci::Labels::empty(),
+                    spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
+                    attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
+                    max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+                    github_check_run_id: None,
+                    lifecycle,
+                    created_at: now,
+                    updated_at: now,
+                };
+                database::queries::ci_runs::JobCheckContext { project, run, job }
+            };
+
+        let cases = [
+            (
+                database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None },
+                ": queued",
+                ": shadow (queued)",
+                "not gating",
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::Running {
+                    worker_id,
+                    lease_id,
+                    lease_expires_at: now + time::Duration::seconds(60),
+                    started_at: now,
+                },
+                ": in progress",
+                ": shadow (in progress)",
+                "not gating",
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::Succeeded {
+                    worker_id,
+                    lease_id,
+                    started_at: now,
+                    finished_at: now + time::Duration::seconds(5),
+                    summary_markdown: Some(custom_summary.clone()),
+                },
+                ": passed",
+                ": shadow passed",
+                "Shadow run (not gating): custom detail",
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::Failed {
+                    worker_id,
+                    lease_id,
+                    started_at: Some(now),
+                    finished_at: now + time::Duration::seconds(5),
+                    exit_code: std::num::NonZeroI32::new(2),
+                    summary_markdown: None,
+                },
+                ": failed (exit code 2)",
+                ": shadow failed (exit code 2)",
+                "not gating",
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::Cancelled {
+                    leased_by: None,
+                    started_at: None,
+                    finished_at: now + time::Duration::seconds(5),
+                    summary_markdown: None,
+                },
+                ": cancelled",
+                ": shadow cancelled",
+                "not gating",
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::TimedOut {
+                    worker_id,
+                    lease_id,
+                    started_at: Some(now),
+                    finished_at: now + time::Duration::seconds(5),
+                    summary_markdown: None,
+                },
+                ": timed out",
+                ": shadow timed out",
+                "not gating",
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::WorkerLost {
+                    worker_id,
+                    lease_id,
+                    started_at: Some(now),
+                    finished_at: now + time::Duration::seconds(5),
+                    summary_markdown: None,
+                },
+                ": worker lost",
+                ": shadow worker lost",
+                "not gating",
+            ),
+        ];
+
+        for (lifecycle, gate_suffix, shadow_suffix, shadow_summary_part) in cases {
+            let (gate_title, gate_summary) = crate::github::check_run_output_header(&make_context(
+                database::types::ProjectMode::Gate,
+                lifecycle.clone(),
+            ));
+            assert!(gate_title.ends_with(gate_suffix), "gate title: {gate_title}");
+            assert!(!gate_summary.contains("not gating"), "gate summary: {gate_summary}");
+
+            let (shadow_title, shadow_summary) = crate::github::check_run_output_header(
+                &make_context(database::types::ProjectMode::Shadow, lifecycle),
+            );
+            assert!(shadow_title.ends_with(shadow_suffix), "shadow title: {shadow_title}");
+            assert!(
+                shadow_summary.contains(shadow_summary_part),
+                "shadow summary: {shadow_summary}"
+            );
+        }
+
+        let ansi_only =
+            database::types::ci::SummaryMarkdown::parse("\x1b[31m\x1b[0m".to_owned()).unwrap();
+        let ansi_only_lifecycle = database::queries::ci_runs::JobLifecycle::Failed {
+            worker_id,
+            lease_id,
+            started_at: Some(now),
+            finished_at: now + time::Duration::seconds(5),
+            exit_code: std::num::NonZeroI32::new(1),
+            summary_markdown: Some(ansi_only),
+        };
+        let (_, gate_ansi_summary) = crate::github::check_run_output_header(&make_context(
+            database::types::ProjectMode::Gate,
+            ansi_only_lifecycle.clone(),
+        ));
+        assert!(
+            gate_ansi_summary.contains("Run #42 failed"),
+            "expected gate fallback summary, got: {gate_ansi_summary}"
+        );
+        let (_, shadow_ansi_summary) = crate::github::check_run_output_header(&make_context(
+            database::types::ProjectMode::Shadow,
+            ansi_only_lifecycle,
+        ));
+        assert!(
+            shadow_ansi_summary.contains("Shadow run #42 failed"),
+            "expected shadow fallback summary, got: {shadow_ansi_summary}"
+        );
     }
 }
