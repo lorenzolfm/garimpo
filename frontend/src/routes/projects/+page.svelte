@@ -103,7 +103,9 @@
             {/if}
             {#if project.managedInGit}
               <p class="text-[11px] text-fg-muted">
-                Read-only; edit <code class="font-mono text-fg-secondary">projects.toml</code> in git.
+                Read-only; edit
+                <code class="font-mono text-fg-secondary">projects.toml</code>
+                in git.
               </p>
             {/if}
             {#if form?.action === "run" && form.projectId === project.id && form.problem}

@@ -68,7 +68,7 @@ const sampleJob = {
 };
 
 describe("operational contrast and target sizes", () => {
-  it("renders /runs/[id] with semantic tokens, min-h-9 controls, two-step cancel gate, and Copy logs", () => {
+  it("renders /runs/[id] with accessible tokens, min-h-9 targets, and log controls", () => {
     const { body } = render(runDetailPage, {
       props: {
         data: {
@@ -139,10 +139,11 @@ describe("operational contrast and target sizes", () => {
     assert.doesNotMatch(body, /\btext-zinc-500\b/);
     assert.doesNotMatch(body, /\bplaceholder:text-zinc-600\b/);
     assert.match(body, /placeholder:text-fg-muted/);
-    assert.match(
-      body,
-      /<a[^>]*href="https:\/\/github\.com\/lorenzolfm\/garimpo"[^>]*min-h-7[^>]*>lorenzolfm\/garimpo<\/a>/,
+    const repoLink = new RegExp(
+      '<a[^>]*href="https://github\\.com/lorenzolfm/garimpo"[^>]*min-h-7[^>]*>' +
+        "lorenzolfm/garimpo</a>",
     );
+    assert.match(body, repoLink);
   });
 
   it("renders /machines with accessible table headers", () => {
