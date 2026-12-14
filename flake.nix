@@ -257,25 +257,15 @@
 
           clippyFuzzRun = "-p fuzz --features libfuzzer --lib --bins";
 
-          isolatedCrates = [
-            "artifacts"
-            "blind_index"
-            "garimpo-worker"
-            "database"
-            "features"
-            "fuzz"
-            "handlers"
-            "keytext"
-            "password"
-            "project_config"
-            "runner"
-            "scheduler"
-            "seal"
-            "sentinel"
-            "stop"
-            "totp"
-            "webauthn"
-          ];
+          isolatedCrates = builtins.concatMap (
+            member:
+            let
+              dir = ./. + "/${member}";
+              manifest = builtins.fromTOML (builtins.readFile (dir + "/Cargo.toml"));
+              hasLib = manifest ? lib || builtins.pathExists (dir + "/src/lib.rs");
+            in
+            pkgs.lib.optional hasLib manifest.package.name
+          ) cargoToml.workspace.members;
 
           clippyGated = command: ''
             clippy_log="$(mktemp)"
