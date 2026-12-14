@@ -926,8 +926,10 @@ async fn ingest_github_webhook_inner(
         },
     };
 
+    let span = tracing::Span::current();
     let shared = std::sync::Arc::new((delivery_id, event_name, parsed, trusted_senders.clone()));
     pool.write(async move |connection| {
+        let span = span.clone();
         let shared = std::sync::Arc::clone(&shared);
         let (delivery_id_ref, event_name_ref, parsed_ref, trusted_senders) = &*shared;
         let recorded = database::queries::github_webhook_deliveries::record_delivery(
@@ -1034,6 +1036,7 @@ async fn ingest_github_webhook_inner(
             ));
         };
         let project_slug = Some(project.slug.clone());
+        span.record("project", project.slug.as_str());
         if !project.enabled {
             let reason = format!("project '{}' is disabled", project.slug.as_str());
             tracing::warn!(
@@ -1210,6 +1213,8 @@ async fn ingest_github_webhook_inner(
         let Some(job) = run_with_jobs.jobs.first() else {
             unreachable!("webhook run creates exactly one job");
         };
+        span.record("run_id", *run_with_jobs.run.id);
+        span.record("job_id", *job.id);
         enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
         tracing::info!(
             delivery_id = delivery_id_ref.as_str(),

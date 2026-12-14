@@ -1128,3 +1128,179 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
         )])
     );
 }
+
+#[tokio::test]
+async fn json_log_format_writes_structured_lines_and_ci_spans_carry_run_job_project() {
+    let collector = crate::collector::Collector::start().await;
+    let endpoint = collector.endpoint();
+    let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("LOG_FORMAT", "json")];
+    let mut booted =
+        crate::booted::Booted::start_on_its_own("json_log_format_and_ci_spans", &environment).await;
+
+    let channel = booted.channel().await;
+    let trace_id = "0123456789abcdef0123456789abcdef";
+    let parent_id = "0123456789abcdef";
+    health_check(channel.clone(), Some(&traceparent(trace_id, parent_id))).await;
+
+    let mut control =
+        crate::proto::control_service_client::ControlServiceClient::new(channel.clone());
+    let mut worker_client = crate::proto::worker_service_client::WorkerServiceClient::new(channel);
+
+    let issued = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: Vec::new(),
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: issued.token,
+            name: "json-worker".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8_192,
+                disk_free_mib: 20_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: false,
+                podman: false,
+                docker: false,
+                attic: false,
+            }),
+            labels: vec!["nix".to_owned()],
+            max_concurrency: 1,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "garimpo".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "garimpo".to_owned(),
+            github_repo_id: 108_001,
+            installation_id: 108_002,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+            trust_policy: Some(
+                crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                    crate::proto::TrustedAuthorsPolicyInput {
+                        trusted_authors: vec!["lorenzolfm".to_owned()],
+                        allow_forks: false,
+                    },
+                ),
+            ),
+            default_labels: vec!["nix".to_owned()],
+            config_override_toml: None,
+            enabled: true,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let triggered = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "check".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: vec!["nix".to_owned()],
+                spec_json: "{}".to_owned(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let run_id = triggered.run.unwrap().id;
+    let job_id = triggered.jobs[0].id;
+
+    let assignment = worker_client
+        .lease_job(bearer_rpc(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    worker_client
+        .renew_lease(bearer_rpc(
+            crate::proto::RenewLeaseRequest {
+                job_id,
+                lease_id: assignment.lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+    worker_client
+        .complete_job(bearer_rpc(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id: assignment.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+                stats: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    let ended = booted.terminate().await;
+    let lines: Vec<serde_json::Value> = ended
+        .stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line}")))
+        .collect();
+    assert!(!lines.is_empty(), "expected JSON log lines on stdout");
+    for line in &lines {
+        assert!(line["level"].is_string(), "{line}");
+        assert!(line["target"].is_string(), "{line}");
+        assert!(line["message"].is_string(), "{line}");
+        assert!(line["timestamp"].is_string(), "{line}");
+    }
+    let health_line = lines.iter().find(|line| line["trace_id"] == trace_id);
+    assert!(health_line.is_some(), "expected log line with trace_id {trace_id}: {lines:?}");
+
+    let spans = collector.spans();
+    let run_id_text = run_id.to_string();
+    let job_id_text = job_id.to_string();
+    for name in ["trigger_run", "lease_job", "complete_job"] {
+        let span = span_named(&spans, name);
+        assert_eq!(attribute(&span.attributes, "run_id").as_deref(), Some(run_id_text.as_str()));
+        assert_eq!(attribute(&span.attributes, "job_id").as_deref(), Some(job_id_text.as_str()));
+        assert_eq!(attribute(&span.attributes, "project").as_deref(), Some("garimpo"));
+    }
+}

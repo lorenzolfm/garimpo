@@ -98,13 +98,16 @@ pub async fn trigger_run(
         request.jobs.len() <= usize::from(database::queries::runs::JOBS_PER_RUN_MAX),
         "trigger_run jobs exceed JOBS_PER_RUN_MAX",
     );
+    let span = tracing::Span::current();
     let project_public_id = request.project_public_id;
     pool.write(async move |connection| {
+        let span = span.clone();
         let Some(project) =
             database::queries::projects::get_by_public_id(connection, project_public_id).await?
         else {
             return Ok(TriggerRunOutcome::ProjectNotFound);
         };
+        span.record("project", &*project.slug);
         if !project.enabled {
             return Ok(TriggerRunOutcome::ProjectDisabled);
         }
@@ -163,6 +166,10 @@ pub async fn trigger_run(
             })
             .collect();
         let jobs = database::queries::runs::insert_jobs(connection, &new_jobs).await?;
+        span.record("run_id", *run.id);
+        if let Some(job) = jobs.first() {
+            span.record("job_id", *job.id);
+        }
         Ok(TriggerRunOutcome::Created {
             project_public_id: project.public_id,
             run: Box::new(run),
@@ -177,8 +184,10 @@ pub async fn cancel_run(
     public_id: database::types::Uuidv7,
     reason: database::types::RunCancelReason,
 ) -> Result<CancelRunOutcome, database::Error> {
+    let span = tracing::Span::current();
     let (outcome, events) = pool
         .write(async move |connection| {
+            let span = span.clone();
             match database::queries::runs::cancel_run(connection, public_id, reason).await? {
                 database::queries::runs::CancelRunResult::Cancelled {
                     run,
@@ -219,6 +228,14 @@ pub async fn cancel_run(
                         &lookups,
                     )
                     .await?;
+                    let project_slug = if let Some(first) = events.first() {
+                        first.project_slug.clone()
+                    } else {
+                        database::queries::metrics::get_project_slug(connection, run.project_id)
+                            .await?
+                    };
+                    span.record("run_id", *run.id);
+                    span.record("project", &*project_slug);
                     Ok((CancelRunOutcome::Cancelled { project_public_id, run, jobs }, events))
                 },
                 database::queries::runs::CancelRunResult::AlreadyTerminal(run) => {
@@ -293,12 +310,15 @@ pub async fn get_run(
     pool: &database::Pool,
     public_id: database::types::Uuidv7,
 ) -> Result<GetRunOutcome, database::Error> {
+    let span = tracing::Span::current();
     pool.read(async move |connection| {
+        let span = span.clone();
         let Some(run) =
             database::queries::runs::get_run_by_public_id(connection, public_id).await?
         else {
             return Ok(GetRunOutcome::NotFound);
         };
+        span.record("run_id", *run.id);
         let jobs = database::queries::runs::list_jobs_for_run(connection, run.id).await?;
         let artifacts =
             database::queries::runs::list_artifacts_for_run(connection, run.id, None, false)
@@ -316,12 +336,15 @@ pub async fn list_artifacts(
     kind: Option<database::types::ArtifactKind>,
     unacknowledged_only: bool,
 ) -> Result<ListArtifactsOutcome, database::Error> {
+    let span = tracing::Span::current();
     pool.read(async move |connection| {
+        let span = span.clone();
         let Some(run) =
             database::queries::runs::get_run_by_public_id(connection, run_public_id).await?
         else {
             return Ok(ListArtifactsOutcome::RunNotFound);
         };
+        span.record("run_id", *run.id);
         let jobs = database::queries::runs::list_jobs_for_run(connection, run.id).await?;
         let artifacts = database::queries::runs::list_artifacts_for_run(
             connection,
@@ -339,12 +362,15 @@ pub async fn acknowledge_crash(
     pool: &database::Pool,
     artifact_public_id: database::types::Uuidv7,
 ) -> Result<AcknowledgeCrashOutcome, database::Error> {
+    let span = tracing::Span::current();
     pool.write(async move |connection| {
+        let span = span.clone();
         let Some(artifact) =
             database::queries::runs::acknowledge_crash(connection, artifact_public_id).await?
         else {
             return Ok(AcknowledgeCrashOutcome::NotFound);
         };
+        span.record("job_id", *artifact.job_id);
         let job_public_id =
             database::queries::runs::get_job_public_id(connection, artifact.job_id).await?;
         Ok(AcknowledgeCrashOutcome::Acknowledged { job_public_id, artifact })

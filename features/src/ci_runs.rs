@@ -7,10 +7,36 @@ pub async fn trigger_run(
     input: &database::queries::ci_runs::CreateRunInput,
 ) -> Result<database::queries::ci_runs::CreateRunOutcome, database::Error> {
     let input = input.clone();
-    pool.write(async move |connection| {
-        database::queries::ci_runs::create_run(connection, &input).await
-    })
-    .await
+    let (outcome, project_slug) = pool
+        .write(async move |connection| {
+            let outcome = database::queries::ci_runs::create_run(connection, &input).await?;
+            let project_slug =
+                if let database::queries::ci_runs::CreateRunOutcome::Created(ref created) = outcome
+                {
+                    Some(
+                        database::queries::metrics::get_project_slug(
+                            connection,
+                            created.run.project_id,
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+            Ok((outcome, project_slug))
+        })
+        .await?;
+    if let database::queries::ci_runs::CreateRunOutcome::Created(ref created) = outcome {
+        let span = tracing::Span::current();
+        span.record("run_id", *created.run.id);
+        if let Some(job) = created.jobs.first() {
+            span.record("job_id", *job.id);
+        }
+        if let Some(slug) = project_slug {
+            span.record("project", &*slug);
+        }
+    }
+    Ok(outcome)
 }
 
 #[must_use]
@@ -48,7 +74,7 @@ pub async fn cancel_run(
     run_id: database::types::RunId,
     reason: database::types::ci::RunCancelReason,
 ) -> Result<database::queries::ci_runs::CancelRunOutcome, database::Error> {
-    let (outcome, events) = pool
+    let (outcome, project_slug, events) = pool
         .write(async move |connection| {
             let detailed =
                 database::queries::ci_runs::cancel_run_detailed(connection, run_id, reason).await?;
@@ -106,17 +132,32 @@ pub async fn cancel_run(
                         &lookups,
                     )
                     .await?;
-                    Ok((database::queries::ci_runs::CancelRunOutcome::Cancelled(run), events))
+                    let project_slug = if let Some(first) = events.first() {
+                        first.project_slug.clone()
+                    } else {
+                        database::queries::metrics::get_project_slug(connection, run.run.project_id)
+                            .await?
+                    };
+                    Ok((
+                        database::queries::ci_runs::CancelRunOutcome::Cancelled(run),
+                        Some(project_slug),
+                        events,
+                    ))
                 },
-                database::queries::ci_runs::CancelRunDetailedOutcome::AlreadyTerminal => {
-                    Ok((database::queries::ci_runs::CancelRunOutcome::AlreadyTerminal, Vec::new()))
-                },
+                database::queries::ci_runs::CancelRunDetailedOutcome::AlreadyTerminal => Ok((
+                    database::queries::ci_runs::CancelRunOutcome::AlreadyTerminal,
+                    None,
+                    Vec::new(),
+                )),
                 database::queries::ci_runs::CancelRunDetailedOutcome::NotFound => {
-                    Ok((database::queries::ci_runs::CancelRunOutcome::NotFound, Vec::new()))
+                    Ok((database::queries::ci_runs::CancelRunOutcome::NotFound, None, Vec::new()))
                 },
             }
         })
         .await?;
+    if let Some(slug) = project_slug {
+        tracing::Span::current().record("project", &*slug);
+    }
     crate::metrics::record_terminal_events(&events);
     Ok(outcome)
 }
@@ -125,10 +166,32 @@ pub async fn rerun_job(
     pool: &database::Pool,
     job_id: database::types::JobId,
 ) -> Result<database::queries::ci_runs::RerunJobOutcome, database::Error> {
-    pool.write(async move |connection| {
-        database::queries::ci_runs::rerun_job(connection, job_id).await
-    })
-    .await
+    let (outcome, project_slug) = pool
+        .write(async move |connection| {
+            let outcome = database::queries::ci_runs::rerun_job(connection, job_id).await?;
+            let project_slug =
+                if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref run, .. } =
+                    outcome
+                {
+                    Some(
+                        database::queries::metrics::get_project_slug(connection, run.project_id)
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+            Ok((outcome, project_slug))
+        })
+        .await?;
+    if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref job, ref run } = outcome {
+        let span = tracing::Span::current();
+        span.record("run_id", *run.id);
+        span.record("job_id", *job.id);
+        if let Some(slug) = project_slug {
+            span.record("project", &*slug);
+        }
+    }
+    Ok(outcome)
 }
 
 #[must_use]
@@ -216,6 +279,10 @@ pub async fn lease_job(
     match written {
         Ok(outcome) => {
             if let LeaseAssignmentOutcome::Assigned { ref leased, ref project, .. } = outcome {
+                let span = tracing::Span::current();
+                span.record("run_id", *leased.run.id);
+                span.record("job_id", *leased.job.id);
+                span.record("project", project.slug.as_str());
                 crate::metrics::record_job_queue_wait(crate::metrics::JobQueueWait {
                     project_slug: &project.slug,
                     check_name: &leased.job.name,
@@ -244,7 +311,7 @@ pub struct Reaped {
 }
 
 pub async fn reap_stale(pool: &database::Pool) -> Result<Reaped, database::Error> {
-    let (reaped, events) = pool
+    let (reaped, expired_ids, events) = pool
         .write(async move |connection| {
             let offline_workers = database::queries::ci_workers::mark_stale_workers_offline(
                 connection,
@@ -267,9 +334,24 @@ pub async fn reap_stale(pool: &database::Pool) -> Result<Reaped, database::Error
             crate::github::enqueue_check_run_reports(connection, &reports).await?;
             let events =
                 crate::metrics::resolve_terminated_events(connection, &expired.terminated).await?;
-            Ok((Reaped { offline_workers, expired_leases: expired.total }, events))
+            let expired_ids: Vec<(database::types::RunId, database::types::JobId)> = expired
+                .terminated
+                .iter()
+                .map(|terminated| (terminated.run_id, terminated.job_id))
+                .collect();
+            Ok((Reaped { offline_workers, expired_leases: expired.total }, expired_ids, events))
         })
         .await?;
+    assert_eq!(expired_ids.len(), events.len());
+    for (&(run_id, job_id), event) in expired_ids.iter().zip(&events) {
+        tracing::warn!(
+            run_id = *run_id,
+            job_id = *job_id,
+            project = &*event.project_slug,
+            state = ?event.state,
+            "expired stale job lease"
+        );
+    }
     crate::metrics::record_terminal_events(&events);
     Ok(reaped)
 }
@@ -282,34 +364,39 @@ pub async fn renew_lease(
     lease_ttl: database::queries::ci_runs::LeaseTtl,
     mark_running: bool,
 ) -> Result<database::queries::ci_runs::RenewLeaseOutcome, database::Error> {
-    pool.write(async move |connection| {
-        let outcome = database::queries::ci_runs::renew_lease(
-            connection,
-            worker_id,
-            job_id,
-            lease_id,
-            lease_ttl,
-            mark_running,
-        )
-        .await?;
-        if let database::queries::ci_runs::RenewLeaseOutcome::Renewed {
-            ref job,
-            started: Some(trigger_event),
-            ..
-        } = outcome
-            && (crate::github::is_github_triggered(trigger_event)
-                || job.github_check_run_id.is_some())
-        {
-            crate::github::enqueue_check_run_report(
+    let outcome = pool
+        .write(async move |connection| {
+            let outcome = database::queries::ci_runs::renew_lease(
                 connection,
-                job.id,
-                crate::github::CheckRunStage::InProgress,
+                worker_id,
+                job_id,
+                lease_id,
+                lease_ttl,
+                mark_running,
             )
             .await?;
-        }
-        Ok(outcome)
-    })
-    .await
+            if let database::queries::ci_runs::RenewLeaseOutcome::Renewed {
+                ref job,
+                started: Some(trigger_event),
+                ..
+            } = outcome
+                && (crate::github::is_github_triggered(trigger_event)
+                    || job.github_check_run_id.is_some())
+            {
+                crate::github::enqueue_check_run_report(
+                    connection,
+                    job.id,
+                    crate::github::CheckRunStage::InProgress,
+                )
+                .await?;
+            }
+            Ok(outcome)
+        })
+        .await?;
+    if let database::queries::ci_runs::RenewLeaseOutcome::Renewed { ref job, .. } = outcome {
+        tracing::Span::current().record("run_id", *job.run_id);
+    }
+    Ok(outcome)
 }
 
 pub async fn report_eval_jobs(
@@ -320,17 +407,24 @@ pub async fn report_eval_jobs(
     new_jobs: &[database::queries::ci_runs::NewJobSpec],
 ) -> Result<database::queries::ci_runs::ReportEvalJobsOutcome, database::Error> {
     let new_jobs = new_jobs.to_vec();
-    pool.write(async move |connection| {
-        database::queries::ci_runs::report_eval_jobs(
-            connection,
-            worker_id,
-            eval_job_id,
-            lease_id,
-            &new_jobs,
-        )
-        .await
-    })
-    .await
+    let outcome = pool
+        .write(async move |connection| {
+            database::queries::ci_runs::report_eval_jobs(
+                connection,
+                worker_id,
+                eval_job_id,
+                lease_id,
+                &new_jobs,
+            )
+            .await
+        })
+        .await?;
+    if let database::queries::ci_runs::ReportEvalJobsOutcome::Inserted(ref jobs) = outcome
+        && let Some(first) = jobs.first()
+    {
+        tracing::Span::current().record("run_id", *first.run_id);
+    }
+    Ok(outcome)
 }
 
 pub async fn complete_job(
@@ -477,6 +571,15 @@ pub async fn complete_job(
         })
         .await?;
     if let Some((events, worker_target)) = completed_metrics {
+        if let database::queries::ci_runs::CompleteJobOutcome::Completed {
+            ref job, ref run, ..
+        } = outcome
+        {
+            let span = tracing::Span::current();
+            span.record("run_id", *run.id);
+            span.record("job_id", *job.id);
+            span.record("project", &**worker_target.as_target().project_slug);
+        }
         crate::metrics::record_terminal_events(&events);
         if let Some(worker_stats) = worker_stats {
             crate::metrics::record_worker_job_stats(worker_target.as_target(), worker_stats);

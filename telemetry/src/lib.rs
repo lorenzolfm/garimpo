@@ -1,5 +1,6 @@
 mod client;
 mod filter;
+mod json;
 mod requests;
 mod settings;
 
@@ -12,7 +13,7 @@ pub use crate::{
     filter::{Filter, FilterError},
     requests::{Requests, RouteOf, TRACE_ID_BYTES, Traced, TracedBody, TracedFuture, trace_id},
     settings::{
-        Endpoint, Endpoints, Headers, Logs, LogsExporter, Protocol, ResourceAttributes,
+        Endpoint, Endpoints, Headers, LogFormat, Logs, LogsExporter, Protocol, ResourceAttributes,
         SettingError,
     },
 };
@@ -47,6 +48,7 @@ pub struct Settings {
     pub service_name: String,
     pub service_version: String,
     pub stdout: crate::filter::Filter,
+    pub log_format: crate::settings::LogFormat,
     pub protocol: crate::settings::Protocol,
     pub endpoints: crate::settings::Endpoints,
     pub headers: crate::settings::Headers,
@@ -67,8 +69,16 @@ pub struct Telemetry {
 }
 
 pub fn init(settings: Settings) -> Result<Telemetry, InitError> {
-    let Settings { service_name, service_version, stdout, protocol, endpoints, headers, resource } =
-        settings;
+    let Settings {
+        service_name,
+        service_version,
+        stdout,
+        log_format,
+        protocol,
+        endpoints,
+        headers,
+        resource,
+    } = settings;
     let crate::settings::Protocol::HttpProtobuf = protocol;
     let runtime = tokio::runtime::Handle::try_current().map_err(|_| InitError::NoRuntime)?;
     let client: std::sync::Arc<dyn opentelemetry_http::HttpClient> =
@@ -151,7 +161,7 @@ pub fn init(settings: Settings) -> Result<Telemetry, InitError> {
     };
 
     let (writer, guard) = non_blocking(std::io::stdout());
-    subscriber(stdout, writer, &traces, service_name, logs.as_ref()).try_init()?;
+    subscriber(stdout, log_format, writer, &traces, service_name, logs.as_ref()).try_init()?;
 
     if let Some(provider) = &metrics {
         opentelemetry::global::set_meter_provider(provider.clone());
@@ -170,6 +180,7 @@ pub fn meter() -> opentelemetry::metrics::Meter {
 
 fn subscriber<W>(
     stdout: crate::filter::Filter,
+    log_format: crate::settings::LogFormat,
     writer: W,
     traces: &opentelemetry_sdk::trace::SdkTracerProvider,
     service_name: String,
@@ -178,10 +189,13 @@ fn subscriber<W>(
 where
     W: for<'writer> tracing_subscriber::fmt::MakeWriter<'writer> + Send + Sync + 'static,
 {
-    let stdout = tracing_subscriber::fmt::layer()
-        .with_ansi(false)
-        .with_writer(writer)
-        .with_filter(stdout.into_inner());
+    let stdout = match log_format {
+        crate::settings::LogFormat::Text => {
+            tracing_subscriber::fmt::layer().with_ansi(false).with_writer(writer).boxed()
+        },
+        crate::settings::LogFormat::Json => crate::json::layer(writer).boxed(),
+    }
+    .with_filter(stdout.into_inner());
     let spans = tracing_opentelemetry::layer()
         .with_tracer(traces.tracer(service_name))
         .with_filter(exported().with_target(PANIC, tracing_subscriber::filter::LevelFilter::OFF));
@@ -628,6 +642,7 @@ mod tests {
         let panics = |stdout: &str, lines: &Lines| {
             let subscriber = crate::subscriber(
                 stdout.parse().unwrap(),
+                crate::settings::LogFormat::Text,
                 lines.clone(),
                 &traces,
                 "test".to_owned(),
@@ -660,7 +675,8 @@ mod tests {
             service_name: "test".to_owned(),
             service_version: "1".to_owned(),
             stdout: "info".parse().unwrap(),
-            protocol: crate::Protocol::HttpProtobuf,
+            log_format: crate::settings::LogFormat::Text,
+            protocol: crate::settings::Protocol::HttpProtobuf,
             endpoints,
             headers: "a=b".parse().unwrap(),
             resource: "service.namespace=tests".parse().unwrap(),
@@ -814,6 +830,7 @@ mod tests {
                 .build();
             let subscriber = crate::subscriber(
                 "info".parse().unwrap(),
+                crate::settings::LogFormat::Text,
                 writer,
                 &traces,
                 "test".to_owned(),
@@ -846,8 +863,14 @@ mod tests {
         let lines = Lines::default();
         let (writer, stdout) = crate::non_blocking(lines.clone());
         let traces = traces_with_one_span(Exporter::Stuck);
-        let subscriber =
-            crate::subscriber("info".parse().unwrap(), writer, &traces, "test".to_owned(), None);
+        let subscriber = crate::subscriber(
+            "info".parse().unwrap(),
+            crate::settings::LogFormat::Text,
+            writer,
+            &traces,
+            "test".to_owned(),
+            None,
+        );
         let telemetry = crate::Telemetry {
             exporters: crate::Exporters { traces, logs: None, metrics: None },
             stdout,
@@ -891,8 +914,14 @@ mod tests {
         let lines = Lines::default();
         let (writer, stdout) = crate::non_blocking(lines.clone());
         let empty = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
-        let subscriber =
-            crate::subscriber("info".parse().unwrap(), writer, &empty, "test".to_owned(), None);
+        let subscriber = crate::subscriber(
+            "info".parse().unwrap(),
+            crate::settings::LogFormat::Text,
+            writer,
+            &empty,
+            "test".to_owned(),
+            None,
+        );
         let dispatch = tracing::Dispatch::new(subscriber);
         let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
             .with_span_processor(
@@ -918,8 +947,14 @@ mod tests {
         let (writer, stdout) = crate::non_blocking(BlockingWriter { entered, release: wait });
         let counter = writer.error_counter();
         let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
-        let subscriber =
-            crate::subscriber("info".parse().unwrap(), writer, &traces, "test".to_owned(), None);
+        let subscriber = crate::subscriber(
+            "info".parse().unwrap(),
+            crate::settings::LogFormat::Text,
+            writer,
+            &traces,
+            "test".to_owned(),
+            None,
+        );
         let started = std::time::Instant::now();
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!("blocks the background writer");
@@ -932,5 +967,97 @@ mod tests {
         assert!(counter.dropped_lines() > 0, "expected dropped lines when queue filled");
         drop(release);
         stdout.shutdown(std::time::Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn json_stdout_carries_level_target_message_span_fields_and_trace_id() {
+        let lines = Lines::default();
+        let exported = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_simple_exporter(exported.clone())
+            .build();
+        let subscriber = crate::subscriber(
+            "info".parse().unwrap(),
+            crate::settings::LogFormat::Json,
+            lines.clone(),
+            &traces,
+            "garimpo".to_owned(),
+            None,
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            let run_span = tracing::info_span!(
+                "run",
+                run_id = 42_i64,
+                project = "garimpo",
+                job_id = tracing::field::Empty,
+            );
+            run_span.in_scope(|| {
+                run_span.record("job_id", 99_i64);
+                tracing::error!(target: "garimpo::outbox", detail = "boom", "check run failed");
+            });
+        });
+
+        let spans = exported.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), 1);
+        let expected_trace_id = spans[0].span_context.trace_id().to_string();
+
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let raw_lines: Vec<_> = text.lines().collect();
+        assert_eq!(raw_lines.len(), 1, "{text}");
+        let parsed: serde_json::Value = serde_json::from_str(raw_lines[0]).unwrap();
+        assert_eq!(parsed["level"], "ERROR");
+        assert_eq!(parsed["target"], "garimpo::outbox");
+        assert_eq!(parsed["message"], "check run failed");
+        assert_eq!(parsed["run_id"], 42);
+        assert_eq!(parsed["job_id"], 99);
+        assert_eq!(parsed["project"], "garimpo");
+        assert_eq!(parsed["detail"], "boom");
+        assert_eq!(parsed["trace_id"], expected_trace_id);
+        assert!(parsed["timestamp"].as_str().is_some_and(|ts| ts.ends_with('Z')), "{parsed}");
+    }
+
+    #[test]
+    fn json_stdout_flattens_nested_spans_and_omits_trace_id_outside_spans() {
+        let lines = Lines::default();
+        let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        let subscriber = crate::subscriber(
+            "info".parse().unwrap(),
+            crate::settings::LogFormat::Json,
+            lines.clone(),
+            &traces,
+            "garimpo".to_owned(),
+            None,
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: "garimpo::boot", "booted");
+            let outer = tracing::info_span!("run", project = "garimpo", run_id = 7_i64);
+            outer.in_scope(|| {
+                let inner = tracing::info_span!("job", job_id = 11_i64);
+                inner.in_scope(|| {
+                    tracing::warn!(target: "garimpo::job", "retrying");
+                });
+            });
+        });
+
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let raw_lines: Vec<_> = text.lines().collect();
+        assert_eq!(raw_lines.len(), 2, "{text}");
+
+        let root: serde_json::Value = serde_json::from_str(raw_lines[0]).unwrap();
+        assert_eq!(root["level"], "INFO");
+        assert_eq!(root["target"], "garimpo::boot");
+        assert_eq!(root["message"], "booted");
+        assert!(root.get("trace_id").is_none(), "{root}");
+
+        let nested: serde_json::Value = serde_json::from_str(raw_lines[1]).unwrap();
+        assert_eq!(nested["level"], "WARN");
+        assert_eq!(nested["target"], "garimpo::job");
+        assert_eq!(nested["message"], "retrying");
+        assert_eq!(nested["project"], "garimpo");
+        assert_eq!(nested["run_id"], 7);
+        assert_eq!(nested["job_id"], 11);
+        assert!(nested["trace_id"].as_str().is_some_and(|id| id.len() == 32), "{nested}");
     }
 }
