@@ -14,12 +14,16 @@ const JOB_CONDITIONS_MAX: usize = 64;
 const JOB_PODS_MAX: usize = 64;
 const POD_CONTAINERS_MAX: usize = 32;
 const ACTIVE_JOBS_LIST_MAX: usize = 1_024;
+const POOL_IDLE_MAX: usize = 4;
+const POOL_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 const _: () = assert!(crate::spec::LOG_READ_MAX_BYTES <= RESPONSE_BODY_MAX_BYTES);
 const _: () = assert!(CA_CERTS_MAX > 0);
 const _: () = assert!(TOKEN_BYTES_MAX > 0);
 const _: () = assert!(NAMESPACE_BYTES_MAX > 63);
 const _: () = assert!(!DEFAULT_REQUEST_TIMEOUT.is_zero());
+const _: () = assert!(POOL_IDLE_MAX > 0);
+const _: () = assert!(!POOL_IDLE_TTL.is_zero());
 
 #[derive(Clone)]
 struct BearerToken(zeroize::Zeroizing<String>);
@@ -140,6 +144,62 @@ impl Drop for AbortOnDrop {
     }
 }
 
+struct PooledConnection {
+    sender: hyper::client::conn::http1::SendRequest<http_body_util::Full<bytes::Bytes>>,
+    _driver: AbortOnDrop,
+    last_used: tokio::time::Instant,
+}
+
+#[derive(Clone)]
+struct ConnectionPool(std::sync::Arc<tokio::sync::Mutex<Vec<PooledConnection>>>);
+
+impl ConnectionPool {
+    fn new() -> Self {
+        Self(std::sync::Arc::new(tokio::sync::Mutex::new(Vec::with_capacity(POOL_IDLE_MAX))))
+    }
+
+    async fn checkout(&self) -> Option<PooledConnection> {
+        self.checkout_at(tokio::time::Instant::now()).await
+    }
+
+    async fn checkout_at(&self, now: tokio::time::Instant) -> Option<PooledConnection> {
+        let mut guard = self.0.lock().await;
+        guard.retain(|conn| {
+            now.saturating_duration_since(conn.last_used) < POOL_IDLE_TTL
+                && !conn.sender.is_closed()
+        });
+        while let Some(conn) = guard.pop() {
+            if conn.sender.is_ready() {
+                return Some(conn);
+            }
+        }
+        None
+    }
+
+    async fn checkin(&self, mut conn: PooledConnection, now: tokio::time::Instant) {
+        if conn.sender.is_closed() || !conn.sender.is_ready() {
+            return;
+        }
+        conn.last_used = now;
+        let mut guard = self.0.lock().await;
+        guard.retain(|entry| {
+            now.saturating_duration_since(entry.last_used) < POOL_IDLE_TTL
+                && !entry.sender.is_closed()
+        });
+        while guard.len() >= POOL_IDLE_MAX {
+            drop(guard.remove(0));
+        }
+        guard.push(conn);
+        assert!(guard.len() <= POOL_IDLE_MAX);
+    }
+}
+
+impl std::fmt::Debug for ConnectionPool {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ConnectionPool(..)")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct K8sClient {
     endpoint: K8sEndpoint,
@@ -147,6 +207,7 @@ pub struct K8sClient {
     config: crate::k8s_manifest::K8sRunnerConfig,
     request_timeout: std::time::Duration,
     submit_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pool: ConnectionPool,
 }
 
 impl K8sClient {
@@ -249,6 +310,7 @@ impl K8sClient {
             config,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             submit_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            pool: ConnectionPool::new(),
         })
     }
 
@@ -267,6 +329,7 @@ impl K8sClient {
             config,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             submit_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            pool: ConnectionPool::new(),
         })
     }
 
@@ -289,6 +352,35 @@ impl K8sClient {
         &self.config
     }
 
+    fn build_request(
+        &self,
+        authority: &str,
+        method: &http::Method,
+        path_and_query: &str,
+        accept: &str,
+        body: Option<&bytes::Bytes>,
+    ) -> Result<http::Request<http_body_util::Full<bytes::Bytes>>, crate::error::RunnerError> {
+        let mut builder = http::Request::builder()
+            .method(method.clone())
+            .uri(path_and_query)
+            .header(http::header::HOST, authority)
+            .header(http::header::ACCEPT, accept)
+            .header(http::header::AUTHORIZATION, self.token.as_header_value());
+        let body_bytes = match body {
+            Some(raw) => {
+                builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+                raw.clone()
+            },
+            None => bytes::Bytes::new(),
+        };
+        builder.body(http_body_util::Full::new(body_bytes)).map_err(|error| {
+            crate::error::RunnerError::Http {
+                context: "build kubernetes http request",
+                message: error.to_string(),
+            }
+        })
+    }
+
     async fn send_request(
         &self,
         method: http::Method,
@@ -300,40 +392,60 @@ impl K8sClient {
         assert!(!self.request_timeout.is_zero());
 
         let authority = self.endpoint.authority();
-        let mut builder = http::Request::builder()
-            .method(method)
-            .uri(path_and_query)
-            .header(http::header::HOST, authority)
-            .header(http::header::ACCEPT, accept)
-            .header(http::header::CONNECTION, "close")
-            .header(http::header::AUTHORIZATION, self.token.as_header_value());
-        let body_bytes = match body {
-            Some(raw) => {
-                builder = builder.header(http::header::CONTENT_TYPE, "application/json");
-                bytes::Bytes::from(raw)
-            },
-            None => bytes::Bytes::new(),
-        };
-        let request = builder.body(http_body_util::Full::new(body_bytes)).map_err(|error| {
-            crate::error::RunnerError::Http {
-                context: "build kubernetes http request",
-                message: error.to_string(),
-            }
-        })?;
+        let body_bytes = body.map(bytes::Bytes::from);
 
-        tokio::time::timeout(self.request_timeout, self.execute_http1(authority, request))
-            .await
-            .map_err(|_elapsed| crate::error::RunnerError::Http {
-                context: "kubernetes api request",
-                message: format!("timed out after {:?}", self.request_timeout),
-            })?
+        tokio::time::timeout(
+            self.request_timeout,
+            self.execute_http1(authority, &method, path_and_query, accept, body_bytes.as_ref()),
+        )
+        .await
+        .map_err(|_elapsed| crate::error::RunnerError::Http {
+            context: "kubernetes api request",
+            message: format!("timed out after {:?}", self.request_timeout),
+        })?
     }
 
     async fn execute_http1(
         &self,
         authority: &str,
-        request: http::Request<http_body_util::Full<bytes::Bytes>>,
+        method: &http::Method,
+        path_and_query: &str,
+        accept: &str,
+        body: Option<&bytes::Bytes>,
     ) -> Result<(http::StatusCode, bytes::Bytes), crate::error::RunnerError> {
+        if let Some(pooled) = self.pool.checkout().await {
+            let request = self.build_request(authority, method, path_and_query, accept, body)?;
+            match send_on_connection(pooled, request).await {
+                Ok((status, response_body, reusable)) => {
+                    if let Some(conn) = reusable {
+                        self.pool.checkin(conn, tokio::time::Instant::now()).await;
+                    }
+                    return Ok((status, response_body));
+                },
+                Err(SendFailure::StaleConnection(_)) if *method == http::Method::GET => {
+                    tracing::debug!(
+                        path = path_and_query,
+                        "retrying idempotent GET on fresh kubernetes api connection",
+                    );
+                },
+                Err(failure) => return Err(failure.into_error()),
+            }
+        }
+
+        let fresh = self.connect_and_handshake(authority).await?;
+        let request = self.build_request(authority, method, path_and_query, accept, body)?;
+        let (status, response_body, reusable) =
+            send_on_connection(fresh, request).await.map_err(SendFailure::into_error)?;
+        if let Some(conn) = reusable {
+            self.pool.checkin(conn, tokio::time::Instant::now()).await;
+        }
+        Ok((status, response_body))
+    }
+
+    async fn connect_and_handshake(
+        &self,
+        authority: &str,
+    ) -> Result<PooledConnection, crate::error::RunnerError> {
         let tcp = tokio::net::TcpStream::connect(authority).await.map_err(|source| {
             crate::error::RunnerError::Io { context: "connect to kubernetes api server", source }
         })?;
@@ -348,9 +460,9 @@ impl K8sClient {
                             source,
                         }
                     })?;
-                send_on_stream(tls_stream, request).await
+                handshake_stream(tls_stream).await
             },
-            K8sTransport::Http => send_on_stream(tcp, request).await,
+            K8sTransport::Http => handshake_stream(tcp).await,
         }
     }
 
@@ -642,15 +754,25 @@ impl crate::spec::Runner for K8sClient {
     }
 }
 
-async fn send_on_stream<S>(
-    stream: S,
-    request: http::Request<http_body_util::Full<bytes::Bytes>>,
-) -> Result<(http::StatusCode, bytes::Bytes), crate::error::RunnerError>
+enum SendFailure {
+    StaleConnection(crate::error::RunnerError),
+    Fatal(crate::error::RunnerError),
+}
+
+impl SendFailure {
+    fn into_error(self) -> crate::error::RunnerError {
+        match self {
+            Self::StaleConnection(error) | Self::Fatal(error) => error,
+        }
+    }
+}
+
+async fn handshake_stream<S>(stream: S) -> Result<PooledConnection, crate::error::RunnerError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let io = hyper_util::rt::TokioIo::new(stream);
-    let (mut sender, connection) =
+    let (sender, connection) =
         hyper::client::conn::http1::handshake(io).await.map_err(|error| {
             crate::error::RunnerError::Http {
                 context: "kubernetes http/1.1 handshake",
@@ -664,21 +786,75 @@ where
         }
     }));
 
-    let response =
-        sender.send_request(request).await.map_err(|error| crate::error::RunnerError::Http {
+    Ok(PooledConnection { sender, _driver: driver, last_used: tokio::time::Instant::now() })
+}
+
+async fn send_on_connection(
+    mut conn: PooledConnection,
+    request: http::Request<http_body_util::Full<bytes::Bytes>>,
+) -> Result<(http::StatusCode, bytes::Bytes, Option<PooledConnection>), SendFailure> {
+    let response = conn.sender.send_request(request).await.map_err(|error| {
+        let runner_error = crate::error::RunnerError::Http {
             context: "send kubernetes api request",
             message: error.to_string(),
-        })?;
+        };
+        if is_stale_connection_error(&error) {
+            SendFailure::StaleConnection(runner_error)
+        } else {
+            SendFailure::Fatal(runner_error)
+        }
+    })?;
     let status = response.status();
+    let keep_alive =
+        response.version() == http::Version::HTTP_11 && !has_connection_close(response.headers());
     let limited = http_body_util::Limited::new(response.into_body(), RESPONSE_BODY_MAX_BYTES);
-    let collected = limited.collect().await.map_err(|error| crate::error::RunnerError::Http {
-        context: "read kubernetes api response body",
-        message: error.to_string(),
+    let collected = limited.collect().await.map_err(|error| {
+        SendFailure::Fatal(crate::error::RunnerError::Http {
+            context: "read kubernetes api response body",
+            message: error.to_string(),
+        })
     })?;
     let body = collected.to_bytes();
     assert!(body.len() <= RESPONSE_BODY_MAX_BYTES);
-    drop(driver);
-    Ok((status, body))
+
+    let reusable = if keep_alive && conn.sender.ready().await.is_ok() && conn.sender.is_ready() {
+        Some(conn)
+    } else {
+        None
+    };
+    Ok((status, body, reusable))
+}
+
+fn has_connection_close(headers: &http::HeaderMap) -> bool {
+    headers.get_all(http::header::CONNECTION).iter().any(|value| {
+        value
+            .to_str()
+            .is_ok_and(|raw| raw.split(',').any(|token| token.trim().eq_ignore_ascii_case("close")))
+    })
+}
+
+fn is_stale_connection_error(error: &hyper::Error) -> bool {
+    if error.is_closed()
+        || error.is_incomplete_message()
+        || error.is_canceled()
+        || error.is_shutdown()
+    {
+        return true;
+    }
+    let mut source = std::error::Error::source(error);
+    while let Some(err) = source {
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io_err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionAborted
+            );
+        }
+        source = err.source();
+    }
+    false
 }
 
 fn read_bounded_file(
@@ -1059,5 +1235,45 @@ mod tests {
             crate::k8s_client::extract_pod_failure(&pods),
             (Some(137), Some("OOMKilled".to_owned())),
         );
+    }
+
+    #[test]
+    fn has_connection_close_detects_case_insensitive_and_comma_separated_tokens() {
+        let mut headers = http::HeaderMap::new();
+        assert!(!crate::k8s_client::has_connection_close(&headers));
+
+        headers.insert(http::header::CONNECTION, http::HeaderValue::from_static("keep-alive"));
+        assert!(!crate::k8s_client::has_connection_close(&headers));
+
+        headers
+            .insert(http::header::CONNECTION, http::HeaderValue::from_static("keep-alive, Close"));
+        assert!(crate::k8s_client::has_connection_close(&headers));
+    }
+
+    #[tokio::test]
+    async fn connection_pool_enforces_idle_cap_and_60_second_ttl() {
+        let pool = crate::k8s_client::ConnectionPool::new();
+        let now = tokio::time::Instant::now();
+        let mut server_ends = Vec::new();
+
+        for _ in 0..5 {
+            let (client_end, server_end) = tokio::io::duplex(64);
+            server_ends.push(server_end);
+            let mut conn = crate::k8s_client::handshake_stream(client_end).await.unwrap();
+            conn.sender.ready().await.unwrap();
+            pool.checkin(conn, now).await;
+        }
+
+        assert_eq!(pool.0.lock().await.len(), crate::k8s_client::POOL_IDLE_MAX);
+
+        let before_ttl = now + std::time::Duration::from_secs(59);
+        let checked_out = pool.checkout_at(before_ttl).await;
+        assert!(checked_out.is_some());
+        assert_eq!(pool.0.lock().await.len(), crate::k8s_client::POOL_IDLE_MAX - 1);
+
+        let at_ttl = now + crate::k8s_client::POOL_IDLE_TTL;
+        assert!(pool.checkout_at(at_ttl).await.is_none());
+        assert_eq!(pool.0.lock().await.len(), 0);
+        drop(server_ends);
     }
 }
