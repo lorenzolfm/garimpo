@@ -25,6 +25,10 @@ commands:
                           create a tracked CI performance insight from baseline runs
   admin insight list [--project <slug>]
                           list tracked insights
+  admin cache import <cache> <path>...
+                          import Nix store path closure(s) into a local binary cache
+  admin cache public-key <cache>
+                          print the Nix signing public key (<cache>:<base64>)
   sentinel sweep [--act] [--bodies]
                           run one Sentinel sweep against Grafana and GitHub
   --version               print garimpo version
@@ -85,6 +89,12 @@ pub(crate) enum InsightCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CacheCommand {
+    Import { cache: database::types::nix_cache::NixCacheName, paths: Vec<String> },
+    PublicKey { cache: database::types::nix_cache::NixCacheName },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum McpTokenCommand {
     Create {
         name: database::types::mcp::McpTokenName,
@@ -123,6 +133,7 @@ pub(crate) enum AdminCommand {
     PairingToken(PairingTokenCommand),
     Worker(WorkerCommand),
     Insight(InsightCommand),
+    Cache(CacheCommand),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +156,9 @@ pub(crate) enum UsageError {
     MissingInsightSubcommand,
     UnknownInsightSubcommand,
     InvalidInsightArgs(&'static str),
+    MissingCacheSubcommand,
+    UnknownCacheSubcommand,
+    InvalidCacheArgs(&'static str),
     MissingSentinelSubcommand,
     UnknownSentinelSubcommand,
     InvalidSentinelSweepArgs(&'static str),
@@ -195,6 +209,11 @@ impl std::fmt::Display for UsageError {
             },
             Self::InvalidInsightArgs(reason) => {
                 write!(f, "invalid arguments for 'admin insight': {reason}\n\n{USAGE}")
+            },
+            Self::MissingCacheSubcommand => write!(f, "missing cache subcommand\n\n{USAGE}"),
+            Self::UnknownCacheSubcommand => write!(f, "unknown cache subcommand\n\n{USAGE}"),
+            Self::InvalidCacheArgs(reason) => {
+                write!(f, "invalid arguments for 'admin cache': {reason}\n\n{USAGE}")
             },
             Self::MissingSentinelSubcommand => {
                 write!(f, "missing sentinel subcommand\n\n{USAGE}")
@@ -656,6 +675,49 @@ fn parse_insight(args: &[&str]) -> Result<InsightCommand, UsageError> {
     }
 }
 
+fn parse_cache_import(args: &[&str]) -> Result<CacheCommand, UsageError> {
+    let Some((&raw_cache, rest)) = args.split_first() else {
+        return Err(UsageError::InvalidCacheArgs("usage: admin cache import <cache> <path>..."));
+    };
+    if rest.is_empty() {
+        return Err(UsageError::InvalidCacheArgs(
+            "at least one store path is required for 'admin cache import'",
+        ));
+    }
+    if rest.len() > garimpo::cache::import::IMPORT_INPUT_PATHS_MAX {
+        return Err(UsageError::InvalidCacheArgs(
+            "too many paths for 'admin cache import' (at most 256)",
+        ));
+    }
+    let cache = database::types::nix_cache::NixCacheName::parse(raw_cache).map_err(|_| {
+        UsageError::InvalidCacheArgs(
+            "invalid cache name: use lowercase alphanumeric words joined by '.', '_' or '-' \
+             (at most 64 bytes)",
+        )
+    })?;
+    let mut paths = Vec::with_capacity(rest.len());
+    for &path in rest {
+        if path.is_empty() || path.contains('\0') {
+            return Err(UsageError::InvalidCacheArgs("store path must be non-empty without NUL"));
+        }
+        paths.push(path.to_owned());
+    }
+    Ok(CacheCommand::Import { cache, paths })
+}
+
+fn parse_cache_public_key(args: &[&str]) -> Result<CacheCommand, UsageError> {
+    let [raw_cache] = args else {
+        return Err(UsageError::InvalidCacheArgs("usage: admin cache public-key <cache>"));
+    };
+    let cache = database::types::nix_cache::NixCacheName::parse(*raw_cache).map_err(|_| {
+        UsageError::InvalidCacheArgs(
+            "invalid cache name: use lowercase alphanumeric words joined by '.', '_' or '-' \
+             (at most 64 bytes)",
+        )
+    })?;
+    Ok(CacheCommand::PublicKey { cache })
+}
+
 fn parse_sentinel_sweep(args: &[&str]) -> Result<garimpo::sentinel::sweep::Options, UsageError> {
     let mut options = garimpo::sentinel::sweep::Options::default();
     for &flag in args {
@@ -710,6 +772,14 @@ impl Command {
             ["admin", "insight", rest @ ..] => {
                 Ok(Self::Admin(AdminCommand::Insight(parse_insight(rest)?)))
             },
+            ["admin", "cache"] => Err(UsageError::MissingCacheSubcommand),
+            ["admin", "cache", "import", rest @ ..] => {
+                Ok(Self::Admin(AdminCommand::Cache(parse_cache_import(rest)?)))
+            },
+            ["admin", "cache", "public-key", rest @ ..] => {
+                Ok(Self::Admin(AdminCommand::Cache(parse_cache_public_key(rest)?)))
+            },
+            ["admin", "cache", _, ..] => Err(UsageError::UnknownCacheSubcommand),
             ["admin", subcommand, rest @ ..] => {
                 let (admin, email_cmd) = match *subcommand {
                     "create" => (AdminCommand::Create, EmailAdminCommand::Create),
@@ -1659,6 +1729,81 @@ async fn run_mcp_token(
     }
 }
 
+pub(crate) async fn admin_cache(
+    settings: crate::environment::Settings,
+    command: CacheCommand,
+) -> Result<(), String> {
+    let crate::environment::Settings { database_url, cipher, indexes, cache, .. } = settings;
+    let (database, close_pool) =
+        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
+    drop(database_url);
+    let mut out = std::io::stdout().lock();
+    let result =
+        run_admin_cache(&database, &sessions, &cipher, &indexes, cache, command, &mut out).await;
+    close_pool.close();
+    close_sessions.close();
+    result
+}
+
+async fn run_admin_cache(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    cipher: &seal::Cipher,
+    indexes: &blind_index::Indexes,
+    cache_settings: Option<crate::environment::CacheSettings>,
+    command: CacheCommand,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    let pool = database.pool();
+    match command {
+        CacheCommand::Import { cache, paths } => {
+            let Some(crate::environment::CacheSettings { dir, .. }) = cache_settings else {
+                return Err("admin cache import: CACHE_DIR is required".to_owned());
+            };
+            crate::keys::check(database, cipher, indexes)
+                .await
+                .map_err(|error| error.to_string())?;
+            let store = garimpo::cache::store::LocalNarStore::new(dir);
+            let summary =
+                garimpo::cache::import::import_closure(&pool, cipher, &store, &cache, &paths)
+                    .await
+                    .map_err(|error| format!("admin cache import: {error}"))?;
+            writeln!(out, "cache: {}", summary.cache_name)
+                .and_then(|()| writeln!(out, "public_key: {}", summary.public_key))
+                .and_then(|()| writeln!(out, "imported: {}", summary.imported))
+                .and_then(|()| writeln!(out, "skipped: {}", summary.skipped))
+                .and_then(|()| out.flush())
+                .map_err(|error| format!("admin cache import: {error}"))
+        },
+        CacheCommand::PublicKey { cache } => {
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::nix_cache::get_public_key(&pool, &cache),
+            )
+            .await
+            .map_err(|error| format!("admin cache public-key: {error}"))?;
+            match outcome {
+                features::nix_cache::PublicKeyOutcome::Found(public_key) => {
+                    writeln!(out, "{public_key}")
+                        .and_then(|()| out.flush())
+                        .map_err(|error| format!("admin cache public-key: {error}"))
+                },
+                features::nix_cache::PublicKeyOutcome::NotFound => {
+                    Err(format!("admin cache public-key: cache '{cache}' does not exist"))
+                },
+            }
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -2560,6 +2705,42 @@ mod tests {
                 "--issue",
                 "0",
             ][..],
+        ] {
+            let error = parse(bad).unwrap_err();
+            assert!(error.to_string().ends_with(crate::commands::USAGE), "{bad:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn parses_admin_cache_commands_and_rejects_bad_arguments() {
+        let parse = |args: &[&str]| {
+            crate::commands::Command::parse(args.iter().map(std::ffi::OsString::from))
+        };
+        assert_eq!(
+            parse(&["admin", "cache", "import", "main", "/nix/store/a", "/nix/store/b"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Cache(
+                crate::commands::CacheCommand::Import {
+                    cache: "main".parse().unwrap(),
+                    paths: vec!["/nix/store/a".to_owned(), "/nix/store/b".to_owned()],
+                }
+            )))
+        );
+        assert_eq!(
+            parse(&["admin", "cache", "public-key", "main"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Cache(
+                crate::commands::CacheCommand::PublicKey { cache: "main".parse().unwrap() }
+            )))
+        );
+        for bad in [
+            &["admin", "cache"][..],
+            &["admin", "cache", "unknown"][..],
+            &["admin", "cache", "import"][..],
+            &["admin", "cache", "import", "main"][..],
+            &["admin", "cache", "import", "BadCache", "/nix/store/a"][..],
+            &["admin", "cache", "import", "main", ""][..],
+            &["admin", "cache", "public-key"][..],
+            &["admin", "cache", "public-key", "main", "extra"][..],
+            &["admin", "cache", "public-key", "BadCache"][..],
         ] {
             let error = parse(bad).unwrap_err();
             assert!(error.to_string().ends_with(crate::commands::USAGE), "{bad:?}: {error}");
