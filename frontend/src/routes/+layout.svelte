@@ -8,6 +8,20 @@
   let { data, children }: LayoutProps = $props();
 
   type SectionIcon = "overview" | "projects" | "machines" | "runs" | "admin";
+  type SignOutVariant = "desktop" | "mobile-drawer" | "mobile-top";
+
+  const signOutBaseClass = [
+    "inline-flex items-center rounded-control border border-border-default",
+    "bg-surface-subtle px-3 text-xs font-medium transition-colors hover:border-border-strong",
+  ].join(" ");
+
+  const signOutVariantClass: Record<SignOutVariant, string> = {
+    desktop: "min-h-9 py-1.5 whitespace-nowrap text-fg-secondary hover:text-fg-primary",
+    "mobile-top":
+      "min-h-11 py-1.5 whitespace-nowrap text-fg-secondary hover:text-fg-primary sm:min-h-9",
+    "mobile-drawer":
+      "min-h-11 w-full justify-center py-2 text-fg-primary hover:bg-surface-elevated",
+  };
 
   // The matched route, not the raw pathname: the router has already parsed the URL, and an
   // unknown path (route id null) can never be mistaken for any section.
@@ -70,16 +84,9 @@
   <title>{resolvedTitle}</title>
 </svelte:head>
 
-{#snippet signOut(variant: "desktop" | "mobile-drawer" | "mobile-top" = "desktop")}
+{#snippet signOut(variant: SignOutVariant = "desktop")}
   <form method="POST" action="/logout" class={variant === "mobile-drawer" ? "w-full" : undefined}>
-    <button
-      type="submit"
-      class={variant === "mobile-drawer"
-        ? "inline-flex min-h-11 w-full items-center justify-center rounded-control border border-border-default bg-surface-subtle px-3 py-2 text-xs font-medium text-fg-primary transition-colors hover:border-border-strong hover:bg-surface-elevated"
-        : variant === "mobile-top"
-          ? "inline-flex min-h-11 items-center rounded-control border border-border-default bg-surface-subtle px-3 py-1.5 text-xs font-medium whitespace-nowrap text-fg-secondary transition-colors hover:border-border-strong hover:text-fg-primary sm:min-h-9"
-          : "inline-flex min-h-9 items-center rounded-control border border-border-default bg-surface-subtle px-3 py-1.5 text-xs font-medium whitespace-nowrap text-fg-secondary transition-colors hover:border-border-strong hover:text-fg-primary"}
-    >
+    <button type="submit" class={`${signOutBaseClass} ${signOutVariantClass[variant]}`}>
       Sign out
     </button>
   </form>

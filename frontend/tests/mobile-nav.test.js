@@ -90,7 +90,7 @@ const fetchWithToken = (path, token) =>
   fetch(`${origin}${path}`, token ? { headers: { cookie: `garimpo_session=${token}` } } : {});
 
 describe("responsive header layout", () => {
-  it("renders the mobile menu toggle and hides desktop nav below md when authenticated", async () => {
+  it("renders mobile menu toggle and hides desktop nav below md when authenticated", async () => {
     const response = await fetchWithToken("/no-such-page", AUTH_TOKEN);
     const body = await response.text();
     assert.equal(response.status, 404);
@@ -98,7 +98,10 @@ describe("responsive header layout", () => {
     // Control plane badge is hidden below sm:
     assert.match(
       body,
-      /<span[^>]*class="[^"]*\bhidden\b[^"]*\bsm:inline-flex\b[^"]*"[^>]*>\s*control plane\s*<\/span>/,
+      new RegExp(
+        '<span[^>]*class="[^"]*\\bhidden\\b[^"]*\\bsm:inline-flex\\b[^"]*"[^>]*>' +
+          "\\s*control plane\\s*</span>",
+      ),
     );
 
     // Desktop nav + Sign out container is hidden below md:
@@ -110,14 +113,22 @@ describe("responsive header layout", () => {
     // Mobile toggle button renders with 44x44px size, ARIA attributes, and md:hidden
     assert.match(
       body,
-      /<button[^>]*type="button"[^>]*aria-expanded="false"[^>]*aria-controls="mobile-primary-nav"[^>]*aria-label="Open navigation menu"[^>]*class="[^"]*\bh-11\b[^"]*\bw-11\b[^"]*\bmd:hidden\b[^"]*"/,
+      new RegExp(
+        [
+          '<button[^>]*type="button"',
+          '[^>]*aria-expanded="false"',
+          '[^>]*aria-controls="mobile-primary-nav"',
+          '[^>]*aria-label="Open navigation menu"',
+          '[^>]*class="[^"]*\\bh-11\\b[^"]*\\bw-11\\b[^"]*\\bmd:hidden\\b[^"]*"',
+        ].join(""),
+      ),
     );
 
     // Disclosure panel is closed by default in SSR
     assert.doesNotMatch(body, /id="mobile-primary-nav"/);
   });
 
-  it("moves Password change required into a mobile sub-bar while keeping Sign out on top", async () => {
+  it("shows Password change required in mobile sub-bar with Sign out on top", async () => {
     const response = await fetchWithToken("/admin/password", PASSWORD_CHANGE_TOKEN);
     const body = await response.text();
     assert.equal(response.status, 200);
@@ -125,13 +136,19 @@ describe("responsive header layout", () => {
     // Desktop inline badge hidden below sm:
     assert.match(
       body,
-      /<span[^>]*class="[^"]*\bhidden\b[^"]*\bsm:inline-flex\b[^"]*"[^>]*>\s*Password change required\s*<\/span>/,
+      new RegExp(
+        '<span[^>]*class="[^"]*\\bhidden\\b[^"]*\\bsm:inline-flex\\b[^"]*"[^>]*>' +
+          "\\s*Password change required\\s*</span>",
+      ),
     );
 
     // Mobile sub-bar visible below sm:
     assert.match(
       body,
-      /<div[^>]*class="[^"]*\bsm:hidden\b[^"]*"[^>]*>\s*<p[^>]*>\s*Password change required\s*<\/p>\s*<\/div>/,
+      new RegExp(
+        '<div[^>]*class="[^"]*\\bsm:hidden\\b[^"]*"[^>]*>' +
+          "\\s*<p[^>]*>\\s*Password change required\\s*</p>\\s*</div>",
+      ),
     );
 
     // Sign out button has >= 44px height on mobile
