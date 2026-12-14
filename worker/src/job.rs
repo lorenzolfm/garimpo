@@ -2,9 +2,13 @@ use std::os::unix::process::ExitStatusExt as _;
 use tracing::Instrument as _;
 
 const COMPLETE_ATTEMPTS: u32 = 5;
+const COMPLETE_RPC_STEPS_MAX: u32 = COMPLETE_ATTEMPTS + 1;
 const COMPLETE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 const LOGS_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 const RENEWS_PER_TTL: u32 = 3;
+
+const _: () = assert!(COMPLETE_ATTEMPTS > 0);
+const _: () = assert!(COMPLETE_RPC_STEPS_MAX == COMPLETE_ATTEMPTS + 1);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ending {
@@ -267,9 +271,32 @@ async fn check_out(
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct ExecutionTimings {
-    checkout: Option<std::time::Duration>,
-    build: Option<std::time::Duration>,
+enum ExecutionTimings {
+    #[default]
+    BeforeCheckout,
+    AfterCheckout {
+        checkout: std::time::Duration,
+    },
+    AfterBuild {
+        checkout: std::time::Duration,
+        build: std::time::Duration,
+    },
+}
+
+impl ExecutionTimings {
+    const fn checkout(self) -> Option<std::time::Duration> {
+        match self {
+            Self::BeforeCheckout => None,
+            Self::AfterCheckout { checkout } | Self::AfterBuild { checkout, .. } => Some(checkout),
+        }
+    }
+
+    const fn build(self) -> Option<std::time::Duration> {
+        match self {
+            Self::BeforeCheckout | Self::AfterCheckout { .. } => None,
+            Self::AfterBuild { build, .. } => Some(build),
+        }
+    }
 }
 
 async fn execute(
@@ -281,7 +308,6 @@ async fn execute(
     logs: &crate::upload::Sender,
     stopper: &mut crate::process::Stopper,
 ) -> (Ending, ExecutionTimings) {
-    let mut timings = ExecutionTimings::default();
     let (Some(run), Some(project)) = (assignment.run.as_ref(), assignment.project.as_ref()) else {
         return (
             failed(
@@ -290,7 +316,7 @@ async fn execute(
                  garimpo-worker?"
                     .to_owned(),
             ),
-            timings,
+            ExecutionTimings::BeforeCheckout,
         );
     };
     logs.system(&format!(
@@ -320,17 +346,20 @@ async fn execute(
                 "garimpo-worker runs `step` jobs only; nix_eval and nix_build jobs come later."
                     .to_owned(),
             ),
-            timings,
+            ExecutionTimings::BeforeCheckout,
         );
     }
     if !is_commit(&run.head_sha) {
-        return (failed(None, format!("`{}` is not a full commit SHA.", run.head_sha)), timings);
+        return (
+            failed(None, format!("`{}` is not a full commit SHA.", run.head_sha)),
+            ExecutionTimings::BeforeCheckout,
+        );
     }
     for dir in [scratch.to_path_buf(), scratch.join("home"), scratch.join("tmp")] {
         if let Err(error) = std::fs::create_dir(&dir) {
             return (
                 failed(None, format!("Could not create {}: {error}.", dir.display())),
-                timings,
+                ExecutionTimings::BeforeCheckout,
             );
         }
     }
@@ -343,7 +372,7 @@ async fn execute(
         Err(reason) => {
             return (
                 failed(None, format!("Could not set up git's clone credential: {reason}.")),
-                timings,
+                ExecutionTimings::BeforeCheckout,
             );
         },
     };
@@ -361,11 +390,11 @@ async fn execute(
     logs.system(&format!("fetching {} at {} with {with}", checkout.url, checkout.sha)).await;
     let checkout_started = tokio::time::Instant::now();
     let fetched = check_out(&checkout, logs, stopper, context.options.job_timeout).await;
-    timings.checkout = Some(checkout_started.elapsed());
+    let checkout_elapsed = checkout_started.elapsed();
     drop(checkout);
     drop(auth);
     if let Some(ending) = fetched {
-        return (ending, timings);
+        return (ending, ExecutionTimings::AfterCheckout { checkout: checkout_elapsed });
     }
     let command = context.options.command.join(" ");
     logs.system(&format!("running `{command}`")).await;
@@ -380,7 +409,11 @@ async fn execute(
     };
     let end = crate::process::run(&step, logs, stopper).await;
     let build_elapsed = started.elapsed();
-    timings.build = Some(build_elapsed);
+    let timings = if matches!(end, crate::process::StepEnd::SpawnFailed(_)) {
+        ExecutionTimings::AfterCheckout { checkout: checkout_elapsed }
+    } else {
+        ExecutionTimings::AfterBuild { checkout: checkout_elapsed, build: build_elapsed }
+    };
     let elapsed = elapsed_text(build_elapsed);
     let ending = match end {
         crate::process::StepEnd::Exited(status) => exited(status, &command, &elapsed),
@@ -413,6 +446,30 @@ fn ending_line(ending: &Ending) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompleteRetryAction {
+    RetryWithoutStats,
+    RetryAfterBackoff(std::time::Duration),
+    Stop,
+}
+
+fn complete_retry_action(
+    status: &tonic::Status,
+    has_stats: bool,
+    attempt: u32,
+) -> CompleteRetryAction {
+    assert!(attempt >= 1, "attempt counter must be 1-based");
+    assert!(attempt <= COMPLETE_ATTEMPTS, "attempt counter must stay within COMPLETE_ATTEMPTS");
+    match status.code() {
+        tonic::Code::InvalidArgument if has_stats => CompleteRetryAction::RetryWithoutStats,
+        tonic::Code::FailedPrecondition | tonic::Code::InvalidArgument => CompleteRetryAction::Stop,
+        _ if attempt < COMPLETE_ATTEMPTS => {
+            CompleteRetryAction::RetryAfterBackoff(COMPLETE_BACKOFF * attempt)
+        },
+        _ => CompleteRetryAction::Stop,
+    }
+}
+
 async fn complete(
     context: &crate::agent::Context,
     job_id: i64,
@@ -420,13 +477,16 @@ async fn complete(
     outcome: crate::proto::complete_job_request::Outcome,
     execution_stats: Option<crate::proto::JobExecutionStats>,
 ) {
-    let message = crate::proto::CompleteJobRequest {
+    let mut message = crate::proto::CompleteJobRequest {
         job_id,
         lease_id,
         outcome: Some(outcome),
         stats: execution_stats,
     };
-    for attempt in 1..=COMPLETE_ATTEMPTS {
+    let mut attempt: u32 = 1;
+    let mut stripped_stats = false;
+    for _ in 0..COMPLETE_RPC_STEPS_MAX {
+        assert!(attempt <= COMPLETE_ATTEMPTS);
         let mut request = tonic::Request::new(message.clone());
         request.set_timeout(crate::agent::RPC_TIMEOUT);
         match context.client.clone().complete_job(request).await {
@@ -439,19 +499,39 @@ async fn complete(
                 );
                 return;
             },
-            Err(status) if status.code() == tonic::Code::FailedPrecondition => {
-                tracing::warn!(%status, "garimpo refused the outcome: the lease is gone");
-                return;
-            },
-            Err(status) => {
-                tracing::warn!(attempt, %status, "reporting the job's outcome failed");
-                if attempt < COMPLETE_ATTEMPTS {
-                    tokio::time::sleep(COMPLETE_BACKOFF * attempt).await;
-                }
+            Err(status) => match complete_retry_action(&status, message.stats.is_some(), attempt) {
+                CompleteRetryAction::RetryWithoutStats => {
+                    assert!(!stripped_stats, "stats can only be stripped once");
+                    tracing::warn!(
+                        %status,
+                        "garimpo rejected job execution stats; retrying completion without stats"
+                    );
+                    message.stats = None;
+                    stripped_stats = true;
+                },
+                CompleteRetryAction::RetryAfterBackoff(delay) => {
+                    tracing::warn!(attempt, %status, "reporting the job's outcome failed");
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                },
+                CompleteRetryAction::Stop => {
+                    if status.code() == tonic::Code::FailedPrecondition {
+                        tracing::warn!(%status, "garimpo refused the outcome: the lease is gone");
+                    } else if status.code() == tonic::Code::InvalidArgument {
+                        tracing::error!(%status, "garimpo rejected the job's outcome as invalid");
+                    } else {
+                        tracing::warn!(attempt, %status, "reporting the job's outcome failed");
+                        tracing::error!(
+                            "gave up reporting the job's outcome; its lease will expire into \
+                             worker_lost"
+                        );
+                    }
+                    return;
+                },
             },
         }
     }
-    tracing::error!("gave up reporting the job's outcome; its lease will expire into worker_lost");
+    unreachable!("complete loop terminates within COMPLETE_RPC_STEPS_MAX iterations");
 }
 
 pub async fn run(
@@ -493,7 +573,7 @@ pub async fn run(
                     if summary.dropped_bytes > 0 {
                         tracing::warn!(?summary, "some of the job's log did not reach garimpo");
                     }
-                    (Some(summary.duration), Some(summary.dropped_bytes))
+                    (summary.duration, Some(summary.dropped_bytes))
                 },
                 Ok(Err(error)) => {
                     tracing::error!(%error, "the log upload task failed");
@@ -504,17 +584,21 @@ pub async fn run(
                     (None, None)
                 },
             };
-        let stats = crate::proto::JobExecutionStats {
-            nix_builds: None,
-            eval_cache_status: None,
-            checkout_duration: timings.checkout.map(crate::proto_duration),
-            eval_duration: None,
-            build_duration: timings.build.map(crate::proto_duration),
-            upload_duration: upload_duration.map(crate::proto_duration),
-            log_bytes_lost,
-        };
         if let Ending::Complete(outcome) = ending {
-            complete(context, job.id, lease_id, outcome, Some(stats)).await;
+            let stats = crate::proto::JobExecutionStats {
+                nix_builds: None,
+                eval_cache_status: None,
+                checkout_duration: timings.checkout().map(crate::proto_duration),
+                eval_duration: None,
+                build_duration: timings.build().map(crate::proto_duration),
+                upload_duration: upload_duration.map(crate::proto_duration),
+                log_bytes_lost,
+            };
+            let has_any_stat = stats.checkout_duration.is_some()
+                || stats.build_duration.is_some()
+                || stats.upload_duration.is_some()
+                || stats.log_bytes_lost.is_some();
+            complete(context, job.id, lease_id, outcome, has_any_stat.then_some(stats)).await;
         }
         drop(stopper);
         match crate::agent::remove_tree(&scratch) {
@@ -910,6 +994,35 @@ mod tests {
                 None,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn complete_retry_action_strips_rejected_stats_once_and_stops_on_permanent_errors() {
+        let invalid = tonic::Status::invalid_argument("stats.log_bytes_lost out of range");
+        assert_eq!(
+            crate::job::complete_retry_action(&invalid, true, 1),
+            crate::job::CompleteRetryAction::RetryWithoutStats,
+        );
+        assert_eq!(
+            crate::job::complete_retry_action(&invalid, false, 1),
+            crate::job::CompleteRetryAction::Stop,
+        );
+
+        let stale = tonic::Status::failed_precondition("stale lease");
+        assert_eq!(
+            crate::job::complete_retry_action(&stale, true, 1),
+            crate::job::CompleteRetryAction::Stop,
+        );
+
+        let transient = tonic::Status::unavailable("server restarting");
+        assert_eq!(
+            crate::job::complete_retry_action(&transient, true, 1),
+            crate::job::CompleteRetryAction::RetryAfterBackoff(crate::job::COMPLETE_BACKOFF),
+        );
+        assert_eq!(
+            crate::job::complete_retry_action(&transient, false, crate::job::COMPLETE_ATTEMPTS),
+            crate::job::CompleteRetryAction::Stop,
         );
     }
 }

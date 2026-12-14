@@ -200,12 +200,9 @@ impl std::fmt::Display for WorkerStatsError {
             Self::EvalCacheCountsOutOfRange { total, max } => {
                 write!(formatter, "eval_cache_status total {total} exceeds maximum {max}")
             },
-            Self::PhaseDurationOutOfRange { duration, max } => write!(
-                formatter,
-                "phase duration {}s exceeds maximum {}s",
-                duration.as_secs(),
-                max.as_secs()
-            ),
+            Self::PhaseDurationOutOfRange { duration, max } => {
+                write!(formatter, "phase duration {duration:?} exceeds maximum {max:?}")
+            },
             Self::LogBytesLostOutOfRange { bytes, max } => {
                 write!(formatter, "log_bytes_lost {bytes} exceeds maximum {max}")
             },
@@ -359,6 +356,19 @@ impl WorkerJobStats {
 pub struct WorkerStatsTarget<'a> {
     pub worker_name: &'a database::types::WorkerName,
     pub project_slug: &'a database::types::ProjectSlug,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnedWorkerStatsTarget {
+    pub(crate) worker_name: database::types::WorkerName,
+    pub(crate) project_slug: database::types::ProjectSlug,
+}
+
+impl OwnedWorkerStatsTarget {
+    #[must_use]
+    pub(crate) const fn as_target(&self) -> WorkerStatsTarget<'_> {
+        WorkerStatsTarget { worker_name: &self.worker_name, project_slug: &self.project_slug }
+    }
 }
 
 struct Instruments {
@@ -551,6 +561,39 @@ pub(crate) async fn resolve_project_terminal_events(
     Ok(events)
 }
 
+pub(crate) async fn resolve_completed_job_metrics(
+    connection: &mut database::WriteConnection<'_>,
+    project_id: database::types::ProjectId,
+    worker_id: database::types::WorkerId,
+    jobs: &[TerminalJobLookup],
+) -> Result<(Vec<TerminalJobEvent>, OwnedWorkerStatsTarget), database::Error> {
+    assert!(!jobs.is_empty(), "completed job must include the primary job lookup");
+    let project_slug = database::queries::metrics::get_project_slug(connection, project_id).await?;
+    let worker_ids = collect_worker_ids(
+        std::iter::once(Some(worker_id))
+            .chain(jobs.iter().map(|job| job.worker.map(|w| w.worker_id))),
+    );
+    let worker_names =
+        database::queries::metrics::get_worker_names_by_ids(connection, &worker_ids).await?;
+    assert_eq!(worker_names.len(), worker_ids.len(), "every job worker_id must exist in workers");
+    let Some(worker_name) = worker_names.get(&worker_id).cloned() else {
+        unreachable!("worker_id {} was included in worker_ids query", *worker_id);
+    };
+    let mut events = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        events.push(TerminalJobEvent {
+            project_slug: project_slug.clone(),
+            check_name: job.check_name.clone(),
+            state: job.state,
+            execution: resolve_execution(job.worker, &worker_names),
+            finished_at: job.finished_at,
+        });
+    }
+    assert_eq!(events.len(), jobs.len());
+    let worker_target = OwnedWorkerStatsTarget { worker_name, project_slug };
+    Ok((events, worker_target))
+}
+
 pub(crate) async fn resolve_run_terminal_events(
     connection: &mut database::WriteConnection<'_>,
     jobs: &[(database::types::RunId, TerminalJobLookup)],
@@ -689,6 +732,11 @@ pub fn record_worker_job_stats(target: WorkerStatsTarget<'_>, stats: &WorkerJobS
     let project_slug = (**target.project_slug).to_owned();
 
     if let Some(builds) = stats.nix_builds {
+        assert!(
+            u64::from(builds.built()) + u64::from(builds.cached())
+                <= u64::from(WORKER_NIX_BUILDS_MAX),
+            "validated NixBuildCounts must stay within WORKER_NIX_BUILDS_MAX",
+        );
         for (result, count) in
             [(NixBuildResult::Built, builds.built()), (NixBuildResult::Cached, builds.cached())]
         {
@@ -704,6 +752,14 @@ pub fn record_worker_job_stats(target: WorkerStatsTarget<'_>, stats: &WorkerJobS
     }
 
     if let Some(eval_cache) = stats.eval_cache_status {
+        assert!(
+            u64::from(eval_cache.local())
+                + u64::from(eval_cache.cached())
+                + u64::from(eval_cache.not_built())
+                + u64::from(eval_cache.unknown())
+                <= u64::from(WORKER_EVAL_DERIVATIONS_MAX),
+            "validated EvalCacheStatusCounts must stay within WORKER_EVAL_DERIVATIONS_MAX",
+        );
         for (status, count) in [
             (EvalCacheStatus::Local, eval_cache.local()),
             (EvalCacheStatus::Cached, eval_cache.cached()),
@@ -728,8 +784,13 @@ pub fn record_worker_job_stats(target: WorkerStatsTarget<'_>, stats: &WorkerJobS
         (WorkerPhase::Upload, stats.upload_duration),
     ] {
         if let Some(duration) = duration {
+            assert!(
+                duration.as_duration() <= WORKER_PHASE_DURATION_MAX,
+                "validated PhaseDuration must stay within WORKER_PHASE_DURATION_MAX",
+            );
             let seconds = duration.as_duration().as_secs_f64();
-            assert!(seconds.is_finite() && seconds >= 0.0, "phase duration must be finite >= 0");
+            assert!(seconds.is_finite(), "phase duration must be finite");
+            assert!(seconds >= 0.0, "phase duration must be non-negative");
             let attributes = [
                 opentelemetry::KeyValue::new(ATTR_WORKER_NAME, worker_name.clone()),
                 opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, project_slug.clone()),
@@ -739,14 +800,18 @@ pub fn record_worker_job_stats(target: WorkerStatsTarget<'_>, stats: &WorkerJobS
         }
     }
 
-    if let Some(bytes_lost) = stats.log_bytes_lost
-        && bytes_lost.get() > 0
-    {
-        let attributes = [
-            opentelemetry::KeyValue::new(ATTR_WORKER_NAME, worker_name),
-            opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, project_slug),
-        ];
-        metrics.worker_log_bytes_lost.add(bytes_lost.get(), &attributes);
+    if let Some(bytes_lost) = stats.log_bytes_lost {
+        assert!(
+            bytes_lost.get() <= WORKER_LOG_BYTES_LOST_MAX,
+            "validated LogBytesLost must stay within WORKER_LOG_BYTES_LOST_MAX",
+        );
+        if bytes_lost.get() > 0 {
+            let attributes = [
+                opentelemetry::KeyValue::new(ATTR_WORKER_NAME, worker_name),
+                opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, project_slug),
+            ];
+            metrics.worker_log_bytes_lost.add(bytes_lost.get(), &attributes);
+        }
     }
 }
 
@@ -1025,12 +1090,13 @@ mod tests {
             crate::metrics::PhaseDuration::try_new(crate::metrics::WORKER_PHASE_DURATION_MAX)
                 .is_ok()
         );
-        assert!(
-            crate::metrics::PhaseDuration::try_new(
-                crate::metrics::WORKER_PHASE_DURATION_MAX + std::time::Duration::from_nanos(1),
-            )
-            .is_err()
-        );
+        let overflow_err = crate::metrics::PhaseDuration::try_new(
+            crate::metrics::WORKER_PHASE_DURATION_MAX + std::time::Duration::from_nanos(1),
+        )
+        .unwrap_err();
+        let message = overflow_err.to_string();
+        assert!(message.contains("172800.000000001s"), "{message}");
+        assert!(message.contains("172800s"), "{message}");
 
         assert!(
             crate::metrics::LogBytesLost::try_new(crate::metrics::WORKER_LOG_BYTES_LOST_MAX)

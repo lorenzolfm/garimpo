@@ -57,12 +57,25 @@ impl EvalCacheCounts {
             },
         }
     }
+
+    #[must_use]
+    pub fn total(self) -> u64 {
+        u64::from(self.local)
+            + u64::from(self.cached)
+            + u64::from(self.not_built)
+            + u64::from(self.unknown)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvalOutcome {
+    pub duration: std::time::Duration,
+    pub cache_counts: Option<EvalCacheCounts>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineOutcome {
-    pub eval_duration: Option<std::time::Duration>,
-    pub eval_cache_counts: Option<EvalCacheCounts>,
+    pub eval: Option<EvalOutcome>,
     pub nix_eval_errors: Vec<crate::nix::EvalAttrError>,
     pub nix_builds: Vec<crate::nix::NixBuildOutcome>,
     pub attic_push: crate::nix::AtticPushOutcome,
@@ -99,16 +112,23 @@ impl PipelineOutcome {
                 | crate::nix::NixBuildStatus::TimedOut => {},
             }
         }
+        assert!(
+            u64::from(built) + u64::from(cached)
+                <= u64::try_from(self.nix_builds.len()).unwrap_or(u64::MAX),
+            "succeeded nix build counts cannot exceed total nix_builds",
+        );
         let nix_builds =
             (built > 0 || cached > 0).then_some(crate::proto::NixBuildCounts { built, cached });
-        let eval_cache_status =
-            self.eval_cache_counts.map(|counts| crate::proto::EvalCacheStatusCounts {
+        let eval_cache_status = self.eval.and_then(|eval| eval.cache_counts).map(|counts| {
+            crate::proto::EvalCacheStatusCounts {
                 local: counts.local,
                 cached: counts.cached,
                 not_built: counts.not_built,
                 unknown: counts.unknown,
-            });
-        let build_duration = if self.nix_builds.is_empty() && self.steps.is_empty() {
+            }
+        });
+        let any_step_ran = self.steps.iter().any(|step| !step.status.is_skipped());
+        let build_duration = if self.nix_builds.is_empty() && !any_step_ran {
             None
         } else {
             let mut total = std::time::Duration::ZERO;
@@ -116,7 +136,11 @@ impl PipelineOutcome {
                 total = total.saturating_add(build.duration);
             }
             for step in &self.steps {
-                total = total.saturating_add(step.duration);
+                if step.status.is_skipped() {
+                    assert!(step.duration.is_zero(), "skipped step must have zero duration");
+                } else {
+                    total = total.saturating_add(step.duration);
+                }
             }
             Some(crate::proto_duration(total))
         };
@@ -132,7 +156,7 @@ impl PipelineOutcome {
             nix_builds,
             eval_cache_status,
             checkout_duration: checkout_duration.map(crate::proto_duration),
-            eval_duration: self.eval_duration.map(crate::proto_duration),
+            eval_duration: self.eval.map(|eval| crate::proto_duration(eval.duration)),
             build_duration,
             upload_duration: self.attic_push.duration().map(crate::proto_duration),
             log_bytes_lost: Some(log_bytes_lost),
@@ -208,8 +232,7 @@ pub async fn run_pipeline(
 
     let mut completed_targets: std::collections::BTreeMap<String, TargetState> =
         std::collections::BTreeMap::new();
-    let mut eval_duration = None;
-    let mut eval_cache_counts = None;
+    let mut eval = None;
     let mut nix_eval_errors = Vec::new();
     let mut nix_builds = Vec::new();
     let mut realized_paths = Vec::new();
@@ -231,7 +254,6 @@ pub async fn run_pipeline(
         .await
         .map_err(PipelineError::Nix)?;
 
-        eval_duration = Some(eval_result.duration);
         let mut external_names = std::collections::BTreeSet::new();
         let mut counts = EvalCacheCounts::default();
         for job in &eval_result.discovered {
@@ -240,9 +262,13 @@ pub async fn run_pipeline(
             external_names.insert(job.short_name.clone());
             external_names.insert(job.flake_attr.clone());
         }
-        if !eval_result.discovered.is_empty() {
-            eval_cache_counts = Some(counts);
-        }
+        assert_eq!(
+            counts.total(),
+            u64::try_from(eval_result.discovered.len()).unwrap_or(u64::MAX),
+            "every discovered job must be counted in EvalCacheCounts",
+        );
+        let cache_counts = (!eval_result.discovered.is_empty()).then_some(counts);
+        eval = Some(EvalOutcome { duration: eval_result.duration, cache_counts });
         for eval_error in &eval_result.eval_errors {
             record_eval_error_aliases(
                 &eval_error.flake_attr,
@@ -344,14 +370,7 @@ pub async fn run_pipeline(
         step_outcomes.push(outcome);
     }
 
-    Ok(PipelineOutcome {
-        eval_duration,
-        eval_cache_counts,
-        nix_eval_errors,
-        nix_builds,
-        attic_push,
-        steps: step_outcomes,
-    })
+    Ok(PipelineOutcome { eval, nix_eval_errors, nix_builds, attic_push, steps: step_outcomes })
 }
 
 fn check_dependencies(
@@ -662,5 +681,28 @@ command = "echo ran-after-clippy"
         assert!(stats.build_duration.is_some());
         assert!(stats.upload_duration.is_some());
         assert!(stats.log_bytes_lost.unwrap() > 42);
+    }
+
+    #[test]
+    fn pipeline_execution_stats_omits_build_duration_when_only_skipped_steps_exist() {
+        let outcome = crate::pipeline::PipelineOutcome {
+            eval: None,
+            nix_eval_errors: Vec::new(),
+            nix_builds: Vec::new(),
+            attic_push: crate::nix::AtticPushOutcome::Skipped {
+                reason: crate::nix::AtticSkipReason::NotConfigured,
+            },
+            steps: vec![crate::step::skipped_outcome(
+                "deploy",
+                crate::step::StepSkipReason::ConditionNotMet,
+            )],
+        };
+        let stats = outcome.execution_stats(None, 0);
+        assert_eq!(stats.nix_builds, None);
+        assert_eq!(stats.eval_cache_status, None);
+        assert_eq!(stats.eval_duration, None);
+        assert_eq!(stats.build_duration, None);
+        assert_eq!(stats.upload_duration, None);
+        assert_eq!(stats.log_bytes_lost, Some(0));
     }
 }

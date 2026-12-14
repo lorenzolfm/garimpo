@@ -105,7 +105,7 @@ pub enum End {
 pub struct Uploaded {
     pub end: End,
     pub dropped_bytes: u64,
-    pub duration: std::time::Duration,
+    pub duration: Option<std::time::Duration>,
 }
 
 pub type Receiver = tokio::sync::mpsc::Receiver<(Stream, Vec<u8>)>;
@@ -133,7 +133,7 @@ struct Upload {
     end: End,
     dropped_bytes: u64,
     unreported_drop: u64,
-    duration: std::time::Duration,
+    duration: Option<std::time::Duration>,
 }
 
 impl Upload {
@@ -168,7 +168,9 @@ impl Upload {
         request.set_timeout(UPLOAD_TIMEOUT);
         let started = tokio::time::Instant::now();
         let response = self.client.stream_logs(request).await;
-        self.duration = self.duration.saturating_add(started.elapsed());
+        let elapsed = started.elapsed();
+        self.duration =
+            Some(self.duration.unwrap_or(std::time::Duration::ZERO).saturating_add(elapsed));
         match response {
             Ok(response) => {
                 self.unreported_drop = 0;
@@ -204,7 +206,7 @@ async fn pump(
         end: End::Uploaded,
         dropped_bytes: 0,
         unreported_drop: 0,
-        duration: std::time::Duration::ZERO,
+        duration: None,
     };
     let mut pending = Pending::default();
     let mut tick = tokio::time::interval(FLUSH_EVERY);
