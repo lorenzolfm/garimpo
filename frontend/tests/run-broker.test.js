@@ -113,8 +113,12 @@ function makeChunk(jobId, seq, text = `line-${seq}\n`) {
   };
 }
 
+/**
+ * @typedef {{ jobId: bigint, seq: bigint, stream: number, data: Uint8Array }} MockChunk
+ */
+
 class MockControlClient {
-  /** @param {Map<string, Array<{ jobId: bigint, seq: bigint, stream: number, data: Uint8Array }>>} [historicalChunksByJob] */
+  /** @param {Map<string, MockChunk[]>} [historicalChunksByJob] */
   constructor(historicalChunksByJob = new Map()) {
     /** @type {Array<{ request: any, stream: MockGrpcStream }>} */
     this.watchCalls = [];
@@ -281,7 +285,7 @@ describe("parseLastEventId & serializeCursors", () => {
 });
 
 describe("RunBrokerRegistry multiplexing and permit bounds", () => {
-  it("multiplexes 16 concurrent subscribers on a 64-job active run into <= 65 upstream streams", async () => {
+  it("multiplexes 16 subscribers on a 64-job active run into <= 65 streams", async () => {
     const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
     const client = new MockControlClient();
     const runId = 77n;
@@ -341,7 +345,7 @@ describe("RunBrokerRegistry multiplexing and permit bounds", () => {
     assert.ok(client.logCalls.every((c) => c.stream.cancelled));
   });
 
-  it("drains a finished 64-job run with follow: false (0 watch permits) and closes cleanly", async () => {
+  it("drains a finished 64-job run with follow: false and closes cleanly", async () => {
     const history = new Map();
     const jobs = [];
     for (let i = 0; i < 64; i += 1) {
@@ -381,7 +385,7 @@ describe("RunBrokerRegistry multiplexing and permit bounds", () => {
     assert.equal(registry.brokerCount, 0, "broker evicted once stream ends");
   });
 
-  it("defers QUEUED jobs until active, uses follow: false for terminal jobs, and removes settled handles", async () => {
+  it("defers QUEUED jobs, drains terminal jobs, and removes settled handles", async () => {
     const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
     const client = new MockControlClient();
     const runId = 99n;
@@ -428,7 +432,7 @@ describe("RunBrokerRegistry multiplexing and permit bounds", () => {
 });
 
 describe("Cursor resume via Last-Event-ID", () => {
-  it("resumes after 1,000 chunks without event: reset and replays 0 previously seen chunks (broker evicted)", async () => {
+  it("resumes after 1,000 chunks without reset or replaying seen chunks", async () => {
     const history = new Map();
     const chunks = Array.from({ length: 1_005 }, (_, seq) => makeChunk(501, seq, `chunk-${seq}\n`));
     history.set("501", chunks);
@@ -470,7 +474,7 @@ describe("Cursor resume via Last-Event-ID", () => {
     await collector.close();
   });
 
-  it("serves missed chunks from the broker ring buffer when covered, or runs one-shot catch-up when evicted", async () => {
+  it("serves missed chunks from ring buffer or falls back to one-shot catch-up", async () => {
     const history = new Map();
     const fullHistory = Array.from({ length: 20 }, (_, seq) => makeChunk(601, seq, `c-${seq}\n`));
     history.set("601", fullHistory);
@@ -522,7 +526,8 @@ describe("Cursor resume via Last-Event-ID", () => {
       ["18", "19"],
     );
 
-    // Tab 3 reconnects at seq 10 (evicted from ring buffer [15..19]) -> one-shot follow: false catch-up!
+    // Tab 3 reconnects at seq 10 (evicted from ring buffer [15..19]) ->
+    // one-shot follow: false catch-up.
     const ac3 = new AbortController();
     const res3 = registry.openEventStream(
       runId,
@@ -560,7 +565,7 @@ describe("Cursor resume via Last-Event-ID", () => {
 });
 
 describe("Slow subscriber eviction", () => {
-  it("evicts a subscriber whose pending queue exceeds maxPendingEvents without affecting healthy subscribers", async () => {
+  it("evicts slow subscribers exceeding maxPendingEvents without harming others", async () => {
     const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0, maxPendingEvents: 4 });
     const client = new MockControlClient();
     const runId = 700n;
