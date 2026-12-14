@@ -4,6 +4,7 @@
     AlertBanner,
     Button,
     PageHeader,
+    SectionHeading,
     StatusBadge,
     SurfaceCard,
     TextInput,
@@ -13,6 +14,24 @@
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let pending = $state<string | null>(null);
+  let copiedRepo = $state<string | null>(null);
+  let invisibleDeclared = $derived(
+    data.projects.filter((project) => project.enabled && !project.appVisible),
+  );
+
+  async function copySnippet(repository: string, snippet: string) {
+    try {
+      await navigator.clipboard.writeText(snippet);
+      copiedRepo = repository;
+      setTimeout(() => {
+        if (copiedRepo === repository) {
+          copiedRepo = null;
+        }
+      }, 2000);
+    } catch {
+      copiedRepo = null;
+    }
+  }
 </script>
 
 <div class="space-y-6">
@@ -29,6 +48,27 @@
 
   {#if data.problem}
     <AlertBanner tone="error">Could not list projects: {data.problem}</AlertBanner>
+  {/if}
+
+  {#if invisibleDeclared.length > 0}
+    <AlertBanner
+      tone="error"
+      title={`GitHub App cannot see ${
+        invisibleDeclared.length === 1
+          ? "1 declared repository"
+          : `${invisibleDeclared.length} declared repositories`
+      }`}
+    >
+      <p class="text-xs">
+        Grant the GitHub App access to
+        {#each invisibleDeclared as project, index (project.id)}
+          {#if index > 0},
+          {/if}<code class="font-mono text-fg-primary">{project.repository}</code>
+        {/each}
+        (or fix the repo name in <code class="font-mono text-fg-primary">projects.toml</code>) so
+        garimpo can resolve its repository ID and run builds.
+      </p>
+    </AlertBanner>
   {/if}
 
   {#if form?.action === "run" && form.problem && !form.projectId}
@@ -55,7 +95,27 @@
                   <StatusBadge tone="info" label="managed in git" size="sm" live={false} />
                 {/if}
                 {#if !project.appInstalled}
-                  <StatusBadge tone="warning" label="App not installed" size="sm" live={false} />
+                  <StatusBadge tone="error" label="App not installed" size="sm" live={false} />
+                {/if}
+                {#if project.githubRepoId === null}
+                  <StatusBadge tone="error" label="Repo ID unresolved" size="sm" live={false} />
+                {/if}
+                {#if project.lastRunHasX8664LinuxChecks === true}
+                  <StatusBadge tone="ok" label="checks.x86_64-linux" size="sm" live={false} />
+                {:else if project.lastRunHasX8664LinuxChecks === false}
+                  <StatusBadge
+                    tone="warning"
+                    label="no checks.x86_64-linux"
+                    size="sm"
+                    live={false}
+                  />
+                {:else}
+                  <StatusBadge
+                    tone="neutral"
+                    label="checks.x86_64-linux: not checked"
+                    size="sm"
+                    live={false}
+                  />
                 {/if}
                 {#if !project.enabled}
                   <StatusBadge tone="neutral" label="disabled" size="sm" live={false} />
@@ -79,11 +139,21 @@
                   </span>
                 {/if}
               </div>
-              {#if !project.appInstalled}
-                <p class="text-xs text-status-warning-text">
+              {#if !project.appVisible}
+                <p class="text-xs text-status-error-text" role="alert">
                   Install the GitHub App on
                   <code class="font-mono text-fg-primary">{project.repository}</code>
+                  {#if project.githubRepoId === null}
+                    (repository ID could not be resolved from the App installation)
+                  {/if}
                   to run builds.
+                </p>
+              {/if}
+              {#if project.lastRunHasX8664LinuxChecks === false}
+                <p class="text-[11px] text-status-warning-text">
+                  Last run found no
+                  <code class="font-mono text-fg-primary">checks.x86_64-linux</code>
+                  in the root flake.
                 </p>
               {/if}
               {#if project.managedInGit}
@@ -134,7 +204,7 @@
                 type="submit"
                 variant="primary"
                 size="sm"
-                disabled={pending !== null || !project.enabled || !project.appInstalled}
+                disabled={pending !== null || !project.enabled || !project.appVisible}
               >
                 {pending === project.id ? "Queuing…" : "Run now"}
               </Button>
@@ -144,6 +214,68 @@
       </ul>
     </SurfaceCard>
   {/if}
+
+  <div class="space-y-3">
+    <div>
+      <SectionHeading title="Undeclared repositories" />
+      <p class="mt-1 text-xs text-fg-secondary">
+        Repositories the GitHub App can see that are not yet in
+        <code class="font-mono text-fg-primary">projects.toml</code>. Config stays in git: paste an
+        entry into <code class="font-mono text-fg-primary">lorenzolfm/homelab</code> to onboard it.
+      </p>
+    </div>
+
+    {#if data.undeclaredState.kind === "error"}
+      <AlertBanner tone="warning" role="alert" class="py-2 text-xs">
+        Could not list repositories visible to the GitHub App: {data.undeclaredState.problem}
+      </AlertBanner>
+    {:else if data.undeclaredState.kind === "not_configured"}
+      <p class="text-xs text-fg-muted">
+        GitHub App is not configured; undeclared repository discovery is inactive.
+      </p>
+    {:else if data.undeclaredState.repos.length === 0}
+      <p class="text-xs text-fg-muted">
+        Every repository visible to the GitHub App is already declared.
+      </p>
+    {:else}
+      <SurfaceCard as="section" padding="none" class="overflow-hidden">
+        <ul class="divide-y divide-border-subtle">
+          {#each data.undeclaredState.repos as repo (repo.githubRepoId)}
+            <li class="space-y-2.5 px-6 py-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <a
+                    href={`https://github.com/${repo.repository}`}
+                    class="font-mono text-sm font-medium text-fg-primary transition-colors
+                           hover:text-accent"
+                    rel="noreferrer"
+                    target="_blank">{repo.repository}</a
+                  >
+                  <StatusBadge tone="neutral" label={repo.visibility} size="sm" live={false} />
+                  {#if repo.archived}
+                    <StatusBadge tone="neutral" label="archived" size="sm" live={false} />
+                  {/if}
+                </div>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
+                >
+                  {copiedRepo === repo.repository ? "Copied" : "Copy TOML"}
+                </Button>
+              </div>
+              <pre
+                class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3
+                       py-2 font-mono text-xs text-fg-primary"><code
+                  >{repo.projectsTomlSnippet}</code
+                ></pre>
+            </li>
+          {/each}
+        </ul>
+      </SurfaceCard>
+    {/if}
+  </div>
 
   <SurfaceCard as="section" padding="sm">
     <details>

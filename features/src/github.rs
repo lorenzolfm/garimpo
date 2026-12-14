@@ -214,6 +214,45 @@ pub trait CloneTokenMinter: Send + Sync + 'static {
     >;
 }
 
+pub const ACCESSIBLE_REPOS_MAX: usize = 500;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessibleRepo {
+    pub github_owner: database::types::ci::GithubLogin,
+    pub github_repo: database::types::ci::GithubRepoName,
+    pub github_repo_id: database::types::PositiveBigint,
+    pub installation_id: database::types::PositiveBigint,
+    pub visibility: database::types::ci::ProjectVisibility,
+    pub default_branch: database::types::NonEmptyText,
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessibleReposError(String);
+
+impl AccessibleReposError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl std::fmt::Display for AccessibleReposError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AccessibleReposError {}
+
+pub trait AccessibleRepoLister: Send + Sync + 'static {
+    fn list_accessible_repos<'a>(
+        &'a self,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<Vec<AccessibleRepo>, AccessibleReposError>> + Send + 'a>,
+    >;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckRunStage {
@@ -300,7 +339,7 @@ impl<'de> serde::Deserialize<'de> for ReportCheckRun {
 impl crate::outbox::Message for ReportCheckRun {
     const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("github-check-run");
     const KIND: crate::outbox::Kind = crate::outbox::Kind::Lasting;
-    const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::Serial;
+    const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::concurrent(4);
 }
 
 #[must_use]
@@ -322,6 +361,27 @@ pub(crate) async fn enqueue_check_run_report(
         .unwrap_or_else(|error| unreachable!("ReportCheckRun is a tiny JSON payload: {error}"));
     let message_id = crate::outbox::send(connection, &outgoing).await?;
     tracing::debug!(job_id = *job_id, ?stage, outbox_id = *message_id, "enqueued check run report");
+    Ok(())
+}
+
+pub(crate) async fn enqueue_check_run_reports(
+    connection: &mut database::WriteConnection<'_>,
+    reports: &[(database::types::JobId, CheckRunStage)],
+) -> Result<(), database::Error> {
+    if reports.is_empty() {
+        return Ok(());
+    }
+    let outgoing: Vec<crate::outbox::Outgoing> = reports
+        .iter()
+        .map(|&(job_id, stage)| {
+            let message = ReportCheckRun::new(job_id, stage);
+            crate::outbox::Outgoing::new(&message).unwrap_or_else(|error| {
+                unreachable!("ReportCheckRun is a tiny JSON payload: {error}")
+            })
+        })
+        .collect();
+    let ids = crate::outbox::send_many(connection, &outgoing).await?;
+    tracing::debug!(count = ids.len(), "enqueued check run reports");
     Ok(())
 }
 
