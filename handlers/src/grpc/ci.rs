@@ -1744,7 +1744,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         let is_last = <features::ci_watch::RunWatch as features::watch::Watch>::is_last(&first);
         if is_last {
             drop(watcher);
-            let _ = sender.send(Ok(first_response)).await;
+            drop(sender.send(Ok(first_response)).await);
         } else if sender.send(Ok(first_response)).await.is_ok() {
             tokio::spawn(async move {
                 loop {
@@ -1954,14 +1954,12 @@ async fn drain_log_pages(
 
 #[cfg(test)]
 mod tests {
-    use super::{DrainLogs, drive_job_logs_stream, job_logs_watcher};
-
     struct CheckPermitDrainer {
         hub: features::watch::Hub<features::ci_watch::JobLogsWatch>,
         permit_free_during_drain: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
-    impl DrainLogs for CheckPermitDrainer {
+    impl super::DrainLogs for CheckPermitDrainer {
         fn drain(&mut self) -> impl std::future::Future<Output = bool> + Send {
             self.permit_free_during_drain
                 .store(self.hub.available_permits() == 1, std::sync::atomic::Ordering::SeqCst);
@@ -2002,7 +2000,7 @@ mod tests {
             let opened = hub.open_for_test(&job_id, cursor_for(state));
             assert_eq!(hub.available_permits(), 0, "open holds the single watch permit");
 
-            let watcher = job_logs_watcher(opened).unwrap();
+            let watcher = super::job_logs_watcher(opened).unwrap();
             assert!(watcher.is_none(), "terminal state {state:?} must drop watcher immediately");
             assert_eq!(
                 hub.available_permits(),
@@ -2017,7 +2015,7 @@ mod tests {
                 hub: hub.clone(),
                 permit_free_during_drain: std::sync::Arc::clone(&permit_free_during_drain),
             };
-            drive_job_logs_stream(watcher, job_id, sender, drainer).await;
+            super::drive_job_logs_stream(watcher, job_id, sender, drainer).await;
             assert!(
                 permit_free_during_drain.load(std::sync::atomic::Ordering::SeqCst),
                 "watch permit must already be available while draining terminal state {state:?}"
@@ -2043,7 +2041,7 @@ mod tests {
             let job_id = database::types::JobId::try_from(202).unwrap();
 
             let opened = hub.open_for_test(&job_id, cursor_for(state));
-            let watcher = job_logs_watcher(opened).unwrap();
+            let watcher = super::job_logs_watcher(opened).unwrap();
             assert!(watcher.is_some(), "active state {state:?} must retain watcher");
             assert_eq!(hub.available_permits(), 0, "active state {state:?} must hold permit");
             drop(watcher);
