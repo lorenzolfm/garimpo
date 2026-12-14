@@ -34,7 +34,8 @@
 
   const theadClasses: Record<DataTableDensity, string> = {
     default:
-      "border-b border-zinc-800 bg-zinc-900/80 font-mono text-xs uppercase tracking-wider text-zinc-400",
+      "border-b border-zinc-800 bg-zinc-900/80 " +
+      "font-mono text-xs uppercase tracking-wider text-zinc-400",
     compact: "bg-zinc-900/80 font-mono text-[11px] uppercase tracking-wider text-zinc-500",
   };
 

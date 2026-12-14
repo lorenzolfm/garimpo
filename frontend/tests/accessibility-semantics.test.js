@@ -139,7 +139,7 @@ describe("admin route accessibility", () => {
     },
   };
 
-  it("renders accessible DataTables, non-live cron StatusBadges, and cron-scoped toggle labels", () => {
+  it("renders accessible DataTables, non-live cron badges, and scoped toggle labels", () => {
     const { body } = render(adminPage, {
       props: { data: sampleAdminData, form: null },
     });
@@ -163,7 +163,8 @@ describe("admin route accessibility", () => {
       "Origin / Expiry",
     ]);
 
-    // Cron status badges must not be polite live regions, and their decorative dots must be aria-hidden.
+    // Cron status badges must not be polite live regions, and their decorative dots
+    // must be aria-hidden.
     assert.doesNotMatch(cronsTable, /role="status"/);
     const hiddenDots = [...cronsTable.matchAll(/<span[^>]*aria-hidden="true"[^>]*><\/span>/g)];
     assert.equal(hiddenDots.length, 2, "expected aria-hidden decorative dot on each cron badge");
@@ -201,6 +202,21 @@ describe("admin passkeys route accessibility", () => {
     },
   };
 
+  /**
+   * Build a regex matching a passkey removal disclosure toggle button.
+   * @param {"true" | "false"} expanded
+   * @param {string} credentialId
+   * @param {string} label
+   * @param {string} text
+   */
+  function passkeyButtonPattern(expanded, credentialId, label, text) {
+    return new RegExp(
+      `<button[^>]*aria-expanded="${expanded}"` +
+        `[^>]*aria-controls="rm-form-${credentialId}"` +
+        `[^>]*aria-label="${label}"[^>]*>[\\s\\S]*${text}`,
+    );
+  }
+
   it("exposes collapsed disclosure attributes and passkey-scoped labels by default", () => {
     const { body } = render(passkeysPage, {
       props: { data: samplePasskeysData, form: null },
@@ -208,11 +224,11 @@ describe("admin passkeys route accessibility", () => {
 
     assert.match(
       body,
-      /<button[^>]*aria-expanded="false"[^>]*aria-controls="rm-form-cred-alpha-1234"[^>]*aria-label="Remove passkey YubiKey 5C"[^>]*>[\s\S]*Remove/,
+      passkeyButtonPattern("false", "cred-alpha-1234", "Remove passkey YubiKey 5C", "Remove"),
     );
     assert.match(
       body,
-      /<button[^>]*aria-expanded="false"[^>]*aria-controls="rm-form-cred-beta-5678"[^>]*aria-label="Remove passkey Work Laptop"[^>]*>[\s\S]*Remove/,
+      passkeyButtonPattern("false", "cred-beta-5678", "Remove passkey Work Laptop", "Remove"),
     );
     assert.doesNotMatch(body, /id="rm-form-cred-alpha-1234"/);
   });
@@ -230,12 +246,17 @@ describe("admin passkeys route accessibility", () => {
 
     assert.match(
       body,
-      /<button[^>]*aria-expanded="true"[^>]*aria-controls="rm-form-cred-alpha-1234"[^>]*aria-label="Cancel removing passkey YubiKey 5C"[^>]*>[\s\S]*Cancel/,
+      passkeyButtonPattern(
+        "true",
+        "cred-alpha-1234",
+        "Cancel removing passkey YubiKey 5C",
+        "Cancel",
+      ),
     );
     assert.match(body, /<form[^>]*id="rm-form-cred-alpha-1234"[^>]*>/);
     assert.match(
       body,
-      /<button[^>]*aria-expanded="false"[^>]*aria-controls="rm-form-cred-beta-5678"[^>]*aria-label="Remove passkey Work Laptop"[^>]*>[\s\S]*Remove/,
+      passkeyButtonPattern("false", "cred-beta-5678", "Remove passkey Work Laptop", "Remove"),
     );
   });
 });
@@ -327,7 +348,20 @@ describe("runs route accessibility", () => {
 });
 
 describe("projects route accessibility", () => {
-  it("wraps each project run form in a fieldset with sr-only legend and scoped submit label", () => {
+  /**
+   * Build a regex matching a project run fieldset with sr-only legend and scoped submit button.
+   * @param {string} slug
+   */
+  function projectFieldsetPattern(slug) {
+    return new RegExp(
+      `<fieldset\\b[^>]*>[\\s\\S]*?` +
+        `<legend[^>]*class="[^"]*\\bsr-only\\b[^"]*"[^>]*>Run ${slug}</legend>[\\s\\S]*?` +
+        `<button[^>]*aria-label="Run ${slug} now"[^>]*>[\\s\\S]*?Run now[\\s\\S]*?</button>` +
+        `[\\s\\S]*?</fieldset>`,
+    );
+  }
+
+  it("wraps project run forms in fieldsets with sr-only legends and scoped submit labels", () => {
     const { body } = render(projectsPage, {
       props: {
         data: {
@@ -366,13 +400,7 @@ describe("projects route accessibility", () => {
       },
     });
 
-    assert.match(
-      body,
-      /<fieldset\b[^>]*>[\s\S]*?<legend[^>]*class="[^"]*\bsr-only\b[^"]*"[^>]*>Run ci<\/legend>[\s\S]*?<button[^>]*aria-label="Run ci now"[^>]*>[\s\S]*?Run now[\s\S]*?<\/button>[\s\S]*?<\/fieldset>/,
-    );
-    assert.match(
-      body,
-      /<fieldset\b[^>]*>[\s\S]*?<legend[^>]*class="[^"]*\bsr-only\b[^"]*"[^>]*>Run garimpo<\/legend>[\s\S]*?<button[^>]*aria-label="Run garimpo now"[^>]*>[\s\S]*?Run now[\s\S]*?<\/button>[\s\S]*?<\/fieldset>/,
-    );
+    assert.match(body, projectFieldsetPattern("ci"));
+    assert.match(body, projectFieldsetPattern("garimpo"));
   });
 });
