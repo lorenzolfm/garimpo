@@ -42,9 +42,52 @@ export type RunSnapshot = {
 };
 
 const TERMINAL_RUN_STATES = new Set(["succeeded", "failed", "cancelled"]);
+const RERUNNABLE_JOB_STATES = new Set(["failed", "cancelled", "timed_out", "worker_lost"]);
+
+export const RUN_STATES = ["pending", "running", "succeeded", "failed", "cancelled"] as const;
+export type RunStateFilter = (typeof RUN_STATES)[number];
+
+export const RUN_LIMIT_OPTIONS = [50, 100, 250] as const;
+export type RunLimitOption = (typeof RUN_LIMIT_OPTIONS)[number];
+export const RUN_LIMIT_DEFAULT: RunLimitOption = 50;
+export const RUN_LIMIT_MAX: RunLimitOption = 250;
+
+const RUN_STATE_SET = new Set<string>(RUN_STATES);
+const RUN_LIMIT_SET = new Set<number>(RUN_LIMIT_OPTIONS);
 
 export function isTerminalRun(state: string): boolean {
   return TERMINAL_RUN_STATES.has(state);
+}
+
+export function isRerunnableJob(state: string): boolean {
+  return RERUNNABLE_JOB_STATES.has(state);
+}
+
+export function parseRunsLimit(raw: string | null | undefined): RunLimitOption {
+  if (raw === null || raw === undefined || !/^\d+$/.test(raw.trim())) {
+    return RUN_LIMIT_DEFAULT;
+  }
+  const parsed = Number.parseInt(raw.trim(), 10);
+  return RUN_LIMIT_SET.has(parsed) ? (parsed as RunLimitOption) : RUN_LIMIT_DEFAULT;
+}
+
+export function parseRunStateFilter(raw: string | null | undefined): RunStateFilter | "" {
+  if (raw === null || raw === undefined) {
+    return "";
+  }
+  const normalized = raw.trim().toLowerCase();
+  return RUN_STATE_SET.has(normalized) ? (normalized as RunStateFilter) : "";
+}
+
+export function formatWorkerLabel(
+  workerId: string | null,
+  workerNames: Record<string, string>,
+): string | null {
+  if (workerId === null) {
+    return null;
+  }
+  const name = workerNames[workerId];
+  return name !== undefined && name.length > 0 ? name : `worker #${workerId}`;
 }
 
 export function stateTone(state: string): string {

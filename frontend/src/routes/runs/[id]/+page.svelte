@@ -1,8 +1,13 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import JobLogViewer from "$lib/components/JobLogViewer.svelte";
+  import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
+  import type { LogSegment } from "$lib/log-search";
   import {
     formatDuration,
     formatTime,
+    formatWorkerLabel,
+    isRerunnableJob,
     isTerminalRun,
     shortSha,
     stateTone,
@@ -14,18 +19,9 @@
   } from "$lib/runs";
   import type { ActionData, PageData } from "./$types";
 
-  type Segment = { stream: LogStreamName; text: string };
-  type JobLog = { segments: Segment[]; bytes: number };
+  type JobLog = { segments: LogSegment[]; bytes: number };
 
   const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
-  const SCROLL_SLACK_PX = 48;
-  const LOG_CLASS =
-    "max-h-[65vh] overflow-auto bg-zinc-950 px-4 py-3 font-mono text-xs leading-relaxed " +
-    "whitespace-pre-wrap break-all";
-
-  function placeholder(state: string): string {
-    return state === "queued" ? "Waiting for a worker…" : "No output yet.";
-  }
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
@@ -37,8 +33,9 @@
   let problems = $state<string[]>([]);
   let now = $state(new Date());
   let appended = $state(0);
-  let panes = $state<Record<string, HTMLElement | undefined>>({});
   let unfollowed = $state<Record<string, boolean>>({});
+  let streamGeneration = $state(0);
+  let rerunningJobId = $state<string | null>(null);
 
   const decoders = new Map<string, TextDecoder>();
 
@@ -70,8 +67,16 @@
     appended += 1;
   }
 
+  function reconnectStream() {
+    connection = "connecting";
+    streamGeneration += 1;
+  }
+
   $effect(() => {
-    const source = new EventSource(`/runs/${data.run.id}/events`);
+    const runId = data.run.id;
+    void streamGeneration;
+    connection = "connecting";
+    const source = new EventSource(`/runs/${runId}/events`);
     source.addEventListener("open", () => {
       connection = "live";
     });
@@ -108,30 +113,6 @@
       clearInterval(timer);
     };
   });
-
-  $effect(() => {
-    void appended;
-    for (const [jobId, pane] of Object.entries(panes)) {
-      if (pane !== undefined && unfollowed[jobId] !== true) {
-        pane.scrollTop = pane.scrollHeight;
-      }
-    }
-  });
-
-  function onScroll(jobId: string, pane: HTMLElement) {
-    unfollowed[jobId] = pane.scrollHeight - pane.scrollTop - pane.clientHeight >= SCROLL_SLACK_PX;
-  }
-
-  function streamClass(stream: LogStreamName): string {
-    switch (stream) {
-      case "stderr":
-        return "text-zinc-300";
-      case "system":
-        return "text-amber-300/80";
-      default:
-        return "text-zinc-100";
-    }
-  }
 </script>
 
 <section class="space-y-6">
@@ -196,21 +177,29 @@
   </div>
 
   {#if form?.problem}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
+    <p
+      role="alert"
+      class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300"
+    >
       {form.problem}
     </p>
   {/if}
   {#each problems as message, index (index)}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
+    <p
+      role="alert"
+      class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300"
+    >
       {message}
     </p>
   {/each}
 
   {#each jobs as job (job.id)}
     {@const log = logs[job.id]}
+    {@const workerLabel = formatWorkerLabel(job.workerId, data.workerNames)}
     <article class="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900/40">
       <header
-        class="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 px-4 py-3"
+        class="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800
+               bg-zinc-900/60 px-4 py-3"
       >
         <div class="flex items-center gap-3">
           <span class="font-mono text-sm font-semibold">{job.name}</span>
@@ -221,23 +210,71 @@
             <span class="font-mono text-xs text-zinc-400">exit {job.exitCode}</span>
           {/if}
         </div>
-        <div class="font-mono text-xs text-zinc-500">
-          attempt {job.attempt}/{job.maxAttempts}
-          {#if job.workerId}· worker {job.workerId}{/if}
-          · {formatDuration(job.startedAt, job.finishedAt, now)}
-          {#if log}· {(log.bytes / 1024).toFixed(1)} KiB{/if}
+        <div class="flex flex-wrap items-center gap-3">
+          <div class="font-mono text-xs text-zinc-400">
+            attempt {job.attempt}/{job.maxAttempts}
+            {#if workerLabel !== null}· {workerLabel}{/if}
+            · {formatDuration(job.startedAt, job.finishedAt, now)}
+            {#if log}· {(log.bytes / 1024).toFixed(1)} KiB{/if}
+          </div>
+          {#if isRerunnableJob(job.state)}
+            <form
+              method="POST"
+              action="?/rerun"
+              use:enhance={() => {
+                rerunningJobId = job.id;
+                return async ({ result, update }) => {
+                  rerunningJobId = null;
+                  if (result.type === "success") {
+                    const payload = result.data as
+                      { run?: RunView | null; job?: JobView | null } | undefined;
+                    if (payload?.run && payload?.job) {
+                      const updatedJob = payload.job;
+                      live = {
+                        run: payload.run,
+                        jobs: jobs.map((candidate) =>
+                          candidate.id === updatedJob.id ? updatedJob : candidate,
+                        ),
+                      };
+                    }
+                    unfollowed[job.id] = false;
+                    await update({ reset: false });
+                    reconnectStream();
+                  } else {
+                    await update({ reset: false });
+                  }
+                };
+              }}
+            >
+              <input type="hidden" name="jobId" value={job.id} />
+              <button
+                type="submit"
+                disabled={rerunningJobId === job.id}
+                class="rounded-md border border-amber-400/50 bg-amber-400/5 px-3 py-1 text-xs
+                       font-medium text-amber-300 transition-colors hover:border-amber-400
+                       hover:bg-amber-400/15 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {rerunningJobId === job.id ? "Rerunning…" : "Rerun job"}
+              </button>
+            </form>
+          {/if}
         </div>
       </header>
       {#if job.summary}
-        <p class="border-b border-zinc-800 px-4 py-2 text-xs text-zinc-300">{job.summary}</p>
+        <MarkdownSummary content={job.summary} />
       {/if}
-      <pre
-        bind:this={panes[job.id]}
-        onscroll={(event) => onScroll(job.id, event.currentTarget)}
-        class={LOG_CLASS}
-        aria-label={`log of ${job.name}`}>{#if log}{#each log.segments as part, i (i)}<span
-              class={streamClass(part.stream)}>{part.text}</span
-            >{/each}{:else}<span class="text-zinc-600">{placeholder(job.state)}</span>{/if}</pre>
+      <JobLogViewer
+        runId={run.id}
+        jobId={job.id}
+        jobName={job.name}
+        jobState={job.state}
+        segments={log?.segments ?? []}
+        {appended}
+        unfollowed={unfollowed[job.id] === true}
+        onUnfollowedChange={(value) => {
+          unfollowed[job.id] = value;
+        }}
+      />
     </article>
   {/each}
 </section>
