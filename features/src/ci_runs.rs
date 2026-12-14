@@ -59,20 +59,18 @@ pub async fn cancel_run(
                 } => {
                     let github_triggered =
                         crate::github::is_github_triggered(run.run.trigger.event());
-                    for job in &run.jobs {
-                        if matches!(
-                            job.lifecycle,
-                            database::queries::ci_runs::JobLifecycle::Cancelled { .. }
-                        ) && (github_triggered || job.github_check_run_id.is_some())
-                        {
-                            crate::github::enqueue_check_run_report(
-                                connection,
-                                job.id,
-                                crate::github::CheckRunStage::Completed,
-                            )
-                            .await?;
-                        }
-                    }
+                    let reports: Vec<(database::types::JobId, crate::github::CheckRunStage)> = run
+                        .jobs
+                        .iter()
+                        .filter(|job| {
+                            matches!(
+                                job.lifecycle,
+                                database::queries::ci_runs::JobLifecycle::Cancelled { .. }
+                            ) && (github_triggered || job.github_check_run_id.is_some())
+                        })
+                        .map(|job| (job.id, crate::github::CheckRunStage::Completed))
+                        .collect();
+                    crate::github::enqueue_check_run_reports(connection, &reports).await?;
                     let lookups: Vec<crate::metrics::TerminalJobLookup> = newly_cancelled
                         .iter()
                         .map(|job| {
@@ -151,15 +149,6 @@ pub async fn lease_job(
     worker_id: database::types::WorkerId,
     lease_ttl: database::queries::ci_runs::LeaseTtl,
 ) -> Result<LeaseAssignmentOutcome, crate::ci_projects::SecretError> {
-    let reaped = reap_stale(pool).await?;
-    if reaped.offline_workers > 0 || reaped.expired_leases > 0 {
-        tracing::debug!(
-            offline_workers = reaped.offline_workers,
-            expired_leases = reaped.expired_leases,
-            "reaped stale workers and leases"
-        );
-    }
-
     let secret_limit = std::num::NonZeroU16::new(crate::ci_projects::SECRETS_PER_PROJECT_MAX)
         .unwrap_or_else(|| unreachable!());
     let open_error: std::sync::Arc<std::sync::Mutex<Option<seal::OpenError>>> =
@@ -266,18 +255,16 @@ pub async fn reap_stale(pool: &database::Pool) -> Result<Reaped, database::Error
             let expired =
                 database::queries::ci_runs::expire_stale_leases_detailed(connection, REAP_BATCH)
                     .await?;
-            for terminated in &expired.terminated {
-                if crate::github::is_github_triggered(terminated.trigger_event)
-                    || terminated.github_check_run_id.is_some()
-                {
-                    crate::github::enqueue_check_run_report(
-                        connection,
-                        terminated.job_id,
-                        crate::github::CheckRunStage::Completed,
-                    )
-                    .await?;
-                }
-            }
+            let reports: Vec<(database::types::JobId, crate::github::CheckRunStage)> = expired
+                .terminated
+                .iter()
+                .filter(|terminated| {
+                    crate::github::is_github_triggered(terminated.trigger_event)
+                        || terminated.github_check_run_id.is_some()
+                })
+                .map(|terminated| (terminated.job_id, crate::github::CheckRunStage::Completed))
+                .collect();
+            crate::github::enqueue_check_run_reports(connection, &reports).await?;
             let events =
                 crate::metrics::resolve_terminated_events(connection, &expired.terminated).await?;
             Ok((Reaped { offline_workers, expired_leases: expired.total }, events))
@@ -373,24 +360,16 @@ pub async fn complete_job(
             } = outcome
             {
                 let github_triggered = crate::github::is_github_triggered(run.trigger.event());
+                let mut reports = Vec::with_capacity(1 + cascaded.len());
                 if github_triggered || job.github_check_run_id.is_some() {
-                    crate::github::enqueue_check_run_report(
-                        connection,
-                        job.id,
-                        crate::github::CheckRunStage::Completed,
-                    )
-                    .await?;
+                    reports.push((job.id, crate::github::CheckRunStage::Completed));
                 }
                 for cancelled in cascaded {
                     if github_triggered || cancelled.github_check_run_id.is_some() {
-                        crate::github::enqueue_check_run_report(
-                            connection,
-                            cancelled.job_id,
-                            crate::github::CheckRunStage::Completed,
-                        )
-                        .await?;
+                        reports.push((cancelled.job_id, crate::github::CheckRunStage::Completed));
                     }
                 }
+                crate::github::enqueue_check_run_reports(connection, &reports).await?;
                 let (state, worker, finished_at) = match job.lifecycle {
                     database::queries::ci_runs::JobLifecycle::Succeeded {
                         worker_id,
@@ -561,18 +540,16 @@ pub async fn release_unstarted_lease(
                     ref terminated,
                 } = outcome
                 {
-                    for job in terminated {
-                        if crate::github::is_github_triggered(job.trigger_event)
-                            || job.github_check_run_id.is_some()
-                        {
-                            crate::github::enqueue_check_run_report(
-                                connection,
-                                job.job_id,
-                                crate::github::CheckRunStage::Completed,
-                            )
-                            .await?;
-                        }
-                    }
+                    let reports: Vec<(database::types::JobId, crate::github::CheckRunStage)> =
+                        terminated
+                            .iter()
+                            .filter(|job| {
+                                crate::github::is_github_triggered(job.trigger_event)
+                                    || job.github_check_run_id.is_some()
+                            })
+                            .map(|job| (job.job_id, crate::github::CheckRunStage::Completed))
+                            .collect();
+                    crate::github::enqueue_check_run_reports(connection, &reports).await?;
                     crate::metrics::resolve_terminated_events(connection, terminated).await?
                 } else {
                     Vec::new()
@@ -584,18 +561,17 @@ pub async fn release_unstarted_lease(
     Ok(outcome)
 }
 
-pub async fn append_log_chunk(
+pub async fn append_log_chunks(
     pool: &database::Pool,
     worker_id: database::types::WorkerId,
     job_id: database::types::JobId,
     lease_id: database::types::LeaseId,
-    stream: database::types::JobLogStream,
-    data: &database::types::ci::JobLogChunkData,
-) -> Result<database::queries::ci_runs::AppendLogChunkOutcome, database::Error> {
-    let data = data.clone();
+    chunks: &[database::queries::ci_runs::LogChunkInput],
+) -> Result<database::queries::ci_runs::AppendLogChunksOutcome, database::Error> {
+    let chunks = chunks.to_vec();
     pool.write(async move |connection| {
-        database::queries::ci_runs::append_log_chunk(
-            connection, worker_id, job_id, lease_id, stream, &data,
+        database::queries::ci_runs::append_log_chunks(
+            connection, worker_id, job_id, lease_id, &chunks,
         )
         .await
     })

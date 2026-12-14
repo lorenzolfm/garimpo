@@ -242,18 +242,16 @@ async fn finish_revoke(
             worker,
             terminated_jobs,
         } => {
-            for job in &terminated_jobs {
-                if crate::github::is_github_triggered(job.trigger_event)
-                    || job.github_check_run_id.is_some()
-                {
-                    crate::github::enqueue_check_run_report(
-                        connection,
-                        job.job_id,
-                        crate::github::CheckRunStage::Completed,
-                    )
-                    .await?;
-                }
-            }
+            let reports: Vec<(database::types::JobId, crate::github::CheckRunStage)> =
+                terminated_jobs
+                    .iter()
+                    .filter(|job| {
+                        crate::github::is_github_triggered(job.trigger_event)
+                            || job.github_check_run_id.is_some()
+                    })
+                    .map(|job| (job.job_id, crate::github::CheckRunStage::Completed))
+                    .collect();
+            crate::github::enqueue_check_run_reports(connection, &reports).await?;
             let events =
                 crate::metrics::resolve_terminated_events(connection, &terminated_jobs).await?;
             Ok((database::queries::ci_workers::RevokeWorkerOutcome::Revoked(worker), events))

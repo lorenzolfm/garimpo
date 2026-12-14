@@ -39,6 +39,8 @@ pub const RELEASED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unw
 
 pub const CLAIMED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unwrap();
 
+pub const SEND_BATCH_MAX: u16 = 512;
+
 pub const EXPIRED_KEPT_FOR: std::time::Duration = std::time::Duration::from_hours(24 * 7);
 
 pub const PURGED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(128).unwrap();
@@ -744,6 +746,72 @@ pub async fn send(
     let id: MessageId = insert.returning(crate::schema::outbox::id).get_one(connection).await?;
     crate::listen::notify(connection, crate::listen::Channel::Outbox, "").await?;
     Ok(id)
+}
+
+pub async fn send_many(
+    connection: &mut crate::WriteConnection<'_>,
+    address: Address,
+    payloads: &[Payload],
+    kind: Kind,
+    policy: Policy,
+    concurrency: Concurrency,
+) -> Result<Vec<MessageId>, crate::Error> {
+    if payloads.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(
+        payloads.len() <= usize::from(SEND_BATCH_MAX),
+        "send_many exceeded SEND_BATCH_MAX: {}",
+        payloads.len()
+    );
+    let now = connection.now();
+    let none_yet =
+        crate::types::NonNegativeSmallint::try_from(0).unwrap_or_else(|_| unreachable!());
+    let never_revived =
+        crate::types::NonNegativeInteger::try_from(0).unwrap_or_else(|_| unreachable!());
+    let expires_at = match kind {
+        Kind::Expiring(time_to_live) => {
+            let at = now.get() + time_to_live.get();
+            assert!(at >= now.get() + TIME_TO_LIVE_MIN, "expires at {at}, sent at {}", now.get());
+            assert!(at <= now.get() + TIME_TO_LIVE_MAX, "expires at {at}, sent at {}", now.get());
+            Some(at)
+        },
+        Kind::Lasting => None,
+    };
+    let (tries_max, pause_first, pause_max) = policy.columns();
+    let stored_kind = kind.stored();
+    let rows: Vec<_> = payloads
+        .iter()
+        .map(|payload| {
+            (
+                crate::schema::outbox::address.eq(address),
+                crate::schema::outbox::payload.eq(payload),
+                crate::schema::outbox::created_at.eq(now),
+                crate::schema::outbox::attempts.eq(none_yet),
+                crate::schema::outbox::available_at.eq(now),
+                crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
+                crate::schema::outbox::last_error.eq(None::<OutboxError>),
+                crate::schema::outbox::dead_at.eq(None::<crate::TransactionAt>),
+                crate::schema::outbox::expires_at.eq(expires_at),
+                crate::schema::outbox::expired_at.eq(None::<crate::TransactionAt>),
+                crate::schema::outbox::tries_max.eq(tries_max),
+                crate::schema::outbox::pause_first_ms.eq(pause_first),
+                crate::schema::outbox::pause_max_ms.eq(pause_max),
+                crate::schema::outbox::revivals.eq(never_revived),
+                crate::schema::outbox::kind.eq(stored_kind),
+                crate::schema::outbox::concurrency.eq(concurrency),
+            )
+        })
+        .collect();
+    let count =
+        u16::try_from(rows.len()).unwrap_or_else(|_| unreachable!("checked <= SEND_BATCH_MAX"));
+    let ids: Vec<MessageId> = diesel::insert_into(crate::schema::outbox::table)
+        .values(rows)
+        .returning(crate::schema::outbox::id)
+        .get_exact(connection, count)
+        .await?;
+    crate::listen::notify(connection, crate::listen::Channel::Outbox, "").await?;
+    Ok(ids)
 }
 
 #[derive(Debug, Clone, PartialEq)]

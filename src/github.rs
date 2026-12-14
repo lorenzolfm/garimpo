@@ -89,61 +89,69 @@ impl crate::outbox::Outside for features::github::ReportCheckRun {
             );
             return Ok(());
         };
-        let pool = context.database.pool();
-        let need_logs = stage == features::github::CheckRunStage::Completed;
-        let loaded = match pool
-            .read(async move |connection| {
-                let Some(check_context) =
-                    database::queries::ci_runs::get_job_check_context(connection, job_id).await?
-                else {
-                    return Ok(None);
-                };
-                let log_tail = if need_logs {
-                    Some(
-                        database::queries::ci_runs::read_log_tail(
-                            connection,
-                            job_id,
-                            features::github::CHECK_RUN_LOG_TAIL_READ_BYTES,
-                        )
-                        .await?,
-                    )
-                } else {
-                    None
-                };
-                Ok(Some((check_context, log_tail)))
-            })
-            .await
-        {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                features::metrics::record_check_run_failure(None, stage);
-                return Err(error.into());
-            },
-        };
-        let Some((check_context, log_tail)) = loaded else {
-            tracing::warn!(
-                outbox_id = *id,
-                job_id = *job_id,
-                "job vanished before check run report"
-            );
-            return Ok(());
-        };
-
-        let reported =
-            report_check_run_inner(&pool, &github, id, job_id, stage, &check_context, log_tail)
-                .await;
-        if let Err(error) = reported {
-            features::metrics::record_check_run_failure(
-                Some(features::metrics::CheckRunTarget {
-                    project_slug: &check_context.project.slug,
-                    check_name: &check_context.job.name,
-                }),
-                stage,
-            );
-            return Err(error);
-        }
-        Ok(())
+        let job_guard = github.lock_job(job_id).await;
+        let result =
+            handle_check_run_locked(context.database.pool(), &github, id, job_id, stage).await;
+        drop(job_guard);
+        result
     }
+}
+
+async fn handle_check_run_locked(
+    pool: database::Pool,
+    github: &crate::github::Client,
+    id: database::queries::outbox::MessageId,
+    job_id: database::types::JobId,
+    stage: features::github::CheckRunStage,
+) -> Result<(), crate::outbox::Error> {
+    let need_logs = stage == features::github::CheckRunStage::Completed;
+    let loaded = match pool
+        .read(async move |connection| {
+            let Some(check_context) =
+                database::queries::ci_runs::get_job_check_context(connection, job_id).await?
+            else {
+                return Ok(None);
+            };
+            let log_tail = if need_logs {
+                Some(
+                    database::queries::ci_runs::read_log_tail(
+                        connection,
+                        job_id,
+                        features::github::CHECK_RUN_LOG_TAIL_READ_BYTES,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            Ok(Some((check_context, log_tail)))
+        })
+        .await
+    {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            features::metrics::record_check_run_failure(None, stage);
+            return Err(error.into());
+        },
+    };
+    let Some((check_context, log_tail)) = loaded else {
+        tracing::warn!(outbox_id = *id, job_id = *job_id, "job vanished before check run report");
+        return Ok(());
+    };
+
+    let reported =
+        report_check_run_inner(&pool, github, id, job_id, stage, &check_context, log_tail).await;
+    if let Err(error) = reported {
+        features::metrics::record_check_run_failure(
+            Some(features::metrics::CheckRunTarget {
+                project_slug: &check_context.project.slug,
+                check_name: &check_context.job.name,
+            }),
+            stage,
+        );
+        return Err(error);
+    }
+    Ok(())
 }
 
 async fn report_check_run_inner(

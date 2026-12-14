@@ -146,9 +146,11 @@ pub async fn trigger_run(
             actor: request.actor.clone(),
         };
         let run = database::queries::runs::insert_run(connection, &new_run).await?;
-        let mut jobs = Vec::with_capacity(request.jobs.len());
-        for (job, target_id) in request.jobs.iter().zip(resolved_targets.iter().copied()) {
-            let new_job = database::queries::runs::NewJob {
+        let new_jobs: Vec<database::queries::runs::NewJob> = request
+            .jobs
+            .iter()
+            .zip(resolved_targets.iter().copied())
+            .map(|(job, target_id)| database::queries::runs::NewJob {
                 run_id: run.id,
                 target_id,
                 name: job.name.clone(),
@@ -158,9 +160,9 @@ pub async fn trigger_run(
                 required_labels: job.required_labels.clone(),
                 spec_json: job.spec_json.clone(),
                 max_attempts: job.max_attempts,
-            };
-            jobs.push(database::queries::runs::insert_job(connection, &new_job).await?);
-        }
+            })
+            .collect();
+        let jobs = database::queries::runs::insert_jobs(connection, &new_jobs).await?;
         Ok(TriggerRunOutcome::Created {
             project_public_id: project.public_id,
             run: Box::new(run),
