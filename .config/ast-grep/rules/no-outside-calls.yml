@@ -37,11 +37,11 @@ utils:
       - regex: ^(alloc|core|std)$
       - regex: ^(bool|char|f32|f64|i8|i16|i32|i64|i128|isize|str|u8|u16|u32|u64|u128|usize)$
       - regex: ^(clippy|rustfmt)$
-      - regex: ^(aes_gcm|argon2|artifacts|axum|base64|blind_index|ctutils|database|ed25519_dalek)$
-      - regex: ^(features|getrandom|hmac|indexmap|keytext|opentelemetry|p256|password)$
-      - regex: ^(project_config|prost|prost_types|scheduler|seal|sentinel|serde|serde_json)$
-      - regex: ^(sha1|sha2|stop|telemetry|time|tokio|tokio_util|toml|tonic|tonic_prost|totp)$
-      - regex: ^(tower|tracing|uuid|webauthn|zeroize)$
+      - regex: ^(aes_gcm|argon2|artifacts|axum|base64|blind_index|ctutils|database|doctest_macros)$
+      - regex: ^(ed25519_dalek|features|getrandom|hmac|indexmap|keytext|opentelemetry|p256)$
+      - regex: ^(password|project_config|prost|prost_types|scheduler|seal|sentinel|serde)$
+      - regex: ^(serde_json|sha1|sha2|stop|telemetry|time|tokio|tokio_util|toml|tonic|tonic_prost)$
+      - regex: ^(totp|tower|tracing|uuid|webauthn|zeroize)$
   std-forbidden-module:
     regex: ^(env|fs|os|path|process)$
   std-io-forbidden:
