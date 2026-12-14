@@ -482,6 +482,49 @@ in
       return 1
     }
 
+    migrations_only_grow() {
+      export LC_ALL=C
+      local changed newest file rest added status=0
+      local added_files=()
+      local -A checked=()
+      changed="$(
+        git diff --no-renames --name-only --diff-filter=a "$against" -- \
+          migrations/ ':(exclude)migrations/.gitkeep'
+      )"
+      if [ -n "$changed" ]; then
+        printf '%s\n' "$changed" >&2
+        echo "a database that ran these never sees the change: add a new migration" >&2
+        status=1
+      fi
+      newest="$(git ls-tree -d --name-only "$against" -- migrations/ | sort | tail -n 1)"
+      if [ -z "$newest" ]; then
+        return "$status"
+      fi
+      mapfile -d "" added_files < <(
+        git diff --no-renames --name-only -z --diff-filter=A "$against" -- \
+          migrations/ ':(exclude)migrations/.gitkeep'
+        git ls-files -z --others --exclude-standard -- \
+          migrations/ ':(exclude)migrations/.gitkeep'
+      )
+      wait "$!"
+      for file in "''${added_files[@]}"; do
+        if [ -z "$file" ]; then
+          continue
+        fi
+        rest="''${file#migrations/}"
+        added="migrations/''${rest%%/*}"
+        if [ -n "''${checked["$added"]:-}" ]; then
+          continue
+        fi
+        checked["$added"]=1
+        if [[ ! "$added" > "$newest" ]]; then
+          echo "$added has to sort after $newest, which $against holds: rename it" >&2
+          status=1
+        fi
+      done
+      return "$status"
+    }
+
     rule nix nix_files
     rule proto proto
     rule breaking breaking
@@ -493,6 +536,7 @@ in
     rule doctests doctests
     rule migrations migrations
     rule one-migration one_migration
+    rule migrations-only-grow migrations_only_grow
 
     if [ "''${#failed[@]}" -ne 0 ]; then
       echo "dev lint: these rules failed: ''${failed[*]}" >&2
