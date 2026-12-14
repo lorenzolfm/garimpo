@@ -1,7 +1,7 @@
 import { grpcCode, grpcProblem, jobView, listProjects, parseId, runView } from "$lib/server/ci";
 import { control, unary } from "$lib/server/grpc";
 import { status as GrpcStatus } from "@grpc/grpc-js";
-import { error, fail, isHttpError } from "@sveltejs/kit";
+import { error, fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
 export const load: PageServerLoad = async ({ params }) => {
@@ -34,11 +34,11 @@ export const load: PageServerLoad = async ({ params }) => {
           : { slug: project.slug, repository: `${project.githubOwner}/${project.githubRepo}` },
     };
   } catch (caught) {
-    if (isHttpError(caught)) {
-      throw caught;
-    }
     if (grpcCode(caught) === GrpcStatus.NOT_FOUND) {
       error(404, "No such run.");
+    }
+    if (grpcCode(caught) === null) {
+      throw caught;
     }
     console.error("GetRun failed:", caught);
     error(502, grpcProblem(caught));

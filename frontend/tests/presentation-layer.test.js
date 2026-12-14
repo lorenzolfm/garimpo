@@ -220,6 +220,7 @@ describe("SSR rendering of unified labels and alerts", () => {
         data: {
           pageTitle: "Projects",
           problem: null,
+          undeclaredState: { kind: "listed", repos: [] },
           projects: [
             {
               id: "2",
@@ -233,6 +234,8 @@ describe("SSR rendering of unified labels and alerts", () => {
               enabled: true,
               managedInGit: false,
               appInstalled: true,
+              appVisible: true,
+              lastRunHasX8664LinuxChecks: null,
             },
           ],
         },

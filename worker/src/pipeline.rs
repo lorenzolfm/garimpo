@@ -160,6 +160,7 @@ impl PipelineOutcome {
             build_duration,
             upload_duration: self.attic_push.duration().map(crate::proto_duration),
             log_bytes_lost: Some(log_bytes_lost),
+            root_flake_has_x86_64_linux_checks: None,
         }
     }
 }
@@ -212,6 +213,76 @@ fn record_eval_error_aliases(
         external_names.insert(short_name.to_owned());
         record_target_state(completed_targets, short_name.to_owned(), TargetState::Failed);
     }
+}
+
+const PIPELINE_CONCURRENCY_MIN: usize = 2;
+const PIPELINE_CONCURRENCY_MAX: usize = 16;
+
+const _: () = assert!(PIPELINE_CONCURRENCY_MIN >= 2);
+const _: () = assert!(PIPELINE_CONCURRENCY_MIN <= PIPELINE_CONCURRENCY_MAX);
+
+fn default_pipeline_concurrency() -> std::num::NonZeroUsize {
+    let concurrency = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .clamp(PIPELINE_CONCURRENCY_MIN, PIPELINE_CONCURRENCY_MAX);
+    let Some(non_zero) = std::num::NonZeroUsize::new(concurrency) else {
+        unreachable!("PIPELINE_CONCURRENCY_MIN is at least 2");
+    };
+    assert!(non_zero.get() >= PIPELINE_CONCURRENCY_MIN);
+    assert!(non_zero.get() <= PIPELINE_CONCURRENCY_MAX);
+    non_zero
+}
+
+async fn run_bounded_concurrent<'a, T, E, F>(
+    futures: Vec<F>,
+    max_concurrency: std::num::NonZeroUsize,
+) -> Result<Vec<T>, E>
+where
+    F: std::future::Future<Output = Result<T, E>> + Send + 'a,
+{
+    let max_active = max_concurrency.get();
+    let total = futures.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let mut pending = futures.into_iter().enumerate();
+    let mut active: Vec<(usize, std::pin::Pin<Box<F>>)> = Vec::with_capacity(max_active.min(total));
+    for _ in 0..max_active.min(total) {
+        if let Some((index, future)) = pending.next() {
+            active.push((index, Box::pin(future)));
+        }
+    }
+    let mut completed_results: Vec<(usize, T)> = Vec::with_capacity(total);
+    let mut iterations: usize = 0;
+    while !active.is_empty() {
+        iterations += 1;
+        assert!(iterations <= total, "each poll batch must settle at least one future");
+        assert!(active.len() <= max_active, "active futures must not exceed max_concurrency");
+        let completed = std::future::poll_fn(|context| {
+            let mut ready = Vec::new();
+            let mut idx = 0;
+            while idx < active.len() {
+                if let std::task::Poll::Ready(output) = active[idx].1.as_mut().poll(context) {
+                    let (slot, _) = active.swap_remove(idx);
+                    ready.push((slot, output));
+                } else {
+                    idx += 1;
+                }
+            }
+            if ready.is_empty() { std::task::Poll::Pending } else { std::task::Poll::Ready(ready) }
+        })
+        .await;
+        assert_ne!(completed.len(), 0);
+        for (slot, output) in completed {
+            completed_results.push((slot, output?));
+            if let Some((index, future)) = pending.next() {
+                active.push((index, Box::pin(future)));
+            }
+        }
+    }
+    assert_eq!(completed_results.len(), total, "every future must complete");
+    completed_results.sort_by_key(|(slot, _)| *slot);
+    Ok(completed_results.into_iter().map(|(_, value)| value).collect())
 }
 
 pub async fn run_pipeline(
@@ -281,17 +352,19 @@ pub async fn run_pipeline(
 
         config.validate_dependencies_against(&external_names).map_err(PipelineError::Config)?;
 
-        for job in &eval_result.discovered {
-            let outcome = crate::nix::build_derivation(
-                repo_dir,
-                job,
-                &pipeline_config.nix,
-                &masker,
-                log_sink,
-            )
+        let build_concurrency = default_pipeline_concurrency();
+        let build_futures: Vec<_> = eval_result
+            .discovered
+            .iter()
+            .map(|job| {
+                crate::nix::build_derivation(repo_dir, job, &pipeline_config.nix, &masker, log_sink)
+            })
+            .collect();
+        let outcomes = run_bounded_concurrent(build_futures, build_concurrency)
             .await
             .map_err(PipelineError::Nix)?;
 
+        for outcome in outcomes {
             let target_state = if outcome.status.is_success() {
                 for store_path in outcome.outputs.values() {
                     if !realized_paths.contains(store_path) {
@@ -330,45 +403,147 @@ pub async fn run_pipeline(
     .map_err(PipelineError::Nix)?;
 
     let order = config.topological_order().map_err(PipelineError::Config)?;
-    let mut step_outcomes = Vec::with_capacity(order.len());
+    let step_concurrency = default_pipeline_concurrency().get();
+    let total_steps = order.len();
+    assert_eq!(total_steps, config.steps.len(), "topological_order covers every step");
 
-    for index in order {
-        let step = &config.steps[index];
-        if let Some(skip_reason) = check_dependencies(step, &completed_targets) {
-            let outcome = crate::step::skipped_outcome(step.name.as_str(), skip_reason);
-            let state = match &outcome.status {
-                crate::step::StepStatus::Skipped(
-                    crate::step::StepSkipReason::DependencyFailed(_),
-                ) => TargetState::Failed,
-                _ => TargetState::Skipped,
-            };
-            completed_targets.insert(step.name.as_str().to_owned(), state);
-            step_outcomes.push(outcome);
-            continue;
+    let mut slot_of_step = vec![0usize; total_steps];
+    for (slot, &step_index) in order.iter().enumerate() {
+        slot_of_step[step_index] = slot;
+    }
+
+    let mut name_to_step = std::collections::BTreeMap::new();
+    for (step_index, step) in config.steps.iter().enumerate() {
+        name_to_step.insert(step.name.as_str(), step_index);
+    }
+    assert_eq!(name_to_step.len(), total_steps);
+
+    let mut remaining_step_deps = vec![0usize; total_steps];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); total_steps];
+    for (step_index, step) in config.steps.iter().enumerate() {
+        let mut seen_deps = std::collections::BTreeSet::new();
+        for dep in &step.needs {
+            if let Some(&dep_index) = name_to_step.get(dep.as_str())
+                && seen_deps.insert(dep_index)
+            {
+                remaining_step_deps[step_index] += 1;
+                dependents[dep_index].push(step_index);
+            }
+        }
+    }
+    for children in &mut dependents {
+        children.sort_by_key(|&child| slot_of_step[child]);
+    }
+
+    let mut unlocked_queue = std::collections::VecDeque::with_capacity(total_steps);
+    for &step_index in &order {
+        if remaining_step_deps[step_index] == 0 {
+            unlocked_queue.push_back(step_index);
+        }
+    }
+
+    let mut ready_queue = std::collections::VecDeque::with_capacity(total_steps);
+    let mut active = Vec::with_capacity(step_concurrency.min(total_steps));
+    let mut completed_outcomes: Vec<(usize, crate::step::StepOutcome)> =
+        Vec::with_capacity(total_steps);
+    let mut unlocked_processed: usize = 0;
+
+    for _ in 0..=total_steps {
+        while let Some(step_index) = unlocked_queue.pop_front() {
+            unlocked_processed += 1;
+            assert!(unlocked_processed <= total_steps, "each DAG step unlocks at most once");
+            assert_eq!(remaining_step_deps[step_index], 0);
+            let step = &config.steps[step_index];
+            if let Some(skip_reason) = check_dependencies(step, &completed_targets) {
+                let outcome = crate::step::skipped_outcome(step.name.as_str(), skip_reason);
+                let state = match &outcome.status {
+                    crate::step::StepStatus::Skipped(
+                        crate::step::StepSkipReason::DependencyFailed(_),
+                    ) => TargetState::Failed,
+                    _ => TargetState::Skipped,
+                };
+                completed_targets.insert(step.name.as_str().to_owned(), state);
+                completed_outcomes.push((slot_of_step[step_index], outcome));
+                for &child in &dependents[step_index] {
+                    assert!(remaining_step_deps[child] > 0);
+                    remaining_step_deps[child] -= 1;
+                    if remaining_step_deps[child] == 0 {
+                        unlocked_queue.push_back(child);
+                    }
+                }
+            } else {
+                ready_queue.push_back(step_index);
+            }
         }
 
-        let outcome = crate::step::execute_step_with_masker(
-            repo_dir,
-            step,
-            context,
-            &pipeline_config.step,
-            secret_store,
-            &masker,
-            log_sink,
-        )
-        .await
-        .map_err(PipelineError::Step)?;
+        while active.len() < step_concurrency
+            && let Some(step_index) = ready_queue.pop_front()
+        {
+            let step = &config.steps[step_index];
+            let future = crate::step::execute_step_with_masker(
+                repo_dir,
+                step,
+                context,
+                &pipeline_config.step,
+                secret_store,
+                &masker,
+                log_sink,
+            );
+            active.push((step_index, Box::pin(future)));
+        }
 
-        let state = match &outcome.status {
-            crate::step::StepStatus::Succeeded => TargetState::Succeeded,
-            crate::step::StepStatus::Skipped(_) => TargetState::Skipped,
-            crate::step::StepStatus::Failed { .. } | crate::step::StepStatus::TimedOut => {
-                TargetState::Failed
-            },
-        };
-        completed_targets.insert(step.name.as_str().to_owned(), state);
-        step_outcomes.push(outcome);
+        if active.is_empty() {
+            assert_eq!(
+                completed_outcomes.len(),
+                total_steps,
+                "topological_order guarantees progress"
+            );
+            break;
+        }
+        assert!(active.len() <= step_concurrency);
+
+        let completed = std::future::poll_fn(|poll_ctx| {
+            let mut ready = Vec::new();
+            let mut idx = 0;
+            while idx < active.len() {
+                if let std::task::Poll::Ready(output) = active[idx].1.as_mut().poll(poll_ctx) {
+                    let (step_index, _) = active.swap_remove(idx);
+                    ready.push((step_index, output));
+                } else {
+                    idx += 1;
+                }
+            }
+            if ready.is_empty() { std::task::Poll::Pending } else { std::task::Poll::Ready(ready) }
+        })
+        .await;
+        assert_ne!(completed.len(), 0);
+
+        for (step_index, output) in completed {
+            let outcome = output.map_err(PipelineError::Step)?;
+            let step = &config.steps[step_index];
+            let state = match &outcome.status {
+                crate::step::StepStatus::Succeeded => TargetState::Succeeded,
+                crate::step::StepStatus::Skipped(_) => TargetState::Skipped,
+                crate::step::StepStatus::Failed { .. } | crate::step::StepStatus::TimedOut => {
+                    TargetState::Failed
+                },
+            };
+            completed_targets.insert(step.name.as_str().to_owned(), state);
+            completed_outcomes.push((slot_of_step[step_index], outcome));
+            for &child in &dependents[step_index] {
+                assert!(remaining_step_deps[child] > 0);
+                remaining_step_deps[child] -= 1;
+                if remaining_step_deps[child] == 0 {
+                    unlocked_queue.push_back(child);
+                }
+            }
+        }
     }
+
+    assert_eq!(completed_outcomes.len(), total_steps, "all DAG steps must complete");
+    completed_outcomes.sort_by_key(|(slot, _)| *slot);
+    let step_outcomes: Vec<crate::step::StepOutcome> =
+        completed_outcomes.into_iter().map(|(_, outcome)| outcome).collect();
 
     Ok(PipelineOutcome { eval, nix_eval_errors, nix_builds, attic_push, steps: step_outcomes })
 }
@@ -704,5 +879,243 @@ command = "echo ran-after-clippy"
         assert_eq!(stats.build_duration, None);
         assert_eq!(stats.upload_duration, None);
         assert_eq!(stats.log_bytes_lost, Some(0));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn schedules_dag_steps_concurrently_without_waiting_for_unrelated_waves() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-pipeline-par").unwrap();
+        let dir = temp.path().display();
+        let toml = format!(
+            r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "fast"
+command = "touch '{dir}/fast.done'"
+
+[[steps]]
+name = "slow"
+command = """
+i=0
+while [ ! -f '{dir}/after-fast.done' ] && [ "$i" -lt 300 ]; do
+  sleep 0.01
+  i=$((i + 1))
+done
+[ -f '{dir}/after-fast.done' ]
+touch '{dir}/slow.done'
+"""
+
+[[steps]]
+name = "after-fast"
+needs = ["fast"]
+command = "[ -f '{dir}/fast.done' ] && touch '{dir}/after-fast.done'"
+
+[[steps]]
+name = "join"
+needs = ["after-fast", "slow"]
+command = "[ -f '{dir}/after-fast.done' ] && [ -f '{dir}/slow.done' ] && echo joined"
+"#
+        );
+        let config = crate::config::CiConfig::parse_toml(&toml).unwrap();
+        let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let limits =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+        let pipeline_cfg = crate::pipeline::PipelineConfig {
+            nix: crate::nix::NixExecutorConfig::new(limits, runtime_env.clone()),
+            step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
+            attic: None,
+            flake_ref_override: None,
+        };
+        let reporter = crate::nix::MemoryEvalReporter::new();
+        let sink = crate::logs::MemoryLogSink::new();
+
+        let outcome = crate::pipeline::run_pipeline(
+            temp.path(),
+            &config,
+            &crate::config::RunContext::push("refs/heads/main"),
+            &pipeline_cfg,
+            &crate::secrets::SecretStore::new(),
+            &reporter,
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.succeeded(), "{:?}", outcome.steps);
+        let expected_names: Vec<&str> = config
+            .topological_order()
+            .unwrap()
+            .into_iter()
+            .map(|index| config.steps[index].name.as_str())
+            .collect();
+        let names: Vec<&str> = outcome.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, expected_names);
+        assert!(sink.combined_text().contains("joined"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn builds_independent_nix_derivations_concurrently() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = crate::nix::TempDirGuard::create("garimpo-pipeline-nix-par").unwrap();
+        std::fs::write(temp.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        let barrier = temp.path().join("barrier");
+        std::fs::create_dir(&barrier).unwrap();
+
+        let fake_eval = temp.path().join("fake-eval");
+        let eval_script = "#!/bin/sh\nset -eu\n\
+             printf '%s\\n' '{\"attr\":\"chk-a\",\"attrPath\":[\"chk-a\"],\
+             \"drvPath\":\"/nix/store/chk-a.drv\",\"name\":\"chk-a\",\
+             \"outputs\":{\"out\":\"/nix/store/chk-a-out\"},\
+             \"cacheStatus\":\"notBuilt\",\"system\":\"x86_64-linux\"}'\n\
+             printf '%s\\n' '{\"attr\":\"chk-b\",\"attrPath\":[\"chk-b\"],\
+             \"drvPath\":\"/nix/store/chk-b.drv\",\"name\":\"chk-b\",\
+             \"outputs\":{\"out\":\"/nix/store/chk-b-out\"},\
+             \"cacheStatus\":\"notBuilt\",\"system\":\"x86_64-linux\"}'\n";
+        std::fs::write(&fake_eval, eval_script).unwrap();
+        std::fs::set_permissions(&fake_eval, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_nix = temp.path().join("fake-nix");
+        let nix_script = format!(
+            "#!/bin/sh\nset -eu\n\
+             case \"$*\" in\n\
+               *chk-a.drv*)\n\
+                 touch '{barrier}/a.started'\n\
+                 i=0\n\
+                 while [ ! -f '{barrier}/b.started' ] && [ \"$i\" -lt 300 ]; do\n\
+                   sleep 0.01\n\
+                   i=$((i + 1))\n\
+                 done\n\
+                 [ -f '{barrier}/b.started' ]\n\
+                 ;;\n\
+               *chk-b.drv*)\n\
+                 touch '{barrier}/b.started'\n\
+                 i=0\n\
+                 while [ ! -f '{barrier}/a.started' ] && [ \"$i\" -lt 300 ]; do\n\
+                   sleep 0.01\n\
+                   i=$((i + 1))\n\
+                 done\n\
+                 [ -f '{barrier}/a.started' ]\n\
+                 ;;\n\
+             esac\n",
+            barrier = barrier.display(),
+        );
+        std::fs::write(&fake_nix, nix_script).unwrap();
+        std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let config = crate::config::CiConfig::zero_config_flake(crate::NixSystem::X86_64Linux);
+        let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let limits =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+        let mut nix_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env.clone());
+        nix_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
+        nix_cfg.nix_binary = fake_nix.display().to_string();
+        let pipeline_cfg = crate::pipeline::PipelineConfig {
+            nix: nix_cfg,
+            step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
+            attic: None,
+            flake_ref_override: None,
+        };
+        let reporter = crate::nix::MemoryEvalReporter::new();
+        let sink = crate::logs::MemoryLogSink::new();
+
+        let outcome = crate::pipeline::run_pipeline(
+            temp.path(),
+            &config,
+            &crate::config::RunContext::push("refs/heads/main"),
+            &pipeline_cfg,
+            &crate::secrets::SecretStore::new(),
+            &reporter,
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.succeeded());
+        assert_eq!(outcome.nix_builds.len(), 2);
+        assert_eq!(outcome.nix_builds[0].short_name, "chk-a");
+        assert_eq!(outcome.nix_builds[1].short_name, "chk-b");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn waits_for_step_with_same_name_as_nix_check_before_running_downstream() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = crate::nix::TempDirGuard::create("garimpo-pipeline-collide").unwrap();
+        std::fs::write(temp.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        let marker = temp.path().join("step-lint.done");
+
+        let fake_eval = temp.path().join("fake-eval");
+        let eval_script = "#!/bin/sh\nset -eu\n\
+             printf '%s\\n' '{\"attr\":\"lint\",\"attrPath\":[\"lint\"],\
+             \"drvPath\":\"/nix/store/chk-lint.drv\",\"name\":\"lint\",\
+             \"outputs\":{\"out\":\"/nix/store/chk-lint-out\"},\
+             \"cacheStatus\":\"notBuilt\",\"system\":\"x86_64-linux\"}'\n";
+        std::fs::write(&fake_eval, eval_script).unwrap();
+        std::fs::set_permissions(&fake_eval, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_nix = temp.path().join("fake-nix");
+        std::fs::write(&fake_nix, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let toml = format!(
+            r#"
+[[steps]]
+name = "lint"
+command = "sleep 0.1; touch '{}'; exit 1"
+
+[[steps]]
+name = "publish"
+needs = ["lint"]
+command = "touch '{}/publish.ran'"
+"#,
+            marker.display(),
+            temp.path().display(),
+        );
+        let config = crate::config::CiConfig::parse_toml(&toml).unwrap();
+        let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let limits =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+        let mut nix_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env.clone());
+        nix_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
+        nix_cfg.nix_binary = fake_nix.display().to_string();
+        let pipeline_cfg = crate::pipeline::PipelineConfig {
+            nix: nix_cfg,
+            step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
+            attic: None,
+            flake_ref_override: None,
+        };
+        let reporter = crate::nix::MemoryEvalReporter::new();
+        let sink = crate::logs::MemoryLogSink::new();
+
+        let outcome = crate::pipeline::run_pipeline(
+            temp.path(),
+            &config,
+            &crate::config::RunContext::push("refs/heads/main"),
+            &pipeline_cfg,
+            &crate::secrets::SecretStore::new(),
+            &reporter,
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        assert!(marker.exists(), "step `lint` must have run to completion");
+        assert!(
+            !temp.path().join("publish.ran").exists(),
+            "downstream `publish` must wait for step `lint` and skip on its failure",
+        );
+        assert_eq!(outcome.steps.len(), 2);
+        assert!(matches!(outcome.steps[0].status, crate::step::StepStatus::Failed { .. }));
+        assert_eq!(
+            outcome.steps[1].status,
+            crate::step::StepStatus::Skipped(crate::step::StepSkipReason::DependencyFailed(
+                "lint".to_owned(),
+            )),
+        );
     }
 }

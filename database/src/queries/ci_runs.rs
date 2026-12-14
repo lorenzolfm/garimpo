@@ -9,6 +9,7 @@ pub const LEASE_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(1
 pub const LEASE_TTL_DEFAULT: std::time::Duration = std::time::Duration::from_secs(60);
 pub const RUN_JOBS_MAX: u16 = 512;
 pub const LOG_CHUNKS_PAGE_MAX: u16 = 256;
+pub const LOG_CHUNKS_APPEND_MAX: u16 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeaseTtl(std::time::Duration);
@@ -119,6 +120,7 @@ pub struct RunRecord {
     pub actor: crate::types::ci::GithubActor,
     pub lifecycle: RunLifecycle,
     pub version: crate::types::PositiveBigint,
+    pub root_flake_has_x86_64_linux_checks: Option<bool>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
 }
@@ -137,6 +139,7 @@ struct RunRow {
     state: crate::types::ci::RunState,
     cancel_reason: Option<crate::types::ci::RunCancelReason>,
     version: crate::types::PositiveBigint,
+    root_flake_has_x86_64_linux_checks: Option<bool>,
     created_at: time::OffsetDateTime,
     started_at: Option<time::OffsetDateTime>,
     finished_at: Option<time::OffsetDateTime>,
@@ -157,6 +160,7 @@ impl RunRecord {
             state,
             cancel_reason,
             version,
+            root_flake_has_x86_64_linux_checks,
             created_at,
             started_at,
             finished_at,
@@ -210,6 +214,7 @@ impl RunRecord {
             actor,
             lifecycle,
             version,
+            root_flake_has_x86_64_linux_checks,
             created_at,
             updated_at,
         })
@@ -394,6 +399,17 @@ impl JobRecord {
         } else {
             None
         };
+        let parse_terminated_lease = |label: &'static str| {
+            let (Some(worker_id), Some(lease_id), None, Some(finished_at), None) =
+                (worker_id, positive_lease, lease_expires_at, finished_at, exit_code)
+            else {
+                return Err(corrupt(format!("{label} job {} has inconsistent fields", *id)));
+            };
+            if *attempt == 0 {
+                return Err(corrupt(format!("{label} job {} has attempt 0", *id)));
+            }
+            Ok((worker_id, lease_id, finished_at))
+        };
         let lifecycle = match state {
             crate::types::ci::JobState::Queued => {
                 if worker_id.is_some()
@@ -535,14 +551,7 @@ impl JobRecord {
                 JobLifecycle::Cancelled { leased_by, started_at, finished_at, summary_markdown }
             },
             crate::types::ci::JobState::TimedOut => {
-                let (Some(worker_id), Some(lease_id), None, Some(finished_at), None) =
-                    (worker_id, positive_lease, lease_expires_at, finished_at, exit_code)
-                else {
-                    return Err(corrupt(format!("timed_out job {} has inconsistent fields", *id)));
-                };
-                if *attempt == 0 {
-                    return Err(corrupt(format!("timed_out job {} has attempt 0", *id)));
-                }
+                let (worker_id, lease_id, finished_at) = parse_terminated_lease("timed_out")?;
                 JobLifecycle::TimedOut {
                     worker_id,
                     lease_id,
@@ -552,17 +561,7 @@ impl JobRecord {
                 }
             },
             crate::types::ci::JobState::WorkerLost => {
-                let (Some(worker_id), Some(lease_id), None, Some(finished_at), None) =
-                    (worker_id, positive_lease, lease_expires_at, finished_at, exit_code)
-                else {
-                    return Err(corrupt(format!(
-                        "worker_lost job {} has inconsistent fields",
-                        *id
-                    )));
-                };
-                if *attempt == 0 {
-                    return Err(corrupt(format!("worker_lost job {} has attempt 0", *id)));
-                }
+                let (worker_id, lease_id, finished_at) = parse_terminated_lease("worker_lost")?;
                 JobLifecycle::WorkerLost {
                     worker_id,
                     lease_id,
@@ -713,10 +712,202 @@ async fn notify_run_changed(
     crate::listen::notify(connection, crate::listen::Channel::Watch, &payload).await
 }
 
+async fn insert_queued_jobs(
+    connection: &mut crate::WriteConnection<'_>,
+    run_id: crate::types::RunId,
+    specs: &[NewJobSpec],
+) -> Result<Vec<JobRecord>, crate::Error> {
+    assert!(!specs.is_empty(), "insert_queued_jobs requires at least one job");
+    assert!(
+        specs.len() <= usize::from(RUN_JOBS_MAX),
+        "insert_queued_jobs exceeded RUN_JOBS_MAX: {}",
+        specs.len(),
+    );
+    let now = connection.now();
+    let zero_attempt =
+        crate::types::NonNegativeSmallint::try_from(0).unwrap_or_else(|_| unreachable!());
+    let zero_lease =
+        crate::types::NonNegativeBigint::try_from(0).unwrap_or_else(|_| unreachable!());
+    let empty_summary = serde_json::json!({});
+    let rows: Vec<_> = specs
+        .iter()
+        .map(|job| {
+            let job_public_id = crate::types::Uuidv7::new(now);
+            (
+                crate::schema::jobs::public_id.eq(job_public_id),
+                crate::schema::jobs::run_id.eq(run_id),
+                crate::schema::jobs::target_id.eq(None::<crate::types::TargetId>),
+                crate::schema::jobs::name.eq(&job.name),
+                crate::schema::jobs::kind.eq(job.kind),
+                crate::schema::jobs::depends_on.eq(&job.depends_on),
+                crate::schema::jobs::required_arch.eq(job.required_arch),
+                crate::schema::jobs::required_labels.eq(&job.required_labels),
+                crate::schema::jobs::spec_json.eq(&job.spec_json),
+                crate::schema::jobs::state.eq(crate::types::ci::JobState::Queued),
+                crate::schema::jobs::attempt.eq(zero_attempt),
+                crate::schema::jobs::max_attempts.eq(job.max_attempts),
+                crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
+                crate::schema::jobs::lease_id.eq(zero_lease),
+                crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::github_check_run_id.eq(None::<crate::types::PositiveBigint>),
+                crate::schema::jobs::summary_markdown.eq(None::<crate::types::ci::SummaryMarkdown>),
+                crate::schema::jobs::summary_json.eq(&empty_summary),
+                crate::schema::jobs::exit_code.eq(None::<i32>),
+                crate::schema::jobs::created_at.eq(now),
+                crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::finished_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::updated_at.eq(now),
+            )
+        })
+        .collect();
+    let count =
+        u16::try_from(rows.len()).unwrap_or_else(|_| unreachable!("checked <= RUN_JOBS_MAX"));
+    let inserted: Vec<JobRow> = diesel::insert_into(crate::schema::jobs::table)
+        .values(rows)
+        .returning(JobRow::as_select())
+        .get_exact(connection, count)
+        .await?;
+    let jobs: Vec<JobRecord> =
+        inserted.into_iter().map(JobRecord::from_row).collect::<Result<_, _>>()?;
+    assert_eq!(jobs.len(), specs.len());
+    Ok(jobs)
+}
+
+async fn lock_run_for_worker_lease(
+    connection: &mut crate::WriteConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    job_id: crate::types::JobId,
+    lease_id: crate::types::LeaseId,
+) -> Result<Option<RunRow>, crate::Error> {
+    let run_id: Option<crate::types::RunId> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq(job_id))
+        .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
+        .filter(crate::schema::jobs::lease_id.eq(lease_id))
+        .select(crate::schema::jobs::run_id)
+        .load_at_most_one(connection)
+        .await?;
+    let Some(run_id) = run_id else {
+        return Ok(None);
+    };
+    let run_row: RunRow = crate::schema::runs::table
+        .filter(crate::schema::runs::id.eq(run_id))
+        .select(RunRow::as_select())
+        .for_update()
+        .load_one(connection)
+        .await?;
+    assert_eq!(run_row.id, run_id);
+    Ok(Some(run_row))
+}
+
+#[derive(Clone, Copy)]
+struct ActiveJobLease {
+    job_id: crate::types::JobId,
+    worker_id: crate::types::WorkerId,
+    lease_id: crate::types::LeaseId,
+    attempt: crate::types::NonNegativeSmallint,
+    max_attempts: crate::types::ci::MaxAttempts,
+}
+
+#[must_use]
+enum LeaseReleaseOutcome {
+    Requeued(#[cfg(feature = "testing")] Box<JobRecord>),
+    WorkerLost(Box<JobRecord>),
+}
+
+async fn release_or_lose_job_lease(
+    connection: &mut crate::WriteConnection<'_>,
+    lease: ActiveJobLease,
+) -> Result<LeaseReleaseOutcome, crate::Error> {
+    assert!(*lease.attempt > 0, "active lease must have positive attempt");
+    assert!(
+        *lease.attempt <= lease.max_attempts.get(),
+        "attempt {} exceeds max_attempts {}",
+        *lease.attempt,
+        lease.max_attempts.get(),
+    );
+    let now = connection.now();
+    let target = crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq(lease.job_id))
+        .filter(crate::schema::jobs::worker_id.eq(Some(lease.worker_id)))
+        .filter(crate::schema::jobs::lease_id.eq(lease.lease_id))
+        .filter(
+            crate::schema::jobs::state
+                .eq_any([crate::types::ci::JobState::Leased, crate::types::ci::JobState::Running]),
+        );
+    if *lease.attempt < lease.max_attempts.get() {
+        let requeued: JobRow = diesel::update(target)
+            .set((
+                crate::schema::jobs::state.eq(crate::types::ci::JobState::Queued),
+                crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
+                crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::updated_at.eq(now),
+            ))
+            .returning(JobRow::as_select())
+            .get_one(connection)
+            .await?;
+        let job = JobRecord::from_row(requeued)?;
+        assert_eq!(job.id, lease.job_id);
+        assert_eq!(job.lifecycle.state(), crate::types::ci::JobState::Queued);
+        #[cfg(feature = "testing")]
+        {
+            Ok(LeaseReleaseOutcome::Requeued(Box::new(job)))
+        }
+        #[cfg(not(feature = "testing"))]
+        {
+            Ok(LeaseReleaseOutcome::Requeued())
+        }
+    } else {
+        let lost: JobRow = diesel::update(target)
+            .set((
+                crate::schema::jobs::state.eq(crate::types::ci::JobState::WorkerLost),
+                crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::finished_at.eq(Some(now.get())),
+                crate::schema::jobs::updated_at.eq(now),
+            ))
+            .returning(JobRow::as_select())
+            .get_one(connection)
+            .await?;
+        let job = JobRecord::from_row(lost)?;
+        assert_eq!(job.id, lease.job_id);
+        assert_eq!(job.lifecycle.state(), crate::types::ci::JobState::WorkerLost);
+        Ok(LeaseReleaseOutcome::WorkerLost(Box::new(job)))
+    }
+}
+
+async fn update_run_version_locked(
+    connection: &mut crate::WriteConnection<'_>,
+    run_row: &RunRow,
+) -> Result<RunRow, crate::Error> {
+    assert_ne!(
+        run_row.state,
+        crate::types::ci::RunState::Succeeded,
+        "cannot bump version of succeeded run {}",
+        *run_row.id,
+    );
+    let now = connection.now();
+    let next_version = next_run_version(run_row.version)?;
+    let updated: RunRow = diesel::update(
+        crate::schema::runs::table
+            .filter(crate::schema::runs::id.eq(run_row.id))
+            .filter(crate::schema::runs::version.eq(run_row.version)),
+    )
+    .set((crate::schema::runs::version.eq(next_version), crate::schema::runs::updated_at.eq(now)))
+    .returning(RunRow::as_select())
+    .get_one(connection)
+    .await?;
+    assert_eq!(updated.id, run_row.id);
+    assert_eq!(updated.version, next_version);
+    Ok(updated)
+}
+
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
 struct ProjectRunEligibilityRow {
     enabled: bool,
+    github_repo_id: Option<crate::types::PositiveBigint>,
     installation_id: Option<crate::types::PositiveBigint>,
 }
 
@@ -742,10 +933,17 @@ pub async fn create_run(
         Some(ProjectRunEligibilityRow { enabled: false, .. }) => {
             return Ok(CreateRunOutcome::ProjectDisabled);
         },
-        Some(ProjectRunEligibilityRow { enabled: true, installation_id: None }) => {
+        Some(
+            ProjectRunEligibilityRow { enabled: true, installation_id: None, .. }
+            | ProjectRunEligibilityRow { enabled: true, github_repo_id: None, .. },
+        ) => {
             return Ok(CreateRunOutcome::AppNotInstalled);
         },
-        Some(ProjectRunEligibilityRow { enabled: true, installation_id: Some(_) }) => {},
+        Some(ProjectRunEligibilityRow {
+            enabled: true,
+            github_repo_id: Some(_),
+            installation_id: Some(_),
+        }) => {},
     }
     let now = connection.now();
     let one = crate::types::PositiveBigint::try_from(1).unwrap_or_else(|_| unreachable!());
@@ -772,46 +970,7 @@ pub async fn create_run(
         .get_one(connection)
         .await?;
     let run = RunRecord::from_row(run_row)?;
-    let zero_attempt =
-        crate::types::NonNegativeSmallint::try_from(0).unwrap_or_else(|_| unreachable!());
-    let zero_lease =
-        crate::types::NonNegativeBigint::try_from(0).unwrap_or_else(|_| unreachable!());
-    let empty_summary = serde_json::json!({});
-    let mut jobs = Vec::with_capacity(input.jobs.len());
-    for job in &input.jobs {
-        let job_public_id = crate::types::Uuidv7::new(now);
-        let row: JobRow = diesel::insert_into(crate::schema::jobs::table)
-            .values((
-                crate::schema::jobs::public_id.eq(job_public_id),
-                crate::schema::jobs::run_id.eq(run.id),
-                crate::schema::jobs::target_id.eq(None::<crate::types::TargetId>),
-                crate::schema::jobs::name.eq(&job.name),
-                crate::schema::jobs::kind.eq(job.kind),
-                crate::schema::jobs::depends_on.eq(&job.depends_on),
-                crate::schema::jobs::required_arch.eq(job.required_arch),
-                crate::schema::jobs::required_labels.eq(&job.required_labels),
-                crate::schema::jobs::spec_json.eq(&job.spec_json),
-                crate::schema::jobs::state.eq(crate::types::ci::JobState::Queued),
-                crate::schema::jobs::attempt.eq(zero_attempt),
-                crate::schema::jobs::max_attempts.eq(job.max_attempts),
-                crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
-                crate::schema::jobs::lease_id.eq(zero_lease),
-                crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
-                crate::schema::jobs::github_check_run_id.eq(None::<crate::types::PositiveBigint>),
-                crate::schema::jobs::summary_markdown.eq(None::<crate::types::ci::SummaryMarkdown>),
-                crate::schema::jobs::summary_json.eq(&empty_summary),
-                crate::schema::jobs::exit_code.eq(None::<i32>),
-                crate::schema::jobs::created_at.eq(now),
-                crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
-                crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
-                crate::schema::jobs::finished_at.eq(None::<time::OffsetDateTime>),
-                crate::schema::jobs::updated_at.eq(now),
-            ))
-            .returning(JobRow::as_select())
-            .get_one(connection)
-            .await?;
-        jobs.push(JobRecord::from_row(row)?);
-    }
+    let jobs = insert_queued_jobs(connection, run.id, &input.jobs).await?;
     notify_run_changed(connection, run.id).await?;
     Ok(CreateRunOutcome::Created(Box::new(RunWithJobs { run, jobs })))
 }
@@ -1044,8 +1203,9 @@ pub enum LeaseJobOutcome {
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
-struct JobDependencyStateRow {
-    state: crate::types::ci::JobState,
+struct SucceededDependencyRow {
+    run_id: crate::types::RunId,
+    name: crate::types::ci::JobName,
     finished_at: Option<time::OffsetDateTime>,
 }
 
@@ -1103,18 +1263,20 @@ pub async fn lease_next_job(
 
     let candidate_limit = std::num::NonZeroU16::new(RUN_JOBS_MAX).unwrap_or_else(|| unreachable!());
     let candidates: Vec<JobRow> = crate::schema::jobs::table
+        .inner_join(crate::schema::runs::table)
         .filter(crate::schema::jobs::state.eq(crate::types::ci::JobState::Queued))
         .filter(crate::schema::jobs::required_arch.eq(worker.arch))
+        .filter(
+            crate::schema::runs::state
+                .eq_any([crate::types::ci::RunState::Pending, crate::types::ci::RunState::Running]),
+        )
         .select(JobRow::as_select())
         .order((crate::schema::jobs::created_at.asc(), crate::schema::jobs::id.asc()))
         .load_up_to(connection, candidate_limit)
         .await?;
 
-    let mut chosen = None;
-    let mut run_states: std::collections::BTreeMap<
-        crate::types::RunId,
-        crate::types::ci::RunState,
-    > = std::collections::BTreeMap::new();
+    let mut dep_candidates: Vec<JobRow> = Vec::new();
+    let mut fallback_no_deps: Option<JobRow> = None;
     for candidate in candidates {
         let capability_ok = match candidate.kind {
             crate::types::ci::JobKind::NixEval => worker.cap_nix_eval_jobs,
@@ -1127,44 +1289,84 @@ pub async fn lease_next_job(
         if !worker.labels.contains_all(&candidate.required_labels) {
             continue;
         }
-        let run_state = if let Some(&cached) = run_states.get(&candidate.run_id) {
-            cached
-        } else {
-            let loaded: crate::types::ci::RunState = crate::schema::runs::table
-                .filter(crate::schema::runs::id.eq(candidate.run_id))
-                .select(crate::schema::runs::state)
-                .load_one(connection)
-                .await?;
-            run_states.insert(candidate.run_id, loaded);
-            loaded
-        };
-        if !matches!(
-            run_state,
-            crate::types::ci::RunState::Pending | crate::types::ci::RunState::Running
-        ) {
-            continue;
+        if candidate.depends_on.as_slice().is_empty() {
+            fallback_no_deps = Some(candidate);
+            break;
         }
-        let mut deps_finished_at = None;
-        if !candidate.depends_on.as_slice().is_empty() {
-            let dep_rows: Vec<JobDependencyStateRow> = crate::schema::jobs::table
-                .filter(crate::schema::jobs::run_id.eq(candidate.run_id))
-                .filter(crate::schema::jobs::name.eq_any(candidate.depends_on.as_slice()))
-                .select(JobDependencyStateRow::as_select())
-                .load_at_most(connection, RUN_JOBS_MAX)
+        dep_candidates.push(candidate);
+    }
+
+    let mut chosen = None;
+    if dep_candidates.is_empty() {
+        if let Some(candidate) = fallback_no_deps {
+            chosen = Some((candidate, None));
+        }
+    } else {
+        let mut dep_names_by_run: std::collections::BTreeMap<
+            crate::types::RunId,
+            std::collections::BTreeSet<&crate::types::ci::JobName>,
+        > = std::collections::BTreeMap::new();
+        for candidate in &dep_candidates {
+            let names = dep_names_by_run.entry(candidate.run_id).or_default();
+            for dep_name in candidate.depends_on.as_slice() {
+                names.insert(dep_name);
+            }
+        }
+        let run_ids: Vec<crate::types::RunId> = dep_names_by_run.keys().copied().collect();
+        let mut succeeded_deps: std::collections::BTreeMap<
+            crate::types::RunId,
+            std::collections::BTreeMap<crate::types::ci::JobName, Option<time::OffsetDateTime>>,
+        > = std::collections::BTreeMap::new();
+        for batch_run_ids in run_ids.chunks(WATCH_RUNS_BATCH_MAX) {
+            let mut batch_dep_names: std::collections::BTreeSet<&crate::types::ci::JobName> =
+                std::collections::BTreeSet::new();
+            for run_id in batch_run_ids {
+                if let Some(names) = dep_names_by_run.get(run_id) {
+                    batch_dep_names.extend(names.iter().copied());
+                }
+            }
+            let dep_names_vec: Vec<&crate::types::ci::JobName> =
+                batch_dep_names.into_iter().collect();
+            let jobs_limit = u16::try_from(batch_run_ids.len())
+                .unwrap_or_else(|_| unreachable!("chunk <= WATCH_RUNS_BATCH_MAX"))
+                .checked_mul(RUN_JOBS_MAX)
+                .unwrap_or_else(|| unreachable!("WATCH_RUNS_BATCH_MAX * RUN_JOBS_MAX <= u16::MAX"));
+            let dep_rows: Vec<SucceededDependencyRow> = crate::schema::jobs::table
+                .filter(crate::schema::jobs::run_id.eq_any(batch_run_ids))
+                .filter(crate::schema::jobs::name.eq_any(&dep_names_vec))
+                .filter(crate::schema::jobs::state.eq(crate::types::ci::JobState::Succeeded))
+                .select(SucceededDependencyRow::as_select())
+                .load_at_most(connection, jobs_limit)
                 .await?;
-            let all_succeeded = dep_rows.len() == candidate.depends_on.as_slice().len()
-                && dep_rows.iter().all(|row| row.state == crate::types::ci::JobState::Succeeded);
-            if !all_succeeded {
+            for row in dep_rows {
+                succeeded_deps.entry(row.run_id).or_default().insert(row.name, row.finished_at);
+            }
+        }
+        for candidate in dep_candidates {
+            let Some(run_deps) = succeeded_deps.get(&candidate.run_id) else {
+                continue;
+            };
+            if !candidate.depends_on.as_slice().iter().all(|name| run_deps.contains_key(name)) {
                 continue;
             }
-            deps_finished_at = dep_rows.iter().filter_map(|row| row.finished_at).max();
+            let deps_finished_at = candidate
+                .depends_on
+                .as_slice()
+                .iter()
+                .filter_map(|name| run_deps.get(name).copied().flatten())
+                .max();
             assert!(
                 deps_finished_at.is_some(),
                 "succeeded dependency jobs must have finished_at set"
             );
+            chosen = Some((candidate, deps_finished_at));
+            break;
         }
-        chosen = Some((candidate, deps_finished_at));
-        break;
+        if chosen.is_none()
+            && let Some(candidate) = fallback_no_deps
+        {
+            chosen = Some((candidate, None));
+        }
     }
 
     let Some((candidate, deps_finished_at)) = chosen else {
@@ -1227,8 +1429,9 @@ pub async fn lease_next_job(
         return Ok(LeaseJobOutcome::NoEligibleJob);
     };
     let job = JobRecord::from_row(leased_row)?;
-    let next_version = next_run_version(run_row.version)?;
+    assert_eq!(job.run_id, run_row.id);
     let updated_run_row = if run_row.state == crate::types::ci::RunState::Pending {
+        let next_version = next_run_version(run_row.version)?;
         diesel::update(
             crate::schema::runs::table
                 .filter(crate::schema::runs::id.eq(job.run_id))
@@ -1244,14 +1447,7 @@ pub async fn lease_next_job(
         .get_one(connection)
         .await?
     } else {
-        diesel::update(crate::schema::runs::table.filter(crate::schema::runs::id.eq(job.run_id)))
-            .set((
-                crate::schema::runs::version.eq(next_version),
-                crate::schema::runs::updated_at.eq(now),
-            ))
-            .returning(RunRow::as_select())
-            .get_one(connection)
-            .await?
+        update_run_version_locked(connection, &run_row).await?
     };
     let run = RunRecord::from_row(updated_run_row)?;
     notify_run_changed(connection, run.id).await?;
@@ -1287,22 +1483,11 @@ pub async fn renew_lease(
 ) -> Result<RenewLeaseOutcome, crate::Error> {
     let now = connection.now();
     let locked_run = if mark_running {
-        let run_id: Option<crate::types::RunId> = crate::schema::jobs::table
-            .filter(crate::schema::jobs::id.eq(job_id))
-            .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
-            .filter(crate::schema::jobs::lease_id.eq(lease_id))
-            .select(crate::schema::jobs::run_id)
-            .load_at_most_one(connection)
-            .await?;
-        let Some(run_id) = run_id else {
+        let Some(run_row) =
+            lock_run_for_worker_lease(connection, worker_id, job_id, lease_id).await?
+        else {
             return Ok(RenewLeaseOutcome::StaleLease);
         };
-        let run_row: RunRow = crate::schema::runs::table
-            .filter(crate::schema::runs::id.eq(run_id))
-            .select(RunRow::as_select())
-            .for_update()
-            .load_one(connection)
-            .await?;
         Some(run_row)
     } else {
         None
@@ -1424,6 +1609,19 @@ struct ExpiredLeaseRow {
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+struct LockedExpiredLeaseRow {
+    id: crate::types::JobId,
+    name: crate::types::ci::JobName,
+    attempt: crate::types::NonNegativeSmallint,
+    max_attempts: crate::types::ci::MaxAttempts,
+    worker_id: Option<crate::types::WorkerId>,
+    lease_id: crate::types::LeaseId,
+    github_check_run_id: Option<crate::types::PositiveBigint>,
+    started_at: Option<time::OffsetDateTime>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
 struct WorkerActiveJobRow {
     id: crate::types::JobId,
     run_id: crate::types::RunId,
@@ -1457,22 +1655,11 @@ pub async fn report_eval_jobs(
     new_jobs: &[NewJobSpec],
 ) -> Result<ReportEvalJobsOutcome, crate::Error> {
     let now = connection.now();
-    let run_id: Option<crate::types::RunId> = crate::schema::jobs::table
-        .filter(crate::schema::jobs::id.eq(eval_job_id))
-        .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
-        .filter(crate::schema::jobs::lease_id.eq(lease_id))
-        .select(crate::schema::jobs::run_id)
-        .load_at_most_one(connection)
-        .await?;
-    let Some(run_id) = run_id else {
+    let Some(run_row) =
+        lock_run_for_worker_lease(connection, worker_id, eval_job_id, lease_id).await?
+    else {
         return Ok(ReportEvalJobsOutcome::StaleLease);
     };
-    let run_row: RunRow = crate::schema::runs::table
-        .filter(crate::schema::runs::id.eq(run_id))
-        .select(RunRow::as_select())
-        .for_update()
-        .load_one(connection)
-        .await?;
     let eval_row: Option<JobRow> = crate::schema::jobs::table
         .filter(crate::schema::jobs::id.eq(eval_job_id))
         .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
@@ -1499,46 +1686,7 @@ pub async fn report_eval_jobs(
     if !validate_dag(&existing_pairs, new_jobs) {
         return Ok(ReportEvalJobsOutcome::InvalidDag);
     }
-    let zero_attempt =
-        crate::types::NonNegativeSmallint::try_from(0).unwrap_or_else(|_| unreachable!());
-    let zero_lease =
-        crate::types::NonNegativeBigint::try_from(0).unwrap_or_else(|_| unreachable!());
-    let empty_summary = serde_json::json!({});
-    let mut inserted = Vec::with_capacity(new_jobs.len());
-    for job in new_jobs {
-        let job_public_id = crate::types::Uuidv7::new(now);
-        let row: JobRow = diesel::insert_into(crate::schema::jobs::table)
-            .values((
-                crate::schema::jobs::public_id.eq(job_public_id),
-                crate::schema::jobs::run_id.eq(eval_row.run_id),
-                crate::schema::jobs::target_id.eq(None::<crate::types::TargetId>),
-                crate::schema::jobs::name.eq(&job.name),
-                crate::schema::jobs::kind.eq(job.kind),
-                crate::schema::jobs::depends_on.eq(&job.depends_on),
-                crate::schema::jobs::required_arch.eq(job.required_arch),
-                crate::schema::jobs::required_labels.eq(&job.required_labels),
-                crate::schema::jobs::spec_json.eq(&job.spec_json),
-                crate::schema::jobs::state.eq(crate::types::ci::JobState::Queued),
-                crate::schema::jobs::attempt.eq(zero_attempt),
-                crate::schema::jobs::max_attempts.eq(job.max_attempts),
-                crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
-                crate::schema::jobs::lease_id.eq(zero_lease),
-                crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
-                crate::schema::jobs::github_check_run_id.eq(None::<crate::types::PositiveBigint>),
-                crate::schema::jobs::summary_markdown.eq(None::<crate::types::ci::SummaryMarkdown>),
-                crate::schema::jobs::summary_json.eq(&empty_summary),
-                crate::schema::jobs::exit_code.eq(None::<i32>),
-                crate::schema::jobs::created_at.eq(now),
-                crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
-                crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
-                crate::schema::jobs::finished_at.eq(None::<time::OffsetDateTime>),
-                crate::schema::jobs::updated_at.eq(now),
-            ))
-            .returning(JobRow::as_select())
-            .get_one(connection)
-            .await?;
-        inserted.push(JobRecord::from_row(row)?);
-    }
+    let inserted = insert_queued_jobs(connection, eval_row.run_id, new_jobs).await?;
     bump_run_version_locked(connection, &run_row).await?;
     Ok(ReportEvalJobsOutcome::Inserted(inserted))
 }
@@ -1591,90 +1739,71 @@ pub async fn complete_job(
     job_id: crate::types::JobId,
     lease_id: crate::types::LeaseId,
     completion: &JobCompletion,
+    root_flake_has_x86_64_linux_checks: Option<bool>,
 ) -> Result<CompleteJobOutcome, crate::Error> {
     let now = connection.now();
-    let run_id: Option<crate::types::RunId> = crate::schema::jobs::table
-        .filter(crate::schema::jobs::id.eq(job_id))
-        .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
-        .filter(crate::schema::jobs::lease_id.eq(lease_id))
-        .select(crate::schema::jobs::run_id)
-        .load_at_most_one(connection)
-        .await?;
-    let Some(run_id) = run_id else {
+    let Some(run_row) = lock_run_for_worker_lease(connection, worker_id, job_id, lease_id).await?
+    else {
         return Ok(CompleteJobOutcome::StaleLease);
     };
-    let run_row: RunRow = crate::schema::runs::table
-        .filter(crate::schema::runs::id.eq(run_id))
-        .select(RunRow::as_select())
-        .for_update()
-        .load_one(connection)
-        .await?;
-    let (target_state, exit_code, summary_markdown, require_running) = match completion {
-        JobCompletion::Succeeded { summary_markdown } => {
-            (crate::types::ci::JobState::Succeeded, Some(0), summary_markdown.as_ref(), true)
-        },
+    let (target_state, exit_code, summary_markdown, allowed_states): (
+        crate::types::ci::JobState,
+        Option<i32>,
+        Option<&crate::types::ci::SummaryMarkdown>,
+        &[crate::types::ci::JobState],
+    ) = match completion {
+        JobCompletion::Succeeded { summary_markdown } => (
+            crate::types::ci::JobState::Succeeded,
+            Some(0),
+            summary_markdown.as_ref(),
+            &[crate::types::ci::JobState::Running],
+        ),
         JobCompletion::Failed { exit_code, summary_markdown } => (
             crate::types::ci::JobState::Failed,
             exit_code.map(std::num::NonZeroI32::get),
             summary_markdown.as_ref(),
-            false,
+            &[crate::types::ci::JobState::Leased, crate::types::ci::JobState::Running],
         ),
-        JobCompletion::Cancelled { summary_markdown } => {
-            (crate::types::ci::JobState::Cancelled, None, summary_markdown.as_ref(), false)
-        },
-        JobCompletion::TimedOut { summary_markdown } => {
-            (crate::types::ci::JobState::TimedOut, None, summary_markdown.as_ref(), false)
-        },
+        JobCompletion::Cancelled { summary_markdown } => (
+            crate::types::ci::JobState::Cancelled,
+            None,
+            summary_markdown.as_ref(),
+            &[crate::types::ci::JobState::Leased, crate::types::ci::JobState::Running],
+        ),
+        JobCompletion::TimedOut { summary_markdown } => (
+            crate::types::ci::JobState::TimedOut,
+            None,
+            summary_markdown.as_ref(),
+            &[crate::types::ci::JobState::Leased, crate::types::ci::JobState::Running],
+        ),
     };
-    let updated: Option<JobRow> = if require_running {
-        diesel::update(
-            crate::schema::jobs::table
-                .filter(crate::schema::jobs::id.eq(job_id))
-                .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
-                .filter(crate::schema::jobs::lease_id.eq(lease_id))
-                .filter(crate::schema::jobs::state.eq(crate::types::ci::JobState::Running))
-                .filter(crate::schema::jobs::lease_expires_at.gt(now)),
-        )
-        .set((
-            crate::schema::jobs::state.eq(target_state),
-            crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
-            crate::schema::jobs::finished_at.eq(Some(now.get())),
-            crate::schema::jobs::exit_code.eq(exit_code),
-            crate::schema::jobs::summary_markdown.eq(summary_markdown),
-            crate::schema::jobs::updated_at.eq(now),
-        ))
-        .returning(JobRow::as_select())
-        .get_at_most_one(connection)
-        .await?
-    } else {
-        diesel::update(
-            crate::schema::jobs::table
-                .filter(crate::schema::jobs::id.eq(job_id))
-                .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
-                .filter(crate::schema::jobs::lease_id.eq(lease_id))
-                .filter(crate::schema::jobs::state.eq_any([
-                    crate::types::ci::JobState::Leased,
-                    crate::types::ci::JobState::Running,
-                ]))
-                .filter(crate::schema::jobs::lease_expires_at.gt(now)),
-        )
-        .set((
-            crate::schema::jobs::state.eq(target_state),
-            crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
-            crate::schema::jobs::finished_at.eq(Some(now.get())),
-            crate::schema::jobs::exit_code.eq(exit_code),
-            crate::schema::jobs::summary_markdown.eq(summary_markdown),
-            crate::schema::jobs::updated_at.eq(now),
-        ))
-        .returning(JobRow::as_select())
-        .get_at_most_one(connection)
-        .await?
-    };
+    assert_ne!(allowed_states, []);
+    let updated: Option<JobRow> = diesel::update(
+        crate::schema::jobs::table
+            .filter(crate::schema::jobs::id.eq(job_id))
+            .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
+            .filter(crate::schema::jobs::lease_id.eq(lease_id))
+            .filter(crate::schema::jobs::state.eq_any(allowed_states))
+            .filter(crate::schema::jobs::lease_expires_at.gt(now)),
+    )
+    .set((
+        crate::schema::jobs::state.eq(target_state),
+        crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
+        crate::schema::jobs::finished_at.eq(Some(now.get())),
+        crate::schema::jobs::exit_code.eq(exit_code),
+        crate::schema::jobs::summary_markdown.eq(summary_markdown),
+        crate::schema::jobs::updated_at.eq(now),
+    ))
+    .returning(JobRow::as_select())
+    .get_at_most_one(connection)
+    .await?;
     let Some(row) = updated else {
         return Ok(CompleteJobOutcome::StaleLease);
     };
     let job = JobRecord::from_row(row)?;
-    let (run, cascaded) = reconcile_run_state_locked(connection, run_row).await?;
+    assert_eq!(job.lifecycle.state(), target_state);
+    let (run, cascaded) =
+        reconcile_run_state_locked(connection, run_row, root_flake_has_x86_64_linux_checks).await?;
     Ok(CompleteJobOutcome::Completed { job: Box::new(job), run: Box::new(run), cascaded })
 }
 
@@ -1759,7 +1888,7 @@ pub async fn release_unstarted_lease(
         ))
         .execute_one(connection)
         .await?;
-        let (_, cascade_cancelled) = reconcile_run_state_locked(connection, run_row).await?;
+        let (_, cascade_cancelled) = reconcile_run_state_locked(connection, run_row, None).await?;
         let mut terminated = Vec::with_capacity(1 + cascade_cancelled.len());
         terminated.push(TerminatedJobRef {
             job_id: row.id,
@@ -1785,42 +1914,12 @@ pub enum ExpireLeaseOutcome {
     NotExpiredOrStale,
 }
 
-enum ExpireLeaseDetailed {
-    Requeued(
-        #[cfg_attr(
-            not(feature = "testing"),
-            expect(dead_code, reason = "read by expire_lease under the testing feature")
-        )]
-        Box<JobRecord>,
-    ),
-    WorkerLost {
-        job: Box<JobRecord>,
-        run: Box<RunRecord>,
-        cascaded: Vec<TerminatedJobRef>,
-    },
-    NotExpiredOrStale,
-}
-
 #[cfg(feature = "testing")]
 pub async fn expire_lease(
     connection: &mut crate::WriteConnection<'_>,
     job_id: crate::types::JobId,
     lease_id: crate::types::LeaseId,
 ) -> Result<ExpireLeaseOutcome, crate::Error> {
-    Ok(match expire_lease_detailed(connection, job_id, lease_id).await? {
-        ExpireLeaseDetailed::Requeued(job) => ExpireLeaseOutcome::Requeued(*job),
-        ExpireLeaseDetailed::WorkerLost { job, run, .. } => {
-            ExpireLeaseOutcome::WorkerLost { job: *job, run: *run }
-        },
-        ExpireLeaseDetailed::NotExpiredOrStale => ExpireLeaseOutcome::NotExpiredOrStale,
-    })
-}
-
-async fn expire_lease_detailed(
-    connection: &mut crate::WriteConnection<'_>,
-    job_id: crate::types::JobId,
-    lease_id: crate::types::LeaseId,
-) -> Result<ExpireLeaseDetailed, crate::Error> {
     let now = connection.now();
     let run_id: Option<crate::types::RunId> = crate::schema::jobs::table
         .filter(crate::schema::jobs::id.eq(job_id))
@@ -1829,7 +1928,7 @@ async fn expire_lease_detailed(
         .load_at_most_one(connection)
         .await?;
     let Some(run_id) = run_id else {
-        return Ok(ExpireLeaseDetailed::NotExpiredOrStale);
+        return Ok(ExpireLeaseOutcome::NotExpiredOrStale);
     };
     let run_row: RunRow = crate::schema::runs::table
         .filter(crate::schema::runs::id.eq(run_id))
@@ -1850,54 +1949,33 @@ async fn expire_lease_detailed(
         .load_at_most_one(connection)
         .await?;
     let Some(row) = row else {
-        return Ok(ExpireLeaseDetailed::NotExpiredOrStale);
+        return Ok(ExpireLeaseOutcome::NotExpiredOrStale);
     };
-    if *row.attempt < row.max_attempts.get() {
-        let requeued: JobRow = diesel::update(
-            crate::schema::jobs::table
-                .filter(crate::schema::jobs::id.eq(job_id))
-                .filter(crate::schema::jobs::lease_id.eq(lease_id))
-                .filter(crate::schema::jobs::state.eq_any([
-                    crate::types::ci::JobState::Leased,
-                    crate::types::ci::JobState::Running,
-                ])),
-        )
-        .set((
-            crate::schema::jobs::state.eq(crate::types::ci::JobState::Queued),
-            crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
-            crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
-            crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
-            crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
-            crate::schema::jobs::updated_at.eq(now),
-        ))
-        .returning(JobRow::as_select())
-        .get_one(connection)
-        .await?;
-        let job = JobRecord::from_row(requeued)?;
-        bump_run_version_locked(connection, &run_row).await?;
-        Ok(ExpireLeaseDetailed::Requeued(Box::new(job)))
-    } else {
-        let lost: JobRow = diesel::update(
-            crate::schema::jobs::table
-                .filter(crate::schema::jobs::id.eq(job_id))
-                .filter(crate::schema::jobs::lease_id.eq(lease_id))
-                .filter(crate::schema::jobs::state.eq_any([
-                    crate::types::ci::JobState::Leased,
-                    crate::types::ci::JobState::Running,
-                ])),
-        )
-        .set((
-            crate::schema::jobs::state.eq(crate::types::ci::JobState::WorkerLost),
-            crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
-            crate::schema::jobs::finished_at.eq(Some(now.get())),
-            crate::schema::jobs::updated_at.eq(now),
-        ))
-        .returning(JobRow::as_select())
-        .get_one(connection)
-        .await?;
-        let job = JobRecord::from_row(lost)?;
-        let (run, cascaded) = reconcile_run_state_locked(connection, run_row).await?;
-        Ok(ExpireLeaseDetailed::WorkerLost { job: Box::new(job), run: Box::new(run), cascaded })
+    let active = JobRecord::from_row(row)?;
+    let Some((worker_id, active_lease_id)) = active.lifecycle.active_lease() else {
+        unreachable!("query filtered jobs to leased or running state");
+    };
+    assert_eq!(active_lease_id, lease_id);
+    match release_or_lose_job_lease(
+        connection,
+        ActiveJobLease {
+            job_id,
+            worker_id,
+            lease_id,
+            attempt: active.attempt,
+            max_attempts: active.max_attempts,
+        },
+    )
+    .await?
+    {
+        LeaseReleaseOutcome::Requeued(job) => {
+            bump_run_version_locked(connection, &run_row).await?;
+            Ok(ExpireLeaseOutcome::Requeued(*job))
+        },
+        LeaseReleaseOutcome::WorkerLost(job) => {
+            let (run, _) = reconcile_run_state_locked(connection, run_row, None).await?;
+            Ok(ExpireLeaseOutcome::WorkerLost { job: *job, run })
+        },
     }
 }
 
@@ -1912,7 +1990,7 @@ pub async fn expire_stale_leases_detailed(
     batch: std::num::NonZeroU16,
 ) -> Result<ExpiredLeases, crate::Error> {
     let now = connection.now();
-    let mut expired: Vec<ExpiredLeaseRow> = crate::schema::jobs::table
+    let expired: Vec<ExpiredLeaseRow> = crate::schema::jobs::table
         .filter(
             crate::schema::jobs::state
                 .eq_any([crate::types::ci::JobState::Leased, crate::types::ci::JobState::Running]),
@@ -1923,34 +2001,118 @@ pub async fn expire_stale_leases_detailed(
         .load_page(connection, batch)
         .await?
         .into_rows();
-    expired.sort_by_key(|row| (row.run_id, row.id));
+    if expired.is_empty() {
+        return Ok(ExpiredLeases { total: 0, terminated: Vec::new() });
+    }
+    let mut by_run: std::collections::BTreeMap<
+        crate::types::RunId,
+        std::collections::BTreeMap<crate::types::JobId, crate::types::LeaseId>,
+    > = std::collections::BTreeMap::new();
+    for row in expired {
+        by_run.entry(row.run_id).or_default().insert(row.id, row.lease_id);
+    }
     let mut total = 0;
     let mut terminated = Vec::new();
-    for ExpiredLeaseRow { id: job_id, lease_id, .. } in expired {
-        match expire_lease_detailed(connection, job_id, lease_id).await? {
-            ExpireLeaseDetailed::Requeued(_) => {
-                total += 1;
-            },
-            ExpireLeaseDetailed::WorkerLost { job, run, cascaded } => {
-                total += 1;
-                let JobLifecycle::WorkerLost { worker_id, started_at, finished_at, .. } =
-                    job.lifecycle
-                else {
-                    unreachable!("WorkerLost variant holds JobLifecycle::WorkerLost");
-                };
-                terminated.push(TerminatedJobRef {
-                    job_id: job.id,
-                    run_id: job.run_id,
-                    job_name: job.name,
+    for (run_id, expected_leases) in by_run {
+        let run_row: RunRow = crate::schema::runs::table
+            .filter(crate::schema::runs::id.eq(run_id))
+            .select(RunRow::as_select())
+            .for_update()
+            .load_one(connection)
+            .await?;
+        let job_ids: Vec<crate::types::JobId> = expected_leases.keys().copied().collect();
+        let locked_rows: Vec<LockedExpiredLeaseRow> =
+            crate::schema::jobs::table
+                .filter(crate::schema::jobs::run_id.eq(run_id))
+                .filter(crate::schema::jobs::id.eq_any(&job_ids))
+                .filter(crate::schema::jobs::state.eq_any([
+                    crate::types::ci::JobState::Leased,
+                    crate::types::ci::JobState::Running,
+                ]))
+                .filter(crate::schema::jobs::lease_expires_at.le(now))
+                .select(LockedExpiredLeaseRow::as_select())
+                .order(crate::schema::jobs::id.asc())
+                .for_update()
+                .load_at_most(connection, RUN_JOBS_MAX)
+                .await?;
+        let mut requeue_ids: Vec<crate::types::JobId> = Vec::new();
+        let mut lost_ids: Vec<crate::types::JobId> = Vec::new();
+        let mut lost_terminated: Vec<TerminatedJobRef> = Vec::new();
+        let trigger_event = run_row.trigger_event;
+        for row in locked_rows {
+            if expected_leases.get(&row.id) != Some(&row.lease_id) {
+                continue;
+            }
+            if *row.attempt < row.max_attempts.get() {
+                requeue_ids.push(row.id);
+            } else {
+                let worker_id = row.worker_id.ok_or_else(|| {
+                    crate::Error::Query(diesel::result::Error::DeserializationError(
+                        format!("expired job {} has no worker_id", *row.id).into(),
+                    ))
+                })?;
+                lost_ids.push(row.id);
+                lost_terminated.push(TerminatedJobRef {
+                    job_id: row.id,
+                    run_id,
+                    job_name: row.name,
                     state: crate::types::TerminalJobState::WorkerLost,
-                    worker: Some(TerminatedJobWorker { worker_id, started_at }),
-                    finished_at,
-                    trigger_event: run.trigger.event(),
-                    github_check_run_id: job.github_check_run_id,
+                    worker: Some(TerminatedJobWorker { worker_id, started_at: row.started_at }),
+                    finished_at: now.get(),
+                    trigger_event,
+                    github_check_run_id: row.github_check_run_id,
                 });
-                terminated.extend(cascaded);
-            },
-            ExpireLeaseDetailed::NotExpiredOrStale => {},
+            }
+        }
+        if requeue_ids.is_empty() && lost_ids.is_empty() {
+            continue;
+        }
+        if !requeue_ids.is_empty() {
+            diesel::update(
+                crate::schema::jobs::table
+                    .filter(crate::schema::jobs::id.eq_any(&requeue_ids))
+                    .filter(crate::schema::jobs::state.eq_any([
+                        crate::types::ci::JobState::Leased,
+                        crate::types::ci::JobState::Running,
+                    ])),
+            )
+            .set((
+                crate::schema::jobs::state.eq(crate::types::ci::JobState::Queued),
+                crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
+                crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::updated_at.eq(now),
+            ))
+            .execute_exact(connection, requeue_ids.len())
+            .await?;
+            total += requeue_ids.len();
+        }
+        if !lost_ids.is_empty() {
+            diesel::update(
+                crate::schema::jobs::table
+                    .filter(crate::schema::jobs::id.eq_any(&lost_ids))
+                    .filter(crate::schema::jobs::state.eq_any([
+                        crate::types::ci::JobState::Leased,
+                        crate::types::ci::JobState::Running,
+                    ])),
+            )
+            .set((
+                crate::schema::jobs::state.eq(crate::types::ci::JobState::WorkerLost),
+                crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::finished_at.eq(Some(now.get())),
+                crate::schema::jobs::updated_at.eq(now),
+            ))
+            .execute_exact(connection, lost_ids.len())
+            .await?;
+            total += lost_ids.len();
+        }
+        if lost_ids.is_empty() {
+            bump_run_version_locked(connection, &run_row).await?;
+        } else {
+            let (_, cascaded) = reconcile_run_state_locked(connection, run_row, None).await?;
+            terminated.extend(lost_terminated);
+            terminated.extend(cascaded);
         }
     }
     Ok(ExpiredLeases { total, terminated })
@@ -1960,7 +2122,6 @@ pub(crate) async fn release_worker_leases(
     connection: &mut crate::WriteConnection<'_>,
     worker_id: crate::types::WorkerId,
 ) -> Result<Vec<TerminatedJobRef>, crate::Error> {
-    let now = connection.now();
     let active: Vec<WorkerActiveJobRow> = crate::schema::jobs::table
         .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
         .filter(
@@ -1989,60 +2150,38 @@ pub(crate) async fn release_worker_leases(
             .await?;
         let trigger_event = run_row.trigger_event;
         for job in jobs {
-            if *job.attempt < job.max_attempts.get() {
-                diesel::update(
-                    crate::schema::jobs::table
-                        .filter(crate::schema::jobs::id.eq(job.id))
-                        .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
-                        .filter(crate::schema::jobs::lease_id.eq(job.lease_id))
-                        .filter(crate::schema::jobs::state.eq_any([
-                            crate::types::ci::JobState::Leased,
-                            crate::types::ci::JobState::Running,
-                        ])),
-                )
-                .set((
-                    crate::schema::jobs::state.eq(crate::types::ci::JobState::Queued),
-                    crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
-                    crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
-                    crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
-                    crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
-                    crate::schema::jobs::updated_at.eq(now),
-                ))
-                .execute_one(connection)
-                .await?;
-            } else {
-                let started_at: Option<time::OffsetDateTime> = diesel::update(
-                    crate::schema::jobs::table
-                        .filter(crate::schema::jobs::id.eq(job.id))
-                        .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
-                        .filter(crate::schema::jobs::lease_id.eq(job.lease_id))
-                        .filter(crate::schema::jobs::state.eq_any([
-                            crate::types::ci::JobState::Leased,
-                            crate::types::ci::JobState::Running,
-                        ])),
-                )
-                .set((
-                    crate::schema::jobs::state.eq(crate::types::ci::JobState::WorkerLost),
-                    crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
-                    crate::schema::jobs::finished_at.eq(Some(now.get())),
-                    crate::schema::jobs::updated_at.eq(now),
-                ))
-                .returning(crate::schema::jobs::started_at)
-                .get_one(connection)
-                .await?;
-                terminated.push(TerminatedJobRef {
+            match release_or_lose_job_lease(
+                connection,
+                ActiveJobLease {
                     job_id: job.id,
-                    run_id,
-                    job_name: job.name,
-                    state: crate::types::TerminalJobState::WorkerLost,
-                    worker: Some(TerminatedJobWorker { worker_id, started_at }),
-                    finished_at: now.get(),
-                    trigger_event,
-                    github_check_run_id: job.github_check_run_id,
-                });
+                    worker_id,
+                    lease_id: job.lease_id,
+                    attempt: job.attempt,
+                    max_attempts: job.max_attempts,
+                },
+            )
+            .await?
+            {
+                LeaseReleaseOutcome::Requeued(..) => {},
+                LeaseReleaseOutcome::WorkerLost(lost) => {
+                    let JobLifecycle::WorkerLost { started_at, finished_at, .. } = lost.lifecycle
+                    else {
+                        unreachable!("WorkerLost outcome holds JobLifecycle::WorkerLost");
+                    };
+                    terminated.push(TerminatedJobRef {
+                        job_id: job.id,
+                        run_id,
+                        job_name: job.name,
+                        state: crate::types::TerminalJobState::WorkerLost,
+                        worker: Some(TerminatedJobWorker { worker_id, started_at }),
+                        finished_at,
+                        trigger_event,
+                        github_check_run_id: job.github_check_run_id,
+                    });
+                },
             }
         }
-        let (_, cascade_cancelled) = reconcile_run_state_locked(connection, run_row).await?;
+        let (_, cascade_cancelled) = reconcile_run_state_locked(connection, run_row, None).await?;
         terminated.extend(cascade_cancelled);
     }
     Ok(terminated)
@@ -2146,12 +2285,13 @@ pub async fn rerun_job(
     .get_one(connection)
     .await?;
     let job = JobRecord::from_row(requeued)?;
+    assert_eq!(job.run_id, run_row.id);
 
-    let next_version = next_run_version(run_row.version)?;
     let run_row = if matches!(
         run_row.state,
         crate::types::ci::RunState::Failed | crate::types::ci::RunState::Cancelled
     ) {
+        let next_version = next_run_version(run_row.version)?;
         let reopened_state = if run_row.started_at.is_some() {
             crate::types::ci::RunState::Running
         } else {
@@ -2169,14 +2309,7 @@ pub async fn rerun_job(
             .get_one(connection)
             .await?
     } else {
-        diesel::update(crate::schema::runs::table.filter(crate::schema::runs::id.eq(job.run_id)))
-            .set((
-                crate::schema::runs::version.eq(next_version),
-                crate::schema::runs::updated_at.eq(now),
-            ))
-            .returning(RunRow::as_select())
-            .get_one(connection)
-            .await?
+        update_run_version_locked(connection, &run_row).await?
     };
     let run = RunRecord::from_row(run_row)?;
     notify_run_changed(connection, run.id).await?;
@@ -2187,17 +2320,7 @@ async fn bump_run_version_locked(
     connection: &mut crate::WriteConnection<'_>,
     run_row: &RunRow,
 ) -> Result<RunRecord, crate::Error> {
-    let now = connection.now();
-    let next_version = next_run_version(run_row.version)?;
-    let updated: RunRow =
-        diesel::update(crate::schema::runs::table.filter(crate::schema::runs::id.eq(run_row.id)))
-            .set((
-                crate::schema::runs::version.eq(next_version),
-                crate::schema::runs::updated_at.eq(now),
-            ))
-            .returning(RunRow::as_select())
-            .get_one(connection)
-            .await?;
+    let updated = update_run_version_locked(connection, run_row).await?;
     notify_run_changed(connection, run_row.id).await?;
     RunRecord::from_row(updated)
 }
@@ -2205,21 +2328,35 @@ async fn bump_run_version_locked(
 async fn reconcile_run_state_locked(
     connection: &mut crate::WriteConnection<'_>,
     run_row: RunRow,
+    observed_flake_checks: Option<bool>,
 ) -> Result<(RunRecord, Vec<TerminatedJobRef>), crate::Error> {
     let now = connection.now();
     let run_id = run_row.id;
     let trigger_event = run_row.trigger_event;
     let next_version = next_run_version(run_row.version)?;
+    let next_flake_checks = observed_flake_checks.or(run_row.root_flake_has_x86_64_linux_checks);
     if run_row.state != crate::types::ci::RunState::Running {
-        let updated: RunRow =
-            diesel::update(crate::schema::runs::table.filter(crate::schema::runs::id.eq(run_id)))
-                .set((
-                    crate::schema::runs::version.eq(next_version),
-                    crate::schema::runs::updated_at.eq(now),
-                ))
-                .returning(RunRow::as_select())
-                .get_one(connection)
-                .await?;
+        assert_ne!(
+            run_row.state,
+            crate::types::ci::RunState::Succeeded,
+            "cannot reconcile succeeded run {}",
+            *run_id,
+        );
+        let updated: RunRow = diesel::update(
+            crate::schema::runs::table
+                .filter(crate::schema::runs::id.eq(run_id))
+                .filter(crate::schema::runs::version.eq(run_row.version)),
+        )
+        .set((
+            crate::schema::runs::version.eq(next_version),
+            crate::schema::runs::root_flake_has_x86_64_linux_checks.eq(next_flake_checks),
+            crate::schema::runs::updated_at.eq(now),
+        ))
+        .returning(RunRow::as_select())
+        .get_one(connection)
+        .await?;
+        assert_eq!(updated.id, run_id);
+        assert_eq!(updated.version, next_version);
         notify_run_changed(connection, run_id).await?;
         return Ok((RunRecord::from_row(updated)?, Vec::new()));
     }
@@ -2296,38 +2433,49 @@ async fn reconcile_run_state_locked(
                 | crate::types::ci::JobState::Running
         )
     });
-    let updated: RunRow = if any_active {
-        diesel::update(crate::schema::runs::table.filter(crate::schema::runs::id.eq(run_id)))
-            .set((
-                crate::schema::runs::version.eq(next_version),
-                crate::schema::runs::updated_at.eq(now),
-            ))
-            .returning(RunRow::as_select())
-            .get_one(connection)
-            .await?
-    } else if jobs.iter().all(|job| job.state == crate::types::ci::JobState::Succeeded) {
-        diesel::update(crate::schema::runs::table.filter(crate::schema::runs::id.eq(run_id)))
-            .set((
-                crate::schema::runs::state.eq(crate::types::ci::RunState::Succeeded),
-                crate::schema::runs::finished_at.eq(Some(now.get())),
-                crate::schema::runs::version.eq(next_version),
-                crate::schema::runs::updated_at.eq(now),
-            ))
-            .returning(RunRow::as_select())
-            .get_one(connection)
-            .await?
+    if any_active {
+        let updated: RunRow = diesel::update(
+            crate::schema::runs::table
+                .filter(crate::schema::runs::id.eq(run_id))
+                .filter(crate::schema::runs::state.eq(crate::types::ci::RunState::Running))
+                .filter(crate::schema::runs::version.eq(run_row.version)),
+        )
+        .set((
+            crate::schema::runs::version.eq(next_version),
+            crate::schema::runs::root_flake_has_x86_64_linux_checks.eq(next_flake_checks),
+            crate::schema::runs::updated_at.eq(now),
+        ))
+        .returning(RunRow::as_select())
+        .get_one(connection)
+        .await?;
+        assert_eq!(updated.id, run_id);
+        assert_eq!(updated.version, next_version);
+        notify_run_changed(connection, run_id).await?;
+        return Ok((RunRecord::from_row(updated)?, cascade_cancelled));
+    }
+    let final_state = if jobs.iter().all(|job| job.state == crate::types::ci::JobState::Succeeded) {
+        crate::types::ci::RunState::Succeeded
     } else {
-        diesel::update(crate::schema::runs::table.filter(crate::schema::runs::id.eq(run_id)))
-            .set((
-                crate::schema::runs::state.eq(crate::types::ci::RunState::Failed),
-                crate::schema::runs::finished_at.eq(Some(now.get())),
-                crate::schema::runs::version.eq(next_version),
-                crate::schema::runs::updated_at.eq(now),
-            ))
-            .returning(RunRow::as_select())
-            .get_one(connection)
-            .await?
+        crate::types::ci::RunState::Failed
     };
+    let updated: RunRow = diesel::update(
+        crate::schema::runs::table
+            .filter(crate::schema::runs::id.eq(run_id))
+            .filter(crate::schema::runs::state.eq(crate::types::ci::RunState::Running))
+            .filter(crate::schema::runs::version.eq(run_row.version)),
+    )
+    .set((
+        crate::schema::runs::state.eq(final_state),
+        crate::schema::runs::finished_at.eq(Some(now.get())),
+        crate::schema::runs::version.eq(next_version),
+        crate::schema::runs::root_flake_has_x86_64_linux_checks.eq(next_flake_checks),
+        crate::schema::runs::updated_at.eq(now),
+    ))
+    .returning(RunRow::as_select())
+    .get_one(connection)
+    .await?;
+    assert_eq!(updated.id, run_id);
+    assert_eq!(updated.version, next_version);
     notify_run_changed(connection, run_id).await?;
     Ok((RunRecord::from_row(updated)?, cascade_cancelled))
 }
@@ -2366,31 +2514,72 @@ impl From<JobLogChunkRow> for JobLogChunk {
     }
 }
 
+type JobLogChunkOctetLength =
+    crate::queries::sql_functions::chunk_octet_length<crate::schema::job_log_chunks::data>;
+type JobLogMaxSeq =
+    crate::queries::sql_functions::max_non_negative_bigint<crate::schema::job_log_chunks::seq>;
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::job_log_chunks, check_for_backend(diesel::pg::Pg))]
+struct JobLogTailMetaRow {
+    seq: crate::types::NonNegativeBigint,
+    byte_offset: crate::types::NonNegativeInteger,
+    #[diesel(
+        select_expression = crate::queries::sql_functions::chunk_octet_length(
+            crate::schema::job_log_chunks::data
+        )
+    )]
+    #[diesel(select_expression_type = JobLogChunkOctetLength)]
+    data_len: i32,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::job_log_chunks, check_for_backend(diesel::pg::Pg))]
+struct JobLogLatestSeqRow {
+    job_id: crate::types::JobId,
+    #[diesel(
+        select_expression = crate::queries::sql_functions::max_non_negative_bigint(
+            crate::schema::job_log_chunks::seq
+        )
+    )]
+    #[diesel(select_expression_type = JobLogMaxSeq)]
+    latest_seq: Option<crate::types::NonNegativeBigint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogChunkInput {
+    pub stream: crate::types::ci::JobLogStream,
+    pub data: crate::types::ci::JobLogChunkData,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AppendedLogChunk {
-    pub seq: crate::types::NonNegativeBigint,
-    pub byte_offset: crate::types::NonNegativeInteger,
+pub struct AppendedLogChunks {
+    pub chunks_accepted: u64,
+    pub last_seq: Option<crate::types::NonNegativeBigint>,
+    pub total_bytes: crate::types::NonNegativeInteger,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
-pub enum AppendLogChunkOutcome {
-    Appended(AppendedLogChunk),
+pub enum AppendLogChunksOutcome {
+    Appended(AppendedLogChunks),
     StaleLease,
-    ByteCapExceeded {
-        last_seq: Option<crate::types::NonNegativeBigint>,
-        total_bytes: crate::types::NonNegativeInteger,
-    },
 }
 
-pub async fn append_log_chunk(
+pub async fn append_log_chunks(
     connection: &mut crate::WriteConnection<'_>,
     worker_id: crate::types::WorkerId,
     job_id: crate::types::JobId,
     lease_id: crate::types::LeaseId,
-    stream: crate::types::ci::JobLogStream,
-    data: &crate::types::ci::JobLogChunkData,
-) -> Result<AppendLogChunkOutcome, crate::Error> {
+    chunks: &[LogChunkInput],
+) -> Result<AppendLogChunksOutcome, crate::Error> {
+    assert!(!chunks.is_empty(), "append_log_chunks requires at least one chunk");
+    assert!(
+        chunks.len() <= usize::from(LOG_CHUNKS_APPEND_MAX),
+        "append_log_chunks exceeded LOG_CHUNKS_APPEND_MAX: {}",
+        chunks.len()
+    );
     let now = connection.now();
     let fenced: Option<crate::types::JobId> = crate::schema::jobs::table
         .filter(crate::schema::jobs::id.eq(job_id))
@@ -2407,51 +2596,66 @@ pub async fn append_log_chunk(
         .load_at_most_one(connection)
         .await?;
     if fenced.is_none() {
-        return Ok(AppendLogChunkOutcome::StaleLease);
+        return Ok(AppendLogChunksOutcome::StaleLease);
     }
-    let last: Option<JobLogChunkRow> = crate::schema::job_log_chunks::table
+    let last: Option<JobLogTailMetaRow> = crate::schema::job_log_chunks::table
         .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
-        .select(JobLogChunkRow::as_select())
+        .select(JobLogTailMetaRow::as_select())
         .order(crate::schema::job_log_chunks::seq.desc())
         .load_up_to(connection, std::num::NonZeroU16::MIN)
         .await?
         .into_iter()
         .next();
-    let (prev_seq, next_seq_raw, next_offset_raw) = match last {
+    let (mut last_seq, mut next_seq_raw, mut next_offset_raw) = match last {
         None => (None, 0_i64, 0_i32),
-        Some(prev) => {
-            let prev_len = i32::try_from(prev.data.as_bytes().len())
-                .unwrap_or_else(|_| unreachable!("log chunk max size 65536 fits in i32"));
-            (
-                Some(prev.seq),
-                (*prev.seq).saturating_add(1),
-                (*prev.byte_offset).saturating_add(prev_len),
-            )
-        },
+        Some(prev) => (
+            Some(prev.seq),
+            (*prev.seq).saturating_add(1),
+            (*prev.byte_offset).saturating_add(prev.data_len),
+        ),
     };
-    let chunk_len = i32::try_from(data.as_bytes().len())
-        .unwrap_or_else(|_| unreachable!("log chunk max size 65536 fits in i32"));
-    if next_offset_raw.saturating_add(chunk_len) > crate::types::ci::JOB_LOG_TOTAL_BYTES_MAX {
-        let total_bytes = crate::types::NonNegativeInteger::try_from(next_offset_raw)
-            .unwrap_or_else(|_| unreachable!("byte offset is non-negative"));
-        return Ok(AppendLogChunkOutcome::ByteCapExceeded { last_seq: prev_seq, total_bytes });
-    }
-    let seq =
-        crate::types::NonNegativeBigint::try_from(next_seq_raw).unwrap_or_else(|_| unreachable!());
-    let byte_offset = crate::types::NonNegativeInteger::try_from(next_offset_raw)
-        .unwrap_or_else(|_| unreachable!());
-    diesel::insert_into(crate::schema::job_log_chunks::table)
-        .values((
+    let mut rows = Vec::with_capacity(chunks.len());
+    let mut truncated = false;
+    for chunk in chunks {
+        let chunk_len = i32::try_from(chunk.data.as_bytes().len())
+            .unwrap_or_else(|_| unreachable!("log chunk max size 65536 fits in i32"));
+        if next_offset_raw.saturating_add(chunk_len) > crate::types::ci::JOB_LOG_TOTAL_BYTES_MAX {
+            truncated = true;
+            break;
+        }
+        let seq = crate::types::NonNegativeBigint::try_from(next_seq_raw)
+            .unwrap_or_else(|_| unreachable!());
+        let byte_offset = crate::types::NonNegativeInteger::try_from(next_offset_raw)
+            .unwrap_or_else(|_| unreachable!());
+        rows.push((
             crate::schema::job_log_chunks::job_id.eq(job_id),
             crate::schema::job_log_chunks::seq.eq(seq),
-            crate::schema::job_log_chunks::stream.eq(stream),
-            crate::schema::job_log_chunks::data.eq(data),
+            crate::schema::job_log_chunks::stream.eq(chunk.stream),
+            crate::schema::job_log_chunks::data.eq(&chunk.data),
             crate::schema::job_log_chunks::byte_offset.eq(byte_offset),
             crate::schema::job_log_chunks::created_at.eq(now),
-        ))
-        .execute_one(connection)
-        .await?;
-    Ok(AppendLogChunkOutcome::Appended(AppendedLogChunk { seq, byte_offset }))
+        ));
+        last_seq = Some(seq);
+        next_seq_raw = next_seq_raw.saturating_add(1);
+        next_offset_raw = next_offset_raw.saturating_add(chunk_len);
+    }
+    let accepted = rows.len();
+    if accepted > 0 {
+        diesel::insert_into(crate::schema::job_log_chunks::table)
+            .values(rows)
+            .execute_exact(connection, accepted)
+            .await?;
+    }
+    let chunks_accepted =
+        u64::try_from(accepted).unwrap_or_else(|_| unreachable!("batch len fits in u64"));
+    let total_bytes = crate::types::NonNegativeInteger::try_from(next_offset_raw)
+        .unwrap_or_else(|_| unreachable!("byte offset is non-negative"));
+    Ok(AppendLogChunksOutcome::Appended(AppendedLogChunks {
+        chunks_accepted,
+        last_seq,
+        total_bytes,
+        truncated,
+    }))
 }
 
 pub async fn job_exists(
@@ -2540,20 +2744,31 @@ pub async fn read_job_log_cursors(
             .map(|row| (row.id, row.version))
             .collect()
     };
+    let state_job_ids: Vec<crate::types::JobId> = states.iter().map(|row| row.id).collect();
+    let latest_seqs: std::collections::BTreeMap<
+        crate::types::JobId,
+        crate::types::NonNegativeBigint,
+    > = if state_job_ids.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        let seq_limit = u16::try_from(state_job_ids.len())
+            .unwrap_or_else(|_| unreachable!("state_job_ids.len() <= limit"));
+        crate::schema::job_log_chunks::table
+            .filter(crate::schema::job_log_chunks::job_id.eq_any(&state_job_ids))
+            .group_by(crate::schema::job_log_chunks::job_id)
+            .select(JobLogLatestSeqRow::as_select())
+            .load_at_most(connection, seq_limit)
+            .await?
+            .into_iter()
+            .filter_map(|row| row.latest_seq.map(|seq| (row.job_id, seq)))
+            .collect()
+    };
     let mut out = Vec::with_capacity(states.len());
     for JobIdRunStateRow { id: job_id, run_id, state: job_state } in states {
         let Some(&run_version) = run_versions.get(&run_id) else {
             continue;
         };
-        let latest_seq: Option<crate::types::NonNegativeBigint> =
-            crate::schema::job_log_chunks::table
-                .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
-                .select(crate::schema::job_log_chunks::seq)
-                .order(crate::schema::job_log_chunks::seq.desc())
-                .load_up_to(connection, std::num::NonZeroU16::MIN)
-                .await?
-                .into_iter()
-                .next();
+        let latest_seq = latest_seqs.get(&job_id).copied();
         out.push((job_id, JobLogCursor { job_state, run_version, latest_seq }));
     }
     Ok(out)
