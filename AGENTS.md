@@ -97,7 +97,8 @@ system, for example `x86_64-linux` or `aarch64-darwin`):
   invariants)
 - CI `dev deny`: `dev deny` (RustSec advisories, banned crates, allowed sources)
 - CI `dev lint`: `dev lint` (`statix`, `deadnix`, `buf`, `ast-grep`, comments, layers;
-  CI runs `dev lint --against HEAD^1`)
+  CI runs `dev lint --against <base>`, using `github.event.before` on pushes and `HEAD^1`
+  on other events)
 - Scheduled `dev vulnix`: `dev vulnix` (runtime closure NVD vulnerability scan)
 
 Additional `dev` commands (`dev help` lists all):
