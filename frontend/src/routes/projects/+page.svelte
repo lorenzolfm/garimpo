@@ -41,9 +41,16 @@
       class="rounded-control border border-border-default bg-surface-subtle px-1.5 py-0.5 font-mono
              text-xs text-fg-primary"
     >
-      nix flake check -L
+      nix-eval
     </code>
-    on a branch head (or a commit you paste) for the next free worker.
+    on a branch head (or a commit you paste) to evaluate flake checks and
+    <code
+      class="rounded-control border border-border-default bg-surface-subtle px-1.5 py-0.5 font-mono
+             text-xs text-fg-primary"
+    >
+      ci.toml
+    </code>
+    steps across free workers.
   </PageHeader>
 
   {#if data.problem}
