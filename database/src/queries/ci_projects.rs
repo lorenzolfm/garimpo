@@ -29,6 +29,7 @@ pub struct Project {
     pub trust_policy: crate::types::ci::TrustPolicy,
     pub default_labels: crate::types::ci::Labels,
     pub config_override_toml: Option<crate::types::ci::ConfigToml>,
+    pub cache_name: Option<crate::types::nix_cache::NixCacheName>,
     pub enabled: bool,
     pub managed_in_git: bool,
     pub created_at: time::OffsetDateTime,
@@ -68,6 +69,7 @@ struct ProjectRow {
     allow_forks: bool,
     default_labels: crate::types::ci::Labels,
     config_override_toml: Option<crate::types::ci::ConfigToml>,
+    cache_name: Option<crate::types::nix_cache::NixCacheName>,
     enabled: bool,
     managed_in_git: Option<crate::types::Tautology>,
     created_at: time::OffsetDateTime,
@@ -91,6 +93,7 @@ impl Project {
             allow_forks,
             default_labels,
             config_override_toml,
+            cache_name,
             enabled,
             managed_in_git,
             created_at,
@@ -119,6 +122,7 @@ impl Project {
             trust_policy,
             default_labels,
             config_override_toml,
+            cache_name,
             enabled,
             managed_in_git: managed_in_git.is_some(),
             created_at,
@@ -138,6 +142,7 @@ pub struct UpsertProjectInput {
     pub trust_policy: crate::types::ci::TrustPolicy,
     pub default_labels: crate::types::ci::Labels,
     pub config_override_toml: Option<crate::types::ci::ConfigToml>,
+    pub cache_name: Option<crate::types::nix_cache::NixCacheName>,
     pub enabled: bool,
 }
 
@@ -241,6 +246,7 @@ pub async fn upsert_project(
             crate::schema::projects::default_labels.eq(&input.default_labels),
             crate::schema::projects::synced_config_toml.eq(None::<crate::types::ci::ConfigToml>),
             crate::schema::projects::config_override_toml.eq(input.config_override_toml.as_ref()),
+            crate::schema::projects::cache_name.eq(input.cache_name.as_ref()),
             crate::schema::projects::enabled.eq(input.enabled),
             crate::schema::projects::managed_in_git.eq(None::<crate::types::Tautology>),
             crate::schema::projects::mode.eq(Some(crate::types::ProjectMode::Gate)),
@@ -260,6 +266,7 @@ pub async fn upsert_project(
             crate::schema::projects::allow_forks.eq(allow_forks),
             crate::schema::projects::default_labels.eq(&input.default_labels),
             crate::schema::projects::config_override_toml.eq(input.config_override_toml.as_ref()),
+            crate::schema::projects::cache_name.eq(input.cache_name.as_ref()),
             crate::schema::projects::enabled.eq(input.enabled),
             crate::schema::projects::updated_at.eq(now),
         ));
@@ -342,6 +349,7 @@ pub struct DeclaredProject {
     pub trust_policy: crate::types::ci::TrustPolicy,
     pub default_labels: crate::types::ci::Labels,
     pub config_override_toml: Option<crate::types::ci::ConfigToml>,
+    pub cache_name: Option<crate::types::nix_cache::NixCacheName>,
     pub enabled: bool,
 }
 
@@ -604,6 +612,7 @@ pub async fn reconcile_git_projects(
                     crate::schema::projects::default_labels.eq(&entry.default_labels),
                     crate::schema::projects::config_override_toml
                         .eq(entry.config_override_toml.as_ref()),
+                    crate::schema::projects::cache_name.eq(entry.cache_name.as_ref()),
                     crate::schema::projects::enabled.eq(entry.enabled),
                     crate::schema::projects::managed_in_git.eq(Some(crate::types::Tautology)),
                     crate::schema::projects::updated_at.eq(now),
@@ -634,6 +643,7 @@ pub async fn reconcile_git_projects(
                             .eq(None::<crate::types::ci::ConfigToml>),
                         crate::schema::projects::config_override_toml
                             .eq(entry.config_override_toml.as_ref()),
+                        crate::schema::projects::cache_name.eq(entry.cache_name.as_ref()),
                         crate::schema::projects::enabled.eq(entry.enabled),
                         crate::schema::projects::managed_in_git.eq(Some(crate::types::Tautology)),
                         crate::schema::projects::created_at.eq(now),

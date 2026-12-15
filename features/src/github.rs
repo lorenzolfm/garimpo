@@ -1659,6 +1659,7 @@ mod tests {
                     trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
                     default_labels: database::types::ci::Labels::empty(),
                     config_override_toml: None,
+                    cache_name: None,
                     enabled: true,
                     managed_in_git: true,
                     created_at: now,

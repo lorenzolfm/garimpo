@@ -18,6 +18,7 @@ pub mod proto {
 }
 
 pub mod agent;
+pub mod cache_push;
 mod job;
 pub mod options;
 mod process;
