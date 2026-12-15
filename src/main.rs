@@ -31,7 +31,10 @@ const _: () =
 const _: () =
     assert!(garimpo::outbox::FINISHED_WITHIN.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
 
-const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < crate::shutdown::FLUSH_MAX.as_nanos());
+const _: () = assert!(
+    telemetry::EXPORT_TIMEOUT.as_nanos() + crate::shutdown::STDOUT_FLUSH_MIN.as_nanos()
+        < crate::shutdown::FLUSH_MAX.as_nanos()
+);
 
 #[tokio::main]
 async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
@@ -93,6 +96,14 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 .await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Insight(command)) => {
+            crate::commands::admin_insight(crate::environment::Settings::read()?, command).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Cache(command)) => {
+            crate::commands::admin_cache(crate::environment::Settings::read()?, command).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
         crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(options)) => {
             let settings = crate::environment::SentinelSettings::read()?;
             Ok(crate::commands::sentinel_sweep(settings, options).await?)
@@ -108,6 +119,7 @@ async fn serve(
         rest_socket,
         mcp_socket,
         admin_grpc_socket,
+        cache,
         webhook,
         github_app,
         projects_file,
@@ -166,7 +178,14 @@ async fn serve(
             let minter: std::sync::Arc<dyn features::github::CloneTokenMinter> = cloned;
             minter
         });
+    let accessible_repo_lister: Option<std::sync::Arc<dyn features::github::AccessibleRepoLister>> =
+        github_client.as_ref().map(|client| {
+            let cloned = std::sync::Arc::clone(client);
+            let lister: std::sync::Arc<dyn features::github::AccessibleRepoLister> = cloned;
+            lister
+        });
     let mcp_state = handlers::mcp::McpState::new(databases.public.pool());
+    let cache_cipher = std::sync::Arc::clone(&cipher);
     let state = handlers::state::AppState {
         database: databases.public.pool(),
         cipher,
@@ -174,6 +193,7 @@ async fn serve(
         run_watch,
         job_logs_watch,
         clone_token_minter,
+        accessible_repo_lister,
     };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
@@ -272,7 +292,32 @@ async fn serve(
                 },
                 None => None,
             };
-            Ok::<_, Box<dyn std::error::Error>>((grpc, rest, mcp, admin_grpc, webhook_listener))
+            let cache_listener = match cache {
+                Some(crate::environment::CacheSettings { socket: Some(socket), dir }) => {
+                    let store = garimpo::cache::store::LocalNarStore::new(dir);
+                    store.ensure_ready()?;
+                    let listener = bind("cache", "CACHE_SOCKET", socket).await?;
+                    let nar_reader: std::sync::Arc<dyn features::nix_cache::NarReader> =
+                        std::sync::Arc::new(store);
+                    Some((
+                        listener,
+                        handlers::rest::cache::CacheState {
+                            database: databases.public.pool(),
+                            cipher: cache_cipher,
+                            nar_reader,
+                        },
+                    ))
+                },
+                Some(crate::environment::CacheSettings { socket: None, .. }) | None => None,
+            };
+            Ok::<_, Box<dyn std::error::Error>>((
+                grpc,
+                rest,
+                mcp,
+                admin_grpc,
+                webhook_listener,
+                cache_listener,
+            ))
         };
         let bound = tokio::select! {
             biased;
@@ -281,7 +326,7 @@ async fn serve(
             },
             bound = bind_all => bound,
         };
-        let (grpc, rest, mcp, admin_grpc, webhook_listener) = match bound {
+        let (grpc, rest, mcp, admin_grpc, webhook_listener, cache_listener) = match bound {
             Ok(listeners) => listeners,
             Err(error) => break 'ran failed(&error),
         };
@@ -296,8 +341,13 @@ async fn serve(
         });
         let (leader_outbox, leader_sessions, leader_draining) =
             (databases.outbox.clone(), databases.sessions.clone(), draining.clone());
-        let (cron_context, crons_draining) =
-            (garimpo::cron::Context { database: databases.crons.clone() }, draining.clone());
+        let (cron_context, crons_draining) = (
+            garimpo::cron::Context {
+                database: databases.crons.clone(),
+                github: github_client.clone(),
+            },
+            draining.clone(),
+        );
         tasks.spawn("crons", |stop| {
             garimpo::cron::run(schedule, cron_context, crons_draining, stop)
         });
@@ -319,6 +369,9 @@ async fn serve(
         tasks.spawn("MCP", |stop| serve::mcp(mcp, mcp_state, stop.closed()));
         if let Some((listener, webhook_state)) = webhook_listener {
             tasks.spawn("webhook", |stop| serve::webhook(listener, webhook_state, stop.closed()));
+        }
+        if let Some((listener, cache_state)) = cache_listener {
+            tasks.spawn("cache", |stop| serve::cache(listener, cache_state, stop.closed()));
         }
         if let Some((path, initial)) = projects_watch {
             let projects_database = databases.public.clone();
@@ -363,16 +416,22 @@ async fn serve(
         Ran::Failed { flush_by } => (std::process::ExitCode::FAILURE, flush_by),
         Ran::Interrupted(signal) => {
             tracing::error!(signal = signal.name(), "a second signal, so the process exits now");
+            let (exporters, stdout) = telemetry.split();
+            let flush = crate::shutdown::STDOUT_FLUSH_MIN;
+            drop(tokio::task::spawn_blocking(move || stdout.shutdown(flush)).await);
+            std::mem::forget(exporters);
             std::process::exit(1);
         },
     };
 
     databases.close();
     let within = flush_by.saturating_duration_since(tokio::time::Instant::now());
-    if within.is_zero() {
+    let otlp_within = within.saturating_sub(crate::shutdown::STDOUT_FLUSH_MIN);
+    if otlp_within.is_zero() {
         tracing::warn!("no time left to flush the telemetry");
     }
-    let flushed = tokio::task::spawn_blocking(move || telemetry.shutdown(within)).await;
+    let (exporters, stdout) = telemetry.split();
+    let flushed = tokio::task::spawn_blocking(move || exporters.shutdown(otlp_within)).await;
     match flushed {
         Ok(Ok(())) => {},
         Ok(Err(error)) => {
@@ -382,6 +441,10 @@ async fn serve(
             tracing::warn!(target: telemetry::STDOUT_ALONE, %error, "telemetry's shutdown failed");
         },
     }
+    let left = flush_by
+        .saturating_duration_since(tokio::time::Instant::now())
+        .max(crate::shutdown::STDOUT_FLUSH_MIN);
+    drop(tokio::task::spawn_blocking(move || stdout.shutdown(left)).await);
     Ok(code)
 }
 
