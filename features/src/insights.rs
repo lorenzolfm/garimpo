@@ -1,10 +1,12 @@
 pub const BASELINE_DAYS_DEFAULT: u16 = 30;
 pub const BASELINE_DAYS_MAX: u16 = 365;
 pub const WEEKLY_RECHECK_DAYS: i64 = 7;
+const ISSUE_FETCH_CONCURRENCY_MAX: usize = 8;
 
 const _: () = assert!(BASELINE_DAYS_DEFAULT >= 1);
 const _: () = assert!(BASELINE_DAYS_DEFAULT <= BASELINE_DAYS_MAX);
 const _: () = assert!(WEEKLY_RECHECK_DAYS == 7);
+const _: () = assert!(ISSUE_FETCH_CONCURRENCY_MAX >= 1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BaselineDaysError;
@@ -345,16 +347,37 @@ pub async fn reflect_once(
             .await?;
         let mut closed_to_track: Vec<(database::types::InsightId, time::OffsetDateTime)> =
             Vec::new();
-        for entry in &open_with_issues {
-            match fetcher
-                .fetch_issue_state(
+        let mut pending = open_with_issues.iter();
+        let mut in_flight =
+            Vec::with_capacity(ISSUE_FETCH_CONCURRENCY_MAX.min(open_with_issues.len()));
+        loop {
+            while in_flight.len() < ISSUE_FETCH_CONCURRENCY_MAX {
+                let Some(entry) = pending.next() else {
+                    break;
+                };
+                let future = fetcher.fetch_issue_state(
                     &entry.github_owner,
                     &entry.github_repo,
                     entry.installation_id,
                     entry.github_issue_number,
-                )
-                .await
-            {
+                );
+                in_flight.push((entry, future));
+            }
+            assert!(in_flight.len() <= ISSUE_FETCH_CONCURRENCY_MAX);
+            if in_flight.is_empty() {
+                break;
+            }
+            let (entry, result) = std::future::poll_fn(|cx| {
+                for index in 0..in_flight.len() {
+                    if let std::task::Poll::Ready(outcome) = in_flight[index].1.as_mut().poll(cx) {
+                        let (completed_entry, _) = in_flight.swap_remove(index);
+                        return std::task::Poll::Ready((completed_entry, outcome));
+                    }
+                }
+                std::task::Poll::Pending
+            })
+            .await;
+            match result {
                 Ok(IssueState::Closed { closed_at }) => {
                     closed_to_track.push((entry.insight_id, closed_at));
                 },
@@ -372,6 +395,7 @@ pub async fn reflect_once(
                 },
             }
         }
+        closed_to_track.sort_unstable_by_key(|&(insight_id, _)| *insight_id);
         if !closed_to_track.is_empty() {
             let started = pool
                 .write(async move |connection| {

@@ -796,3 +796,305 @@ async fn postgres_rejects_illegal_insight_states_and_transitions() {
 
     close.close();
 }
+
+const TEST_GITHUB_PKCS1_BODY: &str = concat!(
+    "MIIEowIBAAKCAQEAsLlVmiqtgAiSOIzJwUXwnNgXTW7g9ylwlWY9cif/Iws20EJ5",
+    "6uYBxto4b1eq6VjHeb/OHVyk3Aq/LkOqC3zVJ0IvRTIK2xAU4o6OhAoSY1nb0wdd",
+    "kIox2uPp3Zji9WnfuZ6Qr7zsCEKAEvLOE2KMcvp+865SCk/UBC1KjFbgnRDOM5yF",
+    "DAFIIh3Qlg3MwajY5iq+VDFHblDcZXCocbmQFk1Q138tpPYYDN5srXYpzBp+r4TH",
+    "qDyL9iihactCn4I0wgSDWCSZpYMpbXO/6CwqubPwIBoHZneKbqdwgm/z4KvSnjN3",
+    "fXUip0aR2hncJ6Sq2Miz+eY/EkjqQG7InzYNBwIDAQABAoIBABf0x7niVyqn/spT",
+    "q3XbuUZJtL72bOCUaYKXHXVAHsHtXzzUBhrlmxANvOC7DZwcQM4sRhCM4nxBqLDo",
+    "00BDZ9GukyHaKsaPY4VitccIZn25TKdKtFBHq4J0qtszQnDqLT3IVOy9u3FTMnFf",
+    "ILhX/5oGgvcdhlmHgMIgMZ7cmA4yYwz7oa0ogXjtbFYp/edh5kEqcai7pNt8h/M4",
+    "ZmOu0bnwf5ucHxtK5WvkywZzh63bru3M0+XNuJ2tkLb96zvTkqcAqylX3cQu6g3O",
+    "ztClFMcZJoxOD5S4qIpzJ72P4ahwMklS3xKnUQngC2LQksP/ubznaEI+dYTBlyLh",
+    "2sQ7KsECgYEA6wz35Qo9S4nbezstJT+GR7MVWRccF4MPPQElwbSAnP/dJnx7XuCX",
+    "gQ+62ark0ZPnFINkc9MtXxZD1xO+BgFbZBHnFhCPQFPVioAhWOqp64OA/H3ZRsOn",
+    "7yIgPLqzUq2bzvarq9ygtQc4LbDxUcajtzbv3BaqAtIpeRY22YLc7w8CgYEAwHmO",
+    "L/K37Gqlie1Pa6WkTn0thPWyedPu4TbeZF+1gjkRfVeQlM50eCITH2wwzska9Mqe",
+    "1ncSrcGhwN5VGNX5Nve2jLBFRDl0CjdpUl+3V6RzViReJd9RPdiU+IOghyQGXnAr",
+    "sERR1/qfPbIXqqLc0v6Z4EEYvbbBKOGS8dEkAokCgYAh7qRWz0yb/BHQT3Gr/+it",
+    "rx+01c47YrMvdlvyA9HRWGqfpLbWsouMmS27QJ151+UzI+i7g8/3+yneAb6b9VQx",
+    "NRhsKgXUHoYkUWz+/hl7o2dai/xy58n1jrKisb0zgVaN4TRVQit9Fsa4aePcj1WR",
+    "HIAyAJ+Yeqh8D4XpjqfAZwKBgQCR55NxpXznKrDyLYLXB2nWVe37rITu9UlQUFel",
+    "nyfo33nymj5vj1Ga/7mfSFR3bNuSVUazLPBr5yzHF8NKYGna0U0AuV7IqQTd+cNN",
+    "PmGtfmwwEMGN1Aux5kyHVsCJsTViwYVcyW2BW+r6ydZG886R446iALbQmYkzhEvw",
+    "I6o4gQKBgH6mGwLYH0ri8WNrOwlGp1yZKR1Yh49nDcWbgB3vWeqHgpnqm0d2Tme9",
+    "gHMD4cnG+pdSSXpZHVLyuy2tIzPbtzotLfnB739WS+IH/kJvw/3sMSYtsA40q05t",
+    "0XeOVQY63S8dsNCZuRLu5H6f1AquwhM+Ht62I2QyPsaLvSQVFPK4",
+);
+
+fn test_github_private_key() -> garimpo::github::AppPrivateKey {
+    let pem = format!(
+        "-----BEGIN {}-----\n{}\n-----END {}-----\n",
+        "RSA PRIVATE KEY", TEST_GITHUB_PKCS1_BODY, "RSA PRIVATE KEY"
+    );
+    garimpo::github::AppPrivateKey::from_pem(&pem).unwrap()
+}
+
+struct ConcurrencyTrackingFetcher {
+    in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    max_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    closed_at: time::OffsetDateTime,
+    delay: std::time::Duration,
+}
+
+impl features::insights::IssueStatusFetcher for ConcurrencyTrackingFetcher {
+    fn fetch_issue_state<'a>(
+        &'a self,
+        _owner: &'a database::types::ci::GithubLogin,
+        _repo: &'a database::types::ci::GithubRepoName,
+        _installation_id: Option<database::types::PositiveBigint>,
+        issue_number: database::types::PositiveInteger,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        features::insights::IssueState,
+                        features::insights::IssueFetchError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        let in_flight = std::sync::Arc::clone(&self.in_flight);
+        let max_in_flight = std::sync::Arc::clone(&self.max_in_flight);
+        let closed_at = self.closed_at;
+        let delay = self.delay;
+        let issue = *issue_number;
+        Box::pin(async move {
+            let active = in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            max_in_flight.fetch_max(active, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(delay).await;
+            in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            if issue <= 20 {
+                Ok(features::insights::IssueState::Closed { closed_at })
+            } else if issue <= 22 {
+                Ok(features::insights::IssueState::Open)
+            } else {
+                Err(features::insights::IssueFetchError::new(format!(
+                    "simulated failure for issue {issue}"
+                )))
+            }
+        })
+    }
+}
+
+async fn seed_open_insights(pool: &database::Pool, issue_numbers: std::ops::RangeInclusive<i32>) {
+    let check = database::types::ci::JobName::parse("clippy".to_owned()).unwrap();
+    for issue in issue_numbers {
+        let input = features::insights::CreateInsightInput {
+            project_slug: database::types::ci::CiSlug::parse("garimpo".to_owned()).unwrap(),
+            target: database::types::insights::InsightTarget::try_new(
+                database::types::insights::InsightMetric::JobDurationP95,
+                database::types::insights::InsightScope::Check(check.clone()),
+            )
+            .unwrap(),
+            title: database::types::insights::InsightTitle::parse(format!("Insight #{issue}"))
+                .unwrap(),
+            action: database::types::insights::InsightAction::parse(format!(
+                "Resolve issue #{issue}"
+            ))
+            .unwrap(),
+            github_issue_number: Some(database::types::PositiveInteger::try_from(issue).unwrap()),
+            baseline_days: features::insights::BaselineDays::DEFAULT,
+            threshold_ratio: database::types::insights::ThresholdRatio::try_new(0.10).unwrap(),
+            reflect_window_days: database::types::insights::ReflectWindowDays::try_new(7).unwrap(),
+            reflect_min_runs: database::types::insights::ReflectMinRuns::try_new(10).unwrap(),
+        };
+        let outcome = database::within(
+            database::Budget::of(1),
+            features::insights::create_insight_for_project(pool, &input),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, features::insights::CreateInsightOutcome::Created(_)));
+    }
+}
+
+#[tokio::test]
+async fn reflect_once_bounds_issue_fetch_concurrency_to_eight_and_handles_errors() {
+    let test_db = database::testing::test_database().await;
+    let base_now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(base_now));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+    let _ = seed_project_and_worker(&pool).await;
+
+    seed_open_insights(&pool, 1..=24).await;
+
+    let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let max_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fetcher = ConcurrencyTrackingFetcher {
+        in_flight: std::sync::Arc::clone(&in_flight),
+        max_in_flight: std::sync::Arc::clone(&max_in_flight),
+        closed_at: base_now + time::Duration::hours(1),
+        delay: std::time::Duration::from_millis(25),
+    };
+
+    *clock.lock().unwrap() = base_now + time::Duration::hours(2);
+    let summary = database::within(
+        database::Budget::of(3),
+        features::insights::reflect_once(&pool, Some(&fetcher)),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(summary.started_tracking, 20);
+    assert_eq!(summary.fetch_errors, 2);
+    assert_eq!(in_flight.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let observed_max = max_in_flight.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(observed_max <= 8, "concurrency exceeded bound: {observed_max}");
+    assert_eq!(observed_max, 8, "expected full bounded concurrency of 8, got {observed_max}");
+
+    close.close();
+}
+
+#[tokio::test]
+async fn reflect_once_with_github_client_caches_tokens_and_runs_faster_than_sequential() {
+    let test_db = database::testing::test_database().await;
+    let base_now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(base_now));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+    let _ = seed_project_and_worker(&pool).await;
+
+    seed_open_insights(&pool, 1..=32).await;
+
+    let token_mints = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let issue_gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_jwts = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    let per_request_delay = std::time::Duration::from_millis(20);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_mints = std::sync::Arc::clone(&token_mints);
+    let server_gets = std::sync::Arc::clone(&issue_gets);
+    let server_jwts = std::sync::Arc::clone(&seen_jwts);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mints = std::sync::Arc::clone(&server_mints);
+            let gets = std::sync::Arc::clone(&server_gets);
+            let jwts = std::sync::Arc::clone(&server_jwts);
+            tokio::spawn(async move {
+                let io = hyper_util::rt::TokioIo::new(stream);
+                let service = hyper::service::service_fn(
+                    move |request: hyper::Request<hyper::body::Incoming>| {
+                        let mints = std::sync::Arc::clone(&mints);
+                        let gets = std::sync::Arc::clone(&gets);
+                        let jwts = std::sync::Arc::clone(&jwts);
+                        async move {
+                            tokio::time::sleep(per_request_delay).await;
+                            let method = request.method().as_str().to_owned();
+                            let path = request.uri().path().to_owned();
+                            let auth = request
+                                .headers()
+                                .get(http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            let (status, payload) = if method == "POST"
+                                && path == "/app/installations/7001/access_tokens"
+                            {
+                                let _ = jwts.lock().unwrap().insert(auth);
+                                let n = mints.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                                (
+                                    http::StatusCode::CREATED,
+                                    serde_json::json!({ "token": format!("ghs_batch_{n}") }),
+                                )
+                            } else if method == "GET"
+                                && path.starts_with("/repos/lorenzolfm/garimpo/issues/")
+                            {
+                                gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                (
+                                    http::StatusCode::OK,
+                                    serde_json::json!({
+                                        "state": "closed",
+                                        "closed_at": "2026-12-13T12:00:00Z"
+                                    }),
+                                )
+                            } else {
+                                (
+                                    http::StatusCode::NOT_FOUND,
+                                    serde_json::json!({ "message": "not found" }),
+                                )
+                            };
+                            let bytes = serde_json::to_vec(&payload).unwrap();
+                            Ok::<_, std::convert::Infallible>(
+                                http::Response::builder()
+                                    .status(status)
+                                    .header(http::header::CONTENT_TYPE, "application/json")
+                                    .body(http_body_util::Full::new(bytes::Bytes::from(bytes)))
+                                    .unwrap(),
+                            )
+                        }
+                    },
+                );
+                drop(
+                    hyper::server::conn::http1::Builder::new().serve_connection(io, service).await,
+                );
+            });
+        }
+    });
+
+    let api_base: garimpo::github::ApiBaseUrl =
+        format!("http://127.0.0.1:{}", addr.port()).parse().unwrap();
+    let details_base: garimpo::github::DetailsBaseUrl =
+        "https://garimpo.example.test".parse().unwrap();
+    let github_client = garimpo::github::Client::new(
+        database::types::PositiveBigint::try_from(123_456).unwrap(),
+        test_github_private_key(),
+        api_base,
+        details_base,
+        None,
+    )
+    .unwrap();
+
+    *clock.lock().unwrap() = base_now + time::Duration::hours(2);
+    let started = std::time::Instant::now();
+    let summary = database::within(
+        database::Budget::of(3),
+        features::insights::reflect_once(&pool, Some(&github_client)),
+    )
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(summary.started_tracking, 32);
+    assert_eq!(summary.fetch_errors, 0);
+    assert_eq!(issue_gets.load(std::sync::atomic::Ordering::SeqCst), 32);
+    let first_run_mints = token_mints.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        (1..=8).contains(&first_run_mints),
+        "expected between 1 and 8 token mints on cold cache, got {first_run_mints}"
+    );
+    assert_eq!(seen_jwts.lock().unwrap().len(), 1);
+    assert!(
+        elapsed < std::time::Duration::from_millis(450),
+        "expected concurrent 32-insight reflection faster than sequential (>=640ms), took \
+         {elapsed:?}"
+    );
+
+    seed_open_insights(&pool, 33..=40).await;
+    let second_summary = database::within(
+        database::Budget::of(3),
+        features::insights::reflect_once(&pool, Some(&github_client)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second_summary.started_tracking, 8);
+    assert_eq!(second_summary.fetch_errors, 0);
+    assert_eq!(issue_gets.load(std::sync::atomic::Ordering::SeqCst), 40);
+    assert_eq!(
+        token_mints.load(std::sync::atomic::Ordering::SeqCst),
+        first_run_mints,
+        "warm issue token cache must mint 0 additional tokens"
+    );
+
+    server.abort();
+    close.close();
+}
