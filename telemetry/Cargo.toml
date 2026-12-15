@@ -14,6 +14,7 @@ opentelemetry-http = { workspace = true }
 opentelemetry-otlp = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 pin-project-lite = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
 tonic = { workspace = true }
 tower = { workspace = true }

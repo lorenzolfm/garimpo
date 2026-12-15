@@ -832,7 +832,8 @@ pub async fn ingest_github_webhook(
     )
     .await
     {
-        Ok((outcome, project_slug)) => {
+        Ok((outcome, project_slug, superseded_events)) => {
+            crate::metrics::record_terminal_events(&superseded_events);
             let result = match &outcome {
                 IngestWebhookOutcome::InvalidSignature(_) => {
                     crate::metrics::WebhookResult::InvalidSignature
@@ -856,6 +857,12 @@ pub async fn ingest_github_webhook(
     }
 }
 
+type IngestedWebhook = (
+    IngestWebhookOutcome,
+    Option<database::types::ci::CiSlug>,
+    Vec<crate::metrics::TerminalJobEvent>,
+);
+
 async fn ingest_github_webhook_inner(
     pool: &database::Pool,
     secret: &WebhookSecret,
@@ -864,24 +871,26 @@ async fn ingest_github_webhook_inner(
     event_header: Option<&str>,
     signature_header: Option<&str>,
     payload: &[u8],
-) -> Result<(IngestWebhookOutcome, Option<database::types::ci::CiSlug>), database::Error> {
+) -> Result<IngestedWebhook, database::Error> {
     let Some(signature) = signature_header else {
         tracing::warn!("rejected GitHub webhook: missing X-Hub-Signature-256 header");
         return Ok((
             IngestWebhookOutcome::InvalidSignature(project_config::SignatureCheck::MalformedHeader),
             None,
+            Vec::new(),
         ));
     };
     let check = project_config::verify_github_signature(secret.expose(), payload, signature);
     if check != project_config::SignatureCheck::Valid {
         tracing::warn!(reason = %check, "rejected GitHub webhook: invalid signature");
-        return Ok((IngestWebhookOutcome::InvalidSignature(check), None));
+        return Ok((IngestWebhookOutcome::InvalidSignature(check), None, Vec::new()));
     }
 
     let Some(raw_delivery) = delivery_header else {
         return Ok((
             IngestWebhookOutcome::BadRequest("missing X-GitHub-Delivery header".to_owned()),
             None,
+            Vec::new(),
         ));
     };
     let delivery_id = match database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
@@ -892,6 +901,7 @@ async fn ingest_github_webhook_inner(
             return Ok((
                 IngestWebhookOutcome::BadRequest(format!("X-GitHub-Delivery: {error}")),
                 None,
+                Vec::new(),
             ));
         },
     };
@@ -899,6 +909,7 @@ async fn ingest_github_webhook_inner(
         return Ok((
             IngestWebhookOutcome::BadRequest("missing X-GitHub-Event header".to_owned()),
             None,
+            Vec::new(),
         ));
     };
     let event_name = match database::queries::github_webhook_deliveries::WebhookEventName::parse(
@@ -909,6 +920,7 @@ async fn ingest_github_webhook_inner(
             return Ok((
                 IngestWebhookOutcome::BadRequest(format!("X-GitHub-Event: {error}")),
                 None,
+                Vec::new(),
             ));
         },
     };
@@ -922,234 +934,226 @@ async fn ingest_github_webhook_inner(
                 %error,
                 "rejected malformed GitHub webhook payload"
             );
-            return Ok((IngestWebhookOutcome::BadRequest(error.to_string()), None));
+            return Ok((IngestWebhookOutcome::BadRequest(error.to_string()), None, Vec::new()));
         },
     };
 
     let shared = std::sync::Arc::new((delivery_id, event_name, parsed, trusted_senders.clone()));
-    pool.write(async move |connection| {
-        let shared = std::sync::Arc::clone(&shared);
-        let (delivery_id_ref, event_name_ref, parsed_ref, trusted_senders) = &*shared;
-        let recorded = database::queries::github_webhook_deliveries::record_delivery(
-            connection,
-            delivery_id_ref,
-            event_name_ref,
-        )
-        .await?;
-        if recorded
-            == database::queries::github_webhook_deliveries::RecordDeliveryOutcome::Duplicate
-        {
-            tracing::info!(
-                delivery_id = delivery_id_ref.as_str(),
-                event = event_name_ref.as_str(),
-                "ignored duplicate GitHub webhook delivery"
-            );
-            return Ok((
-                IngestWebhookOutcome::Duplicate {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                },
-                None,
-            ));
-        }
-
-        let event = match parsed_ref {
-            project_config::ParsedWebhookEvent::Ignored(reason) => {
+    let (outcome, project_slug, superseded_events) = pool
+        .write(async move |connection| {
+            let shared = std::sync::Arc::clone(&shared);
+            let (delivery_id_ref, event_name_ref, parsed_ref, trusted_senders) = &*shared;
+            let recorded = database::queries::github_webhook_deliveries::record_delivery(
+                connection,
+                delivery_id_ref,
+                event_name_ref,
+            )
+            .await?;
+            if recorded
+                == database::queries::github_webhook_deliveries::RecordDeliveryOutcome::Duplicate
+            {
                 tracing::info!(
                     delivery_id = delivery_id_ref.as_str(),
                     event = event_name_ref.as_str(),
-                    %reason,
-                    "ignored GitHub webhook event"
+                    "ignored duplicate GitHub webhook delivery"
                 );
                 return Ok((
-                    IngestWebhookOutcome::Ignored {
+                    IngestWebhookOutcome::Duplicate {
                         delivery_id: delivery_id_ref.as_str().to_owned(),
-                        reason: reason.to_string(),
                     },
                     None,
+                    Vec::new(),
                 ));
-            },
-            project_config::ParsedWebhookEvent::Event(event) => event,
-        };
+            }
 
-        let Some(raw_repo_id) = event.repository_id() else {
-            let reason = "webhook payload is missing repository.id".to_owned();
-            tracing::warn!(
-                delivery_id = delivery_id_ref.as_str(),
-                event = event_name_ref.as_str(),
-                %reason,
-                "rejected GitHub webhook"
-            );
-            return Ok((
-                IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
+            let event = match parsed_ref {
+                project_config::ParsedWebhookEvent::Ignored(reason) => {
+                    tracing::info!(
+                        delivery_id = delivery_id_ref.as_str(),
+                        event = event_name_ref.as_str(),
+                        %reason,
+                        "ignored GitHub webhook event"
+                    );
+                    return Ok((
+                        IngestWebhookOutcome::Ignored {
+                            delivery_id: delivery_id_ref.as_str().to_owned(),
+                            reason: reason.to_string(),
+                        },
+                        None,
+                        Vec::new(),
+                    ));
                 },
-                None,
-            ));
-        };
-        let Ok(repo_id_i64) = i64::try_from(raw_repo_id.get()) else {
-            let reason = "repository.id exceeds positive bigint range".to_owned();
-            tracing::warn!(
-                delivery_id = delivery_id_ref.as_str(),
-                event = event_name_ref.as_str(),
-                %reason,
-                "rejected GitHub webhook"
-            );
-            return Ok((
-                IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
-                },
-                None,
-            ));
-        };
-        let Ok(repo_id) = database::types::PositiveBigint::try_from(repo_id_i64) else {
-            let reason = "repository.id must be positive".to_owned();
-            return Ok((
-                IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
-                },
-                None,
-            ));
-        };
+                project_config::ParsedWebhookEvent::Event(event) => event,
+            };
 
-        let Some(project) =
-            database::queries::ci_projects::find_project_by_github_repo_id(connection, repo_id)
-                .await?
-        else {
-            let reason = format!("repository id {} is not registered", raw_repo_id.get());
-            tracing::warn!(
-                delivery_id = delivery_id_ref.as_str(),
-                event = event_name_ref.as_str(),
-                repo_id = raw_repo_id.get(),
-                "rejected GitHub webhook for unregistered repository"
-            );
-            return Ok((
-                IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
-                },
-                None,
-            ));
-        };
-        let project_slug = Some(project.slug.clone());
-        if !project.enabled {
-            let reason = format!("project '{}' is disabled", project.slug.as_str());
-            tracing::warn!(
-                delivery_id = delivery_id_ref.as_str(),
-                event = event_name_ref.as_str(),
-                project_id = *project.id,
-                "rejected GitHub webhook for disabled project"
-            );
-            return Ok((
-                IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
-                },
-                project_slug,
-            ));
-        }
-        if project.installation_id.is_none() {
-            let reason = format!(
-                "GitHub App is not installed on '{}/{}'",
+            let Some(raw_repo_id) = event.repository_id() else {
+                let reason = "webhook payload is missing repository.id".to_owned();
+                tracing::warn!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    %reason,
+                    "rejected GitHub webhook"
+                );
+                return Ok((
+                    IngestWebhookOutcome::Rejected {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    None,
+                    Vec::new(),
+                ));
+            };
+            let Ok(repo_id_i64) = i64::try_from(raw_repo_id.get()) else {
+                let reason = "repository.id exceeds positive bigint range".to_owned();
+                tracing::warn!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    %reason,
+                    "rejected GitHub webhook"
+                );
+                return Ok((
+                    IngestWebhookOutcome::Rejected {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    None,
+                    Vec::new(),
+                ));
+            };
+            let Ok(repo_id) = database::types::PositiveBigint::try_from(repo_id_i64) else {
+                let reason = "repository.id must be positive".to_owned();
+                return Ok((
+                    IngestWebhookOutcome::Rejected {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    None,
+                    Vec::new(),
+                ));
+            };
+
+            let Some(project) =
+                database::queries::ci_projects::find_project_by_github_repo_id(connection, repo_id)
+                    .await?
+            else {
+                let reason = format!("repository id {} is not registered", raw_repo_id.get());
+                tracing::warn!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    repo_id = raw_repo_id.get(),
+                    "rejected GitHub webhook for unregistered repository"
+                );
+                return Ok((
+                    IngestWebhookOutcome::Rejected {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    None,
+                    Vec::new(),
+                ));
+            };
+            let project_slug = Some(project.slug.clone());
+            if !project.enabled {
+                let reason = format!("project '{}' is disabled", project.slug.as_str());
+                tracing::warn!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    project_id = *project.id,
+                    "rejected GitHub webhook for disabled project"
+                );
+                return Ok((
+                    IngestWebhookOutcome::Rejected {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    project_slug,
+                    Vec::new(),
+                ));
+            }
+            if project.installation_id.is_none() {
+                let reason = format!(
+                    "GitHub App is not installed on '{}/{}'",
+                    project.github_owner.as_str(),
+                    project.github_repo.as_str()
+                );
+                tracing::error!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    project_id = *project.id,
+                    github_owner = project.github_owner.as_str(),
+                    github_repo = project.github_repo.as_str(),
+                    "rejected GitHub webhook: App not installed on repository"
+                );
+                return Ok((
+                    IngestWebhookOutcome::Rejected {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    project_slug,
+                    Vec::new(),
+                ));
+            }
+
+            let expected_repo_url = format!(
+                "https://github.com/{}/{}",
                 project.github_owner.as_str(),
                 project.github_repo.as_str()
             );
-            tracing::error!(
-                delivery_id = delivery_id_ref.as_str(),
-                event = event_name_ref.as_str(),
-                project_id = *project.id,
-                github_owner = project.github_owner.as_str(),
-                github_repo = project.github_repo.as_str(),
-                "rejected GitHub webhook: App not installed on repository"
-            );
-            return Ok((
-                IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
-                },
-                project_slug,
-            ));
-        }
+            if !event.repo_url().eq_ignore_ascii_case(&expected_repo_url) {
+                let reason = "webhook repository URL does not match registered project".to_owned();
+                tracing::warn!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    project_id = *project.id,
+                    webhook_url = event.repo_url(),
+                    "rejected GitHub webhook: repository URL mismatch"
+                );
+                return Ok((
+                    IngestWebhookOutcome::Rejected {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    project_slug,
+                    Vec::new(),
+                ));
+            }
 
-        let expected_repo_url = format!(
-            "https://github.com/{}/{}",
-            project.github_owner.as_str(),
-            project.github_repo.as_str()
-        );
-        if !event.repo_url().eq_ignore_ascii_case(&expected_repo_url) {
-            let reason = "webhook repository URL does not match registered project".to_owned();
-            tracing::warn!(
-                delivery_id = delivery_id_ref.as_str(),
-                event = event_name_ref.as_str(),
-                project_id = *project.id,
-                webhook_url = event.repo_url(),
-                "rejected GitHub webhook: repository URL mismatch"
-            );
-            return Ok((
-                IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
-                },
-                project_slug,
-            ));
-        }
+            let effective_trusted: Vec<&str> = match &project.trust_policy {
+                database::types::ci::TrustPolicy::TrustedAuthorsOnly { authors, .. } => authors
+                    .as_slice()
+                    .iter()
+                    .map(database::types::ci::GithubLogin::as_str)
+                    .filter(|login| trusted_senders.contains_login(login))
+                    .collect(),
+                database::types::ci::TrustPolicy::AnyAuthor => Vec::new(),
+            };
+            if effective_trusted.is_empty() {
+                let reason = "project has no sender in the trusted allowlist".to_owned();
+                tracing::warn!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    project_id = *project.id,
+                    "rejected GitHub webhook: empty effective trusted allowlist"
+                );
+                return Ok((
+                    IngestWebhookOutcome::Rejected {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    project_slug,
+                    Vec::new(),
+                ));
+            }
 
-        let effective_trusted: Vec<&str> = match &project.trust_policy {
-            database::types::ci::TrustPolicy::TrustedAuthorsOnly { authors, .. } => authors
-                .as_slice()
-                .iter()
-                .map(database::types::ci::GithubLogin::as_str)
-                .filter(|login| trusted_senders.contains_login(login))
-                .collect(),
-            database::types::ci::TrustPolicy::AnyAuthor => Vec::new(),
-        };
-        if effective_trusted.is_empty() {
-            let reason = "project has no sender in the trusted allowlist".to_owned();
-            tracing::warn!(
-                delivery_id = delivery_id_ref.as_str(),
-                event = event_name_ref.as_str(),
-                project_id = *project.id,
-                "rejected GitHub webhook: empty effective trusted allowlist"
-            );
-            return Ok((
-                IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
-                },
-                project_slug,
-            ));
-        }
-
-        let trust = project_config::evaluate_webhook_trust(event, &effective_trusted, false);
-        if trust != project_config::TrustCheck::Trusted {
-            let reason = trust.to_string();
-            tracing::warn!(
-                delivery_id = delivery_id_ref.as_str(),
-                event = event_name_ref.as_str(),
-                project_id = *project.id,
-                %reason,
-                "rejected untrusted GitHub webhook"
-            );
-            return Ok((
-                IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
-                },
-                project_slug,
-            ));
-        }
-
-        let create_input = match build_create_run_input(&project, event) {
-            Ok(input) => input,
-            Err(reason) => {
+            let trust = project_config::evaluate_webhook_trust(event, &effective_trusted, false);
+            if trust != project_config::TrustCheck::Trusted {
+                let reason = trust.to_string();
                 tracing::warn!(
                     delivery_id = delivery_id_ref.as_str(),
                     event = event_name_ref.as_str(),
                     project_id = *project.id,
                     %reason,
-                    "rejected GitHub webhook: invalid run fields"
+                    "rejected untrusted GitHub webhook"
                 );
                 return Ok((
                     IngestWebhookOutcome::Rejected {
@@ -1157,79 +1161,219 @@ async fn ingest_github_webhook_inner(
                         reason,
                     },
                     project_slug,
+                    Vec::new(),
                 ));
-            },
-        };
+            }
 
-        assert_eq!(create_input.project_id, project.id);
-        assert!(is_github_triggered(create_input.trigger.event()));
+            let create_input = match build_create_run_input(&project, event) {
+                Ok(input) => input,
+                Err(reason) => {
+                    tracing::warn!(
+                        delivery_id = delivery_id_ref.as_str(),
+                        event = event_name_ref.as_str(),
+                        project_id = *project.id,
+                        %reason,
+                        "rejected GitHub webhook: invalid run fields"
+                    );
+                    return Ok((
+                        IngestWebhookOutcome::Rejected {
+                            delivery_id: delivery_id_ref.as_str().to_owned(),
+                            reason,
+                        },
+                        project_slug,
+                        Vec::new(),
+                    ));
+                },
+            };
 
-        if let Some(existing_run_id) =
-            database::queries::ci_runs::find_github_webhook_run_for_commit(
-                connection,
-                project.id,
-                &create_input.head_sha,
-            )
-            .await?
-        {
+            assert_eq!(create_input.project_id, project.id);
+            assert!(is_github_triggered(create_input.trigger.event()));
+
+            let superseded_refs = superseded_ref_names(&project, event, &create_input.ref_name);
+
+            if let Some(existing_run_id) =
+                database::queries::ci_runs::find_github_webhook_run_for_commit(
+                    connection,
+                    project.id,
+                    &create_input.head_sha,
+                )
+                .await?
+            {
+                tracing::info!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    project = project.slug.as_str(),
+                    project_id = *project.id,
+                    run_id = *existing_run_id,
+                    head_sha = create_input.head_sha.as_str(),
+                    "deduplicated GitHub webhook against existing run for commit"
+                );
+                requeue_superseded_run(connection, existing_run_id).await?;
+                let superseded_events =
+                    supersede_queued_runs(connection, existing_run_id, &superseded_refs).await?;
+                return Ok((
+                    IngestWebhookOutcome::Deduplicated {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        run_id: existing_run_id,
+                    },
+                    project_slug,
+                    superseded_events,
+                ));
+            }
+
+            let created = database::queries::ci_runs::create_run(connection, &create_input).await?;
+            let run_with_jobs = match created {
+                database::queries::ci_runs::CreateRunOutcome::Created(run_with_jobs) => {
+                    run_with_jobs
+                },
+                database::queries::ci_runs::CreateRunOutcome::ProjectNotFound
+                | database::queries::ci_runs::CreateRunOutcome::ProjectDisabled
+                | database::queries::ci_runs::CreateRunOutcome::AppNotInstalled
+                | database::queries::ci_runs::CreateRunOutcome::InvalidTriggerRef
+                | database::queries::ci_runs::CreateRunOutcome::InvalidDag => {
+                    let reason = format!("unable to create run: {created:?}");
+                    return Ok((
+                        IngestWebhookOutcome::Rejected {
+                            delivery_id: delivery_id_ref.as_str().to_owned(),
+                            reason,
+                        },
+                        project_slug,
+                        Vec::new(),
+                    ));
+                },
+            };
+            let Some(job) = run_with_jobs.jobs.first() else {
+                unreachable!("webhook run creates exactly one job");
+            };
+            enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
+            let superseded_events =
+                supersede_queued_runs(connection, run_with_jobs.run.id, &superseded_refs).await?;
             tracing::info!(
                 delivery_id = delivery_id_ref.as_str(),
                 event = event_name_ref.as_str(),
+                project = project.slug.as_str(),
                 project_id = *project.id,
-                run_id = *existing_run_id,
-                head_sha = create_input.head_sha.as_str(),
-                "deduplicated GitHub webhook against existing run for commit"
+                run_id = *run_with_jobs.run.id,
+                job_id = *job.id,
+                head_sha = run_with_jobs.run.head_sha.as_str(),
+                "accepted GitHub webhook and queued run"
             );
-            return Ok((
-                IngestWebhookOutcome::Deduplicated {
+            Ok((
+                IngestWebhookOutcome::Accepted(AcceptedWebhook {
                     delivery_id: delivery_id_ref.as_str().to_owned(),
-                    run_id: existing_run_id,
-                },
+                    run_id: run_with_jobs.run.id,
+                    job_id: job.id,
+                }),
                 project_slug,
-            ));
-        }
+                superseded_events,
+            ))
+        })
+        .await?;
+    let span = tracing::Span::current();
+    if let Some(ref slug) = project_slug {
+        span.record("project", slug.as_str());
+    }
+    match outcome {
+        IngestWebhookOutcome::Accepted(ref accepted) => {
+            span.record("run_id", *accepted.run_id);
+            span.record("job_id", *accepted.job_id);
+        },
+        IngestWebhookOutcome::Deduplicated { run_id, .. } => {
+            span.record("run_id", *run_id);
+        },
+        IngestWebhookOutcome::InvalidSignature(_)
+        | IngestWebhookOutcome::BadRequest(_)
+        | IngestWebhookOutcome::Duplicate { .. }
+        | IngestWebhookOutcome::Ignored { .. }
+        | IngestWebhookOutcome::Rejected { .. } => {},
+    }
+    Ok((outcome, project_slug, superseded_events))
+}
 
-        let created = database::queries::ci_runs::create_run(connection, &create_input).await?;
-        let run_with_jobs = match created {
-            database::queries::ci_runs::CreateRunOutcome::Created(run_with_jobs) => run_with_jobs,
-            database::queries::ci_runs::CreateRunOutcome::ProjectNotFound
-            | database::queries::ci_runs::CreateRunOutcome::ProjectDisabled
-            | database::queries::ci_runs::CreateRunOutcome::AppNotInstalled
-            | database::queries::ci_runs::CreateRunOutcome::InvalidTriggerRef
-            | database::queries::ci_runs::CreateRunOutcome::InvalidDag => {
-                let reason = format!("unable to create run: {created:?}");
-                return Ok((
-                    IngestWebhookOutcome::Rejected {
-                        delivery_id: delivery_id_ref.as_str().to_owned(),
-                        reason,
-                    },
-                    project_slug,
-                ));
-            },
-        };
-        let Some(job) = run_with_jobs.jobs.first() else {
-            unreachable!("webhook run creates exactly one job");
-        };
-        enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
+fn superseded_ref_names(
+    project: &database::queries::ci_projects::Project,
+    event: &project_config::WebhookEvent,
+    event_ref: &database::types::ci::GitRefName,
+) -> Vec<database::types::ci::GitRefName> {
+    let branch = match event {
+        project_config::WebhookEvent::Push(push) => Some(push.branch()),
+        project_config::WebhookEvent::PullRequest(pull_request) => {
+            pull_request.head_branch().filter(|_| pull_request.is_same_repository())
+        },
+    };
+    if branch == Some(&*project.default_branch) {
+        return Vec::new();
+    }
+    let mut ref_names = vec![event_ref.clone()];
+    if let Some(branch) = branch
+        && let Ok(branch_ref) =
+            database::types::ci::GitRefName::parse(format!("refs/heads/{branch}"))
+        && branch_ref != *event_ref
+    {
+        ref_names.push(branch_ref);
+    }
+    ref_names
+}
+
+async fn supersede_queued_runs(
+    connection: &mut database::WriteConnection<'_>,
+    replacing_run_id: database::types::RunId,
+    ref_names: &[database::types::ci::GitRefName],
+) -> Result<Vec<crate::metrics::TerminalJobEvent>, database::Error> {
+    let superseded = database::queries::ci_runs::supersede_queued_webhook_runs(
+        connection,
+        replacing_run_id,
+        ref_names,
+    )
+    .await?;
+    let mut events = Vec::with_capacity(superseded.len());
+    for cancelled in &superseded {
         tracing::info!(
-            delivery_id = delivery_id_ref.as_str(),
-            event = event_name_ref.as_str(),
-            project_id = *project.id,
-            run_id = *run_with_jobs.run.id,
-            job_id = *job.id,
-            head_sha = run_with_jobs.run.head_sha.as_str(),
-            "accepted GitHub webhook and queued run"
+            run_id = *cancelled.run.run.id,
+            replacing_run_id = *replacing_run_id,
+            ref_name = cancelled.run.run.ref_name.as_str(),
+            "cancelled queued run superseded by a newer commit"
         );
-        Ok((
-            IngestWebhookOutcome::Accepted(AcceptedWebhook {
-                delivery_id: delivery_id_ref.as_str().to_owned(),
-                run_id: run_with_jobs.run.id,
-                job_id: job.id,
-            }),
-            project_slug,
-        ))
-    })
-    .await
+        events.extend(
+            crate::ci_runs::conclude_cancelled_run(
+                connection,
+                &cancelled.run,
+                &cancelled.newly_cancelled,
+            )
+            .await?,
+        );
+    }
+    Ok(events)
+}
+
+async fn requeue_superseded_run(
+    connection: &mut database::WriteConnection<'_>,
+    run_id: database::types::RunId,
+) -> Result<(), database::Error> {
+    let Some(existing) = database::queries::ci_runs::get_run(connection, run_id).await? else {
+        unreachable!("run {} was found earlier in this serializable transaction", *run_id);
+    };
+    if !matches!(
+        existing.run.lifecycle,
+        database::queries::ci_runs::RunLifecycle::Cancelled {
+            reason: database::types::ci::RunCancelReason::Superseded,
+            ..
+        }
+    ) {
+        return Ok(());
+    }
+    for job in &existing.jobs {
+        let outcome = database::queries::ci_runs::rerun_job(connection, job.id).await?;
+        if let database::queries::ci_runs::RerunJobOutcome::Requeued { job, .. } = outcome {
+            tracing::info!(
+                run_id = *run_id,
+                job_id = *job.id,
+                "requeued superseded run because a ref points at its commit again"
+            );
+            enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
+        }
+    }
+    Ok(())
 }
 
 fn build_create_run_input(
@@ -1508,11 +1652,14 @@ mod tests {
                         .unwrap(),
                     github_repo_id: Some(database::types::PositiveBigint::try_from(1001).unwrap()),
                     installation_id: Some(database::types::PositiveBigint::try_from(77).unwrap()),
+                    default_branch: database::types::NonEmptyText::try_from("main".to_owned())
+                        .unwrap(),
                     visibility: database::types::ci::ProjectVisibility::Private,
                     mode,
                     trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
                     default_labels: database::types::ci::Labels::empty(),
                     config_override_toml: None,
+                    cache_name: None,
                     enabled: true,
                     managed_in_git: true,
                     created_at: now,
