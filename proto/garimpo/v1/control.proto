@@ -12,6 +12,7 @@ service ControlService {
   rpc UpdateWorker(UpdateWorkerRequest) returns (UpdateWorkerResponse);
   rpc RevokeWorker(RevokeWorkerRequest) returns (RevokeWorkerResponse);
   rpc ListProjects(ListProjectsRequest) returns (ListProjectsResponse);
+  rpc ListUndeclaredRepos(ListUndeclaredReposRequest) returns (ListUndeclaredReposResponse);
   rpc UpsertProject(UpsertProjectRequest) returns (UpsertProjectResponse);
   rpc UpsertProjectSecret(UpsertProjectSecretRequest) returns (UpsertProjectSecretResponse);
   rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
@@ -21,6 +22,8 @@ service ControlService {
   rpc RerunJob(RerunJobRequest) returns (RerunJobResponse);
   rpc WatchRun(WatchRunRequest) returns (stream WatchRunResponse);
   rpc StreamJobLogs(StreamJobLogsRequest) returns (stream StreamJobLogsResponse);
+  rpc GetProjectPerformance(GetProjectPerformanceRequest) returns (GetProjectPerformanceResponse);
+  rpc ListInsights(ListInsightsRequest) returns (ListInsightsResponse);
 }
 
 message CreatePairingTokenRequest {
@@ -75,6 +78,32 @@ message ListProjectsResponse {
   repeated Project projects = 1;
 }
 
+message ListUndeclaredReposRequest {}
+
+message UndeclaredRepo {
+  string github_owner = 1;
+  string github_repo = 2;
+  int64 github_repo_id = 3;
+  int64 installation_id = 4;
+  ProjectVisibility visibility = 5;
+  string default_branch = 6;
+  bool archived = 7;
+  string suggested_slug = 8;
+  string projects_toml_snippet = 9;
+}
+
+message UndeclaredRepoList {
+  repeated UndeclaredRepo repos = 1;
+}
+
+message ListUndeclaredReposResponse {
+  oneof outcome {
+    google.protobuf.Empty not_configured = 1;
+    UndeclaredRepoList listed = 2;
+    string error = 3;
+  }
+}
+
 message TrustedAuthorsPolicyInput {
   repeated string trusted_authors = 1;
   bool allow_forks = 2;
@@ -117,10 +146,12 @@ message UpsertProjectSecretResponse {
 message ListRunsRequest {
   optional int64 project_id = 1;
   optional uint32 limit = 2;
+  optional int64 before_id = 3;
 }
 
 message ListRunsResponse {
   repeated Run runs = 1;
+  optional int64 next_before_id = 2;
 }
 
 message GetRunRequest {
@@ -209,4 +240,33 @@ message StreamJobLogsRequest {
 
 message StreamJobLogsResponse {
   JobLogChunk chunk = 1;
+}
+
+message GetProjectPerformanceRequest {
+  int64 project_id = 1;
+  optional uint32 window_days = 2;
+}
+
+message GetProjectPerformanceResponse {
+  Project project = 1;
+  google.protobuf.Timestamp window_start = 2;
+  google.protobuf.Timestamp window_end = 3;
+  PerformanceSummary summary = 4;
+  repeated DailyDurationPoint run_duration_daily = 5;
+  repeated CheckDurationSeries check_duration_series = 6;
+  repeated DailyDurationPoint queue_wait_daily = 7;
+  repeated WorkerUtilisationSeries worker_utilisation = 8;
+  repeated DailyFailurePoint failure_rate_daily = 9;
+  repeated DailyFlakyPoint flaky_rate_daily = 10;
+  repeated FlakyCheckSummary flaky_checks = 11;
+  repeated Insight insights = 12;
+}
+
+message ListInsightsRequest {
+  optional int64 project_id = 1;
+  optional uint32 limit = 2;
+}
+
+message ListInsightsResponse {
+  repeated Insight insights = 1;
 }

@@ -1,5 +1,12 @@
-import { parseRunStateFilter, parseRunsLimit } from "$lib/runs";
-import { grpcProblem, listProjects, parseId, runView } from "$lib/server/ci";
+import {
+  RUNS_SHOW_STEP,
+  parseRunStateFilter,
+  parseRunsLimit,
+  parseRunsShow,
+  runsPaging,
+  type RunsPaging,
+} from "$lib/runs";
+import { collectRunsPages, grpcProblem, listProjects, parseId, runView } from "$lib/server/ci";
 import { control, unary } from "$lib/server/grpc";
 import type { PageServerLoad } from "./$types";
 
@@ -12,7 +19,11 @@ export const load: PageServerLoad = async ({ depends, url }) => {
   depends("garimpo:runs");
   const projectId = parseId(url.searchParams.get("project") ?? url.searchParams.get("projectId"));
   const state = parseRunStateFilter(url.searchParams.get("state"));
-  const limit = parseRunsLimit(url.searchParams.get("limit"));
+  const limitParam = url.searchParams.get("limit");
+  const showParam = url.searchParams.get("show");
+  const limit = parseRunsLimit(limitParam);
+  const show =
+    showParam !== null ? parseRunsShow(showParam) : limitParam !== null ? limit : RUNS_SHOW_STEP;
   const filters = {
     projectId: projectId === null ? "" : projectId.toString(),
     state,
@@ -21,9 +32,12 @@ export const load: PageServerLoad = async ({ depends, url }) => {
 
   try {
     const client = control();
-    const request = projectId === null ? { limit } : { projectId, limit };
-    const [response, rawProjects] = await Promise.all([
-      unary(client, client.listRuns, request),
+    const [{ runs: rawRuns, hasOlder }, rawProjects] = await Promise.all([
+      collectRunsPages(show, (request, timeoutMs) =>
+        unary(client, client.listRuns, projectId === null ? request : { ...request, projectId }, {
+          timeoutMs,
+        }),
+      ),
       listProjects(),
     ]);
     const slugs: Record<string, string> = {};
@@ -34,15 +48,18 @@ export const load: PageServerLoad = async ({ depends, url }) => {
         return { id, slug: project.slug };
       })
       .sort((a, b) => a.slug.localeCompare(b.slug));
-    const runs = response.runs.map(runView);
+    const runs = rawRuns.map(runView);
+    const paging: RunsPaging = runsPaging(show, hasOlder);
     return {
       pageTitle: "Runs",
       runs,
       slugs,
       projects,
       filters,
-      truncated: runs.length >= limit,
-      problem: null,
+      show,
+      paging,
+      truncated: hasOlder,
+      problem: null as null,
     };
   } catch (caught) {
     console.error("ListRuns failed:", caught);
@@ -54,6 +71,8 @@ export const load: PageServerLoad = async ({ depends, url }) => {
       slugs,
       projects,
       filters,
+      show,
+      paging: null as null,
       truncated: false,
       problem: grpcProblem(caught),
     };

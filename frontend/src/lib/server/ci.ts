@@ -1,8 +1,27 @@
 import { env } from "$env/dynamic/private";
 import type { WorkerStatusName, WorkerView } from "$lib/machines";
-import type { LogChunkView, LogStreamName, JobView, RunView } from "$lib/runs";
-import type { Job, JobLogChunk, Project, Run, Worker } from "$lib/proto/garimpo/v1/types";
+import type {
+  InsightLifecycleView,
+  InsightMetricName,
+  InsightScopeView,
+  InsightView,
+  ProjectPerformanceView,
+} from "$lib/performance";
 import {
+  RUNS_SHOW_MAX,
+  type JobView,
+  type LogChunkView,
+  type LogStreamName,
+  type RunView,
+} from "$lib/runs";
+import type {
+  GetProjectPerformanceResponse,
+  ListRunsResponse,
+  ListUndeclaredReposResponse,
+} from "$lib/proto/garimpo/v1/control";
+import type { Insight, Job, JobLogChunk, Project, Run, Worker } from "$lib/proto/garimpo/v1/types";
+import {
+  InsightMetric,
   JobKind,
   JobLogStream,
   JobState,
@@ -14,13 +33,16 @@ import {
   WorkerStatus,
 } from "$lib/proto/garimpo/v1/types";
 import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
-import { control, unary } from "$lib/server/grpc";
+import { control, invariant, unary } from "$lib/server/grpc";
 import { status as GrpcStatus, type ServiceError } from "@grpc/grpc-js";
 
 export const MANUAL_JOB_NAME = "flake-check";
 export const PROJECTS_LIMIT = 200;
-export const RUNS_LIMIT = 50;
+export const RUNS_FETCH_MAX = 250;
+export const RUNS_LOAD_TIMEOUT_MS = 30_000;
 export const WORKERS_LIMIT = 200;
+
+const RUNS_PAGE_TIMEOUT_MS = 5_000;
 
 const GITHUB_API = "https://api.github.com";
 const GITHUB_TIMEOUT_MS = 10_000;
@@ -207,10 +229,76 @@ export async function listProjects(): Promise<Project[]> {
   return response.projects;
 }
 
+export async function listUndeclaredRepos(): Promise<ListUndeclaredReposResponse> {
+  const client = control();
+  return unary(client, client.listUndeclaredRepos, {});
+}
+
 export async function listWorkers(): Promise<Worker[]> {
   const client = control();
   const response = await unary(client, client.listWorkers, { limit: WORKERS_LIMIT });
   return response.workers;
+}
+
+export type RunsPageFetcher = (
+  request: { limit: number; beforeId?: bigint },
+  timeoutMs: number,
+) => Promise<ListRunsResponse>;
+
+export async function collectRunsPages(
+  show: number,
+  fetchPage: RunsPageFetcher,
+  nowMs: () => number = Date.now,
+): Promise<{ runs: Run[]; hasOlder: boolean }> {
+  invariant(
+    Number.isInteger(show) && show >= 1 && show <= RUNS_SHOW_MAX,
+    `show must be an integer in 1..=${RUNS_SHOW_MAX}`,
+  );
+  const pagesMax = Math.ceil(show / RUNS_FETCH_MAX);
+  const deadlineMs = nowMs() + RUNS_LOAD_TIMEOUT_MS;
+  const runs: Run[] = [];
+  let beforeId: bigint | undefined = undefined;
+  let hasOlder = true;
+
+  for (let page = 0; hasOlder && runs.length < show; page += 1) {
+    invariant(page < pagesMax, "ListRuns paging exceeded page bound");
+    const remainingMs = Math.floor(deadlineMs - nowMs());
+    if (remainingMs <= 0) {
+      throw new Error("ListRuns timed out while loading runs");
+    }
+    const limit = Math.min(RUNS_FETCH_MAX, show - runs.length);
+    invariant(limit >= 1 && limit <= RUNS_FETCH_MAX, "ListRuns limit out of range");
+    const response = await fetchPage(
+      { limit, beforeId },
+      Math.min(RUNS_PAGE_TIMEOUT_MS, remainingMs),
+    );
+    invariant(
+      response.runs.length <= limit,
+      `ListRuns returned ${response.runs.length} runs for limit ${limit}`,
+    );
+    let previousId: bigint | undefined = beforeId;
+    for (const run of response.runs) {
+      invariant(run.id > 0n, "ListRuns returned non-positive run id");
+      if (previousId !== undefined) {
+        invariant(run.id < previousId, "ListRuns runs must be strictly descending by id");
+      }
+      previousId = run.id;
+    }
+    const nextBeforeId = response.nextBeforeId;
+    if (nextBeforeId !== undefined) {
+      invariant(response.runs.length === limit, "ListRuns set next_before_id on a short page");
+      invariant(
+        nextBeforeId === previousId,
+        "ListRuns next_before_id must equal the last run id in the page",
+      );
+    }
+    runs.push(...response.runs);
+    beforeId = nextBeforeId;
+    hasOlder = nextBeforeId !== undefined;
+  }
+
+  invariant(runs.length <= show, "ListRuns returned more runs than requested");
+  return { runs, hasOlder };
 }
 
 function workerCapabilities(worker: Worker): string[] {
@@ -274,4 +362,232 @@ export async function projectSlugs(): Promise<Record<string, string>> {
     slugs[project.id.toString()] = project.slug;
   }
   return slugs;
+}
+
+function requireIso(timestamp: Timestamp | undefined, field: string): string {
+  const value = iso(timestamp);
+  if (value === null) {
+    throw new Error(`insight response missing required timestamp '${field}'`);
+  }
+  return value;
+}
+
+function insightMetricName(metric: InsightMetric): InsightMetricName {
+  switch (metric) {
+    case InsightMetric.RUN_DURATION_P50:
+      return "run_duration_p50";
+    case InsightMetric.RUN_DURATION_P95:
+      return "run_duration_p95";
+    case InsightMetric.JOB_DURATION_P50:
+      return "job_duration_p50";
+    case InsightMetric.JOB_DURATION_P95:
+      return "job_duration_p95";
+    case InsightMetric.QUEUE_WAIT_P50:
+      return "queue_wait_p50";
+    case InsightMetric.QUEUE_WAIT_P95:
+      return "queue_wait_p95";
+    case InsightMetric.WORKER_UTILISATION:
+      return "worker_utilisation";
+    case InsightMetric.FAILURE_RATE:
+      return "failure_rate";
+    case InsightMetric.INFRA_FAILURE_RATE:
+      return "infra_failure_rate";
+    case InsightMetric.CODE_FAILURE_RATE:
+      return "code_failure_rate";
+    case InsightMetric.FLAKY_RATE:
+      return "flaky_rate";
+    default:
+      throw new Error(`unexpected InsightMetric enum value: ${String(metric)}`);
+  }
+}
+
+function insightScopeView(scope: Insight["scope"]): InsightScopeView {
+  switch (scope?.scope.oneofKind) {
+    case "project":
+      return { kind: "project" };
+    case "checkName":
+      return { kind: "check", name: scope.scope.checkName };
+    case "machineName":
+      return { kind: "machine", name: scope.scope.machineName };
+    default:
+      throw new Error(`insight response missing valid scope (${String(scope?.scope.oneofKind)})`);
+  }
+}
+
+function insightLifecycleView(lifecycle: Insight["lifecycle"]): InsightLifecycleView {
+  switch (lifecycle.oneofKind) {
+    case "open":
+      return {
+        state: "open",
+        githubIssueNumber: lifecycle.open.githubIssueNumber ?? null,
+      };
+    case "tracking":
+      return {
+        state: "tracking",
+        githubIssueNumber: lifecycle.tracking.githubIssueNumber,
+        trackingStartedAt: requireIso(lifecycle.tracking.trackingStartedAt, "tracking_started_at"),
+      };
+    case "improved":
+    case "noChange":
+    case "worse": {
+      const resolved =
+        lifecycle.oneofKind === "improved"
+          ? lifecycle.improved
+          : lifecycle.oneofKind === "noChange"
+            ? lifecycle.noChange
+            : lifecycle.worse;
+      const state =
+        lifecycle.oneofKind === "improved"
+          ? "improved"
+          : lifecycle.oneofKind === "noChange"
+            ? "no_change"
+            : "worse";
+      if (!resolved.evaluation) {
+        throw new Error(`resolved insight (${state}) missing evaluation payload`);
+      }
+      return {
+        state,
+        githubIssueNumber: resolved.githubIssueNumber,
+        trackingStartedAt: requireIso(resolved.trackingStartedAt, "tracking_started_at"),
+        evaluation: {
+          resultValue: resolved.evaluation.resultValue,
+          windowStart: requireIso(resolved.evaluation.windowStart, "evaluation.window_start"),
+          windowEnd: requireIso(resolved.evaluation.windowEnd, "evaluation.window_end"),
+          sampleCount: resolved.evaluation.sampleCount,
+          evaluatedAt: requireIso(resolved.evaluation.evaluatedAt, "evaluation.evaluated_at"),
+        },
+      };
+    }
+    default:
+      throw new Error("insight response missing lifecycle oneof");
+  }
+}
+
+export function insightView(insight: Insight): InsightView {
+  const lifecycle = insightLifecycleView(insight.lifecycle);
+  return {
+    id: insight.id.toString(),
+    projectId: insight.projectId.toString(),
+    metric: insightMetricName(insight.metric),
+    scope: insightScopeView(insight.scope),
+    title: insight.title,
+    action: insight.action,
+    baselineValue: insight.baselineValue,
+    baselineWindowStart: iso(insight.baselineWindowStart),
+    baselineWindowEnd: iso(insight.baselineWindowEnd),
+    baselineSampleCount: insight.baselineSampleCount,
+    thresholdRatio: insight.thresholdRatio,
+    reflectWindowDays: insight.reflectWindowDays,
+    reflectMinRuns: insight.reflectMinRuns,
+    createdAt: iso(insight.createdAt),
+    updatedAt: iso(insight.updatedAt),
+    ...lifecycle,
+  };
+}
+
+export function projectPerformanceView(
+  response: GetProjectPerformanceResponse,
+): ProjectPerformanceView {
+  const project = response.project;
+  const summary = response.summary;
+  return {
+    project: {
+      id: (project?.id ?? 0n).toString(),
+      slug: project?.slug ?? "",
+      repository: project ? `${project.githubOwner}/${project.githubRepo}` : "",
+    },
+    windowStart: iso(response.windowStart),
+    windowEnd: iso(response.windowEnd),
+    summary: {
+      totalRuns: summary?.totalRuns ?? 0,
+      runP50Seconds: summary?.runP50Seconds ?? null,
+      runP95Seconds: summary?.runP95Seconds ?? null,
+      queueWaitP50Seconds: summary?.queueWaitP50Seconds ?? null,
+      queueWaitP95Seconds: summary?.queueWaitP95Seconds ?? null,
+      totalTerminalJobs: summary?.totalTerminalJobs ?? 0,
+      infraFailures: summary?.infraFailures ?? 0,
+      codeFailures: summary?.codeFailures ?? 0,
+      infraFailureRate: summary?.infraFailureRate ?? 0,
+      codeFailureRate: summary?.codeFailureRate ?? 0,
+      flakyPairs: summary?.flakyPairs ?? 0,
+      evaluatedPairs: summary?.evaluatedPairs ?? 0,
+      flakyRate: summary?.flakyRate ?? 0,
+    },
+    runDurationDaily: response.runDurationDaily.map((d) => ({
+      date: d.date,
+      sampleCount: d.sampleCount,
+      p50Seconds: d.p50Seconds ?? null,
+      p95Seconds: d.p95Seconds ?? null,
+    })),
+    checkDurationSeries: response.checkDurationSeries.map((c) => ({
+      checkName: c.checkName,
+      sampleCount: c.sampleCount,
+      p50Seconds: c.p50Seconds ?? null,
+      p95Seconds: c.p95Seconds ?? null,
+      infraFailures: c.infraFailures,
+      codeFailures: c.codeFailures,
+      evaluatedCommits: c.evaluatedCommits,
+      flakyCommits: c.flakyCommits,
+      daily: c.daily.map((d) => ({
+        date: d.date,
+        sampleCount: d.sampleCount,
+        p50Seconds: d.p50Seconds ?? null,
+        p95Seconds: d.p95Seconds ?? null,
+      })),
+    })),
+    queueWaitDaily: response.queueWaitDaily.map((d) => ({
+      date: d.date,
+      sampleCount: d.sampleCount,
+      p50Seconds: d.p50Seconds ?? null,
+      p95Seconds: d.p95Seconds ?? null,
+    })),
+    workerUtilisation: response.workerUtilisation.map((w) => ({
+      workerId: w.workerId.toString(),
+      workerName: w.workerName,
+      status: workerStatusName(w.status),
+      maxConcurrency: w.maxConcurrency,
+      totalBusySeconds: w.totalBusySeconds,
+      overallUtilisation: w.overallUtilisation,
+      daily: w.daily.map((d) => ({
+        date: d.date,
+        busySeconds: d.busySeconds,
+        capacitySeconds: d.capacitySeconds,
+        utilisation: d.utilisation,
+      })),
+    })),
+    failureRateDaily: response.failureRateDaily.map((d) => ({
+      date: d.date,
+      totalJobs: d.totalJobs,
+      succeededJobs: d.succeededJobs,
+      infraFailures: d.infraFailures,
+      codeFailures: d.codeFailures,
+      infraFailureRate: d.infraFailureRate,
+      codeFailureRate: d.codeFailureRate,
+    })),
+    flakyRateDaily: response.flakyRateDaily.map((d) => ({
+      date: d.date,
+      evaluatedPairs: d.evaluatedPairs,
+      flakyPairs: d.flakyPairs,
+      flakyRate: d.flakyRate,
+    })),
+    flakyChecks: response.flakyChecks.map((item) => ({
+      checkName: item.checkName,
+      evaluatedCommits: item.evaluatedCommits,
+      flakyCommits: item.flakyCommits,
+      flakyRate: item.flakyRate,
+    })),
+    insights: response.insights.map(insightView),
+  };
+}
+
+export async function getProjectPerformance(
+  projectId: bigint,
+  windowDays: number,
+): Promise<ProjectPerformanceView> {
+  const client = control();
+  const response = await unary(client, client.getProjectPerformance, {
+    projectId,
+    windowDays,
+  });
+  return projectPerformanceView(response);
 }

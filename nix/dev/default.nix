@@ -13,6 +13,7 @@
   postgres,
   testPostgres,
   lineWidth,
+  webPrettier,
 }:
 let
   inherit (pkgs) lib;
@@ -44,6 +45,7 @@ let
         localPostgres
         localTestPostgres
         lineWidth
+        webPrettier
         ;
     }
   ) (builtins.attrNames (builtins.readDir ./commands));
