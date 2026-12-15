@@ -9,8 +9,11 @@ pub const LEASE_TTL_MIN: std::time::Duration = std::time::Duration::from_secs(1)
 pub const LEASE_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(1);
 pub const LEASE_TTL_DEFAULT: std::time::Duration = std::time::Duration::from_secs(60);
 pub const RUN_JOBS_MAX: u16 = 512;
+pub const LIST_RUNS_LIMIT_MAX: u16 = 250;
 pub const LOG_CHUNKS_PAGE_MAX: u16 = 256;
 pub const LOG_CHUNKS_APPEND_MAX: u16 = 64;
+
+const _: () = assert!(LIST_RUNS_LIMIT_MAX > 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeaseTtl(std::time::Duration);
@@ -1204,26 +1207,37 @@ pub async fn read_runs_for_watch(
 pub async fn list_runs(
     connection: &mut crate::ReadConnection<'_>,
     project_id: Option<crate::types::ProjectId>,
+    before_id: Option<crate::types::RunId>,
     limit: std::num::NonZeroU16,
-) -> Result<Vec<RunRecord>, crate::Error> {
-    let rows: Vec<RunRow> = match project_id {
-        Some(project_id) => {
-            crate::schema::runs::table
-                .filter(crate::schema::runs::project_id.eq(project_id))
-                .select(RunRow::as_select())
-                .order((crate::schema::runs::created_at.desc(), crate::schema::runs::id.desc()))
-                .load_up_to(connection, limit)
-                .await?
-        },
-        None => {
-            crate::schema::runs::table
-                .select(RunRow::as_select())
-                .order((crate::schema::runs::created_at.desc(), crate::schema::runs::id.desc()))
-                .load_up_to(connection, limit)
-                .await?
-        },
-    };
-    rows.into_iter().map(RunRecord::from_row).collect()
+) -> Result<crate::Page<RunRecord>, crate::Error> {
+    assert!(
+        limit.get() <= LIST_RUNS_LIMIT_MAX,
+        "list_runs limit {} exceeds {}",
+        limit.get(),
+        LIST_RUNS_LIMIT_MAX,
+    );
+    let mut query = crate::schema::runs::table
+        .select(RunRow::as_select())
+        .order(crate::schema::runs::id.desc())
+        .into_boxed();
+    if let Some(project_id) = project_id {
+        query = query.filter(crate::schema::runs::project_id.eq(project_id));
+    }
+    if let Some(cursor) = before_id {
+        query = query.filter(crate::schema::runs::id.lt(cursor));
+    }
+    let page: crate::Page<RunRow> = query.load_page(connection, limit).await?;
+    assert!(page.rows().len() <= usize::from(limit.get()));
+    if page.more_after().is_some() {
+        assert_eq!(page.rows().len(), usize::from(limit.get()));
+    }
+    if let (Some(cursor), Some(first)) = (before_id, page.rows().first()) {
+        assert!(first.id < cursor, "first run id must be below cursor");
+    }
+    for pair in page.rows().windows(2) {
+        assert!(pair[0].id > pair[1].id, "runs must be strictly descending by id");
+    }
+    page.try_map(RunRecord::from_row)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
