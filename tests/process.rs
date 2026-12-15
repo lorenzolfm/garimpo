@@ -202,7 +202,7 @@ const DATABASE: &[(&str, &str)] = &[("DATABASE_URL", NO_DATABASE)];
 
 #[tokio::test]
 async fn a_wrong_setting_stops_the_boot_and_is_named() {
-    let refusals: [Refused; 26] = [
+    let refusals: [Refused; 27] = [
         Refused {
             name: "missing",
             base: Some(settings()),
@@ -394,6 +394,13 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
             error: "RUST_LOG=info,garimpo=loud: error parsing level filter: expected one of \
                         \\\"off\\\", \\\"error\\\", \\\"warn\\\", \\\"info\\\", \\\"debug\\\", \
                         \\\"trace\\\", or a number 0-5",
+        },
+        Refused {
+            name: "log_format",
+            base: Some(format!("{}LOG_FORMAT=pretty\n", settings())),
+            over: None,
+            environment: DATABASE,
+            error: "LOG_FORMAT=pretty: text or json",
         },
         Refused {
             name: "at_the_most",

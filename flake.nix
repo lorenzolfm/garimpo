@@ -84,6 +84,8 @@
 
           testRun = "--workspace";
 
+          testThreadsMin = 8;
+
           doctestLimit = "timeout 10m";
 
           testPostgres = import ./nix/test-postgres.nix { inherit pkgs postgres; };
@@ -115,41 +117,92 @@
 
           deps = craneLib.buildDepsOnly common;
 
-          tested = craneLib.buildPackage (
+          testProfile = {
+            CARGO_PROFILE = "";
+            CARGO_PROFILE_DEV_DEBUG = "none";
+          };
+
+          testDeps = craneLib.buildDepsOnly (
             common
+            // testProfile
             // {
-              pnameSuffix = "-tested";
-              src = testSrc;
-              cargoArtifacts = deps;
-              doInstallCargoArtifacts = true;
-              nativeCheckInputs = common.nativeCheckInputs ++ [
-                sandboxTestPostgres
-                pkgs.git
-                pkgs.nix
-              ];
-
-              __darwinAllowLocalNetworking = true;
-
-              NEXTEST_SHOW_PROGRESS = "counter";
-              checkPhaseCargoCommand = ''
-                (
-                  trap 'test-postgres remove' EXIT
-
-                  ${onTestPostgres ''
-                    cargo nextest run --cargo-profile "$CARGO_PROFILE" --profile ci \
-                      --test-threads "$NIX_BUILD_CORES" --locked ${testRun}
-                  ''}
-
-                  ${doctestLimit} cargo test --profile "$CARGO_PROFILE" --doc --locked ${testRun}
-                )
-              '';
+              pname = "garimpo-test";
             }
           );
+
+          tested =
+            assert pkgs.lib.assertMsg (
+              builtins.isInt testThreadsMin && testThreadsMin >= 1
+            ) "testThreadsMin must be a positive integer";
+            craneLib.mkCargoDerivation (
+              common
+              // testProfile
+              // {
+                pnameSuffix = "-tested";
+                src = testSrc;
+                cargoArtifacts = testDeps;
+                doCheck = true;
+                doInstallCargoArtifacts = false;
+                nativeBuildInputs = common.nativeBuildInputs ++ [ pkgs.cargo-nextest ];
+                nativeCheckInputs = [
+                  sandboxTestPostgres
+                  pkgs.git
+                  pkgs.nix
+                ];
+
+                __darwinAllowLocalNetworking = true;
+
+                NEXTEST_SHOW_PROGRESS = "counter";
+                buildPhaseCargoCommand = ''
+                  cargo nextest run --no-run --locked ${testRun}
+                '';
+                checkPhaseCargoCommand = ''
+                  cpus="$(nproc)"
+                  if [[ ! "$cpus" =~ ^[1-9][0-9]*$ ]]; then
+                    echo "nproc returned a non-positive CPU count: '$cpus'" >&2
+                    exit 1
+                  fi
+
+                  build_cores="''${NIX_BUILD_CORES:-}"
+                  if [[ ! "$build_cores" =~ ^[1-9][0-9]*$ ]]; then
+                    echo "NIX_BUILD_CORES is not a positive integer: '$build_cores'" >&2
+                    exit 1
+                  fi
+
+                  test_threads="$build_cores"
+                  if [ "$test_threads" -lt ${toString testThreadsMin} ]; then
+                    test_threads=${toString testThreadsMin}
+                  fi
+                  if [ "$test_threads" -gt "$cpus" ]; then
+                    test_threads="$cpus"
+                  fi
+                  if [ "$test_threads" -lt 1 ]; then
+                    echo "test_threads ($test_threads) must be at least 1" >&2
+                    exit 1
+                  fi
+                  if [ "$test_threads" -gt "$cpus" ]; then
+                    echo "test_threads ($test_threads) exceeds cpus ($cpus)" >&2
+                    exit 1
+                  fi
+
+                  (
+                    trap 'test-postgres remove' EXIT
+
+                    ${onTestPostgres ''
+                      cargo nextest run --profile ci --test-threads "$test_threads" \
+                        --locked ${testRun}
+                    ''}
+                  )
+
+                  ${doctestLimit} cargo test --doc --locked ${testRun}
+                '';
+              }
+            );
 
           ciServer = craneLib.buildPackage (
             common
             // {
-              cargoArtifacts = tested;
+              cargoArtifacts = deps;
               cargoExtraArgs = "--locked --package garimpo --bin garimpo";
               doCheck = false;
 
@@ -167,7 +220,7 @@
             common
             // {
               pname = "garimpo-worker";
-              cargoArtifacts = tested;
+              cargoArtifacts = deps;
               cargoExtraArgs = "--locked --package garimpo-worker --bin garimpo-worker";
               doCheck = false;
 
@@ -183,29 +236,102 @@
           binary = pkgs.lib.getExe ciServer;
 
           checkImage =
-            name: unchecked: exe:
-            pkgs.runCommand name { nativeBuildInputs = [ pkgs.jq ]; } ''
-              tar -xzf ${unchecked}
+            name: unchecked: allowed:
+            let
+              validAllowed =
+                builtins.isList allowed
+                && allowed != [ ]
+                && pkgs.lib.all (
+                  path:
+                  builtins.isString path
+                  && pkgs.lib.hasPrefix "/" path
+                  && !(pkgs.lib.hasSuffix "/" path)
+                  && !(pkgs.lib.hasInfix "\n" path)
+                ) allowed
+                && builtins.length (pkgs.lib.unique allowed) == builtins.length allowed;
+              allowedList = pkgs.lib.concatMapStrings (path: "${path}\n") (
+                pkgs.lib.sort builtins.lessThan allowed
+              );
+              allowedFile = pkgs.writeText "${name}-allowed" allowedList;
+            in
+            assert pkgs.lib.assertMsg validAllowed
+              "checkImage ${name}: allowed must be a non-empty list of unique absolute file paths";
+            pkgs.runCommand name
+              {
+                nativeBuildInputs = [
+                  pkgs.coreutils
+                  pkgs.diffutils
+                  pkgs.gnugrep
+                  pkgs.gnutar
+                  pkgs.gzip
+                  pkgs.jq
+                ];
+              }
+              ''
+                set -euo pipefail
 
-              config=$(jq -r '.[0].Config' manifest.json)
-              user=$(jq -r '.config.User // ""' "$config")
-              case "''${user%%:*}" in
-                "" | 0 | root)
-                  echo "the image would run as root" >&2
+                tar --extract --gzip --file ${unchecked}
+
+                manifest_ok='type == "array" and length == 1'
+                manifest_ok+=' and (.[0].Config | type == "string" and length > 0)'
+                manifest_ok+=' and (.[0].Layers | type == "array" and length > 0)'
+                if ! jq -e "$manifest_ok" manifest.json >/dev/null; then
+                  echo "the image manifest.json is missing expected Config or Layers" >&2
                   exit 1
-                  ;;
-              esac
+                fi
 
-              jq -r '.[0].Layers[]' manifest.json | while read -r layer; do
-                tar --list --absolute-names --file "$layer"
-              done > files
-              if grep -E '(^|/)s?bin/.' files | grep -vxF '${exe}'; then
-                echo "the image holds the programs above, and it should hold only ${exe}" >&2
-                exit 1
-              fi
+                config=$(jq -r '.[0].Config' manifest.json)
+                user=$(jq -r '.config.User // ""' "$config")
+                case "''${user%%:*}" in
+                  "" | 0 | root)
+                    echo "the image would run as root" >&2
+                    exit 1
+                    ;;
+                esac
 
-              ln -s ${unchecked} "$out"
-            '';
+                entrypoint=$(jq -r '(.config.Entrypoint // [])[0] // ""' "$config")
+                if [ -z "$entrypoint" ]; then
+                  echo "the image has no Entrypoint program" >&2
+                  exit 1
+                fi
+                entrypoint_status=0
+                grep --quiet --line-regexp --fixed-strings --file=${allowedFile} \
+                  <<<"$entrypoint" || entrypoint_status=$?
+                case "$entrypoint_status" in
+                  0) ;;
+                  1)
+                    echo "the image Entrypoint '$entrypoint' is not in the allowlist" >&2
+                    exit 1
+                    ;;
+                  *) exit "$entrypoint_status" ;;
+                esac
+
+                : > files
+                while IFS= read -r layer; do
+                  tar --list --absolute-names --file "$layer" >> files
+                done < <(jq -r '.[0].Layers[]' manifest.json)
+                wait "$!"
+
+                grep_status=0
+                grep --extended-regexp '(^|/)s?bin/.' files > raw-programs || grep_status=$?
+                case "$grep_status" in
+                  0) ;;
+                  1)
+                    echo "the image holds no programs matching (^|/)s?bin/." >&2
+                    exit 1
+                    ;;
+                  *) exit "$grep_status" ;;
+                esac
+
+                LC_ALL=C sort --unique raw-programs > actual-programs
+                LC_ALL=C sort --unique ${allowedFile} > expected-programs
+                if ! diff --unified expected-programs actual-programs >&2; then
+                  echo "the image programs differ from the allowlist above" >&2
+                  exit 1
+                fi
+
+                ln --symbolic ${unchecked} "$out"
+              '';
 
           revision = self.rev or "dirty";
           uncheckedImage = pkgs.dockerTools.buildLayeredImage {
@@ -232,7 +358,7 @@
             };
           };
 
-          image = checkImage "garimpo-image.tar.gz" uncheckedImage binary;
+          image = checkImage "garimpo-image.tar.gz" uncheckedImage [ binary ];
 
           workerImageBundle = import ./nix/worker-image.nix {
             inherit
@@ -959,6 +1085,7 @@
             src = webSrc;
             nodejs = pkgs.nodejs_24;
             npmDeps = webDeps;
+            dontPatchShebangs = true;
             nativeBuildInputs = [ pkgs.protobuf ];
             preBuild = ''
               cp -r ${./proto} ../proto
@@ -966,6 +1093,7 @@
             installPhase = ''
               runHook preInstall
               npm prune --omit=dev
+              rm -rf node_modules/.bin node_modules/@grpc/proto-loader/build/bin
               mkdir -p "$out"
               cp -r build node_modules package.json "$out/"
               runHook postInstall
@@ -997,12 +1125,14 @@
             '';
           };
 
-          webImage = pkgs.dockerTools.buildLayeredImage {
+          webRuntime = pkgs.nodejs-slim_24;
+
+          uncheckedWebImage = pkgs.dockerTools.buildLayeredImage {
             name = "garimpo-web";
             tag = "local";
             config = {
               Entrypoint = [
-                "${pkgs.nodejs_24}/bin/node"
+                "${webRuntime}/bin/node"
                 "${web}/build/index.js"
               ];
               WorkingDir = "${web}";
@@ -1018,6 +1148,42 @@
               };
             };
           };
+
+          nodeLibraryPrograms =
+            map (program: "${pkgs.c-ares}/bin/${program}") [
+              "adig"
+              "ahost"
+            ]
+            ++ map (program: "${pkgs.hdrhistogram_c}/bin/${program}") [
+              "hdr_atomic_test"
+              "hdr_decoder"
+              "hdr_histogram_atomic_concurrency_test"
+              "hdr_histogram_atomic_test"
+              "hdr_histogram_log_test"
+              "hdr_histogram_perf"
+              "hdr_histogram_test"
+              "hiccup"
+            ]
+            ++ map (program: "${pkgs.simdutf}/bin/${program}") [
+              "fastbase64"
+              "fastbase64.coreutils"
+              "sutf"
+            ]
+            ++ [ "${pkgs.zstd.out}/bin/pzstd" ];
+
+          webImage = checkImage "garimpo-web-image.tar.gz" uncheckedWebImage (
+            [ "${webRuntime}/bin/node" ] ++ nodeLibraryPrograms
+          );
+
+          serviceClosures = pkgs.writeText "garimpo-service-closures" (
+            pkgs.lib.concatMapStrings (path: "${path}\n") [
+              ciServer
+              ciWorker
+              web
+              webRuntime
+              pkgs.cacert
+            ]
+          );
 
           testPostgresCheck = import ./nix/test-postgres-check.nix {
             inherit pkgs postgres sandboxTestPostgres;
@@ -1135,7 +1301,7 @@
         in
         {
           packages = {
-            inherit dev web;
+            inherit dev serviceClosures web;
             garimpo = ciServer;
             garimpo-worker = ciWorker;
             default = ciServer;

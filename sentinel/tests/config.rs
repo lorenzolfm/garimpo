@@ -1,124 +1,5 @@
 const GARIMPO: &str = include_str!("../../examples/sentinel-garimpo.toml");
-
-const HOMELAB: &str = r#"
-[sentinel]
-default_repo = "lorenzolfm/homelab"
-default_evidence = "raw"
-grafana_url = "https://grafana.lorenzo.sh"
-min_severity = "warning"
-max_opened_per_sweep = 3
-max_opened_per_day = 10
-max_comments_per_sweep = 5
-recurrence_after_hours = 24
-
-[[route]]
-subjects = ["garimpo", "garimpo-*"]
-repo = "lorenzolfm/garimpo"
-labels = ["ops"]
-evidence = "templates"
-
-[[route]]
-subjects = ["elo", "elo-*"]
-repo = "lorenzolfm/elo"
-labels = ["ops"]
-evidence = "templates"
-
-[[route]]
-subjects = ["serialmint", "serialmint-*"]
-repo = "lorenzolfm/serialmint"
-labels = ["ops"]
-evidence = "templates"
-
-[[route]]
-subjects = ["despesas", "despesas-*"]
-repo = "lorenzolfm/despesas"
-labels = ["ops"]
-evidence = "raw"
-
-[[alert_probe]]
-name = "grafana-alerts"
-min_active_minutes = 30
-identity_labels = ["alertname", "instance"]
-subject_labels = ["service_name", "app", "container", "alertname"]
-default_severity = "warning"
-
-[[metric_probe]]
-name = "stuck-containers"
-datasource_uid = "mimir"
-promql = '''
-max by (namespace, container, reason) (
-  min_over_time(kube_pod_container_status_waiting_reason{
-    reason=~"CrashLoopBackOff|ImagePullBackOff|ErrImagePull|Create.*Error|ContainerCreating"
-  }[30m])
-)
-'''
-op = ">"
-threshold = 0
-identity_labels = ["namespace", "container", "reason"]
-subject_label = "container"
-severity = "warning"
-title = "stuck in {reason} for at least 30 minutes"
-runbook = """
-kubectl -n <namespace> get pods -l app=<container>
-kubectl -n <namespace> describe pod <pod>   # Events: image pull, mounts, secrets, quotas
-kubectl -n <namespace> logs <pod> --previous"""
-
-[[metric_probe]]
-name = "container-restarts"
-datasource_uid = "mimir"
-promql = '''
-sum by (namespace, container) (
-  increase(kube_pod_container_status_restarts_total[1h])
-)'''
-op = ">="
-threshold = 3
-identity_labels = ["namespace", "container"]
-subject_label = "container"
-severity = "warning"
-title = "restarted {value} times in the last hour"
-runbook = """
-kubectl -n <namespace> logs <pod> -c <container> --previous
-kubectl -n <namespace> describe pod <pod>   # Last State: OOMKilled? Error? exit code?"""
-
-[[metric_probe]]
-name = "container-oom"
-datasource_uid = "mimir"
-promql = 'sum by (namespace, container) (increase(container_oom_events_total[1h]))'
-op = ">"
-threshold = 0
-identity_labels = ["namespace", "container"]
-subject_label = "container"
-severity = "warning"
-title = "killed for running out of memory ({value} times in the last hour)"
-runbook = """
-Raise the container's memory limit or find the leak:
-compare its working set with its limit in Grafana."""
-
-[[log_probe]]
-name = "error-logs"
-datasource_uid = "loki"
-selector = '{namespace=~"default|garimpo"}'
-window_minutes = 60
-baseline_offset_hours = 24
-min_count = 20
-spike_ratio = 4.0
-sample_lines = 300
-templates = 6
-severity = "warning"
-runbook = """
-Open the error lines in Grafana Explore, find the first occurrence,
-and line it up with deploys, restarts and resource pressure."""
-
-[[mute]]
-probe = "error-logs"
-subject = "litd"
-reason = "litd logs about 125k error lines a day by design; tracked upstream, not here."
-
-[[mute]]
-probe = "error-logs"
-subject = "github-runner"
-reason = "CI job output: failing builds are reported by GitHub, not by the runner's logs."
-"#;
+const HOMELAB: &str = include_str!("../../examples/sentinel-homelab.toml");
 
 const MINIMAL: &str = r#"
 [sentinel]
@@ -162,17 +43,46 @@ fn the_garimpo_example_scopes_probes_to_garimpo_and_templates_only() {
     assert_eq!(config.log_probes().len(), 1);
     assert_eq!(config.log_probes()[0].name().as_str(), "garimpo-error-logs");
     assert_eq!(config.metric_probes().len(), 7);
+
+    let find = |name: &str| {
+        config.metric_probes().iter().find(|probe| probe.name().as_str() == name).unwrap()
+    };
+    assert!(find("garimpo-outbox-failed").promql().as_str().contains("dead|expired|unhandled"));
+    let stuck_queued = find("garimpo-jobs-stuck-queued").promql().as_str();
+    assert!(stuck_queued.contains("job_state=\"queued\""));
+    assert!(stuck_queued.contains("[15m:1m]"));
+    assert!(stuck_queued.contains("offset 15m"));
+    let no_workers = find("garimpo-no-online-workers").promql().as_str();
+    assert!(no_workers.contains("worker_status=\"online\""));
+    assert!(no_workers.contains("[15m:1m]"));
+    assert!(
+        find("garimpo-job-failures").promql().as_str().contains("garimpo_jobs_completed_total")
+    );
+    for name in [
+        "garimpo-outbox-failed",
+        "garimpo-jobs-stuck-queued",
+        "garimpo-no-online-workers",
+        "garimpo-job-failures",
+    ] {
+        assert_eq!(find(name).subject_label().as_str(), "service");
+    }
 }
 
 #[test]
 fn the_homelab_example_parses_with_its_routes_probes_and_mutes() {
+    let garimpo = sentinel::config::parse(GARIMPO).unwrap();
     let config = sentinel::config::parse(HOMELAB).unwrap();
     assert_eq!(config.policy().default_repo().to_string(), "lorenzolfm/homelab");
-    assert_eq!(config.policy().default_evidence(), sentinel::config::EvidencePolicy::Raw);
+    assert_eq!(config.policy().default_evidence(), sentinel::config::EvidencePolicy::Templates);
+    assert_eq!(
+        config.policy().garimpo_url().map(sentinel::config::GarimpoUrl::as_str),
+        Some("https://garimpo.lorenzo.sh")
+    );
     assert_eq!(config.policy().max_opened_per_sweep(), 3);
     assert_eq!(config.policy().max_opened_per_day(), 10);
-    assert_eq!(config.routes().len(), 4);
-    assert_eq!(config.metric_probes().len(), 3);
+    assert_eq!(config.policy().max_model_calls_per_day(), 20);
+    assert_eq!(config.routes().len(), 6);
+    assert_eq!(config.metric_probes().len(), 7);
     assert_eq!(config.log_probes().len(), 1);
     assert_eq!(config.alert_probes().len(), 1);
     assert_eq!(config.mutes().len(), 2);
@@ -183,10 +93,31 @@ fn the_homelab_example_parses_with_its_routes_probes_and_mutes() {
             "lorenzolfm/despesas",
             "lorenzolfm/elo",
             "lorenzolfm/garimpo",
+            "lorenzolfm/hohoyou",
             "lorenzolfm/homelab",
+            "lorenzolfm/lune",
             "lorenzolfm/serialmint",
         ]
     );
+    for repo in config.repos() {
+        assert_eq!(
+            config.evidence_for_repo(repo),
+            sentinel::config::EvidencePolicy::Templates,
+            "{repo} must use templates evidence by default"
+        );
+    }
+    for name in [
+        "garimpo-outbox-failed",
+        "garimpo-jobs-stuck-queued",
+        "garimpo-no-online-workers",
+        "garimpo-job-failures",
+    ] {
+        let garimpo_probe =
+            garimpo.metric_probes().iter().find(|probe| probe.name().as_str() == name).unwrap();
+        let homelab_probe =
+            config.metric_probes().iter().find(|probe| probe.name().as_str() == name).unwrap();
+        assert_eq!(homelab_probe, garimpo_probe, "{name} drifted between garimpo and homelab");
+    }
 }
 
 #[test]
@@ -216,8 +147,15 @@ fn routes_match_in_order_with_wildcards_and_fall_back_to_the_default_repo() {
     };
     assert_eq!(repo("garimpo"), "lorenzolfm/garimpo");
     assert_eq!(repo("garimpo-web"), "lorenzolfm/garimpo");
+    assert_eq!(repo("garimpo-worker"), "lorenzolfm/garimpo");
     assert_eq!(repo("elo-signet"), "lorenzolfm/elo");
     assert_eq!(repo("elo"), "lorenzolfm/elo");
+    assert_eq!(repo("serialmint"), "lorenzolfm/serialmint");
+    assert_eq!(repo("serialmint-site"), "lorenzolfm/serialmint");
+    assert_eq!(repo("lune"), "lorenzolfm/lune");
+    assert_eq!(repo("lune-site"), "lorenzolfm/lune");
+    assert_eq!(repo("hohoyou-backend"), "lorenzolfm/hohoyou");
+    assert_eq!(repo("despesas-backend"), "lorenzolfm/despesas");
     assert_eq!(repo("eloquent"), "lorenzolfm/homelab");
     assert_eq!(repo("attic"), "lorenzolfm/homelab");
     let subject = sentinel::finding::Subject::from_label(Some("elo-testnet4"));
@@ -541,7 +479,7 @@ fn a_file_of_exactly_the_byte_cap_is_parsed() {
 #[test]
 fn the_homelab_example_exposes_every_parsed_field() {
     let config = sentinel::config::parse(HOMELAB).unwrap();
-    assert_eq!(config.probe_count(), 5);
+    assert_eq!(config.probe_count(), 9);
     let route = &config.routes()[0];
     let subjects: Vec<&str> =
         route.subjects().iter().map(sentinel::config::SubjectPattern::as_str).collect();
@@ -554,19 +492,14 @@ fn the_homelab_example_exposes_every_parsed_field() {
     let metric = &config.metric_probes()[1];
     assert_eq!(metric.name().as_str(), "container-restarts");
     assert_eq!(metric.datasource_uid().as_str(), "mimir");
-    assert_eq!(
-        metric.promql().as_str(),
-        concat!(
-            "sum by (namespace, container) (\n",
-            "  increase(kube_pod_container_status_restarts_total[1h])\n",
-            ")",
-        )
-    );
+    assert!(metric.promql().as_str().starts_with("sum by (namespace, workload, container) ("));
+    assert!(metric.promql().as_str().contains("kube_pod_container_status_restarts_total[1h]"));
     assert_eq!(metric.comparison(), sentinel::config::Comparison::AtLeast);
     assert!((metric.threshold() - 3.0).abs() < f64::EPSILON);
     let identity: Vec<&str> =
         metric.identity_labels().iter().map(sentinel::config::LabelName::as_str).collect();
-    assert_eq!(identity, ["namespace", "container"]);
+    assert_eq!(identity, ["namespace", "workload", "container"]);
+    assert_eq!(metric.subject_label().as_str(), "workload");
     assert_eq!(
         metric.runbook(),
         Some(
@@ -584,7 +517,7 @@ fn the_homelab_example_exposes_every_parsed_field() {
     assert_eq!(alert.min_active_minutes(), 30);
     let subject_labels: Vec<&str> =
         alert.subject_labels().iter().map(sentinel::config::LabelName::as_str).collect();
-    assert_eq!(subject_labels, ["service_name", "app", "container", "alertname"]);
+    assert_eq!(subject_labels, ["service_name", "app", "container", "component", "alertname"]);
 }
 
 #[test]
