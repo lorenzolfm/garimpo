@@ -1,3 +1,5 @@
+use tracing::Instrument as _;
+
 pub(crate) struct Projects {
     pub(crate) state: crate::state::AppState,
 }
@@ -20,6 +22,13 @@ fn proto_visibility(value: database::types::ProjectVisibility) -> i32 {
         database::types::ProjectVisibility::Private => {
             crate::proto::ProjectVisibility::Private.into()
         },
+    }
+}
+
+fn proto_mode(value: database::types::ProjectMode) -> i32 {
+    match value {
+        database::types::ProjectMode::Gate => crate::proto::ProjectMode::Gate.into(),
+        database::types::ProjectMode::Shadow => crate::proto::ProjectMode::Shadow.into(),
     }
 }
 
@@ -130,6 +139,7 @@ fn proto_project(row: &database::queries::projects::ProjectRow) -> crate::proto:
         created_at: Some(crate::grpc::timestamp(row.created_at)),
         updated_at: Some(crate::grpc::timestamp(row.updated_at)),
         managed_in_git: row.managed_in_git.is_some(),
+        mode: proto_mode(row.effective_mode()),
     }
 }
 
@@ -754,7 +764,14 @@ impl crate::grpc::whole::public::RunsService for Runs {
             actor,
             jobs,
         };
+        let span = tracing::info_span!(
+            "trigger_run",
+            run_id = tracing::field::Empty,
+            job_id = tracing::field::Empty,
+            project = tracing::field::Empty,
+        );
         let outcome = features::runs::trigger_run(&self.state.database, trigger_request)
+            .instrument(span)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {
@@ -808,7 +825,13 @@ impl crate::grpc::whole::public::RunsService for Runs {
                 database::types::RunCancelReason::Untrusted
             },
         };
+        let span = tracing::info_span!(
+            "cancel_run",
+            run_id = tracing::field::Empty,
+            project = tracing::field::Empty,
+        );
         let outcome = features::runs::cancel_run(&self.state.database, public_id, reason)
+            .instrument(span)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {
@@ -883,7 +906,13 @@ impl crate::grpc::whole::public::RunsService for Runs {
     ) -> Result<tonic::Response<crate::proto::RunsServiceGetRunResponse>, tonic::Status> {
         let req = request.into_inner();
         let public_id = parse_uuid("public_id", &req.public_id)?;
+        let span = tracing::info_span!(
+            "get_run",
+            run_id = tracing::field::Empty,
+            project = tracing::field::Empty,
+        );
         let outcome = features::runs::get_run(&self.state.database, public_id)
+            .instrument(span)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {
@@ -926,12 +955,18 @@ impl crate::grpc::whole::public::RunsService for Runs {
                 database::types::ArtifactKind::MutationReport
             },
         });
+        let span = tracing::info_span!(
+            "list_artifacts",
+            run_id = tracing::field::Empty,
+            project = tracing::field::Empty,
+        );
         let outcome = features::runs::list_artifacts(
             &self.state.database,
             run_public_id,
             kind,
             req.unacknowledged_only,
         )
+        .instrument(span)
         .await
         .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {
@@ -961,7 +996,9 @@ impl crate::grpc::whole::public::RunsService for Runs {
     ) -> Result<tonic::Response<crate::proto::AcknowledgeCrashResponse>, tonic::Status> {
         let req = request.into_inner();
         let artifact_public_id = parse_uuid("artifact_public_id", &req.artifact_public_id)?;
+        let span = tracing::info_span!("acknowledge_crash", job_id = tracing::field::Empty);
         let outcome = features::runs::acknowledge_crash(&self.state.database, artifact_public_id)
+            .instrument(span)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {

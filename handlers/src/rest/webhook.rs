@@ -1,3 +1,5 @@
+use tracing::Instrument as _;
+
 #[derive(Clone)]
 pub struct WebhookState {
     pub database: database::Pool,
@@ -54,6 +56,7 @@ fn single_header_str<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Head
 #[serde(tag = "status", rename_all = "snake_case")]
 enum WebhookStatusBody {
     Duplicate { delivery_id: String },
+    Deduplicated { delivery_id: String, run_id: i64 },
     Ignored { delivery_id: String, reason: String },
     Rejected { delivery_id: String, reason: String },
     Accepted { delivery_id: String, run_id: i64, job_id: i64 },
@@ -73,6 +76,22 @@ async fn handle_github_webhook(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<axum::response::Response, crate::rest::Refusal> {
+    let span = tracing::info_span!(
+        "github_webhook",
+        delivery_id = tracing::field::Empty,
+        event = tracing::field::Empty,
+        project = tracing::field::Empty,
+        run_id = tracing::field::Empty,
+        job_id = tracing::field::Empty,
+    );
+    handle_github_webhook_in_span(state, headers, body).instrument(span).await
+}
+
+async fn handle_github_webhook_in_span(
+    state: WebhookState,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<axum::response::Response, crate::rest::Refusal> {
     use axum::response::IntoResponse as _;
 
     let signature = match single_header_str(&headers, "x-hub-signature-256") {
@@ -87,7 +106,10 @@ async fn handle_github_webhook(
         },
     };
     let delivery = match single_header_str(&headers, "x-github-delivery") {
-        HeaderLookup::Present(value) => Some(value),
+        HeaderLookup::Present(value) => {
+            tracing::Span::current().record("delivery_id", value);
+            Some(value)
+        },
         HeaderLookup::Missing => None,
         HeaderLookup::Duplicate => {
             return Err(refuse_webhook(
@@ -105,7 +127,10 @@ async fn handle_github_webhook(
         },
     };
     let event = match single_header_str(&headers, "x-github-event") {
-        HeaderLookup::Present(value) => Some(value),
+        HeaderLookup::Present(value) => {
+            tracing::Span::current().record("event", value);
+            Some(value)
+        },
         HeaderLookup::Missing => None,
         HeaderLookup::Duplicate => {
             return Err(refuse_webhook(
@@ -148,6 +173,11 @@ async fn handle_github_webhook(
         features::github::IngestWebhookOutcome::Duplicate { delivery_id } => Ok((
             axum::http::StatusCode::OK,
             axum::Json(WebhookStatusBody::Duplicate { delivery_id }),
+        )
+            .into_response()),
+        features::github::IngestWebhookOutcome::Deduplicated { delivery_id, run_id } => Ok((
+            axum::http::StatusCode::OK,
+            axum::Json(WebhookStatusBody::Deduplicated { delivery_id, run_id: *run_id }),
         )
             .into_response()),
         features::github::IngestWebhookOutcome::Ignored { delivery_id, reason } => Ok((
