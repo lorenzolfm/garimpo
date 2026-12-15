@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { invalidate } from "$app/navigation";
+  import { goto, invalidate } from "$app/navigation";
   import { AlertBanner, Button, PageHeader, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import { formatDuration, formatTime, isTerminalRun, shortSha, stateTone } from "$lib/runs";
   import type { PageData } from "./$types";
@@ -9,12 +9,55 @@
   let { data }: { data: PageData } = $props();
 
   let now = $state(new Date());
+  let loadingOlder = $state(false);
+  let loadOlderError = $state<string | null>(null);
+  let sentinel: HTMLElement | undefined = $state();
+
+  async function loadOlder() {
+    if (loadingOlder || data.paging?.state !== "more") {
+      return;
+    }
+    const nextShow = data.paging.nextShow;
+    loadingOlder = true;
+    loadOlderError = null;
+    try {
+      await goto(`/runs?show=${nextShow}`, {
+        noScroll: true,
+        keepFocus: true,
+        replaceState: true,
+      });
+    } catch (caught) {
+      console.error("Loading older runs failed:", caught);
+      loadOlderError = "Could not load older runs. Try again.";
+    } finally {
+      loadingOlder = false;
+    }
+  }
+
+  $effect(() => {
+    void data.show;
+    if (sentinel === undefined || data.paging?.state !== "more" || loadOlderError !== null) {
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          void loadOlder();
+        }
+      },
+      { rootMargin: "400px" },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  });
 
   $effect(() => {
     const timer = setInterval(() => {
       now = new Date();
-      if (data.runs.some((run) => !isTerminalRun(run.state))) {
-        void invalidate("garimpo:runs");
+      if (!loadingOlder && data.runs.some((run) => !isTerminalRun(run.state))) {
+        invalidate("garimpo:runs").catch((caught) => {
+          console.error("Refreshing runs failed:", caught);
+        });
       }
     }, REFRESH_MS);
     return () => clearInterval(timer);
@@ -23,13 +66,13 @@
 
 <div class="space-y-6">
   <PageHeader title="Runs">
-    The latest runs, newest first.
+    Every run, newest first. Older runs load as you scroll.
     {#snippet status()}
       <Button href="/projects" variant="primary" size="sm">Run a project</Button>
     {/snippet}
   </PageHeader>
 
-  {#if data.problem}
+  {#if data.problem !== null}
     <AlertBanner tone="error">Could not list runs: {data.problem}</AlertBanner>
   {:else if data.runs.length === 0}
     <SurfaceCard>
@@ -93,5 +136,31 @@
         </table>
       </div>
     </SurfaceCard>
+    <div bind:this={sentinel} class="flex flex-col items-center gap-2">
+      {#if data.paging.state === "more"}
+        {#if loadOlderError !== null}
+          <p class="text-xs text-status-error-text">{loadOlderError}</p>
+        {/if}
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          onclick={loadOlder}
+          disabled={loadingOlder}
+        >
+          {loadingOlder ? "Loading older runs…" : "Load older runs"}
+        </Button>
+      {:else if data.paging.state === "capped"}
+        <p class="text-xs text-fg-muted">
+          Showing the latest {data.runs.length} runs (display limit reached).
+        </p>
+      {:else}
+        <p class="text-xs text-fg-muted">
+          {data.runs.length === 1
+            ? "1 run: that's all."
+            : `${data.runs.length} runs: that's all of them.`}
+        </p>
+      {/if}
+    </div>
   {/if}
 </div>
