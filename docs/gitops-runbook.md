@@ -240,3 +240,50 @@ To permanently decommission a machine or respond to a suspected credential compr
    - **NixOS / nix-darwin**: set `services.garimpo-worker.enable = false`, remove the sops token entry in `lorenzolfm/nixos`, and switch.
 3. **Clean up local state** on the retired host if desired (`rm -rf /var/lib/garimpo-worker`).
 4. **Verify** in `/machines` or `admin worker list` that `<machine-name>` shows as **revoked**.
+
+---
+
+## 6. Sentinel Sweep Deployment (`lorenzolfm/homelab`)
+
+Sentinel runs `garimpo sentinel sweep` from a hardened CronJob declared in `lorenzolfm/homelab`
+(not in this repository — see [design note 007](design/007-sentinel.md)). Start with
+`examples/sentinel-garimpo.toml` for `garimpo`-only probes or `examples/sentinel-homelab.toml`
+to sweep every homelab service and route findings per repository (`garimpo`, `elo`, `serialmint`,
+`lune`, `hohoyou`, `despesas`, and fallback `homelab`).
+
+### Required Credentials (SealedSecret)
+
+Create and seal tokens with `kubeseal --scope strict` (tracked in `#110`):
+
+1. **`grafana-token` (`GRAFANA_TOKEN_FILE`):** a Grafana service account with the **Viewer** role
+   only. Viewer can query the Mimir/Loki datasource proxy and read Grafana-managed alerts, and
+   cannot modify dashboards, alerts, or users.
+2. **`github-token` (`GITHUB_TOKEN_FILE`):** a fine-grained PAT scoped strictly to the routed
+   repositories with **Issues: read and write** (no `contents` or `pull_requests` permissions).
+   Sentinel trusts only ledger issues authored by this token's login (or `SENTINEL_GITHUB_LOGIN`
+   for an App installation token). Create the `sentinel` label in each routed repository once.
+3. **Optional AI triage (`#109`):** `GARIMPO_MCP_URL` + `GARIMPO_MCP_TOKEN_FILE` (`read` scope),
+   `MODEL_API_KEY_FILE` + `MODEL_NAME` (+ optional `MODEL_PROVIDER` / `MODEL_API_URL`), and
+   `SENTINEL_MODEL_STATE_FILE` on a small PVC for the 24-hour call budget.
+
+### Network Policy and Dry-Run Verification
+
+- **Grafana ingress (`apps/grafana/netpol.yaml`):** allow TCP `3000` from
+  `app: garimpo-sentinel` (or `app: garimpo-triage`) in namespace `default`.
+- **Sentinel egress:** DNS (`kube-dns:53`), `grafana:3000`, public `:443` (`api.github.com` and
+  optional model API, excluding cluster/LAN/CGNAT CIDRs), and optionally `garimpo:8082` for
+  read-only MCP. Ingress is empty (`[]`).
+- **Dry run first:** deploy the CronJob without `--act` (dry run is the default and prints the
+  plan plus rendered bodies while making zero GitHub writes). Trigger an immediate run:
+
+  ```bash
+  kubectl create job --from=cronjob/garimpo-sentinel sentinel-now -n default
+  kubectl logs job/sentinel-now -n default --follow
+  ```
+
+- **Enable writes:** once dry-run output is tuned, add `--act` to the container `args`. Budgets
+  cap writes (`max_opened_per_sweep`, `max_opened_per_day`, `max_comments_per_sweep`).
+- **Muting and regression tracking:** close a Sentinel issue as **not planned** to mute its
+  fingerprint permanently (until reopened manually). Close as **completed** when fixed; if the
+  signal returns, Sentinel reopens it as a regression. For standing noise, add a `[[mute]]` entry
+  to `sentinel.toml`.

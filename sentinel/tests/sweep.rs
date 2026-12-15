@@ -1,122 +1,4 @@
-const HOMELAB: &str = r#"
-[sentinel]
-default_repo = "lorenzolfm/homelab"
-default_evidence = "raw"
-grafana_url = "https://grafana.lorenzo.sh"
-min_severity = "warning"
-max_opened_per_sweep = 3
-max_opened_per_day = 10
-max_comments_per_sweep = 5
-recurrence_after_hours = 24
-
-[[route]]
-subjects = ["garimpo", "garimpo-*"]
-repo = "lorenzolfm/garimpo"
-labels = ["ops"]
-evidence = "templates"
-
-[[route]]
-subjects = ["elo", "elo-*"]
-repo = "lorenzolfm/elo"
-labels = ["ops"]
-evidence = "templates"
-
-[[route]]
-subjects = ["serialmint", "serialmint-*"]
-repo = "lorenzolfm/serialmint"
-labels = ["ops"]
-evidence = "templates"
-
-[[route]]
-subjects = ["despesas", "despesas-*"]
-repo = "lorenzolfm/despesas"
-labels = ["ops"]
-evidence = "raw"
-
-[[alert_probe]]
-name = "grafana-alerts"
-min_active_minutes = 30
-identity_labels = ["alertname", "instance"]
-subject_labels = ["service_name", "app", "container", "alertname"]
-default_severity = "warning"
-
-[[metric_probe]]
-name = "stuck-containers"
-datasource_uid = "mimir"
-promql = '''
-max by (namespace, container, reason) (
-  min_over_time(kube_pod_container_status_waiting_reason{
-    reason=~"CrashLoopBackOff|ImagePullBackOff|ErrImagePull|Create.*Error|ContainerCreating"
-  }[30m])
-)
-'''
-op = ">"
-threshold = 0
-identity_labels = ["namespace", "container", "reason"]
-subject_label = "container"
-severity = "warning"
-title = "stuck in {reason} for at least 30 minutes"
-runbook = """
-kubectl -n <namespace> get pods -l app=<container>
-kubectl -n <namespace> describe pod <pod>   # Events: image pull, mounts, secrets, quotas
-kubectl -n <namespace> logs <pod> --previous"""
-
-[[metric_probe]]
-name = "container-restarts"
-datasource_uid = "mimir"
-promql = '''
-sum by (namespace, container) (
-  increase(kube_pod_container_status_restarts_total[1h])
-)'''
-op = ">="
-threshold = 3
-identity_labels = ["namespace", "container"]
-subject_label = "container"
-severity = "warning"
-title = "restarted {value} times in the last hour"
-runbook = """
-kubectl -n <namespace> logs <pod> -c <container> --previous
-kubectl -n <namespace> describe pod <pod>   # Last State: OOMKilled? Error? exit code?"""
-
-[[metric_probe]]
-name = "container-oom"
-datasource_uid = "mimir"
-promql = 'sum by (namespace, container) (increase(container_oom_events_total[1h]))'
-op = ">"
-threshold = 0
-identity_labels = ["namespace", "container"]
-subject_label = "container"
-severity = "warning"
-title = "killed for running out of memory ({value} times in the last hour)"
-runbook = """
-Raise the container's memory limit or find the leak:
-compare its working set with its limit in Grafana."""
-
-[[log_probe]]
-name = "error-logs"
-datasource_uid = "loki"
-selector = '{namespace=~"default|garimpo"}'
-window_minutes = 60
-baseline_offset_hours = 24
-min_count = 20
-spike_ratio = 4.0
-sample_lines = 300
-templates = 6
-severity = "warning"
-runbook = """
-Open the error lines in Grafana Explore, find the first occurrence,
-and line it up with deploys, restarts and resource pressure."""
-
-[[mute]]
-probe = "error-logs"
-subject = "litd"
-reason = "litd logs about 125k error lines a day by design; tracked upstream, not here."
-
-[[mute]]
-probe = "error-logs"
-subject = "github-runner"
-reason = "CI job output: failing builds are reported by GitHub, not by the runner's logs."
-"#;
+const HOMELAB: &str = include_str!("../../examples/sentinel-homelab.toml");
 const OWN: &str = "garimpo-sentinel[bot]";
 
 fn config() -> Result<sentinel::config::Config, sentinel::config::ParseError> {
@@ -302,11 +184,11 @@ fn a_log_finding_carries_templates_and_both_queries() {
         panic!("a log finding has log evidence");
     };
     assert_eq!(logs.templates()[0].count(), 2);
-    let selector = r#"{namespace=~"default|garimpo"}"#;
+    let selector = r#"{namespace="default"}"#;
     let levels = r#"| detected_level=~"error|critical|fatal""#;
     assert_eq!(
         logs.lines_query(),
-        format!(r#"{{namespace=~"default|garimpo", service_name="attic"}} {levels}"#)
+        format!(r#"{{namespace="default", service_name="attic"}} {levels}"#)
     );
     assert_eq!(
         logs.volume_query(),
