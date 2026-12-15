@@ -7,22 +7,26 @@ macro_rules! doctests {
         "no_run"
     };
     (@kind fails $code:ident) => {
-        concat!("compile_fail,", stringify!($code))
+        core::concat!("compile_fail,", core::stringify!($code))
     };
     ($($name:ident: $kind:ident $($code:ident)?,)+) => {
         $(
-            #[allow(non_camel_case_types)]
-            #[doc = concat!(
+            #[cfg(doctest)]
+            #[expect(
+                non_camel_case_types,
+                reason = "doctest item names match snake_case file stems"
+            )]
+            #[doc = core::concat!(
                 "```",
                 $crate::doctests!(@kind $kind $($code)?),
                 "\n",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
+                core::include_str!(core::concat!(
+                    core::env!("CARGO_MANIFEST_DIR"),
                     "/src/doctests/",
-                    stringify!($name),
+                    core::stringify!($name),
                     ".rs",
                 )),
-                "```",
+                "\n```",
             )]
             pub struct $name;
         )+

@@ -10,8 +10,9 @@ note: |
   A client may close its connection at any point, and that cuts the handler off where it stands:
   a call outside would be left half made, with no saying whether it was made at all. A handler
   writes an outbox message in its transaction instead, and the outbox makes the call.
-  Checked: every source file under `artifacts`, `blind_index`, `features`, `handlers`, `keytext`,
-  `password`, `project_config`, `scheduler`, `seal`, `sentinel`, `stop`, `totp` and `webauthn`.
+  Checked: every source file under `artifacts`, `blind_index`, `doctest_macros`, `features`,
+  `handlers`, `keytext`, `password`, `project_config`, `scheduler`, `seal`, `sentinel`, `stop`,
+  `totp` and `webauthn`.
   Not checked: `#[cfg(test)]` modules and compile-fail doctest snippets under `*/src/doctests/**`.
   A path starts at `crate`, `self`, an unconditional top-level module this file declares, a type,
   or one of the crates on this rule's list, which make no call outside; a crate added to Cargo.toml
@@ -149,6 +150,7 @@ utils:
 files:
   - artifacts/src/**
   - blind_index/src/**
+  - doctest_macros/src/**
   - features/src/**
   - handlers/src/**
   - keytext/src/**
