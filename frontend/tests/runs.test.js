@@ -40,16 +40,6 @@ after(async () => {
 });
 
 describe("runs helpers", () => {
-  it("parses supported limits and falls back to 50 for invalid values", () => {
-    assert.equal(runsLib.parseRunsLimit(null), 50);
-    assert.equal(runsLib.parseRunsLimit("50"), 50);
-    assert.equal(runsLib.parseRunsLimit("100"), 100);
-    assert.equal(runsLib.parseRunsLimit("250"), 250);
-    assert.equal(runsLib.parseRunsLimit("500"), 50);
-    assert.equal(runsLib.parseRunsLimit("abc"), 50);
-    assert.equal(runsLib.parseRunsLimit("-10"), 50);
-  });
-
   it("parses supported run state filters", () => {
     assert.equal(runsLib.parseRunStateFilter("failed"), "failed");
     assert.equal(runsLib.parseRunStateFilter("RUNNING"), "running");
@@ -184,7 +174,7 @@ describe("runs list page", () => {
     },
   ];
 
-  it("renders filter bar, filters rows by state, and shows truncation notice", () => {
+  it("renders the filter bar, filters rows by state, and says how many runs it looked at", () => {
     const { body } = render(runsPage, {
       props: {
         data: {
@@ -195,8 +185,9 @@ describe("runs list page", () => {
             { id: "2", slug: "elo" },
             { id: "1", slug: "garimpo" },
           ],
-          filters: { projectId: "", state: "failed", limit: 50 },
-          truncated: true,
+          filters: { projectId: "", state: "failed" },
+          show: 100,
+          paging: { state: "more", nextShow: 200 },
           problem: null,
         },
       },
@@ -204,7 +195,8 @@ describe("runs list page", () => {
     assert.match(body, /Filter by project/);
     assert.match(body, /Filter by state/);
     assert.match(body, /Clear filters/);
-    assert.match(body, /Show up to 250 runs/);
+    assert.match(body, /1 of the 2 runs loaded/);
+    assert.match(body, /Load older runs/);
     assert.match(body, /#142/);
     assert.doesNotMatch(body, /#141/);
   });

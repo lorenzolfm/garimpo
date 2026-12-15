@@ -1,6 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import {
+    AlertBanner,
     DataTable,
     StatusBadge,
     type DataTableColumns,
@@ -93,10 +94,11 @@
     <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5">
       <h2 class="font-mono text-xs uppercase tracking-wider text-zinc-400">Account</h2>
       <p class="mt-2 break-all font-mono text-xs text-zinc-200">{data.publicId}</p>
-      <div class="mt-4">
+      <div class="mt-3">
         <a
           href="/admin/password"
-          class="text-xs font-medium text-amber-400 transition-colors hover:text-amber-300"
+          class="inline-flex min-h-9 items-center text-xs font-medium text-amber-400
+                 transition-colors hover:text-amber-300"
         >
           Change password &rarr;
         </a>
@@ -110,10 +112,11 @@
       <p class="mt-2 text-sm text-zinc-300">
         Enroll an authenticator app, generate recovery codes, or remove TOTP.
       </p>
-      <div class="mt-4">
+      <div class="mt-3">
         <a
           href="/admin/totp"
-          class="text-xs font-medium text-amber-400 transition-colors hover:text-amber-300"
+          class="inline-flex min-h-9 items-center text-xs font-medium text-amber-400
+                 transition-colors hover:text-amber-300"
         >
           Manage TOTP &rarr;
         </a>
@@ -130,10 +133,11 @@
       {:else}
         <p class="mt-2 text-xs text-rose-300">{data.passkeys.message}</p>
       {/if}
-      <div class="mt-4">
+      <div class="mt-3">
         <a
           href="/admin/passkeys"
-          class="text-xs font-medium text-amber-400 transition-colors hover:text-amber-300"
+          class="inline-flex min-h-9 items-center text-xs font-medium text-amber-400
+                 transition-colors hover:text-amber-300"
         >
           Manage passkeys &rarr;
         </a>
@@ -198,9 +202,7 @@
         </p>
       </div>
     {:else if data.crons.status === "error"}
-      <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-rose-300">
-        {data.crons.message}
-      </div>
+      <AlertBanner tone="error">{data.crons.message}</AlertBanner>
     {:else if data.crons.items.length === 0}
       <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-zinc-400">
         No background crons are registered.
@@ -213,7 +215,7 @@
           {@const isToggling = togglingKey === cron.key}
           <tr class="hover:bg-zinc-900/50">
             <td class="px-4 py-3.5 font-mono text-xs text-zinc-100">{cron.key}</td>
-            <td class="px-4 py-3.5 font-mono text-xs text-zinc-400">
+            <td class="px-4 py-3.5 font-mono text-xs text-fg-secondary">
               every {formatDuration(cron.intervalSeconds)}
               <span class="text-fg-muted">/</span>
               timeout {formatDuration(cron.timeoutSeconds)}
@@ -221,7 +223,7 @@
             <td class="px-4 py-3.5">
               <StatusBadge tone={badge.tone} label={badge.label} live={false} size="sm" />
             </td>
-            <td class="px-4 py-3.5 text-xs text-zinc-400">
+            <td class="px-4 py-3.5 text-xs text-fg-secondary">
               {#if cron.state.kind === "never_changed"}
                 <span class="text-fg-muted">Never changed</span>
               {:else}
@@ -292,9 +294,7 @@
         </p>
       </div>
     {:else if data.permissions.status === "error"}
-      <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-rose-300">
-        {data.permissions.message}
-      </div>
+      <AlertBanner tone="error">{data.permissions.message}</AlertBanner>
     {:else if data.permissions.items.length === 0}
       <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-zinc-400">
         No explicit RPC permissions granted.

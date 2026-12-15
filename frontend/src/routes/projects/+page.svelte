@@ -1,5 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { AlertBanner } from "$lib/components/ui";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
@@ -41,9 +42,7 @@
   </div>
 
   {#if data.problem}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      Could not list projects: {data.problem}
-    </p>
+    <AlertBanner tone="error">Could not list projects: {data.problem}</AlertBanner>
   {/if}
 
   {#if invisibleDeclared.length > 0}
@@ -69,9 +68,7 @@
   {/if}
 
   {#if form?.action === "run" && form.problem && !form.projectId}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      {form.problem}
-    </p>
+    <AlertBanner tone="error">{form.problem}</AlertBanner>
   {/if}
 
   {#if data.projects.length === 0 && !data.problem}
@@ -154,10 +151,11 @@
                 </span>
               {/if}
             </div>
-            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-400">
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-secondary">
               <a
                 href={`https://github.com/${project.repository}`}
-                class="font-mono text-zinc-400 hover:text-zinc-200"
+                class="inline-flex min-h-7 items-center py-1 font-mono text-fg-secondary
+                       hover:text-fg-primary"
                 rel="noreferrer"
                 target="_blank">{project.repository}</a
               >
@@ -190,7 +188,9 @@
             {/if}
             {#if project.managedInGit}
               <p class="text-[11px] text-fg-muted">
-                Read-only; edit <code class="font-mono text-zinc-400">projects.toml</code> in git.
+                Read-only; edit
+                <code class="font-mono text-fg-secondary">projects.toml</code>
+                in git.
               </p>
             {/if}
             {#if form?.action === "run" && form.projectId === project.id && form.problem}

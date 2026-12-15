@@ -1,98 +1,131 @@
 <script lang="ts">
-  import { logDownloadFilename, searchLogSegments, type LogSegment } from "$lib/log-search";
-  import type { LogStreamName } from "$lib/runs";
+  import { untrack } from "svelte";
+  import { logDownloadFilename, searchLogSegments } from "$lib/log-search";
+  import {
+    SCROLL_SLACK_PX,
+    isAutoScrollPaused,
+    type StreamConnection,
+  } from "$lib/run-detail-controls";
+  import { hasJobLogOutput, joinJobLogText, segmentStreamBadge, type JobLog } from "$lib/run-log";
+  import { streamBadgeClass, type JobView, type LogStreamName } from "$lib/runs";
 
   interface Props {
     runId: string;
-    jobId: string;
-    jobName: string;
-    jobState: string;
-    segments: LogSegment[];
-    appended: number;
+    job: JobView;
+    log: JobLog | undefined;
+    flushed: number;
+    connection: StreamConnection;
     unfollowed: boolean;
     onUnfollowedChange: (unfollowed: boolean) => void;
   }
 
-  let {
-    runId,
-    jobId,
-    jobName,
-    jobState,
-    segments,
-    appended,
-    unfollowed,
-    onUnfollowedChange,
-  }: Props = $props();
+  let { runId, job, log, flushed, connection, unfollowed, onUnfollowedChange }: Props = $props();
 
-  const SCROLL_SLACK_PX = 48;
   const SEARCH_DEBOUNCE_MS = 120;
   const LOG_CLASS =
     "max-h-[65vh] overflow-auto bg-zinc-950 px-4 py-3 font-mono text-xs leading-relaxed " +
-    "whitespace-pre-wrap break-all";
+    "whitespace-pre-wrap break-all focus-visible:-outline-offset-2";
+  const BUTTON_CLASS =
+    "inline-flex min-h-9 items-center rounded border border-zinc-700 bg-zinc-900 px-3 text-xs " +
+    "font-medium text-zinc-200 transition-colors hover:border-zinc-600 hover:bg-zinc-800 " +
+    "disabled:cursor-not-allowed disabled:opacity-50";
 
   let pane = $state<HTMLElement | undefined>(undefined);
   let searchInput = $state("");
-  let debouncedQuery = $state("");
-  let activeMatch = $state(0);
-  let copyState = $state<"idle" | "copied" | "failed">("idle");
-  let copyResetTimer: ReturnType<typeof setTimeout> | undefined;
+  let query = $state("");
+  let requestedMatch = $state(0);
 
-  const hasLog = $derived(segments.length > 0);
+  const segments = $derived(log?.segments ?? []);
+  const search = $derived(query === "" ? null : searchLogSegments(segments, query));
+  const navigableCount = $derived(search?.highlightedMatches ?? 0);
+  const activeMatch = $derived(Math.max(0, Math.min(requestedMatch, navigableCount - 1)));
 
   $effect(() => {
     const next = searchInput.trim();
-    if (next.length === 0) {
-      debouncedQuery = "";
-      activeMatch = 0;
-      return;
-    }
-    const timer = setTimeout(() => {
-      debouncedQuery = next;
-      activeMatch = 0;
-    }, SEARCH_DEBOUNCE_MS);
+    const timer = setTimeout(
+      () => {
+        query = next;
+        requestedMatch = 0;
+      },
+      next === "" ? 0 : SEARCH_DEBOUNCE_MS,
+    );
     return () => clearTimeout(timer);
   });
 
-  const searchResult = $derived(
-    debouncedQuery.length > 0 ? searchLogSegments(segments, debouncedQuery) : null,
-  );
-
-  const matchCount = $derived(searchResult?.totalMatches ?? 0);
-  const navigableCount = $derived(searchResult?.highlightedMatches ?? 0);
-
   $effect(() => {
-    if (navigableCount === 0) {
-      activeMatch = 0;
-    } else if (activeMatch >= navigableCount) {
-      activeMatch = navigableCount - 1;
-    }
-  });
-
-  $effect(() => {
-    void appended;
-    if (pane !== undefined && !unfollowed) {
+    void flushed;
+    if (connection !== "paused" && pane !== undefined && !unfollowed) {
       pane.scrollTop = pane.scrollHeight;
     }
   });
 
   $effect(() => {
-    if (debouncedQuery.length === 0 || navigableCount === 0 || pane === undefined) {
+    if (query === "") {
       return;
     }
-    const target = pane.querySelector<HTMLElement>(`mark[data-match-index="${activeMatch}"]`);
-    if (target !== null) {
-      onUnfollowedChange(true);
-      target.scrollIntoView({ block: "center", behavior: "smooth" });
-    }
+    void requestedMatch;
+    untrack(revealActiveMatch);
   });
 
-  $effect(() => {
-    return () => {
-      if (copyResetTimer !== undefined) {
-        clearTimeout(copyResetTimer);
-      }
-    };
-  });
+  function revealActiveMatch() {
+    const target = pane?.querySelector<HTMLElement>(`mark[data-match-index="${activeMatch}"]`);
+    if (pane === undefined || !target) {
+      return;
+    }
+    const paneRect = pane.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    pane.scrollTop += targetRect.top - paneRect.top - (pane.clientHeight - targetRect.height) / 2;
+    syncFollowing(pane);
+  }
+
+  function syncFollowing(element: HTMLElement) {
+    const scrollPaused = isAutoScrollPaused(connection, element, SCROLL_SLACK_PX);
+    if (scrollPaused !== unfollowed) {
+      onUnfollowedChange(scrollPaused);
+    }
+  }
+
+  function follow() {
+    if (connection === "paused" || connection === "ended") {
+      return;
+    }
+    onUnfollowedChange(false);
+    if (pane !== undefined) {
+      pane.scrollTop = pane.scrollHeight;
+      pane.focus();
+    }
+  }
+
+  function stepMatch(step: 1 | -1) {
+    if (navigableCount > 0) {
+      requestedMatch = (activeMatch + step + navigableCount) % navigableCount;
+    }
+  }
+
+  function onSearchKeydown(event: KeyboardEvent) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      stepMatch(event.shiftKey ? -1 : 1);
+    } else if (event.key === "Escape" && searchInput !== "") {
+      event.stopPropagation();
+      searchInput = "";
+    }
+  }
+
+  function download() {
+    const text = joinJobLogText(log);
+    if (text.length === 0) {
+      return;
+    }
+    const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = logDownloadFilename(runId, job.name);
+    document.body.append(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
 
   function placeholder(state: string): string {
     return state === "queued" ? "Waiting for a worker…" : "No output yet.";
@@ -109,213 +142,92 @@
     }
   }
 
-  function onScroll(element: HTMLElement) {
-    const scrolledUp =
-      element.scrollHeight - element.scrollTop - element.clientHeight >= SCROLL_SLACK_PX;
-    if (scrolledUp !== unfollowed) {
-      onUnfollowedChange(scrolledUp);
-    }
-  }
-
-  function jumpToBottom() {
-    onUnfollowedChange(false);
-    if (pane !== undefined) {
-      pane.scrollTop = pane.scrollHeight;
-    }
-  }
-
-  function prevMatch() {
-    if (navigableCount === 0) {
-      return;
-    }
-    activeMatch = (activeMatch - 1 + navigableCount) % navigableCount;
-  }
-
-  function nextMatch() {
-    if (navigableCount === 0) {
-      return;
-    }
-    activeMatch = (activeMatch + 1) % navigableCount;
-  }
-
-  function onSearchKeydown(event: KeyboardEvent) {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      if (event.shiftKey) {
-        prevMatch();
-      } else {
-        nextMatch();
-      }
-    } else if (event.key === "Escape") {
-      searchInput = "";
-      debouncedQuery = "";
-      activeMatch = 0;
-    }
-  }
-
-  function plainLogText(): string {
-    return segments.map((part) => part.text).join("");
-  }
-
-  async function copyLogs() {
-    if (!hasLog) {
-      return;
-    }
-    if (copyResetTimer !== undefined) {
-      clearTimeout(copyResetTimer);
-    }
-    try {
-      await navigator.clipboard.writeText(plainLogText());
-      copyState = "copied";
-    } catch {
-      copyState = "failed";
-    }
-    copyResetTimer = setTimeout(() => {
-      copyState = "idle";
-    }, 2_000);
-  }
-
-  function downloadLogs() {
-    if (!hasLog) {
-      return;
-    }
-    const blob = new Blob([plainLogText()], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = logDownloadFilename(runId, jobName);
-    document.body.append(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+  function matchClass(active: boolean): string {
+    return active
+      ? "rounded-xs bg-amber-400 font-semibold text-zinc-950"
+      : "rounded-xs bg-amber-400/25 text-amber-100";
   }
 </script>
 
-<div
-  class="flex flex-wrap items-center justify-between gap-2.5 border-b border-zinc-800 bg-zinc-900/70
-         px-4 py-2"
->
+<div class="flex flex-wrap items-center justify-between gap-2.5 border-b border-zinc-800 px-4 py-2">
   <div class="flex flex-wrap items-center gap-2">
-    <div class="relative flex items-center">
-      <input
-        type="search"
-        bind:value={searchInput}
-        onkeydown={onSearchKeydown}
-        placeholder="Search logs…"
-        aria-label={`Search logs of ${jobName}`}
-        id={`log-search-${jobId}`}
-        class="w-56 rounded-md border border-zinc-700/80 bg-zinc-950 py-1 pr-20 pl-2.5 font-mono
-               text-xs text-zinc-100 placeholder:text-fg-muted focus:border-amber-400
-               focus:outline-none sm:w-64"
-      />
-      {#if debouncedQuery.length > 0}
-        <span
-          class="pointer-events-none absolute right-2.5 font-mono text-[11px] text-zinc-400"
-          aria-live="polite"
-        >
-          {#if matchCount === 0}
-            0 / 0
-          {:else}
-            {activeMatch + 1} / {matchCount}
-          {/if}
-        </span>
-      {/if}
-    </div>
-
-    <div
-      class="inline-flex items-center overflow-hidden rounded-md border border-zinc-700/80
-             bg-zinc-900"
-    >
-      <button
-        type="button"
-        onclick={prevMatch}
-        disabled={navigableCount === 0}
-        title="Previous match (Shift+Enter)"
-        aria-label={`Previous match in ${jobName}`}
-        class="px-2 py-1 font-mono text-xs text-zinc-300 transition-colors hover:bg-zinc-800
-               hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
-      >
-        ↑
-      </button>
-      <span class="h-4 w-px bg-zinc-800" aria-hidden="true"></span>
-      <button
-        type="button"
-        onclick={nextMatch}
-        disabled={navigableCount === 0}
-        title="Next match (Enter)"
-        aria-label={`Next match in ${jobName}`}
-        class="px-2 py-1 font-mono text-xs text-zinc-300 transition-colors hover:bg-zinc-800
-               hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
-      >
-        ↓
-      </button>
-    </div>
-
-    {#if searchResult?.capped}
-      <span class="font-mono text-[11px] text-amber-300/80">
-        showing first {navigableCount} highlights
-      </span>
-    {/if}
-  </div>
-
-  <div class="flex items-center gap-2">
+    <input
+      type="search"
+      bind:value={searchInput}
+      onkeydown={onSearchKeydown}
+      placeholder="Search logs…"
+      aria-label={`Search logs of ${job.name}`}
+      class="min-h-9 w-56 rounded border border-zinc-700 bg-zinc-950 px-2.5 font-mono text-xs
+             text-zinc-100 placeholder:text-fg-muted sm:w-64"
+    />
     <button
       type="button"
-      onclick={copyLogs}
-      disabled={!hasLog}
-      class="rounded-md border border-zinc-700/80 bg-zinc-900 px-2.5 py-1 text-xs font-medium
-             text-zinc-300 transition-colors hover:border-zinc-600 hover:bg-zinc-800
-             hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
+      onclick={() => stepMatch(-1)}
+      disabled={navigableCount === 0}
+      aria-label={`Previous match in ${job.name}`}
+      class={BUTTON_CLASS}>↑</button
     >
-      {#if copyState === "copied"}
-        Copied
-      {:else if copyState === "failed"}
-        Copy failed
-      {:else}
-        Copy
-      {/if}
-    </button>
     <button
       type="button"
-      onclick={downloadLogs}
-      disabled={!hasLog}
-      class="rounded-md border border-zinc-700/80 bg-zinc-900 px-2.5 py-1 text-xs font-medium
-             text-zinc-300 transition-colors hover:border-zinc-600 hover:bg-zinc-800
-             hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
+      onclick={() => stepMatch(1)}
+      disabled={navigableCount === 0}
+      aria-label={`Next match in ${job.name}`}
+      class={BUTTON_CLASS}>↓</button
     >
-      Download
-    </button>
+    <span class="font-mono text-xs text-fg-muted" role="status">
+      {#if search !== null}
+        {search.totalMatches === 0 ? "No matches" : `${activeMatch + 1} of ${search.totalMatches}`}
+        {#if search.capped}(first {navigableCount} highlighted){/if}
+      {/if}
+    </span>
   </div>
+  <button
+    type="button"
+    onclick={download}
+    disabled={!hasJobLogOutput(log)}
+    aria-label={`Download logs for ${job.name}`}
+    class={BUTTON_CLASS}>Download</button
+  >
 </div>
 
+{#snippet segmentText(text: string, index: number)}
+  {#if search === null}{text}{:else}
+    {#each search.segments[index].parts as part, i (i)}
+      {#if part.matchIndex === null}{part.text}{:else}
+        <mark data-match-index={part.matchIndex} class={matchClass(part.matchIndex === activeMatch)}
+          >{part.text}</mark
+        >
+      {/if}
+    {/each}
+  {/if}
+{/snippet}
+
 <div class="relative">
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <pre
     bind:this={pane}
-    onscroll={(event) => onScroll(event.currentTarget)}
+    onscroll={(event) => syncFollowing(event.currentTarget)}
     class={LOG_CLASS}
-    aria-label={`log of ${jobName}`}>{#if !hasLog}<span class="text-fg-muted"
-        >{placeholder(jobState)}</span
-      >{:else if searchResult !== null}{#each searchResult.segments as seg, i (i)}<span
-          class={streamClass(seg.stream)}
-          >{#each seg.parts as part, j (j)}{#if part.matchIndex !== null}<mark
-                data-match-index={part.matchIndex}
-                class={part.matchIndex === activeMatch
-                  ? "rounded-xs bg-amber-400 px-0.5 font-semibold text-zinc-950"
-                  : "rounded-xs bg-amber-400/25 text-amber-100"}>{part.text}</mark
-              >{:else}{part.text}{/if}{/each}</span
-        >{/each}{:else}{#each segments as part, i (i)}<span class={streamClass(part.stream)}
-          >{part.text}</span
-        >{/each}{/if}</pre>
-
+    role="region"
+    aria-label={`log of ${job.name}`}
+    tabindex="0">{#if log}{#each segments as part, i (i)}{@const badge = segmentStreamBadge(
+          segments,
+          i,
+        )}<span class={streamClass(part.stream)}
+          >{#if badge}<span class={streamBadgeClass(badge.stream)}>{badge.label}</span
+            >{" "}{/if}{@render segmentText(part.text, i)}</span
+        >{/each}{:else}<span class="text-fg-muted">{placeholder(job.state)}</span>{/if}</pre>
   {#if unfollowed}
     <button
       type="button"
-      onclick={jumpToBottom}
-      class="absolute right-4 bottom-3 inline-flex items-center gap-1.5 rounded-full border
-             border-zinc-700 bg-zinc-900/95 px-3 py-1 font-mono text-xs text-zinc-100 shadow-lg
-             backdrop-blur-xs transition-colors hover:border-amber-400/60 hover:bg-zinc-800"
+      aria-label={`Follow live logs for ${job.name}`}
+      onclick={follow}
+      class="absolute right-4 bottom-4 inline-flex min-h-9 items-center gap-1.5 rounded-full
+             bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 shadow-lg
+             shadow-zinc-950/80 transition-colors hover:bg-amber-300"
     >
-      Jump to bottom ↓
+      <span aria-hidden="true">&darr;</span>
+      <span>Follow live logs</span>
     </button>
   {/if}
 </div>

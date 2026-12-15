@@ -1,10 +1,12 @@
 <script lang="ts">
   import { goto, invalidate } from "$app/navigation";
-  import { DataTable, type DataTableColumns } from "$lib/components/ui";
   import {
-    RUN_LIMIT_DEFAULT,
-    RUN_LIMIT_MAX,
-    RUN_LIMIT_OPTIONS,
+    AlertBanner,
+    DataTable,
+    LiveRefreshControl,
+    type DataTableColumns,
+  } from "$lib/components/ui";
+  import {
     RUN_STATES,
     formatDuration,
     formatTime,
@@ -30,52 +32,43 @@
   let { data }: { data: PageData } = $props();
 
   let now = $state(new Date());
+  let paused = $state(false);
+  let refreshing = false;
   let loadingOlder = $state(false);
   let loadOlderError = $state<string | null>(null);
   let sentinel: HTMLElement | undefined = $state();
 
-  const filters = $derived(data.filters ?? { projectId: "", state: "", limit: RUN_LIMIT_DEFAULT });
-  const projects = $derived(data.projects ?? []);
-
-  const filteredRuns = $derived(
-    filters.state.length > 0 ? data.runs.filter((run) => run.state === filters.state) : data.runs,
+  const visibleRuns = $derived(
+    data.filters.state === ""
+      ? data.runs
+      : data.runs.filter((run) => run.state === data.filters.state),
   );
+  const hasActiveFilters = $derived(data.filters.projectId !== "" || data.filters.state !== "");
 
-  const hasActiveFilters = $derived(
-    filters.projectId.length > 0 || filters.state.length > 0 || filters.limit !== RUN_LIMIT_DEFAULT,
-  );
-
-  function buildFilterUrl(next: {
-    projectId?: string;
-    state?: string;
-    limit?: number;
-    show?: number;
-  }): string {
+  function runsUrl(next: { projectId?: string; state?: string; show?: number }): string {
     const params = new URLSearchParams();
-    const projectId = next.projectId ?? filters.projectId;
-    const state = next.state ?? filters.state;
-    const limit = next.limit ?? filters.limit;
-    if (projectId.length > 0) {
+    const projectId = next.projectId ?? data.filters.projectId;
+    const state = next.state ?? data.filters.state;
+    if (projectId !== "") {
       params.set("project", projectId);
     }
-    if (state.length > 0) {
+    if (state !== "") {
       params.set("state", state);
     }
     if (next.show !== undefined) {
       params.set("show", String(next.show));
-    } else if (limit !== RUN_LIMIT_DEFAULT) {
-      params.set("limit", String(limit));
     }
     const query = params.toString();
-    return query.length > 0 ? `/runs?${query}` : "/runs";
+    return query === "" ? "/runs" : `/runs?${query}`;
   }
 
-  function applyFilters(next: { projectId?: string; state?: string; limit?: number }) {
-    void goto(buildFilterUrl(next), { keepFocus: true, noScroll: true });
-  }
-
-  function clearFilters() {
-    void goto("/runs", { keepFocus: true, noScroll: true });
+  async function applyFilters(next: { projectId?: string; state?: string }) {
+    loadOlderError = null;
+    try {
+      await goto(runsUrl(next), { keepFocus: true, noScroll: true });
+    } catch (caught) {
+      console.error("Filtering runs failed:", caught);
+    }
   }
 
   async function loadOlder() {
@@ -86,7 +79,7 @@
     loadingOlder = true;
     loadOlderError = null;
     try {
-      await goto(buildFilterUrl({ show: nextShow }), {
+      await goto(runsUrl({ show: nextShow }), {
         noScroll: true,
         keepFocus: true,
         replaceState: true,
@@ -101,7 +94,12 @@
 
   $effect(() => {
     void data.show;
-    if (sentinel === undefined || data.paging?.state !== "more" || loadOlderError !== null) {
+    if (
+      sentinel === undefined ||
+      data.paging?.state !== "more" ||
+      data.filters.state !== "" ||
+      loadOlderError !== null
+    ) {
       return;
     }
     const observer = new IntersectionObserver(
@@ -116,13 +114,37 @@
     return () => observer.disconnect();
   });
 
+  async function refresh() {
+    if (refreshing || loadingOlder) {
+      return;
+    }
+    now = new Date();
+    refreshing = true;
+    try {
+      await invalidate("garimpo:runs");
+    } catch (caught) {
+      console.error("Refreshing runs failed:", caught);
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function togglePause() {
+    paused = !paused;
+    if (!paused) {
+      now = new Date();
+      void refresh();
+    }
+  }
+
   $effect(() => {
+    if (paused) {
+      return;
+    }
     const timer = setInterval(() => {
       now = new Date();
-      if (!loadingOlder && data.runs.some((run) => !isTerminalRun(run.state))) {
-        invalidate("garimpo:runs").catch((caught) => {
-          console.error("Refreshing runs failed:", caught);
-        });
+      if (data.runs.some((run) => !isTerminalRun(run.state))) {
+        void refresh();
       }
     }, REFRESH_MS);
     return () => clearInterval(timer);
@@ -137,13 +159,16 @@
         Every run, newest first. Older runs load as you scroll.
       </p>
     </div>
-    <a
-      href="/projects"
-      class="rounded bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950
-             transition-colors hover:bg-amber-300"
-    >
-      Run a project
-    </a>
+    <div class="flex flex-wrap items-center gap-3">
+      <LiveRefreshControl {paused} onToggle={togglePause} onRefresh={() => void refresh()} />
+      <a
+        href="/projects"
+        class="inline-flex min-h-9 items-center rounded bg-amber-400 px-3.5 py-1.5 text-xs
+               font-semibold text-zinc-950 transition-colors hover:bg-amber-300"
+      >
+        Run a project
+      </a>
+    </div>
   </div>
 
   <div
@@ -155,75 +180,46 @@
         <span class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">Project</span>
         <select
           aria-label="Filter by project"
-          value={filters.projectId}
-          onchange={(event) => applyFilters({ projectId: event.currentTarget.value })}
-          class="rounded-md border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs
-                 text-zinc-100 focus:border-amber-400 focus:outline-none"
+          value={data.filters.projectId}
+          onchange={(event) => void applyFilters({ projectId: event.currentTarget.value })}
+          class="min-h-9 rounded-md border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 font-mono
+                 text-xs text-zinc-100"
         >
           <option value="">All projects</option>
-          {#each projects as project (project.id)}
+          {#each data.projects as project (project.id)}
             <option value={project.id}>{project.slug}</option>
           {/each}
         </select>
       </label>
-
       <label class="flex flex-col gap-1">
         <span class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">State</span>
         <select
           aria-label="Filter by state"
-          value={filters.state}
-          onchange={(event) => applyFilters({ state: event.currentTarget.value })}
-          class="rounded-md border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs
-                 text-zinc-100 focus:border-amber-400 focus:outline-none"
+          value={data.filters.state}
+          onchange={(event) => void applyFilters({ state: event.currentTarget.value })}
+          class="min-h-9 rounded-md border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 font-mono
+                 text-xs text-zinc-100"
         >
           <option value="">All states</option>
-          {#each RUN_STATES as stateOption (stateOption)}
-            <option value={stateOption}>{stateOption}</option>
+          {#each RUN_STATES as state (state)}
+            <option value={state}>{state}</option>
           {/each}
         </select>
       </label>
-
-      <div class="flex flex-col gap-1">
-        <span class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">Limit</span>
-        <div
-          role="group"
-          aria-label="Result limit"
-          class="inline-flex overflow-hidden rounded-md border border-zinc-700/80 bg-zinc-950"
-        >
-          {#each RUN_LIMIT_OPTIONS as option (option)}
-            <button
-              type="button"
-              aria-pressed={filters.limit === option}
-              onclick={() => applyFilters({ limit: option })}
-              class={[
-                "px-2.5 py-1.5 font-mono text-xs transition-colors",
-                filters.limit === option
-                  ? "bg-amber-400/15 font-semibold text-amber-300"
-                  : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200",
-              ]}
-            >
-              {option}
-            </button>
-          {/each}
-        </div>
-      </div>
     </div>
-
     <div class="flex items-center gap-3">
-      <span class="font-mono text-xs text-fg-muted">
-        {filteredRuns.length}
-        {#if filters.state.length > 0}
-          of {data.runs.length}
-        {/if}
-        {filteredRuns.length === 1 ? "run" : "runs"}
-      </span>
+      {#if data.filters.state !== ""}
+        <span class="font-mono text-xs text-fg-muted" role="status">
+          {visibleRuns.length} of the {data.runs.length} runs loaded
+        </span>
+      {/if}
       <button
         type="button"
-        onclick={clearFilters}
+        onclick={() => void applyFilters({ projectId: "", state: "" })}
         disabled={!hasActiveFilters}
-        class="rounded-md border border-zinc-700/80 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium
-               text-zinc-300 transition-colors hover:border-zinc-600 hover:bg-zinc-800
-               hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
+        class="inline-flex min-h-9 items-center rounded border border-zinc-700 bg-zinc-900 px-3
+               text-xs font-medium text-zinc-200 transition-colors hover:border-zinc-600
+               hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
       >
         Clear filters
       </button>
@@ -231,61 +227,35 @@
   </div>
 
   {#if data.problem !== null}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      Could not list runs: {data.problem}
+    <AlertBanner tone="error">Could not list runs: {data.problem}</AlertBanner>
+  {:else if data.runs.length === 0}
+    <p class="text-sm text-zinc-400">
+      {data.filters.projectId === "" ? "No runs yet." : "No runs for this project yet."}
     </p>
   {:else}
-    {#if data.truncated && !data.paging}
-      <div
-        role="status"
-        class="flex flex-wrap items-center justify-between gap-3 rounded-lg border
-               border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200"
-      >
-        <span>
-          Showing the latest {filters.limit} runs — older runs may be hidden.
-          {#if filters.limit === RUN_LIMIT_MAX}
-            Filter by project to narrow further.
-          {/if}
-        </span>
-        {#if filters.limit < RUN_LIMIT_MAX}
-          <button
-            type="button"
-            onclick={() => applyFilters({ limit: RUN_LIMIT_MAX })}
-            class="rounded-md border border-amber-400/50 bg-amber-400/10 px-2.5 py-1 font-mono
-                   text-xs font-medium text-amber-200 transition-colors hover:border-amber-300
-                   hover:bg-amber-400/20"
-          >
-            Show up to {RUN_LIMIT_MAX} runs
-          </button>
-        {/if}
-      </div>
-    {/if}
-
-    {#if filteredRuns.length === 0}
-      <div class="rounded-lg border border-zinc-800 bg-zinc-900/30 px-4 py-6 text-sm text-zinc-400">
-        {#if data.runs.length === 0 && !hasActiveFilters}
-          No runs yet.
-        {:else if filters.state.length > 0 && data.runs.length > 0}
-          No {filters.state} runs in the latest {data.runs.length} runs.
-        {:else}
-          No runs match the current filters.
-        {/if}
-      </div>
+    {#if visibleRuns.length === 0}
+      <p class="text-sm text-zinc-400">
+        No {data.filters.state} runs among the latest {data.runs.length}.
+      </p>
     {:else}
       <DataTable caption="Runs" columns={runColumns} density="compact">
-        {#each filteredRuns as run (run.id)}
+        {#each visibleRuns as run (run.id)}
           <tr class="hover:bg-zinc-900">
             <td class="px-4 py-2.5 font-mono">
-              <a href={`/runs/${run.id}`} class="text-amber-300 hover:text-amber-200">#{run.id}</a>
+              <a
+                href={`/runs/${run.id}`}
+                class="inline-flex min-h-7 min-w-7 items-center py-1 text-amber-300
+                     hover:text-amber-200">#{run.id}</a
+              >
             </td>
             <td class="px-4 py-2.5">
               <span class={`rounded border px-2 py-0.5 font-mono text-xs ${stateTone(run.state)}`}>
                 {run.state}
               </span>
             </td>
-            <td class="px-4 py-2.5 font-mono text-xs">
-              {data.slugs[run.projectId] ?? run.projectId}
-            </td>
+            <td class="px-4 py-2.5 font-mono text-xs"
+              >{data.slugs[run.projectId] ?? run.projectId}</td
+            >
             <td class="px-4 py-2.5 font-mono text-xs text-zinc-300">
               {run.refName.replace(/^refs\/heads\//, "")}
             </td>
@@ -299,34 +269,31 @@
         {/each}
       </DataTable>
     {/if}
-
-    {#if data.paging}
-      <div bind:this={sentinel} class="flex flex-col items-center gap-2">
-        {#if data.paging.state === "more"}
-          {#if loadOlderError !== null}
-            <p class="text-xs text-rose-300">{loadOlderError}</p>
-          {/if}
-          <button
-            type="button"
-            onclick={loadOlder}
-            disabled={loadingOlder}
-            class="rounded border border-zinc-700 px-3.5 py-1.5 text-xs text-zinc-300
-                   transition-colors hover:bg-zinc-900 disabled:opacity-50"
-          >
-            {loadingOlder ? "Loading older runs…" : "Load older runs"}
-          </button>
-        {:else if data.paging.state === "capped"}
-          <p class="text-xs text-fg-muted">
-            Showing the latest {data.runs.length} runs (display limit reached).
-          </p>
-        {:else}
-          <p class="text-xs text-fg-muted">
-            {data.runs.length === 1
-              ? "1 run: that's all."
-              : `${data.runs.length} runs: that's all of them.`}
-          </p>
+    <div bind:this={sentinel} class="flex flex-col items-center gap-2">
+      {#if data.paging.state === "more"}
+        {#if loadOlderError !== null}
+          <p class="text-xs text-rose-300">{loadOlderError}</p>
         {/if}
-      </div>
-    {/if}
+        <button
+          type="button"
+          onclick={loadOlder}
+          disabled={loadingOlder}
+          class="rounded border border-zinc-700 px-3.5 py-1.5 text-xs text-zinc-300
+                 transition-colors hover:bg-zinc-900 disabled:opacity-50"
+        >
+          {loadingOlder ? "Loading older runs…" : "Load older runs"}
+        </button>
+      {:else if data.paging.state === "capped"}
+        <p class="text-xs text-fg-muted">
+          Showing the latest {data.runs.length} runs (display limit reached).
+        </p>
+      {:else}
+        <p class="text-xs text-fg-muted">
+          {data.runs.length === 1
+            ? "1 run: that's all."
+            : `${data.runs.length} runs: that's all of them.`}
+        </p>
+      {/if}
+    </div>
   {/if}
 </section>

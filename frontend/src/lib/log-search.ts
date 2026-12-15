@@ -1,9 +1,5 @@
+import type { LogSegment } from "$lib/run-log";
 import type { LogStreamName } from "$lib/runs";
-
-export type LogSegment = {
-  stream: LogStreamName;
-  text: string;
-};
 
 export type HighlightPart = {
   text: string;
@@ -25,7 +21,7 @@ export type LogSearchResult = {
 export const MAX_HIGHLIGHT_MATCHES = 1_000;
 
 export function searchLogSegments(
-  segments: LogSegment[],
+  segments: readonly LogSegment[],
   rawQuery: string,
   maxHighlights: number = MAX_HIGHLIGHT_MATCHES,
 ): LogSearchResult {
