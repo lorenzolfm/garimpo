@@ -2489,6 +2489,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "pin-project-lite",
+ "serde_json",
  "tokio",
  "tonic",
  "tower",

@@ -1034,17 +1034,16 @@ pub async fn run(
         tracing::error!(lease_id, "garimpo leased a job without the job; leaving it to expire");
         return;
     };
-    let span = tracing::info_span!("job", job_id = job.id, lease_id, run_id = job.run_id);
+    let project = assignment.project.as_ref().map(|project| project.slug.as_str());
+    let span = tracing::info_span!("job", job_id = job.id, lease_id, run_id = job.run_id, project,);
     async {
         tracing::info!(name = job.name, "leased a job");
         let scratch = context.jobs_dir.join(format!("job-{}-lease-{lease_id}", job.id));
         let (logs, uploaded) = crate::upload::start(context.client.clone(), job.id, lease_id);
-        let keeper = tokio::spawn(keep_lease(
-            context.client.clone(),
-            job.id,
-            lease_id,
-            context.options.lease_ttl,
-        ));
+        let keeper = tokio::spawn(
+            keep_lease(context.client.clone(), job.id, lease_id, context.options.lease_ttl)
+                .instrument(tracing::Span::current()),
+        );
         let mut stopper = crate::process::Stopper::new(
             context.shutdown.clone(),
             tokio::time::Instant::now() + context.options.job_timeout,

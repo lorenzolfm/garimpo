@@ -143,6 +143,7 @@ impl crate::outbox::Outside for features::github::ReportCheckRun {
     ) -> Result<(), crate::outbox::Error> {
         let job_id = message.job_id();
         let stage = message.stage();
+        tracing::Span::current().record("job_id", *job_id);
         let Some(github) = context.github else {
             tracing::warn!(
                 outbox_id = *id,
@@ -201,6 +202,9 @@ async fn handle_check_run_locked(
         tracing::warn!(outbox_id = *id, job_id = *job_id, "job vanished before check run report");
         return Ok(());
     };
+    let span = tracing::Span::current();
+    span.record("run_id", *check_context.run.id);
+    span.record("project", check_context.project.slug.as_str());
 
     let reported =
         report_check_run_inner(&pool, github, id, job_id, stage, &check_context, log_tail).await;
