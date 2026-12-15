@@ -20,11 +20,63 @@ const SLUG_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const LOGIN_PATTERN = /^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const REPO_PATTERN = /^[A-Za-z0-9._-]{1,100}$/;
 
-export const load: PageServerLoad = async () => {
-  const [projectsResult, undeclaredResult] = await Promise.allSettled([
-    listProjects(),
-    listUndeclaredRepos(),
-  ]);
+type UndeclaredRepoView = {
+  repository: string;
+  githubOwner: string;
+  githubRepo: string;
+  githubRepoId: string;
+  installationId: string;
+  visibility: string;
+  defaultBranch: string;
+  archived: boolean;
+  suggestedSlug: string;
+  projectsTomlSnippet: string;
+};
+
+type UndeclaredState =
+  | { kind: "not_configured" }
+  | { kind: "listed"; repos: UndeclaredRepoView[] }
+  | { kind: "error"; problem: string };
+
+async function loadUndeclaredState(): Promise<UndeclaredState> {
+  try {
+    const response = await listUndeclaredRepos();
+    const outcome = response.outcome;
+    switch (outcome.oneofKind) {
+      case "notConfigured":
+        return { kind: "not_configured" };
+      case "listed":
+        return {
+          kind: "listed",
+          repos: outcome.listed.repos.map((repo) => ({
+            repository: `${repo.githubOwner}/${repo.githubRepo}`,
+            githubOwner: repo.githubOwner,
+            githubRepo: repo.githubRepo,
+            githubRepoId: repo.githubRepoId.toString(),
+            installationId: repo.installationId.toString(),
+            visibility: repo.visibility === ProjectVisibility.PRIVATE ? "private" : "public",
+            defaultBranch: repo.defaultBranch,
+            archived: repo.archived,
+            suggestedSlug: repo.suggestedSlug,
+            projectsTomlSnippet: repo.projectsTomlSnippet,
+          })),
+        };
+      case "error":
+        return { kind: "error", problem: outcome.error };
+      case undefined:
+        return {
+          kind: "error",
+          problem: "ListUndeclaredRepos returned an empty response.",
+        };
+    }
+  } catch (caught) {
+    console.error("ListUndeclaredRepos failed:", caught);
+    return { kind: "error", problem: grpcProblem(caught) };
+  }
+}
+
+export const load: PageServerLoad = async ({ url }) => {
+  const undeclaredState = loadUndeclaredState();
 
   let projects: {
     id: string;
@@ -44,8 +96,9 @@ export const load: PageServerLoad = async () => {
     lastRunHasX8664LinuxChecks: boolean | null;
   }[] = [];
   let problem: string | null = null;
-  if (projectsResult.status === "fulfilled") {
-    projects = projectsResult.value.map((project) => {
+  try {
+    const listed = await listProjects();
+    projects = listed.map((project) => {
       const githubRepoId =
         project.githubRepoId === undefined ? null : project.githubRepoId.toString();
       const appInstalled = project.installationId !== undefined;
@@ -67,72 +120,17 @@ export const load: PageServerLoad = async () => {
         lastRunHasX8664LinuxChecks: project.lastRunHasX8664LinuxChecks ?? null,
       };
     });
-  } else {
-    console.error("ListProjects failed:", projectsResult.reason);
-    problem = grpcProblem(projectsResult.reason);
-  }
-
-  type UndeclaredRepoView = {
-    repository: string;
-    githubOwner: string;
-    githubRepo: string;
-    githubRepoId: string;
-    installationId: string;
-    visibility: string;
-    defaultBranch: string;
-    archived: boolean;
-    suggestedSlug: string;
-    projectsTomlSnippet: string;
-  };
-  type UndeclaredState =
-    | { kind: "not_configured" }
-    | { kind: "listed"; repos: UndeclaredRepoView[] }
-    | { kind: "error"; problem: string };
-
-  let undeclaredState: UndeclaredState;
-  if (undeclaredResult.status === "fulfilled") {
-    const outcome = undeclaredResult.value.outcome;
-    switch (outcome.oneofKind) {
-      case "notConfigured":
-        undeclaredState = { kind: "not_configured" };
-        break;
-      case "listed":
-        undeclaredState = {
-          kind: "listed",
-          repos: outcome.listed.repos.map((repo) => ({
-            repository: `${repo.githubOwner}/${repo.githubRepo}`,
-            githubOwner: repo.githubOwner,
-            githubRepo: repo.githubRepo,
-            githubRepoId: repo.githubRepoId.toString(),
-            installationId: repo.installationId.toString(),
-            visibility: repo.visibility === ProjectVisibility.PRIVATE ? "private" : "public",
-            defaultBranch: repo.defaultBranch,
-            archived: repo.archived,
-            suggestedSlug: repo.suggestedSlug,
-            projectsTomlSnippet: repo.projectsTomlSnippet,
-          })),
-        };
-        break;
-      case "error":
-        undeclaredState = { kind: "error", problem: outcome.error };
-        break;
-      case undefined:
-        undeclaredState = {
-          kind: "error",
-          problem: "ListUndeclaredRepos returned an empty response.",
-        };
-        break;
-    }
-  } else {
-    console.error("ListUndeclaredRepos failed:", undeclaredResult.reason);
-    undeclaredState = { kind: "error", problem: grpcProblem(undeclaredResult.reason) };
+  } catch (caught) {
+    console.error("ListProjects failed:", caught);
+    problem = grpcProblem(caught);
   }
 
   return {
     pageTitle: "Projects",
     projects,
     problem,
-    undeclaredState,
+    undeclaredState:
+      url.searchParams.get("discovery") === "wait" ? await undeclaredState : undeclaredState,
   };
 };
 
