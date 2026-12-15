@@ -73,7 +73,7 @@ seal = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["io-util", "process", "test-util", "time"] }
 tokio-postgres = { workspace = true }
 tokio-stream = { workspace = true }
-tokio-util = { workspace = true, features = ["rt"] }
+tokio-util = { workspace = true }
 tonic = { workspace = true, features = ["channel"] }
 tonic-prost = { workspace = true }
 totp = { workspace = true, features = ["testing"] }
