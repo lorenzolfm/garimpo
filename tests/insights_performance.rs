@@ -1046,3 +1046,255 @@ async fn reflect_once_overlaps_issue_reads_and_reuses_one_token_across_batches()
     server.abort();
     close.close();
 }
+
+#[tokio::test]
+async fn worker_jobs_window_query_handles_history_overlap_inflight_and_multiday() {
+    let test_db = database::testing::test_database().await;
+    let day0 = time::Date::from_calendar_date(2026, time::Month::December, 10).unwrap();
+    let window_start = day0.with_hms(0, 0, 0).unwrap().assume_utc();
+    let window_end = window_start + time::Duration::days(7);
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(window_start - time::Duration::days(30)));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+
+    let (project_id, worker_id) = seed_project_and_worker(&pool).await;
+    *clock.lock().unwrap() = window_end;
+
+    let check_name = database::types::ci::JobName::parse("clippy".to_owned()).unwrap();
+    let old_start = window_start - time::Duration::days(15);
+    let old_end = window_start - time::Duration::days(15) + time::Duration::hours(2);
+    let overlap_start = window_start - time::Duration::hours(3);
+    let overlap_end = window_start + time::Duration::hours(2);
+    let multiday_start = window_start + time::Duration::hours(22);
+    let multiday_end = window_start + time::Duration::days(2) + time::Duration::hours(4);
+    let inflight_start = window_start + time::Duration::days(6) + time::Duration::hours(20);
+
+    let completed_seeds = vec![
+        database::queries::performance::SeedCompletedRun {
+            project_id,
+            worker_id,
+            head_sha: fixed_sha(501),
+            check_name: check_name.clone(),
+            job_state: database::types::JobState::Succeeded,
+            exit_code: Some(0),
+            summary_markdown: None,
+            created_at: old_start,
+            started_at: old_start,
+            finished_at: old_end,
+        },
+        database::queries::performance::SeedCompletedRun {
+            project_id,
+            worker_id,
+            head_sha: fixed_sha(502),
+            check_name: check_name.clone(),
+            job_state: database::types::JobState::Succeeded,
+            exit_code: Some(0),
+            summary_markdown: None,
+            created_at: overlap_start,
+            started_at: overlap_start,
+            finished_at: overlap_end,
+        },
+        database::queries::performance::SeedCompletedRun {
+            project_id,
+            worker_id,
+            head_sha: fixed_sha(503),
+            check_name: check_name.clone(),
+            job_state: database::types::JobState::Succeeded,
+            exit_code: Some(0),
+            summary_markdown: None,
+            created_at: multiday_start,
+            started_at: multiday_start,
+            finished_at: multiday_end,
+        },
+        database::queries::performance::SeedCompletedRun {
+            project_id,
+            worker_id,
+            head_sha: fixed_sha(506),
+            check_name: check_name.clone(),
+            job_state: database::types::JobState::Succeeded,
+            exit_code: Some(0),
+            summary_markdown: None,
+            created_at: inflight_start,
+            started_at: inflight_start,
+            finished_at: inflight_start,
+        },
+    ];
+
+    database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| {
+            for seed in &completed_seeds {
+                let _ =
+                    database::queries::performance::seed_completed_run(connection, seed).await?;
+            }
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap();
+
+    let (client, pg_conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(pg_conn);
+    let inflight_start_str =
+        inflight_start.format(&time::format_description::well_known::Rfc3339).unwrap();
+    let inflight_lease_str = (inflight_start + time::Duration::hours(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let run_id: i64 = client
+        .query_one(
+            "INSERT INTO runs (
+               public_id, project_id, trigger_event, ref_name, head_sha, base_sha, pr_number,
+               actor, state, cancel_reason, version, created_at, started_at, finished_at,
+               updated_at
+             ) VALUES (
+               '01945000-0000-7000-8000-000000000504', $1, 'push', 'refs/heads/main',
+               repeat('5', 40), NULL, NULL, 'lorenzolfm', 'running', NULL, 1,
+               $2::text::timestamptz, $2::text::timestamptz, NULL, $2::text::timestamptz
+             ) RETURNING id",
+            &[&*project_id, &inflight_start_str],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    client
+        .execute(
+            "INSERT INTO jobs (
+               public_id, run_id, target_id, name, kind, depends_on, required_arch,
+               required_labels, spec_json, state, attempt, max_attempts, worker_id, lease_id,
+               lease_expires_at, github_check_run_id, summary_markdown, summary_json, exit_code,
+               created_at, started_at, stopping_at, finished_at, updated_at
+             ) VALUES (
+               '01945000-0000-7000-8000-000000000505', $1, NULL, 'clippy', 'step',
+               ARRAY[]::text[], 'x86_64', ARRAY[]::text[], '{}'::jsonb, 'running', 1, 3, $2, 1,
+               $3::text::timestamptz, NULL, NULL, '{}'::jsonb, NULL,
+               $4::text::timestamptz, $4::text::timestamptz, NULL, NULL, $4::text::timestamptz
+             )",
+            &[&run_id, &*worker_id, &inflight_lease_str, &inflight_start_str],
+        )
+        .await
+        .unwrap();
+
+    let slices = database::within(
+        database::Budget::of(1),
+        pool.read(async move |connection| {
+            database::queries::performance::list_worker_jobs_in_window(
+                connection,
+                &[worker_id],
+                window_start,
+                window_end,
+            )
+            .await
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(slices.len(), 4);
+    assert_eq!(slices[0].started_at, inflight_start);
+    assert_eq!(slices[0].finished_at, None);
+    assert_eq!(slices[1].started_at, inflight_start);
+    assert_eq!(slices[1].finished_at, Some(inflight_start));
+    assert_eq!(slices[2].started_at, multiday_start);
+    assert_eq!(slices[2].finished_at, Some(multiday_end));
+    assert_eq!(slices[3].started_at, overlap_start);
+    assert_eq!(slices[3].finished_at, Some(overlap_end));
+
+    let perf = database::within(
+        database::Budget::of(1),
+        features::performance::get_project_performance(
+            &pool,
+            project_id,
+            features::performance::PerformanceWindowDays::try_new(7).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let features::performance::GetProjectPerformanceOutcome::Found(perf) = perf else {
+        panic!("expected project performance");
+    };
+    assert_eq!(perf.worker_utilisation.len(), 1);
+    let series = &perf.worker_utilisation[0];
+    let expected_busy = 36.0 * 3600.0;
+    assert!((series.total_busy_seconds - expected_busy).abs() < 1e-6);
+    let expected_util = expected_busy / (7.0 * 24.0 * 3600.0 * 4.0);
+    assert!((series.overall_utilisation - expected_util).abs() < 1e-9);
+    assert!((series.daily[0].busy_seconds - 4.0 * 3600.0).abs() < 1e-6);
+    assert!((series.daily[1].busy_seconds - 24.0 * 3600.0).abs() < 1e-6);
+    assert!((series.daily[2].busy_seconds - 4.0 * 3600.0).abs() < 1e-6);
+    assert!((series.daily[6].busy_seconds - 4.0 * 3600.0).abs() < 1e-6);
+
+    close.close();
+}
+
+#[tokio::test]
+async fn worker_jobs_window_cap_keeps_the_most_recent_starts() {
+    const LIMIT: i32 = 20_000;
+    let test_db = database::testing::test_database().await;
+    let start = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let end = start + time::Duration::days(1);
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::new(std::sync::Mutex::new(start)));
+    let pool = db.pool();
+    let (project_id, worker_id) = seed_project_and_worker(&pool).await;
+    let seed = database::queries::performance::SeedCompletedRun {
+        project_id,
+        worker_id,
+        head_sha: fixed_sha(507),
+        check_name: database::types::ci::JobName::parse("long".to_owned()).unwrap(),
+        job_state: database::types::JobState::Succeeded,
+        exit_code: Some(0),
+        summary_markdown: None,
+        created_at: start,
+        started_at: start,
+        finished_at: end,
+    };
+    let (_, long_job_id) = database::within(
+        database::Budget::of(1),
+        pool.write(async |connection| {
+            database::queries::performance::seed_completed_run(connection, &seed).await
+        }),
+    )
+    .await
+    .unwrap();
+
+    let (client, pg_conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(pg_conn);
+    let inserted = client
+        .execute(
+            "INSERT INTO jobs (
+               public_id, run_id, name, kind, depends_on, required_arch, required_labels,
+               spec_json, state, attempt, max_attempts, worker_id, lease_id, summary_json,
+               exit_code, created_at, started_at, finished_at, updated_at
+             ) SELECT uuidv7(), run_id, 'short-' || n, kind, depends_on, required_arch,
+               required_labels, spec_json, state, attempt, max_attempts, worker_id, lease_id,
+               summary_json, exit_code, created_at, started_at + n * interval '1 second',
+               started_at + (n + 1) * interval '1 second',
+               started_at + (n + 1) * interval '1 second'
+             FROM jobs CROSS JOIN generate_series(1, $1::int) AS n WHERE id = $2",
+            &[&LIMIT, &*long_job_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(inserted, u64::try_from(LIMIT).unwrap());
+
+    let slices = database::within(
+        database::Budget::of(1),
+        pool.read(async move |connection| {
+            database::queries::performance::list_worker_jobs_in_window(
+                connection,
+                &[worker_id],
+                start,
+                end,
+            )
+            .await
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(slices.len(), usize::try_from(LIMIT).unwrap());
+    for (slice, second) in slices.iter().zip((1..=LIMIT).rev()) {
+        assert_eq!(slice.started_at, start + time::Duration::seconds(i64::from(second)));
+    }
+    close.close();
+}

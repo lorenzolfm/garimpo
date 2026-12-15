@@ -2,6 +2,7 @@ use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
+use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
@@ -53,9 +54,26 @@ pub struct PerformanceJob {
     pub finished_at: Option<time::OffsetDateTime>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    diesel::deserialize::Queryable,
+    diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
 pub struct WorkerRunSlice {
+    #[diesel(
+        select_expression = crate::schema::jobs::worker_id.assume_not_null(),
+        select_expression_type = diesel::dsl::AssumeNotNull<crate::schema::jobs::worker_id>,
+    )]
     pub worker_id: crate::types::WorkerId,
+    #[diesel(
+        select_expression = crate::schema::jobs::started_at.assume_not_null(),
+        select_expression_type = diesel::dsl::AssumeNotNull<crate::schema::jobs::started_at>,
+    )]
     pub started_at: time::OffsetDateTime,
     pub finished_at: Option<time::OffsetDateTime>,
 }
@@ -103,9 +121,9 @@ struct PerformanceJobRow {
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
 struct WorkerRunSliceRow {
-    worker_id: Option<crate::types::WorkerId>,
-    started_at: Option<time::OffsetDateTime>,
-    finished_at: Option<time::OffsetDateTime>,
+    id: crate::types::JobId,
+    #[diesel(embed)]
+    slice: WorkerRunSlice,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -201,29 +219,35 @@ pub async fn list_worker_jobs_in_window(
         return Ok(Vec::new());
     }
     assert!(worker_ids.len() <= usize::from(WINDOW_WORKERS_MAX));
-    let rows: Vec<WorkerRunSliceRow> = crate::schema::jobs::table
-        .filter(
-            crate::schema::jobs::worker_id
-                .eq_any(worker_ids)
-                .and(crate::schema::jobs::started_at.is_not_null())
-                .and(crate::schema::jobs::started_at.le(to))
-                .and(
-                    crate::schema::jobs::finished_at
-                        .is_null()
-                        .or(crate::schema::jobs::finished_at.ge(from)),
-                ),
-        )
-        .order((crate::schema::jobs::started_at.desc(), crate::schema::jobs::id.desc()))
-        .select(WorkerRunSliceRow::as_select())
+    let started_jobs = || {
+        crate::schema::jobs::table
+            .filter(crate::schema::jobs::worker_id.is_not_null())
+            .filter(crate::schema::jobs::worker_id.eq_any(worker_ids))
+            .filter(crate::schema::jobs::started_at.is_not_null())
+            .filter(crate::schema::jobs::started_at.le(to))
+            .order((crate::schema::jobs::started_at.desc(), crate::schema::jobs::id.desc()))
+            .select(WorkerRunSliceRow::as_select())
+    };
+    let active_rows: Vec<WorkerRunSliceRow> = started_jobs()
+        .filter(crate::schema::jobs::finished_at.is_null())
         .load_up_to(connection, WINDOW_JOBS_MAX_NZ)
         .await?;
-    let mut slices = Vec::with_capacity(rows.len());
-    for row in rows {
-        let (Some(worker_id), Some(started_at)) = (row.worker_id, row.started_at) else {
-            unreachable!("filtered for non-null worker_id and started_at");
-        };
-        slices.push(WorkerRunSlice { worker_id, started_at, finished_at: row.finished_at });
-    }
+    let completed_rows: Vec<WorkerRunSliceRow> = started_jobs()
+        .filter(crate::schema::jobs::finished_at.ge(from))
+        .load_up_to(connection, WINDOW_JOBS_MAX_NZ)
+        .await?;
+    let limit = usize::from(WINDOW_JOBS_MAX);
+    let mut slices = Vec::with_capacity(limit.min(active_rows.len() + completed_rows.len()));
+    let mut active = active_rows.into_iter().peekable();
+    let mut completed = completed_rows.into_iter().peekable();
+    let newest_first = std::iter::from_fn(|| match (active.peek(), completed.peek()) {
+        (Some(a), Some(c)) if (a.slice.started_at, a.id) > (c.slice.started_at, c.id) => {
+            active.next()
+        },
+        (_, Some(_)) => completed.next(),
+        _ => active.next(),
+    });
+    slices.extend(newest_first.take(limit).map(|row| row.slice));
     Ok(slices)
 }
 
