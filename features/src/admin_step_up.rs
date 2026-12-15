@@ -95,7 +95,7 @@ trait TotpPolicy {
     ) -> Result<Self::RecheckOutput<'_>, crate::admin_totp::ChangedMeanwhile>;
 
     async fn finalize_passkey<'fresh>(
-        connection: &mut database::WriteConnection<'_>,
+        connection: &mut database::ReadConnection<'_>,
         rechecked: Rechecked<'fresh>,
     ) -> Result<std::ops::ControlFlow<Self::Stopped, Self::RecheckOutput<'fresh>>, database::Error>;
 }
@@ -136,7 +136,7 @@ impl TotpPolicy for OptionalTotp {
     }
 
     fn finalize_passkey<'fresh>(
-        _connection: &mut database::WriteConnection<'_>,
+        _connection: &mut database::ReadConnection<'_>,
         rechecked: Rechecked<'fresh>,
     ) -> impl std::future::Future<
         Output = Result<
@@ -187,7 +187,7 @@ impl TotpPolicy for RequiredTotp {
     }
 
     async fn finalize_passkey<'fresh>(
-        connection: &mut database::WriteConnection<'_>,
+        connection: &mut database::ReadConnection<'_>,
         rechecked: Rechecked<'fresh>,
     ) -> Result<std::ops::ControlFlow<Self::Stopped, Self::RecheckOutput<'fresh>>, database::Error>
     {
