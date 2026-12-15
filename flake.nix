@@ -1131,43 +1131,6 @@
               esac
             '';
           };
-        in
-        {
-          packages = {
-            inherit dev web;
-            garimpo = ciServer;
-            garimpo-worker = ciWorker;
-            default = ciServer;
-            runnerEntrypoint = runnerEntrypointBundle.package;
-          }
-          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            inherit image webImage;
-            workerImage = workerImageBundle.image;
-          };
-
-          checks =
-            assert mutantTimeoutOutlastsNextest;
-            assert mutantsRunDefaultProfile;
-            assert mutantsPassNoNextestConfig;
-            {
-              inherit
-                clippy
-                fmtRust
-                fmtNix
-                fmtProto
-                migrations
-                webCheck
-                ;
-              lineWidth = lineWidthCheck;
-              inherit selectExpressionsAreOneValue testOnlyQueries vulnixWhitelist;
-              runnerEntrypoint = runnerEntrypointBundle.check;
-              test = tested;
-              testPostgres = testPostgresCheck;
-            }
-            // moduleChecks
-            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-              workerImage = workerImageBundle.check;
-            };
 
           formatter = pkgs.writeShellApplication {
             name = "garimpo-fmt";
@@ -1206,6 +1169,47 @@
               echo "garimpo: rust $rust; run 'dev help' for the command set" >&2
             '';
           };
+        in
+        {
+          packages = {
+            inherit dev web;
+            garimpo = ciServer;
+            garimpo-worker = ciWorker;
+            default = ciServer;
+            runnerEntrypoint = runnerEntrypointBundle.package;
+          }
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            inherit image webImage;
+            workerImage = workerImageBundle.image;
+          };
+
+          checks =
+            assert mutantTimeoutOutlastsNextest;
+            assert mutantsRunDefaultProfile;
+            assert mutantsPassNoNextestConfig;
+            {
+              inherit
+                clippy
+                fmtRust
+                fmtNix
+                fmtProto
+                migrations
+                webCheck
+                ;
+              lineWidth = lineWidthCheck;
+              inherit selectExpressionsAreOneValue testOnlyQueries vulnixWhitelist;
+              runnerEntrypoint = runnerEntrypointBundle.check;
+              test = tested;
+              testPostgres = testPostgresCheck;
+              devShell = shell.inputDerivation;
+              inherit formatter installGitHooks preCommitHook;
+            }
+            // moduleChecks
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+              workerImage = workerImageBundle.check;
+            };
+
+          inherit formatter shell;
         };
 
       bySystem = nixpkgs.lib.genAttrs systems build;
