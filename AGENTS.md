@@ -55,6 +55,7 @@ after installing dependencies once with `npm --prefix frontend ci`):
 - `npm run test`: run `npm run proto`, `svelte-kit sync`, and `node --test`
 - `npm run format`: run `prettier --write .`
 - `npm run format:check`: run `prettier --check .`
+- `npm run audit`: run `npm audit --package-lock-only`
 - `npm run build`: run `npm run proto` and `vite build`
 
 ## Local Commands and CI Check Mapping
@@ -107,6 +108,7 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
 - Flake assertions: `nix flake check` (`mutants.toml` vs `nextest.toml` timeout
   invariants)
 - CI `dev deny`: `dev deny` (RustSec advisories, banned crates, allowed sources)
+- CI `dev npm-audit`: `dev npm-audit` (npm advisories for `frontend/package-lock.json`)
 - CI runs `dev lint` for `statix`, `deadnix`, `shellcheck`, `actionlint`, `buf`,
   `ast-grep`, comments and layers. Garimpo checks out the PR head, so `lint` runs
   `dev lint --against "$(git merge-base HEAD "$GARIMPO_BASE_SHA")"` to exclude changes
@@ -120,7 +122,7 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   Some tests double the base count, so twice that count must fit in a `u32`.
 
 Garimpo checks pull requests. The required `garimpo / all` includes the flake checks,
-the default package, the three OCI image packages, and the deny and lint steps.
+the default package, the three OCI image packages, and the deny, npm-audit, and lint steps.
 On `main`, GitHub Actions publishes and deploys the images. A newer push replaces a
 queued workflow run and allows an active run to finish.
 

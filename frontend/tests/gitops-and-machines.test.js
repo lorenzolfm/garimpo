@@ -15,6 +15,8 @@ let workerStatusTone;
 let machinesLib;
 /** @type {Record<string, (event: any) => Promise<any>>} */
 let machinesActions;
+/** @type {typeof import("../src/lib/server/grpc").control} */
+let control;
 /** @type {typeof import("../src/lib/projects").projectStatus} */
 let projectStatus;
 /** @type {typeof import("../src/lib/projects").createCopyController} */
@@ -43,6 +45,7 @@ before(async () => {
     await vite.ssrLoadModule("/src/lib/machines.ts")
   );
   ({ formatMib, workerStatusTone } = machinesLib);
+  ({ control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts"));
   ({ actions: machinesActions } = await vite.ssrLoadModule("/src/routes/machines/+page.server.ts"));
   ({
     projectStatus,
@@ -893,7 +896,6 @@ describe("machines page", () => {
   });
 
   it("patches only edited worker settings and distinguishes clearing from omission", async (t) => {
-    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
     const { Worker } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
     /** @import * as Control from "../src/lib/proto/garimpo/v1/control" */
     /**
@@ -915,11 +917,15 @@ describe("machines page", () => {
       labels: "nix,gpu",
     });
     const save = async () => {
+      const callsBefore = rpc.mock.callCount();
       const result = await machinesActions.update({
         request: new Request("http://localhost/machines", { method: "POST", body: fields }),
       });
       assert.equal(result.ok, true);
-      return rpc.mock.calls.at(-1)?.arguments[0];
+      assert.equal(rpc.mock.callCount(), callsBefore + 1);
+      const call = rpc.mock.calls.at(-1);
+      assert.ok(call);
+      return call.arguments[0];
     };
     const slotsOnly = await save();
     assert.equal(slotsOnly.workerId, 7n);

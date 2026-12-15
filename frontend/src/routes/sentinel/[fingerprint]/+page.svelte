@@ -1,12 +1,11 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { invalidate } from "$app/navigation";
-  import type { SubmitFunction } from "@sveltejs/kit";
   import { AlertBanner, PageHeader, SurfaceCard } from "$lib/components/ui";
   import { formatTimestamp } from "$lib/format";
   import { getStepUpAssertion, isWebAuthnSupported } from "$lib/webauthn";
   import { onMount } from "svelte";
-  import type { PageProps } from "./$types";
+  import type { PageProps, SubmitFunction } from "./$types";
 
   let { data, form }: PageProps = $props();
   const finding = $derived(data.finding);

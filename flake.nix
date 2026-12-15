@@ -1104,14 +1104,13 @@
               ./frontend/package-lock.json
               ./frontend/scripts
               ./frontend/src
-              ./frontend/svelte.config.js
               ./frontend/tests
               ./frontend/tsconfig.json
               ./frontend/vite.config.ts
             ];
           };
 
-          webDepsHash = "sha256-pvO9QUE705iJ71QfPXsLQ7FBuqgA3K3FTXpswpOMU58=";
+          webDepsHash = "sha256-mT+xCStKNtiDIieKjyGb1ZZjy0zMYk6zZwU3q9QhmN8=";
 
           webDepsSrc = pkgs.lib.fileset.toSource {
             root = ./frontend;

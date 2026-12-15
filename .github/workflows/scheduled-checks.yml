@@ -82,6 +82,16 @@ jobs:
         id: deny
         run: nix run --no-update-lock-file .#dev -- deny
 
+      - name: Online advisories (dev npm-audit)
+        id: npm-audit
+        if: >-
+          ${{ !cancelled()
+          && steps.validate.outcome == 'success'
+          && steps.checkout.outcome == 'success'
+          && (steps.nix-check.outputs.installed == 'true'
+              || steps.nix-install.outcome == 'success') }}
+        run: nix run --no-update-lock-file .#dev -- npm-audit
+
       - name: Build service closures
         id: build
         if: >-
