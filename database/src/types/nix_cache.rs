@@ -496,6 +496,11 @@ impl NixStorePath {
     }
 
     #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+
+    #[must_use]
     pub fn basename(&self) -> &str {
         self.0
             .strip_prefix(NIX_STORE_PREFIX)
