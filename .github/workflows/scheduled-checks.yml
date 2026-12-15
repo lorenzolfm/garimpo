@@ -4,9 +4,19 @@ on:
   schedule:
     - cron: '0 6 * * 1'
   workflow_dispatch:
+    inputs:
+      proptest_cases:
+        description: Number of proptest cases for randomized sweep (>= 1)
+        type: string
+        required: false
+        default: '2048'
 
 permissions:
   contents: read
+
+concurrency:
+  group: scheduled-checks-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   security-scan:
@@ -125,3 +135,89 @@ jobs:
             exit 1
           fi
           ./scripts/harden-public-repos.sh --check
+
+  properties:
+    runs-on: >-
+      ${{
+        (vars.SELF_HOSTED_RUNNER != ''
+         && (github.event_name == 'schedule'
+             || github.event_name == 'workflow_dispatch'))
+        && fromJSON(vars.SELF_HOSTED_RUNNER)
+        || 'ubuntu-latest'
+      }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: Validate workflow inputs
+        id: validate
+        env:
+          SELF_HOSTED_RUNNER: ${{ vars.SELF_HOSTED_RUNNER }}
+          PROPTEST_CASES: ${{ inputs.proptest_cases || '2048' }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$SELF_HOSTED_RUNNER" ]]; then
+            jq_expr='type == "array" and length > 0 and all(.[]; type == "string" and length > 0)'
+            if ! jq -e "$jq_expr" >/dev/null 2>&1 <<< "$SELF_HOSTED_RUNNER"; then
+              echo "SELF_HOSTED_RUNNER must be a JSON array of non-empty strings" >&2
+              exit 1
+            fi
+          fi
+          if [[ ! "$PROPTEST_CASES" =~ ^[1-9][0-9]*$ ]]; then
+            echo "proptest_cases must be a positive integer, got: $PROPTEST_CASES" >&2
+            exit 1
+          fi
+
+      - id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Check for pre-installed Nix
+        id: nix-check
+        run: |
+          set -euo pipefail
+          if command -v nix >/dev/null 2>&1; then
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Nix (GitHub-hosted fallback)
+        id: nix-install
+        if: ${{ steps.nix-check.outputs.installed != 'true' }}
+        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            connect-timeout = 5
+            fallback = true
+
+      - name: Restore ci.yml's Nix store cache, never save it (GitHub-hosted fallback)
+        if: ${{ runner.environment == 'github-hosted' }}
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
+        with:
+          primary-key: >-
+            nix-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
+            'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock',
+            '**/Cargo.toml', 'frontend/package-lock.json') }}
+          restore-prefixes-first-match: nix-ci-${{ runner.os }}-${{ runner.arch }}-
+          save: false
+
+      - name: Property tests on a random seed
+        env:
+          PROPTEST_CASES: ${{ inputs.proptest_cases || '2048' }}
+        run: |
+          set -euo pipefail
+          seed=$(od --address-radix=n --read-bytes=8 --format=u8 /dev/urandom \
+            | tr --delete '[:space:]')
+          export PROPTEST_RNG_SEED="$seed"
+          reproduce="PROPTEST_RNG_SEED=$seed PROPTEST_CASES=$PROPTEST_CASES"
+          reproduce="$reproduce dev test --profile sweep"
+          echo "On seed $seed: $reproduce"
+          status=0
+          nix run --no-update-lock-file .#dev -- test --profile sweep || status=$?
+          if [[ "$status" -ne 0 ]]; then
+            echo "::error title=Property tests failed on seed $seed::$reproduce"
+          fi
+          exit "$status"
