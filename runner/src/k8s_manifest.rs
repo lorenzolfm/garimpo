@@ -21,10 +21,14 @@ pub const KIND_LABEL: &str = "garimpo.io/kind";
 pub const COMMIT_REF_ANNOTATION: &str = "garimpo.io/commit-ref";
 
 const LABEL_VALUE_MAX_LEN: usize = 63;
+const CANONICAL_JOB_LABEL_COUNT: usize = 6;
+const CANONICAL_JOB_LABEL_KEYS: [&str; CANONICAL_JOB_LABEL_COUNT] =
+    [APP_LABEL, MANAGED_BY_LABEL, RUN_ID_LABEL, PROJECT_LABEL, TARGET_LABEL, KIND_LABEL];
 
 const _: () = assert!(DEFAULT_TTL_SECONDS_AFTER_FINISHED <= TTL_SECONDS_AFTER_FINISHED_MAX);
 const _: () = assert!(TTL_SECONDS_AFTER_FINISHED_MAX <= i32::MAX.cast_unsigned());
 const _: () = assert!(LABEL_VALUE_MAX_LEN == 63);
+const _: () = assert!(crate::spec::all_non_empty_and_distinct(&CANONICAL_JOB_LABEL_KEYS));
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum ImagePullPolicy {
@@ -128,6 +132,28 @@ pub fn sanitize_label_value(raw: &str) -> String {
     sanitized
 }
 
+#[must_use]
+pub(crate) fn canonical_job_labels(
+    spec: &crate::spec::RunSpec,
+) -> [(&'static str, String); CANONICAL_JOB_LABEL_COUNT] {
+    let labels = [
+        (APP_LABEL, APP_JOB_VALUE.to_owned()),
+        (MANAGED_BY_LABEL, MANAGED_BY_VALUE.to_owned()),
+        (RUN_ID_LABEL, spec.run_id.to_string()),
+        (PROJECT_LABEL, sanitize_label_value(&spec.project_slug)),
+        (TARGET_LABEL, sanitize_label_value(&spec.target_name)),
+        (KIND_LABEL, spec.kind.as_str().to_owned()),
+    ];
+    for ((key, value), expected_key) in labels.iter().zip(CANONICAL_JOB_LABEL_KEYS) {
+        assert_eq!(*key, expected_key);
+        assert_ne!(value, "");
+        assert!(value.len() <= LABEL_VALUE_MAX_LEN);
+        assert!(value.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric));
+        assert!(value.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric));
+    }
+    labels
+}
+
 pub fn build_job_manifest(
     spec: &crate::spec::RunSpec,
     config: &K8sRunnerConfig,
@@ -150,39 +176,24 @@ pub fn build_job_manifest(
     assert_ne!(data_mount, "/");
     assert_ne!(data_mount, "/tmp");
 
-    let labels = serde_json::json!({
-        APP_LABEL: APP_JOB_VALUE,
-        MANAGED_BY_LABEL: MANAGED_BY_VALUE,
-        RUN_ID_LABEL: spec.run_id.to_string(),
-        PROJECT_LABEL: sanitize_label_value(&spec.project_slug),
-        TARGET_LABEL: sanitize_label_value(&spec.target_name),
-        KIND_LABEL: spec.kind.as_str(),
-    });
-
-    let mut env_map = std::collections::BTreeMap::new();
-    for (key, value) in &spec.env {
-        assert!(!crate::spec::is_reserved_env_key(key));
-        let previous = env_map.insert(key.clone(), value.clone());
-        assert!(previous.is_none());
-    }
-    for (key, value) in [
-        ("GARIMPO_RUN_ID", spec.run_id.to_string()),
-        ("GARIMPO_PROJECT", spec.project_slug.clone()),
-        ("GARIMPO_TARGET", spec.target_name.clone()),
-        ("GARIMPO_KIND", spec.kind.as_str().to_owned()),
-        ("GARIMPO_COMMIT_REF", spec.commit_ref.clone()),
-        ("GARIMPO_TIME_BUDGET_SECONDS", spec.deadline_seconds.get().to_string()),
-        ("GARIMPO_DATA_DIR", data_mount.to_owned()),
-        ("HOME", "/tmp".to_owned()),
-        ("TMPDIR", "/tmp".to_owned()),
-    ] {
-        let previous = env_map.insert(key.to_owned(), value);
-        assert!(previous.is_none());
-    }
-    let env_entries: Vec<serde_json::Value> = env_map
+    let labels_map: serde_json::Map<String, serde_json::Value> = canonical_job_labels(spec)
         .into_iter()
-        .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
+        .map(|(key, value)| (key.to_owned(), serde_json::Value::String(value)))
         .collect();
+    assert_eq!(labels_map.len(), CANONICAL_JOB_LABEL_COUNT);
+    let labels = serde_json::Value::Object(labels_map);
+
+    let env_entries: Vec<serde_json::Value> = crate::spec::build_runtime_env(
+        spec,
+        crate::spec::RuntimeEnvPaths {
+            home: "/tmp".to_owned(),
+            tmp_dir: "/tmp".to_owned(),
+            data_dir: data_mount.to_owned(),
+        },
+    )
+    .into_iter()
+    .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
+    .collect();
 
     let mut container = serde_json::Map::new();
     container.insert("name".to_owned(), serde_json::json!(RUNNER_CONTAINER_NAME));
@@ -493,5 +504,27 @@ mod tests {
             ..crate::k8s_manifest::K8sRunnerConfig::default()
         };
         assert!(bad_ttl.validate().is_err());
+    }
+
+    #[test]
+    fn canonical_job_labels_preserves_order_and_sanitizes_values() {
+        let mut spec = sample_spec();
+        spec.project_slug = "foo/bar:baz".to_owned();
+        spec.target_name = "---".to_owned();
+        let labels = crate::k8s_manifest::canonical_job_labels(&spec);
+        assert_eq!(
+            labels,
+            [
+                (crate::k8s_manifest::APP_LABEL, crate::k8s_manifest::APP_JOB_VALUE.to_owned()),
+                (
+                    crate::k8s_manifest::MANAGED_BY_LABEL,
+                    crate::k8s_manifest::MANAGED_BY_VALUE.to_owned(),
+                ),
+                (crate::k8s_manifest::RUN_ID_LABEL, spec.run_id.to_string()),
+                (crate::k8s_manifest::PROJECT_LABEL, "foo-bar-baz".to_owned()),
+                (crate::k8s_manifest::TARGET_LABEL, "unknown".to_owned()),
+                (crate::k8s_manifest::KIND_LABEL, "fuzz".to_owned()),
+            ],
+        );
     }
 }
