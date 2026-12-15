@@ -14,6 +14,18 @@ let workerStatusTone;
 let machinesLib;
 /** @type {Record<string, (event: any) => Promise<any>>} */
 let machinesActions;
+/** @type {typeof import("../src/lib/projects").projectStatus} */
+let projectStatus;
+/** @type {typeof import("../src/lib/projects").createCopyController} */
+let createCopyController;
+/** @type {typeof import("../src/lib/projects").copyButtonLabel} */
+let copyButtonLabel;
+/** @type {typeof import("../src/lib/projects").copyButtonAriaLabel} */
+let copyButtonAriaLabel;
+/** @type {typeof import("../src/lib/projects").copyButtonTone} */
+let copyButtonTone;
+/** @type {typeof import("../src/lib/projects").copyAnnouncement} */
+let copyAnnouncement;
 /** @type {import("svelte").Component<any>} */
 let projectsPage;
 /** @type {import("svelte").Component<any>} */
@@ -31,6 +43,14 @@ before(async () => {
   );
   ({ formatMib, workerStatusTone } = machinesLib);
   ({ actions: machinesActions } = await vite.ssrLoadModule("/src/routes/machines/+page.server.ts"));
+  ({
+    projectStatus,
+    createCopyController,
+    copyButtonLabel,
+    copyButtonAriaLabel,
+    copyButtonTone,
+    copyAnnouncement,
+  } = await vite.ssrLoadModule("/src/lib/projects.ts"));
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
   machinesPage = (await vite.ssrLoadModule("/src/routes/machines/+page.svelte")).default;
 });
@@ -40,7 +60,7 @@ after(async () => {
 });
 
 describe("projects page", () => {
-  it("marks git-managed projects read-only, shows flake checks, and disables Run now", () => {
+  it("consolidates status pills, metadata line, and single diagnostic note per row", () => {
     const { body } = render(projectsPage, {
       props: {
         data: {
@@ -74,10 +94,26 @@ describe("projects page", () => {
               labels: [],
               trustedAuthors: ["lorenzolfm"],
               allowForks: false,
-              enabled: false,
+              enabled: true,
               managedInGit: true,
               appInstalled: true,
               appVisible: true,
+              lastRunHasX8664LinuxChecks: false,
+            },
+            {
+              id: "5",
+              slug: "paused-repo",
+              repository: "lorenzolfm/paused-repo",
+              githubRepoId: "1005",
+              visibility: "private",
+              mode: "gate",
+              labels: [],
+              trustedAuthors: [],
+              allowForks: false,
+              enabled: false,
+              managedInGit: true,
+              appInstalled: false,
+              appVisible: false,
               lastRunHasX8664LinuxChecks: false,
             },
           ],
@@ -85,18 +121,21 @@ describe("projects page", () => {
         form: null,
       },
     });
+    assert.match(body, />Ready</);
+    assert.match(body, />No Linux checks</);
+    assert.match(body, />Shadow</);
+    assert.match(body, />Disabled</);
     assert.match(body, /managed in git/);
-    assert.match(body, /shadow/);
-    assert.match(body, /Read-only; edit/);
     assert.match(body, /trusted: lorenzolfm/);
     assert.match(body, /labels: nix, homelab-2/);
-    assert.match(body, /disabled/);
-    assert.match(body, /checks\.x86_64-linux/);
-    assert.match(body, /no checks\.x86_64-linux/);
     assert.match(body, /Last run found no[\s\S]*checks\.x86_64-linux/);
+    assert.doesNotMatch(body, /Install the GitHub App on/);
+    assert.doesNotMatch(body, /GitHub App cannot see/);
+    assert.doesNotMatch(body, /Read-only; edit/);
+    assert.doesNotMatch(body, /no checks\.x86_64-linux/);
   });
 
-  it("omits shadow badge for gating-only projects", () => {
+  it("omits shadow badge for gating-only projects and marks unchecked repos", () => {
     const { body } = render(projectsPage, {
       props: {
         data: {
@@ -125,10 +164,11 @@ describe("projects page", () => {
         form: null,
       },
     });
-    assert.doesNotMatch(body, /\bshadow\b/);
+    assert.match(body, />Unchecked</);
+    assert.doesNotMatch(body, /\bShadow\b/i);
   });
 
-  it("fails loudly when the GitHub App cannot see a declared repository", () => {
+  it("uses one top alert banner and one plain inline diagnostic for invisible repos", () => {
     const { body } = render(projectsPage, {
       props: {
         data: {
@@ -150,7 +190,7 @@ describe("projects page", () => {
               managedInGit: true,
               appInstalled: false,
               appVisible: false,
-              lastRunHasX8664LinuxChecks: null,
+              lastRunHasX8664LinuxChecks: false,
             },
           ],
         },
@@ -158,14 +198,19 @@ describe("projects page", () => {
       },
     });
     assert.match(body, /GitHub App cannot see 1 declared repository/);
-    assert.match(body, /App not installed/);
-    assert.match(body, /Repo ID unresolved/);
-    assert.match(body, /Install the GitHub App on[\s\S]*lorenzolfm\/hohoyou/);
-    assert.match(body, /checks\.x86_64-linux: not checked/);
+    assert.match(body, />App access needed</);
+    assert.doesNotMatch(body, /App not installed/);
+    assert.doesNotMatch(body, /Repo ID unresolved/);
+    assert.match(
+      body,
+      /Install the GitHub App on[\s\S]*lorenzolfm\/hohoyou[\s\S]*repository ID unresolved/,
+    );
+    assert.doesNotMatch(body, /Last run found no/);
+    assert.equal((body.match(/role="alert"/g) ?? []).length, 1);
     assert.match(body, /<button[^>]*disabled[^>]*>[\s\S]*Run now/);
   });
 
-  it("lists undeclared visible repositories with ready-to-paste projects.toml entries", () => {
+  it("renders generic projects.toml guidance, labeled copy buttons, and live region", () => {
     const { body } = render(projectsPage, {
       props: {
         data: {
@@ -192,11 +237,305 @@ describe("projects page", () => {
       },
     });
     assert.match(body, /Undeclared repositories/);
+    assert.doesNotMatch(body, /lorenzolfm\/homelab/);
+    assert.match(body, /Paste an\s+entry into the[\s\S]*projects\.toml[\s\S]*repository/);
     assert.match(body, /lorenzolfm\/serialmint/);
     assert.match(body, /\[\[projects\]\]/);
     assert.match(body, /slug = "serialmint"/);
     assert.match(body, /repo = "lorenzolfm\/serialmint"/);
+    assert.match(body, /aria-label="Copy TOML snippet for lorenzolfm\/serialmint"/);
     assert.match(body, /Copy TOML/);
+    assert.match(body, /role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);
+  });
+});
+
+describe("project helpers", () => {
+  it("derives primary status pill with clear precedence", () => {
+    assert.equal(
+      projectStatus({
+        enabled: false,
+        appVisible: false,
+        lastRunHasX8664LinuxChecks: false,
+      }).label,
+      "Disabled",
+    );
+    assert.equal(
+      projectStatus({
+        enabled: true,
+        appVisible: false,
+        lastRunHasX8664LinuxChecks: true,
+      }).label,
+      "App access needed",
+    );
+    assert.equal(
+      projectStatus({
+        enabled: true,
+        appVisible: true,
+        lastRunHasX8664LinuxChecks: false,
+      }).label,
+      "No Linux checks",
+    );
+    assert.equal(
+      projectStatus({
+        enabled: true,
+        appVisible: true,
+        lastRunHasX8664LinuxChecks: true,
+      }).label,
+      "Ready",
+    );
+    assert.equal(
+      projectStatus({
+        enabled: true,
+        appVisible: true,
+        lastRunHasX8664LinuxChecks: null,
+      }).label,
+      "Unchecked",
+    );
+  });
+
+  function createFakeTimers() {
+    /** @type {Array<{ id: number; callback: () => void; cleared: boolean }>} */
+    const timers = [];
+    let nextId = 1;
+    /** @type {(cb: () => void) => any} */
+    const setTimer = (callback) => {
+      const entry = { id: nextId++, callback, cleared: false };
+      timers.push(entry);
+      return entry;
+    };
+    /** @type {(handle: any) => void} */
+    const clearTimer = (handle) => {
+      handle.cleared = true;
+    };
+    return { timers, setTimer, clearTimer };
+  }
+
+  it("handles clipboard success, rejection, missing API, empty snippet, and throws", async () => {
+    const { timers, setTimer, clearTimer } = createFakeTimers();
+
+    /** @type {string[]} */
+    const written = [];
+    const okController = createCopyController({
+      getClipboard: () => ({
+        writeText: async (text) => {
+          written.push(text);
+        },
+      }),
+      setTimer,
+      clearTimer,
+      onError: () => assert.fail("unexpected error callback"),
+    });
+
+    const okResult = await okController.copy("org/alpha", "slug = 'alpha'");
+    assert.equal(okResult, "copied");
+    assert.deepEqual(written, ["slug = 'alpha'"]);
+    assert.equal(copyButtonLabel(okController.getState(), "org/alpha"), "Copied");
+    assert.equal(
+      copyButtonAriaLabel(okController.getState(), "org/alpha"),
+      "Copied TOML snippet for org/alpha",
+    );
+    assert.match(copyButtonTone(okController.getState(), "org/alpha"), /emerald/);
+    assert.match(copyAnnouncement(okController.getState()), /Copied.*org\/alpha/);
+    assert.equal(timers.length, 1);
+
+    timers[0].callback();
+    assert.deepEqual(okController.getState(), { kind: "idle" });
+    assert.equal(copyButtonLabel(okController.getState(), "org/alpha"), "Copy TOML");
+    assert.equal(
+      copyButtonAriaLabel(okController.getState(), "org/alpha"),
+      "Copy TOML snippet for org/alpha",
+    );
+    assert.equal(copyAnnouncement(okController.getState()), "");
+
+    const failureCases = [
+      {
+        name: "rejected writeText",
+        repo: "org/beta",
+        snippet: "slug = 'beta'",
+        getClipboard: () => ({
+          writeText: async () => {
+            throw new Error("denied");
+          },
+        }),
+      },
+      {
+        name: "missing clipboard API",
+        repo: "org/gamma",
+        snippet: "slug = 'gamma'",
+        getClipboard: () => undefined,
+      },
+      {
+        name: "empty snippet",
+        repo: "org/delta",
+        snippet: "",
+        getClipboard: () => ({ writeText: async () => {} }),
+      },
+      {
+        name: "sync throw from getClipboard",
+        repo: "org/epsilon",
+        snippet: "slug = 'epsilon'",
+        getClipboard: () => {
+          throw new Error("security error");
+        },
+      },
+      {
+        name: "sync throw from writeText",
+        repo: "org/zeta",
+        snippet: "slug = 'zeta'",
+        getClipboard: () => ({
+          writeText: () => {
+            throw new Error("sync failure");
+          },
+        }),
+      },
+    ];
+
+    for (const testCase of failureCases) {
+      /** @type {unknown[]} */
+      const errors = [];
+      const controller = createCopyController({
+        getClipboard: testCase.getClipboard,
+        setTimer,
+        clearTimer,
+        onError: (err) => errors.push(err),
+      });
+      const result = await controller.copy(testCase.repo, testCase.snippet);
+      assert.equal(result, "failed", testCase.name);
+      assert.equal(errors.length, 1, testCase.name);
+      assert.equal(copyButtonLabel(controller.getState(), testCase.repo), "Copy failed");
+      assert.equal(
+        copyButtonAriaLabel(controller.getState(), testCase.repo),
+        `Copy failed for ${testCase.repo}`,
+      );
+      assert.match(copyButtonTone(controller.getState(), testCase.repo), /rose/);
+      assert.match(
+        copyAnnouncement(controller.getState()),
+        new RegExp(`Unable to copy.*${testCase.repo.replace("/", "\\/")}`),
+      );
+    }
+  });
+
+  it("clears live region, writes before tick, and re-announces on repeat clicks", async () => {
+    const { timers, setTimer, clearTimer } = createFakeTimers();
+    /** @type {string[]} */
+    const events = [];
+    let attempt = 0;
+
+    const controller = createCopyController({
+      getClipboard: () => ({
+        writeText: () => {
+          attempt += 1;
+          events.push(`write:${attempt}`);
+          return Promise.resolve();
+        },
+      }),
+      flushTick: async () => {
+        events.push("tick");
+        await Promise.resolve();
+      },
+      setTimer,
+      clearTimer,
+      onChange: (next) => events.push(`state:${next.kind}`),
+    });
+
+    assert.equal(await controller.copy("org/alpha", "a = 1"), "copied");
+    assert.equal(await controller.copy("org/alpha", "a = 1"), "copied");
+
+    assert.deepEqual(events, [
+      "write:1",
+      "state:copied",
+      "state:idle",
+      "write:2",
+      "tick",
+      "state:copied",
+    ]);
+    assert.equal(timers[0].cleared, true);
+    assert.equal(timers[1].cleared, false);
+  });
+
+  it("cancels timers, ignores stale writes, and blocks post-dispose mutations", async () => {
+    const { timers, setTimer, clearTimer } = createFakeTimers();
+
+    /** @type {Array<{ resolve: () => void; reject: (err: Error) => void }>} */
+    const pendingWrites = [];
+    /** @type {Array<import("../src/lib/projects").CopyFeedback>} */
+    const changes = [];
+    const controller = createCopyController({
+      getClipboard: () => ({
+        writeText: () =>
+          new Promise((resolve, reject) => {
+            pendingWrites.push({ resolve, reject });
+          }),
+      }),
+      setTimer,
+      clearTimer,
+      onChange: (next) => changes.push(next),
+    });
+
+    const first = controller.copy("org/one", "a = 1");
+    pendingWrites[0].resolve();
+    assert.equal(await first, "copied");
+    assert.deepEqual(controller.getState(), { kind: "copied", repository: "org/one" });
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].cleared, false);
+
+    const second = controller.copy("org/two", "b = 2");
+    assert.equal(timers[0].cleared, true);
+    assert.deepEqual(controller.getState(), { kind: "idle" });
+    const third = controller.copy("org/three", "c = 3");
+    pendingWrites[2].resolve();
+    assert.equal(await third, "copied");
+    assert.deepEqual(controller.getState(), { kind: "copied", repository: "org/three" });
+
+    pendingWrites[1].reject(new Error("stale failure"));
+    assert.equal(await second, "superseded");
+    assert.deepEqual(controller.getState(), { kind: "copied", repository: "org/three" });
+
+    timers[0].callback();
+    assert.deepEqual(controller.getState(), { kind: "copied", repository: "org/three" });
+
+    const inFlightBeforeDispose = controller.copy("org/four", "d = 4");
+    assert.equal(timers[1].cleared, true);
+    const changesBeforeDispose = changes.length;
+    const timersBeforeDispose = timers.length;
+    controller.dispose();
+    pendingWrites[3].resolve();
+    assert.equal(await inFlightBeforeDispose, "superseded");
+    assert.equal(changes.length, changesBeforeDispose);
+    assert.equal(timers.length, timersBeforeDispose);
+    assert.equal(await controller.copy("org/five", "e = 5"), "superseded");
+  });
+
+  it("rejects invalid resetDelayMs, blank repository, and corrupt states", async () => {
+    for (const badDelay of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(() => createCopyController({ resetDelayMs: badDelay }), /resetDelayMs/);
+    }
+
+    const controller = createCopyController();
+    await assert.rejects(
+      () => controller.copy("   ", "slug = 'x'"),
+      /repository must be non-empty/,
+    );
+
+    assert.throws(
+      () =>
+        projectStatus(
+          /** @type {any} */ ({
+            enabled: false,
+            appVisible: true,
+            lastRunHasX8664LinuxChecks: undefined,
+          }),
+        ),
+      /lastRunHasX8664LinuxChecks/,
+    );
+    assert.throws(
+      () => copyButtonLabel(/** @type {any} */ ({ kind: "pending" }), "org/a"),
+      /unexpected variant/,
+    );
+    assert.throws(
+      () => copyAnnouncement(/** @type {any} */ ({ kind: "copied", repository: "  " })),
+      /state\.repository must be non-empty/,
+    );
   });
 });
 

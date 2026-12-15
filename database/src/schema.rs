@@ -575,6 +575,25 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::GitCommit;
+
+    github_ref_heads (project_id, ref_name) {
+        project_id -> Int8,
+        ref_name -> Text,
+        source_ref -> Text,
+        head_sha -> Nullable<GitCommit>,
+    }
+}
+
+diesel::table! {
+    github_run_refs (run_id, ref_name) {
+        run_id -> Int8,
+        ref_name -> Text,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::NonEmptyText;
 
     github_webhook_deliveries (delivery_id) {
@@ -1021,6 +1040,8 @@ diesel::joinable!(admin_user_totps -> admin_user_totp_enrolments (enrolment_id))
 diesel::joinable!(admin_user_totps -> admin_users (admin_user_id));
 diesel::joinable!(cron_runs -> crons (key));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
+diesel::joinable!(github_ref_heads -> projects (project_id));
+diesel::joinable!(github_run_refs -> runs (run_id));
 diesel::joinable!(insights -> projects (project_id));
 diesel::joinable!(job_artifacts -> jobs (job_id));
 diesel::joinable!(job_log_chunks -> jobs (job_id));
