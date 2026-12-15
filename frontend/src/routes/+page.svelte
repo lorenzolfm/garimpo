@@ -1,46 +1,69 @@
 <script lang="ts">
   import { invalidate } from "$app/navigation";
   import {
+    type BackendStatus,
+    deriveOverviewState,
+    formatCheckedAt,
+    makeBackendErrorStatus,
+  } from "$lib/backend-status";
+  import {
     AlertBanner,
     PageHeader,
     SectionHeading,
     StatusBadge,
     SurfaceCard,
-    type StatusTone,
   } from "$lib/components/ui";
   import type { PageData } from "./$types";
 
   let { data }: { data: PageData } = $props();
 
-  type BackendStatus = Awaited<PageData["backend"]>;
-
   let settled: { check: PageData["backend"]; status: BackendStatus } | undefined = $state.raw();
-  const checking = $derived(settled?.check !== data.backend);
+  let retrying = $state(false);
+  const checking = $derived(retrying || settled?.check !== data.backend);
 
   $effect(() => {
     const check = data.backend;
     let current = true;
-    check.then((status) => {
-      if (current) {
-        settled = { check, status };
-      }
-    });
+    check.then(
+      (status) => {
+        if (current) {
+          settled = { check, status };
+        }
+      },
+      (caught) => {
+        console.error("Control plane status stream failed:", caught);
+        if (current) {
+          settled = { check, status: makeBackendErrorStatus("unreachable") };
+        }
+      },
+    );
     return () => {
       current = false;
     };
   });
 
-  const badge: { tone: StatusTone; label: string } = $derived(
-    settled === undefined || checking
-      ? { tone: "neutral", label: "Checking control plane…" }
-      : settled.status.state === "connected"
-        ? { tone: "ok", label: "Control plane connected" }
-        : { tone: "error", label: settled.status.label },
+  const overview = $derived(deriveOverviewState(settled?.status, checking));
+  const cardClass = $derived(
+    overview.kind === "error"
+      ? "flex min-h-[168px] flex-col justify-between opacity-75"
+      : "flex min-h-[168px] flex-col justify-between",
+  );
+  const cardTextTone = $derived(
+    overview.kind === "connected" ? "text-fg-secondary" : "text-fg-muted",
   );
 
-  function retry() {
-    if (!checking) {
-      invalidate("ci:backend-status");
+  async function retry() {
+    if (checking) {
+      return;
+    }
+    retrying = true;
+    try {
+      await invalidate("ci:backend-status");
+    } catch (caught) {
+      console.error("Control plane status retry failed:", caught);
+      settled = { check: data.backend, status: makeBackendErrorStatus("unreachable") };
+    } finally {
+      retrying = false;
     }
   }
 </script>
@@ -48,33 +71,47 @@
 <PageHeader title="CI & Fleet Control Plane">
   Dispatch Nix builds, tests, fuzzing, and mutation sweeps across your connected machines.
   {#snippet status()}
-    <StatusBadge {...badge} pulse={badge.tone === "neutral"} />
+    <div class="flex flex-wrap items-center gap-3">
+      <StatusBadge {...overview.badge} />
+      {#if overview.kind === "error"}
+        <button
+          type="button"
+          onclick={retry}
+          aria-disabled={overview.checking}
+          class="shrink-0 rounded-control border border-border-default bg-surface-elevated
+                 px-3 py-1.5 text-xs font-medium text-fg-primary transition-colors
+                 hover:border-border-strong hover:bg-surface aria-disabled:cursor-wait
+                 aria-disabled:opacity-70"
+        >
+          {overview.checking ? "Checking…" : "Retry connection"}
+        </button>
+      {/if}
+    </div>
   {/snippet}
 </PageHeader>
 
-{#if settled?.status.state === "error"}
-  <AlertBanner tone="error" class="mt-6">
+{#if overview.kind === "error"}
+  <AlertBanner
+    tone="error"
+    aria-label="Control plane status notice"
+    data-reason={overview.status.reasonCode}
+    class="mt-6 flex flex-col justify-between gap-2 sm:flex-row sm:items-center"
+  >
     <div class="space-y-0.5">
-      <p class="text-sm font-medium text-fg-primary">{settled.status.label}</p>
-      <p class="text-xs text-fg-secondary">{settled.status.guidance}</p>
+      <p class="text-sm font-medium text-status-error-text">{overview.status.label}</p>
+      <p class="text-xs text-fg-secondary">{overview.status.guidance}</p>
     </div>
-    {#snippet action()}
-      <button
-        type="button"
-        onclick={retry}
-        aria-disabled={checking}
-        class="rounded-control border border-border-default bg-surface-elevated px-3 py-1.5
-               text-xs font-medium text-fg-primary transition-colors hover:border-border-strong
-               hover:bg-surface aria-disabled:cursor-wait aria-disabled:opacity-70"
-      >
-        {checking ? "Retrying…" : "Retry"}
-      </button>
-    {/snippet}
+    <p class="shrink-0 font-mono text-xs text-fg-secondary">
+      Last checked
+      <time datetime={overview.status.checkedAt}>
+        {formatCheckedAt(overview.status.checkedAt)}
+      </time>
+    </p>
   </AlertBanner>
 {/if}
 
 <section aria-label="Fleet Overview" class="mt-6 grid grid-cols-1 gap-5 md:grid-cols-3">
-  <SurfaceCard class="flex min-h-[168px] flex-col justify-between">
+  <SurfaceCard class={cardClass}>
     <SectionHeading title="Machines">
       {#snippet icon()}
         <svg
@@ -93,10 +130,18 @@
         </svg>
       {/snippet}
     </SectionHeading>
-    <p class="mt-6 text-sm leading-relaxed text-fg-secondary">No workers paired yet.</p>
+    <p class={["mt-6 text-sm leading-relaxed", cardTextTone]}>
+      {#if overview.kind === "connected"}
+        No workers paired yet.
+      {:else if overview.kind === "error"}
+        Status unavailable while disconnected.
+      {:else}
+        Checking control plane status…
+      {/if}
+    </p>
   </SurfaceCard>
 
-  <SurfaceCard class="flex min-h-[168px] flex-col justify-between">
+  <SurfaceCard class={cardClass}>
     <SectionHeading title="Active Runs">
       {#snippet icon()}
         <svg
@@ -112,10 +157,18 @@
         </svg>
       {/snippet}
     </SectionHeading>
-    <p class="mt-6 text-sm leading-relaxed text-fg-secondary">Idle.</p>
+    <p class={["mt-6 text-sm leading-relaxed", cardTextTone]}>
+      {#if overview.kind === "connected"}
+        Idle.
+      {:else if overview.kind === "error"}
+        Status unavailable while disconnected.
+      {:else}
+        Checking control plane status…
+      {/if}
+    </p>
   </SurfaceCard>
 
-  <SurfaceCard class="flex min-h-[168px] flex-col justify-between">
+  <SurfaceCard class={cardClass}>
     <SectionHeading title="Projects">
       {#snippet icon()}
         <svg
@@ -131,6 +184,14 @@
         </svg>
       {/snippet}
     </SectionHeading>
-    <p class="mt-6 text-sm leading-relaxed text-fg-secondary">No projects registered yet.</p>
+    <p class={["mt-6 text-sm leading-relaxed", cardTextTone]}>
+      {#if overview.kind === "connected"}
+        No projects registered yet.
+      {:else if overview.kind === "error"}
+        Status unavailable while disconnected.
+      {:else}
+        Checking control plane status…
+      {/if}
+    </p>
   </SurfaceCard>
 </section>

@@ -1,9 +1,10 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
+  import type { HTMLAttributes } from "svelte/elements";
 
   export type AlertTone = "error" | "status" | "warning" | "ok";
 
-  interface Props {
+  interface Props extends Omit<HTMLAttributes<HTMLDivElement>, "role" | "class" | "children"> {
     tone?: AlertTone;
     role?: "alert" | "status";
     class?: string;
@@ -11,7 +12,7 @@
     action?: Snippet;
   }
 
-  let { tone = "error", role, class: className = "", children, action }: Props = $props();
+  let { tone = "error", role, class: className = "", children, action, ...rest }: Props = $props();
 
   const resolvedRole = $derived(role ?? (tone === "error" ? "alert" : "status"));
 
@@ -24,6 +25,7 @@
 </script>
 
 <div
+  {...rest}
   role={resolvedRole}
   class={[
     "rounded-lg border px-4 py-3 text-sm",
