@@ -405,26 +405,48 @@ pub struct Pool {
 }
 
 impl Pool {
-    async fn begin<M: transaction::Mode>(
+    pub(crate) async fn begin<M: transaction::Mode>(
         &self,
+        checkout_remaining: &mut std::time::Duration,
     ) -> Result<transaction::Begun<M>, crate::error::Error> {
         let waited = std::time::Instant::now();
-        let begun = self.begin_within::<M>(waited).await;
-        self.metrics.get().waited(waited.elapsed().as_secs_f64());
+        let begun = self.begin_within::<M>(waited, *checkout_remaining).await;
+        let elapsed = waited.elapsed();
+        *checkout_remaining = checkout_remaining.saturating_sub(elapsed);
+        self.metrics.get().waited(elapsed.as_secs_f64());
         begun
+    }
+
+    pub(crate) const fn checkout_max(&self) -> std::time::Duration {
+        self.wait_max.checkout_max()
+    }
+
+    pub(crate) fn clock(&self) -> &crate::transaction::Clock {
+        &*self.clock
+    }
+
+    pub(crate) fn metrics(&self) -> &crate::metrics::Metrics {
+        self.metrics.get()
     }
 
     async fn begin_within<M: transaction::Mode>(
         &self,
         waited: std::time::Instant,
+        deadline: std::time::Duration,
     ) -> Result<transaction::Begun<M>, crate::error::Error> {
         let attempts_max = usize::from(self.connections_max.get()) + 1;
         let per_phase = self.wait_max.get();
-        let deadline = self.wait_max.checkout_max();
+        let checkout_max = self.wait_max.checkout_max();
         assert!(attempts_max >= 2);
         assert!(attempts_max <= usize::from(CONNECTIONS_MAX) + 1);
         assert!(!per_phase.is_zero());
-        assert!(deadline >= per_phase);
+        assert!(checkout_max >= per_phase);
+        assert!(deadline <= checkout_max);
+        if deadline.is_zero() {
+            return Err(crate::error::Error::Pool(crate::error::PoolError::Timeout(
+                deadpool::managed::TimeoutType::Wait,
+            )));
+        }
 
         let mut attempt: usize = 1;
         loop {
@@ -505,15 +527,7 @@ impl Pool {
             #[cfg(feature = "testing")]
             self.budgeting,
         );
-        let begun = self.begin::<transaction::Read>().await?;
-        transaction::run::<transaction::Read, T>(
-            spent,
-            begun,
-            &*self.clock,
-            self.metrics.get(),
-            body,
-        )
-        .await
+        transaction::run::<transaction::Read, T>(spent, self, body).await
     }
 
     pub async fn write<T, Body>(&self, body: Body) -> Result<T, crate::error::Error>
@@ -525,15 +539,7 @@ impl Pool {
             #[cfg(feature = "testing")]
             self.budgeting,
         );
-        let begun = self.begin::<transaction::Write>().await?;
-        transaction::run::<transaction::Write, T>(
-            spent,
-            begun,
-            &*self.clock,
-            self.metrics.get(),
-            body,
-        )
-        .await
+        transaction::run::<transaction::Write, T>(spent, self, body).await
     }
 }
 

@@ -12,7 +12,31 @@ BEGIN
     RAISE EXCEPTION 'a run identity field is immutable'
       USING ERRCODE = 'check_violation', CONSTRAINT = 'runs_state_transition';
   END IF;
+  IF OLD.github_check_run_id IS NOT NULL
+     AND NEW.github_check_run_id IS DISTINCT FROM OLD.github_check_run_id THEN
+    RAISE EXCEPTION 'a run github_check_run_id is immutable once set'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'runs_state_transition';
+  END IF;
   IF OLD.state = 'succeeded' THEN
+    IF NEW.state = 'succeeded'
+       AND NEW.started_at IS NOT DISTINCT FROM OLD.started_at
+       AND NEW.finished_at IS NOT DISTINCT FROM OLD.finished_at
+       AND NEW.cancel_reason IS NOT DISTINCT FROM OLD.cancel_reason
+       AND NEW.updated_at >= OLD.updated_at THEN
+      IF OLD.github_check_run_id IS NULL
+         AND NEW.github_check_run_id IS NOT NULL
+         AND NEW.version = OLD.version
+         AND NEW.root_flake_has_x86_64_linux_checks
+             IS NOT DISTINCT FROM OLD.root_flake_has_x86_64_linux_checks THEN
+        RETURN NEW;
+      END IF;
+      IF OLD.root_flake_has_x86_64_linux_checks IS NULL
+         AND NEW.root_flake_has_x86_64_linux_checks IS NOT NULL
+         AND NEW.version >= OLD.version
+         AND NEW.github_check_run_id IS NOT DISTINCT FROM OLD.github_check_run_id THEN
+        RETURN NEW;
+      END IF;
+    END IF;
     RAISE EXCEPTION 'a succeeded run is terminal and cannot be changed'
       USING ERRCODE = 'check_violation', CONSTRAINT = 'runs_state_transition';
   END IF;
