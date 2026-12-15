@@ -138,11 +138,19 @@
   <div class="flex flex-wrap items-start justify-between gap-4">
     <div class="space-y-1">
       <a href="/runs" class="text-xs text-zinc-500 hover:text-zinc-300">← Runs</a>
-      <h1 class="flex items-center gap-3 text-2xl font-semibold tracking-tight">
+      <h1 class="flex flex-wrap items-center gap-3 text-2xl font-semibold tracking-tight">
         Run #{run.id}
         <span class={`rounded border px-2 py-0.5 font-mono text-sm ${stateTone(run.state)}`}>
           {run.state}
         </span>
+        {#if data.project?.mode === "shadow"}
+          <span
+            class="rounded border border-violet-500/40 bg-violet-500/10 px-2 py-0.5 font-mono
+                   text-xs uppercase text-violet-300"
+          >
+            shadow
+          </span>
+        {/if}
       </h1>
       <p class="font-mono text-xs text-zinc-400">
         {data.project?.slug ?? `project ${run.projectId}`} ·
@@ -167,6 +175,15 @@
         )}
         {#if run.cancelReason}· cancel reason: {run.cancelReason}{/if}
       </p>
+      {#if data.project?.mode === "shadow"}
+        <p
+          class="inline-block rounded border border-violet-500/30 bg-violet-500/10 px-2.5 py-1
+                 text-xs text-violet-200"
+        >
+          Shadow mode: posts neutral GitHub checks immediately and yields worker priority to gating
+          projects.
+        </p>
+      {/if}
     </div>
 
     <div class="flex items-center gap-3">

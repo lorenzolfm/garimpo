@@ -462,6 +462,7 @@ fn proto_project(
         managed_in_git: project.managed_in_git,
         last_run_has_x86_64_linux_checks,
         mode: mode.into(),
+        default_branch: (*project.default_branch).to_owned(),
     }
 }
 
@@ -1569,13 +1570,31 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             .map_err(|error| {
                 tonic::Status::invalid_argument(format!("config_override_toml: {error}"))
             })?;
+        let mode = match request.mode {
+            Some(crate::proto::ProjectMode::Shadow) => database::types::ProjectMode::Shadow,
+            None
+            | Some(crate::proto::ProjectMode::Gate | crate::proto::ProjectMode::Unspecified) => {
+                database::types::ProjectMode::Gate
+            },
+        };
+        let default_branch = match request.default_branch {
+            Some(raw) => {
+                database::types::NonEmptyText::try_from(raw.trim().to_owned()).map_err(|error| {
+                    tonic::Status::invalid_argument(format!("default_branch: {error}"))
+                })?
+            },
+            None => database::types::NonEmptyText::try_from("main".to_owned())
+                .unwrap_or_else(|_| unreachable!()),
+        };
         let input = database::queries::ci_projects::UpsertProjectInput {
             slug,
             github_owner,
             github_repo,
             github_repo_id,
             installation_id,
+            default_branch,
             visibility,
+            mode,
             trust_policy,
             default_labels,
             config_override_toml,

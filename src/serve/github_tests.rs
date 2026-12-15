@@ -561,6 +561,8 @@ impl WalkingHarness {
                 default_labels: vec!["homelab-2".to_owned()],
                 config_override_toml: None,
                 enabled: true,
+                mode: None,
+                default_branch: None,
             })
             .await
             .unwrap()
@@ -2249,6 +2251,8 @@ async fn explicit_upsert_installation_id_is_not_overridden_by_stale_cache() {
             default_labels: vec!["homelab-2".to_owned()],
             config_override_toml: None,
             enabled: true,
+            mode: None,
+            default_branch: None,
         })
         .await
         .unwrap();

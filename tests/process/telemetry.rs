@@ -913,6 +913,8 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
             default_labels: vec!["nix".to_owned()],
             config_override_toml: None,
             enabled: true,
+            mode: None,
+            default_branch: None,
         })
         .await
         .unwrap()

@@ -18,6 +18,7 @@ import {
   JobKind,
   JobLogStream,
   JobState,
+  ProjectMode,
   RunCancelReason,
   RunState,
   RunTriggerEvent,
@@ -285,12 +286,38 @@ export function workerView(worker: Worker): WorkerView {
   };
 }
 
-export async function projectSlugs(): Promise<Record<string, string>> {
-  const slugs: Record<string, string> = {};
-  for (const project of await listProjects()) {
-    slugs[project.id.toString()] = project.slug;
+export type ProjectModeName = "gate" | "shadow";
+
+export type ProjectSummary = {
+  slug: string;
+  mode: ProjectModeName;
+};
+
+export function projectMode(mode: ProjectMode): ProjectModeName {
+  switch (mode) {
+    case ProjectMode.SHADOW:
+      return "shadow";
+    case ProjectMode.GATE:
+    case ProjectMode.UNSPECIFIED:
+      return "gate";
+    default:
+      throw new Error(`unexpected ProjectMode enum value: ${String(mode)}`);
   }
-  return slugs;
+}
+
+export function mapProjectSummaries(projects: readonly Project[]): Record<string, ProjectSummary> {
+  const summaries: Record<string, ProjectSummary> = {};
+  for (const project of projects) {
+    summaries[project.id.toString()] = {
+      slug: project.slug,
+      mode: projectMode(project.mode),
+    };
+  }
+  return summaries;
+}
+
+export async function projectSummaries(): Promise<Record<string, ProjectSummary>> {
+  return mapProjectSummaries(await listProjects());
 }
 
 function requireIso(timestamp: Timestamp | undefined, field: string): string {

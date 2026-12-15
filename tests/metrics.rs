@@ -207,7 +207,9 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
                 github_repo_id: database::types::PositiveBigint::try_from(REPO_ID).unwrap(),
                 installation_id: database::types::PositiveBigint::try_from(INSTALLATION_ID)
                     .unwrap(),
+                default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
                 visibility: database::types::ci::ProjectVisibility::Public,
+                mode: database::types::ProjectMode::Gate,
                 trust_policy: database::types::ci::TrustPolicy::TrustedAuthorsOnly {
                     authors: database::types::ci::TrustedAuthors::parse(vec![
                         "lorenzolfm".to_owned(),
@@ -715,7 +717,9 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
                 github_repo_id: database::types::PositiveBigint::try_from(REPO_ID + 1).unwrap(),
                 installation_id: database::types::PositiveBigint::try_from(INSTALLATION_ID)
                     .unwrap(),
+                default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
                 visibility: database::types::ci::ProjectVisibility::Public,
+                mode: database::types::ProjectMode::Gate,
                 trust_policy: database::types::ci::TrustPolicy::TrustedAuthorsOnly {
                     authors: database::types::ci::TrustedAuthors::parse(vec![
                         "lorenzolfm".to_owned(),
@@ -967,7 +971,9 @@ async fn dag_child_queue_wait_excludes_upstream_runtime() {
                 github_repo_id: database::types::PositiveBigint::try_from(REPO_ID + 2).unwrap(),
                 installation_id: database::types::PositiveBigint::try_from(INSTALLATION_ID)
                     .unwrap(),
+                default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
                 visibility: database::types::ci::ProjectVisibility::Public,
+                mode: database::types::ProjectMode::Gate,
                 trust_policy: database::types::ci::TrustPolicy::TrustedAuthorsOnly {
                     authors: database::types::ci::TrustedAuthors::parse(vec![
                         "lorenzolfm".to_owned(),

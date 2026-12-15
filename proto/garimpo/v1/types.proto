@@ -215,6 +215,7 @@ message Project {
   bool managed_in_git = 14;
   optional bool last_run_has_x86_64_linux_checks = 15;
   ProjectMode mode = 16;
+  string default_branch = 17;
 }
 
 message ProjectSecretMeta {

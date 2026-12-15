@@ -129,6 +129,8 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
             default_labels: vec!["nix".to_owned()],
             config_override_toml: None,
             enabled: true,
+            mode: None,
+            default_branch: None,
         })
         .await
         .unwrap()
@@ -404,6 +406,8 @@ async fn watch_run_releases_permits_on_client_drop_and_non_follow_logs_skip_watc
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            mode: None,
+            default_branch: None,
         })
         .await
         .unwrap()
@@ -544,6 +548,8 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            mode: None,
+            default_branch: None,
         })
         .await
         .unwrap()
@@ -699,6 +705,8 @@ default_labels = [\"nix\"]
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            mode: None,
+            default_branch: None,
         })
         .await
         .unwrap_err();
@@ -841,6 +849,8 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            mode: None,
+            default_branch: None,
         })
         .await
         .unwrap()
@@ -1038,6 +1048,8 @@ async fn control_grpc_returns_project_performance_and_insights() {
             default_labels: vec![],
             config_override_toml: None,
             enabled: true,
+            mode: None,
+            default_branch: None,
         })
         .await
         .unwrap()
@@ -1215,6 +1227,8 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            mode: None,
+            default_branch: None,
         })
         .await
         .unwrap()
@@ -1307,4 +1321,113 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
         .assignment
         .unwrap();
     assert_eq!(second.job.unwrap().attempt, 2);
+}
+
+#[tokio::test]
+async fn upsert_project_persists_mode_and_default_branch_and_defaults_when_omitted() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel);
+
+    let defaulted = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "legacy-client".to_owned(),
+            github_owner: "acme".to_owned(),
+            github_repo: "legacy-client".to_owned(),
+            github_repo_id: 50_001,
+            installation_id: 60_001,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+            mode: None,
+            default_branch: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+    assert_eq!(defaulted.mode, i32::from(crate::proto::ProjectMode::Gate));
+    assert_eq!(defaulted.default_branch, "main");
+
+    let shadow = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "docs-flake".to_owned(),
+            github_owner: "acme".to_owned(),
+            github_repo: "docs-flake".to_owned(),
+            github_repo_id: 50_002,
+            installation_id: 60_001,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+            mode: Some(i32::from(crate::proto::ProjectMode::Shadow)),
+            default_branch: Some("trunk".to_owned()),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+    assert_eq!(shadow.mode, i32::from(crate::proto::ProjectMode::Shadow));
+    assert_eq!(shadow.default_branch, "trunk");
+
+    let listed = control
+        .list_projects(crate::proto::ListProjectsRequest { limit: Some(10) })
+        .await
+        .unwrap()
+        .into_inner()
+        .projects;
+    let listed_shadow = listed.iter().find(|project| project.slug == "docs-flake").unwrap();
+    assert_eq!(listed_shadow.mode, i32::from(crate::proto::ProjectMode::Shadow));
+    assert_eq!(listed_shadow.default_branch, "trunk");
+
+    let promoted = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "docs-flake".to_owned(),
+            github_owner: "acme".to_owned(),
+            github_repo: "docs-flake".to_owned(),
+            github_repo_id: 50_002,
+            installation_id: 60_001,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+            mode: Some(i32::from(crate::proto::ProjectMode::Gate)),
+            default_branch: Some("master".to_owned()),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+    assert_eq!(promoted.mode, i32::from(crate::proto::ProjectMode::Gate));
+    assert_eq!(promoted.default_branch, "master");
+
+    let blank_branch = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "bad-branch".to_owned(),
+            github_owner: "acme".to_owned(),
+            github_repo: "bad-branch".to_owned(),
+            github_repo_id: 50_003,
+            installation_id: 60_001,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+            mode: Some(i32::from(crate::proto::ProjectMode::Shadow)),
+            default_branch: Some("   ".to_owned()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(blank_branch.code(), tonic::Code::InvalidArgument);
 }

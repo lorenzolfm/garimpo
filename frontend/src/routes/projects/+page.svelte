@@ -1,14 +1,69 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { untrack } from "svelte";
   import type { ActionData, PageData } from "./$types";
+
+  const SHADOW_MODE_HINT =
+    "Shadow mode: posts neutral GitHub checks immediately and yields worker priority to gating " +
+    "projects.";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
+  const initialUpsert = untrack(() => (form?.action === "upsert" ? form.values : null));
+
   let pending = $state<string | null>(null);
   let copiedRepo = $state<string | null>(null);
+  let localFormOpen = $state(initialUpsert !== null);
+  let localFormDetails = $state<HTMLDetailsElement | undefined>(undefined);
+  let slugInput = $state<HTMLInputElement | undefined>(undefined);
+  let slugValue = $state(initialUpsert?.slug ?? "");
+  let ownerValue = $state(initialUpsert?.owner ?? "");
+  let repoValue = $state(initialUpsert?.repo ?? "");
+  let repoIdValue = $state(initialUpsert?.repoId ?? "");
+  let installationIdValue = $state(initialUpsert?.installationId ?? "");
+  let defaultBranchValue = $state(initialUpsert?.defaultBranch ?? "main");
+  let isPrivateValue = $state(initialUpsert?.isPrivate ?? false);
+  let modeValue = $state<"gate" | "shadow">(initialUpsert?.mode ?? "gate");
   let invisibleDeclared = $derived(
     data.projects.filter((project) => project.enabled && !project.appVisible),
   );
+
+  $effect(() => {
+    if (form?.action === "upsert" && form.values) {
+      localFormOpen = true;
+      slugValue = form.values.slug;
+      ownerValue = form.values.owner;
+      repoValue = form.values.repo;
+      repoIdValue = form.values.repoId;
+      installationIdValue = form.values.installationId;
+      defaultBranchValue = form.values.defaultBranch;
+      isPrivateValue = form.values.isPrivate;
+      modeValue = form.values.mode;
+    }
+  });
+
+  function prefillLocalForm(repo: {
+    suggestedSlug: string;
+    githubOwner: string;
+    githubRepo: string;
+    githubRepoId: string;
+    installationId: string;
+    defaultBranch: string;
+    visibility: string;
+  }) {
+    slugValue = repo.suggestedSlug;
+    ownerValue = repo.githubOwner;
+    repoValue = repo.githubRepo;
+    repoIdValue = repo.githubRepoId;
+    installationIdValue = repo.installationId;
+    defaultBranchValue = repo.defaultBranch || "main";
+    isPrivateValue = repo.visibility === "private";
+    localFormOpen = true;
+    queueMicrotask(() => {
+      localFormDetails?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      slugInput?.focus();
+    });
+  }
 
   async function copySnippet(repository: string, snippet: string) {
     try {
@@ -100,6 +155,7 @@
               {/if}
               {#if project.mode === "shadow"}
                 <span
+                  title={SHADOW_MODE_HINT}
                   class="rounded border border-violet-500/40 bg-violet-500/10 px-1.5 py-0.5
                          font-mono text-[10px] uppercase text-violet-300"
                 >
@@ -171,6 +227,15 @@
                 </span>
               {/if}
             </div>
+            {#if project.mode === "shadow"}
+              <p
+                class="inline-block rounded border border-violet-500/30 bg-violet-500/10 px-2.5
+                       py-1 text-[11px] text-violet-200"
+              >
+                Shadow mode: posts neutral GitHub checks immediately and yields worker priority to
+                gating projects.
+              </p>
+            {/if}
             {#if !project.appVisible}
               <p class="text-xs text-rose-300" role="alert">
                 Install the GitHub App on
@@ -212,7 +277,12 @@
             <input type="hidden" name="projectId" value={project.id} />
             <label class="flex flex-col gap-1 text-[11px] text-zinc-500">
               branch
-              <input name="branch" value="main" required class={`${inputClass} w-32`} />
+              <input
+                name="branch"
+                value={project.defaultBranch || "main"}
+                required
+                class={`${inputClass} w-32`}
+              />
             </label>
             <label class="flex flex-col gap-1 text-[11px] text-zinc-500">
               commit (optional)
@@ -243,8 +313,8 @@
       <h2 class="text-lg font-semibold tracking-tight text-zinc-100">Undeclared repositories</h2>
       <p class="mt-1 text-xs text-zinc-400">
         Repositories the GitHub App can see that are not yet in
-        <code class="font-mono text-zinc-300">projects.toml</code>. Config stays in git — paste an
-        entry into <code class="font-mono text-zinc-300">lorenzolfm/homelab</code> to onboard it.
+        <code class="font-mono text-zinc-300">projects.toml</code>. Add an entry to your
+        <code class="font-mono text-zinc-300">projects.toml</code> repository or use the local form.
       </p>
     </div>
 
@@ -290,15 +360,26 @@
                   </span>
                 {/if}
               </div>
-              <button
-                type="button"
-                onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
-                class="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px]
-                       font-medium text-zinc-300 transition-colors hover:border-zinc-600
-                       hover:bg-zinc-800"
-              >
-                {copiedRepo === repo.repository ? "Copied" : "Copy TOML"}
-              </button>
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onclick={() => prefillLocalForm(repo)}
+                  class="rounded border border-amber-500/40 bg-amber-500/15 px-2.5 py-1
+                         text-[11px] font-medium text-amber-200 transition-colors
+                         hover:border-amber-400/60 hover:bg-amber-500/25"
+                >
+                  Use in local form
+                </button>
+                <button
+                  type="button"
+                  onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
+                  class="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px]
+                         font-medium text-zinc-300 transition-colors hover:border-zinc-600
+                         hover:bg-zinc-800"
+                >
+                  {copiedRepo === repo.repository ? "Copied" : "Copy TOML"}
+                </button>
+              </div>
             </div>
             <pre
               class="overflow-x-auto rounded border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono
@@ -309,7 +390,11 @@
     {/if}
   </div>
 
-  <details class="rounded-lg border border-zinc-800 bg-zinc-900/30 px-5 py-4">
+  <details
+    bind:this={localFormDetails}
+    bind:open={localFormOpen}
+    class="rounded-lg border border-zinc-800 bg-zinc-900/30 px-5 py-4"
+  >
     <summary class="cursor-pointer text-sm font-medium text-zinc-300"
       >Add or update a local project</summary
     >
@@ -320,10 +405,11 @@
       <label class="flex flex-col gap-1 text-xs text-zinc-400">
         slug
         <input
+          bind:this={slugInput}
           name="slug"
           required
           placeholder="garimpo"
-          value={form?.action === "upsert" ? form.values?.slug : ""}
+          bind:value={slugValue}
           class={inputClass}
         />
       </label>
@@ -333,27 +419,21 @@
           name="owner"
           required
           placeholder="lorenzolfm"
-          value={form?.action === "upsert" ? form.values?.owner : ""}
+          bind:value={ownerValue}
           class={inputClass}
         />
       </label>
       <label class="flex flex-col gap-1 text-xs text-zinc-400">
         GitHub repository
-        <input
-          name="repo"
-          required
-          placeholder="ci"
-          value={form?.action === "upsert" ? form.values?.repo : ""}
-          class={inputClass}
-        />
+        <input name="repo" required placeholder="ci" bind:value={repoValue} class={inputClass} />
       </label>
       <label class="flex flex-col gap-1 text-xs text-zinc-400">
-        repository id (<code>gh api repos/OWNER/REPO -q .id</code>)
+        <span>repository id (<code>gh api repos/OWNER/REPO -q .id</code>)</span>
         <input
           name="repoId"
           required
           inputmode="numeric"
-          value={form?.action === "upsert" ? form.values?.repoId : ""}
+          bind:value={repoIdValue}
           class={inputClass}
         />
       </label>
@@ -363,14 +443,72 @@
           name="installationId"
           required
           inputmode="numeric"
-          value={form?.action === "upsert" ? form.values?.installationId : ""}
+          bind:value={installationIdValue}
           class={inputClass}
         />
       </label>
-      <label class="flex items-center gap-2 self-end text-xs text-zinc-400">
-        <input type="checkbox" name="private" class="accent-amber-400" />
+      <label class="flex flex-col gap-1 text-xs text-zinc-400">
+        Default branch
+        <input
+          name="defaultBranch"
+          required
+          placeholder="main"
+          bind:value={defaultBranchValue}
+          class={inputClass}
+        />
+      </label>
+      <label class="flex items-center gap-2 text-xs text-zinc-400 sm:col-span-2">
+        <input
+          type="checkbox"
+          name="private"
+          bind:checked={isPrivateValue}
+          class="accent-amber-400"
+        />
         private repository
       </label>
+      <fieldset class="space-y-2 sm:col-span-2">
+        <legend class="text-xs text-zinc-400">Mode</legend>
+        <div class="grid gap-3 sm:grid-cols-2">
+          <label
+            class={`cursor-pointer rounded-lg border p-3 transition-colors ${
+              modeValue === "gate"
+                ? "border-amber-400/70 bg-amber-400/10"
+                : "border-zinc-800 bg-zinc-950 hover:border-zinc-700 hover:bg-zinc-900/60"
+            }`}
+          >
+            <input type="radio" name="mode" value="gate" bind:group={modeValue} class="sr-only" />
+            <span
+              class={`block font-mono text-xs font-semibold ${
+                modeValue === "gate" ? "text-amber-300" : "text-zinc-200"
+              }`}
+            >
+              Gate (default)
+            </span>
+            <span class="mt-1 block text-xs text-zinc-400">
+              Blocks PR checks and gets priority worker leases.
+            </span>
+          </label>
+          <label
+            class={`cursor-pointer rounded-lg border p-3 transition-colors ${
+              modeValue === "shadow"
+                ? "border-violet-500/60 bg-violet-500/10"
+                : "border-zinc-800 bg-zinc-950 hover:border-zinc-700 hover:bg-zinc-900/60"
+            }`}
+          >
+            <input type="radio" name="mode" value="shadow" bind:group={modeValue} class="sr-only" />
+            <span
+              class={`block font-mono text-xs font-semibold ${
+                modeValue === "shadow" ? "text-violet-300" : "text-zinc-200"
+              }`}
+            >
+              Shadow
+            </span>
+            <span class="mt-1 block text-xs text-zinc-400">
+              Posts neutral checks immediately and yields worker priority.
+            </span>
+          </label>
+        </div>
+      </fieldset>
       <p class="text-xs text-zinc-500 sm:col-span-2">
         Saved with the trust policy "trusted authors only: the owner, no forks".
       </p>

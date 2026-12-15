@@ -1,4 +1,12 @@
-import { grpcCode, grpcProblem, jobView, listProjects, parseId, runView } from "$lib/server/ci";
+import {
+  grpcCode,
+  grpcProblem,
+  jobView,
+  listProjects,
+  parseId,
+  projectMode,
+  runView,
+} from "$lib/server/ci";
 import { control, unary } from "$lib/server/grpc";
 import { status as GrpcStatus } from "@grpc/grpc-js";
 import { error, fail } from "@sveltejs/kit";
@@ -26,7 +34,11 @@ export const load: PageServerLoad = async ({ params }) => {
       project:
         project === undefined
           ? null
-          : { slug: project.slug, repository: `${project.githubOwner}/${project.githubRepo}` },
+          : {
+              slug: project.slug,
+              repository: `${project.githubOwner}/${project.githubRepo}`,
+              mode: projectMode(project.mode),
+            },
     };
   } catch (caught) {
     if (grpcCode(caught) === GrpcStatus.NOT_FOUND) {

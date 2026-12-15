@@ -23,6 +23,7 @@ pub struct Project {
     pub github_repo: crate::types::ci::GithubRepoName,
     pub github_repo_id: Option<crate::types::PositiveBigint>,
     pub installation_id: Option<crate::types::PositiveBigint>,
+    pub default_branch: crate::types::NonEmptyText,
     pub visibility: crate::types::ci::ProjectVisibility,
     pub mode: crate::types::ProjectMode,
     pub trust_policy: crate::types::ci::TrustPolicy,
@@ -59,6 +60,7 @@ struct ProjectRow {
     github_repo: crate::types::ci::GithubRepoName,
     github_repo_id: Option<crate::types::PositiveBigint>,
     installation_id: Option<crate::types::PositiveBigint>,
+    default_branch: crate::types::NonEmptyText,
     visibility: crate::types::ci::ProjectVisibility,
     mode: Option<crate::types::ProjectMode>,
     trusted_authors_only: bool,
@@ -81,6 +83,7 @@ impl Project {
             github_repo,
             github_repo_id,
             installation_id,
+            default_branch,
             visibility,
             mode,
             trusted_authors_only,
@@ -110,6 +113,7 @@ impl Project {
             github_repo,
             github_repo_id,
             installation_id,
+            default_branch,
             visibility,
             mode: crate::types::ProjectMode::from_stored(mode),
             trust_policy,
@@ -130,7 +134,9 @@ pub struct UpsertProjectInput {
     pub github_repo: crate::types::ci::GithubRepoName,
     pub github_repo_id: crate::types::PositiveBigint,
     pub installation_id: crate::types::PositiveBigint,
+    pub default_branch: crate::types::NonEmptyText,
     pub visibility: crate::types::ci::ProjectVisibility,
+    pub mode: crate::types::ProjectMode,
     pub trust_policy: crate::types::ci::TrustPolicy,
     pub default_labels: crate::types::ci::Labels,
     pub config_override_toml: Option<crate::types::ci::ConfigToml>,
@@ -216,8 +222,6 @@ pub async fn upsert_project(
     }
     let now = connection.now();
     let public_id = crate::types::Uuidv7::new(now);
-    let default_branch =
-        crate::types::NonEmptyText::try_from("main".to_owned()).unwrap_or_else(|_| unreachable!());
     let trusted_authors_only = input.trust_policy.trusted_authors_only();
     let trusted_authors = input.trust_policy.stored_authors();
     let allow_forks = input.trust_policy.allow_forks();
@@ -229,7 +233,7 @@ pub async fn upsert_project(
             crate::schema::projects::github_repo.eq(&input.github_repo),
             crate::schema::projects::github_repo_id.eq(Some(input.github_repo_id)),
             crate::schema::projects::installation_id.eq(Some(input.installation_id)),
-            crate::schema::projects::default_branch.eq(&default_branch),
+            crate::schema::projects::default_branch.eq(&input.default_branch),
             crate::schema::projects::visibility.eq(input.visibility),
             crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
             crate::schema::projects::trusted_authors.eq(&trusted_authors),
@@ -239,7 +243,7 @@ pub async fn upsert_project(
             crate::schema::projects::config_override_toml.eq(input.config_override_toml.as_ref()),
             crate::schema::projects::enabled.eq(input.enabled),
             crate::schema::projects::managed_in_git.eq(None::<crate::types::Tautology>),
-            crate::schema::projects::mode.eq(Some(crate::types::ProjectMode::Gate)),
+            crate::schema::projects::mode.eq(Some(input.mode)),
             crate::schema::projects::created_at.eq(now),
             crate::schema::projects::updated_at.eq(now),
         ))
@@ -250,7 +254,9 @@ pub async fn upsert_project(
             crate::schema::projects::github_repo.eq(&input.github_repo),
             crate::schema::projects::github_repo_id.eq(Some(input.github_repo_id)),
             crate::schema::projects::installation_id.eq(Some(input.installation_id)),
+            crate::schema::projects::default_branch.eq(&input.default_branch),
             crate::schema::projects::visibility.eq(input.visibility),
+            crate::schema::projects::mode.eq(Some(input.mode)),
             crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
             crate::schema::projects::trusted_authors.eq(&trusted_authors),
             crate::schema::projects::allow_forks.eq(allow_forks),

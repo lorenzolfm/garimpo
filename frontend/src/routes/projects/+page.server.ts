@@ -6,8 +6,10 @@ import {
   parseBranch,
   parseCommit,
   parseId,
+  projectMode,
   resolveCommit,
   runActor,
+  type ProjectModeName,
 } from "$lib/server/ci";
 import { ProjectMode, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
 import { control, unary } from "$lib/server/grpc";
@@ -17,18 +19,6 @@ import type { Actions, PageServerLoad } from "./$types";
 const SLUG_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const LOGIN_PATTERN = /^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const REPO_PATTERN = /^[A-Za-z0-9._-]{1,100}$/;
-
-function projectMode(mode: ProjectMode): "gate" | "shadow" {
-  switch (mode) {
-    case ProjectMode.SHADOW:
-      return "shadow";
-    case ProjectMode.GATE:
-    case ProjectMode.UNSPECIFIED:
-      return "gate";
-    default:
-      throw new Error(`unexpected ProjectMode enum value: ${String(mode)}`);
-  }
-}
 
 export const load: PageServerLoad = async () => {
   const [projectsResult, undeclaredResult] = await Promise.allSettled([
@@ -41,8 +31,9 @@ export const load: PageServerLoad = async () => {
     slug: string;
     repository: string;
     githubRepoId: string | null;
+    defaultBranch: string;
     visibility: string;
-    mode: "gate" | "shadow";
+    mode: ProjectModeName;
     labels: string[];
     trustedAuthors: string[];
     allowForks: boolean;
@@ -63,6 +54,7 @@ export const load: PageServerLoad = async () => {
         slug: project.slug,
         repository: `${project.githubOwner}/${project.githubRepo}`,
         githubRepoId,
+        defaultBranch: project.defaultBranch || "main",
         visibility: project.visibility === ProjectVisibility.PRIVATE ? "private" : "public",
         mode: projectMode(project.mode),
         labels: project.defaultLabels,
@@ -82,7 +74,10 @@ export const load: PageServerLoad = async () => {
 
   type UndeclaredRepoView = {
     repository: string;
+    githubOwner: string;
+    githubRepo: string;
     githubRepoId: string;
+    installationId: string;
     visibility: string;
     defaultBranch: string;
     archived: boolean;
@@ -106,7 +101,10 @@ export const load: PageServerLoad = async () => {
           kind: "listed",
           repos: outcome.listed.repos.map((repo) => ({
             repository: `${repo.githubOwner}/${repo.githubRepo}`,
+            githubOwner: repo.githubOwner,
+            githubRepo: repo.githubRepo,
             githubRepoId: repo.githubRepoId.toString(),
+            installationId: repo.installationId.toString(),
             visibility: repo.visibility === ProjectVisibility.PRIVATE ? "private" : "public",
             defaultBranch: repo.defaultBranch,
             archived: repo.archived,
@@ -144,6 +142,9 @@ type UpsertValues = {
   repo: string;
   repoId: string;
   installationId: string;
+  defaultBranch: string;
+  isPrivate: boolean;
+  mode: ProjectModeName;
 };
 
 function runFail(status: number, projectId: bigint | null, problem: string) {
@@ -247,13 +248,21 @@ export const actions: Actions = {
     const repo = text(form, "repo").trim();
     const repoId = parseId(text(form, "repoId").trim());
     const installationId = parseId(text(form, "installationId").trim());
+    const rawDefaultBranch = text(form, "defaultBranch").trim();
+    const defaultBranch = rawDefaultBranch.length === 0 ? "main" : parseBranch(rawDefaultBranch);
     const isPrivate = form.get("private") === "on";
+    const rawMode = text(form, "mode").trim();
+    const mode: ProjectModeName | null =
+      rawMode === "" || rawMode === "gate" ? "gate" : rawMode === "shadow" ? "shadow" : null;
     const values: UpsertValues = {
       slug,
       owner,
       repo,
       repoId: text(form, "repoId"),
       installationId: text(form, "installationId"),
+      defaultBranch: rawDefaultBranch || "main",
+      isPrivate,
+      mode: mode ?? "gate",
     };
     if (!SLUG_PATTERN.test(slug) || slug.length > 64) {
       return upsertFail(400, values, "A slug is lowercase words joined by '-'.");
@@ -270,6 +279,12 @@ export const actions: Actions = {
         values,
         "The repository id and the GitHub App installation id are positive integers.",
       );
+    }
+    if (defaultBranch === null) {
+      return upsertFail(400, values, "Not a branch name.");
+    }
+    if (mode === null) {
+      return upsertFail(400, values, "Pick gate or shadow mode.");
     }
     try {
       const client = control();
@@ -288,6 +303,8 @@ export const actions: Actions = {
         },
         defaultLabels: [],
         enabled: true,
+        mode: mode === "shadow" ? ProjectMode.SHADOW : ProjectMode.GATE,
+        defaultBranch,
       });
     } catch (caught) {
       console.error("UpsertProject failed:", caught);

@@ -4,6 +4,9 @@
   import type { PageData } from "./$types";
 
   const REFRESH_MS = 5_000;
+  const SHADOW_MODE_HINT =
+    "Shadow mode: posts neutral GitHub checks immediately and yields worker priority to gating " +
+    "projects.";
 
   let { data }: { data: PageData } = $props();
 
@@ -58,6 +61,7 @@
         </thead>
         <tbody class="divide-y divide-zinc-800 bg-zinc-900/40">
           {#each data.runs as run (run.id)}
+            {@const project = data.projects[run.projectId]}
             <tr class="hover:bg-zinc-900">
               <td class="px-4 py-2.5 font-mono">
                 <a href={`/runs/${run.id}`} class="text-amber-300 hover:text-amber-200">#{run.id}</a
@@ -70,9 +74,20 @@
                   {run.state}
                 </span>
               </td>
-              <td class="px-4 py-2.5 font-mono text-xs"
-                >{data.slugs[run.projectId] ?? run.projectId}</td
-              >
+              <td class="px-4 py-2.5 font-mono text-xs">
+                <span class="inline-flex items-center gap-1.5">
+                  <span>{project?.slug ?? run.projectId}</span>
+                  {#if project?.mode === "shadow"}
+                    <span
+                      title={SHADOW_MODE_HINT}
+                      class="rounded border border-violet-500/40 bg-violet-500/10 px-1.5 py-0.5
+                             font-mono text-[10px] uppercase text-violet-300"
+                    >
+                      shadow
+                    </span>
+                  {/if}
+                </span>
+              </td>
               <td class="px-4 py-2.5 font-mono text-xs text-zinc-300">
                 {run.refName.replace(/^refs\/heads\//, "")}
               </td>
