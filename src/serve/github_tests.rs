@@ -3822,7 +3822,7 @@ async fn push_commit(harness: &WalkingHarness, branch: &str, head_sha: &str) -> 
 async fn synchronize_pull_request(
     harness: &WalkingHarness,
     number: u64,
-    head_branch: &str,
+    head_branch: Option<&str>,
     head_sha: &str,
 ) -> serde_json::Value {
     let head_repo = serde_json::json!({ "id": REPO_ID, "owner": { "login": "lorenzolfm" } });
@@ -3837,7 +3837,9 @@ async fn synchronize_pull_request(
     );
     let mut payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
     payload["action"] = serde_json::json!("synchronize");
-    payload["pull_request"]["head"]["ref"] = serde_json::json!(head_branch);
+    if let Some(branch) = head_branch {
+        payload["pull_request"]["head"]["ref"] = serde_json::json!(branch);
+    }
     let body = serde_json::to_vec(&payload).unwrap();
     deliver_webhook(harness, "pull_request", body).await
 }
@@ -3905,16 +3907,17 @@ async fn newer_commit_supersedes_queued_run_recorded_as_push_or_pull_request() {
 
     let other_branch = accepted_run_id(&push_commit(&harness, "feat/other", &"a".repeat(40)).await);
     let other_pull_request = accepted_run_id(
-        &synchronize_pull_request(&harness, 6, "feat/other-pr", &"b".repeat(40)).await,
+        &synchronize_pull_request(&harness, 6, Some("feat/other-pr"), &"b".repeat(40)).await,
     );
 
     let push_run = accepted_run_id(&push_commit(&harness, "feat/pr-5", &commits[0]).await);
-    let same_commit = synchronize_pull_request(&harness, 5, "feat/pr-5", &commits[0]).await;
+    let same_commit = synchronize_pull_request(&harness, 5, Some("feat/pr-5"), &commits[0]).await;
     assert_deduplicated(&same_commit, push_run);
     assert_run_queued(&mut control, push_run).await;
 
-    let pull_request_run =
-        accepted_run_id(&synchronize_pull_request(&harness, 5, "feat/pr-5", &commits[1]).await);
+    let pull_request_run = accepted_run_id(
+        &synchronize_pull_request(&harness, 5, Some("feat/pr-5"), &commits[1]).await,
+    );
     assert_run_superseded(&mut control, push_run).await;
     wait_for_superseded_check(&harness, push_run, pull_request_run).await;
     let same_commit = push_commit(&harness, "feat/pr-5", &commits[1]).await;
@@ -3922,7 +3925,7 @@ async fn newer_commit_supersedes_queued_run_recorded_as_push_or_pull_request() {
     assert_run_queued(&mut control, pull_request_run).await;
 
     let second_push_run = accepted_run_id(&push_commit(&harness, "feat/pr-5", &commits[2]).await);
-    let same_commit = synchronize_pull_request(&harness, 5, "feat/pr-5", &commits[2]).await;
+    let same_commit = synchronize_pull_request(&harness, 5, Some("feat/pr-5"), &commits[2]).await;
     assert_deduplicated(&same_commit, second_push_run);
     assert_run_superseded(&mut control, pull_request_run).await;
     wait_for_superseded_check(&harness, pull_request_run, second_push_run).await;
@@ -3936,21 +3939,111 @@ async fn newer_commit_supersedes_queued_run_recorded_as_push_or_pull_request() {
 }
 
 #[tokio::test]
+async fn shared_run_is_superseded_only_after_the_last_branch_moves() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let project_id = harness.register_garimpo_project(&mut control).await;
+    let first = "1".repeat(40);
+    let second = "2".repeat(40);
+
+    let shared = accepted_run_id(&push_commit(&harness, "feat/one", &first).await);
+    assert_deduplicated(&push_commit(&harness, "feat/two", &first).await, shared);
+
+    let replacement = accepted_run_id(&push_commit(&harness, "feat/one", &second).await);
+    assert_run_queued(&mut control, shared).await;
+    assert_run_queued(&mut control, replacement).await;
+
+    assert_deduplicated(&push_commit(&harness, "feat/two", &second).await, replacement);
+    assert_run_superseded(&mut control, shared).await;
+    wait_for_superseded_check(&harness, shared, replacement).await;
+    assert_run_queued(&mut control, replacement).await;
+    assert_eq!(harness.count_runs(&mut control, project_id).await, 2);
+}
+
+#[tokio::test]
+async fn a_deduplicated_pull_request_protects_its_run_until_its_head_changes() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    harness.register_garimpo_project(&mut control).await;
+    let first = "1".repeat(40);
+    let second = "2".repeat(40);
+
+    let shared = accepted_run_id(&push_commit(&harness, "feat/one", &first).await);
+    let pr = synchronize_pull_request(&harness, 5, Some("feat/pr-5"), &first).await;
+    assert_deduplicated(&pr, shared);
+    let branch = push_commit(&harness, "feat/pr-5", &first).await;
+    assert_deduplicated(&branch, shared);
+    let replacement = accepted_run_id(&push_commit(&harness, "feat/one", &second).await);
+    assert_run_queued(&mut control, shared).await;
+
+    let moved_pr = synchronize_pull_request(&harness, 5, None, &second).await;
+    assert_deduplicated(&moved_pr, replacement);
+    assert_run_superseded(&mut control, shared).await;
+
+    let advanced = push_commit(&harness, "feat/pr-5", &"3".repeat(40)).await;
+    assert_run_queued(&mut control, accepted_run_id(&advanced)).await;
+    let moved_feature = push_commit(&harness, "feat/one", &"5".repeat(40)).await;
+    assert_run_queued(&mut control, accepted_run_id(&moved_feature)).await;
+    assert_run_superseded(&mut control, replacement).await;
+    let restored = synchronize_pull_request(&harness, 5, None, &first).await;
+    assert_deduplicated(&restored, shared);
+    let newest = push_commit(&harness, "feat/one", &"4".repeat(40)).await;
+    assert_run_queued(&mut control, accepted_run_id(&newest)).await;
+    assert_run_queued(&mut control, shared).await;
+}
+
+#[tokio::test]
+async fn default_branch_fast_forward_keeps_the_shared_feature_run_queued() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    harness.register_garimpo_project(&mut control).await;
+    let first = "1".repeat(40);
+
+    let shared = accepted_run_id(&push_commit(&harness, "feat/topic", &first).await);
+    assert_deduplicated(&push_commit(&harness, "main", &first).await, shared);
+
+    let replacement = accepted_run_id(&push_commit(&harness, "feat/topic", &"2".repeat(40)).await);
+    assert_run_queued(&mut control, shared).await;
+    assert_run_queued(&mut control, replacement).await;
+}
+
+#[tokio::test]
 async fn default_branch_runs_are_never_superseded() {
     let harness = WalkingHarness::start(false).await;
     let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
     harness.register_garimpo_project(&mut control).await;
 
     let first = accepted_run_id(&push_commit(&harness, "main", &"1".repeat(40)).await);
-    let second =
-        accepted_run_id(&synchronize_pull_request(&harness, 9, "main", &"2".repeat(40)).await);
+    let second = accepted_run_id(
+        &synchronize_pull_request(&harness, 9, Some("main"), &"2".repeat(40)).await,
+    );
     let covered_main_push = push_commit(&harness, "main", &"2".repeat(40)).await;
     assert_deduplicated(&covered_main_push, second);
-    let third =
-        accepted_run_id(&synchronize_pull_request(&harness, 9, "main", &"3".repeat(40)).await);
+    let third = accepted_run_id(
+        &synchronize_pull_request(&harness, 9, Some("main"), &"3".repeat(40)).await,
+    );
     let fourth = accepted_run_id(&push_commit(&harness, "main", &"4".repeat(40)).await);
 
     for run_id in [first, second, third, fourth] {
+        assert_run_queued(&mut control, run_id).await;
+    }
+}
+
+#[tokio::test]
+async fn a_pull_request_remembers_its_default_branch_across_commits() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    harness.register_garimpo_project(&mut control).await;
+
+    let pr = synchronize_pull_request(&harness, 9, Some("main"), &"1".repeat(40)).await;
+    let first = accepted_run_id(&pr);
+    let shared = accepted_run_id(&push_commit(&harness, "feat/topic", &"2".repeat(40)).await);
+    let pr = synchronize_pull_request(&harness, 9, None, &"2".repeat(40)).await;
+    assert_deduplicated(&pr, shared);
+    let next = synchronize_pull_request(&harness, 9, None, &"3".repeat(40)).await;
+    let third = accepted_run_id(&next);
+    let moved = push_commit(&harness, "feat/topic", &"4".repeat(40)).await;
+    for run_id in [first, shared, third, accepted_run_id(&moved)] {
         assert_run_queued(&mut control, run_id).await;
     }
 }
