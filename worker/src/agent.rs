@@ -581,7 +581,7 @@ fn signals(shutdown: tokio_util::sync::CancellationToken) -> Result<(), Error> {
         };
         tracing::info!(
             signal = name,
-            "stopping: running jobs are killed and left to expire into worker_lost"
+            "stopping: taking no new jobs and releasing interrupted jobs back to the queue"
         );
         shutdown.cancel();
     });
@@ -676,12 +676,15 @@ pub async fn serve_with_runtime(
     for index in 0..context.options.max_concurrency.get() {
         slots.spawn(slot(std::sync::Arc::clone(&context), index));
     }
-    let beating = tokio::spawn(heartbeats(std::sync::Arc::clone(&context), probe));
+    let mut beating = tokio::task::JoinSet::new();
+    beating.spawn(heartbeats(std::sync::Arc::clone(&context), probe));
     while let Some(joined) = slots.join_next().await {
         joined.map_err(Error::Task)?;
     }
     context.shutdown.cancel();
-    beating.await.map_err(Error::Task)??;
+    if let Some(joined) = beating.join_next().await {
+        joined.map_err(Error::Task)??;
+    }
     tracing::info!("garimpo-worker stopped");
     Ok(())
 }

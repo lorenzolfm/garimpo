@@ -2147,6 +2147,9 @@ fn ending_line(ending: &Ending) -> String {
                 input.summary_markdown.as_deref().unwrap_or_default()
             )
         },
+        Ending::Abandon(crate::process::StopCause::Shutdown) => {
+            "stopped (Shutdown); releasing lease back to queue".to_owned()
+        },
         Ending::Abandon(cause) => format!("stopped ({cause:?}); not reporting an outcome"),
     }
 }
@@ -2167,7 +2170,11 @@ fn complete_retry_action(
     assert!(attempt <= COMPLETE_ATTEMPTS, "attempt counter must stay within COMPLETE_ATTEMPTS");
     match status.code() {
         tonic::Code::InvalidArgument if has_stats => CompleteRetryAction::RetryWithoutStats,
-        tonic::Code::FailedPrecondition | tonic::Code::InvalidArgument => CompleteRetryAction::Stop,
+        tonic::Code::FailedPrecondition
+        | tonic::Code::InvalidArgument
+        | tonic::Code::Unauthenticated
+        | tonic::Code::PermissionDenied
+        | tonic::Code::Unimplemented => CompleteRetryAction::Stop,
         _ if attempt < COMPLETE_ATTEMPTS => {
             CompleteRetryAction::RetryAfterBackoff(COMPLETE_BACKOFF * attempt)
         },
@@ -2239,6 +2246,70 @@ async fn complete(
     unreachable!("complete loop terminates within COMPLETE_RPC_STEPS_MAX iterations");
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseRetryAction {
+    RetryAfterBackoff(std::time::Duration),
+    Stop,
+}
+
+fn release_retry_action(status: &tonic::Status, attempt: u32) -> ReleaseRetryAction {
+    assert!(attempt >= 1, "attempt counter must be 1-based");
+    assert!(attempt <= COMPLETE_ATTEMPTS, "attempt counter must stay within COMPLETE_ATTEMPTS");
+    match status.code() {
+        tonic::Code::FailedPrecondition
+        | tonic::Code::InvalidArgument
+        | tonic::Code::Unauthenticated
+        | tonic::Code::PermissionDenied
+        | tonic::Code::Unimplemented => ReleaseRetryAction::Stop,
+        _ if attempt < COMPLETE_ATTEMPTS => {
+            ReleaseRetryAction::RetryAfterBackoff(COMPLETE_BACKOFF * attempt)
+        },
+        _ => ReleaseRetryAction::Stop,
+    }
+}
+
+async fn release_lease(context: &crate::agent::Context, job_id: i64, lease_id: i64) -> bool {
+    assert!(job_id > 0);
+    assert!(lease_id > 0);
+    let message = crate::proto::ReleaseLeaseRequest { job_id, lease_id };
+    for attempt in 1..=COMPLETE_ATTEMPTS {
+        let mut request = tonic::Request::new(message);
+        request.set_timeout(crate::agent::RPC_TIMEOUT);
+        match context.client.clone().release_lease(request).await {
+            Ok(response) => {
+                let response = response.into_inner();
+                tracing::info!(
+                    job_state = response.job.map(|job| job.state),
+                    run_state = response.run.map(|run| run.state),
+                    "released the job's lease back to the queue"
+                );
+                return true;
+            },
+            Err(status) => match release_retry_action(&status, attempt) {
+                ReleaseRetryAction::RetryAfterBackoff(delay) => {
+                    tracing::warn!(attempt, %status, "releasing the job's lease failed");
+                    tokio::time::sleep(delay).await;
+                },
+                ReleaseRetryAction::Stop => {
+                    if status.code() == tonic::Code::FailedPrecondition {
+                        tracing::warn!(%status, "garimpo refused the release: the lease is gone");
+                    } else if status.code() == tonic::Code::Unimplemented {
+                        tracing::warn!(
+                            %status,
+                            "garimpo does not support ReleaseLease; its lease will expire"
+                        );
+                    } else {
+                        tracing::warn!(attempt, %status, "releasing the job's lease failed");
+                        tracing::error!("gave up releasing the job's lease; its lease will expire");
+                    }
+                    return false;
+                },
+            },
+        }
+    }
+    unreachable!("release loop terminates within COMPLETE_ATTEMPTS iterations");
+}
+
 pub async fn run(
     context: &crate::agent::Context,
     mut assignment: crate::proto::LeasedJobAssignment,
@@ -2264,7 +2335,12 @@ pub async fn run(
         )
         .await
         {
-            tracing::info!(?cause, "job stopped before starting");
+            if cause == crate::process::StopCause::Shutdown {
+                tracing::info!("job stopped before starting; releasing lease back to queue");
+                release_lease(context, job.id, lease_id).await;
+            } else {
+                tracing::info!(?cause, "job stopped before starting");
+            }
             return;
         }
         let scratch = context.jobs_dir.join(format!("job-{}-lease-{lease_id}", job.id));
@@ -2306,28 +2382,34 @@ pub async fn run(
             ending,
             Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(_))
         );
-        let reported = if let Ending::Complete(outcome) = ending {
-            let stats = crate::proto::JobExecutionStats {
-                nix_builds: exec_stats.nix_builds,
-                eval_cache_status: exec_stats.eval_cache_status,
-                checkout_duration: exec_stats.checkout_duration.map(crate::proto_duration),
-                eval_duration: exec_stats.eval_duration.map(crate::proto_duration),
-                build_duration: exec_stats.build_duration.map(crate::proto_duration),
-                upload_duration: upload_duration.map(crate::proto_duration),
-                log_bytes_lost,
-                root_flake_has_x86_64_linux_checks: exec_stats.root_flake_has_x86_64_linux_checks,
-            };
-            let has_any_stat = stats.nix_builds.is_some()
-                || stats.eval_cache_status.is_some()
-                || stats.checkout_duration.is_some()
-                || stats.eval_duration.is_some()
-                || stats.build_duration.is_some()
-                || stats.upload_duration.is_some()
-                || stats.log_bytes_lost.is_some()
-                || stats.root_flake_has_x86_64_linux_checks.is_some();
-            complete(context, job.id, lease_id, outcome, has_any_stat.then_some(stats)).await
-        } else {
-            false
+        let reported = match ending {
+            Ending::Complete(outcome) => {
+                let stats = crate::proto::JobExecutionStats {
+                    nix_builds: exec_stats.nix_builds,
+                    eval_cache_status: exec_stats.eval_cache_status,
+                    checkout_duration: exec_stats.checkout_duration.map(crate::proto_duration),
+                    eval_duration: exec_stats.eval_duration.map(crate::proto_duration),
+                    build_duration: exec_stats.build_duration.map(crate::proto_duration),
+                    upload_duration: upload_duration.map(crate::proto_duration),
+                    log_bytes_lost,
+                    root_flake_has_x86_64_linux_checks: exec_stats
+                        .root_flake_has_x86_64_linux_checks,
+                };
+                let has_any_stat = stats.nix_builds.is_some()
+                    || stats.eval_cache_status.is_some()
+                    || stats.checkout_duration.is_some()
+                    || stats.eval_duration.is_some()
+                    || stats.build_duration.is_some()
+                    || stats.upload_duration.is_some()
+                    || stats.log_bytes_lost.is_some()
+                    || stats.root_flake_has_x86_64_linux_checks.is_some();
+                complete(context, job.id, lease_id, outcome, has_any_stat.then_some(stats)).await
+            },
+            Ending::Abandon(crate::process::StopCause::Shutdown) => {
+                release_lease(context, job.id, lease_id).await;
+                false
+            },
+            Ending::Abandon(_) => false,
         };
         drop(stopper);
         if succeeded
@@ -3794,5 +3876,39 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn release_retry_action_stops_on_permanent_errors_and_retries_transient_ones() {
+        for code in [
+            tonic::Code::FailedPrecondition,
+            tonic::Code::InvalidArgument,
+            tonic::Code::Unauthenticated,
+            tonic::Code::PermissionDenied,
+            tonic::Code::Unimplemented,
+        ] {
+            assert_eq!(
+                crate::job::release_retry_action(&tonic::Status::new(code, "permanent"), 1),
+                crate::job::ReleaseRetryAction::Stop,
+                "{code:?}"
+            );
+        }
+        assert_eq!(
+            crate::job::release_retry_action(&tonic::Status::unavailable("restarting"), 1),
+            crate::job::ReleaseRetryAction::RetryAfterBackoff(crate::job::COMPLETE_BACKOFF)
+        );
+        assert_eq!(
+            crate::job::release_retry_action(
+                &tonic::Status::unavailable("restarting"),
+                crate::job::COMPLETE_ATTEMPTS,
+            ),
+            crate::job::ReleaseRetryAction::Stop
+        );
+        assert_eq!(
+            crate::job::ending_line(&crate::job::Ending::Abandon(
+                crate::process::StopCause::Shutdown
+            )),
+            "stopped (Shutdown); releasing lease back to queue"
+        );
     }
 }

@@ -4385,3 +4385,316 @@ async fn count_overdue_job_leases_handles_empty_boundary_and_stopping_states() {
         }
     );
 }
+
+#[tokio::test]
+async fn release_lease_requeues_final_attempt_leased_and_running_jobs_and_bounds_at_cap() {
+    let setup = Setup::new().await;
+    let project = create_sample_project(&setup.database).await.unwrap();
+    let (worker, _) =
+        pair_named_worker(&setup.database, "shutdown-worker", vec!["nix".to_owned()], 2)
+            .await
+            .unwrap();
+    let ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60)).unwrap();
+
+    let created = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(
+                connection,
+                &database::queries::ci_runs::CreateRunInput {
+                    project_id: project.id,
+                    trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+                    ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+                    head_sha: database::types::ci::GitCommit::parse(
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    )
+                    .unwrap(),
+                    actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+                    jobs: vec![
+                        job_spec("final-attempt", database::types::ci::JobKind::Step, vec![], 1)
+                            .unwrap(),
+                        job_spec("multi-attempt", database::types::ci::JobKind::Step, vec![], 3)
+                            .unwrap(),
+                    ],
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::CreateRunOutcome::Created(created) = created else {
+        panic!("expected Created run");
+    };
+    let final_job_id =
+        created.jobs.iter().find(|job| job.name.as_str() == "final-attempt").unwrap().id;
+
+    let lease1 = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, ttl).await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(lease1) = lease1 else {
+        panic!("expected first lease");
+    };
+    assert_eq!(lease1.job.id, final_job_id);
+    assert_eq!(*lease1.job.attempt, 1);
+    assert_eq!(lease1.job.max_attempts.get(), 1);
+
+    let released_leased = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::release_lease(
+                connection,
+                worker.id,
+                lease1.job.id,
+                lease1.lease_id,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, run } = released_leased
+    else {
+        panic!("expected Requeued for Leased job, got {released_leased:?}");
+    };
+    assert_eq!(job.lifecycle.state(), database::types::ci::JobState::Queued);
+    assert_eq!(*job.attempt, 1);
+    assert_eq!(job.max_attempts.get(), 2);
+    assert_eq!(run.lifecycle.state(), database::types::ci::RunState::Running);
+
+    let stale = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::release_lease(
+                connection,
+                worker.id,
+                lease1.job.id,
+                lease1.lease_id,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(stale, database::queries::ci_runs::ReleaseLeaseOutcome::StaleLease);
+
+    let lease2 = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, ttl).await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(lease2) = lease2 else {
+        panic!("expected second lease");
+    };
+    assert_eq!(lease2.job.id, final_job_id);
+    assert_eq!(*lease2.job.attempt, 2);
+    assert_eq!(lease2.job.max_attempts.get(), 2);
+
+    let renewed = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                worker.id,
+                lease2.job.id,
+                lease2.lease_id,
+                ttl,
+                true,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(renewed, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+
+    let released_running = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::release_lease(
+                connection,
+                worker.id,
+                lease2.job.id,
+                lease2.lease_id,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, .. } = released_running
+    else {
+        panic!("expected Requeued for Running job, got {released_running:?}");
+    };
+    assert_eq!(job.lifecycle.state(), database::types::ci::JobState::Queued);
+    assert_eq!(*job.attempt, 2);
+    assert_eq!(job.max_attempts.get(), 3);
+
+    let lease3 = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, ttl).await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(lease3) = lease3 else {
+        panic!("expected third lease");
+    };
+    assert_eq!(lease3.job.id, final_job_id);
+    assert_eq!(*lease3.job.attempt, 3);
+    assert_eq!(lease3.job.max_attempts.get(), 3);
+
+    let renewed3 = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                worker.id,
+                lease3.job.id,
+                lease3.lease_id,
+                ttl,
+                true,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(renewed3, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+
+    let completed = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                lease3.job.id,
+                lease3.lease_id,
+                &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+                None,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(completed, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+
+    let multi_lease = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, ttl).await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(multi_lease) = multi_lease else {
+        panic!("expected multi-attempt lease");
+    };
+    assert_eq!(multi_lease.job.name.as_str(), "multi-attempt");
+    assert_eq!(*multi_lease.job.attempt, 1);
+    assert_eq!(multi_lease.job.max_attempts.get(), 3);
+
+    let multi_released = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::release_lease(
+                connection,
+                worker.id,
+                multi_lease.job.id,
+                multi_lease.lease_id,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job: multi_job, .. } =
+        multi_released
+    else {
+        panic!("expected multi-attempt requeue");
+    };
+    assert_eq!(multi_job.max_attempts.get(), 3);
+
+    let capped_run = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(
+                connection,
+                &database::queries::ci_runs::CreateRunInput {
+                    project_id: project.id,
+                    trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+                    ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+                    head_sha: database::types::ci::GitCommit::parse(
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    )
+                    .unwrap(),
+                    actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+                    jobs: vec![
+                        job_spec("capped", database::types::ci::JobKind::Step, vec![], 100)
+                            .unwrap(),
+                    ],
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::CreateRunOutcome::Created(capped_run) = capped_run else {
+        panic!("expected Created capped run");
+    };
+    let capped_id = capped_run.jobs[0].id;
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .batch_execute(&format!(
+            "UPDATE runs
+                SET state = 'running', started_at = created_at, version = version + 1,
+                    updated_at = created_at
+              WHERE id = {};
+             DO $$
+             DECLARE
+               i SMALLINT;
+             BEGIN
+               FOR i IN 1..99 LOOP
+                 UPDATE jobs
+                    SET state = 'leased', worker_id = {}, lease_id = i, attempt = i,
+                        lease_expires_at = created_at + INTERVAL '60 seconds',
+                        updated_at = created_at
+                  WHERE id = {};
+                 UPDATE jobs
+                    SET state = 'queued', worker_id = NULL, lease_expires_at = NULL,
+                        updated_at = created_at
+                  WHERE id = {};
+               END LOOP;
+               UPDATE jobs
+                  SET state = 'leased', worker_id = {}, lease_id = 100, attempt = 100,
+                      lease_expires_at = created_at + INTERVAL '60 seconds',
+                      updated_at = created_at
+                WHERE id = {};
+             END $$;",
+            *capped_run.run.id, *worker.id, *capped_id, *capped_id, *worker.id, *capped_id
+        ))
+        .await
+        .unwrap();
+
+    let capped_release = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::release_lease(
+                connection,
+                worker.id,
+                capped_id,
+                database::types::LeaseId::try_from(100_i64).unwrap(),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::ReleaseLeaseOutcome::WorkerLost { job, run, .. } =
+        capped_release
+    else {
+        panic!("expected WorkerLost when release reaches max_attempts cap, got {capped_release:?}");
+    };
+    assert_eq!(job.lifecycle.state(), database::types::ci::JobState::WorkerLost);
+    assert_eq!(run.lifecycle.state(), database::types::ci::RunState::Failed);
+}

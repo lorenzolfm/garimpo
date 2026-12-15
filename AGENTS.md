@@ -81,6 +81,8 @@ system, for example `x86_64-linux` or `aarch64-darwin`):
 - `shared-ci-*`: `nix flake check` (all six `prototypes/shared-ci` flake checks)
 - `webCheck`: `npm --prefix frontend run check`, `npm --prefix frontend run format:check`,
   and `npm --prefix frontend test` (Svelte check, Prettier, and frontend tests)
+- `workerDeploy`: `nix build .#checks.<sys>.workerDeploy` (CI worker deploy change
+  detection and transitive crate coverage)
 - `selectExpressionsAreOneValue`: `nix build .#checks.<sys>.selectExpressionsAreOneValue`
   (forbids tuple `select_expression = (...)` in `.rs`)
 - `testOnlyQueries`: `nix build .#checks.<sys>.testOnlyQueries` (no test-only queries
@@ -125,7 +127,9 @@ Additional `dev` commands (`dev help` lists all):
 - `dev fuzz <target | all>`: run `libFuzzer` against `fuzz/corpus`
 - `dev publish`: push the three images of a clean `HEAD` to GHCR, tagged with the commit.
   On `main`, CI runs it once `nix` passes, then deploys `garimpo` and `garimpo-web`
-  through an auto-merged homelab pull request; `garimpo-worker` is bumped by hand
+  through an auto-merged homelab pull request, also pinning `garimpo-worker` in the same
+  pull request whenever the worker's build inputs changed since the commit in
+  `apps/garimpo/worker.yaml`
 
 ## Repository Guardrails
 
