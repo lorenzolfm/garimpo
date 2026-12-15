@@ -8,11 +8,26 @@
     pkgs.vulnix
   ];
   text = ''
-    mapfile -t packages < <(
-      nix build --no-update-lock-file --no-link --print-out-paths \
-        .#default .#garimpo-worker .#web
+    mapfile -t closures < <(
+      nix build --no-update-lock-file --no-link --print-out-paths .#serviceClosures
     )
     wait "$!"
-    vulnix --closure --whitelist vulnix.toml "$@" "''${packages[@]}" "${pkgs.nodejs-slim_24}"
+    if [ "''${#closures[@]}" -ne 1 ]; then
+      echo "dev vulnix: expected 1 output path for .#serviceClosures, got ''${#closures[@]}" >&2
+      exit 1
+    fi
+    closure="''${closures[0]}"
+    case "$closure" in
+      ${builtins.storeDir}/*) ;;
+      *)
+        echo "dev vulnix: unexpected store path '$closure'" >&2
+        exit 1
+        ;;
+    esac
+    if [ ! -e "$closure" ]; then
+      echo "dev vulnix: closure path does not exist: $closure" >&2
+      exit 1
+    fi
+    vulnix --closure --whitelist vulnix.toml "$@" "$closure"
   '';
 }
