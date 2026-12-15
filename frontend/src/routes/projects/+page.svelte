@@ -244,7 +244,7 @@
 
   <div class="space-y-3">
     <div>
-      <SectionHeading title="Undeclared repositories" />
+      <SectionHeading id="undeclared-repositories" title="Undeclared repositories" />
       <p class="mt-1 text-xs text-fg-secondary">
         Repositories the GitHub App can see that are not yet in
         <code class="font-mono text-fg-primary">projects.toml</code>. Config stays in git. Paste an
@@ -254,57 +254,66 @@
       </p>
     </div>
 
-    {#if data.undeclaredState.kind === "error"}
-      <AlertBanner tone="warning" role="alert" class="py-2 text-xs">
-        Could not list repositories visible to the GitHub App: {data.undeclaredState.problem}
-      </AlertBanner>
-    {:else if data.undeclaredState.kind === "not_configured"}
-      <p class="text-xs text-fg-muted">
-        GitHub App is not configured; undeclared repository discovery is inactive.
-      </p>
-    {:else if data.undeclaredState.repos.length === 0}
-      <p class="text-xs text-fg-muted">
-        Every repository visible to the GitHub App is already declared.
-      </p>
-    {:else}
-      <SurfaceCard as="section" padding="none" class="overflow-hidden">
-        <ul class="divide-y divide-border-subtle">
-          {#each data.undeclaredState.repos as repo (repo.githubRepoId)}
-            <li class="space-y-2.5 px-6 py-4">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="flex flex-wrap items-center gap-2">
-                  <a
-                    href={`https://github.com/${repo.repository}`}
-                    class="font-mono text-sm font-medium text-fg-primary transition-colors
-                           hover:text-accent"
-                    rel="noreferrer"
-                    target="_blank">{repo.repository}</a
+    {#await data.undeclaredState}
+      <p role="status" class="text-xs text-fg-muted">Loading undeclared repositories…</p>
+      <noscript>
+        <a href="?discovery=wait#undeclared-repositories" class="text-sm text-fg-primary underline">
+          View undeclared repositories
+        </a>
+      </noscript>
+    {:then undeclaredState}
+      {#if undeclaredState.kind === "error"}
+        <AlertBanner tone="warning" role="alert" class="py-2 text-xs">
+          Could not list repositories visible to the GitHub App: {undeclaredState.problem}
+        </AlertBanner>
+      {:else if undeclaredState.kind === "not_configured"}
+        <p class="text-xs text-fg-muted">
+          GitHub App is not configured; undeclared repository discovery is inactive.
+        </p>
+      {:else if undeclaredState.repos.length === 0}
+        <p class="text-xs text-fg-muted">
+          Every repository visible to the GitHub App is already declared.
+        </p>
+      {:else}
+        <SurfaceCard as="section" padding="none" class="overflow-hidden">
+          <ul class="divide-y divide-border-subtle">
+            {#each undeclaredState.repos as repo (repo.githubRepoId)}
+              <li class="space-y-2.5 px-6 py-4">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <a
+                      href={`https://github.com/${repo.repository}`}
+                      class="font-mono text-sm font-medium text-fg-primary transition-colors
+                             hover:text-accent"
+                      rel="noreferrer"
+                      target="_blank">{repo.repository}</a
+                    >
+                    <StatusBadge tone="neutral" label={repo.visibility} size="sm" live={false} />
+                    {#if repo.archived}
+                      <StatusBadge tone="neutral" label="archived" size="sm" live={false} />
+                    {/if}
+                  </div>
+                  <Button
+                    type="button"
+                    variant={copyButtonVariant(copyFeedback, repo.repository)}
+                    size="sm"
+                    aria-label={copyButtonAriaLabel(copyFeedback, repo.repository)}
+                    onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
                   >
-                  <StatusBadge tone="neutral" label={repo.visibility} size="sm" live={false} />
-                  {#if repo.archived}
-                    <StatusBadge tone="neutral" label="archived" size="sm" live={false} />
-                  {/if}
+                    {copyButtonLabel(copyFeedback, repo.repository)}
+                  </Button>
                 </div>
-                <Button
-                  type="button"
-                  variant={copyButtonVariant(copyFeedback, repo.repository)}
-                  size="sm"
-                  aria-label={copyButtonAriaLabel(copyFeedback, repo.repository)}
-                  onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
-                >
-                  {copyButtonLabel(copyFeedback, repo.repository)}
-                </Button>
-              </div>
-              <pre
-                class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3
-                       py-2 font-mono text-xs text-fg-primary"><code
-                  >{repo.projectsTomlSnippet}</code
-                ></pre>
-            </li>
-          {/each}
-        </ul>
-      </SurfaceCard>
-    {/if}
+                <pre
+                  class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3
+                         py-2 font-mono text-xs text-fg-primary"><code
+                    >{repo.projectsTomlSnippet}</code
+                  ></pre>
+              </li>
+            {/each}
+          </ul>
+        </SurfaceCard>
+      {/if}
+    {/await}
     <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
       {copyAnnouncement(copyFeedback)}
     </span>
