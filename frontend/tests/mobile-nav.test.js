@@ -14,22 +14,24 @@ const MUST_CHANGE_PASSWORD_DETAILS =
 /** WhoAmIResponse { string public_id = 1; } encoded by hand. */
 function encodeWhoAmIResponse(/** @type {string} */ publicId) {
   const bytes = Buffer.from(publicId, "utf8");
-  assert.ok(bytes.length < 128);
+  assert.ok(bytes.length > 0, "publicId must be non-empty");
+  assert.ok(bytes.length < 128, "a one-byte varint length covers test public ids");
   return Buffer.concat([Buffer.from([0x0a, bytes.length]), bytes]);
 }
 
-/** @type {import("@grpc/grpc-js").Server} */
+/** @type {import("@grpc/grpc-js").Server | undefined} */
 let adminService;
-/** @type {import("vite").ViteDevServer} */
+/** @type {import("vite").ViteDevServer | undefined} */
 let vite;
-/** @type {import("node:http").Server} */
+/** @type {import("node:http").Server | undefined} */
 let http;
 /** @type {string} */
 let origin;
 
 before(async () => {
-  adminService = new Server();
-  adminService.addService(
+  const server = new Server();
+  adminService = server;
+  server.addService(
     {
       whoAmI: {
         path: "/garimpo.admin.v1.AdminService/WhoAmI",
@@ -60,29 +62,43 @@ before(async () => {
     },
   );
   const adminPort = await new Promise((resolve, reject) =>
-    adminService.bindAsync("127.0.0.1:0", ServerCredentials.createInsecure(), (error, port) =>
+    server.bindAsync("127.0.0.1:0", ServerCredentials.createInsecure(), (error, port) =>
       error ? reject(error) : resolve(port),
     ),
   );
   process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${adminPort}`;
 
-  vite = await createServer({
+  const devServer = await createServer({
     logLevel: "error",
     server: { middlewareMode: true, hmr: false, ws: false },
   });
-  http = createHttpServer(vite.middlewares);
-  http.listen(0, "127.0.0.1");
-  await once(http, "listening");
-  const address = /** @type {import("node:net").AddressInfo} */ (http.address());
+  vite = devServer;
+
+  const httpServer = createHttpServer(devServer.middlewares);
+  http = httpServer;
+  httpServer.listen(0, "127.0.0.1");
+  await once(httpServer, "listening");
+  const address = /** @type {import("node:net").AddressInfo} */ (httpServer.address());
   origin = `http://127.0.0.1:${address.port}`;
 });
 
 after(async () => {
-  await new Promise((resolve, reject) =>
-    http.close((error) => (error ? reject(error) : resolve(undefined))),
-  );
-  await vite.close();
-  adminService.forceShutdown();
+  const httpServer = http;
+  try {
+    if (httpServer?.listening) {
+      await new Promise((resolve, reject) =>
+        httpServer.close((error) => (error ? reject(error) : resolve(undefined))),
+      );
+    }
+  } finally {
+    try {
+      if (vite) {
+        await vite.close();
+      }
+    } finally {
+      adminService?.forceShutdown();
+    }
+  }
 });
 
 /** @param {string} path @param {string} [token] */
@@ -124,8 +140,9 @@ describe("responsive header layout", () => {
       ),
     );
 
-    // Disclosure panel is closed by default in SSR
+    // Disclosure panel is closed by default in SSR and password-change banner is absent
     assert.doesNotMatch(body, /id="mobile-primary-nav"/);
+    assert.doesNotMatch(body, /Password change required/);
   });
 
   it("shows Password change required in mobile sub-bar with Sign out on top", async () => {
@@ -151,10 +168,16 @@ describe("responsive header layout", () => {
       ),
     );
 
-    // Sign out button has >= 44px height on mobile
+    // Sign out button has >= 44px height on mobile and 36px from sm: up
     assert.match(
       body,
-      /<button[^>]*type="submit"[^>]*class="[^"]*\bmin-h-11\b[^"]*"[^>]*>\s*Sign out\s*<\/button>/,
+      new RegExp(
+        [
+          '<button[^>]*type="submit"',
+          '[^>]*class="[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>',
+          "\\s*Sign out\\s*</button>",
+        ].join(""),
+      ),
     );
 
     // No primary nav or mobile drawer toggle in must_change_password state
@@ -170,5 +193,7 @@ describe("responsive header layout", () => {
     assert.match(body, /garimpo/);
     assert.doesNotMatch(body, /aria-controls="mobile-primary-nav"/);
     assert.doesNotMatch(body, /<nav aria-label="Primary"/);
+    assert.doesNotMatch(body, /Password change required/);
+    assert.doesNotMatch(body, /action="\/logout"/);
   });
 });
