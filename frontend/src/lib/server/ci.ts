@@ -8,7 +8,10 @@ import type {
   ProjectPerformanceView,
 } from "$lib/performance";
 import type { LogChunkView, LogStreamName, JobView, RunView } from "$lib/runs";
-import type { GetProjectPerformanceResponse } from "$lib/proto/garimpo/v1/control";
+import type {
+  GetProjectPerformanceResponse,
+  ListUndeclaredReposResponse,
+} from "$lib/proto/garimpo/v1/control";
 import type { Insight, Job, JobLogChunk, Project, Run, Worker } from "$lib/proto/garimpo/v1/types";
 import {
   InsightMetric,
@@ -214,6 +217,11 @@ export async function listProjects(): Promise<Project[]> {
   const client = control();
   const response = await unary(client, client.listProjects, { limit: PROJECTS_LIMIT });
   return response.projects;
+}
+
+export async function listUndeclaredRepos(): Promise<ListUndeclaredReposResponse> {
+  const client = control();
+  return unary(client, client.listUndeclaredRepos, {});
 }
 
 export async function listWorkers(): Promise<Worker[]> {

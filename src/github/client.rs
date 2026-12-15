@@ -14,6 +14,10 @@ const IDLE_CONNECTION_TTL: std::time::Duration = std::time::Duration::from_secs(
 const JOB_LOCKS_PRUNE_THRESHOLD: usize = 256;
 const TOKEN_CACHE_ENTRIES_MAX: usize = 64;
 const INSTALLATION_CACHE_ENTRIES_MAX: usize = 512;
+const INSTALLATIONS_MAX: usize = 64;
+const INSTALLATION_REPOS_PER_PAGE: usize = 100;
+const INSTALLATION_REPOS_PAGES_MAX: usize = 10;
+const ACCESSIBLE_REPOS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 const ACCESS_TOKEN_BYTES_MAX: usize = 4_096;
 const RESPONSE_BODY_MAX_BYTES: usize = 1024 * 1024;
 const RESPONSE_FRAMES_MAX: usize = 4_096;
@@ -36,6 +40,10 @@ const _: () = assert!(RESPONSE_FRAMES_MAX > 0);
 const _: () = assert!(TOKEN_CACHE_TTL.as_secs() > 0);
 const _: () = assert!(TOKEN_CACHE_ENTRIES_MAX > 0);
 const _: () = assert!(INSTALLATION_CACHE_ENTRIES_MAX > 0);
+const _: () = assert!(INSTALLATIONS_MAX > 0);
+const _: () = assert!(INSTALLATION_REPOS_PER_PAGE > 0 && INSTALLATION_REPOS_PER_PAGE <= 100);
+const _: () = assert!(INSTALLATION_REPOS_PAGES_MAX > 0);
+const _: () = assert!(ACCESSIBLE_REPOS_CACHE_TTL.as_secs() > 0);
 const _: () = assert!(ACCESS_TOKEN_BYTES_MAX > 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -498,6 +506,23 @@ pub enum GithubError {
     AppNotInstalled { owner: String, repo: String },
 }
 
+impl GithubError {
+    #[must_use]
+    pub fn operator_summary(&self) -> String {
+        match self {
+            Self::Jwt(_) => "GitHub App authentication failed".to_owned(),
+            Self::TlsConfig(_) => "GitHub TLS configuration error".to_owned(),
+            Self::Transport(_) => "GitHub API transport error".to_owned(),
+            Self::Timeout => "GitHub API request timed out".to_owned(),
+            Self::HttpStatus { status, .. } => format!("GitHub API returned HTTP {status}"),
+            Self::InvalidResponse(_) => "GitHub API returned an invalid response".to_owned(),
+            Self::AppNotInstalled { owner, repo } => {
+                format!("GitHub App is not installed on {owner}/{repo}")
+            },
+        }
+    }
+}
+
 impl std::fmt::Display for GithubError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -601,10 +626,50 @@ struct IssueStatusResponse {
     closed_at: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+struct AppInstallationSummary {
+    id: i64,
+    #[serde(default)]
+    suspended_at: Option<serde_json::Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct RepoOwnerResponse {
+    login: String,
+}
+
+#[derive(serde::Deserialize)]
+struct RepoResponse {
+    id: i64,
+    name: String,
+    owner: RepoOwnerResponse,
+    #[serde(default)]
+    private: bool,
+    #[serde(default)]
+    default_branch: Option<String>,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    disabled: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct InstallationReposResponse {
+    #[serde(default)]
+    total_count: Option<u64>,
+    repositories: Vec<RepoResponse>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepoInstallation {
     Installed(database::types::PositiveBigint),
     NotInstalled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoIdLookup {
+    Found(database::types::PositiveBigint),
+    NotVisible,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -652,6 +717,16 @@ struct CachedInstallation {
     cached_at: tokio::time::Instant,
 }
 
+struct CachedRepoId {
+    github_repo_id: database::types::PositiveBigint,
+    cached_at: tokio::time::Instant,
+}
+
+struct CachedAccessibleRepos {
+    repos: Vec<features::github::AccessibleRepo>,
+    expires_at: tokio::time::Instant,
+}
+
 fn repo_cache_key(
     owner: &database::types::ci::GithubLogin,
     repo: &database::types::ci::GithubRepoName,
@@ -675,12 +750,18 @@ pub struct Client {
     details_base_url: DetailsBaseUrl,
     cached_jwt: std::sync::Arc<tokio::sync::Mutex<Option<CachedToken>>>,
     check_tokens: std::sync::Arc<tokio::sync::Mutex<std::collections::BTreeMap<i64, CachedToken>>>,
+    metadata_tokens:
+        std::sync::Arc<tokio::sync::Mutex<std::collections::BTreeMap<i64, CachedToken>>>,
     installation_ids: std::sync::Arc<
         tokio::sync::Mutex<std::collections::BTreeMap<(String, String), CachedInstallation>>,
     >,
     job_locks: std::sync::Arc<
         std::sync::Mutex<std::collections::BTreeMap<i64, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     >,
+    repo_ids: std::sync::Arc<
+        tokio::sync::Mutex<std::collections::BTreeMap<(String, String), CachedRepoId>>,
+    >,
+    accessible_repos: std::sync::Arc<tokio::sync::Mutex<Option<CachedAccessibleRepos>>>,
 }
 
 impl std::fmt::Debug for Client {
@@ -713,12 +794,19 @@ impl Client {
             check_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
             )),
+            metadata_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(
+                std::collections::BTreeMap::new(),
+            )),
             installation_ids: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
             )),
             job_locks: std::sync::Arc::new(
                 std::sync::Mutex::new(std::collections::BTreeMap::new()),
             ),
+            repo_ids: std::sync::Arc::new(tokio::sync::Mutex::new(
+                std::collections::BTreeMap::new(),
+            )),
+            accessible_repos: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 
@@ -828,6 +916,185 @@ impl Client {
         let key = repo_cache_key(owner, repo);
         let mut guard = self.installation_ids.lock().await;
         guard.remove(&key);
+    }
+
+    pub async fn resolve_repo_id(
+        &self,
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
+        installation_id: database::types::PositiveBigint,
+    ) -> Result<RepoIdLookup, GithubError> {
+        let key = repo_cache_key(owner, repo);
+        {
+            let guard = self.repo_ids.lock().await;
+            assert!(guard.len() <= INSTALLATION_CACHE_ENTRIES_MAX);
+            if let Some(entry) = guard.get(&key) {
+                return Ok(RepoIdLookup::Found(entry.github_repo_id));
+            }
+        }
+        self.refresh_repo_id(owner, repo, installation_id).await
+    }
+
+    pub async fn refresh_repo_id(
+        &self,
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
+        installation_id: database::types::PositiveBigint,
+    ) -> Result<RepoIdLookup, GithubError> {
+        let key = repo_cache_key(owner, repo);
+        {
+            let mut guard = self.repo_ids.lock().await;
+            guard.remove(&key);
+        }
+        let path = format!("/repos/{}/{}", owner.as_str(), repo.as_str());
+        let response: RepoResponse = match tokio::time::timeout(
+            OPERATION_TIMEOUT,
+            self.send_get_with_metadata_token(installation_id, &path),
+        )
+        .await
+        .map_err(|_| GithubError::Timeout)?
+        {
+            Ok(response) => response,
+            Err(GithubError::HttpStatus { status: 404, .. }) => {
+                return Ok(RepoIdLookup::NotVisible);
+            },
+            Err(error) => return Err(error),
+        };
+        let github_repo_id =
+            database::types::PositiveBigint::try_from(response.id).map_err(|_| {
+                GithubError::InvalidResponse(format!(
+                    "repository id {} is not positive",
+                    response.id
+                ))
+            })?;
+        let now = tokio::time::Instant::now();
+        let mut guard = self.repo_ids.lock().await;
+        if !guard.contains_key(&key)
+            && guard.len() >= INSTALLATION_CACHE_ENTRIES_MAX
+            && let Some(oldest_key) =
+                guard.iter().min_by_key(|(_, entry)| entry.cached_at).map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(key, CachedRepoId { github_repo_id, cached_at: now });
+        assert!(guard.len() <= INSTALLATION_CACHE_ENTRIES_MAX);
+        Ok(RepoIdLookup::Found(github_repo_id))
+    }
+
+    pub async fn evict_cached_repo_id(
+        &self,
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
+    ) {
+        let key = repo_cache_key(owner, repo);
+        let mut guard = self.repo_ids.lock().await;
+        guard.remove(&key);
+    }
+
+    pub async fn clear_accessible_repos_cache(&self) {
+        let mut guard = self.accessible_repos.lock().await;
+        *guard = None;
+    }
+
+    pub async fn list_accessible_repos(
+        &self,
+    ) -> Result<Vec<features::github::AccessibleRepo>, GithubError> {
+        let now = tokio::time::Instant::now();
+        {
+            let guard = self.accessible_repos.lock().await;
+            if let Some(cached) = guard.as_ref()
+                && cached.expires_at > now
+            {
+                return Ok(cached.repos.clone());
+            }
+        }
+        let repos = tokio::time::timeout(OPERATION_TIMEOUT, self.list_accessible_repos_uncached())
+            .await
+            .map_err(|_| GithubError::Timeout)??;
+        let mut guard = self.accessible_repos.lock().await;
+        *guard = Some(CachedAccessibleRepos {
+            repos: repos.clone(),
+            expires_at: tokio::time::Instant::now() + ACCESSIBLE_REPOS_CACHE_TTL,
+        });
+        Ok(repos)
+    }
+
+    async fn list_accessible_repos_uncached(
+        &self,
+    ) -> Result<Vec<features::github::AccessibleRepo>, GithubError> {
+        let jwt = self.get_or_sign_jwt().await?;
+        let path = format!("/app/installations?per_page={INSTALLATIONS_MAX}");
+        let installations: Vec<AppInstallationSummary> = self.send_get(&path, jwt.as_str()).await?;
+        let mut repos = Vec::new();
+        let mut seen_repo_ids = std::collections::BTreeSet::new();
+        for installation in installations.into_iter().take(INSTALLATIONS_MAX) {
+            if installation.suspended_at.is_some() {
+                continue;
+            }
+            let installation_id = database::types::PositiveBigint::try_from(installation.id)
+                .map_err(|_| {
+                    GithubError::InvalidResponse(format!(
+                        "installation id {} is not positive",
+                        installation.id
+                    ))
+                })?;
+            let mut installation_seen: u64 = 0;
+            for page in 1..=INSTALLATION_REPOS_PAGES_MAX {
+                let page_path = format!(
+                    "/installation/repositories?per_page={INSTALLATION_REPOS_PER_PAGE}&page={page}"
+                );
+                let response: InstallationReposResponse =
+                    match self.send_get_with_metadata_token(installation_id, &page_path).await {
+                        Ok(response) => response,
+                        Err(GithubError::HttpStatus { status: 404, .. }) => break,
+                        Err(error) => return Err(error),
+                    };
+                let page_count = response.repositories.len();
+                installation_seen =
+                    installation_seen.saturating_add(u64::try_from(page_count).unwrap_or(u64::MAX));
+                for item in response.repositories {
+                    if item.disabled {
+                        continue;
+                    }
+                    if repos.len() >= features::github::ACCESSIBLE_REPOS_MAX {
+                        break;
+                    }
+                    let parsed = parse_accessible_repo(item, installation_id)?;
+                    if seen_repo_ids.insert(*parsed.github_repo_id) {
+                        repos.push(parsed);
+                    }
+                }
+                let reached_total =
+                    response.total_count.is_some_and(|total| installation_seen >= total);
+                if repos.len() >= features::github::ACCESSIBLE_REPOS_MAX
+                    || page_count < INSTALLATION_REPOS_PER_PAGE
+                    || reached_total
+                {
+                    break;
+                }
+            }
+            if repos.len() >= features::github::ACCESSIBLE_REPOS_MAX {
+                break;
+            }
+        }
+        assert!(repos.len() <= features::github::ACCESSIBLE_REPOS_MAX);
+        repos.sort_by(|left, right| {
+            left.archived
+                .cmp(&right.archived)
+                .then_with(|| {
+                    left.github_owner
+                        .as_str()
+                        .to_ascii_lowercase()
+                        .cmp(&right.github_owner.as_str().to_ascii_lowercase())
+                })
+                .then_with(|| {
+                    left.github_repo
+                        .as_str()
+                        .to_ascii_lowercase()
+                        .cmp(&right.github_repo.as_str().to_ascii_lowercase())
+                })
+        });
+        Ok(repos)
     }
 
     async fn initial_installation_id(
@@ -1183,9 +1450,76 @@ impl Client {
         Ok((token, false))
     }
 
-    async fn evict_cached_token(&self, installation_id: database::types::PositiveBigint) {
-        let mut guard = self.check_tokens.lock().await;
+    async fn send_get_with_metadata_token<Resp>(
+        &self,
+        installation_id: database::types::PositiveBigint,
+        path: &str,
+    ) -> Result<Resp, GithubError>
+    where
+        Resp: serde::de::DeserializeOwned,
+    {
+        let (token, from_cache) = self.get_or_mint_metadata_token(installation_id).await?;
+        match self.send_get(path, token.as_str()).await {
+            Ok(response) => Ok(response),
+            Err(GithubError::HttpStatus { status: 401, .. }) if from_cache => {
+                self.evict_cached_metadata_token(installation_id).await;
+                let (fresh, _) = self.get_or_mint_metadata_token(installation_id).await?;
+                self.send_get(path, fresh.as_str()).await
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn get_or_mint_metadata_token(
+        &self,
+        installation_id: database::types::PositiveBigint,
+    ) -> Result<(zeroize::Zeroizing<String>, bool), GithubError> {
+        let now = tokio::time::Instant::now();
+        {
+            let guard = self.metadata_tokens.lock().await;
+            if let Some(entry) = guard.get(&*installation_id)
+                && entry.expires_at > now
+            {
+                return Ok((entry.token.clone(), true));
+            }
+        }
+        let jwt = self.get_or_sign_jwt().await?;
+        let path = format!("/app/installations/{}/access_tokens", *installation_id);
+        let body = serde_json::json!({
+            "permissions": {
+                "metadata": "read"
+            }
+        });
+        let response: AccessTokenResponse =
+            self.send_json(http::Method::POST, &path, jwt.as_str(), &body).await?;
+        let token = parse_access_token(response.token)?;
+        let mut guard = self.metadata_tokens.lock().await;
+        guard.retain(|_, entry| entry.expires_at > now);
+        if !guard.contains_key(&*installation_id)
+            && guard.len() >= TOKEN_CACHE_ENTRIES_MAX
+            && let Some((&oldest_key, _)) = guard.iter().min_by_key(|(_, entry)| entry.expires_at)
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(
+            *installation_id,
+            CachedToken { token: token.clone(), expires_at: now + TOKEN_CACHE_TTL },
+        );
+        assert!(guard.len() <= TOKEN_CACHE_ENTRIES_MAX);
+        Ok((token, false))
+    }
+
+    async fn evict_cached_metadata_token(&self, installation_id: database::types::PositiveBigint) {
+        let mut guard = self.metadata_tokens.lock().await;
         drop(guard.remove(&*installation_id));
+    }
+
+    async fn evict_cached_token(&self, installation_id: database::types::PositiveBigint) {
+        {
+            let mut guard = self.check_tokens.lock().await;
+            drop(guard.remove(&*installation_id));
+        }
+        self.evict_cached_metadata_token(installation_id).await;
     }
 
     async fn send_get<Resp>(&self, path: &str, bearer: &str) -> Result<Resp, GithubError>
@@ -1252,6 +1586,42 @@ impl Client {
         serde_json::from_slice(&body)
             .map_err(|error| GithubError::InvalidResponse(format!("JSON decode failed: {error}")))
     }
+}
+
+fn parse_accessible_repo(
+    item: RepoResponse,
+    installation_id: database::types::PositiveBigint,
+) -> Result<features::github::AccessibleRepo, GithubError> {
+    let github_repo_id = database::types::PositiveBigint::try_from(item.id).map_err(|_| {
+        GithubError::InvalidResponse(format!("repository id {} is not positive", item.id))
+    })?;
+    let github_owner =
+        database::types::ci::GithubLogin::parse(item.owner.login).map_err(|err| {
+            GithubError::InvalidResponse(format!("repository owner login invalid: {err}"))
+        })?;
+    let github_repo = database::types::ci::GithubRepoName::parse(item.name)
+        .map_err(|err| GithubError::InvalidResponse(format!("repository name invalid: {err}")))?;
+    let visibility = if item.private {
+        database::types::ci::ProjectVisibility::Private
+    } else {
+        database::types::ci::ProjectVisibility::Public
+    };
+    let branch_text = item
+        .default_branch
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "main".to_owned());
+    let default_branch = database::types::NonEmptyText::try_from(branch_text).map_err(|err| {
+        GithubError::InvalidResponse(format!("repository default_branch invalid: {err}"))
+    })?;
+    Ok(features::github::AccessibleRepo {
+        github_owner,
+        github_repo,
+        github_repo_id,
+        installation_id,
+        visibility,
+        default_branch,
+        archived: item.archived,
+    })
 }
 
 fn parse_access_token(raw: String) -> Result<zeroize::Zeroizing<String>, GithubError> {
@@ -1330,6 +1700,29 @@ impl features::insights::IssueStatusFetcher for Client {
     }
 }
 
+impl features::github::AccessibleRepoLister for Client {
+    fn list_accessible_repos<'a>(
+        &'a self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        Vec<features::github::AccessibleRepo>,
+                        features::github::AccessibleReposError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            self.list_accessible_repos().await.map_err(|error| {
+                tracing::warn!(%error, "failed to list repositories visible to GitHub App");
+                features::github::AccessibleReposError::new(error.operator_summary())
+            })
+        })
+    }
+}
+
 fn parse_issue_status_response(
     response: IssueStatusResponse,
 ) -> Result<features::insights::IssueState, GithubError> {
@@ -1355,7 +1748,6 @@ fn parse_issue_status_response(
         },
     }
 }
-
 fn load_tls_config(
     ca_cert_file: Option<&std::path::Path>,
 ) -> Result<rustls::ClientConfig, TransportError> {
