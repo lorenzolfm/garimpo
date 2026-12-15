@@ -101,7 +101,11 @@
       {#each data.runs as run (run.id)}
         <tr class="hover:bg-zinc-900">
           <td class="px-4 py-2.5 font-mono">
-            <a href={`/runs/${run.id}`} class="text-amber-300 hover:text-amber-200">#{run.id}</a>
+            <a
+              href={`/runs/${run.id}`}
+              class="inline-flex min-h-7 min-w-7 items-center py-1 text-amber-300
+                     hover:text-amber-200">#{run.id}</a
+            >
           </td>
           <td class="px-4 py-2.5">
             <span class={`rounded border px-2 py-0.5 font-mono text-xs ${stateTone(run.state)}`}>
