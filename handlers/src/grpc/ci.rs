@@ -424,6 +424,10 @@ fn proto_project(
         database::types::ci::ProjectVisibility::Public => crate::proto::ProjectVisibility::Public,
         database::types::ci::ProjectVisibility::Private => crate::proto::ProjectVisibility::Private,
     };
+    let mode = match project.mode {
+        database::types::ProjectMode::Gate => crate::proto::ProjectMode::Gate,
+        database::types::ProjectMode::Shadow => crate::proto::ProjectMode::Shadow,
+    };
     let trust_policy = match &project.trust_policy {
         database::types::ci::TrustPolicy::TrustedAuthorsOnly { authors, allow_forks } => {
             crate::proto::TrustPolicy {
@@ -457,6 +461,7 @@ fn proto_project(
         updated_at: Some(timestamp_of(project.updated_at)),
         managed_in_git: project.managed_in_git,
         last_run_has_x86_64_linux_checks,
+        mode: mode.into(),
     }
 }
 

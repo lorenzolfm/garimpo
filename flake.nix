@@ -125,6 +125,7 @@
               nativeCheckInputs = common.nativeCheckInputs ++ [
                 sandboxTestPostgres
                 pkgs.git
+                pkgs.nix
               ];
 
               __darwinAllowLocalNetworking = true;

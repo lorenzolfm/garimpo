@@ -4,6 +4,8 @@ use tokio::io::AsyncWriteExt as _;
 mod admin;
 #[path = "process/booted.rs"]
 mod booted;
+#[path = "process/cache.rs"]
+mod cache;
 #[path = "process/collector.rs"]
 mod collector;
 #[path = "process/leader.rs"]

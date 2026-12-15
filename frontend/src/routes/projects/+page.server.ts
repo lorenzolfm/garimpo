@@ -10,7 +10,7 @@ import {
   resolveCommit,
   runActor,
 } from "$lib/server/ci";
-import { ProjectVisibility } from "$lib/proto/garimpo/v1/types";
+import { ProjectMode, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
 import { authMetadata, control, unary } from "$lib/server/grpc";
 import { fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
@@ -18,6 +18,18 @@ import type { Actions, PageServerLoad } from "./$types";
 const SLUG_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const LOGIN_PATTERN = /^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const REPO_PATTERN = /^[A-Za-z0-9._-]{1,100}$/;
+
+function projectMode(mode: ProjectMode): "gate" | "shadow" {
+  switch (mode) {
+    case ProjectMode.SHADOW:
+      return "shadow";
+    case ProjectMode.GATE:
+    case ProjectMode.UNSPECIFIED:
+      return "gate";
+    default:
+      throw new Error(`unexpected ProjectMode enum value: ${String(mode)}`);
+  }
+}
 
 export const load: PageServerLoad = async ({ locals }) => {
   const session = requireAuthenticatedSession(locals);
@@ -32,6 +44,7 @@ export const load: PageServerLoad = async ({ locals }) => {
     repository: string;
     githubRepoId: string | null;
     visibility: string;
+    mode: "gate" | "shadow";
     labels: string[];
     trustedAuthors: string[];
     allowForks: boolean;
@@ -53,6 +66,7 @@ export const load: PageServerLoad = async ({ locals }) => {
         repository: `${project.githubOwner}/${project.githubRepo}`,
         githubRepoId,
         visibility: project.visibility === ProjectVisibility.PRIVATE ? "private" : "public",
+        mode: projectMode(project.mode),
         labels: project.defaultLabels,
         trustedAuthors: project.trustPolicy?.trustedAuthors ?? [],
         allowForks: project.trustPolicy?.allowForks ?? false,

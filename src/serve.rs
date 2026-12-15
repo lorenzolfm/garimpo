@@ -201,6 +201,17 @@ pub(crate) async fn mcp(
     serve_on(listener, router, shutdown).await
 }
 
+pub(crate) async fn cache(
+    listener: tokio::net::TcpListener,
+    state: handlers::rest::cache::CacheState,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), stop::Error> {
+    let listener =
+        crate::serve::limit::Limited::new(listener, CLIENT_CONNECTIONS_MAX, CLIENT_WAIT_MAX);
+    let router = handlers::rest::cache::router_with::<crate::serve::limit::Serving>(state);
+    serve_on(listener, router, shutdown).await
+}
+
 struct PerConnection {
     router: handlers::rest::Served<crate::serve::limit::Serving>,
 }
@@ -238,6 +249,8 @@ async fn serve_on(
 
 #[cfg(test)]
 mod admin_tests;
+#[cfg(test)]
+mod cache_tests;
 #[cfg(test)]
 mod ci_tests;
 #[cfg(test)]
