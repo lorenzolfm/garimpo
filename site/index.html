@@ -1,39 +1,59 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="no-js">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>garimpo — Self-hosted Rust &amp; Nix CI, fuzzing, and mutation testing</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>garimpo — Self-hosted Rust &amp; Nix CI on hardware you already own</title>
     <meta
       name="description"
-      content="Self-hosted Rust and Nix CI with memory-bounded flake evaluation, declarative ci.toml pipelines, workstation-safe workers, and continuous fuzzing and mutation testing."
+      content="Self-hosted Rust and Nix CI with persistent warm /nix/store builds, memory-bounded flake evaluation, fail-closed workstation workers, and overnight fuzzing and mutation testing. 7.3 min median vs 56 min on GitHub runners."
     />
-    <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" content="#F7F5F0" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#111110" media="(prefers-color-scheme: dark)" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#090807" />
     <link rel="canonical" href="https://garimpo.lorenzo.sh/" />
     <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+
+    <link
+      rel="preload"
+      href="fonts/geist-latin.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link
+      rel="preload"
+      href="fonts/instrument-serif-italic.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link
+      rel="preload"
+      href="fonts/geist-mono-latin.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
 
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="garimpo" />
     <meta property="og:url" content="https://garimpo.lorenzo.sh/" />
     <meta
       property="og:title"
-      content="garimpo — Self-hosted Rust &amp; Nix CI, fuzzing, and mutation testing"
+      content="garimpo — Self-hosted Rust &amp; Nix CI on hardware you already own"
     />
     <meta
       property="og:description"
-      content="Self-hosted Rust and Nix CI built for warm Nix stores, declarative ci.toml DAGs, workstation-safe workers, and continuous fuzzing and mutation testing."
+      content="7.3 min median nix flake check on homelab silicon vs 56 min on GitHub runners. Warm /nix/store, fail-closed workstation gates, and overnight fuzzing."
     />
-
     <meta name="twitter:card" content="summary" />
     <meta
       name="twitter:title"
-      content="garimpo — Self-hosted Rust &amp; Nix CI, fuzzing, and mutation testing"
+      content="garimpo — Self-hosted Rust &amp; Nix CI on hardware you already own"
     />
     <meta
       name="twitter:description"
-      content="Self-hosted Rust and Nix CI built for warm Nix stores, declarative ci.toml DAGs, workstation-safe workers, and continuous fuzzing and mutation testing."
+      content="7.3 min median nix flake check on homelab silicon vs 56 min on GitHub runners."
     />
 
     <link rel="stylesheet" href="styles.css" />
@@ -42,497 +62,1064 @@
   <body id="top">
     <a class="skip-link" href="#main-content">Skip to main content</a>
 
-    <header class="site-header">
-      <div class="container header-inner">
-        <a class="brand" href="#top" aria-label="garimpo home">
+    <header class="site-header" id="site-header">
+      <div class="header-inner">
+        <a class="brand" href="#top" aria-label="garimpo home" translate="no">
           <img
             class="brand-mark"
             src="favicon.svg"
             alt=""
-            width="30"
-            height="30"
+            width="28"
+            height="28"
             aria-hidden="true"
+            fetchpriority="high"
           />
           <span class="brand-name">garimpo</span>
         </a>
 
         <nav class="site-nav" aria-label="Primary">
-          <a href="#what-it-does">What it does</a>
-          <a href="#why">Why</a>
-          <a href="#status">Status</a>
-          <a href="#getting-started">Get started</a>
-          <a href="#links">Links</a>
+          <a href="#lifecycle">Push</a>
+          <a href="#benchmark">7.3&nbsp;min</a>
+          <a href="#fleet">Fleet</a>
+          <a href="#engineering">Specs</a>
+          <a href="#workbench">Run</a>
         </nav>
+
+        <div class="header-metric" aria-hidden="true">
+          <span class="metric-dot"></span>
+          <span class="mono">7.3m&nbsp;/&nbsp;56m</span>
+        </div>
+      </div>
+      <div class="scroll-progress-track" aria-hidden="true">
+        <div class="scroll-progress-fill" id="global-progress"></div>
       </div>
     </header>
 
+    <aside class="chapter-rail" aria-label="Page chapters">
+      <a class="rail-item" href="#hero" data-rail="hero" aria-label="00 Overview">
+        <span class="rail-tick" aria-hidden="true"></span>
+        <span class="rail-label">00</span>
+      </a>
+      <a class="rail-item" href="#lifecycle" data-rail="lifecycle" aria-label="01 Anatomy of a Push">
+        <span class="rail-tick" aria-hidden="true"></span>
+        <span class="rail-label">01</span>
+      </a>
+      <a class="rail-item" href="#benchmark" data-rail="benchmark" aria-label="02 Benchmark Comparison">
+        <span class="rail-tick" aria-hidden="true"></span>
+        <span class="rail-label">02</span>
+      </a>
+      <a class="rail-item" href="#fleet" data-rail="fleet" aria-label="03 Hardware Fleet">
+        <span class="rail-tick" aria-hidden="true"></span>
+        <span class="rail-label">03</span>
+      </a>
+      <a class="rail-item" href="#engineering" data-rail="engineering" aria-label="04 Architecture Ledger">
+        <span class="rail-tick" aria-hidden="true"></span>
+        <span class="rail-label">04</span>
+      </a>
+      <a class="rail-item" href="#workbench" data-rail="workbench" aria-label="05 CLI Workbench">
+        <span class="rail-tick" aria-hidden="true"></span>
+        <span class="rail-label">05</span>
+      </a>
+    </aside>
+
     <main id="main-content" tabindex="-1">
-      <section class="hero" aria-labelledby="hero-heading">
-        <div class="container hero-grid">
-          <div class="hero-copy">
-            <p class="eyebrow">Self-hosted Rust &amp; Nix CI</p>
-            <h1 id="hero-heading">
-              Prospect every build for the bugs tests miss.
-            </h1>
-            <p class="etymology">
-              <em>garimpo</em> — Brazilian Portuguese for prospecting by hand for gold:
-              sifting patiently through gravel until only what matters remains.
-            </p>
-            <p class="hero-lead">
-              A self-hosted CI worker, control plane, and NixOS/macOS fleet kit built for
-              warm <code>/nix/store</code> builds, strict <code>ci.toml</code> pipelines,
-              and moving heavy <code>libFuzzer</code> and <code>cargo-mutants</code> sweeps
-              onto hardware you already own.
+      <section class="hero" id="hero" aria-labelledby="hero-heading">
+        <canvas class="mineral-canvas" id="mineral-canvas" aria-hidden="true"></canvas>
+        <div class="hero-grid-overlay" aria-hidden="true"></div>
+
+        <div class="container hero-stage" id="hero-stage">
+          <div class="hero-meta-bar">
+            <span class="eyebrow-tag">
+              <span class="eyebrow-diamond" aria-hidden="true"></span>
+              Self-hosted Rust &amp; Nix CI
+            </span>
+            <span class="meta-divider" aria-hidden="true">/</span>
+            <span class="mono meta-code" translate="no">#![forbid(unsafe_code)]</span>
+            <span class="meta-divider hide-sm" aria-hidden="true">/</span>
+            <span class="mono meta-code hide-sm">Homelab Fleet</span>
+          </div>
+
+          <h1 class="hero-title" id="hero-heading">
+            <span class="title-line">Your homelab compiles</span>
+            <span class="title-line title-serif"><em>what the cloud wastes.</em></span>
+          </h1>
+
+          <div class="hero-editorial-row">
+            <p class="hero-etymology">
+              <em translate="no">garimpo</em> &mdash; Brazilian Portuguese for panning riverbed
+              gravel by hand until only raw gold remains. Every commit is sifted through warm
+              <code translate="no">/nix/store</code> builds, strict
+              <code translate="no">ci.toml</code> DAGs, and overnight fuzzing on silicon you
+              already own.
             </p>
 
             <div class="hero-actions">
-              <a class="btn btn-primary" href="#getting-started">Try garimpo-worker</a>
-              <a class="btn btn-secondary" href="#status">Read current status</a>
+              <a class="btn btn-gold" href="#lifecycle">
+                <span>Follow a push</span>
+                <svg class="btn-icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+                  <path
+                    d="M8 3v10m0 0-4-4m4 4 4-4"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </a>
+              <a class="btn btn-ghost" href="#workbench">Inspect CLI &amp; Nix modules</a>
             </div>
-
-            <dl class="hero-facts" aria-label="Platform summary">
-              <div>
-                <dt>Binaries</dt>
-                <dd><code>garimpo</code>, <code>garimpo-worker</code>, <code>garimpo-web</code></dd>
-              </div>
-              <div>
-                <dt>Targets</dt>
-                <dd><code>x86_64-linux</code>, <code>aarch64-linux</code>, <code>aarch64-darwin</code></dd>
-              </div>
-              <div>
-                <dt>Safety</dt>
-                <dd><code>#![forbid(unsafe_code)]</code> &middot; non-root OCI images</dd>
-              </div>
-            </dl>
           </div>
 
-          <aside class="inspector" aria-label="Example garimpo-worker execution flow">
-            <div class="inspector-bar">
-              <span class="inspector-title">garimpo-worker run-local .</span>
-              <span class="inspector-badge">memory-bounded</span>
+          <dl class="hero-ledger" aria-label="Measured CI performance">
+            <div class="ledger-cell ledger-cell-accent">
+              <dt>garimpo median</dt>
+              <dd class="ledger-value">
+                <span class="ledger-num tabular">7.3</span>
+                <span class="ledger-unit">min</span>
+              </dd>
+              <dd class="ledger-note">Full <code translate="no">nix flake check</code></dd>
             </div>
+            <div class="ledger-cell">
+              <dt>GitHub runners</dt>
+              <dd class="ledger-value">
+                <span class="ledger-num tabular muted-num">56</span>
+                <span class="ledger-unit">min</span>
+              </dd>
+              <dd class="ledger-note">14 Dec &middot; <code class="nowrap" translate="no">ci-compare.csv</code></dd>
+            </div>
+            <div class="ledger-cell">
+              <dt>Wall-clock speedup</dt>
+              <dd class="ledger-value">
+                <span class="ledger-num tabular">7.7&times;</span>
+              </dd>
+              <dd class="ledger-note">48.7&nbsp;min reclaimed per push</dd>
+            </div>
+            <div class="ledger-cell">
+              <dt>Marginal infra</dt>
+              <dd class="ledger-value">
+                <span class="ledger-num tabular">$0</span>
+                <span class="ledger-unit">/mo</span>
+              </dd>
+              <dd class="ledger-note">Warm NVMe &amp; LAN Attic</dd>
+            </div>
+          </dl>
 
-            <ol class="pipeline-stages">
-              <li class="stage">
-                <div class="stage-head">
-                  <span class="stage-index">01</span>
-                  <span class="stage-name">nix-eval-jobs</span>
-                  <span class="stage-meta">ceiling 8192 MiB</span>
-                </div>
-                <p class="stage-detail">
-                  Streams NDJSON from <code>flake.nix</code>, discovers
-                  <code>checks.&lt;system&gt;.*</code> and configured
-                  <code>extra_outputs</code>, checks cache status.
-                </p>
-              </li>
-
-              <li class="stage">
-                <div class="stage-head">
-                  <span class="stage-index">02</span>
-                  <span class="stage-name">warm nix-daemon build</span>
-                  <span class="stage-meta">local /nix/store</span>
-                </div>
-                <p class="stage-detail">
-                  Builds each derivation via <code>nix build --no-link</code>
-                  without cold VM boot, Nix reinstall, or WAN cache round-trips.
-                </p>
-              </li>
-
-              <li class="stage">
-                <div class="stage-head">
-                  <span class="stage-index">03</span>
-                  <span class="stage-name">ci.toml DAG steps</span>
-                  <span class="stage-meta">env_clear + redaction</span>
-                </div>
-                <p class="stage-detail">
-                  Runs topological <code>nix_run</code>, <code>nix_shell</code>, or
-                  <code>command</code> steps with scrubbed env, sandbox mode, and
-                  16 MiB bounded logs.
-                </p>
-              </li>
-
-              <li class="stage stage-gold">
-                <div class="stage-head">
-                  <span class="stage-index">04</span>
-                  <span class="stage-name">gated attic push</span>
-                  <span class="stage-meta">push + branch match</span>
-                </div>
-                <p class="stage-detail">
-                  Pushes only on build success and trusted branch pushes; token lives in
-                  an ephemeral <code>0600</code> config, never in <code>argv</code>.
-                </p>
-              </li>
-            </ol>
-          </aside>
+          <div class="scroll-cue" aria-hidden="true">
+            <span class="mono">SCROLL TO SCRUB PIPELINE</span>
+            <span class="cue-line"></span>
+          </div>
         </div>
       </section>
 
-      <section class="section" id="what-it-does" aria-labelledby="what-heading">
+      <section
+        class="theater-section"
+        id="lifecycle"
+        aria-labelledby="lifecycle-heading"
+        data-phase="0"
+      >
+        <div class="theater-sticky">
+          <div class="container theater-shell">
+            <header class="theater-topbar">
+              <div class="theater-kicker">
+                <span class="kicker-index mono">01</span>
+                <h2 id="lifecycle-heading">Anatomy of a push</h2>
+              </div>
+
+              <div
+                class="phase-controls"
+                role="tablist"
+                aria-label="Pipeline stages"
+                id="phase-tablist"
+              >
+                <button
+                  type="button"
+                  class="phase-pill is-active"
+                  role="tab"
+                  aria-selected="true"
+                  data-phase-jump="0"
+                >
+                  <span class="mono">01</span> Push
+                </button>
+                <button
+                  type="button"
+                  class="phase-pill"
+                  role="tab"
+                  aria-selected="false"
+                  data-phase-jump="1"
+                >
+                  <span class="mono">02</span> Lease
+                </button>
+                <button
+                  type="button"
+                  class="phase-pill"
+                  role="tab"
+                  aria-selected="false"
+                  data-phase-jump="2"
+                >
+                  <span class="mono">03</span> Warm Store
+                </button>
+                <button
+                  type="button"
+                  class="phase-pill"
+                  role="tab"
+                  aria-selected="false"
+                  data-phase-jump="3"
+                >
+                  <span class="mono">04</span> Green
+                </button>
+              </div>
+            </header>
+
+            <div class="theater-grid">
+              <div class="theater-narrative">
+                <div class="narrative-rail" aria-hidden="true">
+                  <div class="narrative-rail-fill" id="theater-progress"></div>
+                </div>
+
+                <div class="narrative-stack" id="narrative-stack">
+                  <article class="beat is-active" data-beat="0">
+                    <p class="beat-tag mono">STAGE 01 &middot; 00:00&ndash;00:04</p>
+                    <h3>A push arrives. Untrusted forks stop at the door.</h3>
+                    <p>
+                      GitHub delivers the <code translate="no">push</code> webhook for commit
+                      <code translate="no">192c916</code>. Before a single byte reaches homelab
+                      silicon, <code translate="no">garimpo</code> verifies the repository is
+                      declared in <code translate="no">projects.toml</code>, checks
+                      <code translate="no">sender == lorenzolfm</code>, and rejects fork PRs
+                      outright.
+                    </p>
+                    <dl class="beat-specs mono">
+                      <div>
+                        <dt>Ingress</dt>
+                        <dd>GitHub App webhook</dd>
+                      </div>
+                      <div>
+                        <dt>Persistence</dt>
+                        <dd>Postgres + outbox</dd>
+                      </div>
+                    </dl>
+                  </article>
+
+                  <article class="beat" data-beat="1">
+                    <p class="beat-tag mono">STAGE 02 &middot; 00:04&ndash;01:12</p>
+                    <h3>A worker claims the lease and bounds Nix evaluation.</h3>
+                    <p>
+                      <code translate="no">homelab-2</code> calls
+                      <code translate="no">LeaseJob</code> over gRPC, checks out via its cached git
+                      mirror, and streams <code translate="no">flake.nix</code> through
+                      <code translate="no">nix-eval-jobs</code> capped at a strict
+                      <strong>2&nbsp;GiB</strong> ceiling so evaluation can never OOM the host.
+                    </p>
+                    <dl class="beat-specs mono">
+                      <div>
+                        <dt>RPC</dt>
+                        <dd>LeaseJob &rarr; ReportEvalJobs</dd>
+                      </div>
+                      <div>
+                        <dt>Budget</dt>
+                        <dd>1 worker &times; 2&nbsp;GiB cap</dd>
+                      </div>
+                    </dl>
+                  </article>
+
+                  <article class="beat" data-beat="2">
+                    <p class="beat-tag mono">STAGE 03 &middot; 01:12&ndash;06:54</p>
+                    <h3>The warm <code translate="no">/nix/store</code> turns hours into minutes.</h3>
+                    <p>
+                      No cold VM boot, no <code translate="no">install-nix-action</code>, no WAN
+                      cache bust on every <code translate="no">.rs</code> edit. Local derivations
+                      and the LAN Attic cache (<code translate="no">0.4&nbsp;ms</code> RTT) resolve
+                      94% of inputs immediately while <code translate="no">StreamLogs</code>
+                      redacts every secret across chunk boundaries.
+                    </p>
+                    <dl class="beat-specs mono">
+                      <div>
+                        <dt>Store</dt>
+                        <dd>Local NVMe + LAN Attic</dd>
+                      </div>
+                      <div>
+                        <dt>Masking</dt>
+                        <dd>Aho-Corasick + zeroize</dd>
+                      </div>
+                    </dl>
+                  </article>
+
+                  <article class="beat" data-beat="3">
+                    <p class="beat-tag mono">STAGE 04 &middot; 06:54&ndash;07:18</p>
+                    <h3>Gated Attic push seals the store. Check Run turns green.</h3>
+                    <p>
+                      <code translate="no">CompleteJob</code> verifies three simultaneous push
+                      gates (green build, <code translate="no">push</code> event, trusted branch),
+                      writes new NARs to LAN Attic using an ephemeral
+                      <code translate="no">0600</code> token, and flips GitHub&rsquo;s Check Run
+                      emerald in <strong>7.3&nbsp;min</strong> median.
+                    </p>
+                    <dl class="beat-specs mono">
+                      <div>
+                        <dt>Result</dt>
+                        <dd class="text-emerald">15/15 flake checks passed</dd>
+                      </div>
+                      <div>
+                        <dt>Median</dt>
+                        <dd class="text-gold">7.3&nbsp;min vs 56&nbsp;min</dd>
+                      </div>
+                    </dl>
+                  </article>
+                </div>
+              </div>
+
+              <div class="instrument-bezel" aria-label="Interactive garimpo pipeline telemetry">
+                <div class="bezel-bar mono">
+                  <div class="bezel-left">
+                    <span class="bezel-led" id="bezel-led" aria-hidden="true"></span>
+                    <span translate="no">lorenzolfm/garimpo</span>
+                    <span class="bezel-sep" aria-hidden="true">&middot;</span>
+                    <span class="bezel-sha" translate="no">192c916</span>
+                  </div>
+                  <div class="bezel-right">
+                    <span class="bezel-clock tabular" id="theater-clock">00:02</span>
+                    <span class="bezel-status" id="theater-status">INGESTING</span>
+                  </div>
+                </div>
+
+                <div class="schematic-wrap">
+                  <svg
+                    class="schematic-svg"
+                    viewBox="0 0 760 264"
+                    role="img"
+                    aria-label="Schematic of GitHub Webhook, garimpo control plane, homelab-2 worker, LAN Attic cache, and GitHub Check Run"
+                  >
+                    <defs>
+                      <pattern id="bp-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+                        <path
+                          d="M 24 0 L 0 0 0 24"
+                          fill="none"
+                          stroke="rgba(242,237,227,0.045)"
+                          stroke-width="1"
+                        />
+                      </pattern>
+                    </defs>
+
+                    <rect x="0" y="0" width="760" height="264" fill="url(#bp-grid)" />
+
+                    <g class="conduit-tracks" fill="none" stroke="rgba(242,237,227,0.12)" stroke-width="2">
+                      <path d="M 212 72 H 276" />
+                      <path d="M 484 72 H 548" />
+                      <path d="M 642 114 V 156" />
+                      <path d="M 548 198 H 484" />
+                      <path d="M 380 114 V 156" stroke-dasharray="3 5" />
+                    </g>
+
+                    <g class="conduit-active" fill="none" stroke-width="2.5" stroke-linecap="round">
+                      <path
+                        id="path-webhook"
+                        class="wire wire-gold"
+                        d="M 212 72 H 276"
+                        pathLength="100"
+                      />
+                      <path
+                        id="path-lease"
+                        class="wire wire-gold"
+                        d="M 484 72 H 548"
+                        pathLength="100"
+                      />
+                      <path
+                        id="path-attic"
+                        class="wire wire-gold"
+                        d="M 642 114 V 156"
+                        pathLength="100"
+                      />
+                      <path
+                        id="path-check"
+                        class="wire wire-emerald"
+                        d="M 548 198 H 484"
+                        pathLength="100"
+                      />
+                    </g>
+
+                    <g class="pulse-group" aria-hidden="true">
+                      <circle id="pulse-webhook" class="wire-pulse pulse-gold" cx="212" cy="72" r="4" />
+                      <circle id="pulse-lease" class="wire-pulse pulse-gold" cx="484" cy="72" r="4" />
+                      <circle id="pulse-attic" class="wire-pulse pulse-gold" cx="642" cy="114" r="4" />
+                      <circle id="pulse-check" class="wire-pulse pulse-emerald" cx="548" cy="198" r="4" />
+                    </g>
+
+                    <g class="svg-node" id="node-webhook" transform="translate(24, 30)">
+                      <rect class="node-box" width="188" height="84" rx="6" />
+                      <rect class="node-accent" x="0" y="0" width="188" height="2" rx="1" />
+                      <text class="node-kicker" x="14" y="24">01 / GITHUB WEBHOOK</text>
+                      <text class="node-title" x="14" y="47">push &middot; main</text>
+                      <text class="node-sub" x="14" y="68">actor: lorenzolfm &middot; no forks</text>
+                    </g>
+
+                    <g class="svg-node" id="node-server" transform="translate(276, 30)">
+                      <rect class="node-box" width="208" height="84" rx="6" />
+                      <rect class="node-accent" x="0" y="0" width="208" height="2" rx="1" />
+                      <text class="node-kicker" x="14" y="24">02 / GARIMPO CONTROL</text>
+                      <text class="node-title" x="14" y="47">LeaseJob gRPC</text>
+                      <text class="node-sub" x="14" y="68">postgres + outbox &middot; trust OK</text>
+                    </g>
+
+                    <g class="svg-node" id="node-worker" transform="translate(548, 30)">
+                      <rect class="node-box" width="188" height="84" rx="6" />
+                      <rect class="node-accent" x="0" y="0" width="188" height="2" rx="1" />
+                      <text class="node-kicker" x="14" y="24">03 / HOMELAB-2</text>
+                      <text class="node-title" x="14" y="47">garimpo-worker</text>
+                      <text class="node-sub" x="14" y="68">nix-eval-jobs &le; 2 GiB</text>
+                    </g>
+
+                    <g class="svg-node" id="node-attic" transform="translate(548, 156)">
+                      <rect class="node-box" width="188" height="84" rx="6" />
+                      <rect class="node-accent" x="0" y="0" width="188" height="2" rx="1" />
+                      <text class="node-kicker" x="14" y="24">LOCAL STORE + ATTIC</text>
+                      <text class="node-title" x="14" y="47">/nix/store &middot; LAN</text>
+                      <text class="node-sub" x="14" y="68" id="svg-cache-sub">0.4 ms RTT &middot; warm NVMe</text>
+                    </g>
+
+                    <g class="svg-node" id="node-checkrun" transform="translate(276, 156)">
+                      <rect class="node-box" width="208" height="84" rx="6" />
+                      <rect class="node-accent" x="0" y="0" width="208" height="2" rx="1" />
+                      <text class="node-kicker" x="14" y="24">04 / CHECK RUN</text>
+                      <text class="node-title" x="14" y="47" id="svg-check-title">Pending checks&hellip;</text>
+                      <text class="node-sub" x="14" y="68" id="svg-check-sub">checks.x86_64-linux</text>
+                    </g>
+
+                    <g class="svg-badge" transform="translate(24, 156)">
+                      <rect class="badge-box" width="188" height="84" rx="6" />
+                      <text class="node-kicker" x="14" y="24">EVAL MEMORY CEILING</text>
+                      <text class="badge-metric tabular" x="14" y="50" id="svg-mem-readout">0.18 / 2.00 GiB</text>
+                      <rect x="14" y="62" width="160" height="6" rx="3" fill="rgba(242,237,227,0.08)" />
+                      <rect
+                        id="svg-mem-bar"
+                        class="mem-bar-fill"
+                        x="14"
+                        y="62"
+                        width="160"
+                        height="6"
+                        rx="3"
+                      />
+                    </g>
+                  </svg>
+                </div>
+
+                <div class="derivations-panel">
+                  <div class="derivations-head mono">
+                    <span>FLAKE CHECKS &middot; <span translate="no">checks.x86_64-linux</span></span>
+                    <span class="tabular" id="cache-hit-label">STORE HIT: 0%</span>
+                  </div>
+
+                  <ul class="drv-grid mono" id="drv-grid" aria-label="Flake derivation build checks">
+                    <li class="drv-chip" data-drv="0" translate="no">
+                      <span class="drv-dot" aria-hidden="true"></span>
+                      <span>clippy</span>
+                      <span class="drv-state">wait</span>
+                    </li>
+                    <li class="drv-chip" data-drv="1" translate="no">
+                      <span class="drv-dot" aria-hidden="true"></span>
+                      <span>fmtRust</span>
+                      <span class="drv-state">wait</span>
+                    </li>
+                    <li class="drv-chip" data-drv="2" translate="no">
+                      <span class="drv-dot" aria-hidden="true"></span>
+                      <span>fmtNix</span>
+                      <span class="drv-state">wait</span>
+                    </li>
+                    <li class="drv-chip" data-drv="3" translate="no">
+                      <span class="drv-dot" aria-hidden="true"></span>
+                      <span>migrations</span>
+                      <span class="drv-state">wait</span>
+                    </li>
+                    <li class="drv-chip" data-drv="4" translate="no">
+                      <span class="drv-dot" aria-hidden="true"></span>
+                      <span>webCheck</span>
+                      <span class="drv-state">wait</span>
+                    </li>
+                    <li class="drv-chip" data-drv="5" translate="no">
+                      <span class="drv-dot" aria-hidden="true"></span>
+                      <span>test</span>
+                      <span class="drv-state">wait</span>
+                    </li>
+                    <li class="drv-chip" data-drv="6" translate="no">
+                      <span class="drv-dot" aria-hidden="true"></span>
+                      <span>nixosModule</span>
+                      <span class="drv-state">wait</span>
+                    </li>
+                    <li class="drv-chip" data-drv="7" translate="no">
+                      <span class="drv-dot" aria-hidden="true"></span>
+                      <span>darwinModule</span>
+                      <span class="drv-state">wait</span>
+                    </li>
+                  </ul>
+                </div>
+
+                <div class="wire-trace mono" aria-label="Protocol log trace">
+                  <div class="trace-line is-active" data-trace="0">
+                    <span class="trace-time">00:02</span>
+                    <span class="trace-rpc">webhook.push</span>
+                    <span class="trace-msg">verified lorenzolfm/garimpo@192c916 (same-repo, fork=false)</span>
+                  </div>
+                  <div class="trace-line" data-trace="1">
+                    <span class="trace-time">00:18</span>
+                    <span class="trace-rpc">worker.LeaseJob</span>
+                    <span class="trace-msg">homelab-2 &rarr; nix-eval-jobs --workers 1 --max-memory-size 2048</span>
+                  </div>
+                  <div class="trace-line" data-trace="2">
+                    <span class="trace-time">03:41</span>
+                    <span class="trace-rpc">worker.StreamLogs</span>
+                    <span class="trace-msg">store hit 94% &middot; ATTIC_TOKEN=<span class="redacted-pill">[REDACTED]</span></span>
+                  </div>
+                  <div class="trace-line" data-trace="3">
+                    <span class="trace-time">07:18</span>
+                    <span class="trace-rpc">github.CheckRun</span>
+                    <span class="trace-msg trace-msg-ok">conclusion=success &middot; 15/15 checks green &middot; attic pushed</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="race-section" id="benchmark" aria-labelledby="benchmark-heading">
+        <div class="race-sticky">
+          <div class="container race-shell">
+            <div class="race-header">
+              <div>
+                <p class="section-kicker mono">02 / MEASURED ON 14 DEC &middot; CI-COMPARE.CSV</p>
+                <h2 id="benchmark-heading">
+                  Same <code class="headline-code" translate="no">nix flake check</code>.<br />
+                  <span class="serif-em"><em>Two completely different clocks.</em></span>
+                </h2>
+              </div>
+
+              <div class="race-clock-box" aria-live="off">
+                <span class="mono clock-label">ELAPSED WALL TIME</span>
+                <span class="race-clock tabular" id="race-clock">56:00</span>
+              </div>
+            </div>
+
+            <div class="race-lanes">
+              <div class="lane lane-garimpo" id="lane-garimpo">
+                <div class="lane-meta">
+                  <div class="lane-title-group">
+                    <span class="lane-badge badge-gold mono">GARIMPO &middot; HOMELAB-2</span>
+                    <span class="lane-sub">Persistent <code translate="no">/nix/store</code> + LAN Attic</span>
+                  </div>
+                  <div class="lane-readout mono tabular">
+                    <span class="lane-stamp" id="garimpo-stamp">FINISHED AT 7.3 MIN</span>
+                    <strong class="text-gold" id="garimpo-timer">7.3&nbsp;min</strong>
+                  </div>
+                </div>
+
+                <div class="lane-track" aria-hidden="true">
+                  <div class="lane-bar lane-bar-garimpo" id="bar-garimpo">
+                    <span class="seg seg-eval"></span>
+                    <span class="seg seg-build"></span>
+                    <span class="seg seg-check"></span>
+                  </div>
+                  <div class="finish-marker" id="finish-marker">
+                    <span class="finish-flag mono">7.3m &middot; DONE</span>
+                  </div>
+                </div>
+
+                <div class="lane-phases mono">
+                  <span>0.3m lease &amp; git mirror</span>
+                  <span>0.9m bounded eval</span>
+                  <span>5.7m warm store build + nextest</span>
+                  <span>0.4m Attic + Check Run</span>
+                </div>
+              </div>
+
+              <div class="lane lane-github" id="lane-github">
+                <div class="lane-meta">
+                  <div class="lane-title-group">
+                    <span class="lane-badge badge-rust mono">GITHUB-HOSTED RUNNERS</span>
+                    <span class="lane-sub">Ephemeral 2&ndash;4 vCPU VMs &middot; cold Nix store</span>
+                  </div>
+                  <div class="lane-readout mono tabular">
+                    <span class="lane-phase-live" id="github-phase-live">WAN teardown &amp; upload</span>
+                    <strong class="text-rust" id="github-timer">56.0&nbsp;min</strong>
+                  </div>
+                </div>
+
+                <div class="lane-track" aria-hidden="true">
+                  <div class="lane-bar lane-bar-github" id="bar-github">
+                    <span class="seg-gh seg-gh-boot"></span>
+                    <span class="seg-gh seg-gh-wan"></span>
+                    <span class="seg-gh seg-gh-cold"></span>
+                    <span class="seg-gh seg-gh-push"></span>
+                  </div>
+                </div>
+
+                <div class="lane-phases mono">
+                  <span>2.2m cold VM + Nix install</span>
+                  <span>5.6m WAN cache miss</span>
+                  <span>40.7m cold Rust &amp; Nix rebuilds</span>
+                  <span>7.5m WAN NAR upload</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="race-verdict" id="race-verdict">
+              <div class="verdict-item">
+                <span class="verdict-big tabular text-gold">7.3<small>min</small></span>
+                <span class="verdict-caption">garimpo median (<code translate="no">nix flake check</code>)</span>
+              </div>
+              <div class="verdict-rule" aria-hidden="true"></div>
+              <div class="verdict-item">
+                <span class="verdict-big tabular text-muted">56<small>min</small></span>
+                <span class="verdict-caption">GitHub-hosted runners median</span>
+              </div>
+              <div class="verdict-rule" aria-hidden="true"></div>
+              <div class="verdict-item">
+                <span class="verdict-big tabular text-emerald">48.7<small>min</small></span>
+                <span class="verdict-caption">Saved on every single PR cycle</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section fleet-section" id="fleet" aria-labelledby="fleet-heading">
         <div class="container">
-          <div class="section-head">
-            <p class="section-kicker">01 / What it does</p>
-            <h2 id="what-heading">Built around Nix flakes, strict boundaries, and real hardware.</h2>
-            <p class="section-intro">
-              Every capability listed here is implemented on <code>main</code> today across
-              the Rust workspace and Nix flake modules.
+          <div class="section-intro-grid">
+            <div>
+              <p class="section-kicker mono">03 / WORKSTATION-SAFE FLEET</p>
+              <h2 id="fleet-heading">
+                Runs on hardware you own.<br />
+                <span class="serif-em"><em>Yields the instant you sit down.</em></span>
+              </h2>
+            </div>
+            <p class="section-copy">
+              Always-on homelab nodes handle PRs around the clock, while daily workstations join
+              only when fail-closed NixOS and <code translate="no">nix-darwin</code> availability
+              gates agree the machine is idle. Flip any veto below to test the real gate logic.
             </p>
           </div>
 
-          <div class="feature-grid">
-            <article class="card">
-              <h3>Zero-config Nix flake evaluation</h3>
-              <p>
-                Point <code>garimpo-worker</code> at a repository with a
-                <code>flake.nix</code> and it automatically discovers
-                <code>checks.&lt;system&gt;.*</code> using <code>nix-eval-jobs</code>.
-                Memory budgets enforce
-                <code>workers &times; max_memory_size_mib &le; ceiling</code> so evaluation
-                cannot OOM a shared host.
-              </p>
-            </article>
+          <div class="fleet-deck">
+            <div class="fleet-tabs" role="tablist" aria-label="Fleet machines">
+              <button
+                type="button"
+                class="fleet-tab is-active"
+                role="tab"
+                id="tab-homelab"
+                aria-selected="true"
+                aria-controls="fleet-stage"
+                data-machine="homelab-2"
+              >
+                <span class="fleet-tab-top">
+                  <strong translate="no">homelab-2</strong>
+                  <span class="mono tab-arch">x86_64-linux</span>
+                </span>
+                <span class="fleet-tab-sub">Bare-metal i7 &middot; 24/7 primary &amp; LAN Attic</span>
+              </button>
 
-            <article class="card">
-              <h3>Declarative <code>ci.toml</code> DAGs</h3>
-              <p>
-                Optional <code>ci.toml</code> (strictly parsed with
-                <code>deny_unknown_fields</code>, capped at 256 KiB and 256 steps) adds
-                <code>nix_run</code>, <code>nix_shell</code>, and <code>command</code>
-                steps with Kahn topological sorting, cycle rejection, branch globs, event
-                filters, bounded timeouts, and sandboxing (<code>default</code>,
-                <code>network_none</code>, <code>read_only</code>, rootless
-                <code>container</code>).
-              </p>
-            </article>
+              <button
+                type="button"
+                class="fleet-tab"
+                role="tab"
+                id="tab-nixos"
+                aria-selected="false"
+                aria-controls="fleet-stage"
+                data-machine="nixos"
+              >
+                <span class="fleet-tab-top">
+                  <strong translate="no">nixos</strong>
+                  <span class="mono tab-arch">x86_64-linux</span>
+                </span>
+                <span class="fleet-tab-sub">Ryzen 9 9950X &middot; 60&nbsp;GiB &middot; off-hours overflow</span>
+              </button>
 
-            <article class="card">
-              <h3>Streaming secret redaction</h3>
-              <p>
-                Secrets are wrapped in <code>zeroize</code>-on-drop values and redacted by
-                an Aho-Corasick streaming masker across arbitrary read chunk boundaries,
-                including multiline, base64, and ANSI-split variants. Host environment
-                variables are cleared before every step, and 24 reserved keys cannot be
-                overridden.
-              </p>
-            </article>
+              <button
+                type="button"
+                class="fleet-tab"
+                role="tab"
+                id="tab-macbook"
+                aria-selected="false"
+                aria-controls="fleet-stage"
+                data-machine="macbook"
+              >
+                <span class="fleet-tab-top">
+                  <strong translate="no">macbook</strong>
+                  <span class="mono tab-arch">aarch64-darwin</span>
+                </span>
+                <span class="fleet-tab-sub">Apple Silicon &middot; AC + HID-idle builder</span>
+              </button>
+            </div>
 
-            <article class="card">
-              <h3>Branch-scoped Attic caching</h3>
-              <p>
-                Post-build Attic binary cache pushes require three simultaneous gates: build
-                success, a <code>push</code> event (never <code>refs/pull/*</code>), and a
-                branch match against both <code>attic_push_branches</code> and token scope.
-                Credentials are written to an ephemeral <code>0600</code> file and masked
-                from all logs.
-              </p>
-            </article>
+            <div class="fleet-stage" id="fleet-stage" role="tabpanel" aria-labelledby="tab-homelab">
+              <div class="fleet-overview">
+                <div class="fleet-status-row">
+                  <span class="gate-pill is-open mono" id="fleet-gate-pill">
+                    <span class="gate-dot" aria-hidden="true"></span>
+                    <span id="fleet-gate-label">LEASING JOBS &middot; GATE OPEN</span>
+                  </span>
+                  <span class="mono fleet-module" id="fleet-module-name" translate="no">
+                    garimpo-worker OCI &middot; Kubernetes
+                  </span>
+                </div>
 
-            <article class="card">
-              <h3>Workstation-safe NixOS &amp; macOS modules</h3>
-              <p>
-                <code>nixosModules.garimpo-worker</code> and
-                <code>darwinModules.garimpo-worker</code> run workers as dedicated non-root
-                users inside cgroup v2 or Background QoS bounds, guarded by fail-closed
-                availability gates: time windows, systemd conflict units, GPU/process vetoes
-                on Linux, and AC-power plus HID-idle checks on macOS.
-              </p>
-            </article>
+                <h3 class="fleet-node-title" id="fleet-node-title" translate="no">
+                  homelab-2 &mdash; Primary 24/7 CI &amp; Attic Host
+                </h3>
+                <p class="fleet-node-desc" id="fleet-node-desc">
+                  Runs directly beside the LAN Attic NVMe cache (100&nbsp;GiB PVC) over
+                  persistent <code translate="no">/nix/store</code>. Serves PRs continuously at
+                  normal scheduling priority without ever touching your desk machine.
+                </p>
 
-            <article class="card">
-              <h3>Server &amp; admin control plane base</h3>
-              <p>
-                The <code>garimpo</code> Rust server pairs PostgreSQL (reversible Diesel
-                migrations verified against live Postgres), gRPC + REST handlers, Argon2id +
-                TOTP + WebAuthn admin authentication, transactional outbox, leader election,
-                and OpenTelemetry with a SvelteKit BFF (<code>garimpo-web</code>).
-              </p>
-            </article>
+                <dl class="fleet-specs-grid mono" id="fleet-specs">
+                  <div>
+                    <dt>Containment</dt>
+                    <dd id="spec-containment">Non-root OCI (uid 65532)</dd>
+                  </div>
+                  <div>
+                    <dt>Store path</dt>
+                    <dd id="spec-store">Shared persistent /nix/store</dd>
+                  </div>
+                  <div>
+                    <dt>Priority</dt>
+                    <dd id="spec-priority">Always-on normal scheduling</dd>
+                  </div>
+                  <div>
+                    <dt>Role</dt>
+                    <dd id="spec-role">PR checks + LAN Attic push</dd>
+                  </div>
+                </dl>
+              </div>
+
+              <div class="gate-simulator">
+                <div class="sim-header">
+                  <span class="mono sim-kicker">FAIL-CLOSED GATE SIMULATOR</span>
+                  <span class="mono sim-hint">Toggle conditions</span>
+                </div>
+
+                <div class="sim-switches" id="sim-switches">
+                  <button
+                    type="button"
+                    class="sim-switch"
+                    aria-pressed="false"
+                    data-veto="0"
+                  >
+                    <span class="switch-copy">
+                      <strong class="switch-title">Inhibitor file present</strong>
+                      <span class="switch-sub mono">/run/garimpo-worker/inhibit</span>
+                    </span>
+                    <span class="switch-track" aria-hidden="true">
+                      <span class="switch-thumb"></span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    class="sim-switch"
+                    aria-pressed="false"
+                    data-veto="1"
+                  >
+                    <span class="switch-copy">
+                      <strong class="switch-title">Eval ceiling exceeded</strong>
+                      <span class="switch-sub mono">workers &times; max_memory &gt; 2048 MiB</span>
+                    </span>
+                    <span class="switch-track" aria-hidden="true">
+                      <span class="switch-thumb"></span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    class="sim-switch"
+                    aria-pressed="false"
+                    data-veto="2"
+                  >
+                    <span class="switch-copy">
+                      <strong class="switch-title">Maintenance drain active</strong>
+                      <span class="switch-sub mono">garimpo-worker paused via admin UI</span>
+                    </span>
+                    <span class="switch-track" aria-hidden="true">
+                      <span class="switch-thumb"></span>
+                    </span>
+                  </button>
+                </div>
+
+                <div class="sim-readout mono" id="sim-readout" aria-live="polite">
+                  gate_eval() &rarr; ALLOW &middot; polling LeaseJob every 1.0s (adaptive backoff)
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </section>
 
-      <section class="section section-alt" id="why" aria-labelledby="why-heading">
-        <div class="container">
-          <div class="section-head">
-            <p class="section-kicker">02 / Why garimpo</p>
-            <h2 id="why-heading">Design choices that keep CI fast, private, and quiet.</h2>
+      <section class="section ledger-section" id="engineering" aria-labelledby="engineering-heading">
+        <div class="container ledger-layout">
+          <div class="ledger-sticky-col">
+            <p class="section-kicker mono">04 / ARCHITECTURE &amp; HARDENING</p>
+            <h2 id="engineering-heading">
+              Homelab speed.<br />
+              <span class="serif-em"><em>Zero-trust boundaries.</em></span>
+            </h2>
+            <p class="section-copy">
+              Self-hosted CI only stays fun when it cannot leak secrets, OOM your box, or run a
+              stranger&rsquo;s fork on your LAN. Every boundary below is enforced in Rust on
+              <code translate="no">main</code> today.
+            </p>
+            <div class="ledger-pillars mono">
+              <span>garimpo &middot; server</span>
+              <span>garimpo-worker &middot; agent</span>
+              <span>garimpo-web &middot; SvelteKit BFF</span>
+              <span>sentinel &middot; overnight sweeps</span>
+            </div>
           </div>
 
-          <ol class="principles">
-            <li class="principle">
-              <span class="principle-num" aria-hidden="true">01</span>
-              <div>
-                <h3>Warm <code>/nix/store</code> over disposable cloud VMs</h3>
+          <ol class="spec-ledger">
+            <li class="spec-row reveal-row">
+              <span class="spec-num mono">01</span>
+              <div class="spec-body">
+                <h3>Strict trust gate for self-hosted silicon</h3>
                 <p>
-                  Ephemeral cloud runners spend minutes booting VMs, installing Nix, and
-                  pulling or pushing NARs over WAN before compiling a line of Rust. Keeping
-                  a persistent local Nix daemon next to a LAN Attic cache turns repeat
-                  builds into incremental checks at zero marginal infra cost.
+                  Public repos never run fork PRs or external collaborators on homelab hardware.
+                  Both webhook ingestion and worker dispatch require an explicit entry in
+                  <code translate="no">projects.toml</code>,
+                  <code translate="no">sender.login == lorenzolfm</code>, and
+                  <code translate="no">head_repo == base_repo</code>.
                 </p>
+                <span class="spec-proof mono">5-layer security policy + repo audit script</span>
               </div>
             </li>
 
-            <li class="principle">
-              <span class="principle-num" aria-hidden="true">02</span>
-              <div>
-                <h3>Heavy prospecting belongs off the PR critical path</h3>
+            <li class="spec-row reveal-row">
+              <span class="spec-num mono">02</span>
+              <div class="spec-body">
+                <h3>Streaming Aho-Corasick secret redaction</h3>
                 <p>
-                  Continuous <code>libFuzzer</code> targets and full
-                  <code>cargo-mutants</code> sweeps routinely push PR pipelines into
-                  90-minute timeouts. <code>garimpo</code> is designed to separate fast PR
-                  gates from overnight fuzzing and mutation batches on owned machines.
+                  Every secret is wrapped in <code translate="no">zeroize</code>-on-drop memory and
+                  scrubbed across arbitrary read chunk boundaries &mdash; including multiline,
+                  base64, and ANSI-split variants &mdash; before a single byte hits
+                  <code translate="no">StreamLogs</code>. Host env is cleared and 24 reserved keys
+                  cannot be overridden.
                 </p>
+                <span class="spec-proof mono">16&nbsp;MiB bounded logs &middot; env_clear()</span>
               </div>
             </li>
 
-            <li class="principle">
-              <span class="principle-num" aria-hidden="true">03</span>
-              <div>
-                <h3>Never run untrusted forks on self-hosted machines</h3>
+            <li class="spec-row reveal-row">
+              <span class="spec-num mono">03</span>
+              <div class="spec-body">
+                <h3>Declarative <code translate="no">ci.toml</code> DAGs with cycle rejection</h3>
                 <p>
-                  Self-hosted workers must only execute trusted code. The repository pairs
-                  its worker hardening with a documented multi-layer security policy and an
-                  idempotent audit/hardening script for GitHub repository contributor
-                  approval policies.
+                  Zero-config flakes work out of the box. When a repo adds
+                  <code translate="no">ci.toml</code>, it is parsed strictly with
+                  <code translate="no">deny_unknown_fields</code> (capped at 256&nbsp;KiB and 256
+                  steps), topologically sorted via Kahn&rsquo;s algorithm, and executed in
+                  <code translate="no">default</code>, <code translate="no">network_none</code>,
+                  <code translate="no">read_only</code>, or rootless
+                  <code translate="no">container</code> sandboxes.
                 </p>
+                <span class="spec-proof mono">nix_run &middot; nix_shell &middot; command</span>
               </div>
             </li>
 
-            <li class="principle">
-              <span class="principle-num" aria-hidden="true">04</span>
-              <div>
-                <h3>Daily workstations stay untouched during work and play</h3>
+            <li class="spec-row reveal-row">
+              <span class="spec-num mono">04</span>
+              <div class="spec-body">
+                <h3>Three-gate branch-scoped Attic pushes</h3>
                 <p>
-                  Instead of fighting a developer for CPU, RAM, or GPU, the NixOS and
-                  <code>nix-darwin</code> worker modules fail closed whenever an inhibitor
-                  file exists, a vetoed process or GPU client is active, a conflict unit is
-                  running, the host is outside its off-hours window, or a laptop is off AC
-                  power.
+                  Binary cache writes require three simultaneous truths: a green build, a
+                  <code translate="no">push</code> event (never
+                  <code translate="no">refs/pull/*</code>), and a branch match against both
+                  <code translate="no">attic_push_branches</code> and token scope. Tokens live in
+                  an ephemeral <code translate="no">0600</code> file, never in
+                  <code translate="no">argv</code>.
                 </p>
+                <span class="spec-proof mono">LAN Attic PVC &middot; zero WAN upload tax</span>
               </div>
             </li>
 
-            <li class="principle">
-              <span class="principle-num" aria-hidden="true">05</span>
-              <div>
-                <h3>Strict verification baked into the build itself</h3>
+            <li class="spec-row reveal-row">
+              <span class="spec-num mono">05</span>
+              <div class="spec-body">
+                <h3>Heavy prospecting moved off the PR critical path</h3>
                 <p>
-                  Every crate forbids <code>unsafe</code>, denies Clippy pedantic warnings
-                  and panics/unwraps, checks dependency advisories with
-                  <code>cargo-deny</code> and <code>vulnix</code>, and verifies that each
-                  OCI image runs non-root (<code>uid 65532</code>) and contains only its
-                  single expected binary.
+                  13-target <code translate="no">libFuzzer</code> runs (273&nbsp;min/run on cloud
+                  runners) and full <code translate="no">cargo-mutants</code> sweeps belong in
+                  overnight batches, not blocking a pull request for 90&nbsp;minutes.
+                  <code translate="no">sentinel</code> sweeps crashes and attaches read-only triage
+                  notes automatically.
                 </p>
+                <span class="spec-proof mono">libFuzzer &middot; cargo-mutants &middot; sentinel</span>
+              </div>
+            </li>
+
+            <li class="spec-row reveal-row">
+              <span class="spec-num mono">06</span>
+              <div class="spec-body">
+                <h3>Memory-safe, verified down to the OCI closure</h3>
+                <p>
+                  Every Rust crate enforces <code translate="no">#![forbid(unsafe_code)]</code> and
+                  denies Clippy pedantic warnings and panics. Reversible Diesel migrations are
+                  tested against live Postgres, dependency closures pass
+                  <code translate="no">cargo-deny</code> and <code translate="no">vulnix</code>,
+                  and every OCI image runs non-root (<code translate="no">uid 65532</code>).
+                </p>
+                <span class="spec-proof mono">Argon2id + TOTP + WebAuthn &middot; OpenTelemetry</span>
               </div>
             </li>
           </ol>
         </div>
       </section>
 
-      <section class="section" id="status" aria-labelledby="status-heading">
+      <section class="section workbench-section" id="workbench" aria-labelledby="workbench-heading">
         <div class="container">
-          <div class="section-head">
-            <p class="section-kicker">03 / Status</p>
-            <h2 id="status-heading">Honest ledger of what works today — and what doesn&rsquo;t yet.</h2>
-            <p class="section-intro">
-              <code>garimpo</code> is actively being built from the ground up. The local
-              execution engine and host modules are real and tested; the central scheduler
-              and web control plane are still being wired together.
+          <div class="section-intro-grid">
+            <div>
+              <p class="section-kicker mono">05 / REAL COMMANDS FROM THE FLAKE</p>
+              <h2 id="workbench-heading">
+                One flake. <span class="serif-em"><em>Zero boilerplate.</em></span>
+              </h2>
+            </div>
+            <p class="section-copy">
+              Every command below runs directly from the <code translate="no">garimpo</code> flake
+              on <code translate="no">x86_64-linux</code>, <code translate="no">aarch64-linux</code>,
+              or <code translate="no">aarch64-darwin</code>. Configuration stays in git.
             </p>
           </div>
 
-          <div class="status-grid">
-            <div class="status-panel status-ok">
-              <div class="status-header">
-                <span class="status-pill pill-ok">Working on main</span>
-                <h3>Ready to build and run locally</h3>
+          <div class="workbench">
+            <div class="workbench-bar">
+              <div class="workbench-tabs" role="tablist" aria-label="Command examples">
+                <button
+                  type="button"
+                  class="wb-tab is-active"
+                  role="tab"
+                  id="wb-tab-local"
+                  aria-selected="true"
+                  aria-controls="wb-panel-local"
+                  data-wb="local"
+                >
+                  Run locally
+                </button>
+                <button
+                  type="button"
+                  class="wb-tab"
+                  role="tab"
+                  id="wb-tab-citoml"
+                  aria-selected="false"
+                  aria-controls="wb-panel-citoml"
+                  data-wb="citoml"
+                >
+                  ci.toml
+                </button>
+                <button
+                  type="button"
+                  class="wb-tab"
+                  role="tab"
+                  id="wb-tab-onboard"
+                  aria-selected="false"
+                  aria-controls="wb-panel-onboard"
+                  data-wb="onboard"
+                >
+                  Onboard repo
+                </button>
+                <button
+                  type="button"
+                  class="wb-tab"
+                  role="tab"
+                  id="wb-tab-module"
+                  aria-selected="false"
+                  aria-controls="wb-panel-module"
+                  data-wb="module"
+                >
+                  NixOS / Darwin
+                </button>
               </div>
-              <ul class="status-list">
-                <li>
-                  <strong><code>garimpo-worker</code> execution engine:</strong>
-                  <code>info</code>, <code>validate-config</code>, <code>eval-nix</code>,
-                  and <code>run-local</code> subcommands with zero-config flake evaluation,
-                  <code>ci.toml</code> DAG resolution, sandbox modes, Attic push gating,
-                  streaming secret redaction, and 16 MiB bounded logs.
-                </li>
-                <li>
-                  <strong>NixOS &amp; <code>nix-darwin</code> modules:</strong>
-                  <code>nixosModules.garimpo-worker</code> and
-                  <code>darwinModules.garimpo-worker</code> with cgroup v2 / launchd QoS
-                  containment, fail-closed availability gates, and automated flake module
-                  tests.
-                </li>
-                <li>
-                  <strong>Server &amp; web foundation:</strong>
-                  <code>garimpo</code> server (PostgreSQL + Diesel migrations, gRPC
-                  <code>Ping</code>, admin CLI for create/deactivate/remove-passkeys,
-                  Argon2id/TOTP/WebAuthn primitives, OpenTelemetry) and
-                  <code>garimpo-web</code> SvelteKit BFF with non-root OCI image targets.
-                </li>
-                <li>
-                  <strong>Security policy &amp; repo hardening:</strong>
-                  Documented 5-layer self-hosted security policy and dry-run-by-default
-                  <code>scripts/harden-public-repos.sh</code>.
-                </li>
-              </ul>
+
+              <button
+                type="button"
+                class="copy-btn mono"
+                id="wb-copy-btn"
+                aria-label="Copy current snippet"
+              >
+                Copy
+              </button>
             </div>
 
-            <div class="status-panel status-pending">
-              <div class="status-header">
-                <span class="status-pill pill-pending">Not wired up yet</span>
-                <h3>Planned or in flight</h3>
+            <div class="wb-panels">
+              <div
+                class="wb-panel is-active"
+                id="wb-panel-local"
+                role="tabpanel"
+                aria-labelledby="wb-tab-local"
+                data-wb-panel="local"
+              >
+                <pre><code class="mono" data-copy-source="local" translate="no"><span class="tok-prompt">$</span> nix run .#garimpo-worker -- info
+<span class="tok-prompt">$</span> nix run .#garimpo-worker -- eval-nix /path/to/flake-repo
+<span class="tok-prompt">$</span> nix run .#garimpo-worker -- run-local /path/to/flake-repo \
+    --branch main --event push
+
+<span class="tok-dim"># Build server, worker, web BFF, or non-root OCI images</span>
+<span class="tok-prompt">$</span> nix build .#garimpo .#garimpo-worker .#web
+<span class="tok-prompt">$</span> nix build .#image .#workerImage .#webImage</code></pre>
               </div>
-              <ul class="status-list">
-                <li>
-                  <strong>Worker-to-server dispatch &amp; pairing:</strong>
-                  The gRPC contract currently exposes <code>Ping</code> only. Pull-based
-                  machine pairing, job leases, heartbeats, and remote log streaming to the
-                  server are not yet on <code>main</code>.
-                </li>
-                <li>
-                  <strong>Nightly fuzzing &amp; mutation scheduler:</strong>
-                  Automated scheduling of <code>libFuzzer</code> and
-                  <code>cargo-mutants</code> sweeps across paired machines is designed, not
-                  yet dispatching unattended nightly batches.
-                </li>
-                <li>
-                  <strong>GitHub webhooks &amp; Check Runs:</strong>
-                  Native GitHub App webhook ingestion and live Check Run publishing from
-                  the control plane are still ahead; the worker currently formats Check Run
-                  summaries locally.
-                </li>
-                <li>
-                  <strong>Fleet management UI:</strong>
-                  <code>garimpo-web</code> currently renders the control-plane shell and
-                  live gRPC status; machine, project, and run detail views are not built
-                  yet.
-                </li>
-              </ul>
-            </div>
-          </div>
-        </div>
-      </section>
 
-      <section class="section section-alt" id="getting-started" aria-labelledby="start-heading">
-        <div class="container">
-          <div class="section-head">
-            <p class="section-kicker">04 / Getting started</p>
-            <h2 id="start-heading">Real commands from the flake and worker CLI.</h2>
-            <p class="section-intro">
-              Requires Nix with flakes enabled. All commands below run directly from a
-              checkout of the <code>garimpo</code> flake on <code>x86_64-linux</code>,
-              <code>aarch64-linux</code>, or <code>aarch64-darwin</code>.
-            </p>
-          </div>
+              <div
+                class="wb-panel"
+                id="wb-panel-citoml"
+                role="tabpanel"
+                aria-labelledby="wb-tab-citoml"
+                data-wb-panel="citoml"
+                hidden
+              >
+                <pre><code class="mono" data-copy-source="citoml" translate="no"><span class="tok-gold">[nix]</span>
+enabled = <span class="tok-emerald">true</span>
+systems = [<span class="tok-str">"x86_64-linux"</span>]
+extra_outputs = [<span class="tok-str">"packages.{system}.default"</span>]
+attic_push_branches = [<span class="tok-str">"main"</span>]
 
-          <div class="steps-stack">
-            <div class="step-block">
-              <div class="step-label">
-                <span class="step-num">Step 1</span>
-                <h3>Inspect the machine and run a flake repository locally</h3>
+<span class="tok-gold">[[steps]]</span>
+name = <span class="tok-str">"audit"</span>
+nix_run = { installable = <span class="tok-str">".#dev"</span>, args = [<span class="tok-str">"deny"</span>] }
+timeout_secs = <span class="tok-num">600</span>
+sandbox = <span class="tok-str">"default"</span>
+when = { branch = [<span class="tok-str">"main"</span>], event = [<span class="tok-str">"push"</span>, <span class="tok-str">"schedule"</span>] }
+
+<span class="tok-dim"># Strictly validate with deny_unknown_fields</span>
+<span class="tok-prompt">$</span> nix run .#garimpo-worker -- validate-config ci.toml</code></pre>
               </div>
-              <div class="code-card">
-                <div class="code-bar">
-                  <span>shell &middot; garimpo-worker</span>
-                  <button
-                    class="copy-btn"
-                    type="button"
-                    hidden
-                    data-copy-target="cmd-worker"
-                    aria-label="Copy garimpo-worker commands"
-                  >
-                    Copy
-                  </button>
-                </div>
-                <pre><code id="cmd-worker">nix run .#garimpo-worker -- info
-nix run .#garimpo-worker -- eval-nix /path/to/flake-repo
-nix run .#garimpo-worker -- run-local /path/to/flake-repo --branch main --event push</code></pre>
+
+              <div
+                class="wb-panel"
+                id="wb-panel-onboard"
+                role="tabpanel"
+                aria-labelledby="wb-tab-onboard"
+                data-wb-panel="onboard"
+                hidden
+              >
+                <pre><code class="mono" data-copy-source="onboard" translate="no"><span class="tok-dim"># Declare in projects.toml &mdash; garimpo never self-enrolls a repo</span>
+<span class="tok-gold">[[projects]]</span>
+slug = <span class="tok-str">"my-repo"</span>
+repo = <span class="tok-str">"lorenzolfm/my-repo"</span>
+
+<span class="tok-dim"># github_repo_id and installation_id resolve automatically</span>
+<span class="tok-dim"># from the installed GitHub App at startup and reload.</span>
+<span class="tok-dim"># Open /projects in garimpo-web to inspect flake checks.</span></code></pre>
               </div>
-            </div>
 
-            <div class="step-block">
-              <div class="step-label">
-                <span class="step-num">Step 2</span>
-                <h3>Optional: add a declarative <code>ci.toml</code> and validate it</h3>
-              </div>
-              <div class="code-split">
-                <div class="code-card">
-                  <div class="code-bar">
-                    <span>ci.toml</span>
-                    <button
-                      class="copy-btn"
-                      type="button"
-                      hidden
-                      data-copy-target="cmd-citoml"
-                      aria-label="Copy example ci.toml"
-                    >
-                      Copy
-                    </button>
-                  </div>
-                  <pre><code id="cmd-citoml">[nix]
-enabled = true
-systems = ["x86_64-linux"]
-extra_outputs = ["packages.{system}.default"]
-attic_push_branches = ["main"]
-
-[[steps]]
-name = "audit"
-nix_run = { installable = ".#dev", args = ["deny"] }
-timeout_secs = 600
-sandbox = "default"
-when = { branch = ["main"], event = ["push", "schedule"] }</code></pre>
-                </div>
-
-                <div class="code-card">
-                  <div class="code-bar">
-                    <span>shell &middot; validate &amp; build</span>
-                    <button
-                      class="copy-btn"
-                      type="button"
-                      hidden
-                      data-copy-target="cmd-build"
-                      aria-label="Copy build and validation commands"
-                    >
-                      Copy
-                    </button>
-                  </div>
-                  <pre><code id="cmd-build"># Validate a repository's ci.toml strictly
-nix run .#garimpo-worker -- validate-config ci.toml
-
-# Enter the pinned dev shell and list recipes
-nix develop
-dev help
-
-# Build binaries or minimal non-root OCI images (Linux)
-nix build .#garimpo .#garimpo-worker .#web
-nix build .#image .#workerImage .#webImage</code></pre>
-                </div>
-              </div>
-            </div>
-
-            <div class="step-block">
-              <div class="step-label">
-                <span class="step-num">Step 3</span>
-                <h3>Import the NixOS or <code>nix-darwin</code> worker module</h3>
-              </div>
-              <div class="code-card">
-                <div class="code-bar">
-                  <span>flake.nix &middot; NixOS / nix-darwin</span>
-                  <button
-                    class="copy-btn"
-                    type="button"
-                    hidden
-                    data-copy-target="cmd-module"
-                    aria-label="Copy NixOS module snippet"
-                  >
-                    Copy
-                  </button>
-                </div>
-                <pre><code id="cmd-module"># NixOS exports: garimpo.nixosModules.garimpo-worker
-# macOS exports: garimpo.darwinModules.garimpo-worker
-services.garimpo-worker = {
-  enable = true;
-  serverUrl = "https://garimpo.example.internal";
-  availabilityGate.enable = true;
+              <div
+                class="wb-panel"
+                id="wb-panel-module"
+                role="tabpanel"
+                aria-labelledby="wb-tab-module"
+                data-wb-panel="module"
+                hidden
+              >
+                <pre><code class="mono" data-copy-source="module" translate="no"><span class="tok-dim"># NixOS:  garimpo.nixosModules.garimpo-worker</span>
+<span class="tok-dim"># macOS:  garimpo.darwinModules.garimpo-worker</span>
+<span class="tok-gold">services.garimpo-worker</span> = {
+  enable = <span class="tok-emerald">true</span>;
+  serverUrl = <span class="tok-str">"https://garimpo.example.internal"</span>;
+  availabilityGate.enable = <span class="tok-emerald">true</span>;
 };</code></pre>
               </div>
             </div>
@@ -542,54 +1129,62 @@ services.garimpo-worker = {
         </div>
       </section>
 
-      <section class="section" id="links" aria-labelledby="links-heading">
+      <section class="links-section" id="links" aria-labelledby="links-heading">
         <div class="container">
-          <div class="section-head">
-            <p class="section-kicker">05 / Links &amp; source</p>
-            <h2 id="links-heading">Where this lives and what&rsquo;s public.</h2>
-          </div>
-
-          <div class="links-grid">
-            <div class="link-card link-card-note">
-              <h3>Source &amp; internal docs</h3>
-              <p>
-                The unified <code>garimpo</code> repository (server, worker, web BFF,
-                ADRs, and security policy) is currently private while core dispatch and
-                scheduling are built out. No private links are exposed here.
-              </p>
+          <h2 class="sr-only" id="links-heading">Links and source</h2>
+          <div class="links-strip">
+            <div class="link-row link-row-static">
+              <span class="mono link-index">REPO</span>
+              <div>
+                <h3 translate="no">lorenzolfm/garimpo</h3>
+                <p>
+                  Server, worker, SvelteKit BFF, ADRs, and security policy live in a private
+                  monorepo while active homelab dispatch matures.
+                </p>
+              </div>
+              <span class="mono link-meta">Private source</span>
             </div>
 
             <a
-              class="link-card"
+              class="link-row"
               href="https://github.com/lorenzolfm"
               target="_blank"
               rel="noopener noreferrer"
             >
-              <h3>GitHub &middot; @lorenzolfm</h3>
-              <p>Public Rust, Nix, and systems tooling built by Lorenzo Maturano.</p>
-              <span class="link-url">github.com/lorenzolfm &rarr;</span>
+              <span class="mono link-index">CODE</span>
+              <div>
+                <h3>GitHub &middot; @lorenzolfm</h3>
+                <p>Public Rust, Nix, and systems tooling by Lorenzo Maturano.</p>
+              </div>
+              <span class="mono link-meta">github.com/lorenzolfm &rarr;</span>
             </a>
 
             <a
-              class="link-card"
+              class="link-row"
               href="https://learn.lorenzo.sh"
               target="_blank"
               rel="noopener noreferrer"
             >
-              <h3>learn.lorenzo.sh</h3>
-              <p>Open engineering notes covering systems, homelab, and how these sites run.</p>
-              <span class="link-url">learn.lorenzo.sh &rarr;</span>
+              <span class="mono link-index">NOTES</span>
+              <div>
+                <h3 translate="no">learn.lorenzo.sh</h3>
+                <p>Open engineering notes covering systems, homelab, and self-hosted stacks.</p>
+              </div>
+              <span class="mono link-meta">learn.lorenzo.sh &rarr;</span>
             </a>
 
             <a
-              class="link-card"
+              class="link-row"
               href="https://lorenzo.sh"
               target="_blank"
               rel="noopener noreferrer"
             >
-              <h3>lorenzo.sh</h3>
-              <p>Author homepage, background, and other self-hosted projects.</p>
-              <span class="link-url">lorenzo.sh &rarr;</span>
+              <span class="mono link-index">HOME</span>
+              <div>
+                <h3 translate="no">lorenzo.sh</h3>
+                <p>Author homepage, background, and other self-hosted projects.</p>
+              </div>
+              <span class="mono link-meta">lorenzo.sh &rarr;</span>
             </a>
           </div>
         </div>
@@ -598,12 +1193,14 @@ services.garimpo-worker = {
 
     <footer class="site-footer">
       <div class="container footer-inner">
-        <p>
-          <strong>garimpo</strong> &mdash; self-hosted Rust &amp; Nix CI, fuzzing, and
-          mutation testing.
-        </p>
-        <p class="footer-meta">
-          Zero trackers &middot; zero third-party scripts &middot; self-hosted static HTML
+        <div class="footer-brand">
+          <img src="favicon.svg" alt="" width="20" height="20" aria-hidden="true" loading="lazy" />
+          <strong translate="no">garimpo</strong>
+          <span>&mdash; Self-hosted Rust &amp; Nix CI, fuzzing, and mutation testing.</span>
+        </div>
+        <p class="footer-meta mono">
+          Zero trackers &middot; Zero third-party requests &middot; Static HTML + self-hosted OFL
+          fonts
         </p>
       </div>
     </footer>
