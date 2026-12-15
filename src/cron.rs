@@ -5,6 +5,7 @@ use tracing::Instrument as _;
 #[derive(Clone)]
 pub struct Context {
     pub database: database_runtime::Database,
+    pub github: Option<std::sync::Arc<crate::github::Client>>,
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
