@@ -12,6 +12,8 @@ let perfLib;
 let ciServer;
 /** @type {import("svelte").Component<any>} */
 let performancePage;
+/** @type {import("svelte").Component<any>} */
+let trendChart;
 
 before(async () => {
   vite = await createServer({
@@ -26,6 +28,8 @@ before(async () => {
   ciServer = /** @type {typeof import("../src/lib/server/ci")} */ (
     await vite.ssrLoadModule("/src/lib/server/ci.ts")
   );
+  trendChart = (await vite.ssrLoadModule("/src/lib/components/performance/TrendChart.svelte"))
+    .default;
   performancePage = (await vite.ssrLoadModule("/src/routes/performance/+page.svelte")).default;
 });
 
@@ -156,105 +160,103 @@ describe("performance helpers", () => {
     assert.equal(annotations[0].state, "improved");
     assert.equal(annotations[0].title, "Cache rust deps");
     assert.equal(annotations[0].before, "3m 00s");
-    assert.equal(annotations[0].after, "1m 30s");
-    assert.equal(annotations[0].delta, "-50.0%");
+    assert.deepEqual(annotations[0].evaluation, { after: "1m 30s", delta: "-50.0%" });
   });
 
   it("clamps edge annotations and staggers or clusters collisions deterministically", () => {
-    const startAndEnd = perfLib.layoutAnnotations([
-      {
-        insightId: "1",
-        date: "2026-11-20",
-        xRatio: 0,
-        label: "#10",
-        tooltip: "Start",
-        state: "open",
-      },
-      {
-        insightId: "2",
-        date: "2026-12-19",
-        xRatio: 1,
-        label: "#51",
-        tooltip: "End",
-        state: "improved",
-      },
-    ]);
-    assert.equal(startAndEnd.rowCount, 1);
-    assert.equal(startAndEnd.items[0].align, "left");
-    assert.equal(startAndEnd.items[0].xPct, 0);
-    assert.equal(startAndEnd.items[1].align, "right");
-    assert.equal(startAndEnd.items[1].xPct, 100);
+    /** @param {number[]} ratios */
+    function layout(ratios, width = 500) {
+      return perfLib.layoutAnnotations(
+        ratios.map((xRatio, index) => ({
+          xRatio,
+          insightId: String(index),
+          label: `#${index}`,
+          title: "Change",
+          date: "2026-12-10",
+          before: "12s",
+          state: "open",
+          evaluation: null,
+        })),
+        width,
+      );
+    }
 
-    const nearby30d = perfLib.layoutAnnotations([
-      {
-        insightId: "10",
-        date: "2026-12-09",
-        xRatio: 14 / 29,
-        label: "#42",
-        tooltip: "A",
-        state: "improved",
-      },
-      {
-        insightId: "11",
-        date: "2026-12-10",
-        xRatio: 15 / 29,
-        label: "#43",
-        tooltip: "B",
-        state: "tracking",
-      },
-    ]);
-    assert.equal(nearby30d.rowCount, 2);
-    assert.equal(nearby30d.items.length, 2);
-    assert.equal(nearby30d.items[0].row, 0);
-    assert.equal(nearby30d.items[1].row, 1);
+    const edges = layout([0, 1]);
+    assert.equal(edges.rowCount, 1);
+    assert.deepEqual(
+      edges.items.map((item) => item.leftRatio),
+      [0, 1 - edges.widthRatio],
+    );
+    assert.equal(layout([14 / 29, 15 / 29]).rowCount, 2);
 
-    const dense90d = perfLib.layoutAnnotations([
-      {
-        insightId: "20",
-        date: "2026-12-01",
-        xRatio: 50 / 89,
-        label: "#60",
-        tooltip: "A",
-        state: "improved",
-      },
-      {
-        insightId: "21",
-        date: "2026-12-04",
-        xRatio: 53 / 89,
-        label: "#61",
-        tooltip: "B",
-        state: "worse",
-      },
-      {
-        insightId: "22",
-        date: "2026-12-06",
-        xRatio: 55 / 89,
-        label: "#62",
-        tooltip: "C",
-        state: "tracking",
-      },
-    ]);
-    assert.equal(dense90d.rowCount, 2);
-    assert.equal(dense90d.items.length, 2);
-    const clustered = dense90d.items.find((item) => item.annotations.length === 2);
-    assert.ok(clustered);
-    assert.match(clustered.label, /\+1$/);
+    const dense = layout([50 / 89, 53 / 89, 55 / 89]);
+    assert.equal(dense.rowCount, 2);
+    assert.deepEqual(
+      dense.items.map((item) => item.annotations.map((ann) => ann.insightId)),
+      [["0"], ["1", "2"]],
+    );
+
+    for (const width of [64, 256, 500]) {
+      const crowded = layout(
+        Array.from({ length: 91 }, (_, index) => index / 90),
+        width,
+      );
+      assert.equal(crowded.items.flatMap((item) => item.annotations).length, 91);
+      for (let row = 0; row < crowded.rowCount; row++) {
+        let end = 0;
+        for (const item of crowded.items.filter((item) => item.row === row)) {
+          assert.ok(item.leftRatio >= end);
+          end = item.leftRatio + crowded.widthRatio;
+          assert.ok(end <= 1);
+        }
+      }
+    }
   });
 
-  it("assigns distinct dash and marker patterns when worker fleets exceed five machines", () => {
-    const styles = Array.from({ length: 10 }, (_, idx) => perfLib.workerSeriesStyle(idx));
-    assert.equal(styles[0].color, styles[5].color);
-    assert.notEqual(styles[0].dashPattern, styles[5].dashPattern);
-    assert.notEqual(styles[0].markerShape, styles[5].markerShape);
-
-    const tuples = new Set(styles.map((s) => `${s.color}|${s.dashPattern}|${s.markerShape}`));
-    assert.equal(tuples.size, 10);
+  it("uses every marker and dash combination before repeating a worker style", () => {
+    const styles = Array.from({ length: 80 }, (_, index) => perfLib.workerSeriesStyle(index));
+    const patterns = styles.slice(0, 16).map((s) => `${s.dashPattern}|${s.markerShape}`);
+    assert.equal(new Set(patterns).size, 16);
+    assert.equal(new Set(styles.map((s) => JSON.stringify(s))).size, 80);
 
     assert.equal(perfLib.seriesDashArray("solid"), undefined);
     assert.equal(perfLib.seriesDashArray("dashed"), "6 4");
     assert.equal(perfLib.seriesDashArray("dotted"), "2 3");
     assert.equal(perfLib.seriesDashArray("dash-dot"), "7 3 2 3");
     assert.equal(perfLib.seriesDashArray(undefined, true), "6 4");
+  });
+
+  it("shows an isolated duration sample between gaps in a 30-day chart", () => {
+    const dates = Array.from(
+      { length: 30 },
+      (_, index) => `2026-11-${String(index + 1).padStart(2, "0")}`,
+    );
+    const values = dates.map((_, index) => (index === 3 ? 20 : null));
+    const { body } = render(trendChart, {
+      props: {
+        title: "Run duration",
+        subtitle: "",
+        dates,
+        unit: "seconds",
+        series: [{ label: "p50", color: "#38bdf8", values }],
+      },
+    });
+    assert.match(body, /left:10\.34%;top:/);
+  });
+
+  it("offers daily rows even when a duration series has no samples", () => {
+    const { body } = render(trendChart, {
+      props: {
+        title: "Run duration",
+        subtitle: "",
+        dates: ["2026-12-10"],
+        unit: "seconds",
+        series: [{ label: "p50", color: "#38bdf8", values: [null] }],
+      },
+    });
+    assert.match(body, /No samples in this window yet/);
+    assert.match(body, /aria-expanded="false"[^>]*>\s*Table\s*<\/button>/);
+    assert.doesNotMatch(body, /role="slider"/);
   });
 
   it("rejects malformed insight responses at the gRPC boundary", () => {

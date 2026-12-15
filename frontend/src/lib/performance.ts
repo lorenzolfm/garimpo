@@ -176,13 +176,15 @@ export type ChartAnnotation = {
   date: string;
   xRatio: number;
   label: string;
-  tooltip: string;
-  state: InsightStateName;
-  title?: string;
-  before?: string;
-  after?: string | null;
-  delta?: string | null;
-};
+  title: string;
+  before: string;
+} & (
+  | { state: "open" | "tracking"; evaluation: null }
+  | {
+      state: "improved" | "no_change" | "worse";
+      evaluation: { after: string; delta: string };
+    }
+);
 
 export type SeriesMarkerShape = "circle" | "diamond" | "square" | "triangle";
 
@@ -194,23 +196,10 @@ export type WorkerSeriesStyle = {
   markerShape: SeriesMarkerShape;
 };
 
-export type AnnotationAlign = "left" | "center" | "right";
-
 export type AnnotationLayoutItem = {
-  key: string;
-  xRatio: number;
-  xPct: number;
-  align: AnnotationAlign;
+  leftRatio: number;
   row: number;
-  label: string;
-  state: InsightStateName;
-  annotations: ChartAnnotation[];
-};
-
-export type AnnotationLayoutOptions = {
-  minGapRatio?: number;
-  edgePadRatio?: number;
-  maxRows?: number;
+  annotations: [ChartAnnotation, ...ChartAnnotation[]];
 };
 
 const WORKER_COLORS = ["#34d399", "#38bdf8", "#fbbf24", "#c084fc", "#fb7185"] as const;
@@ -227,9 +216,8 @@ const WORKER_MARKER_SHAPES: readonly SeriesMarkerShape[] = [
   "triangle",
 ];
 
-export function seriesDashArray(pattern?: SeriesDashPattern, dashed?: boolean): string | undefined {
-  const resolved: SeriesDashPattern = pattern ?? (dashed ? "dashed" : "solid");
-  switch (resolved) {
+export function seriesDashArray(pattern?: SeriesDashPattern, dashed = false): string | undefined {
+  switch (pattern ?? (dashed ? "dashed" : "solid")) {
     case "solid":
       return undefined;
     case "dashed":
@@ -243,11 +231,11 @@ export function seriesDashArray(pattern?: SeriesDashPattern, dashed?: boolean): 
 
 export function workerSeriesStyle(index: number): WorkerSeriesStyle {
   const safeIndex = Math.max(0, Math.floor(index));
-  const cycle = Math.floor(safeIndex / WORKER_COLORS.length);
+  const cycle = Math.floor(safeIndex / WORKER_MARKER_SHAPES.length);
   return {
     color: WORKER_COLORS[safeIndex % WORKER_COLORS.length],
     dashPattern: WORKER_DASH_PATTERNS[cycle % WORKER_DASH_PATTERNS.length],
-    markerShape: WORKER_MARKER_SHAPES[(safeIndex + cycle) % WORKER_MARKER_SHAPES.length],
+    markerShape: WORKER_MARKER_SHAPES[safeIndex % WORKER_MARKER_SHAPES.length],
   };
 }
 
@@ -476,106 +464,60 @@ export function buildAnnotations(
     const label =
       insight.githubIssueNumber !== null ? `#${insight.githubIssueNumber}` : `i${insight.id}`;
     const before = formatMetricValue(insight.metric, insight.baselineValue);
-    const hasEvaluation =
-      insight.state === "improved" || insight.state === "no_change" || insight.state === "worse";
-    const afterValue = hasEvaluation
-      ? formatMetricValue(insight.metric, insight.evaluation.resultValue)
-      : null;
-    const after = afterValue !== null ? ` -> ${afterValue}` : "";
-    const delta = hasEvaluation
-      ? formatDeltaPercent(insight.baselineValue, insight.evaluation.resultValue, insight.metric)
-      : null;
-    out.push({
+    const anchor = {
       insightId: insight.id,
+      title: insight.title,
       date: anchorDate,
       xRatio,
       label,
-      tooltip: `${insight.title} (${insightStateLabel(insight.state)}: ${before}${after})`,
-      state: insight.state,
-      title: insight.title,
       before,
-      after: afterValue,
-      delta,
-    });
+    };
+    if (insight.state === "open" || insight.state === "tracking") {
+      out.push({ ...anchor, state: insight.state, evaluation: null });
+    } else {
+      const result = insight.evaluation.resultValue;
+      out.push({
+        ...anchor,
+        state: insight.state,
+        evaluation: {
+          after: formatMetricValue(insight.metric, result),
+          delta: formatDeltaPercent(insight.baselineValue, result, insight.metric),
+        },
+      });
+    }
   }
   return out;
 }
 
+const ANNOTATION_SLOT_WIDTH_PX = 80;
+
 export function layoutAnnotations(
   annotations: ChartAnnotation[],
-  options: AnnotationLayoutOptions = {},
-): { items: AnnotationLayoutItem[]; rowCount: number } {
-  if (annotations.length === 0) {
-    return { items: [], rowCount: 0 };
-  }
-
-  const minGapRatio = options.minGapRatio ?? 0.16;
-  const edgePadRatio = options.edgePadRatio ?? 0.08;
-  const maxRows = Math.max(1, Math.floor(options.maxRows ?? 2));
-
-  const sorted = [...annotations].sort((a, b) => {
-    if (a.xRatio !== b.xRatio) {
-      return a.xRatio - b.xRatio;
-    }
-    return a.insightId.localeCompare(b.insightId);
-  });
-
-  const lastInRow: (AnnotationLayoutItem | null)[] = Array.from({ length: maxRows }, () => null);
+  railWidth: number,
+): { items: AnnotationLayoutItem[]; rowCount: number; widthRatio: number } {
+  const widthRatio = railWidth > 0 ? Math.min(1, ANNOTATION_SLOT_WIDTH_PX / railWidth) : 0.25;
+  const sorted = [...annotations].sort(
+    (a, b) => a.xRatio - b.xRatio || a.insightId.localeCompare(b.insightId),
+  );
+  const lastInRow: AnnotationLayoutItem[] = [];
   const items: AnnotationLayoutItem[] = [];
-
   for (const ann of sorted) {
-    const clampedRatio = Math.max(0, Math.min(1, ann.xRatio));
-    let align: AnnotationAlign = "center";
-    if (clampedRatio <= edgePadRatio) {
-      align = "left";
-    } else if (clampedRatio >= 1 - edgePadRatio) {
-      align = "right";
-    }
-    const xPct = Number((clampedRatio * 100).toFixed(2));
-
-    let chosenRow = -1;
-    for (let r = 0; r < maxRows; r += 1) {
-      const prev = lastInRow[r];
-      if (!prev || clampedRatio - prev.xRatio >= minGapRatio) {
-        chosenRow = r;
-        break;
-      }
-    }
-
-    if (chosenRow !== -1) {
-      const item: AnnotationLayoutItem = {
-        key: ann.insightId,
-        xRatio: clampedRatio,
-        xPct,
-        align,
-        row: chosenRow,
-        label: ann.label,
-        state: ann.state,
-        annotations: [ann],
-      };
+    const leftRatio = Math.max(0, Math.min(1 - widthRatio, ann.xRatio - widthRatio / 2));
+    let row = lastInRow.findIndex((item) => item.leftRatio + widthRatio <= leftRatio);
+    if (row === -1) row = lastInRow.length;
+    if (row < 2) {
+      const item: AnnotationLayoutItem = { leftRatio, row, annotations: [ann] };
       items.push(item);
-      lastInRow[chosenRow] = item;
+      lastInRow[row] = item;
     } else {
-      let target = lastInRow[maxRows - 1]!;
-      let bestDist = Math.abs(clampedRatio - target.xRatio);
-      for (let r = 0; r < maxRows; r += 1) {
-        const candidate = lastInRow[r];
-        if (candidate) {
-          const dist = Math.abs(clampedRatio - candidate.xRatio);
-          if (dist < bestDist) {
-            bestDist = dist;
-            target = candidate;
-          }
-        }
-      }
-      target.annotations.push(ann);
-      target.key = target.annotations.map((entry) => entry.insightId).join("+");
-      target.label = `${target.annotations[0].label} +${target.annotations.length - 1}`;
+      const [first, second] = lastInRow;
+      const firstGap = ann.xRatio - first.annotations[0].xRatio;
+      const secondGap = ann.xRatio - second.annotations[0].xRatio;
+      const closest = firstGap < secondGap ? first : second;
+      closest.annotations.push(ann);
     }
   }
-
-  const rowCount = items.reduce((max, item) => Math.max(max, item.row + 1), 0);
-  return { items, rowCount };
+  return { items, rowCount: lastInRow.length, widthRatio };
 }
 
 export function maxSeriesValue(seriesList: (number | null)[][], floor = 1): number {

@@ -20,10 +20,10 @@
     label: string;
     color: string;
     values: (number | null)[];
-    dashed?: boolean;
-    dashPattern?: SeriesDashPattern;
     markerShape?: SeriesMarkerShape;
-  };
+  } & (
+    { dashPattern?: SeriesDashPattern; dashed?: never } | { dashed?: boolean; dashPattern?: never }
+  );
 
   let {
     title,
@@ -53,10 +53,16 @@
   const PAD_Y = 10;
   const INNER_H = PLOT_H - PAD_Y * 2;
 
-  let activeIndex = $state<number | null>(null);
-  let isDragging = $state(false);
-  let showTable = $state(false);
-  let openAnnotationKey = $state<string | null>(null);
+  let activeDate = $state<string | null>(null);
+  const activeIndex = $derived.by(() => {
+    const index = activeDate === null ? -1 : dates.indexOf(activeDate);
+    return index === -1 ? null : index;
+  });
+  let view = $state.raw<{ kind: "chart"; detailId: string | null } | { kind: "table" }>({
+    kind: "chart",
+    detailId: null,
+  });
+  let railWidth = $state(0);
 
   const yMax = $derived.by(() => {
     if (maxOverride !== null) return maxOverride;
@@ -97,11 +103,16 @@
     series.some((item) => item.values.some((v) => v !== null && Number.isFinite(v))),
   );
 
-  const annotationLayout = $derived(layoutAnnotations(annotations));
+  const annotationLayout = $derived(layoutAnnotations(annotations, railWidth));
 
   const openAnnotation = $derived.by((): AnnotationLayoutItem | null => {
-    if (openAnnotationKey === null) return null;
-    return annotationLayout.items.find((item) => item.key === openAnnotationKey) ?? null;
+    const detailId = view.kind === "chart" ? view.detailId : null;
+    if (detailId === null) return null;
+    return (
+      annotationLayout.items.find((item) =>
+        item.annotations.some((ann) => ann.insightId === detailId),
+      ) ?? null
+    );
   });
 
   const annotationsByDate = $derived.by(() => {
@@ -117,14 +128,7 @@
     return map;
   });
 
-  const effectiveIndex = $derived.by(() => {
-    if (dates.length === 0) return 0;
-    if (activeIndex !== null) {
-      return Math.max(0, Math.min(activeIndex, dates.length - 1));
-    }
-    return dates.length - 1;
-  });
-
+  const effectiveIndex = $derived(activeIndex ?? dates.length - 1);
   const readoutDate = $derived(dates[effectiveIndex] ?? "");
   const readoutAnnotations = $derived(annotationsByDate.get(readoutDate) ?? []);
 
@@ -138,7 +142,7 @@
     const annText =
       anns.length > 0
         ? `. Tracked changes: ${anns
-            .map((a) => `${a.label} ${insightStateLabel(a.state)} (${a.title ?? a.tooltip})`)
+            .map((a) => `${a.label} ${insightStateLabel(a.state)} (${a.title})`)
             .join("; ")}`
         : "";
     return `${date}: ${values}${annText}`;
@@ -147,7 +151,7 @@
   const sliderValueText = $derived(buildDateSummary(effectiveIndex));
 
   const liveAnnouncement = $derived(
-    activeIndex !== null && dates[activeIndex] ? `${title}, ${buildDateSummary(activeIndex)}` : "",
+    view.kind === "chart" && activeIndex !== null ? `${title}, ${sliderValueText}` : "",
   );
 
   const xAxisTicks = $derived.by(() => {
@@ -192,34 +196,17 @@
     return rows;
   });
 
-  function markerShapeOf(item: ChartSeries): SeriesMarkerShape {
-    return item.markerShape ?? "circle";
-  }
-
-  function shouldShowStaticMarker(index: number): boolean {
-    if (dates.length <= 14) return true;
-    if (index === 0 || index === dates.length - 1) return true;
-    const step = Math.max(1, Math.ceil(dates.length / 8));
-    return index % step === 0;
-  }
-
-  function shouldRenderPoint(val: number | null, index: number): val is number {
-    return (
-      val !== null &&
-      Number.isFinite(val) &&
-      (index === activeIndex || shouldShowStaticMarker(index))
-    );
-  }
-
-  function pillPositionStyle(item: AnnotationLayoutItem): string {
-    const top = item.row * 28;
-    if (item.align === "left") {
-      return `left:${item.xPct}%;top:${top}px`;
+  function staticMarkers(values: (number | null)[]): { index: number; value: number }[] {
+    const markers = [];
+    const step = values.length <= 14 ? 1 : Math.ceil(values.length / 8);
+    for (const [index, value] of values.entries()) {
+      if (value === null || !Number.isFinite(value)) continue;
+      const isolated = !Number.isFinite(values[index - 1]) && !Number.isFinite(values[index + 1]);
+      if (index % step === 0 || index === values.length - 1 || isolated) {
+        markers.push({ index, value });
+      }
     }
-    if (item.align === "right") {
-      return `right:${(100 - item.xPct).toFixed(2)}%;top:${top}px`;
-    }
-    return `left:${item.xPct}%;top:${top}px;transform:translateX(-50%)`;
+    return markers;
   }
 
   function indexFromPointer(event: PointerEvent): number {
@@ -232,99 +219,126 @@
   }
 
   function handlePointerDown(event: PointerEvent): void {
-    if (dates.length === 0) return;
-    isDragging = true;
-    activeIndex = indexFromPointer(event);
+    if (!event.isPrimary || event.button !== 0) return;
     const el = event.currentTarget as HTMLElement;
-    if (typeof el.setPointerCapture === "function") {
-      try {
-        el.setPointerCapture(event.pointerId);
-      } catch {
-        // Ignore capture failures on synthetic events.
-      }
-    }
+    el.setPointerCapture(event.pointerId);
+    activeDate = dates[indexFromPointer(event)];
   }
 
   function handlePointerMove(event: PointerEvent): void {
-    if (dates.length === 0) return;
-    if (isDragging || event.pointerType === "mouse") {
-      activeIndex = indexFromPointer(event);
+    const el = event.currentTarget as HTMLElement;
+    if (
+      event.isPrimary &&
+      (event.pointerType === "mouse" || el.hasPointerCapture(event.pointerId))
+    ) {
+      activeDate = dates[indexFromPointer(event)];
     }
   }
 
-  function handlePointerUp(): void {
-    isDragging = false;
-  }
-
   function handlePointerLeave(event: PointerEvent): void {
-    if (event.pointerType === "mouse" && !isDragging && openAnnotationKey === null) {
-      activeIndex = null;
+    const el = event.currentTarget as HTMLElement;
+    if (
+      event.pointerType === "mouse" &&
+      !el.hasPointerCapture(event.pointerId) &&
+      !openAnnotation
+    ) {
+      activeDate = null;
     }
   }
 
   function handleScrubFocus(): void {
-    if (dates.length > 0 && activeIndex === null) {
-      activeIndex = dates.length - 1;
-    }
+    activeDate = dates[effectiveIndex];
   }
 
   function handleScrubKeydown(event: KeyboardEvent): void {
     if (dates.length === 0) return;
-    const current = activeIndex ?? dates.length - 1;
+    const current = effectiveIndex;
     switch (event.key) {
+      case "ArrowDown":
       case "ArrowLeft":
         event.preventDefault();
-        activeIndex = Math.max(0, current - 1);
+        activeDate = dates[Math.max(0, current - 1)];
         break;
+      case "ArrowUp":
       case "ArrowRight":
         event.preventDefault();
-        activeIndex = Math.min(dates.length - 1, current + 1);
+        activeDate = dates[Math.min(dates.length - 1, current + 1)];
         break;
       case "Home":
         event.preventDefault();
-        activeIndex = 0;
+        activeDate = dates[0];
         break;
       case "End":
         event.preventDefault();
-        activeIndex = dates.length - 1;
+        activeDate = dates[dates.length - 1];
         break;
       case "Escape":
-        event.preventDefault();
-        if (openAnnotationKey !== null) {
-          openAnnotationKey = null;
-        } else {
-          activeIndex = null;
+        if (openAnnotation === null) {
+          event.preventDefault();
+          activeDate = null;
         }
         break;
     }
   }
 
+  function closeDetails(): void {
+    if (openAnnotation) {
+      document
+        .getElementById(`${uid}-annotation-${openAnnotation.annotations[0].insightId}`)
+        ?.focus();
+    }
+    view = { kind: "chart", detailId: null };
+  }
+
   function handleCardKeydown(event: KeyboardEvent): void {
-    if (event.key === "Escape" && openAnnotationKey !== null) {
+    if (event.key === "Escape" && openAnnotation) {
       event.preventDefault();
-      openAnnotationKey = null;
+      closeDetails();
     }
   }
 
   function toggleAnnotation(item: AnnotationLayoutItem): void {
-    if (openAnnotationKey === item.key) {
-      openAnnotationKey = null;
-      return;
-    }
-    openAnnotationKey = item.key;
-    const annDate = item.annotations[0]?.date;
-    if (annDate) {
-      const idx = dates.indexOf(annDate);
-      if (idx !== -1) {
-        activeIndex = idx;
-      }
+    if (openAnnotation === item) {
+      closeDetails();
+    } else {
+      const [anchor] = item.annotations;
+      view = { kind: "chart", detailId: anchor.insightId };
+      activeDate = anchor.date;
     }
   }
 </script>
 
+{#snippet markerGlyph(shape: SeriesMarkerShape)}
+  {#if shape === "diamond"}
+    <polygon points="5,0.8 9.2,5 5,9.2 0.8,5" />
+  {:else if shape === "square"}
+    <rect x="1.5" y="1.5" width="7" height="7" />
+  {:else if shape === "triangle"}
+    <polygon points="5,0.8 9.2,8.8 0.8,8.8" />
+  {:else}
+    <circle cx="5" cy="5" r="3.8" />
+  {/if}
+{/snippet}
+
+{#snippet plotMarker(item: ChartSeries, index: number, value: number, active: boolean)}
+  <svg
+    width={active ? 10 : 7}
+    height={active ? 10 : 7}
+    viewBox="0 0 10 10"
+    fill={item.color}
+    stroke={active ? "#090a0d" : "none"}
+    stroke-width="1.5"
+    class="absolute -translate-x-1/2 -translate-y-1/2"
+    style={`left:${indexXPct(index).toFixed(2)}%;top:${tickYPct(value).toFixed(2)}%`}
+  >
+    {@render markerGlyph(item.markerShape ?? "circle")}
+  </svg>
+{/snippet}
+
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
-  class="surface-card rounded-card border border-border-default p-4 flex flex-col gap-3"
+  class="surface-card flex min-w-0 flex-col gap-3 rounded-card border border-border-default
+         p-4 wrap-anywhere"
   aria-labelledby={headingId}
   onkeydown={handleCardKeydown}
 >
@@ -337,7 +351,6 @@
     <div class="flex flex-wrap items-center gap-3 font-mono text-[11px] text-fg-secondary">
       {#each series as item (item.key ?? item.label)}
         {@const dash = seriesDashArray(item.dashPattern, item.dashed)}
-        {@const shape = markerShapeOf(item)}
         <span class="inline-flex items-center gap-1.5">
           <svg
             aria-hidden="true"
@@ -356,33 +369,9 @@
               stroke-width="2"
               stroke-dasharray={dash}
             />
-            {#if shape === "diamond"}
-              <polygon
-                points="11,2.2 14.8,6 11,9.8 7.2,6"
-                fill={item.color}
-                stroke="#111318"
-                stroke-width="1"
-              />
-            {:else if shape === "square"}
-              <rect
-                x="8"
-                y="3"
-                width="6"
-                height="6"
-                fill={item.color}
-                stroke="#111318"
-                stroke-width="1"
-              />
-            {:else if shape === "triangle"}
-              <polygon
-                points="11,2 15,9.5 7,9.5"
-                fill={item.color}
-                stroke="#111318"
-                stroke-width="1"
-              />
-            {:else}
-              <circle cx="11" cy="6" r="3.2" fill={item.color} stroke="#111318" stroke-width="1" />
-            {/if}
+            <g transform="translate(6 1)" fill={item.color} stroke="#111318" stroke-width="1">
+              {@render markerGlyph(item.markerShape ?? "circle")}
+            </g>
           </svg>
           <span>{item.label}</span>
         </span>
@@ -395,17 +384,16 @@
         </span>
       {/if}
 
-      {#if hasData}
+      {#if dates.length > 0}
         <button
           type="button"
           onclick={() => {
-            showTable = !showTable;
-            if (showTable) openAnnotationKey = null;
+            view = view.kind === "chart" ? { kind: "table" } : { kind: "chart", detailId: null };
           }}
-          aria-expanded={showTable}
-          aria-controls={tableId}
+          aria-expanded={view.kind === "table"}
+          aria-controls={view.kind === "table" ? tableId : undefined}
           class={`min-h-6 min-w-12 rounded-control border px-2.5 py-1 font-mono text-[11px] ${
-            showTable
+            view.kind === "table"
               ? "border-accent bg-accent/15 text-accent"
               : "border-border-default bg-surface-elevated text-fg-secondary hover:text-fg-primary"
           }`}
@@ -418,16 +406,13 @@
 
   <div class="sr-only" aria-live="polite" aria-atomic="true">{liveAnnouncement}</div>
 
-  {#if !hasData}
-    <div
-      class="flex h-36 items-center justify-center rounded-lg border border-dashed
-             border-border-subtle text-xs text-fg-muted"
-    >
-      No samples in this window yet.
-    </div>
-  {:else if showTable}
+  {#if view.kind === "table" && dates.length > 0}
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users scroll the table here.) -->
     <div
       id={tableId}
+      role="region"
+      aria-labelledby={headingId}
+      tabindex="0"
       class="max-h-64 overflow-auto rounded-lg border border-border-subtle bg-canvas/60"
     >
       <table class="w-full border-collapse text-left font-mono text-[11px] tabular-nums">
@@ -469,6 +454,13 @@
         </tbody>
       </table>
     </div>
+  {:else if !hasData || dates.length === 0}
+    <div
+      class="flex h-36 items-center justify-center rounded-lg border border-dashed
+             border-border-subtle text-xs text-fg-muted"
+    >
+      No samples in this window yet.
+    </div>
   {:else}
     <div
       class="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-border-subtle
@@ -500,25 +492,44 @@
       {#if annotationLayout.items.length > 0}
         <div
           class={`relative ml-14 ${annotationLayout.rowCount > 1 ? "h-14" : "h-7"}`}
+          bind:clientWidth={railWidth}
           data-annotation-rail
         >
-          {#each annotationLayout.items as item (item.key)}
-            {@const stroke = annotationStroke(item.state)}
-            {@const isOpen = openAnnotationKey === item.key}
-            <button
-              type="button"
-              data-annotation={item.annotations[0].insightId}
-              aria-expanded={isOpen}
-              aria-controls={popoverId}
-              onclick={() => toggleAnnotation(item)}
-              style={`${pillPositionStyle(item)};border-color:${stroke};color:${stroke}`}
-              class={`absolute min-h-6 min-w-6 rounded border bg-surface-elevated px-2 py-0.5
-                      font-mono text-[11px] font-medium leading-none whitespace-nowrap ${
-                        isOpen ? "ring-2 ring-accent ring-offset-1 ring-offset-surface" : ""
-                      }`}
+          {#each annotationLayout.items as item (item.annotations[0].insightId)}
+            {@const anchor = item.annotations[0]}
+            {@const stroke = annotationStroke(anchor.state)}
+            {@const extra = item.annotations.length - 1}
+            {@const isOpen = item === openAnnotation}
+            <div
+              class="absolute flex"
+              style:left={`${100 * item.leftRatio}%`}
+              style:width={`${100 * annotationLayout.widthRatio}%`}
+              style:top={`${item.row * 28}px`}
+              style:justify-content={item.leftRatio === 0
+                ? "start"
+                : item.leftRatio === 1 - annotationLayout.widthRatio
+                  ? "end"
+                  : "center"}
             >
-              {item.label}
-            </button>
+              <button
+                id={`${uid}-annotation-${anchor.insightId}`}
+                type="button"
+                data-annotation={anchor.insightId}
+                aria-expanded={isOpen}
+                aria-controls={isOpen ? popoverId : undefined}
+                onclick={() => toggleAnnotation(item)}
+                style:border-color={stroke}
+                style:color={stroke}
+                class={`flex max-w-full min-h-6 min-w-6 items-center gap-1 rounded border
+                        bg-surface-elevated px-2 py-0.5 font-mono text-[11px] font-medium
+                        leading-none whitespace-nowrap ${
+                          isOpen ? "ring-2 ring-accent ring-offset-1 ring-offset-surface" : ""
+                        }`}
+              >
+                <span class="truncate">{anchor.label}</span>
+                {#if extra > 0}<span>+{extra}</span>{/if}
+              </button>
+            </div>
           {/each}
         </div>
       {/if}
@@ -545,28 +556,29 @@
                     <span class="font-semibold text-fg-primary">{ann.label}</span>
                     <span class="text-fg-muted">{ann.date}</span>
                   </div>
-                  <p class="font-medium text-fg-primary">{ann.title ?? ann.tooltip}</p>
-                  {#if ann.before}
-                    <div
-                      class="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-fg-secondary"
-                    >
-                      <span>Before: <strong class="text-fg-primary">{ann.before}</strong></span>
-                      {#if ann.after}
-                        <span>After: <strong class="text-fg-primary">{ann.after}</strong></span>
-                      {/if}
-                      {#if ann.delta}
-                        <span>Delta: <strong class="text-fg-primary">{ann.delta}</strong></span>
-                      {/if}
-                    </div>
-                  {/if}
+                  <p class="font-medium text-fg-primary">{ann.title}</p>
+                  <div
+                    class="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-fg-secondary"
+                  >
+                    <span>Before: <strong class="text-fg-primary">{ann.before}</strong></span>
+                    {#if ann.evaluation}
+                      <span
+                        >After: <strong class="text-fg-primary">{ann.evaluation.after}</strong
+                        ></span
+                      >
+
+                      <span
+                        >Delta: <strong class="text-fg-primary">{ann.evaluation.delta}</strong
+                        ></span
+                      >
+                    {/if}
+                  </div>
                 </div>
               {/each}
             </div>
             <button
               type="button"
-              onclick={() => {
-                openAnnotationKey = null;
-              }}
+              onclick={closeDetails}
               aria-label="Close insight details"
               class="min-h-6 min-w-6 shrink-0 rounded-control border border-border-default
                      bg-surface px-1.5 font-mono text-[11px] text-fg-secondary
@@ -666,55 +678,15 @@
 
           <div class="pointer-events-none absolute inset-0" aria-hidden="true">
             {#each series as item (item.key ?? item.label)}
-              {@const shape = markerShapeOf(item)}
-              {#each item.values as val, i (i)}
-                {#if shouldRenderPoint(val, i)}
-                  {@const isActive = i === activeIndex}
-                  {@const size = isActive ? 10 : 7}
-                  <svg
-                    width={size}
-                    height={size}
-                    viewBox="0 0 10 10"
-                    class="absolute -translate-x-1/2 -translate-y-1/2"
-                    style={`left:${indexXPct(i).toFixed(2)}%;top:${tickYPct(val).toFixed(2)}%`}
-                  >
-                    {#if shape === "diamond"}
-                      <polygon
-                        points="5,0.8 9.2,5 5,9.2 0.8,5"
-                        fill={item.color}
-                        stroke={isActive ? "#090a0d" : "none"}
-                        stroke-width={isActive ? "1.5" : "0"}
-                      />
-                    {:else if shape === "square"}
-                      <rect
-                        x="1.5"
-                        y="1.5"
-                        width="7"
-                        height="7"
-                        fill={item.color}
-                        stroke={isActive ? "#090a0d" : "none"}
-                        stroke-width={isActive ? "1.5" : "0"}
-                      />
-                    {:else if shape === "triangle"}
-                      <polygon
-                        points="5,0.8 9.2,8.8 0.8,8.8"
-                        fill={item.color}
-                        stroke={isActive ? "#090a0d" : "none"}
-                        stroke-width={isActive ? "1.5" : "0"}
-                      />
-                    {:else}
-                      <circle
-                        cx="5"
-                        cy="5"
-                        r="3.8"
-                        fill={item.color}
-                        stroke={isActive ? "#090a0d" : "none"}
-                        stroke-width={isActive ? "1.5" : "0"}
-                      />
-                    {/if}
-                  </svg>
-                {/if}
+              {#each staticMarkers(item.values) as marker (marker.index)}
+                {@render plotMarker(item, marker.index, marker.value, false)}
               {/each}
+              {#if activeIndex !== null}
+                {@const value = item.values[activeIndex]}
+                {#if value !== null && Number.isFinite(value)}
+                  {@render plotMarker(item, activeIndex, value, true)}
+                {/if}
+              {/if}
             {/each}
           </div>
 
@@ -730,8 +702,6 @@
             onkeydown={handleScrubKeydown}
             onpointerdown={handlePointerDown}
             onpointermove={handlePointerMove}
-            onpointerup={handlePointerUp}
-            onpointercancel={handlePointerUp}
             onpointerleave={handlePointerLeave}
             class="absolute inset-0 cursor-crosshair touch-pan-y rounded-lg"
             data-scrub-layer
@@ -740,16 +710,23 @@
       </div>
 
       <div
-        class="ml-14 flex justify-between px-0.5 font-mono text-[11px] tabular-nums
-               text-fg-muted select-none"
+        class="@container relative ml-14 h-4 font-mono text-[11px] tabular-nums
+               text-fg-muted whitespace-nowrap select-none"
         aria-hidden="true"
         data-x-axis
       >
         {#each xAxisTicks as tick (tick.index)}
           <span
-            class={`${tick.compactOnly ? "hidden sm:inline" : "inline"} ${
-              activeIndex === tick.index ? "font-medium text-accent" : ""
-            }`}
+            style:left={`${indexXPct(tick.index)}%`}
+            class={`absolute ${tick.compactOnly ? "hidden @min-[20rem]:inline" : "inline"} ${
+              dates.length === 1
+                ? "-translate-x-1/2"
+                : tick.index === 0
+                  ? ""
+                  : tick.index === dates.length - 1
+                    ? "-translate-x-full"
+                    : "-translate-x-1/2"
+            } ${activeIndex === tick.index ? "font-medium text-accent" : ""}`}
           >
             {tick.label}
           </span>
