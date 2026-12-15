@@ -1,80 +1,52 @@
 macro_rules! diesel_ids {
     ($($id:ident($integer:ty) as $sql:ident),+ $(,)?) => {
         $(
-            #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-            #[derive(diesel::expression::AsExpression, diesel::deserialize::FromSqlRow)]
-            #[diesel(sql_type = diesel::sql_types::$sql)]
-            pub struct $id($integer);
-
-            impl std::ops::Deref for $id {
-                type Target = $integer;
-
-                fn deref(&self) -> &Self::Target {
-                    &self.0
-                }
-            }
-
-            impl diesel::deserialize::FromSql<diesel::sql_types::$sql, diesel::pg::Pg> for $id {
-                fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-                    diesel::deserialize::FromSql::<
-                        diesel::sql_types::$sql,
-                        diesel::pg::Pg,
-                    >::from_sql(bytes)
-                    .map(Self)
-                }
-            }
-
-            impl diesel::serialize::ToSql<diesel::sql_types::$sql, diesel::pg::Pg> for $id {
-                fn to_sql<'bytes>(
-                    &'bytes self,
-                    out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-                ) -> diesel::serialize::Result {
-                    diesel::serialize::ToSql::<diesel::sql_types::$sql, diesel::pg::Pg>::to_sql(
-                        &self.0,
-                        &mut out.reborrow(),
-                    )
-                }
-            }
+            diesel_ids!(@id $id($integer), diesel::sql_types::$sql, $sql, |value| Ok(Self(value)));
         )+
     };
     ($($id:ident(i64) as $sql:ty => $domain:literal),+ $(,)?) => {
         $(
-            #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-            #[derive(diesel::expression::AsExpression, diesel::deserialize::FromSqlRow)]
-            #[diesel(sql_type = $sql)]
-            pub struct $id(i64);
-
-            impl std::ops::Deref for $id {
-                type Target = i64;
-
-                fn deref(&self) -> &Self::Target {
-                    &self.0
-                }
-            }
-
-            impl diesel::deserialize::FromSql<$sql, diesel::pg::Pg> for $id {
-                fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-                    let value: i64 = diesel::deserialize::FromSql::<
-                        diesel::sql_types::BigInt,
-                        diesel::pg::Pg,
-                    >::from_sql(bytes)?;
-                    Self::try_from(value)
-                        .map_err(|error| format!(concat!("a ", $domain, " that {}"), error).into())
-                }
-            }
-
-            impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $id {
-                fn to_sql<'bytes>(
-                    &'bytes self,
-                    out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-                ) -> diesel::serialize::Result {
-                    diesel::serialize::ToSql::<diesel::sql_types::BigInt, diesel::pg::Pg>::to_sql(
-                        &self.0,
-                        &mut out.reborrow(),
-                    )
-                }
-            }
+            diesel_ids!(@id $id(i64), $sql, BigInt, |value| {
+                Self::try_from(value)
+                    .map_err(|error| format!(concat!("a ", $domain, " that {}"), error).into())
+            });
         )+
+    };
+    (@id $id:ident($integer:ty), $sql:ty, $wire:ident, |$value:ident| $decode:expr) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(diesel::expression::AsExpression, diesel::deserialize::FromSqlRow)]
+        #[diesel(sql_type = $sql)]
+        pub struct $id($integer);
+
+        impl std::ops::Deref for $id {
+            type Target = $integer;
+
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+
+        impl diesel::deserialize::FromSql<$sql, diesel::pg::Pg> for $id {
+            fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+                let $value: $integer = diesel::deserialize::FromSql::<
+                    diesel::sql_types::$wire,
+                    diesel::pg::Pg,
+                >::from_sql(bytes)?;
+                $decode
+            }
+        }
+
+        impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $id {
+            fn to_sql<'bytes>(
+                &'bytes self,
+                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+            ) -> diesel::serialize::Result {
+                diesel::serialize::ToSql::<diesel::sql_types::$wire, diesel::pg::Pg>::to_sql(
+                    &self.0,
+                    &mut out.reborrow(),
+                )
+            }
+        }
     };
 }
 

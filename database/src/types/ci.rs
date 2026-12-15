@@ -1494,8 +1494,8 @@ mod tests {
         };
 
         assert_eq!(
-            read_labels(&[Some("linux"), Some("x86_64")]).unwrap().to_strings(),
-            vec!["linux".to_owned(), "x86_64".to_owned()],
+            read_labels(&[Some("x86_64"), Some("linux")]).unwrap().to_strings(),
+            vec!["x86_64".to_owned(), "linux".to_owned()],
         );
         assert_eq!(
             read_labels(&[Some("linux"), None]).unwrap_err().to_string(),
@@ -1507,8 +1507,8 @@ mod tests {
         );
 
         assert_eq!(
-            read_deps(&[Some("build"), Some("test")]).unwrap().to_strings(),
-            vec!["build".to_owned(), "test".to_owned()],
+            read_deps(&[Some("test"), Some("build")]).unwrap().to_strings(),
+            vec!["test".to_owned(), "build".to_owned()],
         );
         assert_eq!(
             read_deps(&[Some("build"), None]).unwrap_err().to_string(),
