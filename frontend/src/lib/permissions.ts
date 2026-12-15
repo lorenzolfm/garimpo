@@ -18,13 +18,18 @@ export const PERMISSION_EXPIRY_MIN_MS = 1_000;
 export const PERMISSION_EXPIRY_MAX_HOURS = 8760;
 export const PERMISSION_EXPIRY_MAX_MS = PERMISSION_EXPIRY_MAX_HOURS * 60 * 60 * 1_000;
 
+export const ADMIN_ERROR_FORBIDDEN = "the admin holds no live grant of this RPC";
 export const ADMIN_ERROR_NO_ADMIN = "public_id: no admin has it";
 export const ADMIN_ERROR_NO_ACTIVE_ADMIN = "public_id: no active admin has it";
 export const ADMIN_ERROR_TO_ONESELF = "public_id: no admin grants to themselves";
 export const ADMIN_ERROR_ALREADY_GRANTED = "the admin holds a live grant of that RPC already";
 export const ADMIN_ERROR_NO_LIVE_GRANT = "the admin holds no live grant of that RPC";
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUIDV7_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const ISO_8601_TIMESTAMP_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
+
+export type AdminPublicId = string & { readonly __brand: "AdminPublicId" };
 
 export type PermissionExpiryInput = { kind: "never" } | { kind: "expires_at"; expiresAt: Date };
 
@@ -39,8 +44,54 @@ export function isPermissionedAdminMethod(value: unknown): value is Permissioned
   );
 }
 
-export function isValidAdminPublicId(value: unknown): value is string {
-  return typeof value === "string" && UUID_PATTERN.test(value.trim());
+export function parseAdminPublicId(value: unknown): AdminPublicId | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (!UUIDV7_PATTERN.test(trimmed)) {
+    return null;
+  }
+  return trimmed.toLowerCase() as AdminPublicId;
+}
+
+export function isValidAdminPublicId(value: unknown): value is AdminPublicId {
+  return typeof value === "string" && UUIDV7_PATTERN.test(value);
+}
+
+function parseStrictIso8601Ms(value: string): number | null {
+  const match = ISO_8601_TIMESTAMP_PATTERN.exec(value);
+  if (!match) {
+    return null;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const zone = match[8];
+
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+  const calendarCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calendarCheck.getUTCFullYear() !== year ||
+    calendarCheck.getUTCMonth() !== month - 1 ||
+    calendarCheck.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  if (zone !== "Z") {
+    const offsetHour = Number(zone.slice(1, 3));
+    const offsetMinute = Number(zone.slice(4, 6));
+    if (offsetHour > 23 || offsetMinute > 59) {
+      return null;
+    }
+  }
+  const parsedMs = Date.parse(value);
+  return Number.isFinite(parsedMs) ? parsedMs : null;
 }
 
 export function shortRpcName(method: string): string {
@@ -57,6 +108,9 @@ export function validatePermissionExpiry(
   raw: unknown,
   nowMs: number = Date.now(),
 ): PermissionExpiryParseResult {
+  if (!Number.isFinite(nowMs)) {
+    throw new RangeError("validatePermissionExpiry requires a finite nowMs timestamp");
+  }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     return { ok: false, error: "Select a valid expiry option." };
   }
@@ -68,8 +122,8 @@ export function validatePermissionExpiry(
     if (typeof record.expiresAt !== "string" || record.expiresAt.trim().length === 0) {
       return { ok: false, error: "Enter a valid future expiry timestamp." };
     }
-    const parsedMs = Date.parse(record.expiresAt);
-    if (!Number.isFinite(parsedMs)) {
+    const parsedMs = parseStrictIso8601Ms(record.expiresAt.trim());
+    if (parsedMs === null) {
       return { ok: false, error: "Expiry must be a valid ISO-8601 timestamp." };
     }
     const deltaMs = parsedMs - nowMs;
@@ -100,7 +154,7 @@ export function formatPermissionActionError(
   rawMessage: string,
   isPermissionDenied: boolean,
 ): FormattedPermissionError {
-  if (isPermissionDenied) {
+  if (isPermissionDenied && rawMessage === ADMIN_ERROR_FORBIDDEN) {
     const requiredPermission =
       action === "grant" ? GRANT_PERMISSION_METHOD : REVOKE_PERMISSION_METHOD;
     const verb = action === "grant" ? "grant" : "revoke";
@@ -134,5 +188,6 @@ export function formatPermissionActionError(
         "It may have already expired or been revoked.",
     };
   }
-  return { message: rawMessage };
+  const trimmed = rawMessage.trim();
+  return { message: trimmed.length > 0 ? trimmed : "Permission request failed. Please try again." };
 }

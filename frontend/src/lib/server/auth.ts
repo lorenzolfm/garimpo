@@ -5,6 +5,8 @@ import {
   PERMISSIONED_ADMIN_METHODS,
   REVOKE_PERMISSION_METHOD,
   SET_CRON_ENABLED_METHOD,
+  isPermissionedAdminMethod,
+  isValidAdminPublicId,
   type PermissionExpiryInput,
   type PermissionedAdminMethod,
 } from "$lib/permissions";
@@ -366,6 +368,9 @@ export function parseStepUpProof(
     if (typeof stepUp.password !== "string" || stepUp.password.length === 0) {
       return { ok: false, error: "Current password is required." };
     }
+    if (Buffer.byteLength(stepUp.password, "utf8") > MAX_PASSWORD_BYTES) {
+      return { ok: false, error: `Current password must be at most ${MAX_PASSWORD_BYTES} bytes.` };
+    }
     const kindRaw = stepUp.secondFactorKind ?? "none";
     const codeRaw = stepUp.secondFactorCode ?? "";
     if (typeof kindRaw !== "string" || typeof codeRaw !== "string") {
@@ -392,6 +397,10 @@ function dateToTimestamp(date: Date): Timestamp {
   invariant(Number.isFinite(ms), "dateToTimestamp requires a valid Date");
   const seconds = Math.floor(ms / 1_000);
   const nanos = (ms - seconds * 1_000) * 1_000_000;
+  invariant(
+    Number.isInteger(nanos) && nanos >= 0 && nanos < 1_000_000_000,
+    "dateToTimestamp produced out-of-range nanos",
+  );
   return { seconds: BigInt(seconds), nanos };
 }
 
@@ -773,6 +782,7 @@ function summarizePermission(permission: Permission, nowMs: number): PermissionS
     status = { kind: "active" };
   }
 
+  invariant(permission.method.length > 0, "ListPermissions returned an empty method");
   return {
     method: permission.method,
     grantedAt: timestampToIso(permission.grantedAt),
@@ -788,12 +798,23 @@ export async function grantPermission(
   expiry: PermissionExpiryInput,
   proof: StepUpProof,
 ): Promise<void> {
-  invariant(publicId.length > 0, "grantPermission requires non-empty publicId");
+  invariant(isValidAdminPublicId(publicId), "grantPermission requires a valid UUIDv7 publicId");
+  invariant(isPermissionedAdminMethod(method), "grantPermission requires a permissioned method");
+  invariant(proof.by.oneofKind !== undefined, "grantPermission requires a step-up proof");
   const client = admin();
-  const protoExpiry =
-    expiry.kind === "never"
-      ? { oneofKind: "never" as const, never: {} }
-      : { oneofKind: "expiresAt" as const, expiresAt: dateToTimestamp(expiry.expiresAt) };
+  let protoExpiry:
+    | { oneofKind: "never"; never: Record<string, never> }
+    | { oneofKind: "expiresAt"; expiresAt: Timestamp };
+  switch (expiry.kind) {
+    case "never":
+      protoExpiry = { oneofKind: "never", never: {} };
+      break;
+    case "expires_at":
+      protoExpiry = { oneofKind: "expiresAt", expiresAt: dateToTimestamp(expiry.expiresAt) };
+      break;
+    default:
+      assertNever(expiry);
+  }
   await unary(
     client,
     client.grantPermission,
@@ -813,7 +834,9 @@ export async function revokePermission(
   method: PermissionedAdminMethod,
   proof: StepUpProof,
 ): Promise<void> {
-  invariant(publicId.length > 0, "revokePermission requires non-empty publicId");
+  invariant(isValidAdminPublicId(publicId), "revokePermission requires a valid UUIDv7 publicId");
+  invariant(isPermissionedAdminMethod(method), "revokePermission requires a permissioned method");
+  invariant(proof.by.oneofKind !== undefined, "revokePermission requires a step-up proof");
   const client = admin();
   await unary(
     client,
@@ -831,7 +854,7 @@ export async function listPermissions(
   token: string,
   publicId: string,
 ): Promise<PermissionListResult> {
-  invariant(publicId.length > 0, "listPermissions requires non-empty publicId");
+  invariant(isValidAdminPublicId(publicId), "listPermissions requires a valid UUIDv7 publicId");
   const client = admin();
   const metadata = authMetadata(token);
   const nowMs = Date.now();

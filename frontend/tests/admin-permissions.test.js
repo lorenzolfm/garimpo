@@ -85,7 +85,6 @@ describe("parseStepUpProof", () => {
       kind: "password",
       password: "correct-horse-battery-staple",
       secondFactorKind: "none",
-      secondFactorCode: "",
     });
     assert.equal(none.ok, true);
     assert.equal(none.proof.by.oneofKind, "password");
@@ -115,10 +114,35 @@ describe("parseStepUpProof", () => {
     assert.equal(parsed.proof.by.oneofKind, "passkey");
   });
 
-  it("rejects missing or invalid step-up payloads", () => {
+  it("rejects missing, oversized, or invalid step-up payloads", () => {
     assert.equal(auth.parseStepUpProof(null).ok, false);
     assert.equal(auth.parseStepUpProof({ kind: "password", password: "" }).ok, false);
+    assert.equal(
+      auth.parseStepUpProof({
+        kind: "password",
+        password: "a".repeat(auth.MAX_PASSWORD_BYTES + 1),
+      }).ok,
+      false,
+    );
     assert.equal(auth.parseStepUpProof({ kind: "unknown" }).ok, false);
+  });
+});
+
+describe("parseAdminPublicId and isValidAdminPublicId", () => {
+  it("accepts RFC 4122 UUIDv7 and normalizes to lowercase", () => {
+    assert.equal(permissions.parseAdminPublicId(`  ${OTHER_ID.toUpperCase()}  `), OTHER_ID);
+    assert.equal(permissions.isValidAdminPublicId(OTHER_ID), true);
+    assert.equal(permissions.isValidAdminPublicId(` ${OTHER_ID} `), false);
+  });
+
+  it("rejects non-v7 UUIDs and invalid strings", () => {
+    const uuidv4 = "550e8400-e29b-41d4-a716-446655440000";
+    const nilUuid = "00000000-0000-0000-0000-000000000000";
+    const badVariant = "0195c4e2-7b1a-7d3e-0f20-4c8b1a92e601";
+    assert.equal(permissions.parseAdminPublicId(uuidv4), null);
+    assert.equal(permissions.parseAdminPublicId(nilUuid), null);
+    assert.equal(permissions.parseAdminPublicId(badVariant), null);
+    assert.equal(permissions.isValidAdminPublicId(uuidv4), false);
   });
 });
 
@@ -169,15 +193,73 @@ describe("validatePermissionExpiry", () => {
       permissions.validatePermissionExpiry({ kind: "expires_at", expiresAt: "not-a-date" }, now).ok,
       false,
     );
+
+    assert.equal(
+      permissions.validatePermissionExpiry({ kind: "expires_at", expiresAt: "Jan 1 2027" }, now).ok,
+      false,
+    );
+
+    assert.equal(
+      permissions.validatePermissionExpiry(
+        { kind: "expires_at", expiresAt: "2027-02-31T00:00:00.000Z" },
+        now,
+      ).ok,
+      false,
+    );
+
+    assert.throws(
+      () => permissions.validatePermissionExpiry({ kind: "never" }, Number.NaN),
+      RangeError,
+    );
   });
 });
 
 describe("formatPermissionActionError", () => {
-  it("maps backend RBAC error codes to plain-language recovery copy", () => {
-    const denied = permissions.formatPermissionActionError("grant", "denied", true);
+  it("maps missing RBAC grant PERMISSION_DENIED to missing-grant copy", () => {
+    const denied = permissions.formatPermissionActionError(
+      "grant",
+      permissions.ADMIN_ERROR_FORBIDDEN,
+      true,
+    );
     assert.equal(denied.requiredPermission, auth.GRANT_PERMISSION_METHOD);
     assert.match(denied.message, /do not have permission/i);
 
+    const revokeDenied = permissions.formatPermissionActionError(
+      "revoke",
+      permissions.ADMIN_ERROR_FORBIDDEN,
+      true,
+    );
+    assert.equal(revokeDenied.requiredPermission, auth.REVOKE_PERMISSION_METHOD);
+    assert.match(revokeDenied.message, /do not have permission/i);
+  });
+
+  it("preserves step-up PERMISSION_DENIED errors without claiming missing RBAC grant", () => {
+    const wrongCreds = permissions.formatPermissionActionError(
+      "grant",
+      "the password or the second factor is wrong",
+      true,
+    );
+    assert.equal(wrongCreds.requiredPermission, undefined);
+    assert.equal(wrongCreds.message, "the password or the second factor is wrong");
+
+    const lockedOut = permissions.formatPermissionActionError(
+      "revoke",
+      "the admin is locked out after failed sign-ins: try again later",
+      true,
+    );
+    assert.equal(lockedOut.requiredPermission, undefined);
+    assert.match(lockedOut.message, /locked out/);
+
+    const wrongPasskey = permissions.formatPermissionActionError(
+      "grant",
+      "passkey: the assertion isn't of a live passkey of the admin",
+      true,
+    );
+    assert.equal(wrongPasskey.requiredPermission, undefined);
+    assert.match(wrongPasskey.message, /passkey/);
+  });
+
+  it("maps backend RBAC error codes to plain-language recovery copy", () => {
     const noAdmin = permissions.formatPermissionActionError(
       "grant",
       permissions.ADMIN_ERROR_NO_ACTIVE_ADMIN,
@@ -304,6 +386,66 @@ describe("grant and revoke endpoint validation", () => {
     const response = await revokeRoute.POST(/** @type {any} */ ({ request, locals: authedLocals }));
     assert.equal(response.status, 400);
   });
+
+  it("rejects non-UUIDv7 publicId on grant and revoke with 400", async () => {
+    const uuidv4 = "550e8400-e29b-41d4-a716-446655440000";
+    const grantReq = new Request("https://garimpo.local/admin/permissions/grant", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        publicId: uuidv4,
+        method: auth.SET_CRON_ENABLED_METHOD,
+        expiry: { kind: "never" },
+        stepUp: { kind: "password", password: "secret-password-123" },
+      }),
+    });
+    const grantRes = await grantRoute.POST(
+      /** @type {any} */ ({ request: grantReq, locals: authedLocals }),
+    );
+    assert.equal(grantRes.status, 400);
+
+    const revokeReq = new Request("https://garimpo.local/admin/permissions/revoke", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        publicId: uuidv4,
+        method: auth.SET_CRON_ENABLED_METHOD,
+        stepUp: { kind: "password", password: "secret-password-123" },
+      }),
+    });
+    const revokeRes = await revokeRoute.POST(
+      /** @type {any} */ ({ request: revokeReq, locals: authedLocals }),
+    );
+    assert.equal(revokeRes.status, 400);
+  });
+
+  it("returns 403 when session requires password change on grant and revoke", async () => {
+    const mustChangeLocals = {
+      session: {
+        status: "must_change_password",
+        token: "valid-token",
+      },
+    };
+    const grantReq = new Request("https://garimpo.local/admin/permissions/grant", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    const grantRes = await grantRoute.POST(
+      /** @type {any} */ ({ request: grantReq, locals: mustChangeLocals }),
+    );
+    assert.equal(grantRes.status, 403);
+
+    const revokeReq = new Request("https://garimpo.local/admin/permissions/revoke", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    const revokeRes = await revokeRoute.POST(
+      /** @type {any} */ ({ request: revokeReq, locals: mustChangeLocals }),
+    );
+    assert.equal(revokeRes.status, 403);
+  });
 });
 
 describe("/admin/permissions page SSR", () => {
@@ -314,6 +456,7 @@ describe("/admin/permissions page SSR", () => {
           pageTitle: "Admin Permissions",
           selfPublicId: SELF_ID,
           targetPublicId: OTHER_ID,
+          targetValid: true,
           isSelf: false,
           hasPasskeys: true,
           permissions: {
@@ -355,6 +498,7 @@ describe("/admin/permissions page SSR", () => {
           pageTitle: "Admin Permissions",
           selfPublicId: SELF_ID,
           targetPublicId: SELF_ID,
+          targetValid: true,
           isSelf: true,
           hasPasskeys: false,
           permissions: { status: "ok", truncated: false, items: [] },
@@ -363,28 +507,51 @@ describe("/admin/permissions page SSR", () => {
     });
     assert.match(body, /Viewing your own grants/);
     assert.match(body, /Admins cannot grant permissions to themselves/);
-    assert.match(body, /disabled/);
+    assert.match(body, /<button[^>]*\sdisabled(?:="")?[\s>]/);
   });
 
-  it("renders forbidden and not_found states with plain-language copy", () => {
+  it("blocks grant on invalid target and not_found, but keeps grant enabled on forbidden", () => {
+    const invalidTarget = render(permissionsPage, {
+      props: {
+        data: {
+          pageTitle: "Admin Permissions",
+          selfPublicId: SELF_ID,
+          targetPublicId: "not-a-uuid",
+          targetValid: false,
+          isSelf: false,
+          hasPasskeys: null,
+          permissions: {
+            status: "error",
+            message: "Enter a valid admin public ID (UUIDv7).",
+          },
+        },
+      },
+    });
+    assert.match(invalidTarget.body, /Invalid public ID/);
+    assert.doesNotMatch(invalidTarget.body, /Viewing another admin/);
+    assert.match(invalidTarget.body, /Enter a valid admin public ID \(UUIDv7\) above/);
+    assert.match(invalidTarget.body, /<button[^>]*\sdisabled(?:="")?[\s>]/);
+
     const forbidden = render(permissionsPage, {
       props: {
         data: {
           pageTitle: "Admin Permissions",
           selfPublicId: SELF_ID,
           targetPublicId: OTHER_ID,
+          targetValid: true,
           isSelf: false,
           hasPasskeys: false,
           permissions: {
             status: "forbidden",
             requiredPermission: auth.LIST_PERMISSIONS_METHOD,
-            message: "the admin holds no live grant of this RPC",
+            message: permissions.ADMIN_ERROR_FORBIDDEN,
           },
         },
       },
     });
     assert.match(forbidden.body, /Permission required to list grants/);
     assert.match(forbidden.body, /\/garimpo\.admin\.v1\.AdminService\/ListPermissions/);
+    assert.doesNotMatch(forbidden.body, /<button[^>]*\sdisabled(?:="")?[\s>]/);
 
     const notFound = render(permissionsPage, {
       props: {
@@ -392,6 +559,7 @@ describe("/admin/permissions page SSR", () => {
           pageTitle: "Admin Permissions",
           selfPublicId: SELF_ID,
           targetPublicId: OTHER_ID,
+          targetValid: true,
           isSelf: false,
           hasPasskeys: false,
           permissions: {
@@ -402,5 +570,7 @@ describe("/admin/permissions page SSR", () => {
       },
     });
     assert.match(notFound.body, /Admin not found/);
+    assert.match(notFound.body, /No admin account matches this public ID/);
+    assert.match(notFound.body, /<button[^>]*\sdisabled(?:="")?[\s>]/);
   });
 });

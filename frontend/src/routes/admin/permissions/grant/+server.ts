@@ -1,7 +1,7 @@
 import {
   formatPermissionActionError,
   isPermissionedAdminMethod,
-  isValidAdminPublicId,
+  parseAdminPublicId,
   validatePermissionExpiry,
 } from "$lib/permissions";
 import { grantPermission, isPlainObject, parseStepUpProof } from "$lib/server/auth";
@@ -10,8 +10,11 @@ import { json } from "@sveltejs/kit";
 import type { RequestHandler } from "./$types";
 
 export const POST: RequestHandler = async ({ request, locals }) => {
-  if (locals.session?.status !== "authenticated") {
+  if (!locals.session) {
     return json({ error: "Authentication required." }, { status: 401 });
+  }
+  if (locals.session.status !== "authenticated") {
+    return json({ error: "Password change required." }, { status: 403 });
   }
 
   let body: unknown;
@@ -25,12 +28,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     return json({ error: "Invalid request payload." }, { status: 400 });
   }
 
-  const publicId = typeof body.publicId === "string" ? body.publicId.trim() : "";
-  if (!isValidAdminPublicId(publicId)) {
-    return json({ error: "Enter a valid target admin public ID (UUID)." }, { status: 400 });
+  const publicId = parseAdminPublicId(body.publicId);
+  if (publicId === null) {
+    return json({ error: "Enter a valid target admin public ID (UUIDv7)." }, { status: 400 });
   }
 
-  if (publicId.toLowerCase() === locals.session.publicId.toLowerCase()) {
+  if (publicId === locals.session.publicId.toLowerCase()) {
     return json(
       {
         error:

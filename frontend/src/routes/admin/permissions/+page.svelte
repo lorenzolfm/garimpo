@@ -10,6 +10,8 @@
   import {
     LIST_PERMISSIONS_METHOD,
     PERMISSIONED_ADMIN_METHODS,
+    isPermissionedAdminMethod,
+    isValidAdminPublicId,
     rpcServicePath,
     shortRpcName,
     validatePermissionExpiry,
@@ -21,20 +23,25 @@
   import type { PageData } from "./$types";
 
   type ExpiryPreset = "never" | "24h" | "7d" | "30d" | "custom";
+  type RelativeExpiryPreset = Exclude<ExpiryPreset, "never" | "custom">;
+
+  type PendingGrantExpiry =
+    | { kind: "never" }
+    | { kind: "preset"; preset: RelativeExpiryPreset }
+    | { kind: "custom"; expiresAtIso: string };
 
   type PendingAction =
     | {
         kind: "grant";
         publicId: string;
         method: PermissionedAdminMethod;
-        expiryPreset: ExpiryPreset;
-        customExpiryIso: string | null;
+        expiry: PendingGrantExpiry;
         expiryLabel: string;
       }
     | {
         kind: "revoke";
         publicId: string;
-        method: string;
+        method: PermissionedAdminMethod;
       };
 
   const EXPIRY_PRESETS: Array<{ id: ExpiryPreset; label: string; title: string }> = [
@@ -69,7 +76,7 @@
 
   onMount(() => {
     webauthnSupported = isWebAuthnSupported();
-    if (webauthnSupported && data.hasPasskeys) {
+    if (webauthnSupported && data.hasPasskeys === true) {
       preferredStepUp = "passkey";
     }
     nowTick = Date.now();
@@ -132,7 +139,11 @@
     };
   });
 
-  const canOpenGrantModal = $derived(!data.isSelf && expiryPreview.valid);
+  const targetValid = $derived(data.targetValid ?? isValidAdminPublicId(data.targetPublicId));
+  const targetNotFound = $derived(data.permissions.status === "not_found");
+  const canOpenGrantModal = $derived(
+    targetValid && !data.isSelf && !targetNotFound && expiryPreview.valid,
+  );
 
   const modalSummary = $derived.by((): StepUpSummaryItem[] => {
     if (!pendingAction) {
@@ -151,23 +162,54 @@
     ];
   });
 
+  function resolvePendingGrantExpiry(
+    nowMs: number,
+  ): { expiry: PendingGrantExpiry; label: string } | null {
+    if (expiryPreset === "never") {
+      return { expiry: { kind: "never" }, label: "Never (no expiry)" };
+    }
+    if (expiryPreset === "custom") {
+      const iso = computeCustomIso(customExpiryLocal);
+      if (!iso) {
+        return null;
+      }
+      const checked = validatePermissionExpiry({ kind: "expires_at", expiresAt: iso }, nowMs);
+      if (!checked.ok) {
+        return null;
+      }
+      return { expiry: { kind: "custom", expiresAtIso: iso }, label: formatTimestamp(iso) };
+    }
+    const iso = new Date(nowMs + PRESET_MS[expiryPreset]).toISOString();
+    return {
+      expiry: { kind: "preset", preset: expiryPreset },
+      label: `${expiryPreset} (${formatTimestamp(iso)})`,
+    };
+  }
+
   function openGrantModal() {
-    if (!canOpenGrantModal) {
+    if (!targetValid || data.isSelf || targetNotFound) {
+      return;
+    }
+    const now = Date.now();
+    nowTick = now;
+    const resolved = resolvePendingGrantExpiry(now);
+    if (!resolved) {
       return;
     }
     statusMessage = null;
-    nowTick = Date.now();
     pendingAction = {
       kind: "grant",
       publicId: data.targetPublicId,
       method: selectedMethod,
-      expiryPreset,
-      customExpiryIso: expiryPreset === "custom" ? computeCustomIso(customExpiryLocal) : null,
-      expiryLabel: expiryPreview.summary,
+      expiry: resolved.expiry,
+      expiryLabel: resolved.label,
     };
   }
 
-  function openRevokeModal(method: string) {
+  function openRevokeModal(method: PermissionedAdminMethod) {
+    if (!targetValid) {
+      return;
+    }
     statusMessage = null;
     pendingAction = {
       kind: "revoke",
@@ -176,16 +218,14 @@
     };
   }
 
-  function buildExpiryPayload(
-    action: Extract<PendingAction, { kind: "grant" }>,
-  ): PermissionExpiryPayload {
-    if (action.expiryPreset === "never") {
+  function buildExpiryPayload(expiry: PendingGrantExpiry): PermissionExpiryPayload {
+    if (expiry.kind === "never") {
       return { kind: "never" };
     }
-    if (action.expiryPreset === "custom") {
-      return { kind: "expires_at", expiresAt: action.customExpiryIso ?? "" };
+    if (expiry.kind === "custom") {
+      return { kind: "expires_at", expiresAt: expiry.expiresAtIso };
     }
-    const expiresAt = new Date(Date.now() + PRESET_MS[action.expiryPreset]).toISOString();
+    const expiresAt = new Date(Date.now() + PRESET_MS[expiry.preset]).toISOString();
     return { kind: "expires_at", expiresAt };
   }
 
@@ -224,33 +264,39 @@
         body?.requiredPermission,
       );
     }
+
+    if (!body || body.ok !== true) {
+      throw new StepUpActionError("Unexpected server response. Reload to verify permission state.");
+    }
   }
 
   async function handleConfirmStepUp(stepUp: StepUpPayload) {
-    if (!pendingAction) {
-      return;
+    const action = pendingAction;
+    if (!action) {
+      throw new StepUpActionError("No pending permission action to confirm.");
     }
-    if (pendingAction.kind === "grant") {
-      const expiry = buildExpiryPayload(pendingAction);
+    if (action.kind === "grant") {
+      const expiry = buildExpiryPayload(action.expiry);
       await postPermissionAction("/admin/permissions/grant", {
-        publicId: pendingAction.publicId,
-        method: pendingAction.method,
+        publicId: action.publicId,
+        method: action.method,
         expiry,
         stepUp,
       });
-      statusMessage =
-        `Granted ${shortRpcName(pendingAction.method)} to ` + `${shortId(pendingAction.publicId)}.`;
+      statusMessage = `Granted ${shortRpcName(action.method)} to ${shortId(action.publicId)}.`;
     } else {
       await postPermissionAction("/admin/permissions/revoke", {
-        publicId: pendingAction.publicId,
-        method: pendingAction.method,
+        publicId: action.publicId,
+        method: action.method,
         stepUp,
       });
-      statusMessage =
-        `Revoked ${shortRpcName(pendingAction.method)} from ` +
-        `${shortId(pendingAction.publicId)}.`;
+      statusMessage = `Revoked ${shortRpcName(action.method)} from ${shortId(action.publicId)}.`;
     }
-    await invalidateAll();
+    try {
+      await invalidateAll();
+    } catch {
+      statusMessage = `${statusMessage} Reload the page to see updated records.`;
+    }
   }
 </script>
 
@@ -342,7 +388,14 @@
       </a>
     </div>
 
-    {#if data.isSelf}
+    {#if !targetValid}
+      <span
+        class="whitespace-nowrap rounded-lg border border-rose-500/40 bg-rose-950/50 px-2.5 py-1
+               font-mono text-[11px] text-rose-200"
+      >
+        Invalid public ID
+      </span>
+    {:else if data.isSelf}
       <span
         class="whitespace-nowrap rounded-lg border border-zinc-700 bg-zinc-800/70 px-2.5 py-1
                font-mono text-[11px] text-zinc-300"
@@ -508,10 +561,11 @@
                     {/if}
                   </td>
                   <td class="whitespace-nowrap px-3.5 py-3 text-right">
-                    {#if perm.status.kind === "active"}
+                    {#if perm.status.kind === "active" && isPermissionedAdminMethod(perm.method)}
+                      {@const method = perm.method}
                       <button
                         type="button"
-                        onclick={() => openRevokeModal(perm.method)}
+                        onclick={() => openRevokeModal(method)}
                         class="rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1
                                text-xs font-medium text-rose-300 transition-colors
                                hover:bg-rose-500/20"
@@ -541,7 +595,23 @@
         </p>
       </div>
 
-      {#if data.isSelf}
+      {#if !targetValid}
+        <div
+          role="note"
+          class="rounded-lg border border-rose-500/40 bg-rose-950/30 px-3.5 py-2.5 text-xs
+                 text-rose-200"
+        >
+          Enter a valid admin public ID (UUIDv7) above before granting permissions.
+        </div>
+      {:else if targetNotFound}
+        <div
+          role="note"
+          class="rounded-lg border border-amber-500/40 bg-amber-950/30 px-3.5 py-2.5 text-xs
+                 text-amber-200"
+        >
+          No admin account matches this public ID. Inspect an active admin above to add a grant.
+        </div>
+      {:else if data.isSelf}
         <div
           role="note"
           class="rounded-lg border border-amber-500/40 bg-amber-950/30 px-3.5 py-2.5 text-xs

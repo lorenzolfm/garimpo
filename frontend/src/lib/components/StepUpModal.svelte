@@ -7,7 +7,12 @@
     | {
         kind: "password";
         password: string;
-        secondFactorKind: "none" | "totp" | "recovery";
+        secondFactorKind: "none";
+      }
+    | {
+        kind: "password";
+        password: string;
+        secondFactorKind: "totp" | "recovery";
         secondFactorCode: string;
       }
     | {
@@ -48,7 +53,7 @@
     summaryItems?: StepUpSummaryItem[];
     confirmLabel: string;
     confirmTone?: "primary" | "danger";
-    hasPasskeys?: boolean;
+    hasPasskeys?: boolean | null;
     initialMethod?: StepUpMethod;
     onConfirm: (stepUp: StepUpPayload) => Promise<void>;
     onClose: () => void;
@@ -67,6 +72,13 @@
     onClose,
   }: Props = $props();
 
+  const uid = $props.id();
+  const titleId = `${uid}-title`;
+  const descriptionId = `${uid}-description`;
+  const passwordId = `${uid}-password`;
+  const secondFactorKindId = `${uid}-2fa-kind`;
+  const secondFactorCodeId = `${uid}-2fa-code`;
+
   let webauthnSupported = $state(false);
   let method = $state<StepUpMethod>("password");
   let password = $state("");
@@ -75,27 +87,61 @@
   let submitting = $state(false);
   let errorMessage = $state<string | null>(null);
   let requiredPermission = $state<string | null>(null);
+  let dialogEl = $state<HTMLDivElement | null>(null);
   let wasOpen = false;
+  let userSelectedMethod = false;
+  let previouslyFocused: HTMLElement | null = null;
 
-  const canUsePasskey = $derived(webauthnSupported && hasPasskeys);
+  const canUsePasskey = $derived(webauthnSupported && hasPasskeys !== false);
+
+  function clearSecrets() {
+    password = "";
+    secondFactorCode = "";
+  }
 
   onMount(() => {
     webauthnSupported = isWebAuthnSupported();
+    if (
+      open &&
+      !userSelectedMethod &&
+      initialMethod === "passkey" &&
+      webauthnSupported &&
+      hasPasskeys === true
+    ) {
+      method = "passkey";
+    }
   });
 
   $effect(() => {
     if (open && !wasOpen) {
-      password = "";
+      clearSecrets();
       secondFactorKind = "none";
-      secondFactorCode = "";
       errorMessage = null;
       requiredPermission = null;
       submitting = false;
-      if (initialMethod === "passkey" && webauthnSupported && hasPasskeys) {
+      userSelectedMethod = false;
+      if (initialMethod === "passkey" && webauthnSupported && hasPasskeys === true) {
         method = "passkey";
       } else {
         method = "password";
       }
+      if (typeof document !== "undefined") {
+        previouslyFocused =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        queueMicrotask(() => {
+          dialogEl?.focus();
+        });
+      }
+    } else if (!open && wasOpen) {
+      clearSecrets();
+      secondFactorKind = "none";
+      errorMessage = null;
+      requiredPermission = null;
+      userSelectedMethod = false;
+      if (previouslyFocused && previouslyFocused.isConnected) {
+        previouslyFocused.focus();
+      }
+      previouslyFocused = null;
     }
     wasOpen = open;
   });
@@ -148,6 +194,12 @@
         );
         const assertion = await getPasskeyAssertion(stepData);
         stepUp = { kind: "passkey", assertion };
+      } else if (secondFactorKind === "none") {
+        stepUp = {
+          kind: "password",
+          password,
+          secondFactorKind: "none",
+        };
       } else {
         stepUp = {
           kind: "password",
@@ -158,7 +210,10 @@
       }
 
       await onConfirm(stepUp);
-      onClose();
+      clearSecrets();
+      if (open) {
+        onClose();
+      }
     } catch (caught) {
       if (caught instanceof StepUpActionError) {
         errorMessage = caught.message;
@@ -185,18 +240,22 @@
     }}
   >
     <div
+      bind:this={dialogEl}
+      tabindex="-1"
       role="dialog"
       aria-modal="true"
-      aria-labelledby="step-up-modal-title"
-      class="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-950 p-6 shadow-2xl"
+      aria-labelledby={titleId}
+      aria-describedby={description ? descriptionId : undefined}
+      class="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-950 p-6 shadow-2xl
+             focus:outline-none"
     >
       <div class="flex items-start justify-between gap-4 border-b border-zinc-800 pb-4">
         <div>
-          <h2 id="step-up-modal-title" class="text-base font-semibold text-zinc-100">
+          <h2 id={titleId} class="text-base font-semibold text-zinc-100">
             {title}
           </h2>
           {#if description}
-            <p class="mt-1 text-xs text-zinc-400">{description}</p>
+            <p id={descriptionId} class="mt-1 text-xs text-zinc-400">{description}</p>
           {/if}
         </div>
         <button
@@ -215,7 +274,7 @@
           class="mt-4 space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/60 px-3.5 py-3
                  text-xs"
         >
-          {#each summaryItems as item (item.label)}
+          {#each summaryItems as item, index (`${index}:${item.label}`)}
             <div class="flex flex-wrap items-baseline justify-between gap-2">
               <dt class="font-mono uppercase tracking-wider text-zinc-500">{item.label}</dt>
               <dd
@@ -256,9 +315,12 @@
           <div class="grid grid-cols-2 gap-1 rounded-lg border border-zinc-800 bg-zinc-900 p-1">
             <button
               type="button"
+              aria-pressed={method === "passkey"}
               disabled={submitting}
               onclick={() => {
                 method = "passkey";
+                userSelectedMethod = true;
+                clearSecrets();
                 errorMessage = null;
                 requiredPermission = null;
               }}
@@ -272,9 +334,11 @@
             </button>
             <button
               type="button"
+              aria-pressed={method === "password"}
               disabled={submitting}
               onclick={() => {
                 method = "password";
+                userSelectedMethod = true;
                 errorMessage = null;
                 requiredPermission = null;
               }}
@@ -308,13 +372,13 @@
           <div class="space-y-3">
             <div class="space-y-1">
               <label
-                for="step-up-password"
+                for={passwordId}
                 class="block font-mono text-[11px] uppercase tracking-wider text-zinc-400"
               >
                 Current Password
               </label>
               <input
-                id="step-up-password"
+                id={passwordId}
                 type="password"
                 autocomplete="current-password"
                 required
@@ -328,15 +392,20 @@
 
             <div class="space-y-1">
               <label
-                for="step-up-2fa-kind"
+                for={secondFactorKindId}
                 class="block font-mono text-[11px] uppercase tracking-wider text-zinc-400"
               >
                 Second Factor (if enabled)
               </label>
               <select
-                id="step-up-2fa-kind"
+                id={secondFactorKindId}
                 disabled={submitting}
                 bind:value={secondFactorKind}
+                onchange={() => {
+                  if (secondFactorKind === "none") {
+                    secondFactorCode = "";
+                  }
+                }}
                 class="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm
                        text-zinc-100 focus:border-amber-400/60 focus:outline-none
                        disabled:opacity-50"
@@ -350,16 +419,16 @@
             {#if secondFactorKind !== "none"}
               <div class="space-y-1">
                 <label
-                  for="step-up-2fa-code"
+                  for={secondFactorCodeId}
                   class="block font-mono text-[11px] uppercase tracking-wider text-zinc-400"
                 >
                   {secondFactorKind === "totp" ? "6-Digit TOTP Code" : "Recovery Code"}
                 </label>
                 <input
-                  id="step-up-2fa-code"
+                  id={secondFactorCodeId}
                   type="text"
                   inputmode={secondFactorKind === "totp" ? "numeric" : "text"}
-                  autocomplete="one-time-code"
+                  autocomplete={secondFactorKind === "totp" ? "one-time-code" : "off"}
                   required
                   disabled={submitting}
                   bind:value={secondFactorCode}
