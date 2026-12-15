@@ -18,6 +18,7 @@ pub mod key_checks;
 pub mod mcp_read;
 pub mod mcp_tokens;
 pub mod metrics;
+pub mod nix_cache;
 pub mod outbox;
 pub mod performance;
 pub mod projects;
@@ -37,6 +38,23 @@ pub(crate) mod sql_functions {
         fn max_non_negative_bigint(
             value: crate::schema::sql_types::NonNegativeBigint,
         ) -> diesel::sql_types::Nullable<crate::schema::sql_types::NonNegativeBigint>;
+    }
+
+    diesel::define_sql_function! {
+        #[aggregate]
+        #[sql_name = "sum"]
+        fn sum_non_negative_bigint(
+            value: crate::schema::sql_types::NonNegativeBigint,
+        ) -> diesel::sql_types::Nullable<diesel::sql_types::Numeric>;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "concat_ws"]
+        fn concat_github_repo_full_name(
+            separator: diesel::sql_types::Text,
+            owner: crate::schema::sql_types::GithubLogin,
+            repo: crate::schema::sql_types::GithubRepoName,
+        ) -> diesel::sql_types::Text;
     }
 }
 

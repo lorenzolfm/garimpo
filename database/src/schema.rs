@@ -98,6 +98,10 @@ pub mod sql_types {
     pub struct CronOutcome;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "ed25519_public_key"))]
+    pub struct Ed25519PublicKey;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "git_commit"))]
     pub struct GitCommit;
 
@@ -176,6 +180,30 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "mcp_token_scope"))]
     pub struct McpTokenScope;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "nix_ca"))]
+    pub struct NixCa;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "nix_cache_name"))]
+    pub struct NixCacheName;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "nix_deriver_name"))]
+    pub struct NixDeriverName;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "nix_nar_compression"))]
+    pub struct NixNarCompression;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "nix_store_hash"))]
+    pub struct NixStoreHash;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "nix_store_path"))]
+    pub struct NixStorePath;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "non_empty_text"))]
@@ -720,6 +748,64 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::NixStoreHash;
+    use super::sql_types::NixStorePath;
+    use super::sql_types::NixDeriverName;
+    use super::sql_types::NixCa;
+
+    nix_cache_narinfos (id) {
+        id -> Int8,
+        cache_id -> Int8,
+        nar_id -> Int8,
+        store_hash -> NixStoreHash,
+        store_path -> NixStorePath,
+        deriver -> Nullable<NixDeriverName>,
+        references_basenames -> Array<Nullable<Text>>,
+        signatures -> Array<Nullable<Text>>,
+        ca -> Nullable<NixCa>,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Sha256;
+    use super::sql_types::PositiveBigint;
+    use super::sql_types::NixNarCompression;
+
+    nix_cache_nars (id) {
+        id -> Int8,
+        nar_sha256 -> Sha256,
+        nar_size -> PositiveBigint,
+        file_sha256 -> Sha256,
+        file_size -> PositiveBigint,
+        compression -> NixNarCompression,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::NixCacheName;
+    use super::sql_types::SealedSensitive;
+    use super::sql_types::Ed25519PublicKey;
+    use super::sql_types::PositiveInteger;
+
+    nix_caches (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        name -> NixCacheName,
+        signing_key_ciphertext -> SealedSensitive,
+        signing_public_key -> Ed25519PublicKey,
+        priority -> PositiveInteger,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::OutboxAddress;
     use super::sql_types::NonNegativeSmallint;
     use super::sql_types::Uuidv7;
@@ -798,6 +884,7 @@ diesel::table! {
     use super::sql_types::CiConfigToml;
     use super::sql_types::Tautology;
     use super::sql_types::ProjectMode;
+    use super::sql_types::NixCacheName;
 
     projects (id) {
         id -> Int8,
@@ -820,6 +907,7 @@ diesel::table! {
         updated_at -> Timestamptz,
         managed_in_git -> Nullable<Tautology>,
         mode -> Nullable<ProjectMode>,
+        cache_name -> Nullable<NixCacheName>,
     }
 }
 
@@ -938,6 +1026,8 @@ diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(jobs -> runs (run_id));
 diesel::joinable!(jobs -> targets (target_id));
 diesel::joinable!(jobs -> workers (worker_id));
+diesel::joinable!(nix_cache_narinfos -> nix_cache_nars (nar_id));
+diesel::joinable!(nix_cache_narinfos -> nix_caches (cache_id));
 diesel::joinable!(project_secrets -> projects (project_id));
 diesel::joinable!(runs -> projects (project_id));
 diesel::joinable!(targets -> projects (project_id));
