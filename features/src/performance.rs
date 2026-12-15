@@ -1,7 +1,6 @@
 pub const WINDOW_DAYS_DEFAULT: u16 = 30;
 pub const WINDOW_DAYS_MAX: u16 = 90;
 const DAY_KEYS_MAX: u16 = WINDOW_DAYS_MAX + 2;
-const DAY_SECONDS: f64 = 86_400.0;
 
 const _: () = assert!(WINDOW_DAYS_DEFAULT >= 1);
 const _: () = assert!(WINDOW_DAYS_DEFAULT <= WINDOW_DAYS_MAX);
@@ -548,66 +547,44 @@ fn compute_worker_utilisation_series(
 
     let day_bounds: Vec<(time::OffsetDateTime, time::OffsetDateTime)> =
         day_keys.iter().copied().map(day_bounds_utc).collect();
-    let day_span = day_bounds.first().zip(day_bounds.last()).map(|(first, last)| (first.0, last.1));
 
     let mut out = Vec::with_capacity(workers.len());
     for worker in workers {
         let slots = u32::try_from(worker.max_concurrency.get())
             .unwrap_or_else(|_| unreachable!("WorkerMaxConcurrency is positive"));
         let slices = slices_by_worker.get(&worker.id).map_or(&[][..], Vec::as_slice);
-        let worker_eff_start = window_start.max(worker.created_at);
-        let worker_eff_end = match worker.revoked_at {
-            Some(revoked_at) => window_end.min(revoked_at),
-            None => window_end,
-        };
-        let mut capacities = Vec::with_capacity(day_keys.len());
-        for &(day_start, day_end) in &day_bounds {
-            let eff_start = day_start.max(worker_eff_start);
-            let eff_end = day_end.min(worker_eff_end);
-            let elapsed = if eff_end > eff_start {
-                non_negative_seconds(eff_start, eff_end).min(DAY_SECONDS)
-            } else {
-                0.0
-            };
-            capacities.push(elapsed * f64::from(slots));
-        }
-
-        let mut busy_by_day = vec![0.0_f64; day_keys.len()];
-        if worker_eff_end > worker_eff_start
-            && let Some((first_day_start, last_day_end)) = day_span
-        {
-            for slice in slices {
-                let slice_start = slice.started_at.max(worker_eff_start).max(first_day_start);
-                let slice_end =
-                    slice.finished_at.unwrap_or(window_end).min(worker_eff_end).min(last_day_end);
-                if slice_end <= slice_start {
-                    continue;
+        let available_start = window_start.max(worker.created_at);
+        let available_end = worker.revoked_at.unwrap_or(window_end).min(window_end);
+        let mut busy_by_day = vec![0.0; day_bounds.len()];
+        for slice in slices {
+            let start = slice.started_at.max(available_start);
+            let end = slice.finished_at.unwrap_or(available_end).min(available_end);
+            if start >= end {
+                continue;
+            }
+            let first = day_bounds.partition_point(|&(_, day_end)| day_end <= start);
+            for (&(day_start, day_end), busy) in
+                day_bounds[first..].iter().zip(&mut busy_by_day[first..])
+            {
+                if day_start >= end {
+                    break;
                 }
-                let start_idx = day_keys.partition_point(|&date| date < slice_start.date());
-                for idx in start_idx..day_keys.len() {
-                    let (day_start, day_end) = day_bounds[idx];
-                    if day_start >= slice_end {
-                        break;
-                    }
-                    if capacities[idx] > 0.0 {
-                        busy_by_day[idx] +=
-                            interval_overlap_seconds(slice_start, slice_end, day_start, day_end);
-                    }
-                }
+                *busy += interval_overlap_seconds(start, end, day_start, day_end);
             }
         }
 
-        let mut daily = Vec::with_capacity(day_keys.len());
+        let mut daily = Vec::with_capacity(day_bounds.len());
         let mut total_busy = 0.0;
         let mut total_capacity = 0.0;
-        for (idx, &date) in day_keys.iter().enumerate() {
-            let busy = busy_by_day[idx];
-            let capacity = capacities[idx];
+        for (&(day_start, day_end), busy) in day_bounds.iter().zip(busy_by_day) {
+            let elapsed =
+                interval_overlap_seconds(available_start, available_end, day_start, day_end);
+            let capacity = elapsed * f64::from(slots);
             let utilisation = if capacity > 0.0 { (busy / capacity).clamp(0.0, 1.0) } else { 0.0 };
             total_busy += busy;
             total_capacity += capacity;
             daily.push(DailyWorkerUtilisation {
-                date,
+                date: day_start.date(),
                 busy_seconds: busy,
                 capacity_seconds: capacity,
                 utilisation,
@@ -1558,7 +1535,11 @@ mod tests {
             },
             database::queries::performance::WorkerRunSlice {
                 worker_id: active_id,
-                started_at: day0.with_hms(22, 0, 0).unwrap().assume_utc(),
+                started_at: day0
+                    .with_hms(22, 0, 0)
+                    .unwrap()
+                    .assume_utc()
+                    .to_offset(time::UtcOffset::from_hms(3, 0, 0).unwrap()),
                 finished_at: Some(
                     day0.next_day()
                         .unwrap()
