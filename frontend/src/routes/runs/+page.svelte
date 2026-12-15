@@ -1,6 +1,11 @@
 <script lang="ts">
   import { goto, invalidate } from "$app/navigation";
-  import { AlertBanner, DataTable, type DataTableColumns } from "$lib/components/ui";
+  import {
+    AlertBanner,
+    DataTable,
+    LiveRefreshControl,
+    type DataTableColumns,
+  } from "$lib/components/ui";
   import { formatDuration, formatTime, isTerminalRun, shortSha, stateTone } from "$lib/runs";
   import type { PageData } from "./$types";
 
@@ -20,6 +25,8 @@
   let { data }: { data: PageData } = $props();
 
   let now = $state(new Date());
+  let paused = $state(false);
+  let refreshing = false;
   let loadingOlder = $state(false);
   let loadOlderError = $state<string | null>(null);
   let sentinel: HTMLElement | undefined = $state();
@@ -62,13 +69,37 @@
     return () => observer.disconnect();
   });
 
+  async function refresh() {
+    if (refreshing || loadingOlder) {
+      return;
+    }
+    now = new Date();
+    refreshing = true;
+    try {
+      await invalidate("garimpo:runs");
+    } catch (caught) {
+      console.error("Refreshing runs failed:", caught);
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function togglePause() {
+    paused = !paused;
+    if (!paused) {
+      now = new Date();
+      void refresh();
+    }
+  }
+
   $effect(() => {
+    if (paused) {
+      return;
+    }
     const timer = setInterval(() => {
       now = new Date();
-      if (!loadingOlder && data.runs.some((run) => !isTerminalRun(run.state))) {
-        invalidate("garimpo:runs").catch((caught) => {
-          console.error("Refreshing runs failed:", caught);
-        });
+      if (data.runs.some((run) => !isTerminalRun(run.state))) {
+        void refresh();
       }
     }, REFRESH_MS);
     return () => clearInterval(timer);
@@ -83,13 +114,16 @@
         Every run, newest first. Older runs load as you scroll.
       </p>
     </div>
-    <a
-      href="/projects"
-      class="rounded bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950
-             transition-colors hover:bg-amber-300"
-    >
-      Run a project
-    </a>
+    <div class="flex flex-wrap items-center gap-3">
+      <LiveRefreshControl {paused} onToggle={togglePause} onRefresh={() => void refresh()} />
+      <a
+        href="/projects"
+        class="inline-flex min-h-9 items-center rounded bg-amber-400 px-3.5 py-1.5 text-xs
+               font-semibold text-zinc-950 transition-colors hover:bg-amber-300"
+      >
+        Run a project
+      </a>
+    </div>
   </div>
 
   {#if data.problem !== null}

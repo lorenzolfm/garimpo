@@ -1,7 +1,8 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { invalidateAll } from "$app/navigation";
   import { onDestroy, tick } from "svelte";
-  import { AlertBanner } from "$lib/components/ui";
+  import { AlertBanner, LiveRefreshControl } from "$lib/components/ui";
   import {
     formatDuration,
     formatTime,
@@ -51,13 +52,17 @@
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
+  const runId = $derived(data.run.id);
   let live = $state<RunSnapshot | null>(null);
+  let liveVersion = 0;
   const run = $derived<RunView>(live?.run ?? data.run);
   const jobs = $derived<JobView[]>(live?.jobs ?? data.jobs);
   let logs = $state<Record<string, JobLog>>({});
   let connection = $state<StreamConnection>("connecting");
   let problems = $state<string[]>([]);
   let now = $state(new Date());
+  let paused = $state(false);
+  let refreshing = false;
   let flushed = $state(0);
   let panes = $state<Record<string, HTMLElement | undefined>>({});
   let unfollowed = $state<Record<string, boolean>>({});
@@ -137,45 +142,17 @@
   }
 
   $effect(() => {
-    const source = new EventSource(`/runs/${data.run.id}/events`);
-    source.addEventListener("open", () => {
-      connection = "live";
-    });
-    source.addEventListener("reset", () => {
-      discardPending();
+    void runId;
+    return () => {
+      live = null;
+      liveVersion += 1;
       logs = {};
       unfollowed = {};
-      decoder.clear();
       problems = [];
-    });
-    source.addEventListener("run", (event) => {
-      const snapshot = JSON.parse((event as MessageEvent<string>).data) as RunSnapshot;
-      live = snapshot;
-    });
-    source.addEventListener("log", (event) => {
-      enqueue(JSON.parse((event as MessageEvent<string>).data) as LogChunkView);
-    });
-    source.addEventListener("problem", (event) => {
-      const { message } = JSON.parse((event as MessageEvent<string>).data) as { message: string };
-      problems = [...problems, message];
-    });
-    source.addEventListener("end", () => {
-      connection = "ended";
-      unfollowed = {};
-      source.close();
-    });
-    source.addEventListener("error", () => {
-      if (connection !== "ended") {
-        connection = "retrying";
-      }
-    });
-    const timer = setInterval(() => {
-      now = new Date();
-    }, 1_000);
-    return () => {
-      source.close();
-      clearInterval(timer);
+      decoder.clear();
       discardPending();
+      paused = false;
+      connection = "connecting";
       cancelState = transitionCancelFlow(cancelState, { kind: "run_changed" });
       resetCopyFeedback();
       statusAnnouncement = "";
@@ -183,7 +160,86 @@
   });
 
   $effect(() => {
+    const currentRunId = runId;
+    if (paused) {
+      connection = "paused";
+      unfollowed = {};
+      return;
+    }
+    connection = "connecting";
+    now = new Date();
+    let active = true;
+    const source = new EventSource(`/runs/${currentRunId}/events`);
+    const timer = setInterval(() => {
+      now = new Date();
+    }, 1_000);
+    source.addEventListener("open", () => {
+      if (!active) {
+        return;
+      }
+      connection = "live";
+    });
+    source.addEventListener("reset", () => {
+      if (!active) {
+        return;
+      }
+      discardPending();
+      logs = {};
+      unfollowed = {};
+      decoder.clear();
+      problems = [];
+    });
+    source.addEventListener("run", (event) => {
+      if (!active) {
+        return;
+      }
+      const snapshot = JSON.parse((event as MessageEvent<string>).data) as RunSnapshot;
+      live = snapshot;
+      liveVersion += 1;
+    });
+    source.addEventListener("log", (event) => {
+      if (!active) {
+        return;
+      }
+      enqueue(JSON.parse((event as MessageEvent<string>).data) as LogChunkView);
+    });
+    source.addEventListener("problem", (event) => {
+      if (!active) {
+        return;
+      }
+      const { message } = JSON.parse((event as MessageEvent<string>).data) as { message: string };
+      problems = [...problems, message];
+    });
+    source.addEventListener("end", () => {
+      if (!active) {
+        return;
+      }
+      active = false;
+      connection = "ended";
+      unfollowed = {};
+      statusAnnouncement = "Stream ended.";
+      source.close();
+      clearInterval(timer);
+    });
+    source.addEventListener("error", () => {
+      if (!active) {
+        return;
+      }
+      connection = "retrying";
+    });
+    return () => {
+      active = false;
+      source.close();
+      clearInterval(timer);
+      discardPending();
+    };
+  });
+
+  $effect(() => {
     void flushed;
+    if (paused) {
+      return;
+    }
     for (const [jobId, pane] of Object.entries(panes)) {
       if (pane !== undefined && unfollowed[jobId] !== true) {
         pane.scrollTop = pane.scrollHeight;
@@ -191,17 +247,53 @@
     }
   });
 
+  function togglePause() {
+    if (connection === "ended") {
+      return;
+    }
+    paused = !paused;
+    if (paused) {
+      connection = "paused";
+      unfollowed = {};
+    } else {
+      connection = "connecting";
+    }
+  }
+
+  async function refresh() {
+    if (refreshing) {
+      return;
+    }
+    const startedRunId = runId;
+    const versionBeforeRefresh = liveVersion;
+    now = new Date();
+    refreshing = true;
+    try {
+      await invalidateAll();
+      if (!destroyed && runId === startedRunId && liveVersion === versionBeforeRefresh) {
+        live = null;
+      }
+    } catch (caught) {
+      console.error("Refreshing run failed:", caught);
+    } finally {
+      refreshing = false;
+    }
+  }
+
   function onScroll(job: JobView, pane: HTMLElement) {
-    const paused = isAutoScrollPaused(connection, pane, SCROLL_SLACK_PX);
-    if (Boolean(unfollowed[job.id]) !== paused) {
-      unfollowed[job.id] = paused;
-      statusAnnouncement = paused
+    const scrollPaused = isAutoScrollPaused(connection, pane, SCROLL_SLACK_PX);
+    if (Boolean(unfollowed[job.id]) !== scrollPaused) {
+      unfollowed[job.id] = scrollPaused;
+      statusAnnouncement = scrollPaused
         ? `Auto-scroll paused for ${job.name}.`
         : `Following live logs for ${job.name}.`;
     }
   }
 
   function followLogs(job: JobView) {
+    if (connection === "paused" || connection === "ended") {
+      return;
+    }
     unfollowed[job.id] = false;
     const pane = panes[job.id];
     if (pane !== undefined) {
@@ -339,17 +431,16 @@
     </div>
 
     <div class="flex flex-wrap items-center gap-3">
-      <span class="font-mono text-xs text-fg-secondary" aria-live="polite">
-        {#if connection === "live"}
-          <span class="text-emerald-400" aria-hidden="true">●</span> live
-        {:else if connection === "retrying"}
-          <span class="text-amber-400" aria-hidden="true">●</span> reconnecting
-        {:else if connection === "ended"}
-          stream ended
-        {:else}
-          connecting
-        {/if}
-      </span>
+      {#if connection === "ended"}
+        <span class="font-mono text-xs text-fg-muted">stream ended</span>
+      {:else}
+        <LiveRefreshControl
+          paused={connection === "paused"}
+          status={connection === "paused" ? "live" : connection}
+          onToggle={togglePause}
+          onRefresh={() => void refresh()}
+        />
+      {/if}
       {#if !isTerminalRun(run.state)}
         {#if cancelState !== "idle"}
           {@const submittingCancel = cancelState === "submitting"}
