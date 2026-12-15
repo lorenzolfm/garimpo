@@ -170,7 +170,6 @@
               runtimeInputs = [
                 pkgs.attic-client
                 pkgs.coreutils
-                pkgs.git
                 pkgs.jq
                 pkgs.nix
                 nixFastBuildPkg
@@ -316,6 +315,17 @@
                   die_usage "--max-jobs must be a non-negative integer, got: $max_jobs"
                 fi
 
+                if [[ "$flake" == *"#"* ]]; then
+                  die_usage "--flake must not include a '#fragment' (use --checks-attr or --extra-output), got: $flake"
+                fi
+
+                validate_system() {
+                  local val="$1"
+                  if [[ ! "$val" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]]; then
+                    die_usage "--system must be a valid Nix system identifier, got: $val"
+                  fi
+                }
+
                 validate_attr_path() {
                   local opt="$1"
                   local attr="$2"
@@ -324,6 +334,9 @@
                   fi
                 }
 
+                if [[ -n "$system" ]]; then
+                  validate_system "$system"
+                fi
                 if [[ -n "$checks_attr" ]]; then
                   validate_attr_path "--checks-attr" "$checks_attr"
                 fi
@@ -333,15 +346,25 @@
 
                 if [[ -z "$system" ]]; then
                   system="$(nix eval --raw --impure --expr 'builtins.currentSystem')"
-                fi
-                if [[ -z "$system" ]]; then
-                  echo "nix-ci-run: failed to determine Nix system" >&2
-                  exit 1
+                  if [[ -z "$system" || ! "$system" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]]; then
+                    echo "nix-ci-run: failed to determine valid Nix system: $system" >&2
+                    exit 1
+                  fi
                 fi
                 if [[ -z "$checks_attr" ]]; then
                   checks_attr="checks.''${system}"
                 fi
-                validate_attr_path "--checks-attr" "$checks_attr"
+
+                unique_extra_outputs=()
+                declare -A seen_targets=()
+                seen_targets["$checks_attr"]=1
+                for extra in "''${extra_outputs[@]}"; do
+                  if [[ -z "''${seen_targets["$extra"]:-}" ]]; then
+                    seen_targets["$extra"]=1
+                    unique_extra_outputs+=("$extra")
+                  fi
+                done
+                extra_outputs=("''${unique_extra_outputs[@]}")
 
                 work_dir="$(mktemp --directory)"
                 trap 'rm -rf -- "$work_dir"' EXIT
@@ -368,142 +391,48 @@
                 fi
 
                 overall_status=0
-                report_parts=()
-                part_idx=0
+                part_json="$work_dir/result.json"
+                merged="$work_dir/merged.json"
+                status=0
 
-                run_target() {
-                  local attr="$1"
-                  local part_json="$work_dir/part-''${part_idx}.json"
-                  part_idx=$((part_idx + 1))
-
-                  echo "=== nix-fast-build ''${flake}#''${attr} ==="
-                  local status=0
+                if [[ "''${#extra_outputs[@]}" -eq 0 ]]; then
+                  echo "=== nix-fast-build ''${flake}#''${checks_attr} ==="
                   nix-fast-build "''${nfb_common[@]}" \
-                    --flake "''${flake}#''${attr}" \
+                    --flake "''${flake}#''${checks_attr}" \
                     --result-file "$part_json" || status=$?
 
                   if [[ -s "$part_json" ]] && jq -e '(.results | type) == "array"' "$part_json" >/dev/null 2>&1; then
-                    jq --arg scope "$attr" \
-                      '[.results[] | . + {scope: $scope}]' "$part_json" > "$part_json.scoped"
+                    jq --arg scope "$checks_attr" \
+                      '[.results[] | . + {scope: $scope}]' "$part_json" > "$merged"
                   else
-                    jq -cn --arg scope "$attr" --arg err "nix-fast-build exited with $status before writing valid JSON report" \
+                    jq -cn --arg scope "$checks_attr" --arg err "nix-fast-build exited with $status before writing valid JSON report" \
                       '[{scope: $scope, attr: "", type: "EVAL", success: false, duration: 0, error: $err}]' \
-                      > "$part_json.scoped"
+                      > "$merged"
                   fi
-
-                  if [[ "$status" -ne 0 ]]; then
-                    overall_status=1
-                    # Guarantee at least one failing record explains a non-zero exit (e.g. Attic upload failure or empty results).
-                    if ! jq -e 'any(.[]; .success == false)' "$part_json.scoped" >/dev/null; then
-                      jq --arg scope "$attr" --arg err "nix-fast-build exited with $status" \
-                        '. + [{scope: $scope, attr: "", type: "RUN", success: false, duration: 0, error: $err}]' \
-                        "$part_json.scoped" > "$part_json.scoped.tmp"
-                      mv "$part_json.scoped.tmp" "$part_json.scoped"
-                    fi
-                  fi
-
-                  report_parts+=("$part_json.scoped")
-                }
-
-                nix_string_literal() {
-                  jq -rn --arg s "$1" '$s | tojson | gsub("\\$\\{"; "\\" + "$" + "{")'
-                }
-
-                nix_attr_path_list() {
-                  jq -rn --arg p "$1" '"[ " + ($p | split(".") | map(tojson) | join(" ")) + " ]"'
-                }
-
-                resolve_flake_url() {
-                  local ref="$1"
-                  if [[ "$ref" == path:* ]]; then
-                    local rest="''${ref#path:}"
-                    local raw_path="''${rest%%\?*}"
-                    local query="''${rest#"$raw_path"}"
-                    if [[ "$raw_path" != /* ]]; then
-                      raw_path="$(realpath -m -- "$raw_path")"
-                    fi
-                    printf 'path:%s%s\n' "$raw_path" "$query"
-                    return
-                  fi
-                  if [[ "$ref" =~ ^[A-Za-z][A-Za-z0-9+.-]*: ]]; then
-                    printf '%s\n' "$ref"
-                    return
-                  fi
-                  local abs_path
-                  abs_path="$(realpath -m -- "$ref")"
-                  local git_root=""
-                  if [[ -d "$abs_path" ]]; then
-                    git_root="$(git -c safe.directory='*' -C "$abs_path" rev-parse --show-toplevel 2>/dev/null || true)"
-                  fi
-                  if [[ -n "$git_root" ]]; then
-                    git_root="$(realpath -m -- "$git_root")"
-                    local encoded_root
-                    encoded_root="$(jq -rn --arg p "$git_root" '$p | split("/") | map(@uri) | join("/")')"
-                    if [[ "$abs_path" == "$git_root" ]]; then
-                      printf 'git+file://%s\n' "$encoded_root"
-                      return
-                    fi
-                    if [[ "$abs_path" == "$git_root/"* ]]; then
-                      local rel_dir="''${abs_path#"$git_root"/}"
-                      local encoded_dir
-                      encoded_dir="$(jq -rn --arg d "$rel_dir" '$d | @uri')"
-                      printf 'git+file://%s?dir=%s\n' "$encoded_root" "$encoded_dir"
-                      return
-                    fi
-                  fi
-                  printf 'path:%s\n' "$abs_path"
-                }
-
-                run_combined() {
-                  local wrapper_dir="$work_dir/wrapper"
-                  mkdir -p "$wrapper_dir"
-
-                  local target_url
-                  target_url="$(resolve_flake_url "$flake")"
-                  local target_url_nix
-                  target_url_nix="$(nix_string_literal "$target_url")"
-
-                  local targets=("$checks_attr" "''${extra_outputs[@]}")
-                  local scope_map="{}"
-                  local slot_lines=""
-                  local idx=0
-                  local target_attr slot_name path_expr
-                  for target_attr in "''${targets[@]}"; do
-                    slot_name="slot_''${idx}"
-                    idx=$((idx + 1))
-                    scope_map="$(jq -cn --argjson m "$scope_map" --arg k "$slot_name" --arg v "$target_attr" '$m + {($k): $v}')"
-                    path_expr="$(nix_attr_path_list "$target_attr")"
-                    slot_lines+="        ''${slot_name} = wrap (selectAttr target ''${path_expr});"$'\n'
-                  done
-
-                  cat > "$wrapper_dir/flake.nix" <<EOF
-                {
-                  inputs.target.url = ''${target_url_nix};
-                  outputs =
-                    { target, ... }:
-                    let
-                      selectAttr = root: path: builtins.foldl' (acc: name: acc.\''${name}) root path;
-                      wrap =
-                        v:
-                        if builtins.isAttrs v && (v.type or null) != "derivation" then
-                          v // { recurseForDerivations = true; }
-                        else
-                          v;
-                    in
-                    {
-                      combined = {
-                ''${slot_lines}      };
-                    };
-                }
-                EOF
-
-                  local part_json="$work_dir/part-''${part_idx}.json"
-                  part_idx=$((part_idx + 1))
+                else
+                  targets=("$checks_attr" "''${extra_outputs[@]}")
+                  scope_map="$(jq -cn '
+                    $ARGS.positional
+                    | to_entries
+                    | map({key: "slot_\(.key)", value: .value})
+                    | from_entries
+                  ' --args -- "''${targets[@]}")"
+                  select_expr="$(jq -rn '
+                    def nix_str: tojson | gsub("\\$\\{"; "\\" + "$" + "{");
+                    def nix_path: "[ " + (split(".") | map(nix_str) | join(" ")) + " ]";
+                    [
+                      "flake: let",
+                      "  selectAttr = root: path: builtins.foldl\u0027 (acc: name: acc." + "$" + "{name}) root path;",
+                      "in {",
+                      ($ARGS.positional | to_entries[] | "  slot_\(.key) = selectAttr flake.outputs \(.value | nix_path);"),
+                      "}"
+                    ] | join("\n")
+                  ' --args -- "''${targets[@]}")"
 
                   echo "=== nix-fast-build ''${flake}#''${checks_attr} (+ ''${#extra_outputs[@]} extra outputs) ==="
-                  local status=0
                   nix-fast-build "''${nfb_common[@]}" \
-                    --flake "path:''${wrapper_dir}#combined" \
+                    --flake "$flake" \
+                    --select "$select_expr" \
                     --result-file "$part_json" || status=$?
 
                   if [[ -s "$part_json" ]] && jq -e '(.results | type) == "array"' "$part_json" >/dev/null 2>&1; then
@@ -522,34 +451,24 @@
                               end
                           end
                       ]
-                    ' "$part_json" > "$part_json.scoped"
+                    ' "$part_json" > "$merged"
                   else
                     jq -cn --arg scope "$checks_attr" --arg err "nix-fast-build exited with $status before writing valid JSON report" \
                       '[{scope: $scope, attr: "", type: "EVAL", success: false, duration: 0, error: $err}]' \
-                      > "$part_json.scoped"
+                      > "$merged"
                   fi
-
-                  if [[ "$status" -ne 0 ]]; then
-                    overall_status=1
-                    if ! jq -e 'any(.[]; .success == false)' "$part_json.scoped" >/dev/null; then
-                      jq --arg scope "$checks_attr" --arg err "nix-fast-build exited with $status" \
-                        '. + [{scope: $scope, attr: "", type: "RUN", success: false, duration: 0, error: $err}]' \
-                        "$part_json.scoped" > "$part_json.scoped.tmp"
-                      mv "$part_json.scoped.tmp" "$part_json.scoped"
-                    fi
-                  fi
-
-                  report_parts+=("$part_json.scoped")
-                }
-
-                if [[ "''${#extra_outputs[@]}" -eq 0 ]]; then
-                  run_target "$checks_attr"
-                else
-                  run_combined
                 fi
 
-                merged="$work_dir/merged.json"
-                jq -s 'add // []' "''${report_parts[@]}" > "$merged"
+                if [[ "$status" -ne 0 ]]; then
+                  overall_status=1
+                  # Guarantee at least one failing record explains a non-zero exit (e.g. Attic upload failure or empty results).
+                  if ! jq -e 'any(.[]; .success == false)' "$merged" >/dev/null; then
+                    jq --arg scope "$checks_attr" --arg err "nix-fast-build exited with $status" \
+                      '. + [{scope: $scope, attr: "", type: "RUN", success: false, duration: 0, error: $err}]' \
+                      "$merged" > "$merged.tmp"
+                    mv "$merged.tmp" "$merged"
+                  fi
+                fi
 
                 if [[ -n "$report_file" ]]; then
                   cp "$merged" "$report_file"
@@ -965,15 +884,15 @@
               printf '%s\n' "$@" > "$STUB_NFB_ARGS_FILE"
             fi
             result_file=""
-            flake_arg=""
+            select_arg=""
             while [[ $# -gt 0 ]]; do
               case "$1" in
                 --result-file)
                   result_file="$2"
                   shift 2
                   ;;
-                --flake)
-                  flake_arg="$2"
+                --select)
+                  select_arg="$2"
                   shift 2
                   ;;
                 *)
@@ -981,12 +900,8 @@
                   ;;
               esac
             done
-            if [[ -n "''${STUB_NFB_WRAPPER_CAPTURE_FILE:-}" && "$flake_arg" == path:*#* ]]; then
-              wrapper_path="''${flake_arg#path:}"
-              wrapper_path="''${wrapper_path%%#*}"
-              if [[ -f "$wrapper_path/flake.nix" ]]; then
-                cp "$wrapper_path/flake.nix" "$STUB_NFB_WRAPPER_CAPTURE_FILE"
-              fi
+            if [[ -n "''${STUB_NFB_SELECT_CAPTURE_FILE:-}" && -n "$select_arg" ]]; then
+              printf '%s\n' "$select_arg" > "$STUB_NFB_SELECT_CAPTURE_FILE"
             fi
             if [[ -z "$result_file" ]]; then
               echo "stub nix-fast-build: missing --result-file" >&2
@@ -1024,8 +939,8 @@
               pkgs.runCommand "nix-ci-run-cli"
                 {
                   nativeBuildInputs = [
-                    pkgs.git
                     pkgs.jq
+                    pkgs.nix
                   ];
                 }
                 ''
@@ -1047,6 +962,11 @@
                   assert_rejects --unknown-flag
                   assert_rejects --flake
                   assert_rejects --flake ""
+                  assert_rejects --flake ".#checks.x86_64-linux"
+                  assert_rejects --flake "github:owner/repo#default"
+                  assert_rejects --system "x86_64-linux;bad"
+                  assert_rejects --system "x86_64-linux;bad" --checks-attr checks.x86_64-linux
+                  assert_rejects --system "-x86_64-linux"
                   assert_rejects --eval-workers 0
                   assert_rejects --eval-workers -1
                   assert_rejects --eval-workers abc
@@ -1103,6 +1023,10 @@
                   assert_arg_pair "$args_with_limit" "--eval-workers" "1"
                   assert_arg_pair "$args_with_limit" "--eval-max-memory-size" "2048"
                   assert_arg_pair "$args_with_limit" "--flake" ".#checks.x86_64-linux"
+                  if grep -qxF -- "--select" "$args_with_limit"; then
+                    echo "unexpected --select when no extra outputs were requested" >&2
+                    exit 1
+                  fi
                   if [[ "$(cat "$direct_calls")" != "1" ]]; then
                     echo "expected 1 direct nix-fast-build call, got $(cat "$direct_calls")" >&2
                     exit 1
@@ -1126,19 +1050,17 @@
                     exit 1
                   fi
 
-                  # Regression test: multiple --extra-output flags must invoke nix-fast-build once
-                  # via a generated wrapper flake preserving git+file:// for local git checkouts.
-                  git_repo="$TMPDIR/git-repo"
-                  mkdir -p "$git_repo/sub"
-                  git -C "$git_repo" init --quiet
-
+                  # Regression test: multiple --extra-output flags invoke nix-fast-build once
+                  # using native --select against the target flake (no unlocked wrapper flake),
+                  # deduplicating repeated targets.
                   combined_args="$TMPDIR/combined-args.txt"
                   combined_calls="$TMPDIR/combined-calls.txt"
-                  combined_wrapper="$TMPDIR/combined-wrapper.nix"
+                  combined_select="$TMPDIR/combined-select.nix"
                   combined_report="$TMPDIR/combined-report.json"
                   combined_summary="$TMPDIR/combined-summary.md"
                   combined_results='{"results":[
                     {"attr":"slot_0.clippy","type":"BUILD","success":true,"duration":1.2},
+                    {"attr":"slot_0.\"dot.check\"","type":"BUILD","success":true,"duration":1.5},
                     {"attr":"slot_0.workerImage","type":"BUILD","success":true,"duration":2.3},
                     {"attr":"slot_1","type":"BUILD","success":true,"duration":3.4},
                     {"attr":"slot_2","type":"BUILD","success":true,"duration":4.5},
@@ -1148,10 +1070,10 @@
 
                   STUB_NFB_ARGS_FILE="$combined_args" \
                     STUB_NFB_CALL_COUNT_FILE="$combined_calls" \
-                    STUB_NFB_WRAPPER_CAPTURE_FILE="$combined_wrapper" \
+                    STUB_NFB_SELECT_CAPTURE_FILE="$combined_select" \
                     STUB_NFB_RESULTS_JSON="$combined_results" \
                     "$test_bin" \
-                      --flake "$git_repo" \
+                      --flake ".?submodules=1" \
                       --system x86_64-linux \
                       --eval-workers 1 \
                       --eval-max-memory-size 2048 \
@@ -1159,8 +1081,10 @@
                       --attic-cache ci-cache \
                       --skip-cached \
                       --fail-fast \
+                      --extra-output checks.x86_64-linux \
                       --extra-output packages.x86_64-linux.default \
                       --extra-output packages.x86_64-linux.image \
+                      --extra-output packages.x86_64-linux.default \
                       --extra-output packages.x86_64-linux.workerImage \
                       --extra-output packages.x86_64-linux.webImage \
                       --report-file "$combined_report" \
@@ -1171,34 +1095,51 @@
                     exit 1
                   fi
 
+                  assert_arg_pair "$combined_args" "--flake" ".?submodules=1"
                   assert_arg_pair "$combined_args" "--eval-workers" "1"
                   assert_arg_pair "$combined_args" "--eval-max-memory-size" "2048"
                   assert_arg_pair "$combined_args" "-j" "2"
                   assert_arg_pair "$combined_args" "--attic-cache" "ci-cache"
                   grep -qxF -- "--skip-cached" "$combined_args"
                   grep -qxF -- "--fail-fast" "$combined_args"
+                  grep -qxF -- "--select" "$combined_args"
 
-                  wrapper_flake_arg="$(awk 'expect { print; exit } $0 == "--flake" { expect = 1 }' "$combined_args")"
-                  if [[ "$wrapper_flake_arg" != path:*#combined ]]; then
-                    echo "expected wrapper flake ref path:...#combined, got: $wrapper_flake_arg" >&2
-                    exit 1
-                  fi
-                  wrapper_dir="''${wrapper_flake_arg#path:}"
-                  wrapper_dir="''${wrapper_dir%%#*}"
-                  if [[ -e "$wrapper_dir" ]]; then
-                    echo "wrapper directory was not cleaned up on exit: $wrapper_dir" >&2
-                    exit 1
-                  fi
-
-                  grep -qF "git+file://''${git_repo}" "$combined_wrapper"
-                  grep -qF '[ "checks" "x86_64-linux" ]' "$combined_wrapper"
-                  grep -qF '[ "packages" "x86_64-linux" "default" ]' "$combined_wrapper"
-                  grep -qF '[ "packages" "x86_64-linux" "workerImage" ]' "$combined_wrapper"
-                  grep -qF '[ "packages" "x86_64-linux" "webImage" ]' "$combined_wrapper"
+                  # Evaluate the generated --select Nix expression with real nix-instantiate
+                  # to verify syntax, deduplication, and exact slot mapping.
+                  evaluated_slots="$(
+                    NIX_STATE_DIR="$TMPDIR/nix-state" nix-instantiate --store dummy:// --eval --strict --json --expr "
+                      let
+                        fn = ($(cat "$combined_select"));
+                        mockFlake = {
+                          outputs = {
+                            checks.x86_64-linux = {
+                              clippy = \"drv-clippy\";
+                              workerImage = \"drv-check-worker\";
+                            };
+                            packages.x86_64-linux = {
+                              default = \"drv-default\";
+                              image = \"drv-image\";
+                              workerImage = \"drv-worker\";
+                              webImage = \"drv-web\";
+                            };
+                          };
+                        };
+                      in fn mockFlake
+                    "
+                  )"
+                  jq -e '
+                    (keys | sort) == ["slot_0", "slot_1", "slot_2", "slot_3", "slot_4"]
+                    and .slot_0 == {clippy: "drv-clippy", workerImage: "drv-check-worker"}
+                    and .slot_1 == "drv-default"
+                    and .slot_2 == "drv-image"
+                    and .slot_3 == "drv-worker"
+                    and .slot_4 == "drv-web"
+                  ' >/dev/null <<< "$evaluated_slots"
 
                   jq -e '
-                    length == 6
+                    length == 7
                     and any(.[]; .scope == "checks.x86_64-linux" and .attr == "clippy" and .success == true)
+                    and any(.[]; .scope == "checks.x86_64-linux" and .attr == "\"dot.check\"" and .success == true)
                     and any(.[]; .scope == "checks.x86_64-linux" and .attr == "workerImage" and .success == true)
                     and any(.[]; .scope == "packages.x86_64-linux.default" and .attr == "" and .success == true)
                     and any(.[]; .scope == "packages.x86_64-linux.image" and .attr == "" and .success == true)
@@ -1207,20 +1148,24 @@
                   ' "$combined_report" > /dev/null
 
                   grep -qF '| `checks.x86_64-linux.clippy` | PASS |' "$combined_summary"
+                  grep -qF '| `checks.x86_64-linux."dot.check"` | PASS |' "$combined_summary"
                   grep -qF '| `checks.x86_64-linux.workerImage` | PASS |' "$combined_summary"
                   grep -qF '| `packages.x86_64-linux.default` | PASS |' "$combined_summary"
                   grep -qF '| `packages.x86_64-linux.image` | PASS |' "$combined_summary"
                   grep -qF '| `packages.x86_64-linux.workerImage` | PASS |' "$combined_summary"
                   grep -qF '| `packages.x86_64-linux.webImage` | PASS |' "$combined_summary"
 
-                  # Subdirectory inside git repo preserves git+file://...?dir=sub.
-                  subdir_wrapper="$TMPDIR/subdir-wrapper.nix"
-                  STUB_NFB_WRAPPER_CAPTURE_FILE="$subdir_wrapper" \
+                  # If every --extra-output duplicates --checks-attr, fall back to direct mode.
+                  dedup_args="$TMPDIR/dedup-args.txt"
+                  STUB_NFB_ARGS_FILE="$dedup_args" \
                     "$test_bin" \
-                      --flake "$git_repo/sub" \
                       --system x86_64-linux \
-                      --extra-output packages.x86_64-linux.default > /dev/null
-                  grep -qF "git+file://''${git_repo}?dir=sub" "$subdir_wrapper"
+                      --extra-output checks.x86_64-linux > /dev/null
+                  assert_arg_pair "$dedup_args" "--flake" ".#checks.x86_64-linux"
+                  if grep -qxF -- "--select" "$dedup_args"; then
+                    echo "unexpected --select when --extra-output only duplicates --checks-attr" >&2
+                    exit 1
+                  fi
 
                   # Failure mapping and GitHub Actions annotations preserve original target names.
                   fail_stdout="$TMPDIR/fail-stdout.txt"
