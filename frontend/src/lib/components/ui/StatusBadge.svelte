@@ -1,34 +1,88 @@
 <script lang="ts">
   export type StatusTone = "ok" | "error" | "neutral";
+  export type StatusSize = "sm" | "md";
+
+  interface StatusToneStyle {
+    readonly container: string;
+    readonly dot: string;
+  }
+
+  interface StatusSizeStyle {
+    readonly container: string;
+    readonly dot: string;
+    readonly label: string;
+  }
 
   interface Props {
     tone: StatusTone;
     label: string;
     pulse?: boolean;
+    live?: boolean;
+    size?: StatusSize;
   }
 
-  let { tone, label, pulse = false }: Props = $props();
+  let { tone, label, pulse = false, live = true, size = "md" }: Props = $props();
 
-  const containerTones: Record<StatusTone, string> = {
-    ok: "border-status-ok-border bg-status-ok-bg text-status-ok-text",
-    error: "border-status-error-border bg-status-error-bg text-status-error-text",
-    neutral: "border-status-neutral-border bg-status-neutral-bg text-status-neutral-text",
+  const toneStyles: Record<StatusTone, StatusToneStyle> = {
+    ok: {
+      container: "border-status-ok-border bg-status-ok-bg text-status-ok-text",
+      dot: "bg-status-ok-dot",
+    },
+    error: {
+      container: "border-status-error-border bg-status-error-bg text-status-error-text",
+      dot: "bg-status-error-dot",
+    },
+    neutral: {
+      container: "border-status-neutral-border bg-status-neutral-bg text-status-neutral-text",
+      dot: "bg-status-neutral-dot",
+    },
   };
 
-  const dotTones: Record<StatusTone, string> = {
-    ok: "bg-status-ok-dot",
-    error: "bg-status-error-dot",
-    neutral: "bg-status-neutral-dot",
+  const sizeStyles: Record<StatusSize, StatusSizeStyle> = {
+    sm: {
+      container: "gap-1.5 px-2.5 py-0.5",
+      dot: "h-1.5 w-1.5",
+      label: "font-mono text-xs",
+    },
+    md: {
+      container: "gap-2.5 px-3.5 py-1.5",
+      dot: "h-2 w-2",
+      label: "font-mono text-xs font-medium tracking-tight",
+    },
   };
+
+  const resolved = $derived.by(() => {
+    if (label.trim().length === 0) {
+      throw new Error("Invariant violation: StatusBadge label must be non-empty");
+    }
+    const toneStyle = toneStyles[tone];
+    if (toneStyle === undefined) {
+      throw new Error(`Invariant violation: unknown StatusTone ${String(tone)}`);
+    }
+    const sizeStyle = sizeStyles[size];
+    if (sizeStyle === undefined) {
+      throw new Error(`Invariant violation: unknown StatusSize ${String(size)}`);
+    }
+    return { toneStyle, sizeStyle };
+  });
 </script>
 
 <div
-  role="status"
-  class="inline-flex items-center gap-2.5 rounded-full border px-3.5 py-1.5 {containerTones[tone]}"
+  role={live ? "status" : undefined}
+  class={[
+    "inline-flex items-center rounded-full border",
+    resolved.sizeStyle.container,
+    resolved.toneStyle.container,
+  ]}
 >
   <span
     aria-hidden="true"
-    class={["h-2 w-2 shrink-0 rounded-full", dotTones[tone], pulse && "animate-pulse"]}
+    class={[
+      "shrink-0 rounded-full",
+      resolved.sizeStyle.dot,
+      resolved.toneStyle.dot,
+      pulse && "animate-pulse",
+    ]}
   ></span>
-  <span class="font-mono text-xs font-medium tracking-tight">{label}</span>
+  <span class={resolved.sizeStyle.label}>{label}</span>
 </div>
