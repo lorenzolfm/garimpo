@@ -15,6 +15,25 @@ impl std::str::FromStr for Protocol {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+impl std::str::FromStr for LogFormat {
+    type Err = SettingError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            _ => Err(SettingError("text or json")),
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub enum LogsExporter {
     #[default]
@@ -249,6 +268,23 @@ mod tests {
         for refused in ["grpc", "http/json", "HTTP/PROTOBUF", ""] {
             let error = refused.parse::<crate::settings::Protocol>().unwrap_err();
             assert_eq!(error.to_string(), "the exporter speaks only http/protobuf", "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_log_format_is_text_or_json() {
+        assert_eq!(crate::settings::LogFormat::default(), crate::settings::LogFormat::Text);
+        assert_eq!(
+            "text".parse::<crate::settings::LogFormat>(),
+            Ok(crate::settings::LogFormat::Text)
+        );
+        assert_eq!(
+            "json".parse::<crate::settings::LogFormat>(),
+            Ok(crate::settings::LogFormat::Json)
+        );
+        for refused in ["pretty", "JSON", "TEXT", ""] {
+            let error = refused.parse::<crate::settings::LogFormat>().unwrap_err();
+            assert_eq!(error, crate::settings::SettingError("text or json"), "{refused}");
         }
     }
 

@@ -125,12 +125,13 @@ enum AuthHeader {
     Raw(http::HeaderName),
 }
 
+#[derive(Clone)]
 pub struct Client {
     transport: crate::github::client::HttpTransport,
-    token: Token,
+    token: std::sync::Arc<Token>,
     auth_header: AuthHeader,
     accept: &'static str,
-    extra: Vec<(http::HeaderName, http::HeaderValue)>,
+    extra: std::sync::Arc<Vec<(http::HeaderName, http::HeaderValue)>>,
 }
 
 impl std::fmt::Debug for Client {
@@ -138,7 +139,7 @@ impl std::fmt::Debug for Client {
         formatter
             .debug_struct("Client")
             .field("endpoint", self.transport.base_url())
-            .field("token", &self.token)
+            .field("token", self.token.as_ref())
             .finish_non_exhaustive()
     }
 }
@@ -150,13 +151,29 @@ impl Client {
         token: Token,
         accept: &'static str,
     ) -> Result<Self, Error> {
-        let transport = crate::github::client::HttpTransport::new(
+        let mut tls = crate::github::client::SharedTls::new(ca_cert_file);
+        Self::new_with_tls(endpoint, &mut tls, token, accept)
+    }
+
+    pub fn new_with_tls(
+        endpoint: crate::github::client::ApiBaseUrl,
+        tls: &mut crate::github::client::SharedTls,
+        token: Token,
+        accept: &'static str,
+    ) -> Result<Self, Error> {
+        let transport = crate::github::client::HttpTransport::new_with_tls(
             endpoint,
-            ca_cert_file,
+            tls,
             TIMEOUT,
             RESPONSE_BYTES_MAX,
         )?;
-        Ok(Self { transport, token, auth_header: AuthHeader::Bearer, accept, extra: Vec::new() })
+        Ok(Self {
+            transport,
+            token: std::sync::Arc::new(token),
+            auth_header: AuthHeader::Bearer,
+            accept,
+            extra: std::sync::Arc::new(Vec::new()),
+        })
     }
 
     #[must_use]
@@ -167,7 +184,7 @@ impl Client {
 
     #[must_use]
     pub fn with_header(mut self, name: &'static str, value: &'static str) -> Self {
-        self.extra
+        std::sync::Arc::make_mut(&mut self.extra)
             .push((http::HeaderName::from_static(name), http::HeaderValue::from_static(value)));
         self
     }
@@ -215,7 +232,7 @@ impl Client {
                 auth_header,
                 accept: self.accept,
                 user_agent: USER_AGENT,
-                extra_headers: &self.extra,
+                extra_headers: self.extra.as_slice(),
                 json_body: body.map(bytes::Bytes::from),
             })
             .await?;
