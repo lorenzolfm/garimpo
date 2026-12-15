@@ -203,10 +203,12 @@ pub(crate) async fn run<M: Mode, T>(
 ) -> Result<T, crate::Error> {
     let clock = pool.clock();
     let metrics = pool.metrics();
+    let mut checkout_remaining = pool.checkout_max();
+    assert!(!checkout_remaining.is_zero());
     let mut attempt: u8 = 1;
     loop {
         assert!((1..=ATTEMPTS_MAX).contains(&attempt), "attempt {attempt}");
-        let mut begun = pool.begin::<M>().await?;
+        let mut begun = pool.begin::<M>(&mut checkout_remaining).await?;
 
         let span = tracing::info_span!(
             "transaction",

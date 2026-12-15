@@ -7,8 +7,11 @@ use diesel::query_dsl::QueryDsl as _;
 pub const SECRETS_PER_PROJECT_MAX: u16 = 128;
 pub const DECLARED_PROJECTS_MAX: u16 = 256;
 const DISABLE_BATCH_MAX: u16 = 500;
+const PROJECT_MATCH_KEYS_PER_ENTRY: u16 = 3;
+const REPO_FULL_NAME_SEPARATOR: &str = "/";
 
 const _: () = assert!(DISABLE_BATCH_MAX >= DECLARED_PROJECTS_MAX);
+const _: () = assert!(DECLARED_PROJECTS_MAX.checked_mul(PROJECT_MATCH_KEYS_PER_ENTRY).is_some());
 
 #[must_use]
 pub fn sealed_secret_open_error(message: String) -> crate::Error {
@@ -495,11 +498,20 @@ pub async fn reconcile_git_projects(
             entries.iter().map(|entry| &entry.github_repo).collect();
         let full_names: Vec<String> = entries
             .iter()
-            .map(|entry| format!("{}/{}", entry.github_owner.as_str(), entry.github_repo.as_str()))
+            .map(|entry| {
+                format!(
+                    "{}{REPO_FULL_NAME_SEPARATOR}{}",
+                    entry.github_owner.as_str(),
+                    entry.github_repo.as_str()
+                )
+            })
             .collect();
-        let match_cap = u16::try_from(entries.len() * 3)
-            .unwrap_or_else(|_| unreachable!("DECLARED_PROJECTS_MAX * 3 fits in u16"));
-        crate::schema::projects::table
+        let entries_count = u16::try_from(entries.len())
+            .unwrap_or_else(|_| unreachable!("bounded by DECLARED_PROJECTS_MAX"));
+        let match_cap = entries_count
+            .checked_mul(PROJECT_MATCH_KEYS_PER_ENTRY)
+            .unwrap_or_else(|| unreachable!("DECLARED_PROJECTS_MAX * 3 fits in u16"));
+        let rows = crate::schema::projects::table
             .filter(
                 crate::schema::projects::slug
                     .eq_any(&slugs)
@@ -509,7 +521,7 @@ pub async fn reconcile_git_projects(
                         .and(crate::schema::projects::github_repo.eq_any(&repos))
                         .and(
                             crate::queries::sql_functions::concat_github_repo_full_name(
-                                "/",
+                                REPO_FULL_NAME_SEPARATOR,
                                 crate::schema::projects::github_owner,
                                 crate::schema::projects::github_repo,
                             )
@@ -520,7 +532,9 @@ pub async fn reconcile_git_projects(
             .order(crate::schema::projects::id.asc())
             .for_update()
             .load_at_most(connection, match_cap)
-            .await?
+            .await?;
+        assert!(rows.len() <= usize::from(match_cap));
+        rows
     };
 
     let mut matched = Vec::with_capacity(entries.len());
@@ -539,6 +553,7 @@ pub async fn reconcile_git_projects(
                 by_repo_id || by_slug || by_repo
             })
             .collect();
+        assert!(existing.len() <= usize::from(PROJECT_MATCH_KEYS_PER_ENTRY));
         let existing_row = match existing.as_slice() {
             [] => None,
             [single] => {

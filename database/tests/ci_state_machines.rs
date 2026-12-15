@@ -2698,6 +2698,35 @@ async fn sum_protected_artifact_bytes_aggregates_in_sql_above_i64_max() {
         other => panic!("expected Created, got {other:?}"),
     };
     let job_id = created.jobs[0].id;
+    let zero_size = database::types::NonNegativeBigint::try_from(0_i64).unwrap();
+    setup
+        .database
+        .write(async move |connection| {
+            database::queries::runs::insert_job_artifact(
+                connection,
+                &database::queries::runs::NewJobArtifact {
+                    job_id,
+                    kind: database::types::ArtifactKind::CorpusSummary,
+                    relative_path: "corpus/empty.json".parse().unwrap(),
+                    size_bytes: zero_size,
+                    sha256: database::types::Sha256Digest::from([0x01; 32]),
+                    metadata_json: serde_json::json!({}),
+                },
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let zero_total = setup
+        .database
+        .read(async |connection| {
+            database::queries::runs::sum_protected_artifact_bytes(connection).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(zero_total, 0);
+
     let corpus_size = database::types::NonNegativeBigint::try_from(i64::MAX).unwrap();
     let crash_size = database::types::NonNegativeBigint::try_from(10_000).unwrap();
     let acked_crash_size = database::types::NonNegativeBigint::try_from(500).unwrap();
@@ -2788,4 +2817,95 @@ async fn sum_protected_artifact_bytes_aggregates_in_sql_above_i64_max() {
         .await
         .unwrap();
     assert_eq!(after_ack, max_i64);
+}
+
+#[tokio::test]
+async fn reconcile_git_projects_batches_multi_entry_matching_without_cross_product_false_matches() {
+    let setup = Setup::new().await;
+    let cross_input = database::queries::ci_projects::UpsertProjectInput {
+        slug: database::types::ci::CiSlug::parse("cross").unwrap(),
+        github_owner: database::types::ci::GithubLogin::parse("org-a").unwrap(),
+        github_repo: database::types::ci::GithubRepoName::parse("repo-b").unwrap(),
+        github_repo_id: database::types::PositiveBigint::try_from(3001).unwrap(),
+        installation_id: database::types::PositiveBigint::try_from(99).unwrap(),
+        visibility: database::types::ci::ProjectVisibility::Private,
+        trust_policy: database::types::ci::TrustPolicy::trusted_only(
+            database::types::ci::TrustedAuthors::parse(vec!["lorenzolfm".to_owned()]).unwrap(),
+        ),
+        default_labels: database::types::ci::Labels::empty(),
+        config_override_toml: None,
+        enabled: true,
+    };
+    let database::queries::ci_projects::UpsertProjectOutcome::Upserted(cross_project) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::upsert_project(connection, &cross_input).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Upserted for cross-product neighbor");
+    };
+
+    let mut beta = declared_project("beta", "org-b", "repo-b", 3003).unwrap();
+    beta.github_repo_id = database::queries::ci_projects::DeclaredGithubRepoId::Unresolved;
+    let first_batch = database::queries::ci_projects::DeclaredProjects::try_new(vec![
+        declared_project("alpha", "org-a", "repo-a", 3002).unwrap(),
+        beta.clone(),
+    ])
+    .unwrap();
+    let database::queries::ci_projects::ReconcileGitProjectsOutcome::Reconciled {
+        upserted: first_upserted,
+        disabled: first_disabled,
+    } = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::reconcile_git_projects(connection, &first_batch).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reconciled for first batch");
+    };
+    assert_eq!(first_upserted.len(), 2);
+    assert_eq!(first_disabled.len(), 0);
+    let alpha_id = first_upserted[0].id;
+    let beta_id = first_upserted[1].id;
+    assert_ne!(alpha_id, cross_project.id);
+    assert_ne!(beta_id, cross_project.id);
+
+    let second_batch = database::queries::ci_projects::DeclaredProjects::try_new(vec![
+        declared_project("alpha-renamed", "org-a", "repo-a-renamed", 3002).unwrap(),
+        beta,
+    ])
+    .unwrap();
+    let database::queries::ci_projects::ReconcileGitProjectsOutcome::Reconciled {
+        upserted: second_upserted,
+        disabled: second_disabled,
+    } = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::reconcile_git_projects(connection, &second_batch).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reconciled for second batch");
+    };
+    assert_eq!(second_upserted.len(), 2);
+    assert_eq!(second_disabled.len(), 0);
+    assert_eq!(second_upserted[0].id, alpha_id);
+    assert_eq!(second_upserted[0].slug.as_str(), "alpha-renamed");
+    assert_eq!(second_upserted[1].id, beta_id);
+    assert_eq!(second_upserted[1].github_repo_id, None);
+
+    let unchanged_cross = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_projects::get_project(connection, cross_project.id).await
+        })
+        .await
+        .unwrap();
+    assert!(!unchanged_cross.managed_in_git);
+    assert!(unchanged_cross.enabled);
 }

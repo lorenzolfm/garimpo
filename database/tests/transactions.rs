@@ -2206,3 +2206,57 @@ async fn a_serialization_retry_releases_its_connection_while_sleeping() {
     assert!(other_completed.load(std::sync::atomic::Ordering::SeqCst));
     assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2);
 }
+
+#[tokio::test]
+async fn a_retrying_transaction_bounds_cumulative_checkout_wait_to_checkout_max() {
+    let (test_database, _client) = setup().await.unwrap();
+    let wait = database::WaitTimeout::new(std::time::Duration::from_millis(300)).unwrap();
+    let (database, _close) = database_runtime::Database::build_with_budgeting(
+        test_database.database_url(),
+        database_runtime::PoolOptions::new("test", ONE, wait),
+        database::Budgeting::WhenScoped,
+    );
+    let trigger = std::sync::Arc::new(tokio::sync::Notify::new());
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+
+    let blocker_trigger = std::sync::Arc::clone(&trigger);
+    let blocker_done = std::sync::Arc::clone(&done);
+    let blocker_db = database.clone();
+    let blocker = tokio::spawn(async move {
+        for _ in 0..database::ATTEMPTS_MAX {
+            blocker_trigger.notified().await;
+            if blocker_done.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            let _ = blocker_db
+                .read(async |_connection| {
+                    tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+                    Ok(())
+                })
+                .await;
+        }
+    });
+
+    let retry_trigger = std::sync::Arc::clone(&trigger);
+    let retry_attempts = std::sync::Arc::clone(&attempts);
+    let written = database
+        .write(async |connection| {
+            let _ = next(&retry_attempts);
+            retry_trigger.notify_one();
+            fail(connection, SERIALIZATION_FAILURE).await?;
+            Ok(())
+        })
+        .await;
+
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    trigger.notify_one();
+    blocker.await.unwrap();
+
+    assert!(
+        matches!(written, Err(database::Error::Pool(database::PoolError::Timeout(_)))),
+        "{written:?}"
+    );
+    let ran = attempts.load(std::sync::atomic::Ordering::SeqCst);
+    assert!((2..database::ATTEMPTS_MAX).contains(&ran), "ran {ran} attempts");
+}
