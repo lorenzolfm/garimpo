@@ -374,6 +374,7 @@ pub struct PushEvent {
     repository_id: Option<std::num::NonZeroU64>,
     branch: String,
     commit_sha: String,
+    before_sha: Option<String>,
     sender_login: Option<String>,
 }
 
@@ -396,6 +397,11 @@ impl PushEvent {
     #[must_use]
     pub fn commit_sha(&self) -> &str {
         &self.commit_sha
+    }
+
+    #[must_use]
+    pub fn before_sha(&self) -> Option<&str> {
+        self.before_sha.as_deref()
     }
 
     #[must_use]
@@ -781,6 +787,7 @@ struct RawHeadRepo {
 struct RawPushPayload {
     #[serde(rename = "ref")]
     git_ref: String,
+    before: Option<String>,
     after: Option<String>,
     #[serde(default)]
     deleted: bool,
@@ -849,16 +856,31 @@ fn parse_push_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParse
     if !is_valid_commit_sha(&commit_sha) {
         return Err(WebhookParseError::InvalidCommitSha { value: commit_sha });
     }
+    let before_sha = match raw.before {
+        None => None,
+        Some(ref sha) if sha == ZERO_COMMIT_SHA => None,
+        Some(sha) => {
+            if !is_valid_commit_sha(&sha) {
+                return Err(WebhookParseError::InvalidCommitSha { value: sha });
+            }
+            Some(sha)
+        },
+    };
     assert!(repo_url.starts_with(HTTPS_SCHEME));
     assert_ne!(branch, "");
     assert!(branch.len() <= crate::validate::BRANCH_MAX_LEN);
     assert_eq!(commit_sha.len(), COMMIT_SHA_HEX_LEN);
     assert_ne!(commit_sha, ZERO_COMMIT_SHA);
+    if let Some(ref before) = before_sha {
+        assert_eq!(before.len(), COMMIT_SHA_HEX_LEN);
+        assert_ne!(before, ZERO_COMMIT_SHA);
+    }
     Ok(ParsedWebhookEvent::Event(WebhookEvent::Push(PushEvent {
         repo_url,
         repository_id,
         branch: branch.to_owned(),
         commit_sha,
+        before_sha,
         sender_login,
     })))
 }
