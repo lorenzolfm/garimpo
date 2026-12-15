@@ -180,7 +180,7 @@
                 <td class="px-4 py-3.5 font-mono text-xs text-zinc-100">{cron.key}</td>
                 <td class="px-4 py-3.5 font-mono text-xs text-zinc-400">
                   every {formatDuration(cron.intervalSeconds)}
-                  <span class="text-zinc-600">/</span>
+                  <span class="text-fg-muted">/</span>
                   timeout {formatDuration(cron.timeoutSeconds)}
                 </td>
                 <td class="px-4 py-3.5">
@@ -205,10 +205,10 @@
                 </td>
                 <td class="px-4 py-3.5 text-xs text-zinc-400">
                   {#if cron.state.kind === "never_changed"}
-                    <span class="text-zinc-500">Never changed</span>
+                    <span class="text-fg-muted">Never changed</span>
                   {:else}
                     <div>{formatTimestamp(cron.state.at)}</div>
-                    <div class="font-mono text-[11px] text-zinc-500" title={cron.state.by}>
+                    <div class="font-mono text-[11px] text-fg-muted" title={cron.state.by}>
                       by {shortId(cron.state.by)}
                     </div>
                   {/if}

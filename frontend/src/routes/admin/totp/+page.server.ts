@@ -14,7 +14,9 @@ import type { Actions, PageServerLoad } from "./$types";
 
 export const load: PageServerLoad = async ({ locals }) => {
   requireAuthenticatedSession(locals);
-  return {};
+  return {
+    pageTitle: "TOTP 2FA",
+  };
 };
 
 export const actions: Actions = {
