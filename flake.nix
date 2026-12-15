@@ -26,6 +26,10 @@
       cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
       inherit (cargoToml.package) version;
 
+      sharedCi = (import ./prototypes/shared-ci/flake.nix).outputs {
+        inherit nixpkgs;
+      };
+
       build =
         system:
         let
@@ -236,29 +240,102 @@
           binary = pkgs.lib.getExe ciServer;
 
           checkImage =
-            name: unchecked: exe:
-            pkgs.runCommand name { nativeBuildInputs = [ pkgs.jq ]; } ''
-              tar -xzf ${unchecked}
+            name: unchecked: allowed:
+            let
+              validAllowed =
+                builtins.isList allowed
+                && allowed != [ ]
+                && pkgs.lib.all (
+                  path:
+                  builtins.isString path
+                  && pkgs.lib.hasPrefix "/" path
+                  && !(pkgs.lib.hasSuffix "/" path)
+                  && !(pkgs.lib.hasInfix "\n" path)
+                ) allowed
+                && builtins.length (pkgs.lib.unique allowed) == builtins.length allowed;
+              allowedList = pkgs.lib.concatMapStrings (path: "${path}\n") (
+                pkgs.lib.sort builtins.lessThan allowed
+              );
+              allowedFile = pkgs.writeText "${name}-allowed" allowedList;
+            in
+            assert pkgs.lib.assertMsg validAllowed
+              "checkImage ${name}: allowed must be a non-empty list of unique absolute file paths";
+            pkgs.runCommand name
+              {
+                nativeBuildInputs = [
+                  pkgs.coreutils
+                  pkgs.diffutils
+                  pkgs.gnugrep
+                  pkgs.gnutar
+                  pkgs.gzip
+                  pkgs.jq
+                ];
+              }
+              ''
+                set -euo pipefail
 
-              config=$(jq -r '.[0].Config' manifest.json)
-              user=$(jq -r '.config.User // ""' "$config")
-              case "''${user%%:*}" in
-                "" | 0 | root)
-                  echo "the image would run as root" >&2
+                tar --extract --gzip --file ${unchecked}
+
+                manifest_ok='type == "array" and length == 1'
+                manifest_ok+=' and (.[0].Config | type == "string" and length > 0)'
+                manifest_ok+=' and (.[0].Layers | type == "array" and length > 0)'
+                if ! jq -e "$manifest_ok" manifest.json >/dev/null; then
+                  echo "the image manifest.json is missing expected Config or Layers" >&2
                   exit 1
-                  ;;
-              esac
+                fi
 
-              jq -r '.[0].Layers[]' manifest.json | while read -r layer; do
-                tar --list --absolute-names --file "$layer"
-              done > files
-              if grep -E '(^|/)s?bin/.' files | grep -vxF '${exe}'; then
-                echo "the image holds the programs above, and it should hold only ${exe}" >&2
-                exit 1
-              fi
+                config=$(jq -r '.[0].Config' manifest.json)
+                user=$(jq -r '.config.User // ""' "$config")
+                case "''${user%%:*}" in
+                  "" | 0 | root)
+                    echo "the image would run as root" >&2
+                    exit 1
+                    ;;
+                esac
 
-              ln -s ${unchecked} "$out"
-            '';
+                entrypoint=$(jq -r '(.config.Entrypoint // [])[0] // ""' "$config")
+                if [ -z "$entrypoint" ]; then
+                  echo "the image has no Entrypoint program" >&2
+                  exit 1
+                fi
+                entrypoint_status=0
+                grep --quiet --line-regexp --fixed-strings --file=${allowedFile} \
+                  <<<"$entrypoint" || entrypoint_status=$?
+                case "$entrypoint_status" in
+                  0) ;;
+                  1)
+                    echo "the image Entrypoint '$entrypoint' is not in the allowlist" >&2
+                    exit 1
+                    ;;
+                  *) exit "$entrypoint_status" ;;
+                esac
+
+                : > files
+                while IFS= read -r layer; do
+                  tar --list --absolute-names --file "$layer" >> files
+                done < <(jq -r '.[0].Layers[]' manifest.json)
+                wait "$!"
+
+                grep_status=0
+                grep --extended-regexp '(^|/)s?bin/.' files > raw-programs || grep_status=$?
+                case "$grep_status" in
+                  0) ;;
+                  1)
+                    echo "the image holds no programs matching (^|/)s?bin/." >&2
+                    exit 1
+                    ;;
+                  *) exit "$grep_status" ;;
+                esac
+
+                LC_ALL=C sort --unique raw-programs > actual-programs
+                LC_ALL=C sort --unique ${allowedFile} > expected-programs
+                if ! diff --unified expected-programs actual-programs >&2; then
+                  echo "the image programs differ from the allowlist above" >&2
+                  exit 1
+                fi
+
+                ln --symbolic ${unchecked} "$out"
+              '';
 
           revision = self.rev or "dirty";
           uncheckedImage = pkgs.dockerTools.buildLayeredImage {
@@ -285,7 +362,7 @@
             };
           };
 
-          image = checkImage "garimpo-image.tar.gz" uncheckedImage binary;
+          image = checkImage "garimpo-image.tar.gz" uncheckedImage [ binary ];
 
           workerImageBundle = import ./nix/worker-image.nix {
             inherit
@@ -389,13 +466,64 @@
                 nativeBuildInputs = [ pkgs.nixfmt ];
                 src = pkgs.lib.fileset.toSource {
                   root = ./.;
-                  fileset = pkgs.lib.fileset.difference (pkgs.lib.fileset.fileFilter (
-                    file: file.hasExt "nix"
-                  ) ./.) ./prototypes;
+                  fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "nix") ./.;
                 };
               }
               ''
                 find "$src" -name '*.nix' -exec nixfmt --check {} +
+                touch "$out"
+              '';
+
+          shellcheck =
+            pkgs.runCommand "garimpo-shellcheck"
+              {
+                nativeBuildInputs = [
+                  pkgs.findutils
+                  pkgs.shellcheck
+                ];
+                src = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "sh") ./scripts;
+                };
+              }
+              ''
+                set -euo pipefail
+                mapfile -d "" sh_files < <(find "$src" -type f -name '*.sh' -print0)
+                wait "$!"
+                if [ "''${#sh_files[@]}" -eq 0 ]; then
+                  echo "shellcheck: no .sh files found under scripts/" >&2
+                  exit 1
+                fi
+                shellcheck -- "''${sh_files[@]}"
+                touch "$out"
+              '';
+
+          actionlint =
+            pkgs.runCommand "garimpo-actionlint"
+              {
+                nativeBuildInputs = [
+                  pkgs.actionlint
+                  pkgs.findutils
+                ];
+                src = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = pkgs.lib.fileset.fileFilter (
+                    file: file.hasExt "yml" || file.hasExt "yaml"
+                  ) ./.github/workflows;
+                };
+              }
+              ''
+                set -euo pipefail
+                cd "$src"
+                mapfile -d "" workflow_files < <(
+                  find .github/workflows -type f \( -name '*.yml' -o -name '*.yaml' \) -print0
+                )
+                wait "$!"
+                if [ "''${#workflow_files[@]}" -eq 0 ]; then
+                  echo "actionlint: no workflow files found under .github/workflows/" >&2
+                  exit 1
+                fi
+                actionlint -- "''${workflow_files[@]}"
                 touch "$out"
               '';
 
@@ -1011,6 +1139,7 @@
             src = webSrc;
             nodejs = pkgs.nodejs_24;
             npmDeps = webDeps;
+            dontPatchShebangs = true;
             nativeBuildInputs = [ pkgs.protobuf ];
             preBuild = ''
               cp -r ${./proto} ../proto
@@ -1018,6 +1147,7 @@
             installPhase = ''
               runHook preInstall
               npm prune --omit=dev
+              rm -rf node_modules/.bin node_modules/@grpc/proto-loader/build/bin
               mkdir -p "$out"
               cp -r build node_modules package.json "$out/"
               runHook postInstall
@@ -1049,12 +1179,14 @@
             '';
           };
 
-          webImage = pkgs.dockerTools.buildLayeredImage {
+          webRuntime = pkgs.nodejs-slim_24;
+
+          uncheckedWebImage = pkgs.dockerTools.buildLayeredImage {
             name = "garimpo-web";
             tag = "local";
             config = {
               Entrypoint = [
-                "${pkgs.nodejs_24}/bin/node"
+                "${webRuntime}/bin/node"
                 "${web}/build/index.js"
               ];
               WorkingDir = "${web}";
@@ -1071,6 +1203,42 @@
             };
           };
 
+          nodeLibraryPrograms =
+            map (program: "${pkgs.c-ares}/bin/${program}") [
+              "adig"
+              "ahost"
+            ]
+            ++ map (program: "${pkgs.hdrhistogram_c}/bin/${program}") [
+              "hdr_atomic_test"
+              "hdr_decoder"
+              "hdr_histogram_atomic_concurrency_test"
+              "hdr_histogram_atomic_test"
+              "hdr_histogram_log_test"
+              "hdr_histogram_perf"
+              "hdr_histogram_test"
+              "hiccup"
+            ]
+            ++ map (program: "${pkgs.simdutf}/bin/${program}") [
+              "fastbase64"
+              "fastbase64.coreutils"
+              "sutf"
+            ]
+            ++ [ "${pkgs.zstd.out}/bin/pzstd" ];
+
+          webImage = checkImage "garimpo-web-image.tar.gz" uncheckedWebImage (
+            [ "${webRuntime}/bin/node" ] ++ nodeLibraryPrograms
+          );
+
+          serviceClosures = pkgs.writeText "garimpo-service-closures" (
+            pkgs.lib.concatMapStrings (path: "${path}\n") [
+              ciServer
+              ciWorker
+              web
+              webRuntime
+              pkgs.cacert
+            ]
+          );
+
           testPostgresCheck = import ./nix/test-postgres-check.nix {
             inherit pkgs postgres sandboxTestPostgres;
           };
@@ -1078,6 +1246,17 @@
           moduleChecks = import ./nix/modules/checks.nix {
             inherit self nixpkgs pkgs;
           };
+
+          sharedCiChecks =
+            let
+              prefixed = pkgs.lib.mapAttrs' (
+                name: drv: pkgs.lib.nameValuePair "shared-ci-${name}" drv
+              ) sharedCi.checks.${system};
+            in
+            assert pkgs.lib.assertMsg (
+              prefixed != { }
+            ) "prototypes/shared-ci/flake.nix: checks.${system} is empty";
+            prefixed;
 
           runnerEntrypointBundle = import ./nix/runner-entrypoint.nix {
             inherit pkgs systems;
@@ -1187,7 +1366,7 @@
         in
         {
           packages = {
-            inherit dev web;
+            inherit dev serviceClosures web;
             garimpo = ciServer;
             garimpo-worker = ciWorker;
             default = ciServer;
@@ -1204,11 +1383,13 @@
             assert mutantsPassNoNextestConfig;
             {
               inherit
+                actionlint
                 clippy
                 fmtRust
                 fmtNix
                 fmtProto
                 migrations
+                shellcheck
                 webCheck
                 ;
               lineWidth = lineWidthCheck;
@@ -1218,6 +1399,7 @@
               testPostgres = testPostgresCheck;
             }
             // moduleChecks
+            // sharedCiChecks
             // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
               workerImage = workerImageBundle.check;
             };
