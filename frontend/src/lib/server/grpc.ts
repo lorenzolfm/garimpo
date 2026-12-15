@@ -1,4 +1,12 @@
 import { env } from "$env/dynamic/private";
+import {
+  type BackendConnectedStatus,
+  type BackendErrorReason,
+  type BackendErrorStatus,
+  type BackendStatus,
+  makeBackendConnectedStatus,
+  makeBackendErrorStatus,
+} from "$lib/backend-status";
 import { AdminServiceClient } from "$lib/proto/garimpo/admin/v1/admin.grpc-client";
 import { ControlServiceClient } from "$lib/proto/garimpo/v1/control.grpc-client";
 import { GarimpoServiceClient } from "$lib/proto/garimpo/v1/garimpo.grpc-client";
@@ -25,8 +33,7 @@ const STATUS_CHECK_TIMEOUT_MS = 2_000;
 const DEV_GARIMPO_GRPC_TARGET = "127.0.0.1:50051";
 const DEV_GARIMPO_ADMIN_GRPC_TARGET = "127.0.0.1:50052";
 
-export type BackendStatus =
-  { state: "connected" } | { state: "error"; label: string; guidance: string };
+export type { BackendConnectedStatus, BackendErrorReason, BackendErrorStatus, BackendStatus };
 
 const DEFAULT_SERVER_CONFIG_USER_MESSAGE =
   "The server is not configured to complete this request. " +
@@ -55,6 +62,13 @@ export class EndpointConfigError extends ServerConfigError {
 
 const INTERNAL_ENV_VAR_PATTERN = /\b(?:GARIMPO_[A-Z0-9_]+|NODE_ENV)\b/;
 
+export class InvalidResponseError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidResponseError";
+  }
+}
+
 const HEADER_SAFE_TOKEN_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 const SAFE_UNAVAILABLE_MESSAGES = new Set([
@@ -82,6 +96,13 @@ export function invariant(condition: unknown, message: string): asserts conditio
     throw new Error(`Invariant violation: ${message}`);
   }
 }
+
+invariant(
+  Number.isInteger(STATUS_CHECK_TIMEOUT_MS) &&
+    STATUS_CHECK_TIMEOUT_MS >= 1 &&
+    STATUS_CHECK_TIMEOUT_MS <= TIMEOUT_MS_MAX,
+  "STATUS_CHECK_TIMEOUT_MS must be within valid unary timeout bounds",
+);
 
 function parseEndpoint(name: string, raw: string | undefined, devDefault: string): string {
   if (raw === undefined) {
@@ -314,7 +335,7 @@ export function unary<Client, Req, Res>(
       if (err) {
         reject(err);
       } else if (res === undefined) {
-        reject(new Error("gRPC call returned no response"));
+        reject(new InvalidResponseError("gRPC call returned no response"));
       } else {
         resolve(res);
       }
@@ -325,38 +346,29 @@ export function unary<Client, Req, Res>(
 export async function ping(timeoutMs: number): Promise<string> {
   const client = ci();
   const response = await unary(client, client.ping, {}, { timeoutMs });
-  if (response.message.length === 0) {
-    throw new Error("gRPC Ping returned an empty message");
+  if (response.message.trim().length === 0) {
+    throw new InvalidResponseError("gRPC Ping returned an empty message");
   }
   return response.message;
 }
 
-export function classifyBackendError(error: unknown): Extract<BackendStatus, { state: "error" }> {
+export function classifyBackendError(error: unknown): BackendErrorStatus {
   if (error instanceof EndpointConfigError) {
-    return {
-      state: "error",
-      label: "Backend configuration error",
-      guidance: error.userMessage,
-    };
+    return makeBackendErrorStatus("configuration");
   }
-  if ((error as Partial<ServiceError> | null)?.code === grpcStatus.DEADLINE_EXCEEDED) {
-    return {
-      state: "error",
-      label: "Connection timed out",
-      guidance: "The control plane did not respond in time. Try again or inspect server logs.",
-    };
+  if (isServiceError(error) && error.code === grpcStatus.DEADLINE_EXCEEDED) {
+    return makeBackendErrorStatus("timeout");
   }
-  return {
-    state: "error",
-    label: "Control plane unreachable",
-    guidance: "Verify the backend service is running, then try again.",
-  };
+  if (error instanceof InvalidResponseError) {
+    return makeBackendErrorStatus("invalid_response");
+  }
+  return makeBackendErrorStatus("unreachable");
 }
 
 export async function checkBackendStatus(): Promise<BackendStatus> {
   try {
     await ping(STATUS_CHECK_TIMEOUT_MS);
-    return { state: "connected" };
+    return makeBackendConnectedStatus();
   } catch (error) {
     console.error("Control plane status check failed:", error);
     return classifyBackendError(error);

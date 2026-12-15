@@ -1,9 +1,10 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
+  import type { HTMLAttributes } from "svelte/elements";
 
   export type AlertTone = "error" | "warning" | "info";
 
-  interface Props {
+  interface Props extends HTMLAttributes<HTMLDivElement> {
     tone?: AlertTone;
     title?: string;
     message?: string;
@@ -21,6 +22,7 @@
     class: className = "",
     children,
     actions,
+    ...rest
   }: Props = $props();
 
   const containerTones: Record<AlertTone, string> = {
@@ -46,6 +48,7 @@
 </script>
 
 <div
+  {...rest}
   role={tone === "info" ? "status" : "alert"}
   class={[
     "flex flex-col gap-3 rounded-lg border sm:flex-row sm:items-start sm:justify-between",

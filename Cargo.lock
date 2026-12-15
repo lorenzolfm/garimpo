@@ -973,6 +973,7 @@ dependencies = [
  "diesel",
  "features",
  "flate2",
+ "garimpo-worker",
  "getrandom 0.4.3",
  "handlers",
  "hmac",
@@ -1032,6 +1033,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -1043,6 +1045,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]
