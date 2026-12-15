@@ -217,6 +217,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
                 },
                 default_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
                 config_override_toml: None,
+                cache_name: None,
                 enabled: true,
             },
         )
@@ -725,6 +726,7 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
                 },
                 default_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
                 config_override_toml: None,
+                cache_name: None,
                 enabled: true,
             },
         )
@@ -977,6 +979,7 @@ async fn dag_child_queue_wait_excludes_upstream_runtime() {
                 },
                 default_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
                 config_override_toml: None,
+                cache_name: None,
                 enabled: true,
             },
         )
