@@ -1,5 +1,6 @@
 mod client;
 mod filter;
+mod json;
 mod requests;
 mod settings;
 
@@ -12,7 +13,7 @@ pub use crate::{
     filter::{Filter, FilterError},
     requests::{Requests, RouteOf, TRACE_ID_BYTES, Traced, TracedBody, TracedFuture, trace_id},
     settings::{
-        Endpoint, Endpoints, Headers, Logs, LogsExporter, Protocol, ResourceAttributes,
+        Endpoint, Endpoints, Headers, LogFormat, Logs, LogsExporter, Protocol, ResourceAttributes,
         SettingError,
     },
 };
@@ -27,6 +28,15 @@ pub const METRICS_INTERVAL: std::time::Duration = std::time::Duration::from_secs
 const QUEUE_MAX: usize = 2048;
 const BATCH_MAX: usize = 512;
 
+const STDOUT_QUEUE_MAX: usize = 2048;
+const STDOUT_THREAD_NAME: &str = "telemetry-stdout";
+
+const EXPORTERS_MAX: usize = 3;
+
+const _: () = assert!(STDOUT_QUEUE_MAX > 0);
+const _: () =
+    assert!(STDOUT_QUEUE_MAX <= tracing_appender::non_blocking::DEFAULT_BUFFERED_LINES_LIMIT);
+
 pub const STDOUT_ALONE: &str = "telemetry::stdout";
 
 const PANIC: &str = "telemetry::panic";
@@ -38,6 +48,7 @@ pub struct Settings {
     pub service_name: String,
     pub service_version: String,
     pub stdout: crate::filter::Filter,
+    pub log_format: crate::settings::LogFormat,
     pub protocol: crate::settings::Protocol,
     pub endpoints: crate::settings::Endpoints,
     pub headers: crate::settings::Headers,
@@ -45,15 +56,29 @@ pub struct Settings {
 }
 
 #[must_use = "dropping it drops what has yet to be exported"]
-pub struct Telemetry {
+pub struct Exporters {
     traces: opentelemetry_sdk::trace::SdkTracerProvider,
     logs: Option<opentelemetry_sdk::logs::SdkLoggerProvider>,
     metrics: Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
 }
 
+#[must_use = "dropping it drops what has yet to be exported"]
+pub struct Telemetry {
+    exporters: Exporters,
+    stdout: StdoutGuard,
+}
+
 pub fn init(settings: Settings) -> Result<Telemetry, InitError> {
-    let Settings { service_name, service_version, stdout, protocol, endpoints, headers, resource } =
-        settings;
+    let Settings {
+        service_name,
+        service_version,
+        stdout,
+        log_format,
+        protocol,
+        endpoints,
+        headers,
+        resource,
+    } = settings;
     let crate::settings::Protocol::HttpProtobuf = protocol;
     let runtime = tokio::runtime::Handle::try_current().map_err(|_| InitError::NoRuntime)?;
     let client: std::sync::Arc<dyn opentelemetry_http::HttpClient> =
@@ -135,7 +160,8 @@ pub fn init(settings: Settings) -> Result<Telemetry, InitError> {
         None => None,
     };
 
-    subscriber(stdout, std::io::stdout, &traces, service_name, logs.as_ref()).try_init()?;
+    let (writer, guard) = non_blocking(std::io::stdout());
+    subscriber(stdout, log_format, writer, &traces, service_name, logs.as_ref()).try_init()?;
 
     if let Some(provider) = &metrics {
         opentelemetry::global::set_meter_provider(provider.clone());
@@ -144,7 +170,7 @@ pub fn init(settings: Settings) -> Result<Telemetry, InitError> {
     std::panic::set_hook(Box::new(move |info| {
         log_panic(info, std::backtrace::Backtrace::capture, &*unheard);
     }));
-    Ok(Telemetry { traces, logs, metrics })
+    Ok(Telemetry { exporters: Exporters { traces, logs, metrics }, stdout: guard })
 }
 
 #[must_use]
@@ -154,6 +180,7 @@ pub fn meter() -> opentelemetry::metrics::Meter {
 
 fn subscriber<W>(
     stdout: crate::filter::Filter,
+    log_format: crate::settings::LogFormat,
     writer: W,
     traces: &opentelemetry_sdk::trace::SdkTracerProvider,
     service_name: String,
@@ -162,10 +189,17 @@ fn subscriber<W>(
 where
     W: for<'writer> tracing_subscriber::fmt::MakeWriter<'writer> + Send + Sync + 'static,
 {
-    let stdout = tracing_subscriber::fmt::layer()
-        .with_ansi(false)
-        .with_writer(writer)
-        .with_filter(stdout.into_inner());
+    let (stdout, filter) = match log_format {
+        crate::settings::LogFormat::Text => (
+            tracing_subscriber::fmt::layer().with_ansi(false).with_writer(writer).boxed(),
+            crate::json::StdoutFilter::Text(stdout.into_inner()),
+        ),
+        crate::settings::LogFormat::Json => (
+            crate::json::layer(writer).boxed(),
+            crate::json::StdoutFilter::Json(crate::json::JsonEventFilter::new(stdout.into_inner())),
+        ),
+    };
+    let stdout = stdout.with_filter(filter);
     let spans = tracing_opentelemetry::layer()
         .with_tracer(traces.tracer(service_name))
         .with_filter(exported().with_target(PANIC, tracing_subscriber::filter::LevelFilter::OFF));
@@ -259,63 +293,175 @@ impl From<tracing_subscriber::util::TryInitError> for InitError {
     }
 }
 
-impl Telemetry {
-    pub fn shutdown(self, within: std::time::Duration) -> Result<(), ShutdownError> {
-        let deadline = std::time::Instant::now() + within;
-        let (done, finished) = std::sync::mpsc::channel();
-        let mut pending = Vec::new();
-        let mut failures = Vec::new();
-        let mut started = 0_usize;
+struct TrackedWriter<W> {
+    inner: W,
+    done: std::sync::mpsc::SyncSender<()>,
+}
 
+impl<W: std::io::Write> std::io::Write for TrackedWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(bytes)
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.inner.write_all(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W> Drop for TrackedWriter<W> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let sent = self.done.try_send(());
+            assert!(
+                matches!(sent, Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(()))),
+                "done channel is never full"
+            );
+        }
+    }
+}
+
+fn non_blocking<W>(writer: W) -> (tracing_appender::non_blocking::NonBlocking, StdoutGuard)
+where
+    W: std::io::Write + Send + 'static,
+{
+    let (done, finished) = std::sync::mpsc::sync_channel(1);
+    let tracked = TrackedWriter { inner: writer, done };
+    let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .buffered_lines_limit(STDOUT_QUEUE_MAX)
+        .lossy(true)
+        .thread_name(STDOUT_THREAD_NAME)
+        .finish(tracked);
+    (writer, StdoutGuard { guard, finished })
+}
+
+#[must_use = "dropping it drops what has yet to be written to stdout"]
+pub struct StdoutGuard {
+    guard: tracing_appender::non_blocking::WorkerGuard,
+    finished: std::sync::mpsc::Receiver<()>,
+}
+
+impl StdoutGuard {
+    pub fn shutdown(self, within: std::time::Duration) -> Result<(), ShutdownError> {
+        let Self { guard, finished } = self;
+        let deadline = std::time::Instant::now() + within;
+        let spawned = std::thread::Builder::new()
+            .name("telemetry-shutdown-stdout".to_owned())
+            .spawn(move || {
+                drop(guard);
+            });
+        match spawned {
+            Ok(detached) => drop(detached),
+            Err(error) => return Err(ShutdownError(vec![("stdout", error.to_string())])),
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match finished.recv_timeout(left) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(ShutdownError(vec![("stdout", "ended with no result".to_owned())]))
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(ShutdownError(vec![("stdout", "timed out".to_owned())]))
+            },
+        }
+    }
+}
+
+impl Exporters {
+    pub fn shutdown(self, within: std::time::Duration) -> Result<(), ShutdownError> {
         let Self { traces, logs, metrics } = self;
-        let mut start =
-            |signal: &'static str, shutdown: Box<dyn FnOnce() -> OTelSdkResult + Send>| {
-                started += 1;
-                let done = done.clone();
-                let spawned = std::thread::Builder::new()
-                    .name(format!("telemetry-shutdown-{signal}"))
-                    .spawn(move || {
-                        drop(done.send((signal, shutdown())));
-                    });
-                match spawned {
-                    Ok(_detached) => pending.push(signal),
-                    Err(error) => failures.push((signal, error.to_string())),
-                }
-            };
-        start("traces", Box::new(move || traces.shutdown_with_timeout(within)));
+        let mut tasks: Vec<ShutdownTask> =
+            vec![("traces", Box::new(move || traces.shutdown_with_timeout(within)))];
         if let Some(logs) = logs {
-            start("logs", Box::new(move || logs.shutdown_with_timeout(within)));
+            tasks.push(("logs", Box::new(move || logs.shutdown_with_timeout(within))));
         }
         if let Some(metrics) = metrics {
-            start("metrics", Box::new(move || metrics.shutdown_with_timeout(within)));
+            tasks.push(("metrics", Box::new(move || metrics.shutdown_with_timeout(within))));
         }
-        drop(done);
-        assert!((1..=3).contains(&started), "{started} signals");
+        assert!((1..=EXPORTERS_MAX).contains(&tasks.len()), "{} signals", tasks.len());
+        shutdown_signals(within, tasks)
+    }
+}
 
-        while !pending.is_empty() {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            match finished.recv_timeout(left) {
-                Ok((signal, result)) => {
-                    let count = pending.len();
-                    pending.retain(|pending| *pending != signal);
-                    assert_eq!(pending.len() + 1, count, "{signal} ends once");
-                    if let Err(error) = result {
-                        failures.push((signal, error.to_string()));
-                    }
-                },
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    let ended = pending.drain(..).map(|signal| (signal, "ended with no result"));
-                    failures.extend(ended.map(|(signal, why)| (signal, why.to_owned())));
-                },
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    failures
-                        .extend(pending.drain(..).map(|signal| (signal, "timed out".to_owned())));
-                },
-            }
+impl Telemetry {
+    pub fn split(self) -> (Exporters, StdoutGuard) {
+        (self.exporters, self.stdout)
+    }
+
+    pub fn shutdown(self, within: std::time::Duration) -> Result<(), ShutdownError> {
+        let deadline = std::time::Instant::now() + within;
+        let (exporters, stdout) = self.split();
+        let mut failures = match exporters.shutdown(within) {
+            Ok(()) => Vec::new(),
+            Err(ShutdownError(failures)) => failures,
+        };
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if let Err(ShutdownError(stdout_failures)) = stdout.shutdown(left) {
+            failures.extend(stdout_failures);
         }
-        assert!(failures.len() <= started, "{failures:?}");
+        assert!(failures.len() <= EXPORTERS_MAX + 1, "{failures:?}");
         if failures.is_empty() { Ok(()) } else { Err(ShutdownError(failures)) }
     }
+}
+
+type ShutdownTask = (&'static str, Box<dyn FnOnce() -> OTelSdkResult + Send>);
+
+fn shutdown_signals(
+    within: std::time::Duration,
+    tasks: Vec<ShutdownTask>,
+) -> Result<(), ShutdownError> {
+    let started = tasks.len();
+    assert!((1..=EXPORTERS_MAX).contains(&started), "{started} signals");
+    for (index, (signal, _)) in tasks.iter().enumerate() {
+        assert!(
+            tasks[index + 1..].iter().all(|(other, _)| other != signal),
+            "duplicate signal {signal}"
+        );
+    }
+    let deadline = std::time::Instant::now() + within;
+    let (done, finished) = std::sync::mpsc::channel();
+    let mut pending = Vec::new();
+    let mut failures = Vec::new();
+
+    for (signal, shutdown) in tasks {
+        let done = done.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("telemetry-shutdown-{signal}"))
+            .spawn(move || {
+                drop(done.send((signal, shutdown())));
+            });
+        match spawned {
+            Ok(_detached) => pending.push(signal),
+            Err(error) => failures.push((signal, error.to_string())),
+        }
+    }
+    drop(done);
+
+    while !pending.is_empty() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match finished.recv_timeout(left) {
+            Ok((signal, result)) => {
+                let count = pending.len();
+                pending.retain(|pending| *pending != signal);
+                assert_eq!(pending.len() + 1, count, "{signal} ends once");
+                if let Err(error) = result {
+                    failures.push((signal, error.to_string()));
+                }
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let ended = pending.drain(..).map(|signal| (signal, "ended with no result"));
+                failures.extend(ended.map(|(signal, why)| (signal, why.to_owned())));
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                failures.extend(pending.drain(..).map(|signal| (signal, "timed out".to_owned())));
+            },
+        }
+    }
+    assert!(failures.len() <= started, "{failures:?}");
+    if failures.is_empty() { Ok(()) } else { Err(ShutdownError(failures)) }
 }
 
 type OTelSdkResult = Result<(), opentelemetry_sdk::error::OTelSdkError>;
@@ -500,6 +646,7 @@ mod tests {
         let panics = |stdout: &str, lines: &Lines| {
             let subscriber = crate::subscriber(
                 stdout.parse().unwrap(),
+                crate::settings::LogFormat::Text,
                 lines.clone(),
                 &traces,
                 "test".to_owned(),
@@ -532,7 +679,8 @@ mod tests {
             service_name: "test".to_owned(),
             service_version: "1".to_owned(),
             stdout: "info".parse().unwrap(),
-            protocol: crate::Protocol::HttpProtobuf,
+            log_format: crate::settings::LogFormat::Text,
+            protocol: crate::settings::Protocol::HttpProtobuf,
             endpoints,
             headers: "a=b".parse().unwrap(),
             resource: "service.namespace=tests".parse().unwrap(),
@@ -600,7 +748,7 @@ mod tests {
         let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
             .with_simple_exporter(opentelemetry_sdk::trace::InMemorySpanExporter::default())
             .build();
-        crate::Telemetry { traces, logs: None, metrics: None }
+        crate::Exporters { traces, logs: None, metrics: None }
             .shutdown(std::time::Duration::from_secs(10))
             .unwrap();
 
@@ -618,7 +766,12 @@ mod tests {
                 .build(),
             )
             .build();
-        let telemetry = crate::Telemetry { traces, logs: Some(logs), metrics: Some(metrics) };
+        let (writer, stdout) = crate::non_blocking(Lines::default());
+        drop(writer);
+        let telemetry = crate::Telemetry {
+            exporters: crate::Exporters { traces, logs: Some(logs), metrics: Some(metrics) },
+            stdout,
+        };
 
         let started = std::time::Instant::now();
         telemetry.shutdown(std::time::Duration::from_secs(10)).unwrap();
@@ -627,13 +780,13 @@ mod tests {
 
     #[test]
     fn a_shutdown_gives_up_at_its_deadline_and_names_what_failed() {
-        let telemetry = crate::Telemetry {
+        let exporters = crate::Exporters {
             traces: traces_with_one_span(Exporter::Stuck),
             logs: None,
             metrics: None,
         };
         let started = std::time::Instant::now();
-        let error = telemetry.shutdown(std::time::Duration::from_millis(200)).unwrap_err();
+        let error = exporters.shutdown(std::time::Duration::from_millis(200)).unwrap_err();
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
         assert!(error.to_string().starts_with("traces: "), "{error}");
 
@@ -641,13 +794,382 @@ mod tests {
             .with_simple_exporter(opentelemetry_sdk::logs::InMemoryLogExporter::default())
             .build();
         logs.shutdown().unwrap();
-        let telemetry = crate::Telemetry {
+        let exporters = crate::Exporters {
             traces: traces_with_one_span(Exporter::Refusing),
             logs: Some(logs),
             metrics: None,
         };
-        let error = telemetry.shutdown(std::time::Duration::from_secs(10)).unwrap_err();
+        let error = exporters.shutdown(std::time::Duration::from_secs(10)).unwrap_err();
         assert!(error.to_string().starts_with("logs: "), "{error}");
         assert!(!error.to_string().contains("traces"), "{error}");
+    }
+
+    struct BlockingWriter {
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl std::io::Write for BlockingWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let _ = self.entered.try_send(());
+            let _ = self.release.recv();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_shutdown_gives_up_at_its_deadline_when_stdout_blocks() {
+        for within in
+            [std::time::Duration::from_millis(200), std::time::Duration::from_millis(1200)]
+        {
+            let (entered, waiting) = std::sync::mpsc::sync_channel(1);
+            let (release, wait) = std::sync::mpsc::channel();
+            let (writer, stdout) = crate::non_blocking(BlockingWriter { entered, release: wait });
+            let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+                .with_simple_exporter(opentelemetry_sdk::trace::InMemorySpanExporter::default())
+                .build();
+            let subscriber = crate::subscriber(
+                "info".parse().unwrap(),
+                crate::settings::LogFormat::Text,
+                writer,
+                &traces,
+                "test".to_owned(),
+                None,
+            );
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::info!("blocks the background writer");
+            });
+            waiting.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+
+            let telemetry = crate::Telemetry {
+                exporters: crate::Exporters { traces, logs: None, metrics: None },
+                stdout,
+            };
+            let started = std::time::Instant::now();
+            let error = telemetry.shutdown(within).unwrap_err();
+            let elapsed = started.elapsed();
+            assert!(elapsed >= within, "{elapsed:?} < {within:?}");
+            assert!(
+                elapsed < within + std::time::Duration::from_secs(2),
+                "{elapsed:?} for {within:?}"
+            );
+            assert_eq!(error.to_string(), "stdout: timed out");
+            drop(release);
+        }
+    }
+
+    #[test]
+    fn stdout_alone_warnings_still_write_after_otlp_shutdown_fails() {
+        let lines = Lines::default();
+        let (writer, stdout) = crate::non_blocking(lines.clone());
+        let traces = traces_with_one_span(Exporter::Stuck);
+        let subscriber = crate::subscriber(
+            "info".parse().unwrap(),
+            crate::settings::LogFormat::Text,
+            writer,
+            &traces,
+            "test".to_owned(),
+            None,
+        );
+        let telemetry = crate::Telemetry {
+            exporters: crate::Exporters { traces, logs: None, metrics: None },
+            stdout,
+        };
+        let (exporters, stdout) = telemetry.split();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let error = exporters.shutdown(std::time::Duration::from_millis(50)).unwrap_err();
+            tracing::warn!(target: crate::STDOUT_ALONE, %error, "telemetry left unexported");
+        });
+        stdout.shutdown(std::time::Duration::from_secs(2)).unwrap();
+
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("telemetry left unexported"), "{text}");
+        assert!(text.contains("error=traces: "), "{text}");
+    }
+
+    #[derive(Debug)]
+    struct LoggingExporter {
+        dispatch: tracing::Dispatch,
+    }
+
+    impl opentelemetry_sdk::trace::SpanExporter for LoggingExporter {
+        fn export(
+            &self,
+            _: Vec<opentelemetry_sdk::trace::SpanData>,
+        ) -> impl Future<Output = opentelemetry_sdk::error::OTelSdkResult> + Send {
+            let dispatch = self.dispatch.clone();
+            async move {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                tracing::dispatcher::with_default(&dispatch, || {
+                    tracing::warn!(target: crate::STDOUT_ALONE, "logged during exporter shutdown");
+                });
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn telemetry_shutdown_flushes_stdout_after_exporters_finish() {
+        let lines = Lines::default();
+        let (writer, stdout) = crate::non_blocking(lines.clone());
+        let empty = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        let subscriber = crate::subscriber(
+            "info".parse().unwrap(),
+            crate::settings::LogFormat::Text,
+            writer,
+            &empty,
+            "test".to_owned(),
+            None,
+        );
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_span_processor(
+                opentelemetry_sdk::trace::BatchSpanProcessor::builder(LoggingExporter { dispatch })
+                    .build(),
+            )
+            .build();
+        traces.tracer("test").in_span("exporting", |_| {});
+        let telemetry = crate::Telemetry {
+            exporters: crate::Exporters { traces, logs: None, metrics: None },
+            stdout,
+        };
+        telemetry.shutdown(std::time::Duration::from_secs(2)).unwrap();
+
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("logged during exporter shutdown"), "{text}");
+    }
+
+    #[test]
+    fn a_blocked_stdout_drops_lines_without_blocking_callers() {
+        let (entered, waiting) = std::sync::mpsc::sync_channel(1);
+        let (release, wait) = std::sync::mpsc::channel();
+        let (writer, stdout) = crate::non_blocking(BlockingWriter { entered, release: wait });
+        let counter = writer.error_counter();
+        let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        let subscriber = crate::subscriber(
+            "info".parse().unwrap(),
+            crate::settings::LogFormat::Text,
+            writer,
+            &traces,
+            "test".to_owned(),
+            None,
+        );
+        let started = std::time::Instant::now();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("blocks the background writer");
+            waiting.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            for index in 0..(crate::STDOUT_QUEUE_MAX + 32) {
+                tracing::info!(index, "queued while stdout is blocked");
+            }
+        });
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(counter.dropped_lines() > 0, "expected dropped lines when queue filled");
+        drop(release);
+        stdout.shutdown(std::time::Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn json_stdout_carries_level_target_message_span_fields_and_trace_id() {
+        let lines = Lines::default();
+        let exported = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_simple_exporter(exported.clone())
+            .build();
+        let subscriber = crate::subscriber(
+            "info".parse().unwrap(),
+            crate::settings::LogFormat::Json,
+            lines.clone(),
+            &traces,
+            "garimpo".to_owned(),
+            None,
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            let run_span = tracing::info_span!(
+                "run",
+                run_id = 42_i64,
+                project = "garimpo",
+                job_id = tracing::field::Empty,
+            );
+            run_span.in_scope(|| {
+                run_span.record("job_id", 99_i64);
+                tracing::error!(target: "garimpo::outbox", detail = "boom", "check run failed");
+            });
+        });
+
+        let spans = exported.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), 1);
+        let expected_trace_id = spans[0].span_context.trace_id().to_string();
+
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let raw_lines: Vec<_> = text.lines().collect();
+        assert_eq!(raw_lines.len(), 1, "{text}");
+        let parsed: serde_json::Value = serde_json::from_str(raw_lines[0]).unwrap();
+        assert_eq!(parsed["level"], "ERROR");
+        assert_eq!(parsed["target"], "garimpo::outbox");
+        assert_eq!(parsed["message"], "check run failed");
+        assert_eq!(parsed["run_id"], 42);
+        assert_eq!(parsed["job_id"], 99);
+        assert_eq!(parsed["project"], "garimpo");
+        assert_eq!(parsed["detail"], "boom");
+        assert_eq!(parsed["trace_id"], expected_trace_id);
+        assert!(parsed["timestamp"].as_str().is_some_and(|ts| ts.ends_with('Z')), "{parsed}");
+    }
+
+    #[test]
+    fn json_stdout_flattens_nested_spans_and_omits_trace_id_outside_spans() {
+        let lines = Lines::default();
+        let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        let subscriber = crate::subscriber(
+            "info".parse().unwrap(),
+            crate::settings::LogFormat::Json,
+            lines.clone(),
+            &traces,
+            "garimpo".to_owned(),
+            None,
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: "garimpo::boot", "booted");
+            let outer = tracing::info_span!("run", project = "garimpo", run_id = 7_i64);
+            outer.in_scope(|| {
+                let inner = tracing::info_span!("job", job_id = 11_i64);
+                inner.in_scope(|| {
+                    tracing::warn!(target: "garimpo::job", "retrying");
+                });
+            });
+        });
+
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let raw_lines: Vec<_> = text.lines().collect();
+        assert_eq!(raw_lines.len(), 2, "{text}");
+
+        let root: serde_json::Value = serde_json::from_str(raw_lines[0]).unwrap();
+        assert_eq!(root["level"], "INFO");
+        assert_eq!(root["target"], "garimpo::boot");
+        assert_eq!(root["message"], "booted");
+        assert!(root.get("trace_id").is_none(), "{root}");
+
+        let nested: serde_json::Value = serde_json::from_str(raw_lines[1]).unwrap();
+        assert_eq!(nested["level"], "WARN");
+        assert_eq!(nested["target"], "garimpo::job");
+        assert_eq!(nested["message"], "retrying");
+        assert_eq!(nested["project"], "garimpo");
+        assert_eq!(nested["run_id"], 7);
+        assert_eq!(nested["job_id"], 11);
+        assert!(nested["trace_id"].as_str().is_some_and(|id| id.len() == 32), "{nested}");
+    }
+
+    #[test]
+    fn json_stdout_preserves_trace_id_through_debug_spans_and_explicit_parents() {
+        let lines = Lines::default();
+        let exported = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_simple_exporter(exported.clone())
+            .build();
+        let subscriber = crate::subscriber(
+            "debug".parse().unwrap(),
+            crate::settings::LogFormat::Json,
+            lines.clone(),
+            &traces,
+            "garimpo".to_owned(),
+            None,
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            let outer = tracing::info_span!(
+                "run",
+                run_id = 17_i64,
+                project = "garimpo",
+                "trace_id" = "spoofed",
+            );
+            outer.in_scope(|| {
+                let inner = tracing::debug_span!("detail", job_id = 33_i64);
+                inner.in_scope(|| {
+                    tracing::debug!(target: "garimpo::job", "inside debug span");
+                });
+            });
+            tracing::info!(target: "garimpo::job", parent: &outer, "explicit parent");
+        });
+
+        let spans = exported.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), 1);
+        let expected_trace_id = spans[0].span_context.trace_id().to_string();
+
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let raw_lines: Vec<_> = text.lines().collect();
+        assert_eq!(raw_lines.len(), 2, "{text}");
+
+        let nested: serde_json::Value = serde_json::from_str(raw_lines[0]).unwrap();
+        assert_eq!(nested["message"], "inside debug span");
+        assert_eq!(nested["run_id"], 17);
+        assert_eq!(nested["job_id"], 33);
+        assert_eq!(nested["project"], "garimpo");
+        assert_eq!(nested["trace_id"], expected_trace_id);
+
+        let explicit: serde_json::Value = serde_json::from_str(raw_lines[1]).unwrap();
+        assert_eq!(explicit["message"], "explicit parent");
+        assert_eq!(explicit["run_id"], 17);
+        assert_eq!(explicit["project"], "garimpo");
+        assert_eq!(explicit["trace_id"], expected_trace_id);
+    }
+
+    #[test]
+    fn json_stdout_retains_info_span_fields_when_filter_is_warn_and_respects_off() {
+        let lines = Lines::default();
+        let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        let subscriber = crate::subscriber(
+            "warn".parse().unwrap(),
+            crate::settings::LogFormat::Json,
+            lines.clone(),
+            &traces,
+            "garimpo".to_owned(),
+            None,
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!(
+                "lease_job",
+                run_id = 55_i64,
+                job_id = 88_i64,
+                project = "garimpo",
+            );
+            span.in_scope(|| {
+                tracing::info!(target: "garimpo::job", "filtered info");
+                tracing::error!(target: "garimpo::job", "kept error");
+            });
+        });
+
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let raw_lines: Vec<_> = text.lines().collect();
+        assert_eq!(raw_lines.len(), 1, "{text}");
+        let parsed: serde_json::Value = serde_json::from_str(raw_lines[0]).unwrap();
+        assert_eq!(parsed["level"], "ERROR");
+        assert_eq!(parsed["message"], "kept error");
+        assert_eq!(parsed["run_id"], 55);
+        assert_eq!(parsed["job_id"], 88);
+        assert_eq!(parsed["project"], "garimpo");
+
+        let off_lines = Lines::default();
+        let off_subscriber = crate::subscriber(
+            "off".parse().unwrap(),
+            crate::settings::LogFormat::Json,
+            off_lines.clone(),
+            &traces,
+            "garimpo".to_owned(),
+            None,
+        );
+        let unheard = with_hook(std::backtrace::Backtrace::disabled, || {
+            tracing::subscriber::with_default(off_subscriber, || {
+                assert!(std::panic::catch_unwind(|| panic!("json off")).is_err());
+            });
+        });
+        assert_eq!(unheard, ["json off"]);
+        assert!(off_lines.0.lock().unwrap().is_empty());
     }
 }

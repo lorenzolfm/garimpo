@@ -84,6 +84,8 @@
 
           testRun = "--workspace";
 
+          testThreadsMin = 8;
+
           doctestLimit = "timeout 10m";
 
           testPostgres = import ./nix/test-postgres.nix { inherit pkgs postgres; };
@@ -115,43 +117,98 @@
 
           deps = craneLib.buildDepsOnly common;
 
-          tested = craneLib.buildPackage (
+          testProfile = {
+            CARGO_PROFILE = "";
+            CARGO_PROFILE_DEV_DEBUG = "none";
+          };
+
+          testDeps = craneLib.buildDepsOnly (
             common
+            // testProfile
             // {
-              pnameSuffix = "-tested";
-              src = testSrc;
-              cargoArtifacts = deps;
-              doInstallCargoArtifacts = true;
-              nativeCheckInputs = common.nativeCheckInputs ++ [ sandboxTestPostgres ];
-
-              __darwinAllowLocalNetworking = true;
-
-              NEXTEST_SHOW_PROGRESS = "counter";
-              checkPhaseCargoCommand = ''
-                (
-                  trap 'test-postgres remove' EXIT
-
-                  ${onTestPostgres ''
-                    cargo nextest run --cargo-profile "$CARGO_PROFILE" --profile ci \
-                      --test-threads "$NIX_BUILD_CORES" --locked ${testRun}
-                  ''}
-
-                  ${doctestLimit} cargo test --profile "$CARGO_PROFILE" --doc --locked ${testRun}
-                )
-              '';
+              pname = "garimpo-test";
             }
           );
+
+          tested =
+            assert pkgs.lib.assertMsg (
+              builtins.isInt testThreadsMin && testThreadsMin >= 1
+            ) "testThreadsMin must be a positive integer";
+            craneLib.mkCargoDerivation (
+              common
+              // testProfile
+              // {
+                pnameSuffix = "-tested";
+                src = testSrc;
+                cargoArtifacts = testDeps;
+                doCheck = true;
+                doInstallCargoArtifacts = false;
+                nativeBuildInputs = common.nativeBuildInputs ++ [ pkgs.cargo-nextest ];
+                nativeCheckInputs = [
+                  sandboxTestPostgres
+                  pkgs.git
+                  pkgs.nix
+                ];
+
+                __darwinAllowLocalNetworking = true;
+
+                NEXTEST_SHOW_PROGRESS = "counter";
+                buildPhaseCargoCommand = ''
+                  cargo nextest run --no-run --locked ${testRun}
+                '';
+                checkPhaseCargoCommand = ''
+                  cpus="$(nproc)"
+                  if [[ ! "$cpus" =~ ^[1-9][0-9]*$ ]]; then
+                    echo "nproc returned a non-positive CPU count: '$cpus'" >&2
+                    exit 1
+                  fi
+
+                  build_cores="''${NIX_BUILD_CORES:-}"
+                  if [[ ! "$build_cores" =~ ^[1-9][0-9]*$ ]]; then
+                    echo "NIX_BUILD_CORES is not a positive integer: '$build_cores'" >&2
+                    exit 1
+                  fi
+
+                  test_threads="$build_cores"
+                  if [ "$test_threads" -lt ${toString testThreadsMin} ]; then
+                    test_threads=${toString testThreadsMin}
+                  fi
+                  if [ "$test_threads" -gt "$cpus" ]; then
+                    test_threads="$cpus"
+                  fi
+                  if [ "$test_threads" -lt 1 ]; then
+                    echo "test_threads ($test_threads) must be at least 1" >&2
+                    exit 1
+                  fi
+                  if [ "$test_threads" -gt "$cpus" ]; then
+                    echo "test_threads ($test_threads) exceeds cpus ($cpus)" >&2
+                    exit 1
+                  fi
+
+                  (
+                    trap 'test-postgres remove' EXIT
+
+                    ${onTestPostgres ''
+                      cargo nextest run --profile ci --test-threads "$test_threads" \
+                        --locked ${testRun}
+                    ''}
+                  )
+
+                  ${doctestLimit} cargo test --doc --locked ${testRun}
+                '';
+              }
+            );
 
           ciServer = craneLib.buildPackage (
             common
             // {
-              cargoArtifacts = tested;
+              cargoArtifacts = deps;
               cargoExtraArgs = "--locked --package garimpo --bin garimpo";
               doCheck = false;
 
               meta = {
                 description = "Self-hosted Rust + Nix CI, fuzzing, and binary cache platform";
-                homepage = "https://github.com/lorenzolfm/ci";
+                homepage = "https://github.com/lorenzolfm/garimpo";
                 mainProgram = "garimpo";
                 platforms = systems;
               };
@@ -163,13 +220,13 @@
             common
             // {
               pname = "garimpo-worker";
-              cargoArtifacts = tested;
+              cargoArtifacts = deps;
               cargoExtraArgs = "--locked --package garimpo-worker --bin garimpo-worker";
               doCheck = false;
 
               meta = {
                 description = "Standalone black-box worker agent for the garimpo compute platform";
-                homepage = "https://github.com/lorenzolfm/ci";
+                homepage = "https://github.com/lorenzolfm/garimpo";
                 mainProgram = "garimpo-worker";
                 platforms = systems;
               };
@@ -177,7 +234,6 @@
           );
 
           binary = pkgs.lib.getExe ciServer;
-          workerBinary = pkgs.lib.getExe ciWorker;
 
           checkImage =
             name: unchecked: exe:
@@ -208,6 +264,7 @@
           uncheckedImage = pkgs.dockerTools.buildLayeredImage {
             name = common.pname;
             tag = "local";
+            contents = [ pkgs.cacert ];
             config = {
               Entrypoint = [ binary ];
               Env = [
@@ -218,6 +275,7 @@
                 "ADMIN_HASHER_SLOTS=2"
                 "ADMIN_ERROR_FLOOR_MILLIS=1000"
                 "TRUSTED_PROXIES=none"
+                "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
               ];
               User = "65532:65532";
               Labels = {
@@ -229,24 +287,18 @@
 
           image = checkImage "garimpo-image.tar.gz" uncheckedImage binary;
 
-          uncheckedWorkerImage = pkgs.dockerTools.buildLayeredImage {
-            name = "garimpo-worker";
-            tag = "local";
-            config = {
-              Entrypoint = [ workerBinary ];
-              Env = [
-                "SERVICE_VERSION=${revision}"
-                "RUST_LOG=info"
-              ];
-              User = "65532:65532";
-              Labels = {
-                "org.opencontainers.image.revision" = revision;
-                "org.opencontainers.image.source" = ciWorker.meta.homepage;
-              };
-            };
+          workerImageBundle = import ./nix/worker-image.nix {
+            inherit
+              pkgs
+              crane
+              toolchain
+              version
+              src
+              revision
+              ;
+            inherit (ciWorker.meta) homepage;
+            inherit (ciWorker) meta;
           };
-
-          workerImage = checkImage "garimpo-worker-image.tar.gz" uncheckedWorkerImage workerBinary;
 
           clippyRun = "--all-targets --workspace";
 
@@ -266,6 +318,7 @@
             "runner"
             "scheduler"
             "seal"
+            "sentinel"
             "stop"
             "totp"
             "webauthn"
@@ -590,7 +643,15 @@
             pkgs.runCommand "garimpo-migrations"
               {
                 nativeBuildInputs = [
-                  (postgres.cluster { directory = ''"$NIX_BUILD_TOP/postgres"''; })
+                  (postgres.cluster {
+                    directory = ''"$NIX_BUILD_TOP/postgres"'';
+                    reach = postgres.socket;
+                    settings = {
+                      fsync = "off";
+                      synchronous_commit = "off";
+                      full_page_writes = "off";
+                    };
+                  })
                   pkgs.diesel-cli
                   pkgs.gawk
                   postgres.postgresql
@@ -613,7 +674,7 @@
                 trap 'postgres-cluster stop' EXIT
                 postgres-cluster start
                 DATABASE_URL="$(postgres-cluster url)"
-                export DATABASE_URL
+                export DATABASE_URL PGREQUIREAUTH=none
 
                 dump() {
                   pg_dump --schema-only --restrict-key=check \
@@ -852,12 +913,104 @@
 
           webDepsHash = "sha256-pvO9QUE705iJ71QfPXsLQ7FBuqgA3K3FTXpswpOMU58=";
 
+          webDepsSrc = pkgs.lib.fileset.toSource {
+            root = ./frontend;
+            fileset = pkgs.lib.fileset.unions [
+              ./frontend/package.json
+              ./frontend/package-lock.json
+            ];
+          };
+
+          webDeps = pkgs.fetchNpmDeps {
+            name = "garimpo-web-npm-deps";
+            src = webDepsSrc;
+            hash = webDepsHash;
+          };
+
+          webPrettierRunner = pkgs.writeText "run-prettier.mjs" ''
+            import { spawnSync } from "node:child_process";
+            import fs from "node:fs";
+            import os from "node:os";
+            import path from "node:path";
+            import { fileURLToPath } from "node:url";
+
+            const config = JSON.parse(fs.readFileSync(".prettierrc", "utf8"));
+            if (Array.isArray(config.plugins)) {
+              config.plugins = config.plugins.map((plugin) => {
+                const isRelativeOrAbsolute =
+                  typeof plugin !== "string"
+                  || plugin.startsWith(".")
+                  || plugin.startsWith("/")
+                  || plugin.startsWith("file:");
+                if (isRelativeOrAbsolute) {
+                  return plugin;
+                }
+                return fileURLToPath(import.meta.resolve(plugin));
+              });
+            }
+
+            const prettierBin = fileURLToPath(
+              new URL("./node_modules/prettier/bin/prettier.cjs", import.meta.url),
+            );
+            let result;
+            const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "garimpo-prettier-"));
+            try {
+              const configPath = path.join(tempDir, ".prettierrc.json");
+              fs.writeFileSync(configPath, JSON.stringify(config));
+              result = spawnSync(
+                process.execPath,
+                [
+                  prettierBin,
+                  "--config",
+                  configPath,
+                  "--ignore-path",
+                  ".prettierignore",
+                  ...process.argv.slice(2),
+                ],
+                { stdio: "inherit" },
+              );
+            } finally {
+              fs.rmSync(tempDir, { recursive: true, force: true });
+            }
+            if (result.error) {
+              throw result.error;
+            }
+            if (result.signal) {
+              process.kill(process.pid, result.signal);
+            }
+            process.exitCode = result.status ?? 1;
+          '';
+
+          webPrettierDeps = pkgs.buildNpmPackage {
+            pname = "garimpo-web-prettier-deps";
+            inherit version;
+            src = webDepsSrc;
+            nodejs = pkgs.nodejs_24;
+            npmDeps = webDeps;
+            dontNpmBuild = true;
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out/lib"
+              cp -r node_modules "$out/lib/node_modules"
+              cp ${webPrettierRunner} "$out/lib/run-prettier.mjs"
+              runHook postInstall
+            '';
+          };
+
+          webPrettier = pkgs.writeShellApplication {
+            name = "garimpo-prettier";
+            inheritPath = false;
+            text = ''
+              exec ${pkgs.lib.getExe pkgs.nodejs_24} ${webPrettierDeps}/lib/run-prettier.mjs "$@"
+            '';
+          };
+
           web = pkgs.buildNpmPackage {
             pname = "garimpo-web";
             inherit version;
             src = webSrc;
             nodejs = pkgs.nodejs_24;
-            npmDepsHash = webDepsHash;
+            npmDeps = webDeps;
             nativeBuildInputs = [ pkgs.protobuf ];
             preBuild = ''
               cp -r ${./proto} ../proto
@@ -871,7 +1024,7 @@
             '';
             meta = {
               description = "Web control plane for garimpo";
-              homepage = "https://github.com/lorenzolfm/ci";
+              homepage = "https://github.com/lorenzolfm/garimpo";
               platforms = systems;
             };
           };
@@ -881,7 +1034,7 @@
             inherit version;
             src = webSrc;
             nodejs = pkgs.nodejs_24;
-            npmDepsHash = webDepsHash;
+            npmDeps = webDeps;
             nativeBuildInputs = [ pkgs.protobuf ];
             buildPhase = ''
               runHook preBuild
@@ -945,8 +1098,91 @@
               postgres
               testPostgres
               lineWidth
+              webPrettier
               ;
             testTools = common.nativeCheckInputs;
+          };
+
+          preCommitHook = pkgs.writeShellApplication {
+            name = "pre-commit";
+            inheritPath = false;
+            text = ''
+              dev_bin=${pkgs.lib.escapeShellArg (pkgs.lib.getExe dev)}
+              case "''${GARIMPO_DEV:-}" in
+                ${builtins.storeDir}/*-dev/bin/dev)
+                  if [ -x "$GARIMPO_DEV" ]; then
+                    dev_bin="$GARIMPO_DEV"
+                  fi
+                  ;;
+              esac
+              "$dev_bin" fmt --check
+              "$dev_bin" lint
+            '';
+          };
+
+          installGitHooks = pkgs.writeShellApplication {
+            name = "garimpo-install-git-hooks";
+            inheritPath = false;
+            runtimeInputs = [
+              pkgs.git
+              pkgs.gnugrep
+            ];
+            text = ''
+              root="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
+              if ! grep --quiet --line-regexp 'name = "garimpo"' \
+                "$root/Cargo.toml" 2>/dev/null; then
+                exit 0
+              fi
+
+              git_dir="$(git rev-parse --path-format=absolute --git-dir)"
+              git_common_dir="$(git rev-parse --path-format=absolute --git-common-dir)"
+              scope=(--local)
+              if [ "$git_dir" != "$git_common_dir" ]; then
+                format_version="$(
+                  git config --local --get core.repositoryformatversion 2>/dev/null || echo 0
+                )"
+                case "$format_version" in
+                  "" | *[!0-9]*) format_version=0 ;;
+                esac
+                worktree_config="$(
+                  git config --local --bool --get extensions.worktreeConfig 2>/dev/null ||
+                    echo false
+                )"
+                if [ "$format_version" -ge 1 ] && [ "$worktree_config" = "true" ]; then
+                  scope=(--worktree)
+                fi
+              fi
+
+              target=${pkgs.lib.escapeShellArg "${preCommitHook}/bin"}
+              current="$(git config "''${scope[@]}" --get core.hooksPath 2>/dev/null || true)"
+              if [ "$current" = "$target" ]; then
+                exit 0
+              fi
+
+              if [ -z "$current" ] && [ "''${scope[0]}" = "--worktree" ]; then
+                local_hooks="$(git config --local --get core.hooksPath 2>/dev/null || true)"
+                case "$local_hooks" in
+                  "" | ${builtins.storeDir}/*-pre-commit/bin) ;;
+                  *)
+                    echo "garimpo: keeping custom core.hooksPath '$local_hooks'" \
+                      "(expected $target)" >&2
+                    exit 0
+                    ;;
+                esac
+              fi
+
+              case "$current" in
+                "" | ${builtins.storeDir}/*-pre-commit/bin)
+                  if ! git config "''${scope[@]}" core.hooksPath "$target"; then
+                    echo "garimpo: could not set git core.hooksPath;" \
+                      "pre-commit hook not installed" >&2
+                  fi
+                  ;;
+                *)
+                  echo "garimpo: keeping custom core.hooksPath '$current' (expected $target)" >&2
+                  ;;
+              esac
+            '';
           };
         in
         {
@@ -958,7 +1194,8 @@
             runnerEntrypoint = runnerEntrypointBundle.package;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            inherit image workerImage webImage;
+            inherit image webImage;
+            workerImage = workerImageBundle.image;
           };
 
           checks =
@@ -980,7 +1217,10 @@
               test = tested;
               testPostgres = testPostgresCheck;
             }
-            // moduleChecks;
+            // moduleChecks
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+              workerImage = workerImageBundle.check;
+            };
 
           formatter = pkgs.writeShellApplication {
             name = "garimpo-fmt";
@@ -1011,7 +1251,10 @@
               postgres.postgresql
             ];
 
+            GARIMPO_DEV = pkgs.lib.getExe dev;
+
             shellHook = ''
+              ${pkgs.lib.getExe installGitHooks}
               rust="$(rustc --version | cut -d' ' -f2)"
               echo "garimpo: rust $rust; run 'dev help' for the command set" >&2
             '';

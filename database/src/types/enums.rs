@@ -59,6 +59,8 @@ macro_rules! impl_pg_enum {
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
@@ -72,7 +74,7 @@ pub enum WorkerStatus {
 }
 
 impl WorkerStatus {
-    const ALL: &[Self] = &[Self::Online, Self::Offline, Self::Draining, Self::Revoked];
+    pub const ALL: &[Self] = &[Self::Online, Self::Offline, Self::Draining, Self::Revoked];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -178,6 +180,51 @@ impl ProjectVisibility {
 }
 
 impl_pg_enum!(ProjectVisibility as "project_visibility" over ProjectVisibility);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::ProjectMode)]
+pub enum ProjectMode {
+    Gate,
+    Shadow,
+}
+
+impl ProjectMode {
+    pub const ALL: &[Self] = &[Self::Gate, Self::Shadow];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gate => "gate",
+            Self::Shadow => "shadow",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_shadow(self) -> bool {
+        matches!(self, Self::Shadow)
+    }
+
+    #[must_use]
+    pub const fn from_stored(stored: Option<Self>) -> Self {
+        match stored {
+            Some(mode) => mode,
+            None => Self::Gate,
+        }
+    }
+}
+
+impl_pg_enum!(ProjectMode as "project_mode" over ProjectMode);
 
 #[derive(
     Debug,
@@ -333,6 +380,8 @@ impl_pg_enum!(JobKind as "job_kind" over JobKind);
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
@@ -354,7 +403,7 @@ pub enum JobState {
 }
 
 impl JobState {
-    const ALL: &[Self] = &[
+    pub const ALL: &[Self] = &[
         Self::Queued,
         Self::Leased,
         Self::Running,
@@ -389,17 +438,61 @@ impl JobState {
 
     #[must_use]
     pub const fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::Succeeded
-                | Self::Failed
-                | Self::Cancelled
-                | Self::TimedOut
-                | Self::WorkerLost
-                | Self::Crashed
-                | Self::Incomplete
-                | Self::Preempted
-        )
+        self.as_terminal().is_some()
+    }
+
+    #[must_use]
+    pub const fn as_terminal(self) -> Option<TerminalJobState> {
+        match self {
+            Self::Queued | Self::Leased | Self::Running | Self::Stopping => None,
+            Self::Succeeded => Some(TerminalJobState::Succeeded),
+            Self::Failed => Some(TerminalJobState::Failed),
+            Self::Cancelled => Some(TerminalJobState::Cancelled),
+            Self::TimedOut => Some(TerminalJobState::TimedOut),
+            Self::WorkerLost => Some(TerminalJobState::WorkerLost),
+            Self::Crashed => Some(TerminalJobState::Crashed),
+            Self::Incomplete => Some(TerminalJobState::Incomplete),
+            Self::Preempted => Some(TerminalJobState::Preempted),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TerminalJobState {
+    Succeeded,
+    Failed,
+    Cancelled,
+    TimedOut,
+    WorkerLost,
+    Crashed,
+    Incomplete,
+    Preempted,
+}
+
+impl TerminalJobState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.into_job_state().as_str()
+    }
+
+    #[must_use]
+    pub const fn into_job_state(self) -> JobState {
+        match self {
+            Self::Succeeded => JobState::Succeeded,
+            Self::Failed => JobState::Failed,
+            Self::Cancelled => JobState::Cancelled,
+            Self::TimedOut => JobState::TimedOut,
+            Self::WorkerLost => JobState::WorkerLost,
+            Self::Crashed => JobState::Crashed,
+            Self::Incomplete => JobState::Incomplete,
+            Self::Preempted => JobState::Preempted,
+        }
+    }
+}
+
+impl From<TerminalJobState> for JobState {
+    fn from(state: TerminalJobState) -> Self {
+        state.into_job_state()
     }
 }
 
@@ -485,6 +578,21 @@ mod tests {
         for vis in crate::types::enums::ProjectVisibility::ALL {
             assert_eq!(vis.as_str().parse(), Ok(*vis));
         }
+        for mode in crate::types::enums::ProjectMode::ALL {
+            assert_eq!(mode.as_str().parse(), Ok(*mode));
+        }
+        assert!(!crate::types::enums::ProjectMode::Gate.is_shadow());
+        assert!(crate::types::enums::ProjectMode::Shadow.is_shadow());
+        assert_eq!(
+            crate::types::enums::ProjectMode::from_stored(None),
+            crate::types::enums::ProjectMode::Gate
+        );
+        assert_eq!(
+            crate::types::enums::ProjectMode::from_stored(Some(
+                crate::types::enums::ProjectMode::Shadow
+            )),
+            crate::types::enums::ProjectMode::Shadow
+        );
         for event in crate::types::enums::RunTriggerEvent::ALL {
             assert_eq!(event.as_str().parse(), Ok(*event));
         }

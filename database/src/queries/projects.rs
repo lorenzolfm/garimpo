@@ -17,8 +17,8 @@ pub struct ProjectRow {
     pub slug: crate::types::ProjectSlug,
     pub github_owner: crate::types::GithubLogin,
     pub github_repo: crate::types::GithubRepoName,
-    pub github_repo_id: crate::types::PositiveBigint,
-    pub installation_id: crate::types::PositiveBigint,
+    pub github_repo_id: Option<crate::types::PositiveBigint>,
+    pub installation_id: Option<crate::types::PositiveBigint>,
     pub default_branch: crate::types::NonEmptyText,
     pub visibility: crate::types::ProjectVisibility,
     pub trusted_authors_only: bool,
@@ -28,8 +28,17 @@ pub struct ProjectRow {
     pub synced_config_toml: Option<crate::types::ConfigToml>,
     pub config_override_toml: Option<crate::types::ConfigToml>,
     pub enabled: bool,
+    pub managed_in_git: Option<crate::types::Tautology>,
+    pub mode: Option<crate::types::ProjectMode>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
+}
+
+impl ProjectRow {
+    #[must_use]
+    pub const fn effective_mode(&self) -> crate::types::ProjectMode {
+        crate::types::ProjectMode::from_stored(self.mode)
+    }
 }
 
 #[derive(
@@ -95,24 +104,39 @@ pub struct UpsertTarget {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum UpsertProjectOutcome {
+    Upserted(Box<ProjectRow>),
+    ManagedInGit,
+}
+
 pub async fn upsert_project(
     connection: &mut crate::WriteConnection<'_>,
     input: &UpsertProject,
-) -> Result<ProjectRow, crate::Error> {
+) -> Result<UpsertProjectOutcome, crate::Error> {
+    let existing_managed: Option<Option<crate::types::Tautology>> = crate::schema::projects::table
+        .filter(crate::schema::projects::slug.eq(&input.slug))
+        .select(crate::schema::projects::managed_in_git)
+        .load_at_most_one(connection)
+        .await?;
+    if existing_managed.flatten().is_some() {
+        return Ok(UpsertProjectOutcome::ManagedInGit);
+    }
     let now = connection.now();
     let public_id = crate::types::Uuidv7::new(now);
     let trusted_authors: Vec<Option<&str>> =
         input.trusted_authors.iter().map(String::as_str).map(Some).collect();
     let default_labels: Vec<Option<&str>> =
         input.default_labels.iter().map(String::as_str).map(Some).collect();
-    diesel::insert_into(crate::schema::projects::table)
+    let upsert = diesel::insert_into(crate::schema::projects::table)
         .values((
             crate::schema::projects::public_id.eq(public_id),
             crate::schema::projects::slug.eq(&input.slug),
             crate::schema::projects::github_owner.eq(&input.github_owner),
             crate::schema::projects::github_repo.eq(&input.github_repo),
-            crate::schema::projects::github_repo_id.eq(input.github_repo_id),
-            crate::schema::projects::installation_id.eq(input.installation_id),
+            crate::schema::projects::github_repo_id.eq(Some(input.github_repo_id)),
+            crate::schema::projects::installation_id.eq(Some(input.installation_id)),
             crate::schema::projects::default_branch.eq(&input.default_branch),
             crate::schema::projects::visibility.eq(input.visibility),
             crate::schema::projects::trusted_authors_only.eq(input.trusted_authors_only),
@@ -123,6 +147,8 @@ pub async fn upsert_project(
                 .eq(Option::<crate::types::ConfigToml>::None),
             crate::schema::projects::config_override_toml.eq(&input.config_override_toml),
             crate::schema::projects::enabled.eq(input.enabled),
+            crate::schema::projects::managed_in_git.eq(None::<crate::types::Tautology>),
+            crate::schema::projects::mode.eq(Some(crate::types::ProjectMode::Gate)),
             crate::schema::projects::created_at.eq(now),
             crate::schema::projects::updated_at.eq(now),
         ))
@@ -131,8 +157,8 @@ pub async fn upsert_project(
         .set((
             crate::schema::projects::github_owner.eq(&input.github_owner),
             crate::schema::projects::github_repo.eq(&input.github_repo),
-            crate::schema::projects::github_repo_id.eq(input.github_repo_id),
-            crate::schema::projects::installation_id.eq(input.installation_id),
+            crate::schema::projects::github_repo_id.eq(Some(input.github_repo_id)),
+            crate::schema::projects::installation_id.eq(Some(input.installation_id)),
             crate::schema::projects::default_branch.eq(&input.default_branch),
             crate::schema::projects::visibility.eq(input.visibility),
             crate::schema::projects::trusted_authors_only.eq(input.trusted_authors_only),
@@ -142,10 +168,18 @@ pub async fn upsert_project(
             crate::schema::projects::config_override_toml.eq(&input.config_override_toml),
             crate::schema::projects::enabled.eq(input.enabled),
             crate::schema::projects::updated_at.eq(now),
-        ))
-        .returning(ProjectRow::as_returning())
-        .get_one(connection)
-        .await
+        ));
+    let row: Option<ProjectRow> = diesel::query_dsl::methods::FilterDsl::filter(
+        upsert,
+        crate::schema::projects::managed_in_git.is_null(),
+    )
+    .returning(ProjectRow::as_returning())
+    .get_at_most_one(connection)
+    .await?;
+    Ok(match row {
+        Some(project) => UpsertProjectOutcome::Upserted(Box::new(project)),
+        None => UpsertProjectOutcome::ManagedInGit,
+    })
 }
 
 pub async fn get_public_id_by_id(
@@ -219,14 +253,24 @@ pub async fn list_projects(
     query.load_page(connection, capped).await
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum SetProjectEnabledOutcome {
+    Updated(Box<ProjectRow>),
+    NotFound,
+    ManagedInGit,
+}
+
 pub async fn set_project_enabled(
     connection: &mut crate::WriteConnection<'_>,
     public_id: crate::types::Uuidv7,
     enabled: bool,
-) -> Result<Option<ProjectRow>, crate::Error> {
+) -> Result<SetProjectEnabledOutcome, crate::Error> {
     let now = connection.now();
-    diesel::update(
-        crate::schema::projects::table.filter(crate::schema::projects::public_id.eq(public_id)),
+    let row: Option<ProjectRow> = diesel::update(
+        crate::schema::projects::table
+            .filter(crate::schema::projects::public_id.eq(public_id))
+            .filter(crate::schema::projects::managed_in_git.is_null()),
     )
     .set((
         crate::schema::projects::enabled.eq(enabled),
@@ -234,7 +278,20 @@ pub async fn set_project_enabled(
     ))
     .returning(ProjectRow::as_returning())
     .get_at_most_one(connection)
-    .await
+    .await?;
+    if let Some(project) = row {
+        return Ok(SetProjectEnabledOutcome::Updated(Box::new(project)));
+    }
+    let existing_managed: Option<Option<crate::types::Tautology>> = crate::schema::projects::table
+        .filter(crate::schema::projects::public_id.eq(public_id))
+        .select(crate::schema::projects::managed_in_git)
+        .load_at_most_one(connection)
+        .await?;
+    Ok(match existing_managed {
+        None => SetProjectEnabledOutcome::NotFound,
+        Some(Some(crate::types::Tautology)) => SetProjectEnabledOutcome::ManagedInGit,
+        Some(None) => unreachable!("unmanaged row would have been updated above"),
+    })
 }
 
 pub async fn save_synced_config(
@@ -318,6 +375,34 @@ pub async fn list_targets_for_project(
         .order((crate::schema::targets::kind.asc(), crate::schema::targets::name.asc()))
         .select(TargetRow::as_select())
         .load_at_most(connection, TARGETS_PER_PROJECT_MAX)
+        .await
+}
+
+pub async fn list_targets_for_projects(
+    connection: &mut crate::ReadConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
+) -> Result<Vec<TargetRow>, crate::Error> {
+    if project_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(
+        project_ids.len() <= usize::from(LIST_LIMIT_MAX),
+        "list_targets_for_projects exceeded LIST_LIMIT_MAX: {}",
+        project_ids.len(),
+    );
+    let limit = u16::try_from(project_ids.len())
+        .unwrap_or_else(|_| unreachable!("checked <= LIST_LIMIT_MAX"))
+        .checked_mul(TARGETS_PER_PROJECT_MAX)
+        .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX * TARGETS_PER_PROJECT_MAX <= u16::MAX"));
+    crate::schema::targets::table
+        .filter(crate::schema::targets::project_id.eq_any(project_ids))
+        .order((
+            crate::schema::targets::project_id.asc(),
+            crate::schema::targets::kind.asc(),
+            crate::schema::targets::name.asc(),
+        ))
+        .select(TargetRow::as_select())
+        .load_at_most(connection, limit)
         .await
 }
 

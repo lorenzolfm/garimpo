@@ -5,6 +5,8 @@ const KEY_CHECK: &str = "key check";
 
 const CRON_SLOT: &str = "cron slot";
 
+const OUTBOX_CLAIM: &str = "outbox claim";
+
 fn traces_of(
     spans: &[(
         opentelemetry_proto::tonic::resource::v1::Resource,
@@ -22,7 +24,9 @@ fn background_traces(
         opentelemetry_proto::tonic::trace::v1::Span,
     )],
 ) -> std::collections::BTreeSet<Vec<u8>> {
-    traces_of(spans, CRON_SLOT)
+    let mut traces = traces_of(spans, CRON_SLOT);
+    traces.extend(traces_of(spans, OUTBOX_CLAIM));
+    traces
 }
 
 fn without_background(
@@ -520,6 +524,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "expire-totp-enrolments",
         "prune-cron-runs",
         "reap-ci-leases",
+        "reflect-insights",
     ];
     switcher.on(&keys).await.unwrap();
     let booted =
@@ -562,6 +567,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "the keys are the database's",
         "gRPC listening",
         "REST listening",
+        "MCP listening",
         "admin gRPC listening",
         "leading",
         "draining",
@@ -760,4 +766,543 @@ async fn each_served_pool_exports_its_own_metrics() {
         .filter_map(|point| attribute(&point.attributes, "db.client.connection.pool.name"))
         .collect();
     assert_eq!(count_pools, expected);
+}
+
+fn otlp_counter_points(
+    metrics: &[(
+        opentelemetry_proto::tonic::resource::v1::Resource,
+        opentelemetry_proto::tonic::metrics::v1::Metric,
+    )],
+    name: &str,
+) -> std::collections::BTreeMap<std::collections::BTreeMap<String, String>, i64> {
+    let last = metrics.iter().rev().find(|(_, metric)| metric.name == name);
+    let Some((_, metric)) = last else {
+        panic!("{name}: {:?}", metrics.iter().map(|(_, metric)| &metric.name).collect::<Vec<_>>());
+    };
+    let Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum(sum)) = &metric.data else {
+        panic!("{name}: {:?}", metric.data);
+    };
+    sum.data_points
+        .iter()
+        .map(|point| {
+            let attrs = point
+                .attributes
+                .iter()
+                .filter_map(|kv| Some((kv.key.clone(), crate::collector::text(kv.value.as_ref()?))))
+                .collect();
+            let value = match point.value {
+                Some(opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt(
+                    v,
+                )) => v,
+                other => panic!("{name}: unexpected point value {other:?}"),
+            };
+            (attrs, value)
+        })
+        .collect()
+}
+
+fn otlp_histogram_points(
+    metrics: &[(
+        opentelemetry_proto::tonic::resource::v1::Resource,
+        opentelemetry_proto::tonic::metrics::v1::Metric,
+    )],
+    name: &str,
+    buckets: &[f64],
+) -> std::collections::BTreeMap<std::collections::BTreeMap<String, String>, (u64, f64)> {
+    let last = metrics.iter().rev().find(|(_, metric)| metric.name == name);
+    let Some((_, metric)) = last else {
+        panic!("{name}: {:?}", metrics.iter().map(|(_, metric)| &metric.name).collect::<Vec<_>>());
+    };
+    let Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Histogram(histogram)) =
+        &metric.data
+    else {
+        panic!("{name}: {:?}", metric.data);
+    };
+    histogram
+        .data_points
+        .iter()
+        .map(|point| {
+            assert_eq!(point.explicit_bounds, buckets, "{name}");
+            let attrs = point
+                .attributes
+                .iter()
+                .filter_map(|kv| Some((kv.key.clone(), crate::collector::text(kv.value.as_ref()?))))
+                .collect();
+            (attrs, (point.count, point.sum.unwrap_or_default()))
+        })
+        .collect()
+}
+
+fn bearer_rpc<T>(message: T, token: &str) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
+}
+
+fn otlp_attrs(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+    pairs.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect()
+}
+
+#[tokio::test]
+async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
+    let collector = crate::collector::Collector::start().await;
+    let endpoint = collector.endpoint();
+    let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
+    let mut booted =
+        crate::booted::Booted::start_on_its_own("worker_stats_travel_over_grpc", &environment)
+            .await;
+
+    let channel = booted.channel().await;
+    let mut control =
+        crate::proto::control_service_client::ControlServiceClient::new(channel.clone());
+    let mut worker_client = crate::proto::worker_service_client::WorkerServiceClient::new(channel);
+
+    let issued = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: Vec::new(),
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: issued.token,
+            name: "desktop-1".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 8,
+                memory_mib: 16_384,
+                disk_free_mib: 50_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: true,
+                podman: false,
+                docker: false,
+                attic: true,
+            }),
+            labels: vec!["nix".to_owned()],
+            max_concurrency: 2,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "garimpo".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "garimpo".to_owned(),
+            github_repo_id: 107_001,
+            installation_id: 107_002,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+            trust_policy: Some(
+                crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                    crate::proto::TrustedAuthorsPolicyInput {
+                        trusted_authors: vec!["lorenzolfm".to_owned()],
+                        allow_forks: false,
+                    },
+                ),
+            ),
+            default_labels: vec!["nix".to_owned()],
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let new_job = |name: &str| crate::proto::NewJobInput {
+        name: name.to_owned(),
+        kind: Some(crate::proto::JobKindInput {
+            kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+        }),
+        depends_on: Vec::new(),
+        required_arch: Some(crate::proto::WorkerArchInput {
+            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+        }),
+        required_labels: vec!["nix".to_owned()],
+        spec_json: "{}".to_owned(),
+        max_attempts: Some(1),
+    };
+    let triggered = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![new_job("nix-check"), new_job("legacy-check")],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(triggered.jobs.len(), 2);
+
+    let first = worker_client
+        .lease_job(bearer_rpc(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    let first_job_id = first.job.unwrap().id;
+    worker_client
+        .renew_lease(bearer_rpc(
+            crate::proto::RenewLeaseRequest {
+                job_id: first_job_id,
+                lease_id: first.lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+    let stats = crate::proto::JobExecutionStats {
+        nix_builds: Some(crate::proto::NixBuildCounts { built: 1, cached: 3 }),
+        eval_cache_status: Some(crate::proto::EvalCacheStatusCounts {
+            local: 2,
+            cached: 1,
+            not_built: 1,
+            unknown: 0,
+        }),
+        checkout_duration: Some(prost_types::Duration { seconds: 1, nanos: 500_000_000 }),
+        eval_duration: Some(prost_types::Duration { seconds: 2, nanos: 250_000_000 }),
+        build_duration: Some(prost_types::Duration { seconds: 18, nanos: 0 }),
+        upload_duration: Some(prost_types::Duration { seconds: 0, nanos: 750_000_000 }),
+        log_bytes_lost: Some(512),
+        root_flake_has_x86_64_linux_checks: None,
+    };
+    worker_client
+        .complete_job(bearer_rpc(
+            crate::proto::CompleteJobRequest {
+                job_id: first_job_id,
+                lease_id: first.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+                stats: Some(stats),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    let second = worker_client
+        .lease_job(bearer_rpc(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    let second_job_id = second.job.unwrap().id;
+    worker_client
+        .renew_lease(bearer_rpc(
+            crate::proto::RenewLeaseRequest {
+                job_id: second_job_id,
+                lease_id: second.lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+    let second_done = worker_client
+        .complete_job(bearer_rpc(
+            crate::proto::CompleteJobRequest {
+                job_id: second_job_id,
+                lease_id: second.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+                stats: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(second_done.run.unwrap().state, i32::from(crate::proto::RunState::Succeeded));
+
+    booted.terminate().await.well();
+
+    let metrics = collector.metrics();
+    assert_eq!(
+        otlp_counter_points(&metrics, features::metrics::WORKER_NIX_BUILDS),
+        std::collections::BTreeMap::from([
+            (
+                otlp_attrs(&[
+                    (features::metrics::ATTR_WORKER_NAME, "desktop-1"),
+                    (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+                    (features::metrics::ATTR_NIX_BUILD_RESULT, "built"),
+                ]),
+                1,
+            ),
+            (
+                otlp_attrs(&[
+                    (features::metrics::ATTR_WORKER_NAME, "desktop-1"),
+                    (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+                    (features::metrics::ATTR_NIX_BUILD_RESULT, "cached"),
+                ]),
+                3,
+            ),
+        ])
+    );
+    assert_eq!(
+        otlp_counter_points(&metrics, features::metrics::WORKER_EVAL_CACHE),
+        std::collections::BTreeMap::from([
+            (
+                otlp_attrs(&[
+                    (features::metrics::ATTR_WORKER_NAME, "desktop-1"),
+                    (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+                    (features::metrics::ATTR_EVAL_CACHE_STATUS, "local"),
+                ]),
+                2,
+            ),
+            (
+                otlp_attrs(&[
+                    (features::metrics::ATTR_WORKER_NAME, "desktop-1"),
+                    (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+                    (features::metrics::ATTR_EVAL_CACHE_STATUS, "cached"),
+                ]),
+                1,
+            ),
+            (
+                otlp_attrs(&[
+                    (features::metrics::ATTR_WORKER_NAME, "desktop-1"),
+                    (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+                    (features::metrics::ATTR_EVAL_CACHE_STATUS, "not_built"),
+                ]),
+                1,
+            ),
+        ])
+    );
+    let phases = otlp_histogram_points(
+        &metrics,
+        features::metrics::WORKER_PHASE_DURATION,
+        &features::metrics::WORKER_PHASE_DURATION_BUCKETS,
+    );
+    assert_eq!(phases.len(), 4);
+    for (phase, expected_secs) in
+        [("checkout", 1.5), ("eval", 2.25), ("build", 18.0), ("upload", 0.75)]
+    {
+        let key = otlp_attrs(&[
+            (features::metrics::ATTR_WORKER_NAME, "desktop-1"),
+            (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+            (features::metrics::ATTR_WORKER_PHASE, phase),
+        ]);
+        let (count, sum) = phases.get(&key).unwrap();
+        assert_eq!(*count, 1, "{phase}");
+        assert!((*sum - expected_secs).abs() < 1e-6, "{phase}: {sum} != {expected_secs}");
+    }
+    assert_eq!(
+        otlp_counter_points(&metrics, features::metrics::WORKER_LOG_BYTES_LOST),
+        std::collections::BTreeMap::from([(
+            otlp_attrs(&[
+                (features::metrics::ATTR_WORKER_NAME, "desktop-1"),
+                (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+            ]),
+            512,
+        )])
+    );
+}
+
+#[tokio::test]
+async fn json_log_format_writes_structured_lines_and_ci_spans_carry_run_job_project() {
+    let collector = crate::collector::Collector::start().await;
+    let endpoint = collector.endpoint();
+    let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("LOG_FORMAT", "json")];
+    let mut booted =
+        crate::booted::Booted::start_on_its_own("json_log_format_and_ci_spans", &environment).await;
+
+    let channel = booted.channel().await;
+    let trace_id = "0123456789abcdef0123456789abcdef";
+    let parent_id = "0123456789abcdef";
+    health_check(channel.clone(), Some(&traceparent(trace_id, parent_id))).await;
+
+    let mut control =
+        crate::proto::control_service_client::ControlServiceClient::new(channel.clone());
+    let mut worker_client = crate::proto::worker_service_client::WorkerServiceClient::new(channel);
+
+    let issued = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: Vec::new(),
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: issued.token,
+            name: "json-worker".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8_192,
+                disk_free_mib: 20_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: false,
+                podman: false,
+                docker: false,
+                attic: false,
+            }),
+            labels: vec!["nix".to_owned()],
+            max_concurrency: 1,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "garimpo".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "garimpo".to_owned(),
+            github_repo_id: 108_001,
+            installation_id: 108_002,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+            trust_policy: Some(
+                crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                    crate::proto::TrustedAuthorsPolicyInput {
+                        trusted_authors: vec!["lorenzolfm".to_owned()],
+                        allow_forks: false,
+                    },
+                ),
+            ),
+            default_labels: vec!["nix".to_owned()],
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let triggered = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "check".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: vec!["nix".to_owned()],
+                spec_json: "{}".to_owned(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let run_id = triggered.run.unwrap().id;
+    let job_id = triggered.jobs[0].id;
+
+    let assignment = worker_client
+        .lease_job(bearer_rpc(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    worker_client
+        .renew_lease(bearer_rpc(
+            crate::proto::RenewLeaseRequest {
+                job_id,
+                lease_id: assignment.lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+    worker_client
+        .complete_job(bearer_rpc(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id: assignment.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+                stats: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    let ended = booted.terminate().await;
+    let lines: Vec<serde_json::Value> = ended
+        .stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line}")))
+        .collect();
+    assert!(!lines.is_empty(), "expected JSON log lines on stdout");
+    for line in &lines {
+        assert!(line["level"].is_string(), "{line}");
+        assert!(line["target"].is_string(), "{line}");
+        assert!(line["message"].is_string(), "{line}");
+        assert!(line["timestamp"].is_string(), "{line}");
+    }
+    let health_line = lines.iter().find(|line| line["trace_id"] == trace_id);
+    assert!(health_line.is_some(), "expected log line with trace_id {trace_id}: {lines:?}");
+
+    let spans = collector.spans();
+    let run_id_text = run_id.to_string();
+    let job_id_text = job_id.to_string();
+    for name in ["trigger_run", "lease_job", "renew_lease", "complete_job"] {
+        let span = span_named(&spans, name);
+        assert_eq!(attribute(&span.attributes, "run_id").as_deref(), Some(run_id_text.as_str()));
+        assert_eq!(attribute(&span.attributes, "job_id").as_deref(), Some(job_id_text.as_str()));
+        assert_eq!(attribute(&span.attributes, "project").as_deref(), Some("garimpo"));
+    }
 }

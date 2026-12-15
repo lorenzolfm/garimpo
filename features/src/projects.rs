@@ -10,9 +10,17 @@ pub enum GetProjectOutcome {
 
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpsertProjectOutcome {
+    Upserted(Box<database::queries::projects::ProjectRow>),
+    ManagedInGit,
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetProjectEnabledOutcome {
     Updated(Box<database::queries::projects::ProjectRow>),
     NotFound,
+    ManagedInGit,
 }
 
 #[must_use]
@@ -58,9 +66,16 @@ pub fn validate_config_toml(raw_toml: &str) -> Result<database::types::ConfigTom
 pub async fn upsert(
     pool: &database::Pool,
     input: database::queries::projects::UpsertProject,
-) -> Result<database::queries::projects::ProjectRow, database::Error> {
+) -> Result<UpsertProjectOutcome, database::Error> {
     pool.write(async move |connection| {
-        database::queries::projects::upsert_project(connection, &input).await
+        match database::queries::projects::upsert_project(connection, &input).await? {
+            database::queries::projects::UpsertProjectOutcome::Upserted(project) => {
+                Ok(UpsertProjectOutcome::Upserted(project))
+            },
+            database::queries::projects::UpsertProjectOutcome::ManagedInGit => {
+                Ok(UpsertProjectOutcome::ManagedInGit)
+            },
+        }
     })
     .await
 }
@@ -243,13 +258,25 @@ pub async fn list(
                 .await?;
         let next_after = page.more_after().map(|project| *project.id);
         let projects = page.into_rows();
-        let mut result = Vec::with_capacity(projects.len());
-        for project in projects {
-            let targets =
-                database::queries::projects::list_targets_for_project(connection, project.id)
-                    .await?;
-            result.push(ProjectWithTargets { project, targets });
+        let project_ids: Vec<database::types::ProjectId> =
+            projects.iter().map(|project| project.id).collect();
+        let all_targets =
+            database::queries::projects::list_targets_for_projects(connection, &project_ids)
+                .await?;
+        let mut targets_by_project: std::collections::BTreeMap<
+            database::types::ProjectId,
+            Vec<database::queries::projects::TargetRow>,
+        > = std::collections::BTreeMap::new();
+        for target in all_targets {
+            targets_by_project.entry(target.project_id).or_default().push(target);
         }
+        let result = projects
+            .into_iter()
+            .map(|project| {
+                let targets = targets_by_project.remove(&project.id).unwrap_or_default();
+                ProjectWithTargets { project, targets }
+            })
+            .collect();
         Ok(ListProjectsPage { projects: result, next_after })
     })
     .await
@@ -264,8 +291,15 @@ pub async fn set_project_enabled(
         match database::queries::projects::set_project_enabled(connection, public_id, enabled)
             .await?
         {
-            Some(project) => Ok(SetProjectEnabledOutcome::Updated(Box::new(project))),
-            None => Ok(SetProjectEnabledOutcome::NotFound),
+            database::queries::projects::SetProjectEnabledOutcome::Updated(project) => {
+                Ok(SetProjectEnabledOutcome::Updated(project))
+            },
+            database::queries::projects::SetProjectEnabledOutcome::NotFound => {
+                Ok(SetProjectEnabledOutcome::NotFound)
+            },
+            database::queries::projects::SetProjectEnabledOutcome::ManagedInGit => {
+                Ok(SetProjectEnabledOutcome::ManagedInGit)
+            },
         }
     })
     .await

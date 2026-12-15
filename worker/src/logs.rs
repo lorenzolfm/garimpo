@@ -30,6 +30,7 @@ pub struct LogChunk {
 pub struct LogSummary {
     pub chunks_emitted: u64,
     pub total_bytes: u64,
+    pub dropped_bytes: u64,
     pub truncated: bool,
     pub tail_text: String,
 }
@@ -133,6 +134,7 @@ impl Default for LogBudget {
 struct RecorderState {
     next_seq: u64,
     total_bytes: u64,
+    dropped_bytes: u64,
     truncated: bool,
     tail: std::collections::VecDeque<u8>,
 }
@@ -152,6 +154,7 @@ impl<'a> BoundedLogRecorder<'a> {
             state: std::sync::Mutex::new(RecorderState {
                 next_seq: 0,
                 total_bytes: 0,
+                dropped_bytes: 0,
                 truncated: false,
                 tail: std::collections::VecDeque::with_capacity(budget.tail_bytes().min(8 * 1024)),
             }),
@@ -167,15 +170,19 @@ impl<'a> BoundedLogRecorder<'a> {
             append_tail(&mut state.tail, &data, self.budget.tail_bytes());
         }
 
+        let data_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
         let remaining = self.budget.max_bytes().saturating_sub(state.total_bytes);
         if remaining == 0 {
             state.truncated = true;
+            state.dropped_bytes = state.dropped_bytes.saturating_add(data_len);
+            assert!(state.total_bytes <= self.budget.max_bytes());
+            assert_eq!(state.truncated, state.dropped_bytes > 0);
             return;
         }
 
-        let data_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
         let (slice, did_truncate) = if data_len > remaining {
             let take = usize::try_from(remaining).unwrap_or(data.len());
+            state.dropped_bytes = state.dropped_bytes.saturating_add(data_len - remaining);
             (data[..take].to_vec(), true)
         } else {
             (data, false)
@@ -189,6 +196,7 @@ impl<'a> BoundedLogRecorder<'a> {
         state.next_seq = state.next_seq.saturating_add(1);
         state.total_bytes = state.total_bytes.saturating_add(slice_len);
         assert!(state.total_bytes <= self.budget.max_bytes());
+        assert_eq!(state.truncated, state.dropped_bytes > 0);
 
         self.sink.emit(LogChunk { stream, seq, byte_offset, data: slice });
     }
@@ -204,10 +212,13 @@ impl<'a> BoundedLogRecorder<'a> {
     #[must_use]
     pub fn finish(&self) -> LogSummary {
         let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(state.total_bytes <= self.budget.max_bytes());
+        assert_eq!(state.truncated, state.dropped_bytes > 0);
         let tail_bytes: Vec<u8> = state.tail.iter().copied().collect();
         LogSummary {
             chunks_emitted: state.next_seq,
             total_bytes: state.total_bytes,
+            dropped_bytes: state.dropped_bytes,
             truncated: state.truncated,
             tail_text: String::from_utf8_lossy(&tail_bytes).into_owned(),
         }
@@ -340,6 +351,7 @@ mod tests {
         let summary = recorder.finish();
         assert!(summary.truncated);
         assert_eq!(summary.total_bytes, 32);
+        assert_eq!(summary.dropped_bytes, 9);
         let streamed = sink.combined_text();
         assert_eq!(streamed.len(), 32);
         assert!(!streamed.contains(secret.expose()));

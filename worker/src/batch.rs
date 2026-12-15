@@ -3,6 +3,9 @@ use std::io::Read as _;
 
 const POLL_ITERATIONS_MAX: usize = 1_000_000;
 const POLL_GRACE_SECONDS: u64 = 60;
+pub const DEFAULT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+pub const K8S_POLL_MAX_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+const K8S_POLL_BACKOFF_MULTIPLIER: u32 = 2;
 const DIR_ENTRIES_MAX: usize = 100_000;
 const LOG_READ_CHUNKS_MAX: usize = 1_024;
 const LOG_CHUNK_BYTES: usize = 65_536;
@@ -10,6 +13,9 @@ const SPEC_FILE_BYTES_MAX: usize = 1024 * 1024;
 const CRASH_ARTIFACT_BYTES_MAX: usize = artifacts::report::CRASH_PAYLOAD_BYTES_MAX;
 
 const _: () = assert!(POLL_ITERATIONS_MAX > 0);
+const _: () = assert!(!DEFAULT_POLL_INTERVAL.is_zero());
+const _: () = assert!(K8S_POLL_MAX_INTERVAL.as_nanos() >= DEFAULT_POLL_INTERVAL.as_nanos());
+const _: () = assert!(K8S_POLL_BACKOFF_MULTIPLIER >= 1);
 const _: () = assert!(DIR_ENTRIES_MAX > 0);
 const _: () = assert!(LOG_READ_CHUNKS_MAX > 0);
 const _: () = assert!(SPEC_FILE_BYTES_MAX > 0);
@@ -81,6 +87,61 @@ pub enum BatchBackend {
     Local,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PollSchedule {
+    initial: std::time::Duration,
+    max: std::time::Duration,
+    multiplier: u32,
+}
+
+impl PollSchedule {
+    #[must_use]
+    pub const fn fixed(interval: std::time::Duration) -> Self {
+        assert!(!interval.is_zero());
+        Self { initial: interval, max: interval, multiplier: 1 }
+    }
+
+    #[must_use]
+    pub const fn exponential(
+        initial: std::time::Duration,
+        max: std::time::Duration,
+        multiplier: u32,
+    ) -> Self {
+        assert!(!initial.is_zero());
+        assert!(max.as_nanos() >= initial.as_nanos());
+        assert!(multiplier >= 1);
+        Self { initial, max, multiplier }
+    }
+
+    #[must_use]
+    pub const fn kubernetes_default() -> Self {
+        Self::exponential(DEFAULT_POLL_INTERVAL, K8S_POLL_MAX_INTERVAL, K8S_POLL_BACKOFF_MULTIPLIER)
+    }
+
+    #[must_use]
+    pub const fn for_backend(backend: &BatchBackend) -> Self {
+        match backend {
+            BatchBackend::Kubernetes { .. } => Self::kubernetes_default(),
+            BatchBackend::Podman { .. } | BatchBackend::Local => Self::fixed(DEFAULT_POLL_INTERVAL),
+        }
+    }
+
+    #[must_use]
+    pub const fn initial_interval(self) -> std::time::Duration {
+        self.initial
+    }
+
+    #[must_use]
+    pub const fn max_interval(self) -> std::time::Duration {
+        self.max
+    }
+
+    #[must_use]
+    pub fn next_interval(self, current: std::time::Duration) -> std::time::Duration {
+        current.saturating_mul(self.multiplier).min(self.max)
+    }
+}
+
 pub async fn run_batch_command(
     backend: &BatchBackend,
     spec_path: &std::path::Path,
@@ -89,7 +150,7 @@ pub async fn run_batch_command(
     let raw = read_bounded_utf8_file(spec_path, SPEC_FILE_BYTES_MAX, "read batch spec file")?;
     let spec: runner::RunSpec =
         serde_json::from_str(&raw).map_err(|error| BatchError::InvalidSpec(error.to_string()))?;
-    let poll_interval = std::time::Duration::from_millis(100);
+    let schedule = PollSchedule::for_backend(backend);
 
     match backend {
         BatchBackend::Kubernetes { namespace, node_name, pvc_name } => {
@@ -98,13 +159,13 @@ pub async fn run_batch_command(
             config.node_name.clone_from(node_name);
             config.pvc_name.clone_from(pvc_name);
             let client = runner::K8sClient::in_cluster(config).map_err(BatchError::Runner)?;
-            execute_batch_job(&client, &spec, data_dir, poll_interval).await
+            execute_batch_job_with_schedule(&client, &spec, data_dir, schedule).await
         },
         BatchBackend::Podman { binary } => {
             let mut config = runner::PodmanRunnerConfig::new(data_dir.to_path_buf());
             config.binary.clone_from(binary);
             let podman = runner::PodmanRunner::new(config).map_err(BatchError::Runner)?;
-            execute_batch_job(&podman, &spec, data_dir, poll_interval).await
+            execute_batch_job_with_schedule(&podman, &spec, data_dir, schedule).await
         },
         BatchBackend::Local => {
             validate_spec_layout(&spec)?;
@@ -113,7 +174,7 @@ pub async fn run_batch_command(
             let handle = local.submit(&spec).await.map_err(BatchError::Runner)?;
             let job_dir = local.job_dir(&handle).await.map_err(BatchError::Runner)?;
             let job_data = job_dir.join("data");
-            collect_after_submit(&local, &spec, handle, &job_data, poll_interval).await
+            collect_after_submit(&local, &spec, handle, &job_data, schedule).await
         },
     }
 }
@@ -143,7 +204,19 @@ pub async fn execute_batch_job<R: runner::Runner>(
     data_root: &std::path::Path,
     poll_interval: std::time::Duration,
 ) -> Result<BatchExecutionReport, BatchError> {
-    assert!(!poll_interval.is_zero());
+    execute_batch_job_with_schedule(backend, spec, data_root, PollSchedule::fixed(poll_interval))
+        .await
+}
+
+pub async fn execute_batch_job_with_schedule<R: runner::Runner>(
+    backend: &R,
+    spec: &runner::RunSpec,
+    data_root: &std::path::Path,
+    schedule: PollSchedule,
+) -> Result<BatchExecutionReport, BatchError> {
+    assert!(!schedule.initial.is_zero());
+    assert!(schedule.max >= schedule.initial);
+    assert!(schedule.multiplier >= 1);
     let (corpus_rel, crashes_rel, reports_rel) = validate_spec_layout(spec)?;
 
     for rel in [&corpus_rel, &crashes_rel, &reports_rel] {
@@ -153,21 +226,7 @@ pub async fn execute_batch_job<R: runner::Runner>(
     }
 
     let handle = backend.submit(spec).await.map_err(BatchError::Runner)?;
-    collect_after_submit(backend, spec, handle, data_root, poll_interval).await
-}
-
-fn compute_poll_iterations_max(
-    deadline_seconds: std::num::NonZeroU32,
-    poll_interval: std::time::Duration,
-) -> usize {
-    assert!(!poll_interval.is_zero());
-    let interval_ms = poll_interval.as_millis().max(1);
-    let budget_ms =
-        u128::from(u64::from(deadline_seconds.get()).saturating_add(POLL_GRACE_SECONDS))
-            .saturating_mul(1_000);
-    let needed = budget_ms.div_ceil(interval_ms);
-    let capped = usize::try_from(needed).unwrap_or(POLL_ITERATIONS_MAX);
-    capped.clamp(1, POLL_ITERATIONS_MAX)
+    collect_after_submit(backend, spec, handle, data_root, schedule).await
 }
 
 async fn collect_after_submit<R: runner::Runner>(
@@ -175,18 +234,33 @@ async fn collect_after_submit<R: runner::Runner>(
     spec: &runner::RunSpec,
     handle: runner::JobHandle,
     data_root: &std::path::Path,
-    poll_interval: std::time::Duration,
+    schedule: PollSchedule,
 ) -> Result<BatchExecutionReport, BatchError> {
-    assert!(!poll_interval.is_zero());
-    let poll_limit = compute_poll_iterations_max(spec.deadline_seconds, poll_interval);
+    assert!(!schedule.initial.is_zero());
+    assert!(schedule.max >= schedule.initial);
+    assert!(schedule.multiplier >= 1);
+    let budget = std::time::Duration::from_secs(
+        u64::from(spec.deadline_seconds.get()).saturating_add(POLL_GRACE_SECONDS),
+    );
+    let poll_deadline = tokio::time::Instant::now() + budget;
+    let mut current_interval = schedule.initial;
     let mut final_state = None;
-    for _ in 0..poll_limit {
+    for _ in 0..POLL_ITERATIONS_MAX {
         let state = backend.poll(&handle).await.map_err(BatchError::Runner)?;
         if state.is_terminal() {
             final_state = Some(state);
             break;
         }
-        tokio::time::sleep(poll_interval).await;
+        let now = tokio::time::Instant::now();
+        let Some(remaining) = poll_deadline.checked_duration_since(now) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let sleep_for = current_interval.min(remaining);
+        tokio::time::sleep_until(now + sleep_for).await;
+        current_interval = schedule.next_interval(current_interval);
     }
     let Some(state) = final_state else {
         if let Err(cancel_error) = backend.cancel(&handle).await {
@@ -425,4 +499,253 @@ fn scan_crashes(
     }
     crashes.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     Ok(crashes)
+}
+
+#[cfg(test)]
+mod tests {
+    struct TimedMockRunner {
+        started_at: tokio::time::Instant,
+        complete_after: Option<std::time::Duration>,
+        poll_times: std::sync::Mutex<Vec<tokio::time::Instant>>,
+        cancelled: std::sync::atomic::AtomicBool,
+    }
+
+    impl TimedMockRunner {
+        fn new(complete_after: Option<std::time::Duration>) -> Self {
+            Self {
+                started_at: tokio::time::Instant::now(),
+                complete_after,
+                poll_times: std::sync::Mutex::new(Vec::new()),
+                cancelled: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn poll_times(&self) -> Vec<tokio::time::Instant> {
+            self.poll_times.lock().unwrap().clone()
+        }
+
+        fn was_cancelled(&self) -> bool {
+            self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl runner::Runner for TimedMockRunner {
+        fn submit<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            spec: &'life1 runner::RunSpec,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<runner::JobHandle, runner::RunnerError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let handle = runner::JobHandle::for_run(spec.run_id);
+            Box::pin(async move { Ok(handle) })
+        }
+
+        fn poll<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _handle: &'life1 runner::JobHandle,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<runner::JobState, runner::RunnerError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let now = tokio::time::Instant::now();
+                self.poll_times.lock().unwrap().push(now);
+                if let Some(after) = self.complete_after
+                    && now.saturating_duration_since(self.started_at) >= after
+                {
+                    return Ok(runner::JobState::Succeeded);
+                }
+                Ok(runner::JobState::Running)
+            })
+        }
+
+        fn cancel<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _handle: &'life1 runner::JobHandle,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), runner::RunnerError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+        }
+
+        fn read_logs<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _handle: &'life1 runner::JobHandle,
+            offset: u64,
+            _max_bytes: usize,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<runner::LogChunk, runner::RunnerError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                Ok(runner::LogChunk { bytes: Vec::new(), next_offset: offset, complete: true })
+            })
+        }
+    }
+
+    fn sample_spec(deadline_seconds: u32) -> runner::RunSpec {
+        runner::RunSpec {
+            run_id: uuid::Uuid::new_v4(),
+            project_slug: "elo".to_owned(),
+            target_name: "cbor_reader".to_owned(),
+            kind: runner::RunKind::Fuzz,
+            image: "ghcr.io/lorenzolfm/elo-fuzz:main".to_owned(),
+            command: vec!["/bin/true".to_owned()],
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            commit_ref: "main".to_owned(),
+            cpu_millicores: std::num::NonZeroU32::new(1_000).unwrap(),
+            memory_mib: std::num::NonZeroU32::new(512).unwrap(),
+            deadline_seconds: std::num::NonZeroU32::new(deadline_seconds).unwrap(),
+            data_mount_path: "/data".to_owned(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn active_job_polling_reduces_60_second_polls_with_adaptive_backoff() {
+        let dir = std::env::temp_dir()
+            .join(format!("garimpo-worker-backoff-bench-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = sample_spec(120);
+        let run_duration = std::time::Duration::from_secs(60);
+
+        let fixed_runner = TimedMockRunner::new(Some(run_duration));
+        let fixed_report = crate::batch::execute_batch_job_with_schedule(
+            &fixed_runner,
+            &spec,
+            &dir,
+            crate::batch::PollSchedule::fixed(crate::batch::DEFAULT_POLL_INTERVAL),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fixed_report.state, runner::JobState::Succeeded);
+        let baseline_polls = fixed_runner.poll_times().len();
+
+        let k8s_backend = crate::batch::BatchBackend::Kubernetes {
+            namespace: "garimpo".to_owned(),
+            node_name: "homelab-2".to_owned(),
+            pvc_name: "garimpo-data".to_owned(),
+        };
+        let k8s_runner = TimedMockRunner::new(Some(run_duration));
+        let k8s_report = crate::batch::execute_batch_job_with_schedule(
+            &k8s_runner,
+            &spec,
+            &dir,
+            crate::batch::PollSchedule::for_backend(&k8s_backend),
+        )
+        .await
+        .unwrap();
+        assert_eq!(k8s_report.state, runner::JobState::Succeeded);
+        let adaptive_polls = k8s_runner.poll_times().len();
+
+        assert_eq!(baseline_polls, 601);
+        assert_eq!(adaptive_polls, 35);
+        assert!(adaptive_polls * 10 <= baseline_polls);
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kubernetes_backoff_caps_at_two_seconds_and_enforces_exact_deadline_grace_window() {
+        let local_schedule =
+            crate::batch::PollSchedule::for_backend(&crate::batch::BatchBackend::Local);
+        assert_eq!(local_schedule.initial_interval(), std::time::Duration::from_millis(100));
+        assert_eq!(local_schedule.max_interval(), std::time::Duration::from_millis(100));
+        assert_eq!(
+            local_schedule.next_interval(std::time::Duration::from_millis(100)),
+            std::time::Duration::from_millis(100),
+        );
+
+        let podman_schedule =
+            crate::batch::PollSchedule::for_backend(&crate::batch::BatchBackend::Podman {
+                binary: std::path::PathBuf::from("podman"),
+            });
+        assert_eq!(podman_schedule, local_schedule);
+
+        let k8s_schedule =
+            crate::batch::PollSchedule::for_backend(&crate::batch::BatchBackend::Kubernetes {
+                namespace: "garimpo".to_owned(),
+                node_name: "homelab-2".to_owned(),
+                pvc_name: "garimpo-data".to_owned(),
+            });
+        assert_eq!(k8s_schedule.initial_interval(), std::time::Duration::from_millis(100));
+        assert_eq!(k8s_schedule.max_interval(), std::time::Duration::from_secs(2));
+
+        let dir = std::env::temp_dir()
+            .join(format!("garimpo-worker-backoff-deadline-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = sample_spec(10);
+        let expected_budget = std::time::Duration::from_secs(10 + crate::batch::POLL_GRACE_SECONDS);
+
+        let started_at = tokio::time::Instant::now();
+        let mock_runner = TimedMockRunner::new(None);
+        let err =
+            crate::batch::execute_batch_job_with_schedule(&mock_runner, &spec, &dir, k8s_schedule)
+                .await
+                .unwrap_err();
+        assert!(matches!(err, crate::batch::BatchError::PollLimitExceeded), "{err:?}");
+        assert!(mock_runner.was_cancelled());
+
+        let elapsed = tokio::time::Instant::now().saturating_duration_since(started_at);
+        assert_eq!(elapsed, expected_budget);
+
+        let poll_times = mock_runner.poll_times();
+        let deltas: Vec<std::time::Duration> =
+            poll_times.windows(2).map(|pair| pair[1].saturating_duration_since(pair[0])).collect();
+        assert!(deltas.len() >= 7);
+        assert_eq!(
+            &deltas[..7],
+            &[
+                std::time::Duration::from_millis(100),
+                std::time::Duration::from_millis(200),
+                std::time::Duration::from_millis(400),
+                std::time::Duration::from_millis(800),
+                std::time::Duration::from_millis(1_600),
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(2),
+            ],
+        );
+        for delta in &deltas {
+            assert!(*delta <= std::time::Duration::from_secs(2));
+        }
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
 }

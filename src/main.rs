@@ -4,6 +4,7 @@ mod environment;
 mod keys;
 mod leader;
 mod migrate;
+mod projects_file;
 #[cfg(test)]
 #[expect(
     clippy::pedantic,
@@ -30,7 +31,10 @@ const _: () =
 const _: () =
     assert!(garimpo::outbox::FINISHED_WITHIN.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
 
-const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < crate::shutdown::FLUSH_MAX.as_nanos());
+const _: () = assert!(
+    telemetry::EXPORT_TIMEOUT.as_nanos() + crate::shutdown::STDOUT_FLUSH_MIN.as_nanos()
+        < crate::shutdown::FLUSH_MAX.as_nanos()
+);
 
 #[tokio::main]
 async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
@@ -51,7 +55,9 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             crate::commands::write_version(&mut std::io::stdout().lock())?;
             Ok(std::process::ExitCode::SUCCESS)
         },
-        crate::commands::Command::Serve => serve(crate::environment::Settings::read()?).await,
+        crate::commands::Command::Serve => {
+            Box::pin(serve(crate::environment::Settings::read()?)).await
+        },
         crate::commands::Command::Admin(crate::commands::AdminCommand::Create) => {
             crate::commands::admin_create(crate::environment::Settings::read()?).await?;
             Ok(std::process::ExitCode::SUCCESS)
@@ -64,6 +70,46 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             crate::commands::admin_remove_passkeys(crate::environment::Settings::read()?).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(command)) => {
+            crate::commands::admin_mcp_token(crate::environment::Settings::read()?, command)
+                .await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::PairingToken(
+            crate::commands::PairingTokenCommand::Create(args),
+        )) => {
+            crate::commands::admin_pairing_token_create(
+                crate::environment::Settings::read()?,
+                args,
+            )
+            .await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
+            crate::commands::WorkerCommand::List,
+        )) => {
+            crate::commands::admin_worker_list(crate::environment::Settings::read()?).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
+            crate::commands::WorkerCommand::Revoke { machine },
+        )) => {
+            crate::commands::admin_worker_revoke(crate::environment::Settings::read()?, machine)
+                .await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Insight(command)) => {
+            crate::commands::admin_insight(crate::environment::Settings::read()?, command).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Cache(command)) => {
+            crate::commands::admin_cache(crate::environment::Settings::read()?, command).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(options)) => {
+            let settings = crate::environment::SentinelSettings::read()?;
+            Ok(crate::commands::sentinel_sweep(settings, options).await?)
+        },
     }
 }
 
@@ -73,7 +119,12 @@ async fn serve(
     let crate::environment::Settings {
         grpc_socket,
         rest_socket,
+        mcp_socket,
         admin_grpc_socket,
+        cache,
+        webhook,
+        github_app,
+        projects_file,
         admin_hasher_slots,
         admin_error_floor,
         trusted_proxies,
@@ -85,6 +136,19 @@ async fn serve(
         migrate_wait,
         telemetry,
     } = settings;
+    let github_client = match github_app {
+        Some(app) => Some(std::sync::Arc::new(
+            garimpo::github::Client::new(
+                app.app_id,
+                app.private_key.into_exposed(),
+                app.api_base_url,
+                app.details_base_url,
+                app.ca_cert_file.as_deref(),
+            )
+            .map_err(|error| format!("github: {error}"))?,
+        )),
+        None => None,
+    };
     let (cipher, indexes) = (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes));
     let schedule = garimpo::cron::Schedule::new(garimpo::crons::CRONS)
         .map_err(|error| format!("crons: {error}"))?;
@@ -110,12 +174,44 @@ async fn serve(
         relying_party: std::sync::Arc::new(relying_party),
         schedule: std::sync::Arc::clone(&schedule),
     };
+    let clone_token_minter: Option<std::sync::Arc<dyn features::github::CloneTokenMinter>> =
+        github_client.as_ref().map(|client| {
+            let cloned = std::sync::Arc::clone(client);
+            let minter: std::sync::Arc<dyn features::github::CloneTokenMinter> = cloned;
+            minter
+        });
+    let accessible_repo_lister: Option<std::sync::Arc<dyn features::github::AccessibleRepoLister>> =
+        github_client.as_ref().map(|client| {
+            let cloned = std::sync::Arc::clone(client);
+            let lister: std::sync::Arc<dyn features::github::AccessibleRepoLister> = cloned;
+            lister
+        });
+    let mcp_state = handlers::mcp::McpState::new(databases.public.pool());
+    let cache_cipher = std::sync::Arc::clone(&cipher);
+    let cache_store = match cache.as_ref() {
+        Some(crate::environment::CacheSettings { dir, .. }) => {
+            let store = std::sync::Arc::new(garimpo::cache::store::LocalNarStore::new(dir.clone()));
+            store.ensure_ready()?;
+            Some(store)
+        },
+        None => None,
+    };
+    let nar_writer: Option<std::sync::Arc<dyn features::nix_cache::NarWriter>> =
+        cache_store.as_ref().map(|store| {
+            let cloned = std::sync::Arc::clone(store);
+            let writer: std::sync::Arc<dyn features::nix_cache::NarWriter> = cloned;
+            writer
+        });
     let state = handlers::state::AppState {
         database: databases.public.pool(),
         cipher,
         indexes,
         run_watch,
         job_logs_watch,
+        clone_token_minter,
+        accessible_repo_lister,
+        nar_writer,
+        cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
     };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
@@ -175,11 +271,71 @@ async fn serve(
             Ok(checked) => tracing::info!(?checked, "the keys are the database's"),
             Err(error) => break 'ran failed(&error),
         }
+        let projects_watch = match projects_file {
+            Some(path) => {
+                let synced = tokio::select! {
+                    biased;
+                    signal = signals.next() => {
+                        break 'ran failed(&format!("{} during the boot", signal.name()))
+                    },
+                    synced = crate::projects_file::sync_boot(
+                        &databases.public,
+                        &path,
+                        github_client.as_deref(),
+                    ) => synced,
+                };
+                match synced {
+                    Ok(initial) => Some((path, initial)),
+                    Err(error) => break 'ran failed(&error),
+                }
+            },
+            None => None,
+        };
         let bind_all = async {
             let grpc = bind("gRPC", "GRPC_SOCKET", grpc_socket).await?;
             let rest = bind("REST", "REST_SOCKET", rest_socket).await?;
+            let mcp = bind("MCP", "MCP_SOCKET", mcp_socket).await?;
             let admin_grpc = bind("admin gRPC", "ADMIN_GRPC_SOCKET", admin_grpc_socket).await?;
-            Ok::<_, Box<dyn std::error::Error>>((grpc, rest, admin_grpc))
+            let webhook_listener = match webhook {
+                Some(crate::environment::WebhookSettings { socket, secret, trusted_senders }) => {
+                    let listener = bind("webhook", "WEBHOOK_SOCKET", socket).await?;
+                    Some((
+                        listener,
+                        handlers::rest::webhook::WebhookState {
+                            database: databases.public.pool(),
+                            secret: std::sync::Arc::new(secret.into_exposed()),
+                            trusted_senders: std::sync::Arc::new(trusted_senders),
+                        },
+                    ))
+                },
+                None => None,
+            };
+            let cache_listener = match (cache, cache_store) {
+                (
+                    Some(crate::environment::CacheSettings { socket: Some(socket), .. }),
+                    Some(store),
+                ) => {
+                    let listener = bind("cache", "CACHE_SOCKET", socket).await?;
+                    let nar_reader: std::sync::Arc<dyn features::nix_cache::NarReader> = store;
+                    Some((
+                        listener,
+                        handlers::rest::cache::CacheState {
+                            database: databases.public.pool(),
+                            cipher: cache_cipher,
+                            nar_reader,
+                        },
+                    ))
+                },
+                _ => None,
+            };
+            Ok::<_, Box<dyn std::error::Error>>((
+                grpc,
+                rest,
+                mcp,
+                admin_grpc,
+                webhook_listener,
+                cache_listener,
+            ))
         };
         let bound = tokio::select! {
             biased;
@@ -188,7 +344,7 @@ async fn serve(
             },
             bound = bind_all => bound,
         };
-        let (grpc, rest, admin_grpc) = match bound {
+        let (grpc, rest, mcp, admin_grpc, webhook_listener, cache_listener) = match bound {
             Ok(listeners) => listeners,
             Err(error) => break 'ran failed(&error),
         };
@@ -203,12 +359,20 @@ async fn serve(
         });
         let (leader_outbox, leader_sessions, leader_draining) =
             (databases.outbox.clone(), databases.sessions.clone(), draining.clone());
-        let (cron_context, crons_draining) =
-            (garimpo::cron::Context { database: databases.crons.clone() }, draining.clone());
+        let (cron_context, crons_draining) = (
+            garimpo::cron::Context {
+                database: databases.crons.clone(),
+                github: github_client.clone(),
+            },
+            draining.clone(),
+        );
         tasks.spawn("crons", |stop| {
             garimpo::cron::run(schedule, cron_context, crons_draining, stop)
         });
-        let outbox_context = garimpo::outbox::Context { database: databases.outbox.clone() };
+        let outbox_context = garimpo::outbox::Context {
+            database: databases.outbox.clone(),
+            github: github_client.clone(),
+        };
         let outbox_sessions = databases.sessions.clone();
         let outbox_addresses = outbox.addresses();
         tasks.spawn("outbox", |stop| {
@@ -220,6 +384,20 @@ async fn serve(
             garimpo::watch::run(watches, watch_database, watch_sessions, stop)
         });
         tasks.spawn("REST", |stop| serve::rest(rest, state, draining, stop.closed()));
+        tasks.spawn("MCP", |stop| serve::mcp(mcp, mcp_state, stop.closed()));
+        if let Some((listener, webhook_state)) = webhook_listener {
+            tasks.spawn("webhook", |stop| serve::webhook(listener, webhook_state, stop.closed()));
+        }
+        if let Some((listener, cache_state)) = cache_listener {
+            tasks.spawn("cache", |stop| serve::cache(listener, cache_state, stop.closed()));
+        }
+        if let Some((path, initial)) = projects_watch {
+            let projects_database = databases.public.clone();
+            let projects_github = github_client;
+            tasks.spawn("projects-file", |stop| {
+                crate::projects_file::watch(projects_database, path, projects_github, initial, stop)
+            });
+        }
         tasks.spawn("leader", |stop| {
             leader::lead(leader_outbox, leader_sessions, outbox_addresses, leader_draining, stop)
         });
@@ -256,16 +434,22 @@ async fn serve(
         Ran::Failed { flush_by } => (std::process::ExitCode::FAILURE, flush_by),
         Ran::Interrupted(signal) => {
             tracing::error!(signal = signal.name(), "a second signal, so the process exits now");
+            let (exporters, stdout) = telemetry.split();
+            let flush = crate::shutdown::STDOUT_FLUSH_MIN;
+            drop(tokio::task::spawn_blocking(move || stdout.shutdown(flush)).await);
+            std::mem::forget(exporters);
             std::process::exit(1);
         },
     };
 
     databases.close();
     let within = flush_by.saturating_duration_since(tokio::time::Instant::now());
-    if within.is_zero() {
+    let otlp_within = within.saturating_sub(crate::shutdown::STDOUT_FLUSH_MIN);
+    if otlp_within.is_zero() {
         tracing::warn!("no time left to flush the telemetry");
     }
-    let flushed = tokio::task::spawn_blocking(move || telemetry.shutdown(within)).await;
+    let (exporters, stdout) = telemetry.split();
+    let flushed = tokio::task::spawn_blocking(move || exporters.shutdown(otlp_within)).await;
     match flushed {
         Ok(Ok(())) => {},
         Ok(Err(error)) => {
@@ -275,6 +459,10 @@ async fn serve(
             tracing::warn!(target: telemetry::STDOUT_ALONE, %error, "telemetry's shutdown failed");
         },
     }
+    let left = flush_by
+        .saturating_duration_since(tokio::time::Instant::now())
+        .max(crate::shutdown::STDOUT_FLUSH_MIN);
+    drop(tokio::task::spawn_blocking(move || stdout.shutdown(left)).await);
     Ok(code)
 }
 
