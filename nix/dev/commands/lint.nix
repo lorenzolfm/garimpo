@@ -101,6 +101,7 @@ in
   usage = "[--against <commit>]";
   help = "the rules clippy can't check; --against is the commit they compare with";
   tools = [
+    pkgs.actionlint
     pkgs.ast-grep
     pkgs.buf
     pkgs.coreutils
@@ -109,6 +110,7 @@ in
     pkgs.git
     pkgs.gnugrep
     pkgs.gnutar
+    pkgs.shellcheck
     pkgs.statix
   ];
   text = ''
@@ -170,11 +172,49 @@ in
 
     nix_files() {
       local nix=()
-      files nix '*.nix' ':(exclude)prototypes'
+      files nix '*.nix'
+      if [ "''${#nix[@]}" -eq 0 ]; then
+        echo "dev lint: no .nix files found" >&2
+        return 1
+      fi
       local status=0
-      statix check --ignore prototypes . || status=1
-      deadnix --fail "''${nix[@]}" || status=1
+      statix check . || status=1
+      deadnix --fail -- "''${nix[@]}" || status=1
       return "$status"
+    }
+
+    shellcheck_scripts() {
+      local scripts=()
+      files scripts 'scripts/*.sh'
+      if [ "''${#scripts[@]}" -eq 0 ]; then
+        echo "dev lint: no .sh files found under scripts/" >&2
+        return 1
+      fi
+      shellcheck -- "''${scripts[@]}"
+    }
+
+    actionlint_workflows() {
+      local root_workflows=() shared_workflows=() shared_examples=()
+      files root_workflows '.github/workflows/*.yml' '.github/workflows/*.yaml'
+      if [ "''${#root_workflows[@]}" -eq 0 ]; then
+        echo "dev lint: no workflow files found under .github/workflows/" >&2
+        return 1
+      fi
+      files shared_workflows \
+        'prototypes/shared-ci/workflows/*.yml' \
+        'prototypes/shared-ci/workflows/*.yaml'
+      if [ "''${#shared_workflows[@]}" -eq 0 ]; then
+        echo "dev lint: no workflow files found under prototypes/shared-ci/workflows/" >&2
+        return 1
+      fi
+      files shared_examples \
+        'prototypes/shared-ci/examples/*.yml' \
+        'prototypes/shared-ci/examples/*.yaml'
+      if [ "''${#shared_examples[@]}" -eq 0 ]; then
+        echo "dev lint: no workflow files found under prototypes/shared-ci/examples/" >&2
+        return 1
+      fi
+      actionlint -- "''${root_workflows[@]}" "''${shared_workflows[@]}" "''${shared_examples[@]}"
     }
 
     proto() {
@@ -483,6 +523,8 @@ in
     }
 
     rule nix nix_files
+    rule shellcheck shellcheck_scripts
+    rule actionlint actionlint_workflows
     rule proto proto
     rule breaking breaking
     rule modules modules

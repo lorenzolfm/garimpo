@@ -102,7 +102,7 @@ fn issues_path(repo: &sentinel::config::Repo) -> String {
     format!("/repos/{}/{}/issues", repo.owner(), repo.name())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GitHub {
     client: crate::sentinel::http::Client,
 }

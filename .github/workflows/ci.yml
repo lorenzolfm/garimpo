@@ -11,12 +11,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   nix:
-    if: ${{ !github.event.pull_request.draft }}
+    if: >-
+      ${{ !github.event.pull_request.draft
+      && !(github.event_name == 'pull_request' && github.actor == 'google-labs-stitch[bot]') }}
     runs-on: >-
       ${{
         (vars.SELF_HOSTED_RUNNER != ''
