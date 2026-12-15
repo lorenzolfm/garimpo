@@ -8,6 +8,7 @@ const LEAF_PATH: &str = "/nix/store/11111111111111111111111111111111-garimpo-lea
 const ROOT_PATH: &str = "/nix/store/22222222222222222222222222222222-garimpo-root";
 const DEDUP_PATH: &str = "/nix/store/33333333333333333333333333333333-garimpo-dedup";
 const UNKNOWN_PATH: &str = "/nix/store/00000000000000000000000000000000-garimpo-unknown";
+const NIX_CONFIG_WITHOUT_SUBSTITUTERS: &str = "substituters =";
 const WRONG_PUBLIC_KEY: &str = "main:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
 struct WritableCleanupDir(std::path::PathBuf);
@@ -239,6 +240,7 @@ struct NixEnv {
     state_dir: String,
     log_dir: String,
     xdg_cache: String,
+    conf_dir: String,
 }
 
 impl NixEnv {
@@ -247,7 +249,8 @@ impl NixEnv {
         let state_dir = root.join("nix-state");
         let log_dir = root.join("nix-log");
         let xdg_cache = root.join("xdg-cache");
-        for dir in [&home, &state_dir, &log_dir, &xdg_cache] {
+        let conf_dir = root.join("nix-conf");
+        for dir in [&home, &state_dir, &log_dir, &xdg_cache, &conf_dir] {
             std::fs::create_dir_all(dir).unwrap();
         }
         Self {
@@ -256,6 +259,7 @@ impl NixEnv {
             state_dir: state_dir.to_str().unwrap().to_owned(),
             log_dir: log_dir.to_str().unwrap().to_owned(),
             xdg_cache: xdg_cache.to_str().unwrap().to_owned(),
+            conf_dir: conf_dir.to_str().unwrap().to_owned(),
         }
     }
 
@@ -264,7 +268,10 @@ impl NixEnv {
             .env("HOME", &self.home)
             .env("NIX_STATE_DIR", &self.state_dir)
             .env("NIX_LOG_DIR", &self.log_dir)
-            .env("XDG_CACHE_HOME", &self.xdg_cache);
+            .env("XDG_CACHE_HOME", &self.xdg_cache)
+            .env("NIX_CONF_DIR", &self.conf_dir)
+            .env("NIX_USER_CONF_FILES", "")
+            .env("NIX_CONFIG", NIX_CONFIG_WITHOUT_SUBSTITUTERS);
     }
 }
 
@@ -357,11 +364,6 @@ async fn run_admin_cache(
             crate::ORIGIN,
             ("DATABASE_URL", database_url),
             ("CACHE_DIR", cache_dir),
-            ("PATH", &env.path_env),
-            ("HOME", &env.home),
-            ("NIX_STATE_DIR", &env.state_dir),
-            ("NIX_LOG_DIR", &env.log_dir),
-            ("XDG_CACHE_HOME", &env.xdg_cache),
             ("NIX_REMOTE", store_uri),
             crate::SENSITIVE,
             crate::REGULAR,
@@ -374,6 +376,7 @@ async fn run_admin_cache(
             crate::MIGRATE_WAIT,
         ],
     );
+    env.apply(&mut cmd);
     cmd.args(["admin", "cache"]).args(args);
     let output = tokio::time::timeout(crate::WAIT_MAX, cmd.output()).await.unwrap().unwrap();
     assert!(
