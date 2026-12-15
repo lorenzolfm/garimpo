@@ -11,22 +11,21 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   nix:
-    if: ${{ !github.event.pull_request.draft }}
+    if: >-
+      ${{ !github.event.pull_request.draft
+      && !(github.event_name == 'pull_request' && github.actor == 'google-labs-stitch[bot]') }}
     runs-on: >-
       ${{
         (vars.SELF_HOSTED_RUNNER != ''
-         && github.actor == 'lorenzolfm'
-         && github.triggering_actor == 'lorenzolfm'
          && (github.event_name == 'push'
              || github.event_name == 'workflow_dispatch'
              || (github.event_name == 'pull_request'
-                 && github.event.pull_request.head.repo.full_name == github.repository
-                 && github.event.pull_request.user.login == 'lorenzolfm')))
+                 && github.event.pull_request.head.repo.full_name == github.repository)))
         && fromJSON(vars.SELF_HOSTED_RUNNER)
         || 'ubuntu-latest'
       }}
@@ -37,13 +36,10 @@ jobs:
       TRUSTED_SELF_HOSTED: >-
         ${{
           vars.SELF_HOSTED_RUNNER != ''
-          && github.actor == 'lorenzolfm'
-          && github.triggering_actor == 'lorenzolfm'
           && (github.event_name == 'push'
               || github.event_name == 'workflow_dispatch'
               || (github.event_name == 'pull_request'
-                  && github.event.pull_request.head.repo.full_name == github.repository
-                  && github.event.pull_request.user.login == 'lorenzolfm'))
+                  && github.event.pull_request.head.repo.full_name == github.repository))
         }}
     steps:
       - name: Validate workflow variables
@@ -184,7 +180,8 @@ jobs:
           set -euo pipefail
           args=(
             --flake .
-            --eval-workers 4
+            --eval-workers 1
+            --eval-max-memory-size 2048
             --extra-output packages.x86_64-linux.default
             --extra-output packages.x86_64-linux.image
             --extra-output packages.x86_64-linux.workerImage
@@ -212,3 +209,91 @@ jobs:
           && (steps.nix-check.outputs.installed == 'true'
               || steps.nix-install.outcome == 'success') }}
         run: nix run --no-update-lock-file .#dev -- lint --against HEAD^1
+
+  publish:
+    if: >-
+      ${{ github.ref == 'refs/heads/main'
+      && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      && vars.SELF_HOSTED_RUNNER != '' }}
+    needs: nix
+    runs-on: ${{ fromJSON(vars.SELF_HOSTED_RUNNER) }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      garimpo: ${{ steps.publish.outputs.garimpo }}
+      garimpo-web: ${{ steps.publish.outputs.garimpo-web }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Publish the images
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          refs="$(nix run --no-update-lock-file .#dev -- publish)"
+          printf '%s\n' "$refs"
+          for name in garimpo garimpo-web; do
+            image="ghcr.io/lorenzolfm/$name"
+            digest="$(sed -nE "s|^$image:$GITHUB_SHA@(sha256:[0-9a-f]{64})\$|\1|p" <<< "$refs")"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "dev publish printed no digest for $image:$GITHUB_SHA" >&2
+              exit 1
+            fi
+            echo "$name=$image@$digest" >> "$GITHUB_OUTPUT"
+          done
+
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    concurrency:
+      group: deploy-homelab
+      cancel-in-progress: false
+    steps:
+      - name: Checkout homelab
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: lorenzolfm/homelab
+          ref: main
+          token: ${{ secrets.HOMELAB_REPO_TOKEN }}
+
+      - name: Compare with the deployed commit
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pin='^ *image: ghcr\.io/lorenzolfm/garimpo:(sha-)?([0-9a-f]{40})@sha256:[0-9a-f]{64}$'
+          deployed="$(sed -nE "s#$pin#\2#p" apps/garimpo/app.yaml)"
+          if [[ ! "$deployed" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "apps/garimpo/app.yaml does not pin garimpo to one commit" >&2
+            exit 1
+          fi
+          url="repos/$GITHUB_REPOSITORY/compare/$deployed...$GITHUB_SHA"
+          status="$(gh api "$url" --jq .status)"
+          echo "$GITHUB_SHA is $status compared with the deployed $deployed"
+          case "$status" in
+            ahead) newer=true ;;
+            identical | behind) newer=false ;;
+            *) exit 1 ;;
+          esac
+          echo "newer=$newer" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy through a homelab pull request
+        if: ${{ steps.compare.outputs.newer == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
+          GARIMPO: ${{ needs.publish.outputs.garimpo }}
+          GARIMPO_WEB: ${{ needs.publish.outputs.garimpo-web }}
+        run: >-
+          python3 .github/scripts/image_deploy.py
+          --app garimpo --source lorenzolfm/garimpo --sha "$GITHUB_SHA"
+          --pin "apps/garimpo/app.yaml=$GARIMPO"
+          --pin "apps/garimpo/app.yaml=$GARIMPO_WEB"

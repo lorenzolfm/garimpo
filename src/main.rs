@@ -55,7 +55,9 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             crate::commands::write_version(&mut std::io::stdout().lock())?;
             Ok(std::process::ExitCode::SUCCESS)
         },
-        crate::commands::Command::Serve => serve(crate::environment::Settings::read()?).await,
+        crate::commands::Command::Serve => {
+            Box::pin(serve(crate::environment::Settings::read()?)).await
+        },
         crate::commands::Command::Admin(crate::commands::AdminCommand::Create) => {
             crate::commands::admin_create(crate::environment::Settings::read()?).await?;
             Ok(std::process::ExitCode::SUCCESS)
@@ -100,6 +102,10 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             crate::commands::admin_insight(crate::environment::Settings::read()?, command).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Cache(command)) => {
+            crate::commands::admin_cache(crate::environment::Settings::read()?, command).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
         crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(options)) => {
             let settings = crate::environment::SentinelSettings::read()?;
             Ok(crate::commands::sentinel_sweep(settings, options).await?)
@@ -115,6 +121,7 @@ async fn serve(
         rest_socket,
         mcp_socket,
         admin_grpc_socket,
+        cache,
         webhook,
         github_app,
         projects_file,
@@ -173,7 +180,28 @@ async fn serve(
             let minter: std::sync::Arc<dyn features::github::CloneTokenMinter> = cloned;
             minter
         });
+    let accessible_repo_lister: Option<std::sync::Arc<dyn features::github::AccessibleRepoLister>> =
+        github_client.as_ref().map(|client| {
+            let cloned = std::sync::Arc::clone(client);
+            let lister: std::sync::Arc<dyn features::github::AccessibleRepoLister> = cloned;
+            lister
+        });
     let mcp_state = handlers::mcp::McpState::new(databases.public.pool());
+    let cache_cipher = std::sync::Arc::clone(&cipher);
+    let cache_store = match cache.as_ref() {
+        Some(crate::environment::CacheSettings { dir, .. }) => {
+            let store = std::sync::Arc::new(garimpo::cache::store::LocalNarStore::new(dir.clone()));
+            store.ensure_ready()?;
+            Some(store)
+        },
+        None => None,
+    };
+    let nar_writer: Option<std::sync::Arc<dyn features::nix_cache::NarWriter>> =
+        cache_store.as_ref().map(|store| {
+            let cloned = std::sync::Arc::clone(store);
+            let writer: std::sync::Arc<dyn features::nix_cache::NarWriter> = cloned;
+            writer
+        });
     let state = handlers::state::AppState {
         database: databases.public.pool(),
         cipher,
@@ -181,6 +209,9 @@ async fn serve(
         run_watch,
         job_logs_watch,
         clone_token_minter,
+        accessible_repo_lister,
+        nar_writer,
+        cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
     };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
@@ -279,7 +310,32 @@ async fn serve(
                 },
                 None => None,
             };
-            Ok::<_, Box<dyn std::error::Error>>((grpc, rest, mcp, admin_grpc, webhook_listener))
+            let cache_listener = match (cache, cache_store) {
+                (
+                    Some(crate::environment::CacheSettings { socket: Some(socket), .. }),
+                    Some(store),
+                ) => {
+                    let listener = bind("cache", "CACHE_SOCKET", socket).await?;
+                    let nar_reader: std::sync::Arc<dyn features::nix_cache::NarReader> = store;
+                    Some((
+                        listener,
+                        handlers::rest::cache::CacheState {
+                            database: databases.public.pool(),
+                            cipher: cache_cipher,
+                            nar_reader,
+                        },
+                    ))
+                },
+                _ => None,
+            };
+            Ok::<_, Box<dyn std::error::Error>>((
+                grpc,
+                rest,
+                mcp,
+                admin_grpc,
+                webhook_listener,
+                cache_listener,
+            ))
         };
         let bound = tokio::select! {
             biased;
@@ -288,7 +344,7 @@ async fn serve(
             },
             bound = bind_all => bound,
         };
-        let (grpc, rest, mcp, admin_grpc, webhook_listener) = match bound {
+        let (grpc, rest, mcp, admin_grpc, webhook_listener, cache_listener) = match bound {
             Ok(listeners) => listeners,
             Err(error) => break 'ran failed(&error),
         };
@@ -331,6 +387,9 @@ async fn serve(
         tasks.spawn("MCP", |stop| serve::mcp(mcp, mcp_state, stop.closed()));
         if let Some((listener, webhook_state)) = webhook_listener {
             tasks.spawn("webhook", |stop| serve::webhook(listener, webhook_state, stop.closed()));
+        }
+        if let Some((listener, cache_state)) = cache_listener {
+            tasks.spawn("cache", |stop| serve::cache(listener, cache_state, stop.closed()));
         }
         if let Some((path, initial)) = projects_watch {
             let projects_database = databases.public.clone();

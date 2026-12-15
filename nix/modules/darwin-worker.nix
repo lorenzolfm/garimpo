@@ -13,13 +13,7 @@ let
 
   common = import ./common.nix { inherit lib; };
 
-  customGateExecutable =
-    if gate.command == null then
-      null
-    else if lib.isDerivation gate.command && (gate.command.meta.mainProgram or null) != null then
-      lib.getExe gate.command
-    else
-      toString gate.command;
+  customGateExecutable = common.resolveCustomGateExecutable gate.command;
 
   hasBuiltinGateChecks =
     gate.inhibitFile != null
@@ -27,20 +21,11 @@ let
     || gate.minIdleSeconds != null
     || gate.maxRootDiskPercent != null;
 
-  builtinGateScript = pkgs.writeShellApplication {
+  builtinGateScript = common.mkBuiltinGateScript {
+    inherit pkgs customGateExecutable;
+    inherit (gate) inhibitFile maxRootDiskPercent;
     name = "garimpo-darwin-availability-gate";
-    runtimeInputs = [
-      pkgs.coreutils
-      pkgs.gawk
-      pkgs.gnugrep
-    ];
-    text = ''
-      ${lib.optionalString (gate.inhibitFile != null) ''
-        if [ -e ${lib.escapeShellArg gate.inhibitFile} ]; then
-          exit 1
-        fi
-      ''}
-
+    checksBeforeDisk = ''
       ${lib.optionalString gate.requireAcPower ''
         pmset_bin=${lib.escapeShellArg gate.pmsetPath}
         if [ ! -x "$pmset_bin" ]; then
@@ -69,30 +54,13 @@ let
           exit 1
         fi
       ''}
-
-      ${lib.optionalString (gate.maxRootDiskPercent != null) ''
-        disk_pct="$(df --output=pcent / | tail -n1 | tr -dc '0-9')"
-        if [[ ! "$disk_pct" =~ ^[0-9]+$ ]] \
-          || [ "$disk_pct" -ge ${toString gate.maxRootDiskPercent} ]; then
-          exit 1
-        fi
-      ''}
-
-      ${lib.optionalString (customGateExecutable != null) ''
-        exec ${lib.escapeShellArg customGateExecutable}
-      ''}
-
-      exit 0
     '';
   };
 
-  gatePath =
-    if !gate.enable then
-      null
-    else if customGateExecutable != null && !hasBuiltinGateChecks then
-      customGateExecutable
-    else
-      lib.getExe builtinGateScript;
+  gatePath = common.resolveGatePath {
+    inherit (gate) enable;
+    inherit hasBuiltinGateChecks customGateExecutable builtinGateScript;
+  };
 
   nixConfigLines =
     lib.optional (res.nixCores != null) "cores = ${toString res.nixCores}"
@@ -103,6 +71,7 @@ let
   pathEntries =
     lib.optionals cfg.enableNix [
       (config.nix.package or pkgs.nix)
+      pkgs.nix-eval-jobs
       pkgs.git
       pkgs.coreutils
     ]
@@ -132,14 +101,15 @@ let
     else
       cfg.user;
 
-  gateIntervalArg = lib.escapeShellArg (toString gate.intervalSeconds);
-  gateHysteresisArg = lib.escapeShellArg (toString gate.hysteresisSeconds);
-
-  launcherScript = pkgs.writeShellApplication {
+  launcherScript = common.mkLauncherScript {
+    inherit pkgs cfg gatePath;
     name = "garimpo-worker-darwin-launch";
     runtimeInputs = [ pkgs.coreutils ];
-    inheritPath = true;
-    text = ''
+    stateDir = {
+      shellVar = "state_dir";
+    };
+    tokenMode = "direct-file";
+    preLaunch = ''
       umask 077
 
       ${lib.optionalString (gatePath != null) ''
@@ -166,84 +136,14 @@ let
       mkdir -p "$state_dir"
       chmod 700 "$state_dir"
       cd "$state_dir"
-
-      export GARIMPO_WORKER_SERVER_URL=${lib.escapeShellArg cfg.serverUrl}
-      export GARIMPO_WORKER_NAME=${lib.escapeShellArg cfg.name}
-      export GARIMPO_WORKER_STATE_DIR="$state_dir"
-      export GARIMPO_WORKER_MAX_CONCURRENCY=${lib.escapeShellArg (toString cfg.maxConcurrency)}
-
-      ${lib.optionalString (res.nixCores != null) ''
-        export GARIMPO_WORKER_NIX_CORES=${lib.escapeShellArg (toString res.nixCores)}
-      ''}
-      ${lib.optionalString (res.nixMaxJobs != null) ''
-        export GARIMPO_WORKER_NIX_MAX_JOBS=${lib.escapeShellArg (toString res.nixMaxJobs)}
-      ''}
-
-      args=(
-        run
-        --server ${lib.escapeShellArg cfg.serverUrl}
-        --name ${lib.escapeShellArg cfg.name}
-        --state-dir "$state_dir"
-        --max-concurrency ${lib.escapeShellArg (toString cfg.maxConcurrency)}
-      )
-
-      ${lib.optionalString (cfg.labels != [ ]) ''
-        export GARIMPO_WORKER_LABELS=${lib.escapeShellArg (lib.concatStringsSep "," cfg.labels)}
-        ${lib.concatMapStringsSep "\n" (label: ''
-          args+=(--label ${lib.escapeShellArg label})
-        '') cfg.labels}
-      ''}
-
-      ${lib.optionalString (cfg.tokenFile != null) ''
-        token_file=${lib.escapeShellArg cfg.tokenFile}
-        if [ ! -f "$token_file" ] || [ ! -r "$token_file" ] || [ ! -s "$token_file" ]; then
-          echo "garimpo-worker: token file missing, empty, or unreadable: $token_file" >&2
-          exit 1
-        fi
-        export GARIMPO_WORKER_TOKEN_FILE="$token_file"
-        args+=(--token-file "$token_file")
-      ''}
-
-      ${lib.optionalString (cfg.attic.endpoint != null) ''
-        export GARIMPO_WORKER_ATTIC_ENDPOINT=${lib.escapeShellArg cfg.attic.endpoint}
-        args+=(--attic-endpoint ${lib.escapeShellArg cfg.attic.endpoint})
-      ''}
-
-      ${lib.optionalString (cfg.attic.cache != null) ''
-        export GARIMPO_WORKER_ATTIC_CACHE=${lib.escapeShellArg cfg.attic.cache}
-        args+=(--attic-cache ${lib.escapeShellArg cfg.attic.cache})
-      ''}
-
-      ${lib.optionalString (cfg.attic.tokenFile != null) ''
-        attic_token_file=${lib.escapeShellArg cfg.attic.tokenFile}
-        if [ ! -f "$attic_token_file" ] \
-          || [ ! -r "$attic_token_file" ] \
-          || [ ! -s "$attic_token_file" ]; then
-          echo "garimpo-worker: attic token file missing, empty, or unreadable: $attic_token_file" \
-            >&2
-          exit 1
-        fi
-        export GARIMPO_WORKER_ATTIC_TOKEN_FILE="$attic_token_file"
-        args+=(--attic-token-file "$attic_token_file")
-      ''}
-
-      ${lib.optionalString (gatePath != null) ''
-        export GARIMPO_WORKER_GATE_CMD=${lib.escapeShellArg gatePath}
-        export GARIMPO_WORKER_GATE_INTERVAL_SECS=${gateIntervalArg}
-        export GARIMPO_WORKER_HYSTERESIS_SECS=${gateHysteresisArg}
-        args+=(
-          --gate-cmd ${lib.escapeShellArg gatePath}
-          --gate-interval-secs ${gateIntervalArg}
-          --hysteresis-secs ${gateHysteresisArg}
-        )
-      ''}
-
-      ${lib.concatMapStringsSep "\n" (arg: ''
-        args+=(${lib.escapeShellArg arg})
-      '') cfg.extraArgs}
-
-      exec ${lib.escapeShellArg (lib.getExe cfg.package)} "''${args[@]}"
     '';
+    extraExports =
+      lib.optionalAttrs (res.nixCores != null) {
+        GARIMPO_WORKER_NIX_CORES = toString res.nixCores;
+      }
+      // lib.optionalAttrs (res.nixMaxJobs != null) {
+        GARIMPO_WORKER_NIX_MAX_JOBS = toString res.nixMaxJobs;
+      };
   };
 
   launchdServiceConfig = {
@@ -287,6 +187,12 @@ let
   // lib.optionalAttrs (cfg.mode == "daemon" && cfg.group != null) {
     GroupName = cfg.group;
   };
+
+  sharedAssertions =
+    common.sharedAssertions cfg
+    ++ common.sharedGateAssertions {
+      inherit gate hasBuiltinGateChecks customGateExecutable;
+    };
 in
 {
   options.services.garimpo-worker =
@@ -425,98 +331,78 @@ in
         };
       };
 
-      availabilityGate = {
-        enable = lib.mkEnableOption "fail-closed local availability gate for macOS";
-
-        command = lib.mkOption {
-          type = lib.types.nullOr (
-            lib.types.either lib.types.package (lib.types.either lib.types.path lib.types.str)
-          );
-          default = null;
-          description = ''
+      availabilityGate =
+        (common.sharedGateOptions {
+          enableDescription = "fail-closed local availability gate for macOS";
+          commandDescription = ''
             Optional custom executable hook (exit 0 = available, non-zero = veto).
           '';
-        };
+          maxRootDiskPercentDefault = 85;
+          maxRootDiskPercentDescription = "Maximum root volume usage percent before vetoing.";
+          intervalSecondsDefault = 15;
+        })
+        // {
+          inhibitFile = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default =
+              let
+                daemonInhibit = "/var/run/garimpo-worker/inhibit";
+                agentInhibit = "/tmp/garimpo-worker.inhibit";
+              in
+              if cfg.mode == "daemon" then daemonInhibit else agentInhibit;
+            defaultText = lib.literalExpression ''
+              if config.services.garimpo-worker.mode == "daemon" then
+                "/var/run/garimpo-worker/inhibit"
+              else
+                "/tmp/garimpo-worker.inhibit"
+            '';
+            description = ''
+              Manual pause sentinel file checked by the built-in macOS gate.
+              Defaults to /var/run/garimpo-worker/inhibit in daemon mode to avoid
+              world-writable /tmp DoS, and /tmp/garimpo-worker.inhibit in agent mode.
+            '';
+          };
 
-        inhibitFile = lib.mkOption {
-          type = lib.types.nullOr lib.types.str;
-          default =
-            let
-              daemonInhibit = "/var/run/garimpo-worker/inhibit";
-              agentInhibit = "/tmp/garimpo-worker.inhibit";
-            in
-            if cfg.mode == "daemon" then daemonInhibit else agentInhibit;
-          defaultText = lib.literalExpression ''
-            if config.services.garimpo-worker.mode == "daemon" then
-              "/var/run/garimpo-worker/inhibit"
-            else
-              "/tmp/garimpo-worker.inhibit"
-          '';
-          description = ''
-            Manual pause sentinel file checked by the built-in macOS gate.
-            Defaults to /var/run/garimpo-worker/inhibit in daemon mode to avoid
-            world-writable /tmp DoS, and /tmp/garimpo-worker.inhibit in agent mode.
-          '';
-        };
+          requireAcPower = lib.mkOption {
+            type = lib.types.bool;
+            default = true;
+            description = "Veto when running on battery power (pmset -g batt).";
+          };
 
-        requireAcPower = lib.mkOption {
-          type = lib.types.bool;
-          default = true;
-          description = "Veto when running on battery power (pmset -g batt).";
-        };
+          pmsetPath = lib.mkOption {
+            type = lib.types.str;
+            default = "/usr/bin/pmset";
+            description = "Absolute path to pmset used for AC-power detection.";
+          };
 
-        pmsetPath = lib.mkOption {
-          type = lib.types.str;
-          default = "/usr/bin/pmset";
-          description = "Absolute path to pmset used for AC-power detection.";
-        };
+          minIdleSeconds = lib.mkOption {
+            type = lib.types.nullOr lib.types.ints.positive;
+            default = 600;
+            description = ''
+              Minimum HID user idle time in seconds (ioreg IOHIDSystem) before
+              allowing jobs. Set to null on headless Macs.
+            '';
+          };
 
-        minIdleSeconds = lib.mkOption {
-          type = lib.types.nullOr lib.types.ints.positive;
-          default = 600;
-          description = ''
-            Minimum HID user idle time in seconds (ioreg IOHIDSystem) before
-            allowing jobs. Set to null on headless Macs.
-          '';
-        };
+          ioregPath = lib.mkOption {
+            type = lib.types.str;
+            default = "/usr/sbin/ioreg";
+            description = "Absolute path to ioreg used for HID idle detection.";
+          };
 
-        ioregPath = lib.mkOption {
-          type = lib.types.str;
-          default = "/usr/sbin/ioreg";
-          description = "Absolute path to ioreg used for HID idle detection.";
+          startInterval = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 300;
+            description = ''
+              launchd StartInterval (seconds) between re-checks when a gated
+              startup exits cleanly.
+            '';
+          };
         };
-
-        maxRootDiskPercent = lib.mkOption {
-          type = lib.types.nullOr (lib.types.ints.between 1 99);
-          default = 85;
-          description = "Maximum root volume usage percent before vetoing.";
-        };
-
-        intervalSeconds = lib.mkOption {
-          type = lib.types.ints.positive;
-          default = 15;
-          description = "Polling interval in seconds for in-flight gate re-checks.";
-        };
-
-        hysteresisSeconds = lib.mkOption {
-          type = lib.types.ints.unsigned;
-          default = 600;
-          description = "Cooldown seconds after a veto clears before resuming leases.";
-        };
-
-        startInterval = lib.mkOption {
-          type = lib.types.ints.positive;
-          default = 300;
-          description = ''
-            launchd StartInterval (seconds) between re-checks when a gated
-            startup exits cleanly.
-          '';
-        };
-      };
     };
 
   config = lib.mkIf cfg.enable {
-    assertions = (common.sharedAssertions cfg) ++ [
+    assertions = sharedAssertions ++ [
       {
         assertion = common.isSafeIdentifier cfg.label;
         message = ''
@@ -588,24 +474,6 @@ in
         message = ''
           services.garimpo-worker.errorLogFile must be a non-root absolute host
           path outside /nix/store.
-        '';
-      }
-      {
-        assertion = !gate.enable || hasBuiltinGateChecks || customGateExecutable != null;
-        message = ''
-          services.garimpo-worker.availabilityGate.enable requires either a
-          custom command or at least one built-in gate check.
-        '';
-      }
-      {
-        assertion =
-          let
-            ok = customGateExecutable == null || common.isNonRootHostPath customGateExecutable;
-          in
-          !gate.enable || ok;
-        message = ''
-          services.garimpo-worker.availabilityGate.command must resolve to a
-          non-root absolute path.
         '';
       }
       {

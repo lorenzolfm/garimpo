@@ -16,10 +16,11 @@ const _: () = assert!(MAX_IDENTIFIER_LEN > 0);
 const _: () = assert!(MAX_LABEL_LEN > 0);
 const _: () = assert!(MAX_ATTR_LEN > 0);
 
-const RESERVED_ENV_KEYS: [&str; 24] = [
+const RESERVED_ENV_KEYS: [&str; 25] = [
     "GARIMPO_WORKER_TOKEN",
     "GARIMPO_PAIRING_TOKEN",
     "GARIMPO_SANDBOX",
+    "GARIMPO_BASE_SHA",
     "ACTIONS_RUNNER_INPUT_JITCONFIG",
     "PATH",
     "HOME",

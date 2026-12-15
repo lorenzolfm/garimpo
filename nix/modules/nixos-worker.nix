@@ -15,13 +15,7 @@ let
 
   common = import ./common.nix { inherit lib; };
 
-  customGateExecutable =
-    if gate.command == null then
-      null
-    else if lib.isDerivation gate.command && (gate.command.meta.mainProgram or null) != null then
-      lib.getExe gate.command
-    else
-      toString gate.command;
+  customGateExecutable = common.resolveCustomGateExecutable gate.command;
 
   hasBuiltinGateChecks =
     gate.inhibitFile != null
@@ -64,24 +58,16 @@ let
   patternProcessRegex = lib.concatStringsSep "|" gate.vetoProcesses.pattern;
   ignoredClientsList = lib.concatStringsSep "\n" gate.nvidia.ignoredClients;
 
-  builtinGateScript = pkgs.writeShellApplication {
+  builtinGateScript = common.mkBuiltinGateScript {
+    inherit pkgs customGateExecutable;
+    inherit (gate) inhibitFile maxRootDiskPercent;
     name = "garimpo-availability-gate";
-    runtimeInputs = [
-      pkgs.coreutils
-      pkgs.gawk
-      pkgs.gnugrep
-    ]
-    ++ lib.optionals (gate.checkSystemdInhibit || gate.conflictUnits != [ ]) [ pkgs.systemd ]
-    ++ lib.optionals (gate.vetoProcesses.exact != [ ] || gate.vetoProcesses.pattern != [ ]) [
-      pkgs.procps
-    ];
-    text = ''
-      ${lib.optionalString (gate.inhibitFile != null) ''
-        if [ -e ${lib.escapeShellArg gate.inhibitFile} ]; then
-          exit 1
-        fi
-      ''}
-
+    extraRuntimeInputs =
+      lib.optionals (gate.checkSystemdInhibit || gate.conflictUnits != [ ]) [ pkgs.systemd ]
+      ++ lib.optionals (gate.vetoProcesses.exact != [ ] || gate.vetoProcesses.pattern != [ ]) [
+        pkgs.procps
+      ];
+    checksBeforeDisk = ''
       ${lib.optionalString gate.checkSystemdInhibit ''
         inhibitors="$(systemd-inhibit --list --no-legend)" || exit 1
         grep_status=0
@@ -177,117 +163,28 @@ let
           }
         ' <<<"$pmon_out" || exit 1
       ''}
-
-      ${lib.optionalString (gate.maxRootDiskPercent != null) ''
-        disk_pct="$(df --output=pcent / | tail -n1 | tr -dc '0-9')"
-        if [[ ! "$disk_pct" =~ ^[0-9]+$ ]] \
-          || [ "$disk_pct" -ge ${toString gate.maxRootDiskPercent} ]; then
-          exit 1
-        fi
-      ''}
-
-      ${lib.optionalString (gate.minAvailableMemoryGiB != null) ''
-        mem_avail_kib="$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo)"
-        min_kib=$((${toString gate.minAvailableMemoryGiB} * 1024 * 1024))
-        if [[ ! "$mem_avail_kib" =~ ^[0-9]+$ ]] || [ "$mem_avail_kib" -lt "$min_kib" ]; then
-          exit 1
-        fi
-      ''}
-
-      ${lib.optionalString (customGateExecutable != null) ''
-        exec ${lib.escapeShellArg customGateExecutable}
-      ''}
-
-      exit 0
+    '';
+    checksAfterDisk = lib.optionalString (gate.minAvailableMemoryGiB != null) ''
+      mem_avail_kib="$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo)"
+      min_kib=$((${toString gate.minAvailableMemoryGiB} * 1024 * 1024))
+      if [[ ! "$mem_avail_kib" =~ ^[0-9]+$ ]] || [ "$mem_avail_kib" -lt "$min_kib" ]; then
+        exit 1
+      fi
     '';
   };
 
-  gatePath =
-    if !gate.enable then
-      null
-    else if customGateExecutable != null && !hasBuiltinGateChecks then
-      customGateExecutable
-    else
-      lib.getExe builtinGateScript;
+  gatePath = common.resolveGatePath {
+    inherit (gate) enable;
+    inherit hasBuiltinGateChecks customGateExecutable builtinGateScript;
+  };
 
-  gateIntervalArg = lib.escapeShellArg (toString gate.intervalSeconds);
-  gateHysteresisArg = lib.escapeShellArg (toString gate.hysteresisSeconds);
-
-  launcherScript = pkgs.writeShellApplication {
+  launcherScript = common.mkLauncherScript {
+    inherit pkgs cfg gatePath;
     name = "garimpo-worker-launch";
-    inheritPath = true;
-    text = ''
-      export GARIMPO_WORKER_SERVER_URL=${lib.escapeShellArg cfg.serverUrl}
-      export GARIMPO_WORKER_NAME=${lib.escapeShellArg cfg.name}
-      export GARIMPO_WORKER_STATE_DIR=${lib.escapeShellArg cfg.stateDir}
-      export GARIMPO_WORKER_MAX_CONCURRENCY=${lib.escapeShellArg (toString cfg.maxConcurrency)}
-
-      args=(
-        run
-        --server ${lib.escapeShellArg cfg.serverUrl}
-        --name ${lib.escapeShellArg cfg.name}
-        --state-dir ${lib.escapeShellArg cfg.stateDir}
-        --max-concurrency ${lib.escapeShellArg (toString cfg.maxConcurrency)}
-      )
-
-      ${lib.optionalString (cfg.labels != [ ]) ''
-        export GARIMPO_WORKER_LABELS=${lib.escapeShellArg (lib.concatStringsSep "," cfg.labels)}
-        ${lib.concatMapStringsSep "\n" (label: ''
-          args+=(--label ${lib.escapeShellArg label})
-        '') cfg.labels}
-      ''}
-
-      ${lib.optionalString (cfg.tokenFile != null) ''
-        if [ -z "''${CREDENTIALS_DIRECTORY:-}" ] \
-          || [ ! -f "$CREDENTIALS_DIRECTORY/token" ] \
-          || [ ! -r "$CREDENTIALS_DIRECTORY/token" ] \
-          || [ ! -s "$CREDENTIALS_DIRECTORY/token" ]; then
-          echo "garimpo-worker: missing systemd token credential" >&2
-          exit 1
-        fi
-        export GARIMPO_WORKER_TOKEN_FILE="$CREDENTIALS_DIRECTORY/token"
-        args+=(--token-file "$CREDENTIALS_DIRECTORY/token")
-      ''}
-
-      ${lib.optionalString (cfg.attic.endpoint != null) ''
-        export GARIMPO_WORKER_ATTIC_ENDPOINT=${lib.escapeShellArg cfg.attic.endpoint}
-        args+=(--attic-endpoint ${lib.escapeShellArg cfg.attic.endpoint})
-      ''}
-
-      ${lib.optionalString (cfg.attic.cache != null) ''
-        export GARIMPO_WORKER_ATTIC_CACHE=${lib.escapeShellArg cfg.attic.cache}
-        args+=(--attic-cache ${lib.escapeShellArg cfg.attic.cache})
-      ''}
-
-      ${lib.optionalString (cfg.attic.tokenFile != null) ''
-        if [ -z "''${CREDENTIALS_DIRECTORY:-}" ] \
-          || [ ! -f "$CREDENTIALS_DIRECTORY/attic-token" ] \
-          || [ ! -r "$CREDENTIALS_DIRECTORY/attic-token" ] \
-          || [ ! -s "$CREDENTIALS_DIRECTORY/attic-token" ]; then
-          echo "garimpo-worker: missing systemd attic-token credential" >&2
-          exit 1
-        fi
-        export GARIMPO_WORKER_ATTIC_TOKEN_FILE="$CREDENTIALS_DIRECTORY/attic-token"
-        args+=(--attic-token-file "$CREDENTIALS_DIRECTORY/attic-token")
-      ''}
-
-      ${lib.optionalString (gatePath != null) ''
-        export GARIMPO_WORKER_GATE_CMD=${lib.escapeShellArg gatePath}
-        export GARIMPO_WORKER_GATE_INTERVAL_SECS=${gateIntervalArg}
-        export GARIMPO_WORKER_HYSTERESIS_SECS=${gateHysteresisArg}
-        args+=(
-          --gate-cmd ${lib.escapeShellArg gatePath}
-          --gate-interval-secs ${gateIntervalArg}
-          --hysteresis-secs ${gateHysteresisArg}
-        )
-      ''}
-
-      ${lib.concatMapStringsSep "\n" (arg: ''
-        args+=(${lib.escapeShellArg arg})
-      '') cfg.extraArgs}
-
-      exec ${lib.escapeShellArg (lib.getExe cfg.package)} "''${args[@]}"
-    '';
+    stateDir = {
+      literal = cfg.stateDir;
+    };
+    tokenMode = "systemd-credentials";
   };
 
   ctlScript = pkgs.writeShellApplication {
@@ -371,6 +268,12 @@ let
   ];
 
   outerUnitRelaxedForSetuidWrappersAndDelegatedCgroups = podman.enable;
+
+  sharedAssertions =
+    common.sharedAssertions cfg
+    ++ common.sharedGateAssertions {
+      inherit gate hasBuiltinGateChecks customGateExecutable;
+    };
 in
 {
   options.services.garimpo-worker =
@@ -533,179 +436,155 @@ in
         };
       };
 
-      availabilityGate = {
-        enable = lib.mkEnableOption "fail-closed local availability gate hook";
-
-        command = lib.mkOption {
-          type = lib.types.nullOr (
-            lib.types.either lib.types.package (lib.types.either lib.types.path lib.types.str)
-          );
-          default = null;
-          description = ''
-            Optional custom executable hook (exit 0 = available, non-zero = veto).
-            When combined with built-in checks, runs after all built-in checks pass.
+      availabilityGate =
+        (common.sharedGateOptions {
+          enableDescription = "fail-closed local availability gate hook";
+          maxRootDiskPercentExample = 75;
+          intervalSecondsDefault = if gate.nvidia.enable then 15 else 5;
+          intervalSecondsDefaultText = lib.literalExpression ''
+            if availabilityGate.nvidia.enable then 15 else 5
           '';
-        };
-
-        inhibitFile = lib.mkOption {
-          type = lib.types.nullOr lib.types.str;
-          default = "/run/garimpo-worker/inhibit";
-          description = "Manual pause sentinel file checked by the built-in gate.";
-        };
-
-        checkSystemdInhibit = lib.mkOption {
-          type = lib.types.bool;
-          default = true;
-          description = "Veto when systemd-inhibit lists a lock matching inhibitPattern.";
-        };
-
-        inhibitPattern = lib.mkOption {
-          type = lib.types.str;
-          default = "garimpo";
-          description = "Case-insensitive fixed string matched in systemd-inhibit output.";
-        };
-
-        conflictUnits = lib.mkOption {
-          type = lib.types.listOf lib.types.str;
-          default = [ ];
-          example = [ "borgmatic.service" ];
-          description = "Systemd units that veto worker execution while active.";
-        };
-
-        timeWindow = {
-          enable = lib.mkEnableOption "hard wall-clock availability window";
-
-          timezone = lib.mkOption {
-            type = lib.types.str;
-            default = if config.time.timeZone != null then config.time.timeZone else "UTC";
-            defaultText = lib.literalExpression ''config.time.timeZone or "UTC"'';
-            example = "America/Sao_Paulo";
-            description = "IANA timezone used to evaluate the availability window.";
+        })
+        // {
+          inhibitFile = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = "/run/garimpo-worker/inhibit";
+            description = "Manual pause sentinel file checked by the built-in gate.";
           };
 
-          start = lib.mkOption {
-            type = lib.types.str;
-            default = "00:30";
-            description = "Window start time in HH:MM (24-hour, inclusive).";
+          checkSystemdInhibit = lib.mkOption {
+            type = lib.types.bool;
+            default = true;
+            description = "Veto when systemd-inhibit lists a lock matching inhibitPattern.";
           };
 
-          end = lib.mkOption {
+          inhibitPattern = lib.mkOption {
             type = lib.types.str;
-            default = "06:55";
-            description = "Window end time in HH:MM (24-hour, exclusive).";
+            default = "garimpo";
+            description = "Case-insensitive fixed string matched in systemd-inhibit output.";
           };
-        };
 
-        vetoProcesses = {
-          exact = lib.mkOption {
+          conflictUnits = lib.mkOption {
             type = lib.types.listOf lib.types.str;
             default = [ ];
-            example = [
-              "obs"
-              "reaper"
-            ];
-            description = "Exact process names (pgrep -xi) that veto worker execution.";
+            example = [ "borgmatic.service" ];
+            description = "Systemd units that veto worker execution while active.";
           };
 
-          pattern = lib.mkOption {
-            type = lib.types.listOf lib.types.str;
-            default = [ ];
-            example = [
-              "steamwebhelper"
-              "gamescope"
-              "wine64-preloader"
-              "wineserver"
-              "proton-ge"
-              "/proton"
-              "pcsx2"
-              "duckstation"
-              "assettocorsa"
-            ];
-            description = "Command-line patterns (pgrep -fi) that veto worker execution.";
+          timeWindow = {
+            enable = lib.mkEnableOption "hard wall-clock availability window";
+
+            timezone = lib.mkOption {
+              type = lib.types.str;
+              default = if config.time.timeZone != null then config.time.timeZone else "UTC";
+              defaultText = lib.literalExpression ''config.time.timeZone or "UTC"'';
+              example = "America/Sao_Paulo";
+              description = "IANA timezone used to evaluate the availability window.";
+            };
+
+            start = lib.mkOption {
+              type = lib.types.str;
+              default = "00:30";
+              description = "Window start time in HH:MM (24-hour, inclusive).";
+            };
+
+            end = lib.mkOption {
+              type = lib.types.str;
+              default = "06:55";
+              description = "Window end time in HH:MM (24-hour, exclusive).";
+            };
           };
-        };
 
-        nvidia = {
-          enable = lib.mkEnableOption "fail-closed NVIDIA GPU utilization and client veto";
+          vetoProcesses = {
+            exact = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [ ];
+              example = [
+                "obs"
+                "reaper"
+              ];
+              description = "Exact process names (pgrep -xi) that veto worker execution.";
+            };
 
-          nvidiaSmiPath = lib.mkOption {
+            pattern = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [ ];
+              example = [
+                "steamwebhelper"
+                "gamescope"
+                "wine64-preloader"
+                "wineserver"
+                "proton-ge"
+                "/proton"
+                "pcsx2"
+                "duckstation"
+                "assettocorsa"
+              ];
+              description = "Command-line patterns (pgrep -fi) that veto worker execution.";
+            };
+          };
+
+          nvidia = {
+            enable = lib.mkEnableOption "fail-closed NVIDIA GPU utilization and client veto";
+
+            nvidiaSmiPath = lib.mkOption {
+              type = lib.types.str;
+              default = "/run/current-system/sw/bin/nvidia-smi";
+              description = "Absolute path to nvidia-smi used by the GPU gate.";
+            };
+
+            maxUtilizationPercent = lib.mkOption {
+              type = lib.types.ints.between 0 100;
+              default = 15;
+              description = "Maximum allowed GPU utilization percent before vetoing.";
+            };
+
+            ignoredClients = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [
+                "Hyprland"
+                "Xwayland"
+                "gnome-shell"
+                "Xorg"
+              ];
+              description = "Compositor process names ignored in nvidia-smi pmon output.";
+            };
+
+            devices = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [
+                "/dev/nvidiactl"
+                "/dev/nvidia0"
+              ];
+              description = "NVIDIA device nodes allowed under DevicePolicy=closed.";
+            };
+          };
+
+          minAvailableMemoryGiB = lib.mkOption {
+            type = lib.types.nullOr lib.types.ints.positive;
+            default = null;
+            example = 16;
+            description = "Minimum MemAvailable in GiB required before allowing jobs.";
+          };
+
+          installCtl = lib.mkOption {
+            type = lib.types.bool;
+            default = true;
+            description = ''
+              Install the garimpo-worker-ctl helper when the gate and inhibitFile
+              are enabled.
+            '';
+          };
+
+          retryCalendar = lib.mkOption {
             type = lib.types.str;
-            default = "/run/current-system/sw/bin/nvidia-smi";
-            description = "Absolute path to nvidia-smi used by the GPU gate.";
-          };
-
-          maxUtilizationPercent = lib.mkOption {
-            type = lib.types.ints.between 0 100;
-            default = 15;
-            description = "Maximum allowed GPU utilization percent before vetoing.";
-          };
-
-          ignoredClients = lib.mkOption {
-            type = lib.types.listOf lib.types.str;
-            default = [
-              "Hyprland"
-              "Xwayland"
-              "gnome-shell"
-              "Xorg"
-            ];
-            description = "Compositor process names ignored in nvidia-smi pmon output.";
-          };
-
-          devices = lib.mkOption {
-            type = lib.types.listOf lib.types.str;
-            default = [
-              "/dev/nvidiactl"
-              "/dev/nvidia0"
-            ];
-            description = "NVIDIA device nodes allowed under DevicePolicy=closed.";
+            default = "*:0/5";
+            description = ''
+              Systemd OnCalendar expression used to re-check ExecCondition when
+              availabilityGate.enable is true and schedule.enable is false.
+            '';
           };
         };
-
-        minAvailableMemoryGiB = lib.mkOption {
-          type = lib.types.nullOr lib.types.ints.positive;
-          default = null;
-          example = 16;
-          description = "Minimum MemAvailable in GiB required before allowing jobs.";
-        };
-
-        maxRootDiskPercent = lib.mkOption {
-          type = lib.types.nullOr (lib.types.ints.between 1 99);
-          default = null;
-          example = 75;
-          description = "Maximum root filesystem usage percent before vetoing.";
-        };
-
-        intervalSeconds = lib.mkOption {
-          type = lib.types.ints.positive;
-          default = if gate.nvidia.enable then 15 else 5;
-          defaultText = lib.literalExpression "if availabilityGate.nvidia.enable then 15 else 5";
-          description = "Polling interval in seconds for in-flight gate re-checks.";
-        };
-
-        hysteresisSeconds = lib.mkOption {
-          type = lib.types.ints.unsigned;
-          default = 600;
-          description = "Cooldown seconds after a veto clears before resuming leases.";
-        };
-
-        installCtl = lib.mkOption {
-          type = lib.types.bool;
-          default = true;
-          description = ''
-            Install the garimpo-worker-ctl helper when the gate and inhibitFile
-            are enabled.
-          '';
-        };
-
-        retryCalendar = lib.mkOption {
-          type = lib.types.str;
-          default = "*:0/5";
-          description = ''
-            Systemd OnCalendar expression used to re-check ExecCondition when
-            availabilityGate.enable is true and schedule.enable is false.
-          '';
-        };
-      };
 
       schedule = {
         enable = lib.mkEnableOption "timer-driven off-hours scheduling (ADR-002)";
@@ -738,7 +617,7 @@ in
     };
 
   config = lib.mkIf cfg.enable {
-    assertions = (common.sharedAssertions cfg) ++ [
+    assertions = sharedAssertions ++ [
       {
         assertion = isNonRootUser cfg.user;
         message = "services.garimpo-worker.user must be a valid non-root Unix user name.";
@@ -825,24 +704,6 @@ in
         message = ''
           services.garimpo-worker.rootlessPodman subGid range must start at
           >= 65536, have count >= 65536, and stay within 32-bit GID bounds.
-        '';
-      }
-      {
-        assertion = !gate.enable || hasBuiltinGateChecks || customGateExecutable != null;
-        message = ''
-          services.garimpo-worker.availabilityGate.enable requires either a
-          custom command or at least one built-in gate check.
-        '';
-      }
-      {
-        assertion =
-          let
-            ok = customGateExecutable == null || common.isNonRootHostPath customGateExecutable;
-          in
-          !gate.enable || ok;
-        message = ''
-          services.garimpo-worker.availabilityGate.command must resolve to a
-          non-root absolute path.
         '';
       }
       {
@@ -1057,6 +918,7 @@ in
           podmanPathWithCapabilityWrappersBeforeShadowTools
           ++ lib.optionals cfg.enableNix [
             config.nix.package
+            pkgs.nix-eval-jobs
             pkgs.git
             pkgs.coreutils
           ]

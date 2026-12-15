@@ -1,7 +1,15 @@
 pub const CHECK_RUN_OUTPUT_BYTES_MAX: usize = 65_535;
 pub const CHECK_RUN_LOG_TAIL_READ_BYTES: usize = 131_072;
-pub const DEFAULT_JOB_NAME: &str = "nix-flake-check";
-pub const DEFAULT_CHECK_RUN_NAME: &str = "garimpo / nix flake check";
+const AGGREGATE_CELL_SUMMARY_BYTES_MAX: usize = 256;
+const AGGREGATE_TABLE_TRUNCATION_NOTE: &str = "\n… (table truncated)\n";
+
+const _: () = assert!(AGGREGATE_CELL_SUMMARY_BYTES_MAX > 0);
+const _: () = assert!(AGGREGATE_CELL_SUMMARY_BYTES_MAX < CHECK_RUN_OUTPUT_BYTES_MAX);
+const _: () = assert!(AGGREGATE_TABLE_TRUNCATION_NOTE.len() < CHECK_RUN_OUTPUT_BYTES_MAX);
+pub const DEFAULT_JOB_NAME: &str = "nix-eval";
+pub const DEFAULT_CHECK_RUN_NAME: &str = "garimpo / nix-eval";
+pub const AGGREGATE_CHECK_RUN_NAME: &str = "garimpo / all";
+pub const AGGREGATE_METRIC_JOB_NAME: &str = "all";
 pub const WEBHOOK_PAYLOAD_BYTES_MAX: usize = project_config::WEBHOOK_PAYLOAD_BYTES_MAX;
 pub const WEBHOOK_SECRET_BYTES_MAX: usize = 4_096;
 pub const TRUSTED_SENDERS_MAX: usize = 64;
@@ -214,6 +222,45 @@ pub trait CloneTokenMinter: Send + Sync + 'static {
     >;
 }
 
+pub const ACCESSIBLE_REPOS_MAX: usize = 500;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessibleRepo {
+    pub github_owner: database::types::ci::GithubLogin,
+    pub github_repo: database::types::ci::GithubRepoName,
+    pub github_repo_id: database::types::PositiveBigint,
+    pub installation_id: database::types::PositiveBigint,
+    pub visibility: database::types::ci::ProjectVisibility,
+    pub default_branch: database::types::NonEmptyText,
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessibleReposError(String);
+
+impl AccessibleReposError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl std::fmt::Display for AccessibleReposError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AccessibleReposError {}
+
+pub trait AccessibleRepoLister: Send + Sync + 'static {
+    fn list_accessible_repos<'a>(
+        &'a self,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<Vec<AccessibleRepo>, AccessibleReposError>> + Send + 'a>,
+    >;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckRunStage {
@@ -233,42 +280,71 @@ impl CheckRunStage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckRunTarget {
+    Job(database::types::JobId),
+    Run(database::types::RunId),
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ReportCheckRunWire {
-    job_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    job_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_id: Option<i64>,
     stage: CheckRunStage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReportCheckRun {
-    job_id: database::types::JobId,
+    target: CheckRunTarget,
     stage: CheckRunStage,
 }
 
 impl ReportCheckRun {
     #[must_use]
     pub const fn new(job_id: database::types::JobId, stage: CheckRunStage) -> Self {
-        Self { job_id, stage }
+        Self { target: CheckRunTarget::Job(job_id), stage }
+    }
+
+    #[must_use]
+    pub const fn for_run(run_id: database::types::RunId, stage: CheckRunStage) -> Self {
+        Self { target: CheckRunTarget::Run(run_id), stage }
     }
 
     #[must_use]
     pub const fn queued(job_id: database::types::JobId) -> Self {
-        Self { job_id, stage: CheckRunStage::Queued }
+        Self::new(job_id, CheckRunStage::Queued)
     }
 
     #[must_use]
     pub const fn in_progress(job_id: database::types::JobId) -> Self {
-        Self { job_id, stage: CheckRunStage::InProgress }
+        Self::new(job_id, CheckRunStage::InProgress)
     }
 
     #[must_use]
     pub const fn completed(job_id: database::types::JobId) -> Self {
-        Self { job_id, stage: CheckRunStage::Completed }
+        Self::new(job_id, CheckRunStage::Completed)
     }
 
     #[must_use]
-    pub const fn job_id(&self) -> database::types::JobId {
-        self.job_id
+    pub const fn run_queued(run_id: database::types::RunId) -> Self {
+        Self::for_run(run_id, CheckRunStage::Queued)
+    }
+
+    #[must_use]
+    pub const fn run_in_progress(run_id: database::types::RunId) -> Self {
+        Self::for_run(run_id, CheckRunStage::InProgress)
+    }
+
+    #[must_use]
+    pub const fn run_completed(run_id: database::types::RunId) -> Self {
+        Self::for_run(run_id, CheckRunStage::Completed)
+    }
+
+    #[must_use]
+    pub const fn target(&self) -> CheckRunTarget {
+        self.target
     }
 
     #[must_use]
@@ -279,7 +355,14 @@ impl ReportCheckRun {
 
 impl serde::Serialize for ReportCheckRun {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let wire = ReportCheckRunWire { job_id: *self.job_id, stage: self.stage };
+        let wire = match self.target {
+            CheckRunTarget::Job(job_id) => {
+                ReportCheckRunWire { job_id: Some(*job_id), run_id: None, stage: self.stage }
+            },
+            CheckRunTarget::Run(run_id) => {
+                ReportCheckRunWire { job_id: None, run_id: Some(*run_id), stage: self.stage }
+            },
+        };
         serde::Serialize::serialize(&wire, serializer)
     }
 }
@@ -287,13 +370,30 @@ impl serde::Serialize for ReportCheckRun {
 impl<'de> serde::Deserialize<'de> for ReportCheckRun {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = <ReportCheckRunWire as serde::Deserialize>::deserialize(deserializer)?;
-        let job_id = database::types::JobId::try_from(wire.job_id).map_err(|error| {
-            <D::Error as serde::de::Error>::custom(format!(
-                "invalid job_id {}: {error}",
-                wire.job_id
-            ))
-        })?;
-        Ok(Self { job_id, stage: wire.stage })
+        let target = match (wire.job_id, wire.run_id) {
+            (Some(raw_job_id), None) => {
+                let job_id = database::types::JobId::try_from(raw_job_id).map_err(|error| {
+                    <D::Error as serde::de::Error>::custom(format!(
+                        "invalid job_id {raw_job_id}: {error}"
+                    ))
+                })?;
+                CheckRunTarget::Job(job_id)
+            },
+            (None, Some(raw_run_id)) => {
+                let run_id = database::types::RunId::try_from(raw_run_id).map_err(|error| {
+                    <D::Error as serde::de::Error>::custom(format!(
+                        "invalid run_id {raw_run_id}: {error}"
+                    ))
+                })?;
+                CheckRunTarget::Run(run_id)
+            },
+            _ => {
+                return Err(<D::Error as serde::de::Error>::custom(
+                    "ReportCheckRun must specify exactly one of job_id or run_id",
+                ));
+            },
+        };
+        Ok(Self { target, stage: wire.stage })
     }
 }
 
@@ -305,11 +405,7 @@ impl crate::outbox::Message for ReportCheckRun {
 
 #[must_use]
 pub const fn is_github_triggered(event: database::types::ci::RunTriggerEvent) -> bool {
-    matches!(
-        event,
-        database::types::ci::RunTriggerEvent::Push
-            | database::types::ci::RunTriggerEvent::PullRequest
-    )
+    event.is_github_webhook()
 }
 
 pub(crate) async fn enqueue_check_run_report(
@@ -346,11 +442,51 @@ pub(crate) async fn enqueue_check_run_reports(
     Ok(())
 }
 
+pub(crate) async fn enqueue_run_check_run_report(
+    connection: &mut database::WriteConnection<'_>,
+    run_id: database::types::RunId,
+    stage: CheckRunStage,
+) -> Result<(), database::Error> {
+    let message = ReportCheckRun::for_run(run_id, stage);
+    let outgoing = crate::outbox::Outgoing::new(&message)
+        .unwrap_or_else(|error| unreachable!("ReportCheckRun is a tiny JSON payload: {error}"));
+    let message_id = crate::outbox::send(connection, &outgoing).await?;
+    tracing::debug!(
+        run_id = *run_id,
+        ?stage,
+        outbox_id = *message_id,
+        "enqueued aggregate run check run report"
+    );
+    Ok(())
+}
+
+pub(crate) async fn enqueue_run_check_run_reports(
+    connection: &mut database::WriteConnection<'_>,
+    reports: &[(database::types::RunId, CheckRunStage)],
+) -> Result<(), database::Error> {
+    if reports.is_empty() {
+        return Ok(());
+    }
+    let outgoing: Vec<crate::outbox::Outgoing> = reports
+        .iter()
+        .map(|&(run_id, stage)| {
+            let message = ReportCheckRun::for_run(run_id, stage);
+            crate::outbox::Outgoing::new(&message).unwrap_or_else(|error| {
+                unreachable!("ReportCheckRun is a tiny JSON payload: {error}")
+            })
+        })
+        .collect();
+    let ids = crate::outbox::send_many(connection, &outgoing).await?;
+    tracing::debug!(count = ids.len(), "enqueued aggregate run check run reports");
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckRunConclusion {
     Success,
     Failure,
+    Neutral,
     Cancelled,
     TimedOut,
 }
@@ -361,6 +497,7 @@ impl CheckRunConclusion {
         match self {
             Self::Success => "success",
             Self::Failure => "failure",
+            Self::Neutral => "neutral",
             Self::Cancelled => "cancelled",
             Self::TimedOut => "timed_out",
         }
@@ -369,24 +506,46 @@ impl CheckRunConclusion {
 
 #[must_use]
 pub const fn conclusion_for(
+    mode: database::types::ProjectMode,
     lifecycle: &database::queries::ci_runs::JobLifecycle,
 ) -> Option<CheckRunConclusion> {
-    match lifecycle {
+    let raw = match lifecycle {
         database::queries::ci_runs::JobLifecycle::Queued { .. }
         | database::queries::ci_runs::JobLifecycle::Leased { .. }
-        | database::queries::ci_runs::JobLifecycle::Running { .. } => None,
-        database::queries::ci_runs::JobLifecycle::Succeeded { .. } => {
-            Some(CheckRunConclusion::Success)
-        },
+        | database::queries::ci_runs::JobLifecycle::Running { .. } => return None,
+        database::queries::ci_runs::JobLifecycle::Succeeded { .. } => CheckRunConclusion::Success,
         database::queries::ci_runs::JobLifecycle::Failed { .. }
         | database::queries::ci_runs::JobLifecycle::WorkerLost { .. } => {
+            CheckRunConclusion::Failure
+        },
+        database::queries::ci_runs::JobLifecycle::Cancelled { .. } => CheckRunConclusion::Cancelled,
+        database::queries::ci_runs::JobLifecycle::TimedOut { .. } => CheckRunConclusion::TimedOut,
+    };
+    Some(match mode {
+        database::types::ProjectMode::Gate => raw,
+        database::types::ProjectMode::Shadow => CheckRunConclusion::Neutral,
+    })
+}
+
+#[must_use]
+pub const fn run_conclusion_for(
+    lifecycle: &database::queries::ci_runs::RunLifecycle,
+) -> Option<CheckRunConclusion> {
+    match lifecycle {
+        database::queries::ci_runs::RunLifecycle::Pending
+        | database::queries::ci_runs::RunLifecycle::Running { .. } => None,
+        database::queries::ci_runs::RunLifecycle::Succeeded { .. } => {
+            Some(CheckRunConclusion::Success)
+        },
+        database::queries::ci_runs::RunLifecycle::Failed { .. } => {
             Some(CheckRunConclusion::Failure)
         },
-        database::queries::ci_runs::JobLifecycle::Cancelled { .. } => {
+        database::queries::ci_runs::RunLifecycle::Cancelled {
+            reason: database::types::ci::RunCancelReason::Timeout,
+            ..
+        } => Some(CheckRunConclusion::TimedOut),
+        database::queries::ci_runs::RunLifecycle::Cancelled { .. } => {
             Some(CheckRunConclusion::Cancelled)
-        },
-        database::queries::ci_runs::JobLifecycle::TimedOut { .. } => {
-            Some(CheckRunConclusion::TimedOut)
         },
     }
 }
@@ -394,9 +553,236 @@ pub const fn conclusion_for(
 #[must_use]
 pub fn check_run_name(job_name: &database::types::ci::JobName) -> String {
     match job_name.as_str() {
-        DEFAULT_JOB_NAME | "flake-check" => DEFAULT_CHECK_RUN_NAME.to_owned(),
+        "nix-flake-check" | "flake-check" => "garimpo / nix flake check".to_owned(),
         other => format!("garimpo / {other}"),
     }
+}
+
+#[must_use]
+pub fn aggregate_metric_job_name() -> database::types::ci::JobName {
+    database::types::ci::JobName::parse(AGGREGATE_METRIC_JOB_NAME.to_owned())
+        .unwrap_or_else(|_| unreachable!("AGGREGATE_METRIC_JOB_NAME is a valid JobName"))
+}
+
+#[must_use]
+pub fn queued_run_check_run_output_header(
+    mode: database::types::ProjectMode,
+    run_id: database::types::RunId,
+    ref_name: &database::types::ci::GitRefName,
+) -> (String, String) {
+    let run_id = *run_id;
+    let ref_name = ref_name.as_str();
+    let (title, raw_summary) = match mode {
+        database::types::ProjectMode::Gate => (
+            format!("{AGGREGATE_CHECK_RUN_NAME}: queued"),
+            format!("Run #{run_id} queued for `{ref_name}`."),
+        ),
+        database::types::ProjectMode::Shadow => (
+            format!("{AGGREGATE_CHECK_RUN_NAME}: shadow (queued)"),
+            format!("Shadow run #{run_id} queued, not gating (`{ref_name}`)."),
+        ),
+    };
+    let summary = sanitize_check_run_summary(&raw_summary);
+    assert_ne!(title, "");
+    assert_ne!(summary, "");
+    (title, summary)
+}
+
+#[must_use]
+pub fn run_check_run_output(
+    context: &database::queries::ci_runs::RunCheckContext,
+) -> (String, String, Option<String>) {
+    let total = context.jobs.len();
+    let mut succeeded = 0_usize;
+    let mut failed = 0_usize;
+    let mut cancelled = 0_usize;
+    let mut timed_out = 0_usize;
+    for job in &context.jobs {
+        match job.lifecycle {
+            database::queries::ci_runs::JobLifecycle::Succeeded { .. } => succeeded += 1,
+            database::queries::ci_runs::JobLifecycle::Failed { .. }
+            | database::queries::ci_runs::JobLifecycle::WorkerLost { .. } => failed += 1,
+            database::queries::ci_runs::JobLifecycle::Cancelled { .. } => cancelled += 1,
+            database::queries::ci_runs::JobLifecycle::TimedOut { .. } => timed_out += 1,
+            database::queries::ci_runs::JobLifecycle::Queued { .. }
+            | database::queries::ci_runs::JobLifecycle::Leased { .. }
+            | database::queries::ci_runs::JobLifecycle::Running { .. } => {},
+        }
+    }
+    let finished = succeeded + failed + cancelled + timed_out;
+    assert!(finished <= total, "finished job count {finished} exceeds total {total}");
+
+    let mode = context.project.mode;
+    let run_id = *context.run.id;
+    let ref_name = context.run.ref_name.as_str();
+    let (title, summary, include_table) = match context.run.lifecycle {
+        database::queries::ci_runs::RunLifecycle::Pending => {
+            let (title, summary) =
+                queued_run_check_run_output_header(mode, context.run.id, &context.run.ref_name);
+            (title, summary, false)
+        },
+        database::queries::ci_runs::RunLifecycle::Running { .. } => match mode {
+            database::types::ProjectMode::Gate => (
+                format!("{AGGREGATE_CHECK_RUN_NAME}: in progress"),
+                format!(
+                    "Run #{run_id} running on `{ref_name}` ({finished}/{total} jobs complete)."
+                ),
+                false,
+            ),
+            database::types::ProjectMode::Shadow => (
+                format!("{AGGREGATE_CHECK_RUN_NAME}: shadow (in progress)"),
+                format!(
+                    "Shadow run #{run_id} running, not gating (`{ref_name}`, {finished}/{total} \
+                     jobs complete)."
+                ),
+                false,
+            ),
+        },
+        database::queries::ci_runs::RunLifecycle::Succeeded { .. } => match mode {
+            database::types::ProjectMode::Gate => (
+                format!("{AGGREGATE_CHECK_RUN_NAME}: passed ({succeeded}/{total})"),
+                format!("Run #{run_id} passed on `{ref_name}`: all {succeeded} job(s) succeeded."),
+                true,
+            ),
+            database::types::ProjectMode::Shadow => (
+                format!("{AGGREGATE_CHECK_RUN_NAME}: shadow passed ({succeeded}/{total})"),
+                format!(
+                    "Shadow run #{run_id} passed on `{ref_name}` (not gating): all {succeeded} \
+                     job(s) succeeded."
+                ),
+                true,
+            ),
+        },
+        database::queries::ci_runs::RunLifecycle::Failed { .. } => {
+            let reason_label = if failed > 0 {
+                format!("{failed} failed")
+            } else if timed_out > 0 {
+                format!("{timed_out} timed out")
+            } else {
+                format!("{cancelled} cancelled")
+            };
+            match mode {
+                database::types::ProjectMode::Gate => (
+                    format!(
+                        "{AGGREGATE_CHECK_RUN_NAME}: failed ({reason_label}, {succeeded}/{total} \
+                         passed)"
+                    ),
+                    format!(
+                        "Run #{run_id} failed on `{ref_name}`: {succeeded} passed, {failed} \
+                         failed, {timed_out} timed out, {cancelled} cancelled."
+                    ),
+                    true,
+                ),
+                database::types::ProjectMode::Shadow => (
+                    format!(
+                        "{AGGREGATE_CHECK_RUN_NAME}: shadow failed ({reason_label}, \
+                         {succeeded}/{total} passed)"
+                    ),
+                    format!(
+                        "Shadow run #{run_id} failed on `{ref_name}` (not gating): {succeeded} \
+                         passed, {failed} failed, {timed_out} timed out, {cancelled} cancelled."
+                    ),
+                    true,
+                ),
+            }
+        },
+        database::queries::ci_runs::RunLifecycle::Cancelled {
+            reason: database::types::ci::RunCancelReason::Timeout,
+            ..
+        } => match mode {
+            database::types::ProjectMode::Gate => (
+                format!("{AGGREGATE_CHECK_RUN_NAME}: timed out"),
+                format!(
+                    "Run #{run_id} timed out on `{ref_name}`: {succeeded} passed, {failed} \
+                     failed, {timed_out} timed out, {cancelled} cancelled."
+                ),
+                true,
+            ),
+            database::types::ProjectMode::Shadow => (
+                format!("{AGGREGATE_CHECK_RUN_NAME}: shadow timed out"),
+                format!(
+                    "Shadow run #{run_id} timed out on `{ref_name}` (not gating): {succeeded} \
+                     passed, {failed} failed, {timed_out} timed out, {cancelled} cancelled."
+                ),
+                true,
+            ),
+        },
+        database::queries::ci_runs::RunLifecycle::Cancelled { .. } => match mode {
+            database::types::ProjectMode::Gate => (
+                format!("{AGGREGATE_CHECK_RUN_NAME}: cancelled"),
+                format!(
+                    "Run #{run_id} was cancelled on `{ref_name}`: {succeeded} passed, {failed} \
+                     failed, {timed_out} timed out, {cancelled} cancelled."
+                ),
+                true,
+            ),
+            database::types::ProjectMode::Shadow => (
+                format!("{AGGREGATE_CHECK_RUN_NAME}: shadow cancelled"),
+                format!(
+                    "Shadow run #{run_id} was cancelled on `{ref_name}` (not gating): \
+                     {succeeded} passed, {failed} failed, {timed_out} timed out, {cancelled} \
+                     cancelled."
+                ),
+                true,
+            ),
+        },
+    };
+
+    let clean_summary = truncate_prefix_utf8(&strip_ansi(&summary), CHECK_RUN_OUTPUT_BYTES_MAX);
+    let text = if include_table {
+        let mut table =
+            String::from("| Job | Kind | State | Summary |\n| --- | --- | --- | --- |\n");
+        let max_body = CHECK_RUN_OUTPUT_BYTES_MAX - AGGREGATE_TABLE_TRUNCATION_NOTE.len();
+        let mut truncated = false;
+        for job in &context.jobs {
+            let (state_label, job_summary) = match &job.lifecycle {
+                database::queries::ci_runs::JobLifecycle::Queued { .. } => ("queued", ""),
+                database::queries::ci_runs::JobLifecycle::Leased { .. } => ("leased", ""),
+                database::queries::ci_runs::JobLifecycle::Running { .. } => ("running", ""),
+                database::queries::ci_runs::JobLifecycle::Succeeded {
+                    summary_markdown, ..
+                } => ("succeeded", summary_markdown.as_ref().map_or("", |text| text.as_str())),
+                database::queries::ci_runs::JobLifecycle::Failed { summary_markdown, .. } => {
+                    ("failed", summary_markdown.as_ref().map_or("", |text| text.as_str()))
+                },
+                database::queries::ci_runs::JobLifecycle::Cancelled {
+                    summary_markdown, ..
+                } => ("cancelled", summary_markdown.as_ref().map_or("", |text| text.as_str())),
+                database::queries::ci_runs::JobLifecycle::TimedOut { summary_markdown, .. } => {
+                    ("timed_out", summary_markdown.as_ref().map_or("", |text| text.as_str()))
+                },
+                database::queries::ci_runs::JobLifecycle::WorkerLost {
+                    summary_markdown, ..
+                } => ("worker_lost", summary_markdown.as_ref().map_or("", |text| text.as_str())),
+            };
+            let kind_label = match job.kind {
+                database::types::ci::JobKind::NixEval => "nix_eval",
+                database::types::ci::JobKind::NixBuild => "nix_build",
+                database::types::ci::JobKind::Step => "step",
+            };
+            let stripped = strip_ansi(job_summary).replace(['\r', '\n'], " ").replace('|', "\\|");
+            let clean_cell = truncate_prefix_utf8(&stripped, AGGREGATE_CELL_SUMMARY_BYTES_MAX);
+            let line = format!(
+                "| `{}` | `{kind_label}` | `{state_label}` | {clean_cell} |\n",
+                job.name.as_str(),
+            );
+            if table.len().saturating_add(line.len()) > max_body {
+                truncated = true;
+                break;
+            }
+            table.push_str(&line);
+        }
+        if truncated {
+            table.push_str(AGGREGATE_TABLE_TRUNCATION_NOTE);
+        }
+        assert!(table.len() <= CHECK_RUN_OUTPUT_BYTES_MAX);
+        Some(table)
+    } else {
+        None
+    };
+
+    assert!(clean_summary.len() <= CHECK_RUN_OUTPUT_BYTES_MAX);
+    (title, clean_summary, text)
 }
 
 #[must_use]
@@ -405,96 +791,188 @@ pub fn details_url(base_url: &str, run_id: database::types::RunId) -> String {
     format!("{trimmed}/runs/{}", *run_id)
 }
 
+fn format_terminal_summary(
+    mode: database::types::ProjectMode,
+    summary_markdown: Option<&database::types::ci::SummaryMarkdown>,
+    gate_fallback: impl FnOnce() -> String,
+    shadow_fallback: impl FnOnce() -> String,
+) -> String {
+    let cleaned = summary_markdown.map(|summary| strip_ansi(summary.as_str()));
+    let usable = cleaned.as_deref().filter(|text| !text.trim().is_empty());
+    match (mode, usable) {
+        (database::types::ProjectMode::Gate, Some(summary)) => summary.to_owned(),
+        (database::types::ProjectMode::Gate, None) => gate_fallback(),
+        (database::types::ProjectMode::Shadow, Some(summary)) => {
+            format!("Shadow run (not gating): {summary}")
+        },
+        (database::types::ProjectMode::Shadow, None) => shadow_fallback(),
+    }
+}
+
+fn sanitize_check_run_summary(raw: &str) -> String {
+    let clean_summary = strip_ansi(raw);
+    let bounded_summary = truncate_prefix_utf8(&clean_summary, CHECK_RUN_OUTPUT_BYTES_MAX);
+    assert!(bounded_summary.len() <= CHECK_RUN_OUTPUT_BYTES_MAX);
+    bounded_summary
+}
+
+#[must_use]
+pub fn queued_check_run_output_header(
+    mode: database::types::ProjectMode,
+    job_name: &database::types::ci::JobName,
+    run_id: database::types::RunId,
+    ref_name: &database::types::ci::GitRefName,
+) -> (String, String) {
+    let name = check_run_name(job_name);
+    let run_id = *run_id;
+    let ref_name = ref_name.as_str();
+    let (title, raw_summary) = match mode {
+        database::types::ProjectMode::Gate => {
+            (format!("{name}: queued"), format!("Run #{run_id} queued for `{ref_name}`."))
+        },
+        database::types::ProjectMode::Shadow => (
+            format!("{name}: shadow (queued)"),
+            format!("Shadow run #{run_id} queued, not gating (`{ref_name}`)."),
+        ),
+    };
+    let summary = sanitize_check_run_summary(&raw_summary);
+    assert_ne!(title, "");
+    assert_ne!(summary, "");
+    (title, summary)
+}
+
 #[must_use]
 pub fn check_run_output_header(
     context: &database::queries::ci_runs::JobCheckContext,
 ) -> (String, String) {
     let name = check_run_name(&context.job.name);
+    let mode = context.project.mode;
+    let run_id = *context.run.id;
+    let ref_name = context.run.ref_name.as_str();
     let (title, fallback_summary) = match &context.job.lifecycle {
-        database::queries::ci_runs::JobLifecycle::Queued { .. } => (
-            format!("{name}: queued"),
-            format!("Run #{} queued for `{}`.", *context.run.id, context.run.ref_name.as_str()),
-        ),
+        database::queries::ci_runs::JobLifecycle::Queued { .. } => {
+            return queued_check_run_output_header(
+                mode,
+                &context.job.name,
+                context.run.id,
+                &context.run.ref_name,
+            );
+        },
         database::queries::ci_runs::JobLifecycle::Leased { .. }
-        | database::queries::ci_runs::JobLifecycle::Running { .. } => (
-            format!("{name}: in progress"),
-            format!("Run #{} running on `{}`.", *context.run.id, context.run.ref_name.as_str()),
-        ),
-        database::queries::ci_runs::JobLifecycle::Succeeded { summary_markdown, .. } => (
-            format!("{name}: passed"),
-            summary_markdown.as_ref().map_or_else(
-                || {
-                    format!(
-                        "Run #{} succeeded on `{}`.",
-                        *context.run.id,
-                        context.run.ref_name.as_str()
-                    )
-                },
-                |summary| summary.as_str().to_owned(),
+        | database::queries::ci_runs::JobLifecycle::Running { .. } => match mode {
+            database::types::ProjectMode::Gate => {
+                (format!("{name}: in progress"), format!("Run #{run_id} running on `{ref_name}`."))
+            },
+            database::types::ProjectMode::Shadow => (
+                format!("{name}: shadow (in progress)"),
+                format!("Shadow run #{run_id} running, not gating (`{ref_name}`)."),
             ),
-        ),
-        database::queries::ci_runs::JobLifecycle::Failed {
-            exit_code, summary_markdown, ..
-        } => {
-            let title = match exit_code {
-                Some(code) => format!("{name}: failed (exit code {})", code.get()),
-                None => format!("{name}: failed"),
+        },
+        database::queries::ci_runs::JobLifecycle::Succeeded { summary_markdown, .. } => {
+            let title = match mode {
+                database::types::ProjectMode::Gate => format!("{name}: passed"),
+                database::types::ProjectMode::Shadow => format!("{name}: shadow passed"),
             };
-            let summary = summary_markdown.as_ref().map_or_else(
-                || {
-                    format!(
-                        "Run #{} failed on `{}`.",
-                        *context.run.id,
-                        context.run.ref_name.as_str()
-                    )
-                },
-                |summary| summary.as_str().to_owned(),
+            let summary = format_terminal_summary(
+                mode,
+                summary_markdown.as_ref(),
+                || format!("Run #{run_id} succeeded on `{ref_name}`."),
+                || format!("Shadow run #{run_id} succeeded on `{ref_name}` (not gating)."),
             );
             (title, summary)
         },
-        database::queries::ci_runs::JobLifecycle::Cancelled { summary_markdown, .. } => (
-            format!("{name}: cancelled"),
-            summary_markdown.as_ref().map_or_else(
-                || {
-                    format!(
-                        "Run #{} was cancelled on `{}`.",
-                        *context.run.id,
-                        context.run.ref_name.as_str()
-                    )
+        database::queries::ci_runs::JobLifecycle::Failed {
+            exit_code, summary_markdown, ..
+        } => {
+            let title = match (mode, exit_code) {
+                (database::types::ProjectMode::Gate, Some(code)) => {
+                    format!("{name}: failed (exit code {})", code.get())
                 },
-                |summary| summary.as_str().to_owned(),
-            ),
-        ),
-        database::queries::ci_runs::JobLifecycle::TimedOut { summary_markdown, .. } => (
-            format!("{name}: timed out"),
-            summary_markdown.as_ref().map_or_else(
-                || {
-                    format!(
-                        "Run #{} timed out on `{}`.",
-                        *context.run.id,
-                        context.run.ref_name.as_str()
-                    )
+                (database::types::ProjectMode::Gate, None) => format!("{name}: failed"),
+                (database::types::ProjectMode::Shadow, Some(code)) => {
+                    format!("{name}: shadow failed (exit code {})", code.get())
                 },
-                |summary| summary.as_str().to_owned(),
-            ),
-        ),
-        database::queries::ci_runs::JobLifecycle::WorkerLost { summary_markdown, .. } => (
-            format!("{name}: worker lost"),
-            summary_markdown.as_ref().map_or_else(
-                || {
-                    format!(
-                        "Run #{} lost its worker lease on `{}`.",
-                        *context.run.id,
-                        context.run.ref_name.as_str()
-                    )
-                },
-                |summary| summary.as_str().to_owned(),
-            ),
-        ),
+                (database::types::ProjectMode::Shadow, None) => format!("{name}: shadow failed"),
+            };
+            let summary = format_terminal_summary(
+                mode,
+                summary_markdown.as_ref(),
+                || format!("Run #{run_id} failed on `{ref_name}`."),
+                || format!("Shadow run #{run_id} failed on `{ref_name}` (not gating)."),
+            );
+            (title, summary)
+        },
+        database::queries::ci_runs::JobLifecycle::Cancelled { summary_markdown, .. } => {
+            let title = match mode {
+                database::types::ProjectMode::Gate => format!("{name}: cancelled"),
+                database::types::ProjectMode::Shadow => format!("{name}: shadow cancelled"),
+            };
+            let summary = format_terminal_summary(
+                mode,
+                summary_markdown.as_ref(),
+                || format!("Run #{run_id} was cancelled on `{ref_name}`."),
+                || format!("Shadow run #{run_id} was cancelled on `{ref_name}` (not gating)."),
+            );
+            (title, summary)
+        },
+        database::queries::ci_runs::JobLifecycle::TimedOut { summary_markdown, .. } => {
+            let title = match mode {
+                database::types::ProjectMode::Gate => format!("{name}: timed out"),
+                database::types::ProjectMode::Shadow => format!("{name}: shadow timed out"),
+            };
+            let summary = format_terminal_summary(
+                mode,
+                summary_markdown.as_ref(),
+                || format!("Run #{run_id} timed out on `{ref_name}`."),
+                || format!("Shadow run #{run_id} timed out on `{ref_name}` (not gating)."),
+            );
+            (title, summary)
+        },
+        database::queries::ci_runs::JobLifecycle::WorkerLost { summary_markdown, .. } => {
+            if summary_markdown.is_some() {
+                let title = match mode {
+                    database::types::ProjectMode::Gate => {
+                        format!("{name}: infrastructure failure")
+                    },
+                    database::types::ProjectMode::Shadow => {
+                        format!("{name}: shadow infrastructure failure")
+                    },
+                };
+                let summary = format_terminal_summary(
+                    mode,
+                    summary_markdown.as_ref(),
+                    || format!("Run #{run_id} hit an infrastructure failure on `{ref_name}`."),
+                    || {
+                        format!(
+                            "Shadow run #{run_id} hit an infrastructure failure on `{ref_name}` \
+                             (not gating)."
+                        )
+                    },
+                );
+                (title, summary)
+            } else {
+                let title = match mode {
+                    database::types::ProjectMode::Gate => format!("{name}: worker lost"),
+                    database::types::ProjectMode::Shadow => format!("{name}: shadow worker lost"),
+                };
+                let summary = format_terminal_summary(
+                    mode,
+                    None,
+                    || format!("Run #{run_id} lost its worker lease on `{ref_name}`."),
+                    || {
+                        format!(
+                            "Shadow run #{run_id} lost its worker lease on `{ref_name}` (not \
+                             gating)."
+                        )
+                    },
+                );
+                (title, summary)
+            }
+        },
     };
-    let clean_summary = strip_ansi(&fallback_summary);
-    let bounded_summary = truncate_prefix_utf8(&clean_summary, CHECK_RUN_OUTPUT_BYTES_MAX);
-    assert!(bounded_summary.len() <= CHECK_RUN_OUTPUT_BYTES_MAX);
+    let bounded_summary = sanitize_check_run_summary(&fallback_summary);
+    assert_ne!(title, "");
+    assert_ne!(bounded_summary, "");
     (title, bounded_summary)
 }
 
@@ -702,6 +1180,7 @@ pub enum IngestWebhookOutcome {
     InvalidSignature(project_config::SignatureCheck),
     BadRequest(String),
     Duplicate { delivery_id: String },
+    Deduplicated { delivery_id: String, run_id: database::types::RunId },
     Ignored { delivery_id: String, reason: String },
     Rejected { delivery_id: String, reason: String },
     Accepted(AcceptedWebhook),
@@ -727,13 +1206,17 @@ pub async fn ingest_github_webhook(
     )
     .await
     {
-        Ok((outcome, project_slug)) => {
+        Ok((outcome, project_slug, superseded_events)) => {
+            crate::metrics::record_terminal_events(&superseded_events);
             let result = match &outcome {
                 IngestWebhookOutcome::InvalidSignature(_) => {
                     crate::metrics::WebhookResult::InvalidSignature
                 },
                 IngestWebhookOutcome::BadRequest(_) => crate::metrics::WebhookResult::BadRequest,
                 IngestWebhookOutcome::Duplicate { .. } => crate::metrics::WebhookResult::Duplicate,
+                IngestWebhookOutcome::Deduplicated { .. } => {
+                    crate::metrics::WebhookResult::Deduplicated
+                },
                 IngestWebhookOutcome::Ignored { .. } => crate::metrics::WebhookResult::Ignored,
                 IngestWebhookOutcome::Rejected { .. } => crate::metrics::WebhookResult::Rejected,
                 IngestWebhookOutcome::Accepted(_) => crate::metrics::WebhookResult::Accepted,
@@ -748,6 +1231,12 @@ pub async fn ingest_github_webhook(
     }
 }
 
+type IngestedWebhook = (
+    IngestWebhookOutcome,
+    Option<database::types::ci::CiSlug>,
+    Vec<crate::metrics::TerminalJobEvent>,
+);
+
 async fn ingest_github_webhook_inner(
     pool: &database::Pool,
     secret: &WebhookSecret,
@@ -756,24 +1245,26 @@ async fn ingest_github_webhook_inner(
     event_header: Option<&str>,
     signature_header: Option<&str>,
     payload: &[u8],
-) -> Result<(IngestWebhookOutcome, Option<database::types::ci::CiSlug>), database::Error> {
+) -> Result<IngestedWebhook, database::Error> {
     let Some(signature) = signature_header else {
         tracing::warn!("rejected GitHub webhook: missing X-Hub-Signature-256 header");
         return Ok((
             IngestWebhookOutcome::InvalidSignature(project_config::SignatureCheck::MalformedHeader),
             None,
+            Vec::new(),
         ));
     };
     let check = project_config::verify_github_signature(secret.expose(), payload, signature);
     if check != project_config::SignatureCheck::Valid {
         tracing::warn!(reason = %check, "rejected GitHub webhook: invalid signature");
-        return Ok((IngestWebhookOutcome::InvalidSignature(check), None));
+        return Ok((IngestWebhookOutcome::InvalidSignature(check), None, Vec::new()));
     }
 
     let Some(raw_delivery) = delivery_header else {
         return Ok((
             IngestWebhookOutcome::BadRequest("missing X-GitHub-Delivery header".to_owned()),
             None,
+            Vec::new(),
         ));
     };
     let delivery_id = match database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
@@ -784,6 +1275,7 @@ async fn ingest_github_webhook_inner(
             return Ok((
                 IngestWebhookOutcome::BadRequest(format!("X-GitHub-Delivery: {error}")),
                 None,
+                Vec::new(),
             ));
         },
     };
@@ -791,6 +1283,7 @@ async fn ingest_github_webhook_inner(
         return Ok((
             IngestWebhookOutcome::BadRequest("missing X-GitHub-Event header".to_owned()),
             None,
+            Vec::new(),
         ));
     };
     let event_name = match database::queries::github_webhook_deliveries::WebhookEventName::parse(
@@ -801,6 +1294,7 @@ async fn ingest_github_webhook_inner(
             return Ok((
                 IngestWebhookOutcome::BadRequest(format!("X-GitHub-Event: {error}")),
                 None,
+                Vec::new(),
             ));
         },
     };
@@ -814,234 +1308,226 @@ async fn ingest_github_webhook_inner(
                 %error,
                 "rejected malformed GitHub webhook payload"
             );
-            return Ok((IngestWebhookOutcome::BadRequest(error.to_string()), None));
+            return Ok((IngestWebhookOutcome::BadRequest(error.to_string()), None, Vec::new()));
         },
     };
 
     let shared = std::sync::Arc::new((delivery_id, event_name, parsed, trusted_senders.clone()));
-    pool.write(async move |connection| {
-        let shared = std::sync::Arc::clone(&shared);
-        let (delivery_id_ref, event_name_ref, parsed_ref, trusted_senders) = &*shared;
-        let recorded = database::queries::github_webhook_deliveries::record_delivery(
-            connection,
-            delivery_id_ref,
-            event_name_ref,
-        )
-        .await?;
-        if recorded
-            == database::queries::github_webhook_deliveries::RecordDeliveryOutcome::Duplicate
-        {
-            tracing::info!(
-                delivery_id = delivery_id_ref.as_str(),
-                event = event_name_ref.as_str(),
-                "ignored duplicate GitHub webhook delivery"
-            );
-            return Ok((
-                IngestWebhookOutcome::Duplicate {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                },
-                None,
-            ));
-        }
-
-        let event = match parsed_ref {
-            project_config::ParsedWebhookEvent::Ignored(reason) => {
+    let (outcome, project_slug, superseded_events) = pool
+        .write(async move |connection| {
+            let shared = std::sync::Arc::clone(&shared);
+            let (delivery_id_ref, event_name_ref, parsed_ref, trusted_senders) = &*shared;
+            let recorded = database::queries::github_webhook_deliveries::record_delivery(
+                connection,
+                delivery_id_ref,
+                event_name_ref,
+            )
+            .await?;
+            if recorded
+                == database::queries::github_webhook_deliveries::RecordDeliveryOutcome::Duplicate
+            {
                 tracing::info!(
                     delivery_id = delivery_id_ref.as_str(),
                     event = event_name_ref.as_str(),
-                    %reason,
-                    "ignored GitHub webhook event"
+                    "ignored duplicate GitHub webhook delivery"
                 );
                 return Ok((
-                    IngestWebhookOutcome::Ignored {
+                    IngestWebhookOutcome::Duplicate {
                         delivery_id: delivery_id_ref.as_str().to_owned(),
-                        reason: reason.to_string(),
                     },
                     None,
+                    Vec::new(),
                 ));
-            },
-            project_config::ParsedWebhookEvent::Event(event) => event,
-        };
+            }
 
-        let Some(raw_repo_id) = event.repository_id() else {
-            let reason = "webhook payload is missing repository.id".to_owned();
-            tracing::warn!(
-                delivery_id = delivery_id_ref.as_str(),
-                event = event_name_ref.as_str(),
-                %reason,
-                "rejected GitHub webhook"
-            );
-            return Ok((
-                IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
+            let event = match parsed_ref {
+                project_config::ParsedWebhookEvent::Ignored(reason) => {
+                    tracing::info!(
+                        delivery_id = delivery_id_ref.as_str(),
+                        event = event_name_ref.as_str(),
+                        %reason,
+                        "ignored GitHub webhook event"
+                    );
+                    return Ok((
+                        IngestWebhookOutcome::Ignored {
+                            delivery_id: delivery_id_ref.as_str().to_owned(),
+                            reason: reason.to_string(),
+                        },
+                        None,
+                        Vec::new(),
+                    ));
                 },
-                None,
-            ));
-        };
-        let Ok(repo_id_i64) = i64::try_from(raw_repo_id.get()) else {
-            let reason = "repository.id exceeds positive bigint range".to_owned();
-            tracing::warn!(
-                delivery_id = delivery_id_ref.as_str(),
-                event = event_name_ref.as_str(),
-                %reason,
-                "rejected GitHub webhook"
-            );
-            return Ok((
-                IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
-                },
-                None,
-            ));
-        };
-        let Ok(repo_id) = database::types::PositiveBigint::try_from(repo_id_i64) else {
-            let reason = "repository.id must be positive".to_owned();
-            return Ok((
-                IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
-                },
-                None,
-            ));
-        };
+                project_config::ParsedWebhookEvent::Event(event) => event,
+            };
 
-        let Some(project) =
-            database::queries::ci_projects::find_project_by_github_repo_id(connection, repo_id)
-                .await?
-        else {
-            let reason = format!("repository id {} is not registered", raw_repo_id.get());
-            tracing::warn!(
-                delivery_id = delivery_id_ref.as_str(),
-                event = event_name_ref.as_str(),
-                repo_id = raw_repo_id.get(),
-                "rejected GitHub webhook for unregistered repository"
-            );
-            return Ok((
-                IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
-                },
-                None,
-            ));
-        };
-        let project_slug = Some(project.slug.clone());
-        if !project.enabled {
-            let reason = format!("project '{}' is disabled", project.slug.as_str());
-            tracing::warn!(
-                delivery_id = delivery_id_ref.as_str(),
-                event = event_name_ref.as_str(),
-                project_id = *project.id,
-                "rejected GitHub webhook for disabled project"
-            );
-            return Ok((
-                IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
-                },
-                project_slug,
-            ));
-        }
-        if project.installation_id.is_none() {
-            let reason = format!(
-                "GitHub App is not installed on '{}/{}'",
+            let Some(raw_repo_id) = event.repository_id() else {
+                let reason = "webhook payload is missing repository.id".to_owned();
+                tracing::warn!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    %reason,
+                    "rejected GitHub webhook"
+                );
+                return Ok((
+                    IngestWebhookOutcome::Rejected {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    None,
+                    Vec::new(),
+                ));
+            };
+            let Ok(repo_id_i64) = i64::try_from(raw_repo_id.get()) else {
+                let reason = "repository.id exceeds positive bigint range".to_owned();
+                tracing::warn!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    %reason,
+                    "rejected GitHub webhook"
+                );
+                return Ok((
+                    IngestWebhookOutcome::Rejected {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    None,
+                    Vec::new(),
+                ));
+            };
+            let Ok(repo_id) = database::types::PositiveBigint::try_from(repo_id_i64) else {
+                let reason = "repository.id must be positive".to_owned();
+                return Ok((
+                    IngestWebhookOutcome::Rejected {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    None,
+                    Vec::new(),
+                ));
+            };
+
+            let Some(project) =
+                database::queries::ci_projects::find_project_by_github_repo_id(connection, repo_id)
+                    .await?
+            else {
+                let reason = format!("repository id {} is not registered", raw_repo_id.get());
+                tracing::warn!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    repo_id = raw_repo_id.get(),
+                    "rejected GitHub webhook for unregistered repository"
+                );
+                return Ok((
+                    IngestWebhookOutcome::Rejected {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    None,
+                    Vec::new(),
+                ));
+            };
+            let project_slug = Some(project.slug.clone());
+            if !project.enabled {
+                let reason = format!("project '{}' is disabled", project.slug.as_str());
+                tracing::warn!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    project_id = *project.id,
+                    "rejected GitHub webhook for disabled project"
+                );
+                return Ok((
+                    IngestWebhookOutcome::Rejected {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    project_slug,
+                    Vec::new(),
+                ));
+            }
+            if project.installation_id.is_none() {
+                let reason = format!(
+                    "GitHub App is not installed on '{}/{}'",
+                    project.github_owner.as_str(),
+                    project.github_repo.as_str()
+                );
+                tracing::error!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    project_id = *project.id,
+                    github_owner = project.github_owner.as_str(),
+                    github_repo = project.github_repo.as_str(),
+                    "rejected GitHub webhook: App not installed on repository"
+                );
+                return Ok((
+                    IngestWebhookOutcome::Rejected {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    project_slug,
+                    Vec::new(),
+                ));
+            }
+
+            let expected_repo_url = format!(
+                "https://github.com/{}/{}",
                 project.github_owner.as_str(),
                 project.github_repo.as_str()
             );
-            tracing::error!(
-                delivery_id = delivery_id_ref.as_str(),
-                event = event_name_ref.as_str(),
-                project_id = *project.id,
-                github_owner = project.github_owner.as_str(),
-                github_repo = project.github_repo.as_str(),
-                "rejected GitHub webhook: App not installed on repository"
-            );
-            return Ok((
-                IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
-                },
-                project_slug,
-            ));
-        }
+            if !event.repo_url().eq_ignore_ascii_case(&expected_repo_url) {
+                let reason = "webhook repository URL does not match registered project".to_owned();
+                tracing::warn!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    project_id = *project.id,
+                    webhook_url = event.repo_url(),
+                    "rejected GitHub webhook: repository URL mismatch"
+                );
+                return Ok((
+                    IngestWebhookOutcome::Rejected {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    project_slug,
+                    Vec::new(),
+                ));
+            }
 
-        let expected_repo_url = format!(
-            "https://github.com/{}/{}",
-            project.github_owner.as_str(),
-            project.github_repo.as_str()
-        );
-        if !event.repo_url().eq_ignore_ascii_case(&expected_repo_url) {
-            let reason = "webhook repository URL does not match registered project".to_owned();
-            tracing::warn!(
-                delivery_id = delivery_id_ref.as_str(),
-                event = event_name_ref.as_str(),
-                project_id = *project.id,
-                webhook_url = event.repo_url(),
-                "rejected GitHub webhook: repository URL mismatch"
-            );
-            return Ok((
-                IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
-                },
-                project_slug,
-            ));
-        }
+            let effective_trusted: Vec<&str> = match &project.trust_policy {
+                database::types::ci::TrustPolicy::TrustedAuthorsOnly { authors, .. } => authors
+                    .as_slice()
+                    .iter()
+                    .map(database::types::ci::GithubLogin::as_str)
+                    .filter(|login| trusted_senders.contains_login(login))
+                    .collect(),
+                database::types::ci::TrustPolicy::AnyAuthor => Vec::new(),
+            };
+            if effective_trusted.is_empty() {
+                let reason = "project has no sender in the trusted allowlist".to_owned();
+                tracing::warn!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    project_id = *project.id,
+                    "rejected GitHub webhook: empty effective trusted allowlist"
+                );
+                return Ok((
+                    IngestWebhookOutcome::Rejected {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    project_slug,
+                    Vec::new(),
+                ));
+            }
 
-        let effective_trusted: Vec<&str> = match &project.trust_policy {
-            database::types::ci::TrustPolicy::TrustedAuthorsOnly { authors, .. } => authors
-                .as_slice()
-                .iter()
-                .map(database::types::ci::GithubLogin::as_str)
-                .filter(|login| trusted_senders.contains_login(login))
-                .collect(),
-            database::types::ci::TrustPolicy::AnyAuthor => Vec::new(),
-        };
-        if effective_trusted.is_empty() {
-            let reason = "project has no sender in the trusted allowlist".to_owned();
-            tracing::warn!(
-                delivery_id = delivery_id_ref.as_str(),
-                event = event_name_ref.as_str(),
-                project_id = *project.id,
-                "rejected GitHub webhook: empty effective trusted allowlist"
-            );
-            return Ok((
-                IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
-                },
-                project_slug,
-            ));
-        }
-
-        let trust = project_config::evaluate_webhook_trust(event, &effective_trusted, false);
-        if trust != project_config::TrustCheck::Trusted {
-            let reason = trust.to_string();
-            tracing::warn!(
-                delivery_id = delivery_id_ref.as_str(),
-                event = event_name_ref.as_str(),
-                project_id = *project.id,
-                %reason,
-                "rejected untrusted GitHub webhook"
-            );
-            return Ok((
-                IngestWebhookOutcome::Rejected {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason,
-                },
-                project_slug,
-            ));
-        }
-
-        let create_input = match build_create_run_input(&project, event) {
-            Ok(input) => input,
-            Err(reason) => {
+            let trust = project_config::evaluate_webhook_trust(event, &effective_trusted, false);
+            if trust != project_config::TrustCheck::Trusted {
+                let reason = trust.to_string();
                 tracing::warn!(
                     delivery_id = delivery_id_ref.as_str(),
                     event = event_name_ref.as_str(),
                     project_id = *project.id,
                     %reason,
-                    "rejected GitHub webhook: invalid run fields"
+                    "rejected untrusted GitHub webhook"
                 );
                 return Ok((
                     IngestWebhookOutcome::Rejected {
@@ -1049,51 +1535,226 @@ async fn ingest_github_webhook_inner(
                         reason,
                     },
                     project_slug,
+                    Vec::new(),
                 ));
-            },
-        };
+            }
 
-        let created = database::queries::ci_runs::create_run(connection, &create_input).await?;
-        let run_with_jobs = match created {
-            database::queries::ci_runs::CreateRunOutcome::Created(run_with_jobs) => run_with_jobs,
-            database::queries::ci_runs::CreateRunOutcome::ProjectNotFound
-            | database::queries::ci_runs::CreateRunOutcome::ProjectDisabled
-            | database::queries::ci_runs::CreateRunOutcome::AppNotInstalled
-            | database::queries::ci_runs::CreateRunOutcome::InvalidTriggerRef
-            | database::queries::ci_runs::CreateRunOutcome::InvalidDag => {
-                let reason = format!("unable to create run: {created:?}");
+            let create_input = match build_create_run_input(&project, event) {
+                Ok(input) => input,
+                Err(reason) => {
+                    tracing::warn!(
+                        delivery_id = delivery_id_ref.as_str(),
+                        event = event_name_ref.as_str(),
+                        project_id = *project.id,
+                        %reason,
+                        "rejected GitHub webhook: invalid run fields"
+                    );
+                    return Ok((
+                        IngestWebhookOutcome::Rejected {
+                            delivery_id: delivery_id_ref.as_str().to_owned(),
+                            reason,
+                        },
+                        project_slug,
+                        Vec::new(),
+                    ));
+                },
+            };
+
+            assert_eq!(create_input.project_id, project.id);
+            assert!(is_github_triggered(create_input.trigger.event()));
+
+            let superseded_refs = superseded_ref_names(&project, event, &create_input.ref_name);
+
+            if let Some(existing_run_id) =
+                database::queries::ci_runs::find_github_webhook_run_for_commit(
+                    connection,
+                    project.id,
+                    &create_input.head_sha,
+                )
+                .await?
+            {
+                tracing::info!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    project = project.slug.as_str(),
+                    project_id = *project.id,
+                    run_id = *existing_run_id,
+                    head_sha = create_input.head_sha.as_str(),
+                    "deduplicated GitHub webhook against existing run for commit"
+                );
+                requeue_superseded_run(connection, existing_run_id).await?;
+                let superseded_events =
+                    supersede_queued_runs(connection, existing_run_id, &superseded_refs).await?;
                 return Ok((
-                    IngestWebhookOutcome::Rejected {
+                    IngestWebhookOutcome::Deduplicated {
                         delivery_id: delivery_id_ref.as_str().to_owned(),
-                        reason,
+                        run_id: existing_run_id,
                     },
                     project_slug,
+                    superseded_events,
                 ));
-            },
-        };
-        let Some(job) = run_with_jobs.jobs.first() else {
-            unreachable!("webhook run creates exactly one job");
-        };
-        enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
+            }
+
+            let created = database::queries::ci_runs::create_run(connection, &create_input).await?;
+            let run_with_jobs = match created {
+                database::queries::ci_runs::CreateRunOutcome::Created(run_with_jobs) => {
+                    run_with_jobs
+                },
+                database::queries::ci_runs::CreateRunOutcome::ProjectNotFound
+                | database::queries::ci_runs::CreateRunOutcome::ProjectDisabled
+                | database::queries::ci_runs::CreateRunOutcome::AppNotInstalled
+                | database::queries::ci_runs::CreateRunOutcome::InvalidTriggerRef
+                | database::queries::ci_runs::CreateRunOutcome::InvalidDag => {
+                    let reason = format!("unable to create run: {created:?}");
+                    return Ok((
+                        IngestWebhookOutcome::Rejected {
+                            delivery_id: delivery_id_ref.as_str().to_owned(),
+                            reason,
+                        },
+                        project_slug,
+                        Vec::new(),
+                    ));
+                },
+            };
+            let Some(job) = run_with_jobs.jobs.first() else {
+                unreachable!("webhook run creates exactly one job");
+            };
+            enqueue_run_check_run_report(connection, run_with_jobs.run.id, CheckRunStage::Queued)
+                .await?;
+            enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
+            let superseded_events =
+                supersede_queued_runs(connection, run_with_jobs.run.id, &superseded_refs).await?;
+            tracing::info!(
+                delivery_id = delivery_id_ref.as_str(),
+                event = event_name_ref.as_str(),
+                project = project.slug.as_str(),
+                project_id = *project.id,
+                run_id = *run_with_jobs.run.id,
+                job_id = *job.id,
+                head_sha = run_with_jobs.run.head_sha.as_str(),
+                "accepted GitHub webhook and queued run"
+            );
+            Ok((
+                IngestWebhookOutcome::Accepted(AcceptedWebhook {
+                    delivery_id: delivery_id_ref.as_str().to_owned(),
+                    run_id: run_with_jobs.run.id,
+                    job_id: job.id,
+                }),
+                project_slug,
+                superseded_events,
+            ))
+        })
+        .await?;
+    let span = tracing::Span::current();
+    if let Some(ref slug) = project_slug {
+        span.record("project", slug.as_str());
+    }
+    match outcome {
+        IngestWebhookOutcome::Accepted(ref accepted) => {
+            span.record("run_id", *accepted.run_id);
+            span.record("job_id", *accepted.job_id);
+        },
+        IngestWebhookOutcome::Deduplicated { run_id, .. } => {
+            span.record("run_id", *run_id);
+        },
+        IngestWebhookOutcome::InvalidSignature(_)
+        | IngestWebhookOutcome::BadRequest(_)
+        | IngestWebhookOutcome::Duplicate { .. }
+        | IngestWebhookOutcome::Ignored { .. }
+        | IngestWebhookOutcome::Rejected { .. } => {},
+    }
+    Ok((outcome, project_slug, superseded_events))
+}
+
+fn superseded_ref_names(
+    project: &database::queries::ci_projects::Project,
+    event: &project_config::WebhookEvent,
+    event_ref: &database::types::ci::GitRefName,
+) -> Vec<database::types::ci::GitRefName> {
+    let branch = match event {
+        project_config::WebhookEvent::Push(push) => Some(push.branch()),
+        project_config::WebhookEvent::PullRequest(pull_request) => {
+            pull_request.head_branch().filter(|_| pull_request.is_same_repository())
+        },
+    };
+    if branch == Some(&*project.default_branch) {
+        return Vec::new();
+    }
+    let mut ref_names = vec![event_ref.clone()];
+    if let Some(branch) = branch
+        && let Ok(branch_ref) =
+            database::types::ci::GitRefName::parse(format!("refs/heads/{branch}"))
+        && branch_ref != *event_ref
+    {
+        ref_names.push(branch_ref);
+    }
+    ref_names
+}
+
+async fn supersede_queued_runs(
+    connection: &mut database::WriteConnection<'_>,
+    replacing_run_id: database::types::RunId,
+    ref_names: &[database::types::ci::GitRefName],
+) -> Result<Vec<crate::metrics::TerminalJobEvent>, database::Error> {
+    let superseded = database::queries::ci_runs::supersede_queued_webhook_runs(
+        connection,
+        replacing_run_id,
+        ref_names,
+    )
+    .await?;
+    let mut events = Vec::with_capacity(superseded.len());
+    for cancelled in &superseded {
         tracing::info!(
-            delivery_id = delivery_id_ref.as_str(),
-            event = event_name_ref.as_str(),
-            project_id = *project.id,
-            run_id = *run_with_jobs.run.id,
-            job_id = *job.id,
-            head_sha = run_with_jobs.run.head_sha.as_str(),
-            "accepted GitHub webhook and queued run"
+            run_id = *cancelled.run.run.id,
+            replacing_run_id = *replacing_run_id,
+            ref_name = cancelled.run.run.ref_name.as_str(),
+            "cancelled queued run superseded by a newer commit"
         );
-        Ok((
-            IngestWebhookOutcome::Accepted(AcceptedWebhook {
-                delivery_id: delivery_id_ref.as_str().to_owned(),
-                run_id: run_with_jobs.run.id,
-                job_id: job.id,
-            }),
-            project_slug,
-        ))
-    })
-    .await
+        events.extend(
+            crate::ci_runs::conclude_cancelled_run(
+                connection,
+                &cancelled.run,
+                &cancelled.newly_cancelled,
+            )
+            .await?,
+        );
+    }
+    Ok(events)
+}
+
+async fn requeue_superseded_run(
+    connection: &mut database::WriteConnection<'_>,
+    run_id: database::types::RunId,
+) -> Result<(), database::Error> {
+    let Some(existing) = database::queries::ci_runs::get_run(connection, run_id).await? else {
+        unreachable!("run {} was found earlier in this serializable transaction", *run_id);
+    };
+    if !matches!(
+        existing.run.lifecycle,
+        database::queries::ci_runs::RunLifecycle::Cancelled {
+            reason: database::types::ci::RunCancelReason::Superseded,
+            ..
+        }
+    ) {
+        return Ok(());
+    }
+    let mut requeued_any = false;
+    for job in &existing.jobs {
+        let outcome = database::queries::ci_runs::rerun_job(connection, job.id).await?;
+        if let database::queries::ci_runs::RerunJobOutcome::Requeued { job, .. } = outcome {
+            tracing::info!(
+                run_id = *run_id,
+                job_id = *job.id,
+                "requeued superseded run because a ref points at its commit again"
+            );
+            enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
+            requeued_any = true;
+        }
+    }
+    if requeued_any {
+        enqueue_run_check_run_report(connection, run_id, CheckRunStage::Queued).await?;
+    }
+    Ok(())
 }
 
 fn build_create_run_input(
@@ -1112,7 +1773,14 @@ fn build_create_run_input(
             let ref_name =
                 database::types::ci::GitRefName::parse(format!("refs/heads/{}", push.branch()))
                     .map_err(|error| format!("invalid ref_name: {error}"))?;
-            (database::queries::ci_runs::RunTrigger::Push { base_sha: None }, ref_name)
+            let base_sha = match push.before_sha() {
+                Some(raw_base) => Some(
+                    database::types::ci::GitCommit::parse(raw_base.to_owned())
+                        .map_err(|error| format!("invalid base_sha: {error}"))?,
+                ),
+                None => None,
+            };
+            (database::queries::ci_runs::RunTrigger::Push { base_sha }, ref_name)
         },
         project_config::WebhookEvent::PullRequest(pull_request) => {
             let raw_base_sha = pull_request.base_sha().ok_or_else(|| {
@@ -1137,11 +1805,9 @@ fn build_create_run_input(
         .unwrap_or_else(|_| unreachable!("DEFAULT_JOB_NAME is a valid JobName"));
     let depends_on = database::types::ci::JobDependencies::parse(Vec::new(), &job_name)
         .unwrap_or_else(|_| unreachable!("empty job dependencies are valid"));
-    let spec_json =
-        database::types::ci::JobSpecJson::parse_str(r#"{"command":["nix","flake","check","-L"]}"#)
-            .unwrap_or_else(|_| unreachable!("static job spec JSON is a valid object"));
-    let max_attempts = database::types::ci::MaxAttempts::try_new(1)
-        .unwrap_or_else(|_| unreachable!("1 is within MaxAttempts bounds"));
+    let spec_json = database::types::ci::JobSpecJson::parse_str("{}")
+        .unwrap_or_else(|_| unreachable!("empty JSON object is a valid JobSpecJson"));
+    let max_attempts = database::types::ci::MaxAttempts::DEFAULT;
 
     Ok(database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
@@ -1151,7 +1817,7 @@ fn build_create_run_input(
         actor,
         jobs: vec![database::queries::ci_runs::NewJobSpec {
             name: job_name,
-            kind: database::types::ci::JobKind::Step,
+            kind: database::types::ci::JobKind::NixEval,
             depends_on,
             required_arch: database::types::ci::WorkerArch::X86_64,
             required_labels: project.default_labels.clone(),
@@ -1205,10 +1871,24 @@ mod tests {
         let round_trip: crate::github::ReportCheckRun = serde_json::from_value(json).unwrap();
         assert_eq!(round_trip, valid);
 
+        let run_valid = crate::github::ReportCheckRun::run_completed(
+            database::types::RunId::try_from(9).unwrap(),
+        );
+        let run_json = serde_json::to_value(run_valid).unwrap();
+        assert_eq!(run_json, serde_json::json!({ "run_id": 9, "stage": "completed" }));
+        let run_round_trip: crate::github::ReportCheckRun =
+            serde_json::from_value(run_json).unwrap();
+        assert_eq!(run_round_trip, run_valid);
+
         let invalid = serde_json::from_value::<crate::github::ReportCheckRun>(
             serde_json::json!({ "job_id": 0, "stage": "queued" }),
         );
         assert!(invalid.is_err());
+
+        let both_ids = serde_json::from_value::<crate::github::ReportCheckRun>(
+            serde_json::json!({ "job_id": 1, "run_id": 1, "stage": "queued" }),
+        );
+        assert!(both_ids.is_err());
     }
 
     #[test]
@@ -1250,7 +1930,9 @@ mod tests {
         let default_name =
             database::types::ci::JobName::parse(crate::github::DEFAULT_JOB_NAME.to_owned())
                 .unwrap();
-        assert_eq!(crate::github::check_run_name(&default_name), "garimpo / nix flake check");
+        assert_eq!(crate::github::check_run_name(&default_name), "garimpo / nix-eval");
+        let legacy = database::types::ci::JobName::parse("nix-flake-check".to_owned()).unwrap();
+        assert_eq!(crate::github::check_run_name(&legacy), "garimpo / nix flake check");
         let custom = database::types::ci::JobName::parse("clippy".to_owned()).unwrap();
         assert_eq!(crate::github::check_run_name(&custom), "garimpo / clippy");
         let run_id = database::types::RunId::try_from(42).unwrap();
@@ -1258,5 +1940,407 @@ mod tests {
             crate::github::details_url("https://garimpo.tail174781.ts.net/", run_id),
             "https://garimpo.tail174781.ts.net/runs/42"
         );
+    }
+
+    #[test]
+    fn shadow_mode_maps_every_terminal_lifecycle_to_neutral_conclusion() {
+        let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_797_122_400);
+        let worker_id = database::types::WorkerId::try_from(1).unwrap();
+        let lease_id = database::types::LeaseId::try_from(1).unwrap();
+        let non_terminal = [
+            database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None },
+            database::queries::ci_runs::JobLifecycle::Leased {
+                worker_id,
+                lease_id,
+                lease_expires_at: now + time::Duration::seconds(60),
+            },
+            database::queries::ci_runs::JobLifecycle::Running {
+                worker_id,
+                lease_id,
+                lease_expires_at: now + time::Duration::seconds(60),
+                started_at: now,
+            },
+        ];
+        for lifecycle in &non_terminal {
+            assert_eq!(
+                crate::github::conclusion_for(database::types::ProjectMode::Gate, lifecycle),
+                None
+            );
+            assert_eq!(
+                crate::github::conclusion_for(database::types::ProjectMode::Shadow, lifecycle),
+                None
+            );
+        }
+        let terminal = [
+            (
+                database::queries::ci_runs::JobLifecycle::Succeeded {
+                    worker_id,
+                    lease_id,
+                    started_at: now,
+                    finished_at: now + time::Duration::seconds(5),
+                    summary_markdown: None,
+                },
+                crate::github::CheckRunConclusion::Success,
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::Failed {
+                    worker_id,
+                    lease_id,
+                    started_at: Some(now),
+                    finished_at: now + time::Duration::seconds(5),
+                    exit_code: std::num::NonZeroI32::new(1),
+                    summary_markdown: None,
+                },
+                crate::github::CheckRunConclusion::Failure,
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::Cancelled {
+                    leased_by: None,
+                    started_at: None,
+                    finished_at: now + time::Duration::seconds(5),
+                    summary_markdown: None,
+                },
+                crate::github::CheckRunConclusion::Cancelled,
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::TimedOut {
+                    worker_id,
+                    lease_id,
+                    started_at: Some(now),
+                    finished_at: now + time::Duration::seconds(5),
+                    summary_markdown: None,
+                },
+                crate::github::CheckRunConclusion::TimedOut,
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::WorkerLost {
+                    worker_id,
+                    lease_id,
+                    started_at: Some(now),
+                    finished_at: now + time::Duration::seconds(5),
+                    summary_markdown: None,
+                },
+                crate::github::CheckRunConclusion::Failure,
+            ),
+        ];
+        for (lifecycle, gate_conclusion) in &terminal {
+            assert_eq!(
+                crate::github::conclusion_for(database::types::ProjectMode::Gate, lifecycle),
+                Some(*gate_conclusion)
+            );
+            assert_eq!(
+                crate::github::conclusion_for(database::types::ProjectMode::Shadow, lifecycle),
+                Some(crate::github::CheckRunConclusion::Neutral)
+            );
+        }
+    }
+
+    #[test]
+    fn check_run_output_header_formats_all_lifecycles_for_gate_and_shadow() {
+        let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_797_122_400);
+        let worker_id = database::types::WorkerId::try_from(1).unwrap();
+        let lease_id = database::types::LeaseId::try_from(1).unwrap();
+        let custom_summary =
+            database::types::ci::SummaryMarkdown::parse("custom detail".to_owned()).unwrap();
+        let make_context =
+            |mode: database::types::ProjectMode,
+             lifecycle: database::queries::ci_runs::JobLifecycle| {
+                let project = database::queries::ci_projects::Project {
+                    id: database::types::ProjectId::try_from(1).unwrap(),
+                    slug: database::types::ci::CiSlug::parse("elo".to_owned()).unwrap(),
+                    github_owner: database::types::ci::GithubLogin::parse("lorenzolfm".to_owned())
+                        .unwrap(),
+                    github_repo: database::types::ci::GithubRepoName::parse("elo".to_owned())
+                        .unwrap(),
+                    github_repo_id: Some(database::types::PositiveBigint::try_from(1001).unwrap()),
+                    installation_id: Some(database::types::PositiveBigint::try_from(77).unwrap()),
+                    default_branch: database::types::NonEmptyText::try_from("main".to_owned())
+                        .unwrap(),
+                    visibility: database::types::ci::ProjectVisibility::Private,
+                    mode,
+                    trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+                    default_labels: database::types::ci::Labels::empty(),
+                    config_override_toml: None,
+                    cache_name: None,
+                    enabled: true,
+                    managed_in_git: true,
+                    created_at: now,
+                    updated_at: now,
+                };
+                let run = database::queries::ci_runs::RunRecord {
+                    id: database::types::RunId::try_from(42).unwrap(),
+                    project_id: project.id,
+                    trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+                    ref_name: database::types::ci::GitRefName::parse("refs/heads/main".to_owned())
+                        .unwrap(),
+                    head_sha: database::types::ci::GitCommit::parse("a".repeat(40)).unwrap(),
+                    actor: database::types::ci::GithubActor::parse("lorenzolfm".to_owned())
+                        .unwrap(),
+                    lifecycle: database::queries::ci_runs::RunLifecycle::Running {
+                        started_at: now,
+                    },
+                    version: database::types::PositiveBigint::try_from(1).unwrap(),
+                    root_flake_has_x86_64_linux_checks: None,
+                    github_check_run_id: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                let job = database::queries::ci_runs::JobRecord {
+                    id: database::types::JobId::try_from(9).unwrap(),
+                    run_id: run.id,
+                    name: database::types::ci::JobName::parse("flake-check".to_owned()).unwrap(),
+                    kind: database::types::ci::JobKind::Step,
+                    depends_on: database::types::ci::JobDependencies::empty(),
+                    required_arch: database::types::ci::WorkerArch::X86_64,
+                    required_labels: database::types::ci::Labels::empty(),
+                    spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
+                    attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
+                    max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+                    github_check_run_id: None,
+                    lifecycle,
+                    created_at: now,
+                    updated_at: now,
+                };
+                database::queries::ci_runs::JobCheckContext { project, run, job }
+            };
+
+        let cases = [
+            (
+                database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None },
+                ": queued",
+                ": shadow (queued)",
+                "not gating",
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::Running {
+                    worker_id,
+                    lease_id,
+                    lease_expires_at: now + time::Duration::seconds(60),
+                    started_at: now,
+                },
+                ": in progress",
+                ": shadow (in progress)",
+                "not gating",
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::Succeeded {
+                    worker_id,
+                    lease_id,
+                    started_at: now,
+                    finished_at: now + time::Duration::seconds(5),
+                    summary_markdown: Some(custom_summary.clone()),
+                },
+                ": passed",
+                ": shadow passed",
+                "Shadow run (not gating): custom detail",
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::Failed {
+                    worker_id,
+                    lease_id,
+                    started_at: Some(now),
+                    finished_at: now + time::Duration::seconds(5),
+                    exit_code: std::num::NonZeroI32::new(2),
+                    summary_markdown: None,
+                },
+                ": failed (exit code 2)",
+                ": shadow failed (exit code 2)",
+                "not gating",
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::Cancelled {
+                    leased_by: None,
+                    started_at: None,
+                    finished_at: now + time::Duration::seconds(5),
+                    summary_markdown: None,
+                },
+                ": cancelled",
+                ": shadow cancelled",
+                "not gating",
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::TimedOut {
+                    worker_id,
+                    lease_id,
+                    started_at: Some(now),
+                    finished_at: now + time::Duration::seconds(5),
+                    summary_markdown: None,
+                },
+                ": timed out",
+                ": shadow timed out",
+                "not gating",
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::WorkerLost {
+                    worker_id,
+                    lease_id,
+                    started_at: Some(now),
+                    finished_at: now + time::Duration::seconds(5),
+                    summary_markdown: None,
+                },
+                ": worker lost",
+                ": shadow worker lost",
+                "not gating",
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::WorkerLost {
+                    worker_id,
+                    lease_id,
+                    started_at: Some(now),
+                    finished_at: now + time::Duration::seconds(5),
+                    summary_markdown: Some(custom_summary),
+                },
+                ": infrastructure failure",
+                ": shadow infrastructure failure",
+                "Shadow run (not gating): custom detail",
+            ),
+        ];
+
+        for (lifecycle, gate_suffix, shadow_suffix, shadow_summary_part) in cases {
+            let (gate_title, gate_summary) = crate::github::check_run_output_header(&make_context(
+                database::types::ProjectMode::Gate,
+                lifecycle.clone(),
+            ));
+            assert!(gate_title.ends_with(gate_suffix), "gate title: {gate_title}");
+            assert!(!gate_summary.contains("not gating"), "gate summary: {gate_summary}");
+
+            let (shadow_title, shadow_summary) = crate::github::check_run_output_header(
+                &make_context(database::types::ProjectMode::Shadow, lifecycle),
+            );
+            assert!(shadow_title.ends_with(shadow_suffix), "shadow title: {shadow_title}");
+            assert!(
+                shadow_summary.contains(shadow_summary_part),
+                "shadow summary: {shadow_summary}"
+            );
+        }
+
+        let ansi_only =
+            database::types::ci::SummaryMarkdown::parse("\x1b[31m\x1b[0m".to_owned()).unwrap();
+        let ansi_only_lifecycle = database::queries::ci_runs::JobLifecycle::Failed {
+            worker_id,
+            lease_id,
+            started_at: Some(now),
+            finished_at: now + time::Duration::seconds(5),
+            exit_code: std::num::NonZeroI32::new(1),
+            summary_markdown: Some(ansi_only),
+        };
+        let (_, gate_ansi_summary) = crate::github::check_run_output_header(&make_context(
+            database::types::ProjectMode::Gate,
+            ansi_only_lifecycle.clone(),
+        ));
+        assert!(
+            gate_ansi_summary.contains("Run #42 failed"),
+            "expected gate fallback summary, got: {gate_ansi_summary}"
+        );
+        let (_, shadow_ansi_summary) = crate::github::check_run_output_header(&make_context(
+            database::types::ProjectMode::Shadow,
+            ansi_only_lifecycle,
+        ));
+        assert!(
+            shadow_ansi_summary.contains("Shadow run #42 failed"),
+            "expected shadow fallback summary, got: {shadow_ansi_summary}"
+        );
+    }
+
+    #[test]
+    fn run_check_run_output_handles_timeout_failure_and_truncates_large_job_cells() {
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        let project = database::queries::ci_projects::Project {
+            cache_name: None,
+            default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
+            id: database::types::ProjectId::try_from(1).unwrap(),
+            slug: database::types::ci::CiSlug::parse("garimpo").unwrap(),
+            github_owner: database::types::ci::GithubLogin::parse("lorenzolfm").unwrap(),
+            github_repo: database::types::ci::GithubRepoName::parse("garimpo").unwrap(),
+            github_repo_id: Some(database::types::PositiveBigint::try_from(100).unwrap()),
+            installation_id: Some(database::types::PositiveBigint::try_from(200).unwrap()),
+            visibility: database::types::ci::ProjectVisibility::Private,
+            mode: database::types::ProjectMode::Gate,
+            trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+            default_labels: database::types::ci::Labels::empty(),
+            config_override_toml: None,
+            enabled: true,
+            managed_in_git: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let run = database::queries::ci_runs::RunRecord {
+            id: database::types::RunId::try_from(7).unwrap(),
+            project_id: project.id,
+            trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+            head_sha: database::types::ci::GitCommit::parse("a".repeat(40)).unwrap(),
+            actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+            lifecycle: database::queries::ci_runs::RunLifecycle::Failed {
+                started_at: now,
+                finished_at: now,
+            },
+            version: database::types::PositiveBigint::try_from(2).unwrap(),
+            root_flake_has_x86_64_linux_checks: None,
+            github_check_run_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let run_id = run.id;
+        let make_job = |id: i64, name: &str, lifecycle| database::queries::ci_runs::JobRecord {
+            id: database::types::JobId::try_from(id).unwrap(),
+            run_id,
+            name: database::types::ci::JobName::parse(name).unwrap(),
+            kind: database::types::ci::JobKind::Step,
+            depends_on: database::types::ci::JobDependencies::parse(
+                Vec::new(),
+                &database::types::ci::JobName::parse(name).unwrap(),
+            )
+            .unwrap(),
+            required_arch: database::types::ci::WorkerArch::X86_64,
+            required_labels: database::types::ci::Labels::empty(),
+            spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
+            lifecycle,
+            attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
+            max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
+            github_check_run_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let huge_summary = database::types::ci::SummaryMarkdown::parse("x".repeat(40_000)).unwrap();
+        let worker_id = database::types::WorkerId::try_from(1).unwrap();
+        let lease_id = database::types::LeaseId::try_from(1).unwrap();
+        let context = database::queries::ci_runs::RunCheckContext {
+            project,
+            run,
+            jobs: vec![
+                make_job(
+                    1,
+                    "slow-step",
+                    database::queries::ci_runs::JobLifecycle::TimedOut {
+                        worker_id,
+                        lease_id,
+                        started_at: Some(now),
+                        finished_at: now,
+                        summary_markdown: Some(huge_summary),
+                    },
+                ),
+                make_job(
+                    2,
+                    "fast-step",
+                    database::queries::ci_runs::JobLifecycle::Succeeded {
+                        worker_id,
+                        lease_id,
+                        started_at: now,
+                        finished_at: now,
+                        summary_markdown: Some(
+                            database::types::ci::SummaryMarkdown::parse("ok").unwrap(),
+                        ),
+                    },
+                ),
+            ],
+        };
+        let (title, summary, text) = crate::github::run_check_run_output(&context);
+        assert_eq!(title, "garimpo / all: failed (1 timed out, 1/2 passed)");
+        assert!(summary.contains("1 timed out"));
+        let table = text.expect("terminal run includes table");
+        assert!(table.len() <= crate::github::CHECK_RUN_OUTPUT_BYTES_MAX);
+        assert!(table.contains("`slow-step`"));
+        assert!(table.contains("`fast-step`"));
     }
 }

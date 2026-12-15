@@ -31,6 +31,12 @@ enum ProjectVisibility {
   PROJECT_VISIBILITY_PRIVATE = 2;
 }
 
+enum ProjectMode {
+  PROJECT_MODE_UNSPECIFIED = 0;
+  PROJECT_MODE_GATE = 1;
+  PROJECT_MODE_SHADOW = 2;
+}
+
 enum RunTriggerEvent {
   RUN_TRIGGER_EVENT_UNSPECIFIED = 0;
   RUN_TRIGGER_EVENT_PUSH = 1;
@@ -197,7 +203,7 @@ message Project {
   string slug = 2;
   string github_owner = 3;
   string github_repo = 4;
-  int64 github_repo_id = 5;
+  optional int64 github_repo_id = 5;
   optional int64 installation_id = 6;
   ProjectVisibility visibility = 7;
   TrustPolicy trust_policy = 8;
@@ -207,6 +213,9 @@ message Project {
   google.protobuf.Timestamp created_at = 12;
   google.protobuf.Timestamp updated_at = 13;
   bool managed_in_git = 14;
+  optional bool last_run_has_x86_64_linux_checks = 15;
+  ProjectMode mode = 16;
+  optional string cache_name = 17;
 }
 
 message ProjectSecretMeta {
@@ -234,6 +243,7 @@ message Run {
   optional google.protobuf.Timestamp started_at = 13;
   optional google.protobuf.Timestamp finished_at = 14;
   google.protobuf.Timestamp updated_at = 15;
+  optional bool root_flake_has_x86_64_linux_checks = 16;
 }
 
 message Job {

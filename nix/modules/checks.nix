@@ -242,7 +242,53 @@ let
         environment.NIX_CONFIG = "cores = 16";
       };
     }))
+    (assertSomeFailed "darwin-empty-gate" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.tail174781.ts.net";
+        availabilityGate = {
+          enable = true;
+          inhibitFile = null;
+          requireAcPower = false;
+          minIdleSeconds = null;
+          maxRootDiskPercent = null;
+        };
+      };
+    }))
+    (assertSomeFailed "darwin-relative-gate-command" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.tail174781.ts.net";
+        availabilityGate = {
+          enable = true;
+          command = "relative/gate.sh";
+        };
+      };
+    }))
   ];
+
+  darwinCustomAppGate = pkgs.writeShellApplication {
+    name = "custom-darwin-gate-app";
+    text = "exit 0";
+  };
+
+  darwinCustomOnlyGateEval = assertAllPassed "darwin-custom-only-gate" (evalDarwin {
+    services.garimpo-worker = {
+      enable = true;
+      package = fakeWorker;
+      serverUrl = "https://garimpo.tail174781.ts.net";
+      availabilityGate = {
+        enable = true;
+        inhibitFile = null;
+        requireAcPower = false;
+        minIdleSeconds = null;
+        maxRootDiskPercent = null;
+        command = darwinCustomAppGate;
+      };
+    };
+  });
 
   darwinAgentCfg = darwinAgentEval.config;
   darwinAgentSvc = darwinAgentCfg.launchd.user.agents.garimpo-worker.serviceConfig;
@@ -325,6 +371,23 @@ let
     assert lib.assertMsg (
       !(darwinDaemonSvc ? StartInterval)
     ) "ungated daemon must not set StartInterval";
+    assert lib.assertMsg (
+      let
+        common = import ./common.nix { inherit lib; };
+        resolvedPath = common.resolveCustomGateExecutable ./common.nix;
+        resolvedApp = common.resolveCustomGateExecutable darwinCustomAppGate;
+      in
+      common.isUnderDir builtins.storeDir resolvedPath
+      && builtins.getContext resolvedPath != { }
+      && resolvedApp == lib.getExe darwinCustomAppGate
+      && builtins.getContext resolvedApp != { }
+    ) "resolveCustomGateExecutable must copy paths with store context and resolve mainProgram";
+    assert lib.assertMsg (
+      let
+        args = darwinCustomOnlyGateEval.config.launchd.user.agents.garimpo-worker.serviceConfig;
+      in
+      builtins.length args.ProgramArguments == 1
+    ) "custom-only darwin gate must produce a valid launcher ProgramArguments";
     assert lib.assertMsg (lib.all lib.id darwinNegativeChecks) "negative Darwin checks must fail";
     true;
 
@@ -459,10 +522,57 @@ let
 
   nixosChecks =
     let
+      nixosAssertionStubModule =
+        { lib, ... }:
+        {
+          options = {
+            assertions = lib.mkOption {
+              type = lib.types.listOf lib.types.unspecified;
+              default = [ ];
+            };
+            networking.hostName = lib.mkOption {
+              type = lib.types.str;
+              default = "test-host";
+            };
+            time.timeZone = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+            };
+            nix.package = lib.mkOption {
+              type = lib.types.package;
+              default = pkgs.nix;
+            };
+            users = lib.mkOption {
+              type = lib.types.attrsOf lib.types.anything;
+              default = { };
+            };
+            systemd = lib.mkOption {
+              type = lib.types.attrsOf lib.types.anything;
+              default = { };
+            };
+            environment = lib.mkOption {
+              type = lib.types.attrsOf lib.types.anything;
+              default = { };
+            };
+          };
+        };
+
+      evalNixosAssertion =
+        module:
+        lib.evalModules {
+          specialArgs = { inherit pkgs; };
+          modules = [
+            nixosAssertionStubModule
+            self.nixosModules.garimpo-worker
+            module
+          ];
+        };
+
       evalNixos =
         module:
         nixpkgs.lib.nixosSystem {
-          inherit (pkgs.stdenv.hostPlatform) system;
+          system = null;
+          inherit pkgs;
           modules = [
             self.nixosModules.garimpo-worker
             (
@@ -551,14 +661,22 @@ let
         };
       });
 
+      nixosAssertionBaselineEval = assertAllPassed "nixos-assertion-baseline" (evalNixosAssertion {
+        services.garimpo-worker = {
+          enable = true;
+          package = fakeWorker;
+          serverUrl = "https://garimpo.tail174781.ts.net";
+        };
+      });
+
       nixosNegativeChecks = [
-        (assertSomeFailed "nixos-missing-server-url" (evalNixos {
+        (assertSomeFailed "nixos-missing-server-url" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
           };
         }))
-        (assertSomeFailed "nixos-store-token" (evalNixos {
+        (assertSomeFailed "nixos-store-token" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -566,7 +684,7 @@ let
             tokenFile = "${builtins.storeDir}/leaked-secret";
           };
         }))
-        (assertSomeFailed "nixos-double-slash-store-token" (evalNixos {
+        (assertSomeFailed "nixos-double-slash-store-token" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -574,7 +692,7 @@ let
             tokenFile = "/${builtins.storeDir}/leaked-secret";
           };
         }))
-        (assertSomeFailed "nixos-traversal-store-token" (evalNixos {
+        (assertSomeFailed "nixos-traversal-store-token" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -582,14 +700,14 @@ let
             tokenFile = "/run/..${builtins.storeDir}/leaked-secret";
           };
         }))
-        (assertSomeFailed "nixos-bad-url" (evalNixos {
+        (assertSomeFailed "nixos-bad-url" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
             serverUrl = "ftp://garimpo.invalid";
           };
         }))
-        (assertSomeFailed "nixos-root-user" (evalNixos {
+        (assertSomeFailed "nixos-root-user" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -597,7 +715,7 @@ let
             user = "root";
           };
         }))
-        (assertSomeFailed "nixos-uid-zero-user" (evalNixos {
+        (assertSomeFailed "nixos-uid-zero-user" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -605,7 +723,7 @@ let
             user = "0";
           };
         }))
-        (assertSomeFailed "nixos-gid-zero-group" (evalNixos {
+        (assertSomeFailed "nixos-gid-zero-group" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -613,7 +731,7 @@ let
             group = "0";
           };
         }))
-        (assertSomeFailed "nixos-root-statedir" (evalNixos {
+        (assertSomeFailed "nixos-root-statedir" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -621,7 +739,7 @@ let
             stateDir = "/";
           };
         }))
-        (assertSomeFailed "nixos-home-statedir" (evalNixos {
+        (assertSomeFailed "nixos-home-statedir" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -629,7 +747,7 @@ let
             stateDir = "/home/garimpo-worker";
           };
         }))
-        (assertSomeFailed "nixos-tmp-inhibit" (evalNixos {
+        (assertSomeFailed "nixos-tmp-inhibit" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -640,7 +758,7 @@ let
             };
           };
         }))
-        (assertSomeFailed "nixos-mem-high-above-max" (evalNixos {
+        (assertSomeFailed "nixos-mem-high-above-max" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -648,7 +766,7 @@ let
             resources.memoryHigh = "24G";
           };
         }))
-        (assertSomeFailed "nixos-low-subuid" (evalNixos {
+        (assertSomeFailed "nixos-low-subuid" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -659,7 +777,7 @@ let
             };
           };
         }))
-        (assertSomeFailed "nixos-small-subuid-count" (evalNixos {
+        (assertSomeFailed "nixos-small-subuid-count" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -670,7 +788,7 @@ let
             };
           };
         }))
-        (assertSomeFailed "nixos-bad-cpu-quota" (evalNixos {
+        (assertSomeFailed "nixos-bad-cpu-quota" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -678,7 +796,7 @@ let
             resources.cpuQuota = "16cores";
           };
         }))
-        (assertSomeFailed "nixos-empty-window" (evalNixos {
+        (assertSomeFailed "nixos-empty-window" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -693,7 +811,7 @@ let
             };
           };
         }))
-        (assertSomeFailed "nixos-exact-proc-too-long" (evalNixos {
+        (assertSomeFailed "nixos-exact-proc-too-long" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -704,7 +822,7 @@ let
             };
           };
         }))
-        (assertSomeFailed "nixos-empty-inhibit-pattern" (evalNixos {
+        (assertSomeFailed "nixos-empty-inhibit-pattern" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -715,7 +833,7 @@ let
             };
           };
         }))
-        (assertSomeFailed "nixos-bad-nvidia-device" (evalNixos {
+        (assertSomeFailed "nixos-bad-nvidia-device" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -729,7 +847,7 @@ let
             };
           };
         }))
-        (assertSomeFailed "nixos-empty-on-calendar" (evalNixos {
+        (assertSomeFailed "nixos-empty-on-calendar" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -740,7 +858,7 @@ let
             };
           };
         }))
-        (assertSomeFailed "nixos-clobber-rust-log" (evalNixos {
+        (assertSomeFailed "nixos-clobber-rust-log" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -748,7 +866,7 @@ let
             environment.RUST_LOG = "debug";
           };
         }))
-        (assertSomeFailed "nixos-clobber-xdg-runtime-dir" (evalNixos {
+        (assertSomeFailed "nixos-clobber-xdg-runtime-dir" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
@@ -757,7 +875,44 @@ let
             environment.XDG_RUNTIME_DIR = "/var/run/custom";
           };
         }))
+        (assertSomeFailed "nixos-empty-gate" (evalNixosAssertion {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            availabilityGate = {
+              enable = true;
+              inhibitFile = null;
+              checkSystemdInhibit = false;
+            };
+          };
+        }))
+        (assertSomeFailed "nixos-relative-gate-command" (evalNixosAssertion {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            availabilityGate = {
+              enable = true;
+              command = "relative/gate.sh";
+            };
+          };
+        }))
       ];
+
+      nixosPathGateEval = assertAllPassed "nixos-path-gate" (evalNixos {
+        services.garimpo-worker = {
+          enable = true;
+          package = fakeWorker;
+          serverUrl = "https://garimpo.tail174781.ts.net";
+          availabilityGate = {
+            enable = true;
+            inhibitFile = null;
+            checkSystemdInhibit = false;
+            command = ./common.nix;
+          };
+        };
+      });
 
       nixosAlwaysOnCfg = nixosAlwaysOnEval.config;
       nixosAlwaysOnSvc = nixosAlwaysOnCfg.systemd.services.garimpo-worker;
@@ -884,6 +1039,17 @@ let
           gateHarnessEval.config.systemd.timers ? garimpo-worker
           && gateHarnessEval.config.systemd.timers.garimpo-worker.timerConfig.Persistent == false
         ) "gated always-on worker must define a non-persistent retry timer";
+        assert lib.assertMsg (
+          let
+            common = import ./common.nix { inherit lib; };
+            svc = nixosPathGateEval.config.systemd.services.garimpo-worker;
+            cond = svc.serviceConfig.ExecCondition;
+          in
+          common.isUnderDir builtins.storeDir cond && builtins.getContext cond != { }
+        ) "custom-only path gate ExecCondition must reside in store with context";
+        assert lib.assertMsg (
+          nixosAssertionBaselineEval.config.services.garimpo-worker.enable == true
+        ) "nixos assertion baseline must pass";
         assert lib.assertMsg (lib.all lib.id nixosNegativeChecks) "negative NixOS checks must fail";
         true;
 
