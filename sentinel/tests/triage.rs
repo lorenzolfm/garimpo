@@ -343,3 +343,87 @@ fn empty_own_login_never_matches_a_deleted_user_issue() {
     );
     assert_eq!(skipped, Err(sentinel::ledger::Skipped::OtherAuthor));
 }
+
+#[test]
+fn triage_index_matches_ledger_best_across_duplicates_and_ties() {
+    let config = config(50, 50).unwrap();
+    let open_beats_closed = alert(&config, "open-beats-closed").unwrap();
+    let newer_wins = alert(&config, "newer-wins").unwrap();
+    let higher_number_wins = alert(&config, "higher-number-wins").unwrap();
+    let exact_tie = alert(&config, "exact-tie").unwrap();
+    let noise = alert(&config, "unmatched-noise").unwrap();
+
+    let old = now() - time::Duration::days(10);
+    let mid = now() - time::Duration::days(5);
+    let fresh = now() - time::Duration::hours(1);
+
+    let mut ledger = vec![
+        Issue { state: "closed", reason: Some("not_planned"), created: fresh, updated: fresh }
+            .entry(&open_beats_closed, 99)
+            .unwrap(),
+        Issue::open(old, fresh).entry(&open_beats_closed, 10).unwrap(),
+        Issue { state: "closed", reason: Some("completed"), created: old, updated: old }
+            .entry(&newer_wins, 50)
+            .unwrap(),
+        Issue { state: "closed", reason: Some("not_planned"), created: mid, updated: mid }
+            .entry(&newer_wins, 5)
+            .unwrap(),
+        Issue { state: "closed", reason: Some("completed"), created: mid, updated: mid }
+            .entry(&higher_number_wins, 7)
+            .unwrap(),
+        Issue { state: "closed", reason: Some("not_planned"), created: mid, updated: mid }
+            .entry(&higher_number_wins, 12)
+            .unwrap(),
+        Issue::open(old, fresh).entry(&exact_tie, 20).unwrap(),
+        Issue::open(old, old).entry(&exact_tie, 20).unwrap(),
+    ];
+    for number in 100..600_u64 {
+        ledger.push(Issue::open(old, fresh).entry(&noise, number).unwrap());
+    }
+
+    let findings = [open_beats_closed, newer_wins, higher_number_wins, exact_tie];
+    let plan = sentinel::triage::plan(&findings, &ledger, &config, now());
+    assert_eq!(plan.items().len(), findings.len());
+
+    for item in plan.items() {
+        let expected = sentinel::ledger::best(&ledger, item.finding.fingerprint()).unwrap();
+        match item.finding.title() {
+            "open-beats-closed" => {
+                assert_eq!(expected.number(), 10);
+                assert!(matches!(
+                    item.decision,
+                    sentinel::triage::Decision::Keep { entry } if entry.number() == 10
+                ));
+            },
+            "newer-wins" => {
+                assert_eq!(expected.number(), 5);
+                assert_eq!(
+                    item.decision,
+                    sentinel::triage::Decision::Held(sentinel::triage::Hold::MutedByHuman {
+                        repo: "acme/ops".to_owned(),
+                        number: 5,
+                    })
+                );
+            },
+            "higher-number-wins" => {
+                assert_eq!(expected.number(), 12);
+                assert_eq!(
+                    item.decision,
+                    sentinel::triage::Decision::Held(sentinel::triage::Hold::MutedByHuman {
+                        repo: "acme/ops".to_owned(),
+                        number: 12,
+                    })
+                );
+            },
+            "exact-tie" => {
+                assert_eq!(expected.updated_at(), old);
+                assert!(matches!(
+                    item.decision,
+                    sentinel::triage::Decision::Comment { entry, .. }
+                        if entry.number() == 20 && entry.updated_at() == old
+                ));
+            },
+            other => panic!("unexpected finding {other}"),
+        }
+    }
+}

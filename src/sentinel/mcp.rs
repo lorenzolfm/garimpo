@@ -156,49 +156,91 @@ struct CrashItem {
     created_at: String,
 }
 
-#[derive(Debug)]
+struct RunJobsOutcome {
+    run_index: usize,
+    result: Result<Vec<sentinel::explain::McpJob>, Error>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Mcp {
     client: crate::sentinel::http::Client,
-    next_id: std::sync::atomic::AtomicU64,
+    next_id: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Mcp {
     #[must_use]
-    pub const fn new(client: crate::sentinel::http::Client) -> Self {
-        Self { client, next_id: std::sync::atomic::AtomicU64::new(1) }
+    pub fn new(client: crate::sentinel::http::Client) -> Self {
+        Self { client, next_id: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)) }
     }
 
     pub async fn gather_context(&self) -> (sentinel::explain::McpContext, Vec<String>) {
-        let mut context = sentinel::explain::McpContext::default();
-        let mut warnings = Vec::new();
+        let ((runs, run_warnings), workers_result, crashes_result) = tokio::join!(
+            self.gather_runs(),
+            self.list_workers(sentinel::explain::MCP_WORKERS_MAX),
+            self.list_crashes(sentinel::explain::MCP_CRASHES_MAX),
+        );
+        let mut context = sentinel::explain::McpContext { runs, ..Default::default() };
+        let mut warnings = run_warnings;
 
-        match self.list_runs(sentinel::explain::MCP_RUNS_MAX).await {
-            Ok(mut runs) => {
-                let mut detail_indices: Vec<usize> = (0..runs.len()).collect();
-                detail_indices.sort_by_key(|&index| run_priority(&runs[index].state));
-                for index in detail_indices.into_iter().take(RUN_DETAILS_MAX) {
-                    let run_id = runs[index].public_id.clone();
-                    match self.get_run_jobs(&run_id).await {
-                        Ok(jobs) => runs[index].jobs = jobs,
-                        Err(error) => warnings.push(error.to_string()),
-                    }
-                }
-                context.runs = runs;
-            },
-            Err(error) => warnings.push(error.to_string()),
-        }
-
-        match self.list_workers(sentinel::explain::MCP_WORKERS_MAX).await {
+        match workers_result {
             Ok(workers) => context.workers = workers,
             Err(error) => warnings.push(error.to_string()),
         }
 
-        match self.list_crashes(sentinel::explain::MCP_CRASHES_MAX).await {
+        match crashes_result {
             Ok(crashes) => context.crashes = crashes,
             Err(error) => warnings.push(error.to_string()),
         }
 
         (context.bounded(), warnings)
+    }
+
+    async fn gather_runs(&self) -> (Vec<sentinel::explain::McpRun>, Vec<String>) {
+        let mut runs = match self.list_runs(sentinel::explain::MCP_RUNS_MAX).await {
+            Ok(runs) => runs,
+            Err(error) => return (Vec::new(), vec![error.to_string()]),
+        };
+        let mut detail_indices: Vec<usize> = (0..runs.len()).collect();
+        detail_indices.sort_by_key(|&index| run_priority(&runs[index].state));
+        detail_indices.truncate(RUN_DETAILS_MAX);
+        let detail_count = detail_indices.len();
+        assert!(detail_count <= RUN_DETAILS_MAX);
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for (slot, &run_index) in detail_indices.iter().enumerate() {
+            let mcp = self.clone();
+            let run_id = runs[run_index].public_id.clone();
+            tasks.spawn(async move { (slot, run_index, mcp.get_run_jobs(&run_id).await) });
+        }
+
+        let mut outcomes: Vec<Option<RunJobsOutcome>> =
+            std::iter::repeat_with(|| None).take(detail_count).collect();
+        let mut completed: usize = 0;
+        while let Some(joined) = tasks.join_next().await {
+            let (slot, run_index, result) = match joined {
+                Ok(triple) => triple,
+                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                Err(_) => unreachable!("mcp get_run tasks are never aborted before join"),
+            };
+            assert!(slot < outcomes.len());
+            assert!(outcomes[slot].is_none());
+            assert!(run_index < runs.len());
+            outcomes[slot] = Some(RunJobsOutcome { run_index, result });
+            completed += 1;
+        }
+        assert_eq!(completed, detail_count);
+
+        let mut warnings = Vec::new();
+        for slot in outcomes {
+            let Some(outcome) = slot else {
+                unreachable!("every spawned mcp get_run task completed and populated its slot");
+            };
+            match outcome.result {
+                Ok(jobs) => runs[outcome.run_index].jobs = jobs,
+                Err(error) => warnings.push(error.to_string()),
+            }
+        }
+        (runs, warnings)
     }
 
     async fn list_runs(&self, limit: usize) -> Result<Vec<sentinel::explain::McpRun>, Error> {
