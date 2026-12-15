@@ -832,7 +832,8 @@ pub async fn ingest_github_webhook(
     )
     .await
     {
-        Ok((outcome, project_slug)) => {
+        Ok((outcome, project_slug, superseded_events)) => {
+            crate::metrics::record_terminal_events(&superseded_events);
             let result = match &outcome {
                 IngestWebhookOutcome::InvalidSignature(_) => {
                     crate::metrics::WebhookResult::InvalidSignature
@@ -856,6 +857,12 @@ pub async fn ingest_github_webhook(
     }
 }
 
+type IngestedWebhook = (
+    IngestWebhookOutcome,
+    Option<database::types::ci::CiSlug>,
+    Vec<crate::metrics::TerminalJobEvent>,
+);
+
 async fn ingest_github_webhook_inner(
     pool: &database::Pool,
     secret: &WebhookSecret,
@@ -864,24 +871,26 @@ async fn ingest_github_webhook_inner(
     event_header: Option<&str>,
     signature_header: Option<&str>,
     payload: &[u8],
-) -> Result<(IngestWebhookOutcome, Option<database::types::ci::CiSlug>), database::Error> {
+) -> Result<IngestedWebhook, database::Error> {
     let Some(signature) = signature_header else {
         tracing::warn!("rejected GitHub webhook: missing X-Hub-Signature-256 header");
         return Ok((
             IngestWebhookOutcome::InvalidSignature(project_config::SignatureCheck::MalformedHeader),
             None,
+            Vec::new(),
         ));
     };
     let check = project_config::verify_github_signature(secret.expose(), payload, signature);
     if check != project_config::SignatureCheck::Valid {
         tracing::warn!(reason = %check, "rejected GitHub webhook: invalid signature");
-        return Ok((IngestWebhookOutcome::InvalidSignature(check), None));
+        return Ok((IngestWebhookOutcome::InvalidSignature(check), None, Vec::new()));
     }
 
     let Some(raw_delivery) = delivery_header else {
         return Ok((
             IngestWebhookOutcome::BadRequest("missing X-GitHub-Delivery header".to_owned()),
             None,
+            Vec::new(),
         ));
     };
     let delivery_id = match database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
@@ -892,6 +901,7 @@ async fn ingest_github_webhook_inner(
             return Ok((
                 IngestWebhookOutcome::BadRequest(format!("X-GitHub-Delivery: {error}")),
                 None,
+                Vec::new(),
             ));
         },
     };
@@ -899,6 +909,7 @@ async fn ingest_github_webhook_inner(
         return Ok((
             IngestWebhookOutcome::BadRequest("missing X-GitHub-Event header".to_owned()),
             None,
+            Vec::new(),
         ));
     };
     let event_name = match database::queries::github_webhook_deliveries::WebhookEventName::parse(
@@ -909,6 +920,7 @@ async fn ingest_github_webhook_inner(
             return Ok((
                 IngestWebhookOutcome::BadRequest(format!("X-GitHub-Event: {error}")),
                 None,
+                Vec::new(),
             ));
         },
     };
@@ -922,12 +934,12 @@ async fn ingest_github_webhook_inner(
                 %error,
                 "rejected malformed GitHub webhook payload"
             );
-            return Ok((IngestWebhookOutcome::BadRequest(error.to_string()), None));
+            return Ok((IngestWebhookOutcome::BadRequest(error.to_string()), None, Vec::new()));
         },
     };
 
     let shared = std::sync::Arc::new((delivery_id, event_name, parsed, trusted_senders.clone()));
-    let (outcome, project_slug) = pool
+    let (outcome, project_slug, superseded_events) = pool
         .write(async move |connection| {
             let shared = std::sync::Arc::clone(&shared);
             let (delivery_id_ref, event_name_ref, parsed_ref, trusted_senders) = &*shared;
@@ -950,6 +962,7 @@ async fn ingest_github_webhook_inner(
                         delivery_id: delivery_id_ref.as_str().to_owned(),
                     },
                     None,
+                    Vec::new(),
                 ));
             }
 
@@ -967,6 +980,7 @@ async fn ingest_github_webhook_inner(
                             reason: reason.to_string(),
                         },
                         None,
+                        Vec::new(),
                     ));
                 },
                 project_config::ParsedWebhookEvent::Event(event) => event,
@@ -986,6 +1000,7 @@ async fn ingest_github_webhook_inner(
                         reason,
                     },
                     None,
+                    Vec::new(),
                 ));
             };
             let Ok(repo_id_i64) = i64::try_from(raw_repo_id.get()) else {
@@ -1002,6 +1017,7 @@ async fn ingest_github_webhook_inner(
                         reason,
                     },
                     None,
+                    Vec::new(),
                 ));
             };
             let Ok(repo_id) = database::types::PositiveBigint::try_from(repo_id_i64) else {
@@ -1012,6 +1028,7 @@ async fn ingest_github_webhook_inner(
                         reason,
                     },
                     None,
+                    Vec::new(),
                 ));
             };
 
@@ -1032,6 +1049,7 @@ async fn ingest_github_webhook_inner(
                         reason,
                     },
                     None,
+                    Vec::new(),
                 ));
             };
             let project_slug = Some(project.slug.clone());
@@ -1049,6 +1067,7 @@ async fn ingest_github_webhook_inner(
                         reason,
                     },
                     project_slug,
+                    Vec::new(),
                 ));
             }
             if project.installation_id.is_none() {
@@ -1071,6 +1090,7 @@ async fn ingest_github_webhook_inner(
                         reason,
                     },
                     project_slug,
+                    Vec::new(),
                 ));
             }
 
@@ -1094,6 +1114,7 @@ async fn ingest_github_webhook_inner(
                         reason,
                     },
                     project_slug,
+                    Vec::new(),
                 ));
             }
 
@@ -1120,6 +1141,7 @@ async fn ingest_github_webhook_inner(
                         reason,
                     },
                     project_slug,
+                    Vec::new(),
                 ));
             }
 
@@ -1139,6 +1161,7 @@ async fn ingest_github_webhook_inner(
                         reason,
                     },
                     project_slug,
+                    Vec::new(),
                 ));
             }
 
@@ -1158,12 +1181,15 @@ async fn ingest_github_webhook_inner(
                             reason,
                         },
                         project_slug,
+                        Vec::new(),
                     ));
                 },
             };
 
             assert_eq!(create_input.project_id, project.id);
             assert!(is_github_triggered(create_input.trigger.event()));
+
+            let superseded_refs = superseded_ref_names(&project, event, &create_input.ref_name);
 
             if let Some(existing_run_id) =
                 database::queries::ci_runs::find_github_webhook_run_for_commit(
@@ -1182,12 +1208,16 @@ async fn ingest_github_webhook_inner(
                     head_sha = create_input.head_sha.as_str(),
                     "deduplicated GitHub webhook against existing run for commit"
                 );
+                requeue_superseded_run(connection, existing_run_id).await?;
+                let superseded_events =
+                    supersede_queued_runs(connection, existing_run_id, &superseded_refs).await?;
                 return Ok((
                     IngestWebhookOutcome::Deduplicated {
                         delivery_id: delivery_id_ref.as_str().to_owned(),
                         run_id: existing_run_id,
                     },
                     project_slug,
+                    superseded_events,
                 ));
             }
 
@@ -1208,6 +1238,7 @@ async fn ingest_github_webhook_inner(
                             reason,
                         },
                         project_slug,
+                        Vec::new(),
                     ));
                 },
             };
@@ -1215,6 +1246,8 @@ async fn ingest_github_webhook_inner(
                 unreachable!("webhook run creates exactly one job");
             };
             enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
+            let superseded_events =
+                supersede_queued_runs(connection, run_with_jobs.run.id, &superseded_refs).await?;
             tracing::info!(
                 delivery_id = delivery_id_ref.as_str(),
                 event = event_name_ref.as_str(),
@@ -1232,6 +1265,7 @@ async fn ingest_github_webhook_inner(
                     job_id: job.id,
                 }),
                 project_slug,
+                superseded_events,
             ))
         })
         .await?;
@@ -1253,7 +1287,93 @@ async fn ingest_github_webhook_inner(
         | IngestWebhookOutcome::Ignored { .. }
         | IngestWebhookOutcome::Rejected { .. } => {},
     }
-    Ok((outcome, project_slug))
+    Ok((outcome, project_slug, superseded_events))
+}
+
+fn superseded_ref_names(
+    project: &database::queries::ci_projects::Project,
+    event: &project_config::WebhookEvent,
+    event_ref: &database::types::ci::GitRefName,
+) -> Vec<database::types::ci::GitRefName> {
+    let branch = match event {
+        project_config::WebhookEvent::Push(push) => Some(push.branch()),
+        project_config::WebhookEvent::PullRequest(pull_request) => {
+            pull_request.head_branch().filter(|_| pull_request.is_same_repository())
+        },
+    };
+    if branch == Some(&*project.default_branch) {
+        return Vec::new();
+    }
+    let mut ref_names = vec![event_ref.clone()];
+    if let Some(branch) = branch
+        && let Ok(branch_ref) =
+            database::types::ci::GitRefName::parse(format!("refs/heads/{branch}"))
+        && branch_ref != *event_ref
+    {
+        ref_names.push(branch_ref);
+    }
+    ref_names
+}
+
+async fn supersede_queued_runs(
+    connection: &mut database::WriteConnection<'_>,
+    replacing_run_id: database::types::RunId,
+    ref_names: &[database::types::ci::GitRefName],
+) -> Result<Vec<crate::metrics::TerminalJobEvent>, database::Error> {
+    let superseded = database::queries::ci_runs::supersede_queued_webhook_runs(
+        connection,
+        replacing_run_id,
+        ref_names,
+    )
+    .await?;
+    let mut events = Vec::with_capacity(superseded.len());
+    for cancelled in &superseded {
+        tracing::info!(
+            run_id = *cancelled.run.run.id,
+            replacing_run_id = *replacing_run_id,
+            ref_name = cancelled.run.run.ref_name.as_str(),
+            "cancelled queued run superseded by a newer commit"
+        );
+        events.extend(
+            crate::ci_runs::conclude_cancelled_run(
+                connection,
+                &cancelled.run,
+                &cancelled.newly_cancelled,
+            )
+            .await?,
+        );
+    }
+    Ok(events)
+}
+
+async fn requeue_superseded_run(
+    connection: &mut database::WriteConnection<'_>,
+    run_id: database::types::RunId,
+) -> Result<(), database::Error> {
+    let Some(existing) = database::queries::ci_runs::get_run(connection, run_id).await? else {
+        unreachable!("run {} was found earlier in this serializable transaction", *run_id);
+    };
+    if !matches!(
+        existing.run.lifecycle,
+        database::queries::ci_runs::RunLifecycle::Cancelled {
+            reason: database::types::ci::RunCancelReason::Superseded,
+            ..
+        }
+    ) {
+        return Ok(());
+    }
+    for job in &existing.jobs {
+        let outcome = database::queries::ci_runs::rerun_job(connection, job.id).await?;
+        if let database::queries::ci_runs::RerunJobOutcome::Requeued { job, .. } = outcome {
+            tracing::info!(
+                run_id = *run_id,
+                job_id = *job.id,
+                "requeued superseded run because a ref points at its commit again"
+            );
+            enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
+        }
+    }
+    Ok(())
 }
 
 fn build_create_run_input(
@@ -1532,6 +1652,8 @@ mod tests {
                         .unwrap(),
                     github_repo_id: Some(database::types::PositiveBigint::try_from(1001).unwrap()),
                     installation_id: Some(database::types::PositiveBigint::try_from(77).unwrap()),
+                    default_branch: database::types::NonEmptyText::try_from("main".to_owned())
+                        .unwrap(),
                     visibility: database::types::ci::ProjectVisibility::Private,
                     mode,
                     trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
