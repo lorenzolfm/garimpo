@@ -2,6 +2,7 @@ const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) async fn lead(
     outbox_database: database_runtime::Database,
+    reaper_database: database_runtime::Database,
     sessions: database_runtime::Sessions,
     outbox_addresses: Vec<garimpo::outbox::Address>,
     draining: stop::Draining,
@@ -36,6 +37,10 @@ pub(crate) async fn lead(
     let mut tasks = stop::Tasks::new();
     tasks.spawn("leader gauges", |stop| async move {
         garimpo::metrics::gauges(outbox_database, outbox_addresses, stop).await;
+        Ok(())
+    });
+    tasks.spawn("ci lease reaper", |stop| async move {
+        garimpo::reaper::run(reaper_database, stop).await;
         Ok(())
     });
     let cut_short = tokio::select! {

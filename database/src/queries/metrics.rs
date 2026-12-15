@@ -43,6 +43,12 @@ pub struct WorkerStatusCount {
     pub workers: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverdueJobLeases {
+    pub count: u64,
+    pub oldest_overdue_seconds: Option<u64>,
+}
+
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
 struct ProjectSlugRow {
@@ -69,6 +75,19 @@ struct WorkerStatusCountRow {
     #[diesel(select_expression = diesel::dsl::count_star())]
     #[diesel(select_expression_type = diesel::dsl::count_star)]
     workers: i64,
+}
+
+type MinLeaseExpiresAt = diesel::helper_types::min<crate::schema::jobs::lease_expires_at>;
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+struct OverdueJobLeasesRow {
+    #[diesel(select_expression = diesel::dsl::count_star())]
+    #[diesel(select_expression_type = diesel::dsl::count_star)]
+    jobs: i64,
+    #[diesel(select_expression = diesel::dsl::min(crate::schema::jobs::lease_expires_at))]
+    #[diesel(select_expression_type = MinLeaseExpiresAt)]
+    oldest_lease_expires_at: Option<time::OffsetDateTime>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -152,6 +171,35 @@ pub async fn count_workers_by_status(
             WorkerStatusCount { status: row.status, workers }
         })
         .collect())
+}
+
+pub async fn count_overdue_job_leases(
+    connection: &mut crate::ReadConnection<'_>,
+    overdue_after: std::time::Duration,
+) -> Result<OverdueJobLeases, crate::Error> {
+    assert!(!overdue_after.is_zero(), "overdue_after must be positive");
+    let overdue_after = time::Duration::try_from(overdue_after)
+        .unwrap_or_else(|_| unreachable!("bounded overdue_after fits in time::Duration"));
+    let now = connection.now().get();
+    let cutoff = now - overdue_after;
+    let row: OverdueJobLeasesRow = crate::schema::jobs::table
+        .filter(crate::schema::jobs::state.eq_any([
+            crate::types::JobState::Leased,
+            crate::types::JobState::Running,
+            crate::types::JobState::Stopping,
+        ]))
+        .filter(crate::schema::jobs::lease_expires_at.lt(cutoff))
+        .select(OverdueJobLeasesRow::as_select())
+        .load_one(connection)
+        .await?;
+    let count = u64::try_from(row.jobs).unwrap_or_else(|_| unreachable!("{}", row.jobs));
+    let oldest_overdue_seconds = row.oldest_lease_expires_at.map(|oldest| {
+        let overdue = now - oldest;
+        assert!(overdue.is_positive(), "overdue lease {oldest} must predate {now}");
+        u64::try_from(overdue.whole_seconds()).unwrap_or_else(|_| unreachable!("{overdue}"))
+    });
+    assert_eq!(count > 0, oldest_overdue_seconds.is_some());
+    Ok(OverdueJobLeases { count, oldest_overdue_seconds })
 }
 
 pub async fn get_project_slug(

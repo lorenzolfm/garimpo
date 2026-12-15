@@ -1,0 +1,34 @@
+use tracing::Instrument as _;
+
+pub const INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+const _: () = assert!(!INTERVAL.is_zero());
+
+pub async fn run(database: database_runtime::Database, stop: stop::Stop) {
+    let pool = database.pool();
+    loop {
+        let span = tracing::info_span!("ci lease reap");
+        let reap = database::within(database::Budget::of(1), features::ci_runs::reap_stale(&pool))
+            .instrument(span);
+        let reaped = tokio::select! {
+            () = stop.closed() => return,
+            reaped = reap => reaped,
+        };
+        match reaped {
+            Ok(reaped) => {
+                if reaped.offline_workers > 0 || reaped.expired_leases > 0 {
+                    tracing::info!(
+                        offline_workers = reaped.offline_workers,
+                        expired_leases = reaped.expired_leases,
+                        "marked silent workers offline and ended the job leases past their expiry"
+                    );
+                }
+            },
+            Err(error) => tracing::warn!(%error, "the leader's lease reaper failed"),
+        }
+        tokio::select! {
+            () = stop.closed() => return,
+            () = tokio::time::sleep(INTERVAL) => {},
+        }
+    }
+}

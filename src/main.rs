@@ -357,8 +357,12 @@ async fn serve(
         tasks.spawn("admin gRPC", |stop| {
             serve::admin_grpc(admin_grpc, admin, admin_draining, stop.closed())
         });
-        let (leader_outbox, leader_sessions, leader_draining) =
-            (databases.outbox.clone(), databases.sessions.clone(), draining.clone());
+        let (leader_outbox, leader_reaper, leader_sessions, leader_draining) = (
+            databases.outbox.clone(),
+            databases.crons.clone(),
+            databases.sessions.clone(),
+            draining.clone(),
+        );
         let (cron_context, crons_draining) = (
             garimpo::cron::Context {
                 database: databases.crons.clone(),
@@ -399,7 +403,14 @@ async fn serve(
             });
         }
         tasks.spawn("leader", |stop| {
-            leader::lead(leader_outbox, leader_sessions, outbox_addresses, leader_draining, stop)
+            leader::lead(
+                leader_outbox,
+                leader_reaper,
+                leader_sessions,
+                outbox_addresses,
+                leader_draining,
+                stop,
+            )
         });
 
         let signal = tokio::select! {

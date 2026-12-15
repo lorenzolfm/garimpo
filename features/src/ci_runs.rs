@@ -373,7 +373,7 @@ pub struct Reaped {
 }
 
 pub async fn reap_stale(pool: &database::Pool) -> Result<Reaped, database::Error> {
-    let (reaped, expired_ids, events) = pool
+    let (reaped, expired_details, expired_ids, events) = pool
         .write(async move |connection| {
             let offline_workers = database::queries::ci_workers::mark_stale_workers_offline(
                 connection,
@@ -413,10 +413,25 @@ pub async fn reap_stale(pool: &database::Pool) -> Result<Reaped, database::Error
                 .iter()
                 .map(|terminated| (terminated.run_id, terminated.job_id))
                 .collect();
-            Ok((Reaped { offline_workers, expired_leases: expired.total }, expired_ids, events))
+            Ok((
+                Reaped { offline_workers, expired_leases: expired.total },
+                expired.details,
+                expired_ids,
+                events,
+            ))
         })
         .await?;
     assert_eq!(expired_ids.len(), events.len());
+    for detail in &expired_details {
+        if detail.expired_for > crate::metrics::OVERDUE_LEASE_AFTER {
+            tracing::warn!(
+                run_id = *detail.run_id,
+                job_id = *detail.job_id,
+                overdue_seconds = detail.expired_for.as_secs(),
+                "reaped job lease more than a minute past its expiry"
+            );
+        }
+    }
     for (&(run_id, job_id), event) in expired_ids.iter().zip(&events) {
         tracing::warn!(
             run_id = *run_id,

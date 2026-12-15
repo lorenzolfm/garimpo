@@ -528,6 +528,9 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         ])
     );
 
+    let overdue_gauge = u64_gauge_points(&snapshot, features::metrics::JOBS_LEASES_OVERDUE);
+    assert_eq!(overdue_gauge, vec![(bt(&[]), 0)]);
+
     let completed_counts: std::collections::BTreeMap<_, _> =
         u64_counter_points(&snapshot, features::metrics::JOBS_COMPLETED).into_iter().collect();
     assert_eq!(
@@ -629,6 +632,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
     ]);
     let domain_names = std::collections::BTreeSet::from([
         features::metrics::JOBS,
+        features::metrics::JOBS_LEASES_OVERDUE,
         features::metrics::WORKERS,
         features::metrics::JOBS_COMPLETED,
         features::metrics::JOB_QUEUE_WAIT,
@@ -901,6 +905,9 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
     features::metrics::sample_domain_gauges(&pool, &mut gauges).await.unwrap();
     let snapshot = latest_resource_metrics(&meters, &exporter);
 
+    let overdue_gauge = u64_gauge_points(&snapshot, features::metrics::JOBS_LEASES_OVERDUE);
+    assert_eq!(overdue_gauge, vec![(bt(&[]), 0)]);
+
     let completed_counts: std::collections::BTreeMap<_, _> =
         u64_counter_points(&snapshot, features::metrics::JOBS_COMPLETED).into_iter().collect();
     for (check_name, state) in [
@@ -1088,4 +1095,244 @@ async fn dag_child_queue_wait_excludes_upstream_runtime() {
         "DAG child queue wait must exclude upstream 10-minute build runtime, got {}s",
         queue_wait[0].sum
     );
+}
+
+type BTreeMap<K, V> = std::collections::BTreeMap<K, V>;
+type WarnEvent = (String, BTreeMap<String, String>);
+
+#[derive(Clone, Default)]
+struct WarnCapture(std::sync::Arc<std::sync::Mutex<Vec<WarnEvent>>>);
+
+struct EventFields {
+    message: Option<String>,
+    fields: BTreeMap<String, String>,
+}
+
+impl tracing::field::Visit for EventFields {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.fields.insert(field.name().to_owned(), value.to_string());
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.fields.insert(field.name().to_owned(), value.to_string());
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.message = Some(value.to_owned());
+        } else {
+            self.fields.insert(field.name().to_owned(), value.to_owned());
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = Some(format!("{value:?}"));
+        } else {
+            self.fields.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCapture {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if *event.metadata().level() != tracing::Level::WARN {
+            return;
+        }
+        let mut visitor = EventFields { message: None, fields: BTreeMap::new() };
+        event.record(&mut visitor);
+        if let Some(message) = visitor.message {
+            self.0.lock().unwrap().push((message, visitor.fields));
+        }
+    }
+}
+
+impl WarnCapture {
+    fn install() -> (Self, tracing::subscriber::DefaultGuard) {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let capture = Self::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        (capture, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn take(&self) -> Vec<WarnEvent> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+#[tokio::test]
+async fn overdue_job_leases_past_a_minute_record_gauge_and_warn_in_logs() {
+    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+    let meters =
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+    opentelemetry::global::set_meter_provider(meters.clone());
+
+    let test_database = database::testing::test_database().await;
+    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+    let pool =
+        database::testing::pool(test_database.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+            .unwrap();
+
+    let database::queries::ci_projects::UpsertProjectOutcome::Upserted(project) =
+        features::ci_projects::upsert_project(
+            &pool,
+            &database::queries::ci_projects::UpsertProjectInput {
+                slug: database::types::ci::CiSlug::parse("overdue-proj").unwrap(),
+                github_owner: database::types::ci::GithubLogin::parse("lorenzolfm").unwrap(),
+                github_repo: database::types::ci::GithubRepoName::parse("overdue-proj").unwrap(),
+                github_repo_id: database::types::PositiveBigint::try_from(REPO_ID + 3).unwrap(),
+                installation_id: database::types::PositiveBigint::try_from(INSTALLATION_ID)
+                    .unwrap(),
+                visibility: database::types::ci::ProjectVisibility::Public,
+                trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+                default_labels: database::types::ci::Labels::empty(),
+                config_override_toml: None,
+                cache_name: None,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("project upsert must succeed");
+    };
+
+    let issued = features::ci_workers::create_pairing_token(
+        &pool,
+        &database::types::ci::Labels::empty(),
+        None,
+        database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_secs(
+            600,
+        ))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let features::ci_workers::PairOutcome::Paired { worker, .. } =
+        features::ci_workers::pair_worker(
+            &pool,
+            issued.token.as_str(),
+            database::types::ci::WorkerName::parse("overdue-worker").unwrap(),
+            database::types::ci::WorkerTarget::X86_64Linux,
+            database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(4).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(8_192).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(20_000).unwrap(),
+            },
+            database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Available { eval_jobs: false },
+                false,
+                false,
+                false,
+            ),
+            database::types::ci::Labels::empty(),
+            database::types::ci::MaxConcurrency::try_new(4).unwrap(),
+            true,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("worker pairing must succeed");
+    };
+
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .batch_execute(&format!(
+            "INSERT INTO runs (
+               public_id, project_id, trigger_event, ref_name, head_sha, actor, state, version,
+               created_at, started_at, updated_at
+             ) VALUES (
+               '01950000-0000-7000-8000-000000000401', {}, 'manual', 'refs/heads/main',
+               '{HEAD_SHA}', 'lorenzolfm', 'running', 1,
+               now() - interval '10 minutes', now() - interval '10 minutes', now()
+             );
+             INSERT INTO jobs (
+               public_id, run_id, name, kind, depends_on, required_arch, required_labels,
+               spec_json, state, attempt, max_attempts, worker_id, lease_id, lease_expires_at,
+               summary_json, created_at, started_at, updated_at
+             ) VALUES (
+               '01950000-0000-7000-8000-000000000402',
+               (SELECT id FROM runs WHERE public_id = '01950000-0000-7000-8000-000000000401'),
+               'recent-expired', 'step', '{{}}', 'x86_64', '{{}}', '{{}}',
+               'running', 1, 1, {}, 1, now() - interval '30 seconds', '{{}}',
+               now() - interval '10 minutes', now() - interval '5 minutes', now()
+             );",
+            *project.id, *worker.id
+        ))
+        .await
+        .unwrap();
+
+    let (warns, _guard) = WarnCapture::install();
+    let mut gauges = features::metrics::DomainGauges::new();
+
+    features::metrics::sample_domain_gauges(&pool, &mut gauges).await.unwrap();
+    let under_minute = latest_resource_metrics(&meters, &exporter);
+    assert_eq!(
+        u64_gauge_points(&under_minute, features::metrics::JOBS_LEASES_OVERDUE),
+        vec![(bt(&[]), 0)]
+    );
+    assert_eq!(warns.take(), Vec::<WarnEvent>::new());
+
+    client
+        .batch_execute(&format!(
+            "INSERT INTO jobs (
+               public_id, run_id, name, kind, depends_on, required_arch, required_labels,
+               spec_json, state, attempt, max_attempts, worker_id, lease_id, lease_expires_at,
+               summary_json, created_at, started_at, updated_at
+             ) VALUES
+             (
+               '01950000-0000-7000-8000-000000000403',
+               (SELECT id FROM runs WHERE public_id = '01950000-0000-7000-8000-000000000401'),
+               'overdue-running', 'step', '{{}}', 'x86_64', '{{}}', '{{}}',
+               'running', 1, 1, {}, 1, now() - interval '90 seconds', '{{}}',
+               now() - interval '10 minutes', now() - interval '5 minutes', now()
+             ),
+             (
+               '01950000-0000-7000-8000-000000000404',
+               (SELECT id FROM runs WHERE public_id = '01950000-0000-7000-8000-000000000401'),
+               'overdue-leased', 'step', '{{}}', 'x86_64', '{{}}', '{{}}',
+               'leased', 1, 2, {}, 1, now() - interval '125 seconds', '{{}}',
+               now() - interval '10 minutes', NULL, now()
+             );",
+            *worker.id, *worker.id
+        ))
+        .await
+        .unwrap();
+
+    features::metrics::sample_domain_gauges(&pool, &mut gauges).await.unwrap();
+    let past_minute = latest_resource_metrics(&meters, &exporter);
+    assert_eq!(
+        u64_gauge_points(&past_minute, features::metrics::JOBS_LEASES_OVERDUE),
+        vec![(bt(&[]), 2)]
+    );
+    let gauge_warns = warns.take();
+    assert_eq!(gauge_warns.len(), 1, "{gauge_warns:?}");
+    assert_eq!(gauge_warns[0].0, "job leases are more than a minute past their expiry");
+    assert_eq!(gauge_warns[0].1.get("overdue_leases").map(String::as_str), Some("2"));
+    let oldest: u64 = gauge_warns[0].1.get("oldest_overdue_seconds").unwrap().parse().unwrap();
+    assert!(oldest >= 120, "oldest overdue seconds must be >= 120, got {oldest}");
+
+    let reaped = features::ci_runs::reap_stale(&pool).await.unwrap();
+    assert_eq!(reaped.expired_leases, 3);
+    let reap_warns = warns.take();
+    let late_reap_warns: Vec<_> = reap_warns
+        .iter()
+        .filter(|(message, _)| message == "reaped job lease more than a minute past its expiry")
+        .collect();
+    assert_eq!(late_reap_warns.len(), 2, "{reap_warns:?}");
+
+    features::metrics::sample_domain_gauges(&pool, &mut gauges).await.unwrap();
+    let after_reap = latest_resource_metrics(&meters, &exporter);
+    assert_eq!(
+        u64_gauge_points(&after_reap, features::metrics::JOBS_LEASES_OVERDUE),
+        vec![(bt(&[]), 0)]
+    );
+    assert_eq!(warns.take(), Vec::<WarnEvent>::new());
 }
