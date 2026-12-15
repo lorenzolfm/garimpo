@@ -123,6 +123,7 @@ impl GitMirrorLocks {
 
 pub struct Context {
     pub client: Client,
+    pub host_nix_system: crate::NixSystem,
     pub options: crate::options::RunOptions,
     pub runtime_env: crate::secrets::WorkerRuntimeEnv,
     pub nix_daemon: Option<crate::nix_daemon::DaemonSocket>,
@@ -596,6 +597,7 @@ pub async fn serve_with_runtime(
         client: crate::proto::worker_service_client::WorkerServiceClient::with_interceptor(
             channel, bearer,
         ),
+        host_nix_system: host.nix_system(),
         runtime_env,
         nix_daemon,
         nix_daemon_health: crate::nix_daemon::DaemonHealth::default(),

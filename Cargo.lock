@@ -1033,6 +1033,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -1044,6 +1045,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]
@@ -2490,6 +2492,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "pin-project-lite",
+ "serde_json",
  "tokio",
  "tonic",
  "tower",
