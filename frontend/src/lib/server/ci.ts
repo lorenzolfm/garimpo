@@ -231,7 +231,7 @@ export async function listProjects(): Promise<Project[]> {
 
 export async function listUndeclaredRepos(): Promise<ListUndeclaredReposResponse> {
   const client = control();
-  return unary(client, client.listUndeclaredRepos, {});
+  return unary(client, client.listUndeclaredRepos, {}, { timeoutMs: 10_000 });
 }
 
 export async function listWorkers(): Promise<Worker[]> {
@@ -354,14 +354,6 @@ export function workerView(worker: Worker): WorkerView {
     lastHeartbeatAt: iso(worker.lastHeartbeatAt),
     revokedAt: iso(worker.revokedAt),
   };
-}
-
-export async function projectSlugs(): Promise<Record<string, string>> {
-  const slugs: Record<string, string> = {};
-  for (const project of await listProjects()) {
-    slugs[project.id.toString()] = project.slug;
-  }
-  return slugs;
 }
 
 function requireIso(timestamp: Timestamp | undefined, field: string): string {

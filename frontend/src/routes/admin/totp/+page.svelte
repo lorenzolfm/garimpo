@@ -1,54 +1,37 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import { onDestroy } from "svelte";
+  import { CopyButton } from "$lib/components/ui";
   import type { ActionData } from "./$types";
 
   type EnrollmentData = NonNullable<NonNullable<ActionData>["enrollment"]>;
 
   let { form }: { form: ActionData } = $props();
 
-  let enrollment = $state<EnrollmentData | null>(null);
+  let persistedEnrollment = $state<EnrollmentData | null>(null);
+  const enrollment = $derived.by((): EnrollmentData | null => {
+    if (form?.enrollment) {
+      return form.enrollment;
+    }
+    if (form?.recoveryCodes || form?.removed || form?.alreadyEnabled) {
+      return null;
+    }
+    return persistedEnrollment;
+  });
   let removeSecondFactorKind = $state<"totp" | "recovery">("totp");
   let enrolling = $state(false);
   let confirming = $state(false);
   let removing = $state(false);
-  let copiedLabel = $state<string | null>(null);
-  let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
   $effect(() => {
     if (form?.enrollment) {
-      enrollment = form.enrollment;
+      persistedEnrollment = form.enrollment;
     } else if (form?.recoveryCodes || form?.removed || form?.alreadyEnabled) {
-      enrollment = null;
+      persistedEnrollment = null;
     }
     if (form?.removeSecondFactorKind) {
       removeSecondFactorKind = form.removeSecondFactorKind;
     }
   });
-
-  onDestroy(() => {
-    if (copyTimer !== null) {
-      clearTimeout(copyTimer);
-    }
-  });
-
-  async function copyText(label: string, value: string) {
-    try {
-      await navigator.clipboard.writeText(value);
-      copiedLabel = label;
-      if (copyTimer !== null) {
-        clearTimeout(copyTimer);
-      }
-      copyTimer = setTimeout(() => {
-        if (copiedLabel === label) {
-          copiedLabel = null;
-        }
-        copyTimer = null;
-      }, 2_000);
-    } catch {
-      copiedLabel = null;
-    }
-  }
 </script>
 
 <section class="mx-auto max-w-2xl space-y-8">
@@ -109,14 +92,14 @@
             Save these one-time recovery codes now. They will not be displayed again.
           </p>
         </div>
-        <button
-          type="button"
-          onclick={() => copyText("recovery", form.recoveryCodes.join("\n"))}
+        <CopyButton
+          value={form.recoveryCodes.join("\n")}
+          label="Copy all"
+          statusMessage="Recovery codes copied"
+          errorMessage="Could not copy recovery codes"
           class="rounded border border-emerald-500/40 bg-emerald-900/40 px-3 py-1.5 text-xs
                  font-medium text-emerald-200 hover:bg-emerald-900/70"
-        >
-          {copiedLabel === "recovery" ? "Copied" : "Copy all"}
-        </button>
+        />
       </div>
 
       <ul class="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -185,13 +168,14 @@
                 <span class="text-xs font-medium uppercase tracking-wider text-zinc-400">
                   Secret Key (Base32)
                 </span>
-                <button
-                  type="button"
-                  onclick={() => copyText("secret", enrollment?.secret ?? "")}
-                  class="text-xs text-amber-400 hover:text-amber-300"
-                >
-                  {copiedLabel === "secret" ? "Copied" : "Copy secret"}
-                </button>
+                <CopyButton
+                  value={enrollment.secret}
+                  label="Copy secret"
+                  statusMessage="Secret key copied"
+                  errorMessage="Could not copy secret key"
+                  class="inline-flex min-h-9 items-center rounded px-2 text-xs font-medium
+                         text-amber-400 transition-colors hover:bg-zinc-800/60 hover:text-amber-300"
+                />
               </div>
               <div
                 class="break-all rounded border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono
@@ -207,13 +191,14 @@
               <span class="text-xs font-medium uppercase tracking-wider text-zinc-400">
                 otpauth URI
               </span>
-              <button
-                type="button"
-                onclick={() => copyText("uri", enrollment?.otpauthUri ?? "")}
-                class="text-xs text-amber-400 hover:text-amber-300"
-              >
-                {copiedLabel === "uri" ? "Copied" : "Copy URI"}
-              </button>
+              <CopyButton
+                value={enrollment.otpauthUri}
+                label="Copy URI"
+                statusMessage="otpauth URI copied"
+                errorMessage="Could not copy otpauth URI"
+                class="inline-flex min-h-9 items-center rounded px-2 text-xs font-medium
+                       text-amber-400 transition-colors hover:bg-zinc-800/60 hover:text-amber-300"
+              />
             </div>
             <div
               class="break-all rounded border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono
@@ -280,7 +265,8 @@
               autocomplete="one-time-code"
               placeholder="123456"
               class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-sm
-                     text-zinc-100 placeholder-zinc-500 focus:border-amber-400 focus:outline-none"
+                     text-zinc-100 placeholder:text-fg-muted focus:border-amber-400
+                     focus:outline-none"
             />
           </div>
 
@@ -389,7 +375,8 @@
             autocomplete={removeSecondFactorKind === "totp" ? "one-time-code" : "off"}
             placeholder={removeSecondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
             class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-sm
-                   text-zinc-100 placeholder-zinc-500 focus:border-amber-400 focus:outline-none"
+                   text-zinc-100 placeholder:text-fg-muted focus:border-amber-400
+                   focus:outline-none"
           />
         </div>
       </div>

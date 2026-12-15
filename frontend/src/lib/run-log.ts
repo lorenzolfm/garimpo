@@ -1,4 +1,4 @@
-import type { LogChunkView, LogStreamName } from "$lib/runs";
+import { streamBadge, type LogChunkView, type LogStreamBadge, type LogStreamName } from "$lib/runs";
 
 export type LogSegment = { stream: LogStreamName; text: string };
 export type JobLog = { segments: LogSegment[]; bytes: number };
@@ -59,6 +59,53 @@ export function appendSegment(
   } else {
     segments.push({ stream, text });
   }
+}
+
+export function hasJobLogOutput(log: JobLog | undefined): boolean {
+  if (log === undefined) {
+    return false;
+  }
+  if (!Number.isInteger(log.bytes) || log.bytes < 0) {
+    throw new Error(
+      `Invariant violation: log.bytes must be a non-negative integer, got ${log.bytes}`,
+    );
+  }
+  return log.segments.some((segment) => segment.text.length > 0);
+}
+
+export function joinJobLogText(log: JobLog | undefined): string {
+  if (log === undefined) {
+    return "";
+  }
+  if (!Number.isInteger(log.bytes) || log.bytes < 0) {
+    throw new Error(
+      `Invariant violation: log.bytes must be a non-negative integer, got ${log.bytes}`,
+    );
+  }
+  if (log.segments.length === 0) {
+    return "";
+  }
+  return log.segments.map((segment) => segment.text).join("");
+}
+
+export function segmentStreamBadge(
+  segments: readonly LogSegment[],
+  index: number,
+): LogStreamBadge | null {
+  if (!Number.isInteger(index) || index < 0 || index >= segments.length) {
+    throw new Error(
+      `Invariant violation: segment index ${index} out of bounds for length ${segments.length}`,
+    );
+  }
+  const current = segments[index];
+  const badge = streamBadge(current.stream);
+  if (badge === null) {
+    return null;
+  }
+  if (index > 0 && segments[index - 1].stream === current.stream) {
+    return null;
+  }
+  return badge;
 }
 
 export function groupByJob(chunks: DecodedChunk[]): Map<string, JobLog> {

@@ -26,6 +26,10 @@
       cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
       inherit (cargoToml.package) version;
 
+      sharedCi = (import ./prototypes/shared-ci/flake.nix).outputs {
+        inherit nixpkgs;
+      };
+
       build =
         system:
         let
@@ -377,25 +381,55 @@
 
           clippyFuzzRun = "-p fuzz --features libfuzzer --lib --bins";
 
-          isolatedCrates = [
-            "artifacts"
-            "blind_index"
-            "garimpo-worker"
-            "database"
-            "features"
-            "fuzz"
-            "handlers"
-            "keytext"
-            "password"
-            "project_config"
-            "runner"
-            "scheduler"
-            "seal"
-            "sentinel"
-            "stop"
-            "totp"
-            "webauthn"
-          ];
+          isolatedCrates =
+            let
+              inherit (pkgs) lib;
+              inherit (lib) assertMsg;
+              members = cargoToml.workspace.members or null;
+              isRelativeMember =
+                member:
+                builtins.isString member
+                && builtins.match ".*[*?[].*" member == null
+                && lib.all (segment: segment != "" && segment != "..") (lib.splitString "/" member);
+              memberDirs = lib.unique (lib.optional (cargoToml ? package) "." ++ members);
+              crateFromMember =
+                member:
+                let
+                  dir = if member == "." then ./. else ./. + "/${member}";
+                  file = "${member}/Cargo.toml";
+                  manifestPath = dir + "/Cargo.toml";
+                  manifest = builtins.fromTOML (builtins.readFile manifestPath);
+                  package = manifest.package or null;
+                  name = package.name or null;
+                  autolib = package.autolib or true;
+                  hasExplicitLib = manifest ? lib;
+                  hasLib = hasExplicitLib || (autolib && builtins.pathExists (dir + "/src/lib.rs"));
+                in
+                assert assertMsg (builtins.pathExists manifestPath)
+                  "Cargo.toml: workspace member '${member}' has no Cargo.toml";
+                assert assertMsg (builtins.isAttrs package) "${file}: missing [package] table";
+                assert assertMsg (builtins.isString name) "${file}: missing package.name";
+                assert assertMsg (
+                  builtins.match "[A-Za-z_][A-Za-z0-9_-]*" name != null
+                ) "${file}: invalid package.name '${name}'";
+                assert assertMsg (builtins.isBool autolib) "${file}: package.autolib isn't a bool";
+                assert assertMsg (
+                  !hasExplicitLib || builtins.isAttrs manifest.lib
+                ) "${file}: [lib] must be a table";
+                lib.optional hasLib name;
+              crates = builtins.concatMap crateFromMember memberDirs;
+            in
+            assert assertMsg (builtins.isList members) "Cargo.toml: workspace.members not a list";
+            assert assertMsg (members != [ ]) "Cargo.toml: workspace.members must not be empty";
+            assert assertMsg (lib.all isRelativeMember members)
+              "Cargo.toml: workspace.members entries must be explicit relative paths without globs";
+            assert assertMsg (
+              crates != [ ]
+            ) "Cargo.toml: no workspace member has a library target for isolated clippy";
+            assert assertMsg (
+              builtins.length (lib.unique crates) == builtins.length crates
+            ) "Cargo.toml: duplicate package names in isolatedCrates";
+            crates;
 
           clippyGated = command: ''
             clippy_log="$(mktemp)"
@@ -417,7 +451,7 @@
                 runHook preBuild
                 ${clippyGated "cargoWithProfile clippy --locked ${clippyRun} -- -D warnings"}
                 ${clippyGated "cargoWithProfile clippy --locked ${clippyFuzzRun} -- -D warnings"}
-                for crate in ${pkgs.lib.concatStringsSep " " isolatedCrates}; do
+                for crate in ${pkgs.lib.escapeShellArgs isolatedCrates}; do
                   ${clippyGated ''
                     cargoWithProfile clippy --locked -p "$crate" --lib -- -D warnings
                   ''}
@@ -462,13 +496,64 @@
                 nativeBuildInputs = [ pkgs.nixfmt ];
                 src = pkgs.lib.fileset.toSource {
                   root = ./.;
-                  fileset = pkgs.lib.fileset.difference (pkgs.lib.fileset.fileFilter (
-                    file: file.hasExt "nix"
-                  ) ./.) ./prototypes;
+                  fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "nix") ./.;
                 };
               }
               ''
                 find "$src" -name '*.nix' -exec nixfmt --check {} +
+                touch "$out"
+              '';
+
+          shellcheck =
+            pkgs.runCommand "garimpo-shellcheck"
+              {
+                nativeBuildInputs = [
+                  pkgs.findutils
+                  pkgs.shellcheck
+                ];
+                src = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "sh") ./scripts;
+                };
+              }
+              ''
+                set -euo pipefail
+                mapfile -d "" sh_files < <(find "$src" -type f -name '*.sh' -print0)
+                wait "$!"
+                if [ "''${#sh_files[@]}" -eq 0 ]; then
+                  echo "shellcheck: no .sh files found under scripts/" >&2
+                  exit 1
+                fi
+                shellcheck -- "''${sh_files[@]}"
+                touch "$out"
+              '';
+
+          actionlint =
+            pkgs.runCommand "garimpo-actionlint"
+              {
+                nativeBuildInputs = [
+                  pkgs.actionlint
+                  pkgs.findutils
+                ];
+                src = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = pkgs.lib.fileset.fileFilter (
+                    file: file.hasExt "yml" || file.hasExt "yaml"
+                  ) ./.github/workflows;
+                };
+              }
+              ''
+                set -euo pipefail
+                cd "$src"
+                mapfile -d "" workflow_files < <(
+                  find .github/workflows -type f \( -name '*.yml' -o -name '*.yaml' \) -print0
+                )
+                wait "$!"
+                if [ "''${#workflow_files[@]}" -eq 0 ]; then
+                  echo "actionlint: no workflow files found under .github/workflows/" >&2
+                  exit 1
+                fi
+                actionlint -- "''${workflow_files[@]}"
                 touch "$out"
               '';
 
@@ -1192,6 +1277,17 @@
             inherit self nixpkgs pkgs;
           };
 
+          sharedCiChecks =
+            let
+              prefixed = pkgs.lib.mapAttrs' (
+                name: drv: pkgs.lib.nameValuePair "shared-ci-${name}" drv
+              ) sharedCi.checks.${system};
+            in
+            assert pkgs.lib.assertMsg (
+              prefixed != { }
+            ) "prototypes/shared-ci/flake.nix: checks.${system} is empty";
+            prefixed;
+
           runnerEntrypointBundle = import ./nix/runner-entrypoint.nix {
             inherit pkgs systems;
           };
@@ -1297,43 +1393,6 @@
               esac
             '';
           };
-        in
-        {
-          packages = {
-            inherit dev serviceClosures web;
-            garimpo = ciServer;
-            garimpo-worker = ciWorker;
-            default = ciServer;
-            runnerEntrypoint = runnerEntrypointBundle.package;
-          }
-          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            inherit image webImage;
-            workerImage = workerImageBundle.image;
-          };
-
-          checks =
-            assert mutantTimeoutOutlastsNextest;
-            assert mutantsRunDefaultProfile;
-            assert mutantsPassNoNextestConfig;
-            {
-              inherit
-                clippy
-                fmtRust
-                fmtNix
-                fmtProto
-                migrations
-                webCheck
-                ;
-              lineWidth = lineWidthCheck;
-              inherit selectExpressionsAreOneValue testOnlyQueries vulnixWhitelist;
-              runnerEntrypoint = runnerEntrypointBundle.check;
-              test = tested;
-              testPostgres = testPostgresCheck;
-            }
-            // moduleChecks
-            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-              workerImage = workerImageBundle.check;
-            };
 
           formatter = pkgs.writeShellApplication {
             name = "garimpo-fmt";
@@ -1372,6 +1431,50 @@
               echo "garimpo: rust $rust; run 'dev help' for the command set" >&2
             '';
           };
+        in
+        {
+          packages = {
+            inherit dev serviceClosures web;
+            garimpo = ciServer;
+            garimpo-worker = ciWorker;
+            default = ciServer;
+            runnerEntrypoint = runnerEntrypointBundle.package;
+          }
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            inherit image webImage;
+            workerImage = workerImageBundle.image;
+          };
+
+          checks =
+            assert mutantTimeoutOutlastsNextest;
+            assert mutantsRunDefaultProfile;
+            assert mutantsPassNoNextestConfig;
+            {
+              inherit
+                actionlint
+                clippy
+                fmtRust
+                fmtNix
+                fmtProto
+                migrations
+                shellcheck
+                webCheck
+                ;
+              lineWidth = lineWidthCheck;
+              inherit selectExpressionsAreOneValue testOnlyQueries vulnixWhitelist;
+              runnerEntrypoint = runnerEntrypointBundle.check;
+              test = tested;
+              testPostgres = testPostgresCheck;
+              devShell = shell.inputDerivation;
+              inherit formatter installGitHooks preCommitHook;
+            }
+            // moduleChecks
+            // sharedCiChecks
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+              workerImage = workerImageBundle.check;
+            };
+
+          inherit formatter shell;
         };
 
       bySystem = nixpkgs.lib.genAttrs systems build;

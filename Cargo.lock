@@ -204,6 +204,7 @@ name = "blind_index"
 version = "0.1.0"
 dependencies = [
  "blind_index",
+ "doctest_macros",
  "hmac",
  "keytext",
  "proptest",
@@ -487,6 +488,7 @@ dependencies = [
  "deadpool",
  "diesel",
  "diesel-async",
+ "doctest_macros",
  "opentelemetry",
  "opentelemetry_sdk",
  "password",
@@ -515,6 +517,7 @@ dependencies = [
  "diesel",
  "diesel-async",
  "diesel_migrations",
+ "doctest_macros",
  "futures-core",
  "opentelemetry",
  "time",
@@ -652,6 +655,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "doctest_macros"
+version = "0.1.0"
+
+[[package]]
 name = "downcast-rs"
 version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -770,6 +777,7 @@ dependencies = [
  "blind_index",
  "database",
  "diesel",
+ "doctest_macros",
  "ed25519-dalek",
  "getrandom 0.4.3",
  "indexmap",
@@ -778,8 +786,7 @@ dependencies = [
  "password",
  "project_config",
  "proptest",
- "prost",
- "prost-types",
+ "proto_build",
  "scheduler",
  "seal",
  "serde",
@@ -790,7 +797,6 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "toml",
- "tonic-prost-build",
  "totp",
  "tracing",
  "uuid",
@@ -967,6 +973,7 @@ dependencies = [
  "database_runtime",
  "deadpool",
  "diesel",
+ "doctest_macros",
  "features",
  "flate2",
  "garimpo-worker",
@@ -983,6 +990,7 @@ dependencies = [
  "password",
  "prost",
  "prost-types",
+ "proto_build",
  "ring",
  "rustls",
  "rustls-pki-types",
@@ -1002,7 +1010,6 @@ dependencies = [
  "tonic",
  "tonic-health",
  "tonic-prost",
- "tonic-prost-build",
  "tonic-reflection",
  "totp",
  "tower",
@@ -1024,6 +1031,7 @@ dependencies = [
  "base64",
  "prost",
  "prost-types",
+ "proto_build",
  "runner",
  "rustix",
  "serde",
@@ -1035,7 +1043,6 @@ dependencies = [
  "toml",
  "tonic",
  "tonic-prost",
- "tonic-prost-build",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -1144,6 +1151,7 @@ dependencies = [
  "password",
  "prost",
  "prost-types",
+ "proto_build",
  "seal",
  "serde",
  "serde_json",
@@ -1154,7 +1162,6 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tonic-prost",
- "tonic-prost-build",
  "totp",
  "tower",
  "tracing",
@@ -1680,6 +1687,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "ctutils",
+ "doctest_macros",
  "getrandom 0.4.3",
  "zeroize",
 ]
@@ -1957,6 +1965,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "proto_build"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "prost-types",
+ "tonic-prost-build",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2204,6 +2221,7 @@ name = "seal"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "doctest_macros",
  "keytext",
  "proptest",
  "seal",
@@ -2412,6 +2430,7 @@ dependencies = [
 name = "stop"
 version = "0.1.0"
 dependencies = [
+ "doctest_macros",
  "tokio",
  "tokio-util",
 ]
@@ -2797,6 +2816,7 @@ name = "totp"
 version = "0.1.0"
 dependencies = [
  "ctutils",
+ "doctest_macros",
  "getrandom 0.4.3",
  "hmac",
  "proptest",
@@ -3100,6 +3120,7 @@ name = "webauthn"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "doctest_macros",
  "ed25519-dalek",
  "getrandom 0.4.3",
  "p256",

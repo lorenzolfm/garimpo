@@ -143,7 +143,7 @@ export const handle: Handle = async ({ event, resolve }) => {
   }
 
   if (routeId === "/login") {
-    const next = safeRedirectTarget(event.url.searchParams.get("next"), "/admin");
+    const next = safeRedirectTarget(event.url.searchParams.get("next"));
     redirect(303, next);
   }
 

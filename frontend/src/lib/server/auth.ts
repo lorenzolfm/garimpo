@@ -205,7 +205,7 @@ export function clearSessionCookie(cookies: Cookies, url: URL, request: Request)
   });
 }
 
-export function safeRedirectTarget(next: unknown, fallback = "/admin"): string {
+export function safeRedirectTarget(next: unknown, fallback = "/"): string {
   invariant(
     fallback.startsWith("/") && !fallback.startsWith("//"),
     "redirect fallback must be a relative path",
