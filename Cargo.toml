@@ -67,6 +67,7 @@ database_runtime = { workspace = true, features = ["testing"] }
 deadpool = { workspace = true, features = ["managed"] }
 diesel = { workspace = true }
 flate2 = { workspace = true }
+garimpo-worker = { path = "worker" }
 hmac = { workspace = true }
 opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry-proto = { workspace = true }
