@@ -369,7 +369,7 @@
         bind:value={lookupInput}
         placeholder={data.selfPublicId}
         class="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs
-               text-zinc-100 placeholder-zinc-600 focus:border-amber-400/60 focus:outline-none
+               text-zinc-100 placeholder:text-fg-muted focus:border-amber-400/60 focus:outline-none
                sm:w-96"
       />
       <button
@@ -498,7 +498,7 @@
                     >
                       {shortRpcName(perm.method)}
                     </div>
-                    <div class="font-mono text-[11px] text-zinc-500">
+                    <div class="font-mono text-[11px] text-fg-muted">
                       {rpcServicePath(perm.method)}
                     </div>
                   </td>
@@ -529,7 +529,7 @@
                   <td class="whitespace-nowrap px-2.5 py-3 font-mono text-xs text-zinc-400">
                     <div>{grantedDate}</div>
                     {#if grantedTime}
-                      <div class="text-[11px] text-zinc-500">{grantedTime}</div>
+                      <div class="text-[11px] text-fg-muted">{grantedTime}</div>
                     {/if}
                   </td>
                   <td class="px-2.5 py-3 text-xs text-zinc-400">
@@ -539,18 +539,18 @@
                         <span class="font-mono text-zinc-300">{shortId(perm.status.by)}</span>
                       </div>
                       {#if perm.status.at}
-                        <div class="font-mono text-[11px] text-zinc-500">
+                        <div class="font-mono text-[11px] text-fg-muted">
                           {formatTimestamp(perm.status.at)}
                         </div>
                       {/if}
                     {:else if perm.granter.kind === "at_creation"}
                       <div>Granted at creation</div>
-                      <div class="text-[11px] text-zinc-500">no expiry</div>
+                      <div class="text-[11px] text-fg-muted">no expiry</div>
                     {:else}
                       <div title={perm.granter.by}>
                         By <span class="font-mono text-zinc-300">{shortId(perm.granter.by)}</span>
                       </div>
-                      <div class="font-mono text-[11px] text-zinc-500">
+                      <div class="font-mono text-[11px] text-fg-muted">
                         {#if perm.granter.expiresAt}
                           {perm.status.kind === "expired" ? "expired" : "expires"}
                           {formatTimestamp(perm.granter.expiresAt)}
@@ -573,7 +573,7 @@
                         Revoke
                       </button>
                     {:else}
-                      <span class="font-mono text-xs text-zinc-600">&mdash;</span>
+                      <span class="font-mono text-xs text-fg-muted">&mdash;</span>
                     {/if}
                   </td>
                 </tr>
@@ -681,7 +681,7 @@
 
         <p
           class={expiryPreview.valid
-            ? "font-mono text-[11px] text-zinc-500"
+            ? "font-mono text-[11px] text-fg-muted"
             : "text-xs text-rose-300"}
         >
           {expiryPreview.helper}

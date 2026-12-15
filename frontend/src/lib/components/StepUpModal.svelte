@@ -276,7 +276,7 @@
         >
           {#each summaryItems as item, index (`${index}:${item.label}`)}
             <div class="flex flex-wrap items-baseline justify-between gap-2">
-              <dt class="font-mono uppercase tracking-wider text-zinc-500">{item.label}</dt>
+              <dt class="font-mono uppercase tracking-wider text-fg-muted">{item.label}</dt>
               <dd
                 class={item.mono
                   ? "break-all font-mono text-zinc-200"
@@ -385,7 +385,7 @@
                 disabled={submitting}
                 bind:value={password}
                 class="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm
-                       text-zinc-100 placeholder-zinc-500 focus:border-amber-400/60
+                       text-zinc-100 placeholder:text-fg-muted focus:border-amber-400/60
                        focus:outline-none disabled:opacity-50"
               />
             </div>
@@ -434,7 +434,7 @@
                   bind:value={secondFactorCode}
                   placeholder={secondFactorKind === "totp" ? "123456" : "Enter recovery code"}
                   class="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 font-mono
-                         text-sm text-zinc-100 placeholder-zinc-500 focus:border-amber-400/60
+                         text-sm text-zinc-100 placeholder:text-fg-muted focus:border-amber-400/60
                          focus:outline-none disabled:opacity-50"
                 />
               </div>
