@@ -12,10 +12,59 @@ pub mod ci_runs;
 pub mod ci_workers;
 pub mod cron_runs;
 pub mod crons;
+pub mod github_webhook_deliveries;
+pub mod insights;
 pub mod key_checks;
+pub mod mcp_read;
+pub mod mcp_tokens;
+pub mod metrics;
+pub mod nix_cache;
 pub mod outbox;
+pub mod performance;
 pub mod projects;
 pub mod runs;
+
+pub(crate) mod sql_functions {
+    diesel::define_sql_function! {
+        #[sql_name = "octet_length"]
+        fn chunk_octet_length(
+            data: crate::schema::sql_types::JobLogChunkData,
+        ) -> diesel::sql_types::Integer;
+    }
+
+    diesel::define_sql_function! {
+        #[aggregate]
+        #[sql_name = "max"]
+        fn max_non_negative_bigint(
+            value: crate::schema::sql_types::NonNegativeBigint,
+        ) -> diesel::sql_types::Nullable<crate::schema::sql_types::NonNegativeBigint>;
+    }
+
+    diesel::define_sql_function! {
+        #[aggregate]
+        #[sql_name = "sum"]
+        fn sum_non_negative_bigint(
+            value: crate::schema::sql_types::NonNegativeBigint,
+        ) -> diesel::sql_types::Nullable<diesel::sql_types::Numeric>;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "concat_ws"]
+        fn concat_github_repo_full_name(
+            separator: diesel::sql_types::Text,
+            owner: crate::schema::sql_types::GithubLogin,
+            repo: crate::schema::sql_types::GithubRepoName,
+        ) -> diesel::sql_types::Text;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "jsonb_extract_path_text"]
+        fn jsonb_extract_path_text(
+            target: diesel::sql_types::Jsonb,
+            path: diesel::sql_types::Text,
+        ) -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
+    }
+}
 
 pub(crate) const fn is_words(text: &str, size_max: usize) -> bool {
     database_runtime::is_words(text, size_max)

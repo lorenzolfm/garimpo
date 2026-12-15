@@ -8,6 +8,7 @@ use tracing::Instrument as _;
 #[derive(Clone)]
 pub struct Context {
     pub database: database_runtime::Database,
+    pub github: Option<std::sync::Arc<crate::github::Client>>,
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -886,6 +887,9 @@ pub async fn run(
                         message.address = message.address().get(),
                         message.kind = handling,
                         message.tries = message.tries().get(),
+                        run_id = tracing::field::Empty,
+                        job_id = tracing::field::Empty,
+                        project = tracing::field::Empty,
                     );
                     let (context, writes) = (context.clone(), writes.clone());
                     let delivery = async move {
@@ -1065,52 +1069,37 @@ impl Drop for Caught {
     }
 }
 
-pub async fn gauge(
-    database: database_runtime::Database,
+pub(crate) struct Gauge {
+    instrument: opentelemetry::metrics::Gauge<u64>,
     addresses: Vec<database::queries::outbox::Address>,
-    stop: stop::Stop,
-) {
-    let gauge = opentelemetry::global::meter(env!("CARGO_PKG_NAME"))
-        .u64_gauge("garimpo.outbox")
-        .with_unit("{message}")
-        .with_description(
-            "The messages that the outbox holds, by state and address, from the leader alone",
-        )
-        .build();
-    let mut shown = std::collections::BTreeSet::new();
-    loop {
-        let named = addresses.clone();
-        let count = database::within(
-            database::Budget::of(1),
-            database.read(async move |connection| {
-                database::queries::outbox::count_by_state(connection, &named).await
-            }),
-        );
-        let counted = tokio::select! {
-            () = stop.closed() => return,
-            counted = count => counted,
-        };
-        match counted {
-            Ok(counts) => {
-                if counts.more {
-                    tracing::warn!("the outbox holds messages of more addresses than it counts");
-                }
-                let points = points(&addresses, counts, &shown);
-                for ((state, address), count) in &points {
-                    let attributes = [
-                        opentelemetry::KeyValue::new("message.state", *state),
-                        opentelemetry::KeyValue::new("message.address", address.clone()),
-                    ];
-                    gauge.record(*count, &attributes);
-                }
-                shown = held(points, &shown);
-            },
-            Err(error) => tracing::warn!(%error, "the outbox's messages weren't counted"),
+    shown: std::collections::BTreeSet<Point>,
+}
+
+impl Gauge {
+    pub(crate) fn new(addresses: Vec<database::queries::outbox::Address>) -> Self {
+        let instrument = opentelemetry::global::meter(env!("CARGO_PKG_NAME"))
+            .u64_gauge("garimpo.outbox")
+            .with_unit("{message}")
+            .with_description(
+                "The messages that the outbox holds, by state and address, from the leader alone",
+            )
+            .build();
+        Self { instrument, addresses, shown: std::collections::BTreeSet::new() }
+    }
+
+    pub(crate) fn record(&mut self, counts: database::queries::outbox::Counts) {
+        if counts.more {
+            tracing::warn!("the outbox holds messages of more addresses than it counts");
         }
-        tokio::select! {
-            () = stop.closed() => return,
-            () = tokio::time::sleep(telemetry::METRICS_INTERVAL) => {},
+        let points = points(&self.addresses, counts, &self.shown);
+        for ((state, address), count) in &points {
+            let attributes = [
+                opentelemetry::KeyValue::new("message.state", *state),
+                opentelemetry::KeyValue::new("message.address", address.clone()),
+            ];
+            self.instrument.record(*count, &attributes);
         }
+        self.shown = held(points, &self.shown);
     }
 }
 

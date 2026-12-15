@@ -12,6 +12,7 @@ artifacts = { workspace = true }
 base64 = { workspace = true }
 blind_index = { workspace = true }
 database = { workspace = true }
+ed25519-dalek = { workspace = true }
 getrandom = { workspace = true }
 indexmap = { workspace = true }
 opentelemetry = { workspace = true, features = ["metrics"] }
@@ -24,6 +25,7 @@ serde_json = { workspace = true }
 stop = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+toml = { workspace = true }
 totp = { workspace = true }
 tracing = { workspace = true }
 webauthn = { workspace = true }

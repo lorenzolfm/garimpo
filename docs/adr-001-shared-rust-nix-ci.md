@@ -2,7 +2,7 @@
 
 - **Status:** Proposed
 - **Date:** 2026-12-12
-- **Issue:** [lorenzolfm/ci#6](https://github.com/lorenzolfm/ci/issues/6)
+- **Issue:** [lorenzolfm/garimpo#6](https://github.com/lorenzolfm/garimpo/issues/6)
 - **Scope:** `elo`, `serialmint`, `garimpo`, `scaffold`, `lune`, `pg-state-machine`, `wt`
 - **Related Issues:** `#1` (private billing unblock), `#2` (quick workflow fixes), `#3` (`garimpo` nightly fuzz/mutants), `#4` (runner security policy), `#5` (`homelab-2` self-hosted runners), `#7` (off-hours desktop & `lune` multi-arch)
 
@@ -17,8 +17,8 @@ Any unified CI architecture must satisfy **four hard constraints**:
 1. **Homelab-first self-hosting at $0/month marginal cost:**
    - Primary 24/7 execution host is `homelab-2` — a bare-metal amd64 Intel i7 running **Ubuntu/Debian kubeadm Kubernetes** (control-plane node, Argo CD GitOps, Calico `NetworkPolicy`, Pod Security Standards `restricted`, LAN Attic binary cache at `attic.tail174781.ts.net`, and `garimpo`). Crucially, **`homelab-2` is NOT NixOS** (only the Contabo `vps` host runs NixOS).
    - The `nixos` workstation (Ryzen 9 9950X) must remain untouched during work hours.
-2. **Strict fork-PR and untrusted-author safety:**
-   - Self-hosted machines must **never** execute code (or evaluate untrusted Nix expressions) from fork PRs or PRs not authored by `lorenzolfm`.
+2. **Strict fork-PR safety:**
+   - Self-hosted machines must **never** execute code (or evaluate untrusted Nix expressions) from fork PRs. *(Originally this also required PRs to be authored by `lorenzolfm`; [`#204`](https://github.com/lorenzolfm/garimpo/issues/204) and [`lorenzolfm/homelab#704`](https://github.com/lorenzolfm/homelab/issues/704) dropped the single-actor gate so same-repo bot PRs run on `homelab-2` while Lorenzo is the sole human contributor, with a declared multi-contributor policy tracked in [`#203`](https://github.com/lorenzolfm/garimpo/issues/203).)*
    - Security must be enforced with **defense in depth** (repository approval settings + workflow routing + dispatcher/runner-level validation), not solely in PR-modifiable YAML.
    - External contributors opening fork PRs on public repos (`elo`, `serialmint`, `garimpo`, `lune`, `wt`) should still receive automated CI feedback (via ephemeral GitHub-hosted `ubuntu-latest`).
 3. **Full coverage of both pure Nix builds and impure / platform-specific CI steps:**
@@ -77,7 +77,7 @@ Inspected directly from `main` worktrees under `~/Projects/misc/{elo,serialmint,
 | Dimension | Option 1: Reusable GHA Workflows + Shared Nix CI Flake (`lorenzolfm/nix-ci`) | Option 2: `buildbot-nix` on `homelab-2` | Option 3: Custom Nix-Native Daemon in `garimpo` (`nix-fast-build` + Checks API) |
 |---|---|---|---|
 | **Fits `homelab-2` k8s + Argo CD + PSS `restricted`?** | **High** — Reuses Issue #5 ephemeral/JIT k8s GHA runners with warm `/nix/store` + LAN Attic; zero new stateful services. | **Poor** — Maintained as a NixOS module (`services.buildbot-nix.*`); `homelab-2` is Ubuntu/Debian kubeadm k8s. Requires custom containerization or breaking GitOps with host systemd, plus Buildbot DB + worker fleet. | **Medium** — `garimpo` already runs on `homelab-2` (Rust + Postgres + k8s `batch/v1` Jobs), **but** conflicts with `garimpo`'s zero-egress (`garimpo-job-deny`) isolation model (PR CI needs GitHub, `cache.nixos.org`, Attic, RustSec, Docker). |
-| **Fork-PR & Untrusted-Author Safety** | **Strong + Complete UX** — Trusted `lorenzolfm` non-fork events route to `homelab-2`; fork/external PRs fall back automatically to free GitHub-hosted `ubuntu-latest`. Defense-in-depth at repo setting + workflow + Issue #5 JIT dispatcher. | **Weak / Split-Brain** — Evaluates incoming PRs via `nix-eval-jobs` on self-hosted workers. Blocking forks leaves external PRs with **zero CI** unless you maintain a duplicate GHA workflow for forks. | **Strong on homelab, Split-Brain on forks** — Rust webhook handler easily rejects `sender != lorenzolfm` or forks before creating k8s Jobs, **but** external fork PRs still require a duplicate GHA workflow to get CI feedback. |
+| **Fork-PR Safety** | **Strong + Complete UX** — Same-repo non-fork events route to `homelab-2` (dropped the `lorenzolfm`-only actor gate in `#204`; `#203` tracks a multi-contributor allowlist); fork PRs fall back automatically to free GitHub-hosted `ubuntu-latest`. Defense-in-depth at repo setting + workflow + Issue #5 JIT dispatcher. | **Weak / Split-Brain** — Evaluates incoming PRs via `nix-eval-jobs` on self-hosted workers. Blocking forks leaves external PRs with **zero CI** unless you maintain a duplicate GHA workflow for forks. | **Strong on homelab, Split-Brain on forks** — Rust webhook handler easily rejects forks before creating k8s Jobs, **but** external fork PRs still require a duplicate GHA workflow to get CI feedback. |
 | **Impure / Docker / GHCR / Multi-Arch Coverage** | **100%** — One system runs `nix-fast-build` checks, `dev deny`, `dev lint --against HEAD^1`, Docker smoke tests, GHCR publish, weekly `security.yml` + `nixpkgs` auto-PRs, and `lune` macOS/iOS. | **~60% (Split-Brain)** — Only runs pure flake `checks.*` / `packages.*`. Every repo still needs GHA workflows for `dev deny`, `dev lint`, Docker smoke, GHCR push, `security.yml`, and `lune` macOS/iOS. | **~60% (Split-Brain)** — Same limitation unless you rebuild GitHub Actions features (Docker-in-Docker, GHCR auth, PR creation, macOS runners) inside `garimpo`. |
 | **Per-Repo YAML Boilerplate** | **~20–30 lines** per repo (down from 180–647 lines, **~88–92% reduction**); zero duplication of caching, routing, or Attic logic. | **0 lines** for pure Nix checks, **but** still 80–250+ lines per repo for impure steps + fork fallback. | **0 lines** for pure Nix checks, **but** still 80–250+ lines per repo for impure steps + fork fallback. |
 | **Shared Nix Deduplication** | **Yes** — Public `lorenzolfm/nix-ci` flake exports `nix-ci-run` + reusable `lib.*` check builders (`fmtNix`, `vulnixWhitelist`, `checkedImage`, etc.). | No (requires a separate shared flake anyway). | No (requires a separate shared flake anyway). |
@@ -106,10 +106,10 @@ Inspected directly from `main` worktrees under `~/Projects/misc/{elo,serialmint,
 
 Adopt **Option 1: Reusable GitHub Workflows + Shared Nix CI Flake**, hosted in a **new public sibling repository `lorenzolfm/nix-ci`**, paired with:
 
-- **`homelab-2` self-hosted GHA runners (Issue #5)** with a persistent warm `/nix/store` and LAN-local Attic access for trusted `lorenzolfm` non-fork runs.
+- **`homelab-2` self-hosted GHA runners (Issue #5)** with a persistent warm `/nix/store` and LAN-local Attic access for same-repo non-fork runs.
 - **`nix-fast-build` (via `nix-ci-run`) inside a single consolidated CI job** per architecture, replacing 4–14 fragmented VMs per PR with one warm-store container evaluating and building all flake checks and packages in parallel.
 - **`garimpo` (Issue #3) kept strictly focused** on zero-egress nightly batch fuzzing and full mutation-testing sweeps.
-- **Private `lorenzolfm/ci` kept private** for homelab audits, hardware inventories, security policies, and ADRs; **`lorenzolfm/nix-ci` kept public** with **zero private/homelab details** so both public (`elo`, `serialmint`, `garimpo`, `lune`, `wt`) and private (`scaffold`, `pg-state-machine`) repositories can call its workflows and import its flake.
+- **Private `lorenzolfm/ci` (renamed `lorenzolfm/garimpo` by ADR-003) kept private** for homelab audits, hardware inventories, security policies, and ADRs; **`lorenzolfm/nix-ci` kept public** with **zero private/homelab details** so both public (`elo`, `serialmint`, `garimpo`, `lune`, `wt`) and private (`scaffold`, `pg-state-machine`) repositories can call its workflows and import its flake.
 
 ### Scope Boundary for `lune`
 `lune` has unique requirements (path-based change planner, Attic `nix store verify` pre-check, 3-arch Linux/macOS matrix, `xcode-27` iOS simulator, Swift/TLA+/TypeScript checks). Rather than complicating `rust-nix-ci.yml` with `lune`-only branches, `lune` will:
@@ -150,8 +150,8 @@ All reusable workflow references and third-party actions are **pinned by full 40
 | Layer | Enforcement | Threat Mitigated |
 |---|---|---|
 | **1. GitHub Repo Settings** (Issue #4) | Enable *"Require approval for all outside collaborators"* on every public repo (`elo`, `serialmint`, `garimpo`, `lune`, `wt`). | Blocks automatic workflow execution on external PRs before any job queues. |
-| **2. Reusable Workflow Routing** (`lorenzolfm/nix-ci`) | `runs-on` routes to `fromJSON(inputs.self_hosted_runner)` **only on an explicit event allowlist**: `inputs.self_hosted_runner != '' && inputs.trusted_actor != '' && github.actor == inputs.trusted_actor && github.triggering_actor == inputs.trusted_actor && (github.event_name == 'push' \|\| github.event_name == 'workflow_dispatch' \|\| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == inputs.trusted_actor))`; otherwise routes to `ubuntu-latest`. `rust-nix-security.yml` similarly allowlists only `schedule` or `workflow_dispatch` with both `github.actor` and `github.triggering_actor` equal to `trusted_actor`; `rust-nix-publish.yml` allowlists only `push` to `refs/heads/main` under the same actor guards. | Ensures approved fork PRs, `pull_request_target`, bot/external PRs, and untrusted events automatically run on free, ephemeral GitHub-hosted VMs with zero homelab access. |
-| **3. Dispatcher & Runtime Isolation** (Issues #4 & #5) | Issue #5's `workflow_job` JIT webhook spawner independently verifies `sender.login == "lorenzolfm"` and non-fork before calling `generate-jitconfig` (or org runner group restricts to trusted workflows); runner pods run non-root with Calico `NetworkPolicy` (GitHub + LAN Attic only, zero cluster/host secrets). | Prevents a malicious PR that edits `.github/workflows/ci.yml` from hijacking a self-hosted runner even if a maintainer clicks "Approve and run". |
+| **2. Workflow Routing** (`garimpo` / `lorenzolfm/nix-ci`) | In `garimpo` (updated in `#204`), `runs-on` routes to `fromJSON(vars.SELF_HOSTED_RUNNER)` **only on an explicit same-repo event allowlist**: `vars.SELF_HOSTED_RUNNER != '' && (github.event_name == 'push' \|\| github.event_name == 'workflow_dispatch' \|\| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))`; otherwise routes to `ubuntu-latest`. `scheduled-checks.yml` allowlists `schedule` or `workflow_dispatch`; Attic push stays gated to `push` on `refs/heads/main`. *(The reusable `prototypes/shared-ci` templates still enforce a single `trusted_actor` input, defaulting to `lorenzolfm`, for public multi-repo use; `#203` tracks a declared multi-contributor allowlist.)* | Ensures approved fork PRs, `pull_request_target`, and disallowed events automatically run on free, ephemeral GitHub-hosted VMs with zero homelab access. |
+| **3. Dispatcher & Runtime Isolation** (Issues #4, #5 & `homelab#704`) | Issue #5's `workflow_job` JIT webhook spawner independently verifies non-fork same-repo origin and an explicit event allowlist before calling `generate-jitconfig` (`lorenzolfm/homelab#704` dropped the `ALLOWED_ACTOR` gate in lockstep with `#204`); runner pods run non-root with Calico `NetworkPolicy` (GitHub + LAN Attic only, zero cluster/host secrets). | Prevents a malicious fork PR that edits `.github/workflows/ci.yml` from hijacking a self-hosted runner even if a maintainer clicks "Approve and run". |
 
 ---
 
@@ -212,7 +212,7 @@ Running the prototype for real surfaced **five concrete DX & correctness finding
 
 ### Prerequisites
 - **Issue #1** (unblock private repo GHA billing) and **Issue #4** (enable *"Require approval for all outside collaborators"* on all public repos).
-- **Issue #5** (`homelab-2` self-hosted runners with warm `/nix/store`, LAN Attic, and dispatcher-level actor/non-fork enforcement) — can roll out in parallel because `rust-nix-ci.yml` defaults gracefully to `ubuntu-latest` whenever `vars.SELF_HOSTED_RUNNER` is unset!
+- **Issue #5** (`homelab-2` self-hosted runners with warm `/nix/store`, LAN Attic, and dispatcher-level non-fork enforcement) — can roll out in parallel because `rust-nix-ci.yml` defaults gracefully to `ubuntu-latest` whenever `vars.SELF_HOSTED_RUNNER` is unset!
 - **Issue #3** (move scheduled `fuzz.yml` and heavy `mutants` sweeps to `garimpo`) — removes the remaining 60–273 min batch jobs from PR/cron GHA workflows.
 
 ### Phase 1: Bootstrap Public `lorenzolfm/nix-ci` Repository
@@ -246,7 +246,7 @@ Running the prototype for real surfaced **five concrete DX & correctness finding
 
 ### Phase 5: Partial Adoption on `lune`
 1. Keep `lune`'s path-based diff planner (`code`), multi-arch matrix, `xcode-27` iOS simulator, and `pr-title.yml` in `lune/.github/workflows/`.
-2. Switch `lune`'s `x86_64-linux` lint/daemon/release jobs to invoke `nix-ci-run` on `homelab-2` for trusted `lorenzolfm` non-fork runs (falling back to `ubuntu-latest` for forks), eliminating WAN Attic pushes from Linux GHA runners.
+2. Switch `lune`'s `x86_64-linux` lint/daemon/release jobs to invoke `nix-ci-run` on `homelab-2` for same-repo non-fork runs (falling back to `ubuntu-latest` for forks), eliminating WAN Attic pushes from Linux GHA runners.
 
 ### Expected Impact Summary
 

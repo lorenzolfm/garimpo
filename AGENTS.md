@@ -1,0 +1,126 @@
+# Agent Guide
+
+This repository uses a Nix flake (`flake.nix`) as the single source of truth for
+toolchains, dev commands (`dev`), git hooks, and CI checks.
+
+## Environment and Git Hooks
+
+Enter the Nix dev shell directly or via `direnv`:
+
+```sh
+nix develop
+```
+
+`.envrc` runs `use flake`, so loading the directory with `direnv` enters the same
+`devShells.default` shell. Its `shellHook` automatically sets `core.hooksPath` to a
+Nix-managed `pre-commit` hook inside verified `garimpo` checkouts without modifying
+tracked files (preserving any custom non-Nix `core.hooksPath`, and using `--worktree`
+when `extensions.worktreeConfig` is enabled on a linked worktree).
+
+On `git commit`, the `pre-commit` hook runs in strict mode (`errexit`, `nounset`,
+`pipefail`) using the active dev shell's `GARIMPO_DEV` (falling back to the hook's
+pinned `dev`):
+
+1. `dev fmt --check`
+2. `dev lint`
+
+Any non-zero exit code blocks the commit.
+
+## Formatting
+
+Format the entire repository (Rust, Nix, Protobuf, and `frontend/` via Prettier) and
+verify line widths:
+
+```sh
+dev fmt
+```
+
+Check formatting without modifying files (also used by `nix fmt -- --check`):
+
+```sh
+dev fmt --check
+```
+
+`dev fmt` runs Prettier and `prettier-plugin-svelte` directly from the Nix-pinned
+`frontend/package-lock.json` closure (`webDeps`), so formatting works without
+`frontend/node_modules` and matches `checks.<sys>.webCheck`.
+
+## Frontend Scripts
+
+Scripts in `frontend/package.json` (run inside `frontend/` or with `npm --prefix frontend`
+after installing dependencies once with `npm --prefix frontend ci`):
+
+- `npm run proto`: generate TypeScript protobuf stubs into `frontend/src/lib/proto/`
+- `npm run check`: run `npm run proto`, `svelte-kit sync`, and `svelte-check`
+- `npm run test`: run `npm run proto`, `svelte-kit sync`, and `node --test`
+- `npm run format`: run `prettier --write .`
+- `npm run format:check`: run `prettier --check .`
+- `npm run build`: run `npm run proto` and `vite build`
+
+## Local Commands and CI Check Mapping
+
+Run all flake checks together:
+
+```sh
+nix flake check
+```
+
+Every attribute in `checks` (`flake.nix`) and the extra steps in
+`.github/workflows/ci.yml` maps to a local command (replace `<sys>` with your Nix
+system, for example `x86_64-linux` or `aarch64-darwin`):
+
+- `clippy`: `dev clippy` (workspace, fuzz, and isolated-crate clippy with `-D warnings`)
+- `fmtRust`: `dev fmt --check` (`cargo fmt --all -- --check`)
+- `fmtNix`: `dev fmt --check` (`nixfmt --check` on `*.nix`, excluding `prototypes`)
+- `fmtProto`: `dev fmt --check` (`buf format --diff --exit-code`)
+- `lineWidth`: `dev fmt --check` (100-char UTF-8 line width on tracked files)
+- `migrations`: `nix build .#checks.<sys>.migrations` (up/down symmetry, `dev schema`,
+  SQL rules)
+- `webCheck`: `npm --prefix frontend run check`, `npm --prefix frontend run format:check`,
+  and `npm --prefix frontend test` (Svelte check, Prettier, and frontend tests)
+- `selectExpressionsAreOneValue`: `nix build .#checks.<sys>.selectExpressionsAreOneValue`
+  (forbids tuple `select_expression = (...)` in `.rs`)
+- `testOnlyQueries`: `nix build .#checks.<sys>.testOnlyQueries` (no test-only queries
+  compiled without the `testing` feature)
+- `vulnixWhitelist`: `nix build .#checks.<sys>.vulnixWhitelist` (`vulnix.toml` schema and
+  6-month expiry)
+- `runnerEntrypoint`: `nix build .#checks.<sys>.runnerEntrypoint` (`garimpo-job-run`
+  entrypoint validation)
+- `test`: `dev test` (`cargo nextest` on ephemeral Postgres, then doctests)
+- `testPostgres`: `nix build .#checks.<sys>.testPostgres` (`nix/test-postgres.nix`
+  harness self-test)
+- `darwinModule`: `nix build .#checks.<sys>.darwinModule` (`darwinModules.garimpo-worker`
+  assertions and gate tests)
+- `nixosModule` (Linux): `nix build .#checks.<sys>.nixosModule`
+  (`nixosModules.garimpo-worker` assertions and gate tests)
+- Flake assertions: `nix flake check` (`mutants.toml` vs `nextest.toml` timeout
+  invariants)
+- CI `dev deny`: `dev deny` (RustSec advisories, banned crates, allowed sources)
+- CI `dev lint`: `dev lint` (`statix`, `deadnix`, `buf`, `ast-grep`, comments, layers;
+  CI runs `dev lint --against HEAD^1`)
+- Scheduled `dev vulnix`: `dev vulnix` (runtime closure NVD vulnerability scan)
+
+GitHub Actions skips the checks when Stitch pushes to a pull request. To check such a
+branch, run `gh workflow run ci.yml --ref <branch>`. On `main`, a newer push replaces a
+run that is still queued, and a run that has started finishes.
+
+Additional `dev` commands (`dev help` lists all):
+
+- `dev check`: `cargo check --locked --all-targets --workspace`
+- `dev schema`: regenerate `database/src/schema.rs` from migrations
+- `dev migrate`: run pending migrations on local Postgres
+- `dev mutants`: run `cargo mutants` on nextest
+- `dev fuzz <target | all>`: run `libFuzzer` against `fuzz/corpus`
+- `dev publish`: push the three images of a clean `HEAD` to GHCR, tagged with the commit.
+  On `main`, CI runs it once `nix` passes, then deploys `garimpo` and `garimpo-web`
+  through an auto-merged homelab pull request; `garimpo-worker` is bumped by hand
+
+## Repository Guardrails
+
+- **No comments**: `dev lint` forbids comments in `.awk`, `.nix`, `.proto`, `.rs`,
+  `.sh`, `.sql`, `.toml`, `.yaml`, `.yml`, `.env`, `.envrc`, and `.gitignore`
+  (including inline bash strings in `.nix` and `run:` blocks in `.yml`).
+- **Line width**: Keep tracked files at or under 100 UTF-8 characters per line
+  (matching `rustfmt.toml` `max_width` and `frontend/.prettierrc` `printWidth`).
+- **File extensions**: `dev lint` rejects tracked files whose extension or name is
+  not listed in `nix/dev/commands/lint.nix`.
