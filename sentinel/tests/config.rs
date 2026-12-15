@@ -48,10 +48,13 @@ fn the_garimpo_example_scopes_probes_to_garimpo_and_templates_only() {
         config.metric_probes().iter().find(|probe| probe.name().as_str() == name).unwrap()
     };
     assert!(find("garimpo-outbox-failed").promql().as_str().contains("dead|expired|unhandled"));
-    assert!(find("garimpo-jobs-stuck-queued").promql().as_str().contains("job_state=\"queued\""));
-    assert!(
-        find("garimpo-no-online-workers").promql().as_str().contains("worker_status=\"online\"")
-    );
+    let stuck_queued = find("garimpo-jobs-stuck-queued").promql().as_str();
+    assert!(stuck_queued.contains("job_state=\"queued\""));
+    assert!(stuck_queued.contains("[15m:1m]"));
+    assert!(stuck_queued.contains("offset 15m"));
+    let no_workers = find("garimpo-no-online-workers").promql().as_str();
+    assert!(no_workers.contains("worker_status=\"online\""));
+    assert!(no_workers.contains("[15m:1m]"));
     assert!(
         find("garimpo-job-failures").promql().as_str().contains("garimpo_jobs_completed_total")
     );
@@ -67,6 +70,7 @@ fn the_garimpo_example_scopes_probes_to_garimpo_and_templates_only() {
 
 #[test]
 fn the_homelab_example_parses_with_its_routes_probes_and_mutes() {
+    let garimpo = sentinel::config::parse(GARIMPO).unwrap();
     let config = sentinel::config::parse(HOMELAB).unwrap();
     assert_eq!(config.policy().default_repo().to_string(), "lorenzolfm/homelab");
     assert_eq!(config.policy().default_evidence(), sentinel::config::EvidencePolicy::Templates);
@@ -95,13 +99,24 @@ fn the_homelab_example_parses_with_its_routes_probes_and_mutes() {
             "lorenzolfm/serialmint",
         ]
     );
-    for public_repo in ["lorenzolfm/elo", "lorenzolfm/lune", "lorenzolfm/serialmint"] {
-        let repo = sentinel::config::Repo::parse(public_repo).unwrap();
+    for repo in config.repos() {
         assert_eq!(
-            config.evidence_for_repo(&repo),
+            config.evidence_for_repo(repo),
             sentinel::config::EvidencePolicy::Templates,
-            "{public_repo} is public and must never receive raw logs"
+            "{repo} must use templates evidence by default"
         );
+    }
+    for name in [
+        "garimpo-outbox-failed",
+        "garimpo-jobs-stuck-queued",
+        "garimpo-no-online-workers",
+        "garimpo-job-failures",
+    ] {
+        let garimpo_probe =
+            garimpo.metric_probes().iter().find(|probe| probe.name().as_str() == name).unwrap();
+        let homelab_probe =
+            config.metric_probes().iter().find(|probe| probe.name().as_str() == name).unwrap();
+        assert_eq!(homelab_probe, garimpo_probe, "{name} drifted between garimpo and homelab");
     }
 }
 
@@ -477,19 +492,14 @@ fn the_homelab_example_exposes_every_parsed_field() {
     let metric = &config.metric_probes()[1];
     assert_eq!(metric.name().as_str(), "container-restarts");
     assert_eq!(metric.datasource_uid().as_str(), "mimir");
-    assert_eq!(
-        metric.promql().as_str(),
-        concat!(
-            "sum by (namespace, container) (\n",
-            "  increase(kube_pod_container_status_restarts_total[1h])\n",
-            ")",
-        )
-    );
+    assert!(metric.promql().as_str().starts_with("sum by (namespace, workload, container) ("));
+    assert!(metric.promql().as_str().contains("kube_pod_container_status_restarts_total[1h]"));
     assert_eq!(metric.comparison(), sentinel::config::Comparison::AtLeast);
     assert!((metric.threshold() - 3.0).abs() < f64::EPSILON);
     let identity: Vec<&str> =
         metric.identity_labels().iter().map(sentinel::config::LabelName::as_str).collect();
-    assert_eq!(identity, ["namespace", "container"]);
+    assert_eq!(identity, ["namespace", "workload", "container"]);
+    assert_eq!(metric.subject_label().as_str(), "workload");
     assert_eq!(
         metric.runbook(),
         Some(

@@ -251,7 +251,14 @@ Sentinel runs `garimpo sentinel sweep` from a hardened CronJob declared in `lore
 to sweep every homelab service and route findings per repository (`garimpo`, `elo`, `serialmint`,
 `lune`, `hohoyou`, `despesas`, and fallback `homelab`).
 
-### Required Credentials (SealedSecret)
+### Required Environment and Credentials (SealedSecret)
+
+Configure non-secret runtime environment variables on the CronJob container:
+
+- **`SENTINEL_CONFIG`:** path to the mounted `sentinel.toml` ConfigMap file.
+- **`GRAFANA_URL`:** in-cluster Grafana API base URL (for example `http://grafana:3000`); this is
+  separate from `[sentinel].grafana_url` in `sentinel.toml`, which sets the public browser URL
+  for Explore links in GitHub issues.
 
 Create and seal tokens with `kubeseal --scope strict` (tracked in `#110`):
 

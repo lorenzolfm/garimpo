@@ -126,7 +126,14 @@ label_replace(
           )) or on () vector(0)
         ) == bool 0
       )
-    )[15m:]
+    )[15m:1m]
+  )
+  and (
+    sum by (project_slug) (
+      max by (project_slug, check_name) (
+        garimpo_jobs{job="garimpo/garimpo", job_state="queued"} offset 15m
+      )
+    ) > 0
   ),
   "service", "garimpo", "", ""
 )'''
@@ -146,7 +153,7 @@ datasource_uid = "mimir"
 promql = '''
 label_replace(
   max_over_time(
-    max(garimpo_workers{job="garimpo/garimpo", worker_status="online"})[15m:]
+    max(garimpo_workers{job="garimpo/garimpo", worker_status="online"})[15m:1m]
   ),
   "service", "garimpo", "", ""
 )'''

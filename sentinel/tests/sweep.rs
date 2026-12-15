@@ -19,6 +19,7 @@ fn stuck_findings(config: &sentinel::config::Config) -> Vec<sentinel::finding::F
         sentinel::sources::Sample::new(
             labels(&[
                 ("namespace", "default"),
+                ("workload", "garimpo-web"),
                 ("container", "garimpo-web"),
                 ("reason", "ImagePullBackOff"),
             ]),
@@ -27,13 +28,19 @@ fn stuck_findings(config: &sentinel::config::Config) -> Vec<sentinel::finding::F
         sentinel::sources::Sample::new(
             labels(&[
                 ("namespace", "default"),
+                ("workload", "garimpo"),
                 ("container", "garimpo"),
                 ("reason", "ContainerCreating"),
             ]),
             1.0,
         ),
         sentinel::sources::Sample::new(
-            labels(&[("namespace", "default"), ("container", "fine"), ("reason", "x")]),
+            labels(&[
+                ("namespace", "default"),
+                ("workload", "fine"),
+                ("container", "fine"),
+                ("reason", "x"),
+            ]),
             0.0,
         ),
     ];
@@ -123,14 +130,48 @@ fn fingerprints_ignore_values_and_label_order() {
     let probe = &config.metric_probes()[1];
     let sample = |value: f64, extra: &str| {
         sentinel::sources::Sample::new(
-            labels(&[("namespace", "default"), ("container", "elo"), ("pod", extra)]),
+            labels(&[
+                ("namespace", "default"),
+                ("workload", "elo-signet"),
+                ("container", "elo"),
+                ("pod", extra),
+            ]),
             value,
         )
     };
-    let first = sentinel::detect::metric(probe, &[sample(3.0, "elo-1")]);
-    let second = sentinel::detect::metric(probe, &[sample(9.0, "elo-2")]);
+    let first = sentinel::detect::metric(probe, &[sample(3.0, "elo-signet-1")]);
+    let second = sentinel::detect::metric(probe, &[sample(9.0, "elo-signet-2")]);
     assert_eq!(first[0].fingerprint(), second[0].fingerprint());
     assert_eq!(first[0].title(), "restarted 3 times in the last hour");
+}
+
+#[test]
+fn generic_container_names_stay_distinct_and_route_by_workload() {
+    let config = config().unwrap();
+    let probe = &config.metric_probes()[1];
+    let samples = [
+        sentinel::sources::Sample::new(
+            labels(&[
+                ("namespace", "default"),
+                ("workload", "hohoyou-backend"),
+                ("container", "backend"),
+            ]),
+            4.0,
+        ),
+        sentinel::sources::Sample::new(
+            labels(&[
+                ("namespace", "default"),
+                ("workload", "despesas-backend"),
+                ("container", "backend"),
+            ]),
+            4.0,
+        ),
+    ];
+    let found = sentinel::detect::metric(probe, &samples);
+    assert_eq!(found.len(), 2);
+    assert_ne!(found[0].fingerprint(), found[1].fingerprint());
+    assert_eq!(config.route_for(found[0].subject()).repo.to_string(), "lorenzolfm/hohoyou");
+    assert_eq!(config.route_for(found[1].subject()).repo.to_string(), "lorenzolfm/despesas");
 }
 
 #[test]
