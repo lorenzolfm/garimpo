@@ -24,6 +24,7 @@ struct MockState {
     issues: Vec<MockGithubIssue>,
     next_issue_number: u64,
     github_requests: Vec<RecordedRequest>,
+    reject_open_status: Option<u16>,
 }
 
 struct MockServers {
@@ -48,6 +49,7 @@ impl MockServers {
             issues: Vec::new(),
             next_issue_number: 1,
             github_requests: Vec::new(),
+            reject_open_status: None,
         }));
 
         let grafana_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -111,6 +113,10 @@ impl MockServers {
     fn github_requests(&self) -> Vec<RecordedRequest> {
         self.state.lock().unwrap().github_requests.clone()
     }
+
+    fn set_reject_open_status(&self, status: Option<u16>) {
+        self.state.lock().unwrap().reject_open_status = status;
+    }
 }
 
 fn handle_github(state: &std::sync::Mutex<MockState>, req: &RecordedRequest) -> (u16, String) {
@@ -140,6 +146,9 @@ fn handle_github(state: &std::sync::Mutex<MockState>, req: &RecordedRequest) -> 
         return (200, serde_json::Value::Array(items).to_string());
     }
     if req.method == "POST" && req.target == "/repos/acme/ops/issues" {
+        if let Some(status) = guard.reject_open_status {
+            return (status, r#"{"message":"validation failed"}"#.to_owned());
+        }
         let parsed: serde_json::Value = serde_json::from_str(&req.body).unwrap();
         let number = guard.next_issue_number;
         guard.next_issue_number += 1;
@@ -607,6 +616,108 @@ min_active_minutes = 0
     let repeat_sweep =
         harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner();
     assert_eq!(repeat_sweep.tally.unwrap().quieted, 0);
+
+    drop(harness.pool.clone());
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn muted_closed_finding_stays_muted_and_permanent_github_errors_do_not_wedge() {
+    let config = r#"
+[sentinel]
+default_repo = "acme/ops"
+max_opened_per_sweep = 5
+
+[[alert_probe]]
+name = "alerts"
+min_active_minutes = 0
+"#;
+    let initial = alerts_json(&[("DiskFull", "db", "critical")]);
+    let mut harness = SentinelHarness::start(config, initial).await;
+    harness.mocks.set_reject_open_status(Some(422));
+
+    let first =
+        harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner();
+    let fp = first.actions[0].fingerprint.clone();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let detail = harness
+            .client
+            .get_finding(crate::proto::GetFindingRequest { fingerprint: fp.clone() })
+            .await
+            .unwrap()
+            .into_inner();
+        if detail
+            .actions
+            .iter()
+            .any(|action| action.status == i32::from(crate::proto::SentinelActionStatus::Failed))
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for permanent failure");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    harness.mocks.set_reject_open_status(None);
+    let filed = harness
+        .client
+        .file_issue(crate::proto::FileIssueRequest { fingerprint: fp.clone() })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        filed.action.unwrap().status,
+        i32::from(crate::proto::SentinelActionStatus::Enqueued)
+    );
+    harness.wait_for_state(&fp, crate::proto::SentinelFindingState::Open).await;
+
+    harness.mocks.set_issue_state(1, "closed", Some("completed"));
+    drop(
+        harness
+            .client
+            .mute(crate::proto::MuteRequest {
+                fingerprint: fp.clone(),
+                reason: "operator silenced".to_owned(),
+            })
+            .await
+            .unwrap(),
+    );
+
+    let after_mute_sweep =
+        harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner();
+    assert_eq!(after_mute_sweep.tally.unwrap().reopened, 0);
+    let detail_after_first = harness
+        .client
+        .get_finding(crate::proto::GetFindingRequest { fingerprint: fp.clone() })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        detail_after_first.finding.unwrap().state,
+        i32::from(crate::proto::SentinelFindingState::Muted)
+    );
+
+    let second_sweep =
+        harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner();
+    assert_eq!(second_sweep.tally.unwrap().reopened, 0);
+    let detail_after_second = harness
+        .client
+        .get_finding(crate::proto::GetFindingRequest { fingerprint: fp })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        detail_after_second.finding.unwrap().state,
+        i32::from(crate::proto::SentinelFindingState::Muted)
+    );
+    let requests = harness.mocks.github_requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|req| req.method == "PATCH" && req.target == "/repos/acme/ops/issues/1"),
+        "muted finding must never reopen GitHub issue: {requests:?}"
+    );
 
     drop(harness.pool.clone());
     harness.stop().await;

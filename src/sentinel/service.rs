@@ -1,6 +1,8 @@
 const MODEL_CONCURRENCY_MAX: usize = 4;
+const SWEEP_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(2);
 
 const _: () = assert!(MODEL_CONCURRENCY_MAX > 0);
+const _: () = assert!(!SWEEP_TIMEOUT.is_zero());
 
 pub struct SentinelRuntime {
     config: std::sync::Arc<sentinel::config::Config>,
@@ -50,8 +52,13 @@ impl SentinelRuntime {
         &self,
         pool: &database::Pool,
     ) -> Result<features::sentinel::SweepSummary, features::sentinel::SweepError> {
-        let sweep_guard = self.sweep_lock.lock().await;
-        let result = self.run_sweep_locked(pool).await;
+        let Ok(sweep_guard) = self.sweep_lock.try_lock() else {
+            return Err(features::sentinel::SweepError::AlreadyRunning);
+        };
+        let result = match tokio::time::timeout(SWEEP_TIMEOUT, self.run_sweep_locked(pool)).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(features::sentinel::SweepError::TimedOut),
+        };
         drop(sweep_guard);
         result
     }
@@ -62,7 +69,7 @@ impl SentinelRuntime {
     ) -> Result<features::sentinel::SweepSummary, features::sentinel::SweepError> {
         let (now, tracked) = features::sentinel::load_tracked_findings(pool)
             .await
-            .map_err(|error| features::sentinel::SweepError::new(format!("database: {error}")))?;
+            .map_err(features::sentinel::SweepError::Database)?;
 
         let login = self.login.as_deref();
         let (observed, ledger_result) = tokio::join!(
@@ -70,18 +77,15 @@ impl SentinelRuntime {
             crate::sentinel::sweep::fetch_ledger(&self.config, &self.github, login),
         );
         let (_, repo_ledgers) = ledger_result
-            .map_err(|error| features::sentinel::SweepError::new(error.to_string()))?;
+            .map_err(|error| features::sentinel::SweepError::Ledger(error.to_string()))?;
 
         let mut ledger = Vec::new();
         for repo_ledger in repo_ledgers {
             ledger.extend(repo_ledger.entries);
         }
 
-        let failed_probes: Vec<sentinel::config::ProbeName> = observed
-            .failures
-            .iter()
-            .filter_map(|(probe, _)| sentinel::config::ProbeName::parse(probe).ok())
-            .collect();
+        let failed_probes: Vec<sentinel::config::ProbeName> =
+            observed.failures.iter().map(|(probe, _)| probe.clone()).collect();
 
         let plan = sentinel::triage::plan_with_history(
             &observed.findings,
@@ -92,6 +96,7 @@ impl SentinelRuntime {
             now,
         );
         let tally = plan.tally();
+        let best_ledger = sentinel::ledger::index_best(&ledger);
 
         let explanations = self.explain_writes(&plan, now).await;
 
@@ -170,8 +175,7 @@ impl SentinelRuntime {
                     features::sentinel::PlannedActiveDecision::Keep { entry: (*entry).clone() }
                 },
                 sentinel::triage::Decision::Held(hold) => {
-                    let entry =
-                        sentinel::ledger::best(&ledger, item.finding.fingerprint()).cloned();
+                    let entry = best_ledger.get(&item.finding.fingerprint()).copied().cloned();
                     features::sentinel::PlannedActiveDecision::Held { hold: hold.clone(), entry }
                 },
             };
@@ -180,6 +184,7 @@ impl SentinelRuntime {
                 decision,
             });
         }
+        assert!(explanation_iter.next().is_none());
 
         let mut quiet_items = Vec::with_capacity(plan.quiet_items().len());
         for quiet in plan.quiet_items() {
@@ -222,7 +227,7 @@ impl SentinelRuntime {
         };
         let actions = features::sentinel::commit_sweep(pool, input)
             .await
-            .map_err(|error| features::sentinel::SweepError::new(format!("database: {error}")))?;
+            .map_err(features::sentinel::SweepError::Database)?;
 
         Ok(features::sentinel::SweepSummary { findings_observed, probe_failures, tally, actions })
     }

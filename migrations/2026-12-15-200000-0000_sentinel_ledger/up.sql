@@ -61,7 +61,8 @@ CREATE DOMAIN sentinel_title AS non_empty_text
 
 CREATE DOMAIN sentinel_repo AS non_empty_text
   CONSTRAINT sentinel_repo_format CHECK (
-    VALUE ~ '^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$'
+    VALUE ~ '^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}$'
+    AND split_part(VALUE, '/', 2) NOT IN ('.', '..')
   );
 
 CREATE TABLE sentinel_findings (
@@ -89,20 +90,37 @@ CREATE TABLE sentinel_findings (
   CONSTRAINT sentinel_findings_issue_consistent CHECK (
     (issue_repo IS NULL) = (issue_number IS NULL)
     AND (issue_repo IS NULL) = (issue_url IS NULL)
+    AND (issue_repo IS NULL) = (issue_created_at IS NULL)
+    AND (issue_repo IS NULL) = (issue_updated_at IS NULL)
   ),
-  CONSTRAINT sentinel_findings_issue_timestamps CHECK (
-    issue_repo IS NOT NULL
-    OR (issue_created_at IS NULL AND issue_updated_at IS NULL)
-  ),
-  CONSTRAINT sentinel_findings_state_has_issue CHECK (
-    state NOT IN ('open', 'quiet', 'closed_completed', 'closed_not_planned')
-    OR issue_repo IS NOT NULL
-  ),
-  CONSTRAINT sentinel_findings_muted_has_reason CHECK (
-    state <> 'muted' OR mute_reason IS NOT NULL
-  ),
-  CONSTRAINT sentinel_findings_quiet_has_timestamp CHECK (
-    state <> 'quiet' OR quiet_notified_at IS NOT NULL
+  CONSTRAINT sentinel_findings_state_machine CHECK (
+    CASE state
+      WHEN 'held' THEN
+        issue_repo IS NULL
+        AND mute_reason IS NULL
+        AND quiet_notified_at IS NULL
+      WHEN 'open' THEN
+        issue_repo IS NOT NULL
+        AND hold_reason IS NULL
+        AND mute_reason IS NULL
+        AND quiet_notified_at IS NULL
+      WHEN 'quiet' THEN
+        issue_repo IS NOT NULL
+        AND hold_reason IS NULL
+        AND mute_reason IS NULL
+        AND quiet_notified_at IS NOT NULL
+      WHEN 'closed_completed' THEN
+        issue_repo IS NOT NULL
+        AND mute_reason IS NULL
+      WHEN 'closed_not_planned' THEN
+        issue_repo IS NOT NULL
+        AND hold_reason IS NULL
+        AND mute_reason IS NULL
+      WHEN 'muted' THEN
+        hold_reason IS NULL
+        AND mute_reason IS NOT NULL
+      ELSE FALSE
+    END
   ),
   CONSTRAINT sentinel_findings_timestamps_ordered CHECK (
     isfinite(first_seen)
@@ -124,7 +142,7 @@ CREATE INDEX sentinel_findings_by_last_seen
 CREATE INDEX sentinel_findings_by_state_severity
   ON sentinel_findings (state, severity DESC, last_seen DESC, fingerprint ASC);
 
-CREATE INDEX sentinel_findings_by_issue
+CREATE UNIQUE INDEX sentinel_findings_by_issue
   ON sentinel_findings (issue_repo, issue_number)
   WHERE issue_repo IS NOT NULL;
 
@@ -176,8 +194,28 @@ CREATE TABLE sentinel_actions (
   CONSTRAINT sentinel_actions_mute_has_reason CHECK (
     kind <> 'mute' OR reason IS NOT NULL
   ),
-  CONSTRAINT sentinel_actions_enqueued_has_payload CHECK (
-    status <> 'enqueued' OR payload_json IS NOT NULL
+  CONSTRAINT sentinel_actions_state_machine CHECK (
+    CASE status
+      WHEN 'recorded' THEN
+        kind IN ('keep', 'hold', 'mute')
+        AND completed_at IS NOT NULL
+        AND payload_json IS NULL
+        AND error_message IS NULL
+      WHEN 'enqueued' THEN
+        kind IN ('open', 'comment', 'reopen', 'quiet', 'file_issue')
+        AND completed_at IS NULL
+        AND payload_json IS NOT NULL
+      WHEN 'succeeded' THEN
+        kind IN ('open', 'comment', 'reopen', 'quiet', 'file_issue')
+        AND completed_at IS NOT NULL
+        AND error_message IS NULL
+        AND issue_repo IS NOT NULL
+      WHEN 'failed' THEN
+        kind IN ('open', 'comment', 'reopen', 'quiet', 'file_issue')
+        AND completed_at IS NOT NULL
+        AND error_message IS NOT NULL
+      ELSE FALSE
+    END
   )
 );
 
@@ -186,3 +224,7 @@ CREATE INDEX sentinel_actions_by_fingerprint_created
 
 CREATE INDEX sentinel_actions_by_created
   ON sentinel_actions (created_at DESC, id DESC);
+
+CREATE UNIQUE INDEX sentinel_actions_one_enqueued_per_fingerprint
+  ON sentinel_actions (fingerprint)
+  WHERE status = 'enqueued';

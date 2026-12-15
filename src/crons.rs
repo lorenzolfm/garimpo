@@ -109,7 +109,14 @@ pub const SENTINEL_SWEEP: crate::cron::Cron = crate::cron::Cron::new(
             let Some(runtime) = context.sentinel else {
                 return Ok(crate::cron::JobEnd::Finished);
             };
-            let summary = runtime.run_sweep(&context.database.pool()).await?;
+            let summary = match runtime.run_sweep(&context.database.pool()).await {
+                Ok(summary) => summary,
+                Err(features::sentinel::SweepError::AlreadyRunning) => {
+                    tracing::info!("skipping scheduled sentinel sweep because one is running");
+                    return Ok(crate::cron::JobEnd::Finished);
+                },
+                Err(error) => return Err(error.into()),
+            };
             tracing::info!(
                 findings_observed = summary.findings_observed,
                 probe_failures = summary.probe_failures,

@@ -77,7 +77,7 @@ pub struct Clients<'c> {
 
 pub(crate) struct Observed {
     pub(crate) findings: Vec<sentinel::finding::Finding>,
-    pub(crate) failures: Vec<(String, String)>,
+    pub(crate) failures: Vec<(sentinel::config::ProbeName, String)>,
 }
 
 async fn acquire_permit(limit: &tokio::sync::Semaphore) -> tokio::sync::SemaphorePermit<'_> {
@@ -166,14 +166,14 @@ async fn observe_metric_probe(
     grafana: crate::sentinel::grafana::Grafana,
     limit: std::sync::Arc<tokio::sync::Semaphore>,
     now: time::OffsetDateTime,
-) -> Result<Vec<sentinel::finding::Finding>, (String, String)> {
+) -> Result<Vec<sentinel::finding::Finding>, (sentinel::config::ProbeName, String)> {
     let permit = acquire_permit(&limit).await;
     let result =
         grafana.prometheus_instant(probe.datasource_uid(), probe.promql().as_str(), now).await;
     drop(permit);
     match result {
         Ok(samples) => Ok(sentinel::detect::metric(&probe, &samples)),
-        Err(error) => Err((probe.name().to_string(), error.to_string())),
+        Err(error) => Err((probe.name().clone(), error.to_string())),
     }
 }
 
@@ -182,10 +182,10 @@ async fn observe_log_probe(
     grafana: crate::sentinel::grafana::Grafana,
     limit: std::sync::Arc<tokio::sync::Semaphore>,
     now: time::OffsetDateTime,
-) -> Result<Vec<sentinel::finding::Finding>, (String, String)> {
+) -> Result<Vec<sentinel::finding::Finding>, (sentinel::config::ProbeName, String)> {
     match observe_logs(&probe, &grafana, &limit, now).await {
         Ok(found) => Ok(found),
-        Err(error) => Err((probe.name().to_string(), error.to_string())),
+        Err(error) => Err((probe.name().clone(), error.to_string())),
     }
 }
 
@@ -240,7 +240,7 @@ pub(crate) async fn observe(
             },
             Err(error) => {
                 for probe in config.alert_probes() {
-                    observed.failures.push((probe.name().to_string(), error.to_string()));
+                    observed.failures.push((probe.name().clone(), error.to_string()));
                 }
             },
         }

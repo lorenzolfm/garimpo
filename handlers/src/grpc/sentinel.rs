@@ -318,10 +318,22 @@ impl crate::grpc::whole::public::SentinelService for Sentinel {
         let Some(sweeper) = self.state.sentinel_sweeper.as_ref() else {
             return Err(tonic::Status::failed_precondition("sentinel is not configured"));
         };
-        let summary = sweeper
-            .sweep_now(&self.state.database)
-            .await
-            .map_err(|error| tonic::Status::internal(error.to_string()))?;
+        let summary =
+            sweeper.sweep_now(&self.state.database).await.map_err(|error| match error {
+                features::sentinel::SweepError::AlreadyRunning => {
+                    tonic::Status::aborted("a sentinel sweep is already running")
+                },
+                features::sentinel::SweepError::TimedOut => {
+                    tonic::Status::deadline_exceeded("sentinel sweep timed out")
+                },
+                features::sentinel::SweepError::Database(error) => {
+                    crate::grpc::database_status(&error)
+                },
+                features::sentinel::SweepError::Ledger(error) => {
+                    tracing::error!(%error, "sentinel sweep failed to read GitHub ledger");
+                    tonic::Status::unavailable("sentinel sweep failed to read GitHub ledger")
+                },
+            })?;
         Ok(tonic::Response::new(crate::proto::SweepNowResponse {
             findings_observed: summary.findings_observed,
             probe_failures: summary.probe_failures,

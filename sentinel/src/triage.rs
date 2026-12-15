@@ -270,6 +270,8 @@ pub fn plan_with_history<'p>(
         assert!(opened_last_day.saturating_add(opened_this_sweep) <= policy.max_opened_per_day);
     }
     assert_eq!(items.len(), seen.len());
+    assert!(quiet.len() <= tracked_by_fingerprint.len());
+    assert!(quiet.iter().all(|item| !seen.contains(&item.tracked.fingerprint)));
     Plan { items, quiet, opened_last_day }
 }
 

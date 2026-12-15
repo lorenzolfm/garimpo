@@ -197,6 +197,7 @@ fn validate_repo(value: &str) -> Result<(), SentinelValueError> {
     if owner_bytes.is_empty()
         || owner_bytes.len() > REPO_OWNER_LEN_MAX
         || !owner_bytes[0].is_ascii_alphanumeric()
+        || !owner_bytes[owner_bytes.len() - 1].is_ascii_alphanumeric()
         || !owner_bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
     {
         return Err(SentinelValueError("invalid repo owner"));
@@ -204,6 +205,8 @@ fn validate_repo(value: &str) -> Result<(), SentinelValueError> {
     let name_bytes = name.as_bytes();
     if name_bytes.is_empty()
         || name_bytes.len() > REPO_NAME_LEN_MAX
+        || name == "."
+        || name == ".."
         || !name_bytes
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
@@ -240,7 +243,12 @@ mod tests {
         assert!("1bad".parse::<crate::types::sentinel::SentinelProbeName>().is_err());
 
         assert!("lorenzolfm/garimpo".parse::<crate::types::sentinel::SentinelRepo>().is_ok());
+        assert!("a/b".parse::<crate::types::sentinel::SentinelRepo>().is_ok());
         assert!("invalid".parse::<crate::types::sentinel::SentinelRepo>().is_err());
         assert!("a/b/c".parse::<crate::types::sentinel::SentinelRepo>().is_err());
+        assert!("acme-/repo".parse::<crate::types::sentinel::SentinelRepo>().is_err());
+        assert!("-acme/repo".parse::<crate::types::sentinel::SentinelRepo>().is_err());
+        assert!("acme/.".parse::<crate::types::sentinel::SentinelRepo>().is_err());
+        assert!("acme/..".parse::<crate::types::sentinel::SentinelRepo>().is_err());
     }
 }

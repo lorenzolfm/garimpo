@@ -187,7 +187,7 @@ pub fn best(
 }
 
 #[must_use]
-pub(crate) fn index_best(
+pub fn index_best(
     ledger: &[LedgerEntry],
 ) -> std::collections::HashMap<crate::fingerprint::Fingerprint, &LedgerEntry> {
     let mut best_by_fingerprint: std::collections::HashMap<

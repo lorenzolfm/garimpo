@@ -14,6 +14,22 @@ pub enum Error {
     TooMany { repo: String },
 }
 
+impl Error {
+    #[must_use]
+    pub const fn is_permanent_write_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Http(crate::sentinel::http::Error::Status {
+                status: http::StatusCode::BAD_REQUEST
+                    | http::StatusCode::NOT_FOUND
+                    | http::StatusCode::GONE
+                    | http::StatusCode::UNPROCESSABLE_ENTITY,
+                ..
+            })
+        )
+    }
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -111,6 +127,11 @@ impl GitHub {
     #[must_use]
     pub const fn new(client: crate::sentinel::http::Client) -> Self {
         Self { client }
+    }
+
+    #[must_use]
+    pub fn with_timeout(&self, timeout: std::time::Duration) -> Self {
+        Self { client: self.client.clone().with_timeout(timeout) }
     }
 
     pub async fn login(&self) -> Result<String, Error> {

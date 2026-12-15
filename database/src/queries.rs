@@ -72,6 +72,14 @@ pub(crate) mod sql_functions {
             path: diesel::sql_types::Text,
         ) -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
     }
+
+    diesel::define_sql_function! {
+        #[sql_name = "greatest"]
+        fn greatest_timestamptz(
+            left: diesel::sql_types::Timestamptz,
+            right: diesel::sql_types::Timestamptz,
+        ) -> diesel::sql_types::Timestamptz;
+    }
 }
 
 pub(crate) const fn is_words(text: &str, size_max: usize) -> bool {
