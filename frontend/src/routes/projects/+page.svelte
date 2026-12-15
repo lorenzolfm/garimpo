@@ -106,6 +106,14 @@
                     managed in git
                   </span>
                 {/if}
+                {#if project.mode === "shadow"}
+                  <span
+                    class="rounded border border-violet-500/40 bg-violet-500/10 px-1.5 py-0.5
+                           font-mono text-[10px] uppercase text-violet-300"
+                  >
+                    shadow
+                  </span>
+                {/if}
                 {#if !project.appInstalled}
                   <span
                     class="rounded border border-rose-500/50 bg-rose-500/15 px-1.5 py-0.5 font-mono

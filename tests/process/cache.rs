@@ -1,0 +1,694 @@
+use sha2::Digest as _;
+use std::fmt::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
+use tokio::io::AsyncReadExt as _;
+use tokio::io::AsyncWriteExt as _;
+
+const LEAF_PATH: &str = "/nix/store/11111111111111111111111111111111-garimpo-leaf";
+const ROOT_PATH: &str = "/nix/store/22222222222222222222222222222222-garimpo-root";
+const DEDUP_PATH: &str = "/nix/store/33333333333333333333333333333333-garimpo-dedup";
+const UNKNOWN_PATH: &str = "/nix/store/00000000000000000000000000000000-garimpo-unknown";
+const WRONG_PUBLIC_KEY: &str = "main:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+struct WritableCleanupDir(std::path::PathBuf);
+
+impl WritableCleanupDir {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for WritableCleanupDir {
+    fn drop(&mut self) {
+        make_writable_recursive(&self.0);
+        drop(std::fs::remove_dir_all(&self.0));
+    }
+}
+
+fn make_writable_recursive(path: &std::path::Path) {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.file_type().is_symlink() {
+        return;
+    }
+    let mut perms = metadata.permissions();
+    let mode = perms.mode();
+    let wanted = if metadata.is_dir() { mode | 0o700 } else { mode | 0o200 };
+    if wanted != mode {
+        perms.set_mode(wanted);
+        drop(std::fs::set_permissions(path, perms));
+    }
+    if metadata.is_dir()
+        && let Ok(entries) = std::fs::read_dir(path)
+    {
+        for entry in entries.flatten() {
+            make_writable_recursive(&entry.path());
+        }
+    }
+}
+
+fn host_path_env() -> String {
+    #[expect(clippy::disallowed_methods, reason = "e2e test forwards PATH to invoke nix")]
+    std::env::var("PATH").unwrap_or_default()
+}
+
+async fn http_get_raw(address: std::net::SocketAddr, path: &str) -> (String, Vec<u8>) {
+    let request = format!("GET {path} HTTP/1.1\r\nHost: garimpo\r\nConnection: close\r\n\r\n");
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(crate::WAIT_MAX, stream.read_to_end(&mut raw)).await.unwrap().unwrap();
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap_or_else(|| panic!("malformed HTTP response: {:?}", String::from_utf8_lossy(&raw)));
+    let head = String::from_utf8(raw[..split].to_vec()).unwrap();
+    let body = raw[split + 4..].to_vec();
+    (head, body)
+}
+
+fn cache_address_from_line(line: &str) -> std::net::SocketAddr {
+    let (_, after) = line.split_once(" listening address=").unwrap();
+    after.split_whitespace().next().unwrap().parse().unwrap()
+}
+
+fn sha256(bytes: &[u8]) -> database::types::Sha256Digest {
+    let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
+    database::types::Sha256Digest::from(digest)
+}
+
+#[tokio::test]
+async fn cache_socket_serves_signed_narinfo_and_nar_and_public_key_cli_matches() {
+    let test_database = database::testing::test_database().await;
+    let cache_dir = crate::directory("cache_socket_dir");
+    let cache_dir_str = cache_dir.to_str().unwrap().to_owned();
+
+    let (database, close_pool) = database_runtime::Database::build(
+        test_database.database_url(),
+        database_runtime::PoolOptions::new(
+            "cache-process-seed",
+            std::num::NonZeroU16::new(2).unwrap(),
+            database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
+        ),
+    );
+    let cipher = seal::Cipher::new(seal::Keys {
+        sensitive: crate::SENSITIVE.1.parse().unwrap(),
+        regular: crate::REGULAR.1.parse().unwrap(),
+        totp: crate::TOTP.1.parse().unwrap(),
+        admin_log: crate::ADMIN_LOG.1.parse().unwrap(),
+    })
+    .unwrap();
+    let store = garimpo::cache::store::LocalNarStore::new(cache_dir.clone());
+    store.ensure_ready().unwrap();
+
+    let pool = database.pool();
+    let cache_name = database::types::nix_cache::NixCacheName::parse("main").unwrap();
+    let cache = database::within(
+        database::Budget::of(1),
+        features::nix_cache::ensure_cache(&pool, &cipher, &cache_name),
+    )
+    .await
+    .unwrap();
+
+    let raw_nar = b"nix-archive-1-process-test-payload".to_vec();
+    let nar_sha256 = sha256(&raw_nar);
+    let compressed = zstd::stream::encode_all(raw_nar.as_slice(), 3).unwrap();
+    let file_sha256 = sha256(&compressed);
+    store.write_compressed_nar_bytes(&nar_sha256, &compressed).unwrap();
+
+    let store_path = database::types::nix_cache::NixStorePath::parse(
+        "/nix/store/2al3w435kf5zd3b46yspkwg0vbkabcyb-process-pkg",
+    )
+    .unwrap();
+    let input = database::queries::nix_cache::RecordNarinfoInput {
+        cache_id: cache.id,
+        store_path: store_path.clone(),
+        nar_sha256,
+        nar_size: database::types::PositiveBigint::try_from(i64::try_from(raw_nar.len()).unwrap())
+            .unwrap(),
+        file_sha256,
+        file_size: database::types::PositiveBigint::try_from(
+            i64::try_from(compressed.len()).unwrap(),
+        )
+        .unwrap(),
+        compression: database::types::nix_cache::NixNarCompression::Zstd,
+        deriver: None,
+        references_basenames: database::types::nix_cache::NixReferences::empty(),
+        signatures: database::types::nix_cache::NixSignatures::empty(),
+        ca: None,
+    };
+    let recorded = database::within(
+        database::Budget::of(1),
+        features::nix_cache::record_narinfo(&pool, input),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recorded, features::nix_cache::RecordNarinfoOutcome::Inserted);
+    close_pool.close();
+
+    let cli_dir = crate::directory("cache_public_key_cli");
+    let mut pub_cmd = crate::binary(
+        &cli_dir,
+        &[
+            ("GRPC_SOCKET", "127.0.0.1:0"),
+            ("REST_SOCKET", "127.0.0.1:0"),
+            crate::MCP_SOCKET,
+            crate::ADMIN_SOCKET,
+            crate::ADMIN_SLOTS,
+            crate::ERROR_FLOOR,
+            crate::TRUSTED,
+            crate::RELYING_PARTY_ID,
+            crate::ORIGIN,
+            ("DATABASE_URL", test_database.url()),
+            crate::SENSITIVE,
+            crate::REGULAR,
+            crate::TOTP,
+            crate::ADMIN_LOG,
+            crate::BLIND_INDEX,
+            crate::LOG,
+            crate::VERSION,
+            crate::DRAIN,
+            crate::MIGRATE_WAIT,
+        ],
+    );
+    pub_cmd.args(["admin", "cache", "public-key", "main"]);
+    let pub_out = pub_cmd.output().await.unwrap();
+    assert!(
+        pub_out.status.success(),
+        "{}: {}{}",
+        pub_out.status,
+        String::from_utf8_lossy(&pub_out.stdout),
+        String::from_utf8_lossy(&pub_out.stderr)
+    );
+    let public_key = String::from_utf8(pub_out.stdout).unwrap().trim().to_owned();
+    assert!(public_key.starts_with("main:"), "{public_key}");
+
+    let booted = crate::booted::Booted::start(
+        "cache_e2e_server",
+        test_database.url(),
+        &[("CACHE_SOCKET", "127.0.0.1:0"), ("CACHE_DIR", &cache_dir_str)],
+    )
+    .await;
+    let listening = booted.line("cache listening address=").await;
+    let cache_addr = cache_address_from_line(&listening);
+
+    let (info_head, info_body) = http_get_raw(cache_addr, "/cache/main/nix-cache-info").await;
+    assert!(info_head.starts_with("HTTP/1.1 200 OK\r\n"), "{info_head}");
+    assert_eq!(
+        String::from_utf8(info_body).unwrap(),
+        "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n"
+    );
+
+    let (narinfo_head, narinfo_body) =
+        http_get_raw(cache_addr, "/cache/main/2al3w435kf5zd3b46yspkwg0vbkabcyb.narinfo").await;
+    assert!(narinfo_head.starts_with("HTTP/1.1 200 OK\r\n"), "{narinfo_head}");
+    let narinfo_text = String::from_utf8(narinfo_body).unwrap();
+    let sig_line = narinfo_text.lines().find_map(|line| line.strip_prefix("Sig: ")).unwrap();
+    let expected_fingerprint = features::nix_cache::narinfo_fingerprint(
+        &store_path,
+        &nar_sha256,
+        database::types::PositiveBigint::try_from(i64::try_from(raw_nar.len()).unwrap()).unwrap(),
+        &database::types::nix_cache::NixReferences::empty(),
+    );
+    assert_eq!(
+        features::nix_cache::verify_nix_signature(&public_key, &expected_fingerprint, sig_line),
+        Ok(())
+    );
+
+    let url_line = narinfo_text.lines().find_map(|line| line.strip_prefix("URL: ")).unwrap();
+    let (nar_head, nar_body) = http_get_raw(cache_addr, &format!("/cache/main/{url_line}")).await;
+    assert!(nar_head.starts_with("HTTP/1.1 200 OK\r\n"), "{nar_head}");
+    assert_eq!(sha256(&nar_body), file_sha256);
+    assert_eq!(zstd::stream::decode_all(nar_body.as_slice()).unwrap(), raw_nar);
+
+    let (missing_head, _) =
+        http_get_raw(cache_addr, "/cache/main/00000000000000000000000000000000.narinfo").await;
+    assert!(missing_head.starts_with("HTTP/1.1 404 Not Found\r\n"), "{missing_head}");
+
+    booted.terminate().await.well();
+}
+
+struct NixEnv {
+    path_env: String,
+    home: String,
+    state_dir: String,
+    log_dir: String,
+    xdg_cache: String,
+}
+
+impl NixEnv {
+    fn new(root: &std::path::Path) -> Self {
+        let home = root.join("home");
+        let state_dir = root.join("nix-state");
+        let log_dir = root.join("nix-log");
+        let xdg_cache = root.join("xdg-cache");
+        for dir in [&home, &state_dir, &log_dir, &xdg_cache] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        Self {
+            path_env: host_path_env(),
+            home: home.to_str().unwrap().to_owned(),
+            state_dir: state_dir.to_str().unwrap().to_owned(),
+            log_dir: log_dir.to_str().unwrap().to_owned(),
+            xdg_cache: xdg_cache.to_str().unwrap().to_owned(),
+        }
+    }
+
+    fn apply(&self, cmd: &mut tokio::process::Command) {
+        cmd.env("PATH", &self.path_env)
+            .env("HOME", &self.home)
+            .env("NIX_STATE_DIR", &self.state_dir)
+            .env("NIX_LOG_DIR", &self.log_dir)
+            .env("XDG_CACHE_HOME", &self.xdg_cache);
+    }
+}
+
+async fn dump_nar_for_dir(
+    dir: &std::path::Path,
+    env: &NixEnv,
+) -> (database::types::Sha256Digest, usize) {
+    let mut cmd = tokio::process::Command::new("nix-store");
+    env.apply(&mut cmd);
+    cmd.args(["--dump", dir.to_str().unwrap()]);
+    let output = tokio::time::timeout(crate::WAIT_MAX, cmd.output()).await.unwrap().unwrap();
+    assert!(
+        output.status.success(),
+        "nix-store --dump failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (sha256(&output.stdout), output.stdout.len())
+}
+
+async fn seed_local_nix_store(
+    src_store: &std::path::Path,
+    env: &NixEnv,
+) -> database::types::Sha256Digest {
+    let store_dir = src_store.join("nix").join("store");
+    let leaf_dir = store_dir.join(LEAF_PATH.strip_prefix("/nix/store/").unwrap());
+    let dedup_dir = store_dir.join(DEDUP_PATH.strip_prefix("/nix/store/").unwrap());
+    let root_dir = store_dir.join(ROOT_PATH.strip_prefix("/nix/store/").unwrap());
+    for dir in [&leaf_dir, &dedup_dir, &root_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(leaf_dir.join("data.txt"), b"leaf payload\n").unwrap();
+    std::fs::write(dedup_dir.join("data.txt"), b"leaf payload\n").unwrap();
+    std::fs::write(root_dir.join("ref.txt"), format!("refs {LEAF_PATH}\n")).unwrap();
+
+    let (leaf_hash, leaf_size) = dump_nar_for_dir(&leaf_dir, env).await;
+    let (dedup_hash, dedup_size) = dump_nar_for_dir(&dedup_dir, env).await;
+    let (root_hash, root_size) = dump_nar_for_dir(&root_dir, env).await;
+    assert_eq!(leaf_hash, dedup_hash);
+    assert_eq!(leaf_size, dedup_size);
+
+    let leaf_hex = database::types::nix_cache::encode_hex_sha256(&leaf_hash);
+    let dedup_hex = database::types::nix_cache::encode_hex_sha256(&dedup_hash);
+    let root_hex = database::types::nix_cache::encode_hex_sha256(&root_hash);
+    let registration = format!(
+        "{LEAF_PATH}\n{leaf_hex}\n{leaf_size}\n\n0\n\
+         {DEDUP_PATH}\n{dedup_hex}\n{dedup_size}\n\n0\n\
+         {ROOT_PATH}\n{root_hex}\n{root_size}\n\n1\n{LEAF_PATH}\n"
+    );
+
+    let store_uri = format!("local?root={}", src_store.to_str().unwrap());
+    let mut cmd = tokio::process::Command::new("nix-store");
+    env.apply(&mut cmd);
+    cmd.args(["--store", &store_uri, "--register-validity", "--reregister", "--hash-given"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(registration.as_bytes()).await.unwrap();
+    drop(stdin);
+    let output =
+        tokio::time::timeout(crate::WAIT_MAX, child.wait_with_output()).await.unwrap().unwrap();
+    assert!(
+        output.status.success(),
+        "register-validity failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    root_hash
+}
+
+async fn run_admin_cache(
+    cli_dir: &std::path::Path,
+    database_url: &str,
+    cache_dir: &str,
+    store_uri: &str,
+    env: &NixEnv,
+    args: &[&str],
+) -> String {
+    let mut cmd = crate::binary(
+        cli_dir,
+        &[
+            ("GRPC_SOCKET", "127.0.0.1:0"),
+            ("REST_SOCKET", "127.0.0.1:0"),
+            crate::MCP_SOCKET,
+            crate::ADMIN_SOCKET,
+            crate::ADMIN_SLOTS,
+            crate::ERROR_FLOOR,
+            crate::TRUSTED,
+            crate::RELYING_PARTY_ID,
+            crate::ORIGIN,
+            ("DATABASE_URL", database_url),
+            ("CACHE_DIR", cache_dir),
+            ("PATH", &env.path_env),
+            ("HOME", &env.home),
+            ("NIX_STATE_DIR", &env.state_dir),
+            ("NIX_LOG_DIR", &env.log_dir),
+            ("XDG_CACHE_HOME", &env.xdg_cache),
+            ("NIX_REMOTE", store_uri),
+            crate::SENSITIVE,
+            crate::REGULAR,
+            crate::TOTP,
+            crate::ADMIN_LOG,
+            crate::BLIND_INDEX,
+            crate::LOG,
+            crate::VERSION,
+            crate::DRAIN,
+            crate::MIGRATE_WAIT,
+        ],
+    );
+    cmd.args(["admin", "cache"]).args(args);
+    let output = tokio::time::timeout(crate::WAIT_MAX, cmd.output()).await.unwrap().unwrap();
+    assert!(
+        output.status.success(),
+        "admin cache {args:?} failed ({}): {}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+async fn run_nix_build(
+    dst_store: &std::path::Path,
+    substituter: &str,
+    public_key: &str,
+    store_path: &str,
+    env: &NixEnv,
+) -> std::process::Output {
+    std::fs::create_dir_all(dst_store).unwrap();
+    let store_uri = format!("local?root={}", dst_store.to_str().unwrap());
+    let mut cmd = tokio::process::Command::new("nix");
+    env.apply(&mut cmd);
+    cmd.args([
+        "--extra-experimental-features",
+        "nix-command",
+        "build",
+        "--store",
+        &store_uri,
+        "--substituters",
+        substituter,
+        "--trusted-public-keys",
+        public_key,
+        "--option",
+        "substitute",
+        "true",
+        "--option",
+        "require-sigs",
+        "true",
+        "--option",
+        "narinfo-cache-negative-ttl",
+        "0",
+        "--option",
+        "narinfo-cache-positive-ttl",
+        "0",
+        "--no-link",
+        store_path,
+    ]);
+    tokio::time::timeout(crate::WAIT_MAX, cmd.output()).await.unwrap().unwrap()
+}
+
+async fn spawn_narinfo_tamper_proxy(
+    upstream: std::net::SocketAddr,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tampered_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&tampered_count);
+    let task = tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let counter = std::sync::Arc::clone(&counter);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                loop {
+                    let Ok(read) = client.read(&mut chunk).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    req_buf.extend_from_slice(&chunk[..read]);
+                    if req_buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head_text = String::from_utf8_lossy(&req_buf);
+                let Some(request_line) = head_text.lines().next() else {
+                    return;
+                };
+                let parts: Vec<&str> = request_line.split_whitespace().collect();
+                if parts.len() < 2 {
+                    return;
+                }
+                let method = parts[0];
+                let target = parts[1];
+                let forward = format!(
+                    "{method} {target} HTTP/1.1\r\nHost: garimpo\r\nConnection: close\r\n\r\n"
+                );
+                let Ok(mut backend) = tokio::net::TcpStream::connect(upstream).await else {
+                    return;
+                };
+                if backend.write_all(forward.as_bytes()).await.is_err() {
+                    return;
+                }
+                let mut raw_resp = Vec::new();
+                if backend.read_to_end(&mut raw_resp).await.is_err() {
+                    return;
+                }
+                let Some(split) = raw_resp.windows(4).position(|window| window == b"\r\n\r\n")
+                else {
+                    return;
+                };
+                let resp_head = String::from_utf8_lossy(&raw_resp[..split]);
+                let resp_body = &raw_resp[split + 4..];
+                if target.ends_with(".narinfo") && resp_head.starts_with("HTTP/1.1 200") {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let body_text = String::from_utf8_lossy(resp_body);
+                    let mut tampered = String::with_capacity(body_text.len() + 4);
+                    for line in body_text.lines() {
+                        if let Some(size_str) = line.strip_prefix("NarSize: ")
+                            && let Ok(size) = size_str.parse::<u64>()
+                        {
+                            writeln!(tampered, "NarSize: {}", size + 1).unwrap();
+                        } else {
+                            tampered.push_str(line);
+                            tampered.push('\n');
+                        }
+                    }
+                    let mut new_head = String::new();
+                    for line in resp_head.lines() {
+                        if line.to_ascii_lowercase().starts_with("content-length:") {
+                            write!(new_head, "content-length: {}\r\n", tampered.len()).unwrap();
+                        } else if !line.to_ascii_lowercase().starts_with("connection:") {
+                            new_head.push_str(line);
+                            new_head.push_str("\r\n");
+                        }
+                    }
+                    new_head.push_str("connection: close\r\n\r\n");
+                    drop(client.write_all(new_head.as_bytes()).await);
+                    if method != "HEAD" {
+                        drop(client.write_all(tampered.as_bytes()).await);
+                    }
+                } else {
+                    drop(client.write_all(&raw_resp).await);
+                }
+            });
+        }
+    });
+    (addr, tampered_count, task)
+}
+
+#[tokio::test]
+async fn nix_build_fetches_imported_closure_handles_404_and_rejects_tampering() {
+    let test_database = database::testing::test_database().await;
+    let work = WritableCleanupDir::new(crate::directory("cache_nix_e2e"));
+    let src_store = work.path().join("src-store");
+    let cache_dir = work.path().join("cache-dir");
+    let cli_dir = work.path().join("cli-dir");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::create_dir_all(&cli_dir).unwrap();
+    let cache_dir_str = cache_dir.to_str().unwrap().to_owned();
+    let store_uri = format!("local?root={}", src_store.to_str().unwrap());
+    let env = NixEnv::new(work.path());
+
+    let root_nar_sha256 = seed_local_nix_store(&src_store, &env).await;
+
+    let import_out = run_admin_cache(
+        &cli_dir,
+        test_database.url(),
+        &cache_dir_str,
+        &store_uri,
+        &env,
+        &["import", "main", ROOT_PATH, DEDUP_PATH],
+    )
+    .await;
+    assert!(import_out.contains("cache: main\n"), "{import_out}");
+    assert!(import_out.contains("imported: 3\n"), "{import_out}");
+    assert!(import_out.contains("skipped: 0\n"), "{import_out}");
+    let public_key =
+        import_out.lines().find_map(|line| line.strip_prefix("public_key: ")).unwrap().to_owned();
+    assert!(public_key.starts_with("main:"), "{public_key}");
+
+    let repeat_out = run_admin_cache(
+        &cli_dir,
+        test_database.url(),
+        &cache_dir_str,
+        &store_uri,
+        &env,
+        &["import", "main", ROOT_PATH],
+    )
+    .await;
+    assert!(repeat_out.contains("imported: 0\n"), "{repeat_out}");
+    assert!(repeat_out.contains("skipped: 2\n"), "{repeat_out}");
+
+    let pub_cli = run_admin_cache(
+        &cli_dir,
+        test_database.url(),
+        &cache_dir_str,
+        &store_uri,
+        &env,
+        &["public-key", "main"],
+    )
+    .await;
+    assert_eq!(pub_cli.trim(), public_key);
+
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let narinfo_count: i64 =
+        client.query_one("SELECT count(*) FROM nix_cache_narinfos", &[]).await.unwrap().get(0);
+    let nar_count: i64 =
+        client.query_one("SELECT count(*) FROM nix_cache_nars", &[]).await.unwrap().get(0);
+    assert_eq!(narinfo_count, 3);
+    assert_eq!(nar_count, 2);
+
+    let booted = crate::booted::Booted::start(
+        "cache_nix_e2e_server",
+        test_database.url(),
+        &[("CACHE_SOCKET", "127.0.0.1:0"), ("CACHE_DIR", &cache_dir_str)],
+    )
+    .await;
+    let listening = booted.line("cache listening address=").await;
+    let cache_addr = cache_address_from_line(&listening);
+    let substituter = format!("http://{cache_addr}/cache/main");
+
+    let dst_good = work.path().join("dst-good");
+    let good_out = run_nix_build(&dst_good, &substituter, &public_key, ROOT_PATH, &env).await;
+    assert!(
+        good_out.status.success(),
+        "nix build failed: {}{}",
+        String::from_utf8_lossy(&good_out.stdout),
+        String::from_utf8_lossy(&good_out.stderr)
+    );
+    let fetched_leaf = dst_good
+        .join("nix")
+        .join("store")
+        .join(LEAF_PATH.strip_prefix("/nix/store/").unwrap())
+        .join("data.txt");
+    let fetched_root = dst_good
+        .join("nix")
+        .join("store")
+        .join(ROOT_PATH.strip_prefix("/nix/store/").unwrap())
+        .join("ref.txt");
+    assert_eq!(std::fs::read_to_string(&fetched_leaf).unwrap(), "leaf payload\n");
+    assert_eq!(std::fs::read_to_string(&fetched_root).unwrap(), format!("refs {LEAF_PATH}\n"));
+
+    let dst_wrong_key = work.path().join("dst-wrong-key");
+    let wrong_out =
+        run_nix_build(&dst_wrong_key, &substituter, WRONG_PUBLIC_KEY, ROOT_PATH, &env).await;
+    assert!(!wrong_out.status.success(), "expected nix build to reject untrusted signature");
+    let wrong_stderr = String::from_utf8_lossy(&wrong_out.stderr);
+    assert!(
+        wrong_stderr.contains("signature") || wrong_stderr.contains("trusted"),
+        "unexpected stderr for untrusted key: {wrong_stderr}"
+    );
+    assert!(!dst_wrong_key.join(ROOT_PATH.strip_prefix('/').unwrap()).exists());
+
+    let (missing_head, _) =
+        http_get_raw(cache_addr, "/cache/main/00000000000000000000000000000000.narinfo").await;
+    assert!(missing_head.starts_with("HTTP/1.1 404 Not Found\r\n"), "{missing_head}");
+    let mut missing_cmd = tokio::process::Command::new("nix");
+    env.apply(&mut missing_cmd);
+    missing_cmd.args([
+        "--extra-experimental-features",
+        "nix-command",
+        "path-info",
+        "--store",
+        &substituter,
+        UNKNOWN_PATH,
+    ]);
+    let missing_out =
+        tokio::time::timeout(crate::WAIT_MAX, missing_cmd.output()).await.unwrap().unwrap();
+    assert!(!missing_out.status.success());
+    let missing_stderr = String::from_utf8_lossy(&missing_out.stderr);
+    assert!(
+        missing_stderr.contains("is not valid") || missing_stderr.contains("does not exist"),
+        "unexpected stderr for 404 path-info: {missing_stderr}"
+    );
+    assert!(
+        !missing_stderr.contains("500"),
+        "404 must not look like server error: {missing_stderr}"
+    );
+
+    let (proxy_addr, tampered_count, proxy_task) = spawn_narinfo_tamper_proxy(cache_addr).await;
+    let proxy_sub = format!("http://{proxy_addr}/cache/main");
+    let dst_tampered_narinfo = work.path().join("dst-tampered-narinfo");
+    let bad_narinfo_out =
+        run_nix_build(&dst_tampered_narinfo, &proxy_sub, &public_key, ROOT_PATH, &env).await;
+    assert!(!bad_narinfo_out.status.success(), "expected nix build to reject tampered narinfo");
+    assert!(
+        tampered_count.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "proxy never saw a .narinfo response"
+    );
+    let bad_narinfo_stderr = String::from_utf8_lossy(&bad_narinfo_out.stderr);
+    assert!(
+        bad_narinfo_stderr.contains("not signed") || bad_narinfo_stderr.contains("signature"),
+        "unexpected stderr for tampered narinfo: {bad_narinfo_stderr}"
+    );
+    assert!(!dst_tampered_narinfo.join(ROOT_PATH.strip_prefix('/').unwrap()).exists());
+    proxy_task.abort();
+
+    let nar_disk_path =
+        garimpo::cache::store::LocalNarStore::new(cache_dir).nar_path(&root_nar_sha256);
+    let mut nar_bytes = std::fs::read(&nar_disk_path).unwrap();
+    let flip_index = nar_bytes.len() / 2;
+    nar_bytes[flip_index] ^= 0xff;
+    std::fs::write(&nar_disk_path, &nar_bytes).unwrap();
+    let dst_tampered_nar = work.path().join("dst-tampered-nar");
+    let bad_nar_out =
+        run_nix_build(&dst_tampered_nar, &substituter, &public_key, ROOT_PATH, &env).await;
+    assert!(!bad_nar_out.status.success(), "expected nix build to reject tampered NAR");
+    let bad_nar_stderr = String::from_utf8_lossy(&bad_nar_out.stderr);
+    assert!(
+        bad_nar_stderr.contains("hash")
+            || bad_nar_stderr.contains("zstd")
+            || bad_nar_stderr.contains("corrupt")
+            || bad_nar_stderr.contains("decompress"),
+        "unexpected stderr for tampered NAR: {bad_nar_stderr}"
+    );
+    assert!(!dst_tampered_nar.join(ROOT_PATH.strip_prefix('/').unwrap()).exists());
+
+    booted.terminate().await.well();
+}

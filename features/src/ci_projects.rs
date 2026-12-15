@@ -55,12 +55,29 @@ impl RawVisibility {
     }
 }
 
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawProjectMode {
+    Gate,
+    Shadow,
+}
+
+impl RawProjectMode {
+    const fn into_db(self) -> database::types::ProjectMode {
+        match self {
+            Self::Gate => database::types::ProjectMode::Gate,
+            Self::Shadow => database::types::ProjectMode::Shadow,
+        }
+    }
+}
+
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawProjectDefaults {
     installation_id: Option<i64>,
     default_branch: Option<String>,
     visibility: Option<RawVisibility>,
+    mode: Option<RawProjectMode>,
     trusted_authors: Option<Vec<String>>,
     allow_forks: Option<bool>,
     default_labels: Option<Vec<String>>,
@@ -75,6 +92,7 @@ struct RawDeclaredProject {
     installation_id: Option<i64>,
     default_branch: Option<String>,
     visibility: Option<RawVisibility>,
+    mode: Option<RawProjectMode>,
     enabled: Option<bool>,
     default_labels: Option<Vec<String>>,
     trusted_authors: Option<Vec<String>>,
@@ -148,6 +166,8 @@ pub fn parse_projects_toml(
         .defaults
         .visibility
         .map_or(database::types::ci::ProjectVisibility::Private, RawVisibility::into_db);
+    let default_mode =
+        parsed.defaults.mode.map_or(database::types::ProjectMode::Gate, RawProjectMode::into_db);
     let default_trusted_authors = parsed
         .defaults
         .trusted_authors
@@ -199,6 +219,7 @@ pub fn parse_projects_toml(
             None => default_branch.clone(),
         };
         let visibility = entry.visibility.map_or(default_visibility, RawVisibility::into_db);
+        let mode = entry.mode.map_or(default_mode, RawProjectMode::into_db);
         let authors = match entry.trusted_authors {
             Some(raw_authors) => {
                 database::types::ci::TrustedAuthors::parse(raw_authors).map_err(|error| {
@@ -241,6 +262,7 @@ pub fn parse_projects_toml(
             installation,
             default_branch: entry_branch,
             visibility,
+            mode,
             trust_policy,
             default_labels: labels,
             config_override_toml,
@@ -718,13 +740,56 @@ enabled = false
         assert_eq!(declared[0].github_repo_id.repo_id().map(|id| *id), Some(101));
         assert_eq!(declared[0].installation.installation_id().map(|id| *id), Some(700));
         assert_eq!(declared[0].visibility, database::types::ci::ProjectVisibility::Public);
+        assert_eq!(declared[0].mode, database::types::ProjectMode::Gate);
         assert!(declared[0].enabled);
         assert_eq!(declared[0].default_labels.to_strings(), ["nix", "homelab-2"]);
 
         assert_eq!(declared[1].slug.as_str(), "elo");
         assert_eq!(declared[1].visibility, database::types::ci::ProjectVisibility::Private);
+        assert_eq!(declared[1].mode, database::types::ProjectMode::Gate);
         assert!(!declared[1].enabled);
         assert_eq!(declared[1].default_labels.to_strings(), ["nix"]);
+    }
+
+    #[test]
+    fn parses_project_mode_defaults_and_per_project_overrides() {
+        let raw = "\
+[defaults]
+trusted_authors = [\"lorenzolfm\"]
+mode = \"shadow\"
+
+[[projects]]
+repo = \"lorenzolfm/elo\"
+github_repo_id = 201
+
+[[projects]]
+repo = \"lorenzolfm/garimpo\"
+github_repo_id = 202
+mode = \"gate\"
+";
+        let declared = crate::ci_projects::parse_projects_toml(raw).unwrap();
+        let declared = declared.as_slice();
+        assert_eq!(declared.len(), 2);
+        assert_eq!(declared[0].mode, database::types::ProjectMode::Shadow);
+        assert_eq!(declared[1].mode, database::types::ProjectMode::Gate);
+
+        let per_project = "\
+[defaults]
+trusted_authors = [\"lorenzolfm\"]
+
+[[projects]]
+repo = \"lorenzolfm/garimpo\"
+github_repo_id = 203
+
+[[projects]]
+repo = \"lorenzolfm/lune\"
+github_repo_id = 204
+mode = \"shadow\"
+";
+        let declared = crate::ci_projects::parse_projects_toml(per_project).unwrap();
+        let declared = declared.as_slice();
+        assert_eq!(declared[0].mode, database::types::ProjectMode::Gate);
+        assert_eq!(declared[1].mode, database::types::ProjectMode::Shadow);
     }
 
     #[test]
@@ -866,6 +931,17 @@ github_repo_id = 202
                 "malformed repo pair",
                 "[defaults]\ninstallation_id = 1\ntrusted_authors = [\"lorenzolfm\"]\n\
                  [[projects]]\nrepo = \"no-slash\"\ngithub_repo_id = 1\n",
+            ),
+            (
+                "invalid project mode",
+                "[defaults]\ntrusted_authors = [\"lorenzolfm\"]\n\
+                 [[projects]]\nrepo = \"lorenzolfm/elo\"\ngithub_repo_id = 1\n\
+                 mode = \"advisory\"\n",
+            ),
+            (
+                "invalid default mode",
+                "[defaults]\ntrusted_authors = [\"lorenzolfm\"]\nmode = \"dry_run\"\n\
+                 [[projects]]\nrepo = \"lorenzolfm/elo\"\ngithub_repo_id = 1\n",
             ),
         ];
         for (name, input) in cases {

@@ -228,6 +228,7 @@ describe("SSR rendering of unified labels and alerts", () => {
               repository: "lorenzolfm/garimpo-docs",
               githubRepoId: "1002",
               visibility: "private",
+              mode: "gate",
               labels: [],
               trustedAuthors: ["lorenzolfm"],
               allowForks: false,

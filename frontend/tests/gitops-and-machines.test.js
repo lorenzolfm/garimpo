@@ -46,6 +46,7 @@ describe("projects page", () => {
               repository: "lorenzolfm/ci",
               githubRepoId: "1001",
               visibility: "public",
+              mode: "gate",
               labels: ["nix", "homelab-2"],
               trustedAuthors: ["lorenzolfm"],
               allowForks: false,
@@ -61,6 +62,7 @@ describe("projects page", () => {
               repository: "lorenzolfm/elo",
               githubRepoId: "1002",
               visibility: "private",
+              mode: "shadow",
               labels: [],
               trustedAuthors: ["lorenzolfm"],
               allowForks: false,
@@ -76,6 +78,7 @@ describe("projects page", () => {
       },
     });
     assert.match(body, /managed in git/);
+    assert.match(body, /shadow/);
     assert.match(body, /Read-only; edit/);
     assert.match(body, /trusted: lorenzolfm/);
     assert.match(body, /labels: nix, homelab-2/);
@@ -83,6 +86,38 @@ describe("projects page", () => {
     assert.match(body, /checks\.x86_64-linux/);
     assert.match(body, /no checks\.x86_64-linux/);
     assert.match(body, /Last run found no[\s\S]*checks\.x86_64-linux/);
+  });
+
+  it("omits shadow badge for gating-only projects", () => {
+    const { body } = render(projectsPage, {
+      props: {
+        data: {
+          pageTitle: "Projects",
+          problem: null,
+          undeclaredState: { kind: "listed", repos: [] },
+          projects: [
+            {
+              id: "4",
+              slug: "garimpo",
+              repository: "lorenzolfm/garimpo",
+              githubRepoId: "1004",
+              visibility: "public",
+              mode: "gate",
+              labels: ["nix"],
+              trustedAuthors: ["lorenzolfm"],
+              allowForks: false,
+              enabled: true,
+              managedInGit: true,
+              appInstalled: true,
+              appVisible: true,
+              lastRunHasX8664LinuxChecks: null,
+            },
+          ],
+        },
+        form: null,
+      },
+    });
+    assert.doesNotMatch(body, /\bshadow\b/);
   });
 
   it("fails loudly when the GitHub App cannot see a declared repository", () => {
@@ -99,6 +134,7 @@ describe("projects page", () => {
               repository: "lorenzolfm/hohoyou",
               githubRepoId: null,
               visibility: "private",
+              mode: "gate",
               labels: ["nix"],
               trustedAuthors: ["lorenzolfm"],
               allowForks: false,

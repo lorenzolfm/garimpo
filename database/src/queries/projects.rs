@@ -29,8 +29,16 @@ pub struct ProjectRow {
     pub config_override_toml: Option<crate::types::ConfigToml>,
     pub enabled: bool,
     pub managed_in_git: Option<crate::types::Tautology>,
+    pub mode: Option<crate::types::ProjectMode>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
+}
+
+impl ProjectRow {
+    #[must_use]
+    pub const fn effective_mode(&self) -> crate::types::ProjectMode {
+        crate::types::ProjectMode::from_stored(self.mode)
+    }
 }
 
 #[derive(
@@ -140,6 +148,7 @@ pub async fn upsert_project(
             crate::schema::projects::config_override_toml.eq(&input.config_override_toml),
             crate::schema::projects::enabled.eq(input.enabled),
             crate::schema::projects::managed_in_git.eq(None::<crate::types::Tautology>),
+            crate::schema::projects::mode.eq(Some(crate::types::ProjectMode::Gate)),
             crate::schema::projects::created_at.eq(now),
             crate::schema::projects::updated_at.eq(now),
         ))

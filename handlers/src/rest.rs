@@ -1,5 +1,6 @@
 use axum::extract::FromRequest as _;
 
+pub mod cache;
 pub mod webhook;
 
 const BODY_MAX: usize = 64 * 1024;
