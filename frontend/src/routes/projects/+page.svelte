@@ -207,7 +207,9 @@
 
   <div class="space-y-3">
     <div>
-      <h2 class="text-lg font-semibold tracking-tight text-zinc-100">Undeclared repositories</h2>
+      <h2 id="undeclared-repositories" class="text-lg font-semibold tracking-tight text-zinc-100">
+        Undeclared repositories
+      </h2>
       <p class="mt-1 text-xs text-zinc-400">
         Repositories the GitHub App can see that are not yet in
         <code class="font-mono text-zinc-300">projects.toml</code>. Config stays in git. Paste an
@@ -217,65 +219,76 @@
       </p>
     </div>
 
-    {#if data.undeclaredState.kind === "error"}
-      <p
-        role="alert"
-        class="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
-      >
-        Could not list repositories visible to the GitHub App: {data.undeclaredState.problem}
-      </p>
-    {:else if data.undeclaredState.kind === "not_configured"}
-      <p class="text-xs text-fg-muted">
-        GitHub App is not configured; undeclared repository discovery is inactive.
-      </p>
-    {:else if data.undeclaredState.repos.length === 0}
-      <p class="text-xs text-fg-muted">
-        Every repository visible to the GitHub App is already declared.
-      </p>
-    {:else}
-      <ul class="divide-y divide-zinc-800 rounded-lg border border-zinc-800 bg-zinc-900/40">
-        {#each data.undeclaredState.repos as repo (repo.githubRepoId)}
-          <li class="space-y-2.5 px-5 py-4">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex flex-wrap items-center gap-2">
-                <a
-                  href={`https://github.com/${repo.repository}`}
-                  class="font-mono text-sm font-medium text-zinc-100 hover:text-amber-300"
-                  rel="noreferrer"
-                  target="_blank">{repo.repository}</a
-                >
-                <span
-                  class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
-                         uppercase text-zinc-400"
-                >
-                  {repo.visibility}
-                </span>
-                {#if repo.archived}
+    {#await data.undeclaredState}
+      <p role="status" class="text-xs text-fg-muted">Loading undeclared repositories…</p>
+      <noscript>
+        <a href="?discovery=wait#undeclared-repositories" class="text-sm text-fg-primary underline">
+          View undeclared repositories
+        </a>
+      </noscript>
+    {:then undeclaredState}
+      {#if undeclaredState.kind === "error"}
+        <p
+          role="alert"
+          class="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs
+                 text-amber-200"
+        >
+          Could not list repositories visible to the GitHub App: {undeclaredState.problem}
+        </p>
+      {:else if undeclaredState.kind === "not_configured"}
+        <p class="text-xs text-fg-muted">
+          GitHub App is not configured; undeclared repository discovery is inactive.
+        </p>
+      {:else if undeclaredState.repos.length === 0}
+        <p class="text-xs text-fg-muted">
+          Every repository visible to the GitHub App is already declared.
+        </p>
+      {:else}
+        <ul class="divide-y divide-zinc-800 rounded-lg border border-zinc-800 bg-zinc-900/40">
+          {#each undeclaredState.repos as repo (repo.githubRepoId)}
+            <li class="space-y-2.5 px-5 py-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <a
+                    href={`https://github.com/${repo.repository}`}
+                    class="font-mono text-sm font-medium text-zinc-100 hover:text-amber-300"
+                    rel="noreferrer"
+                    target="_blank">{repo.repository}</a
+                  >
                   <span
                     class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
-                           uppercase text-fg-muted"
+                           uppercase text-zinc-400"
                   >
-                    archived
+                    {repo.visibility}
                   </span>
-                {/if}
+                  {#if repo.archived}
+                    <span
+                      class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
+                             uppercase text-fg-muted"
+                    >
+                      archived
+                    </span>
+                  {/if}
+                </div>
+                <button
+                  type="button"
+                  aria-label={copyButtonAriaLabel(copyFeedback, repo.repository)}
+                  onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
+                  class={`rounded border px-2.5 py-1 text-[11px] font-medium transition-colors
+                          ${copyButtonTone(copyFeedback, repo.repository)}`}
+                >
+                  {copyButtonLabel(copyFeedback, repo.repository)}
+                </button>
               </div>
-              <button
-                type="button"
-                aria-label={copyButtonAriaLabel(copyFeedback, repo.repository)}
-                onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
-                class={`rounded border px-2.5 py-1 text-[11px] font-medium transition-colors
-                        ${copyButtonTone(copyFeedback, repo.repository)}`}
-              >
-                {copyButtonLabel(copyFeedback, repo.repository)}
-              </button>
-            </div>
-            <pre
-              class="overflow-x-auto rounded border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono
-                     text-xs text-zinc-200"><code>{repo.projectsTomlSnippet}</code></pre>
-          </li>
-        {/each}
-      </ul>
-    {/if}
+              <pre
+                class="overflow-x-auto rounded border border-zinc-800 bg-zinc-950 px-3 py-2
+                       font-mono text-xs text-zinc-200"><code>{repo.projectsTomlSnippet}</code
+                ></pre>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    {/await}
     <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
       {copyAnnouncement(copyFeedback)}
     </span>
