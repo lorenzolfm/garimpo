@@ -21,10 +21,14 @@ pub const KIND_LABEL: &str = "garimpo.io/kind";
 pub const COMMIT_REF_ANNOTATION: &str = "garimpo.io/commit-ref";
 
 const LABEL_VALUE_MAX_LEN: usize = 63;
+const CANONICAL_JOB_LABEL_COUNT: usize = 6;
+const CANONICAL_JOB_LABEL_KEYS: [&str; CANONICAL_JOB_LABEL_COUNT] =
+    [APP_LABEL, MANAGED_BY_LABEL, RUN_ID_LABEL, PROJECT_LABEL, TARGET_LABEL, KIND_LABEL];
 
 const _: () = assert!(DEFAULT_TTL_SECONDS_AFTER_FINISHED <= TTL_SECONDS_AFTER_FINISHED_MAX);
 const _: () = assert!(TTL_SECONDS_AFTER_FINISHED_MAX <= i32::MAX.cast_unsigned());
 const _: () = assert!(LABEL_VALUE_MAX_LEN == 63);
+const _: () = assert!(crate::spec::all_non_empty_and_distinct(&CANONICAL_JOB_LABEL_KEYS));
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum ImagePullPolicy {
@@ -129,15 +133,25 @@ pub fn sanitize_label_value(raw: &str) -> String {
 }
 
 #[must_use]
-pub(crate) fn canonical_job_labels(spec: &crate::spec::RunSpec) -> [(&'static str, String); 6] {
-    [
+pub(crate) fn canonical_job_labels(
+    spec: &crate::spec::RunSpec,
+) -> [(&'static str, String); CANONICAL_JOB_LABEL_COUNT] {
+    let labels = [
         (APP_LABEL, APP_JOB_VALUE.to_owned()),
         (MANAGED_BY_LABEL, MANAGED_BY_VALUE.to_owned()),
         (RUN_ID_LABEL, spec.run_id.to_string()),
         (PROJECT_LABEL, sanitize_label_value(&spec.project_slug)),
         (TARGET_LABEL, sanitize_label_value(&spec.target_name)),
         (KIND_LABEL, spec.kind.as_str().to_owned()),
-    ]
+    ];
+    for ((key, value), expected_key) in labels.iter().zip(CANONICAL_JOB_LABEL_KEYS) {
+        assert_eq!(*key, expected_key);
+        assert_ne!(value, "");
+        assert!(value.len() <= LABEL_VALUE_MAX_LEN);
+        assert!(value.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric));
+        assert!(value.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric));
+    }
+    labels
 }
 
 pub fn build_job_manifest(
@@ -162,18 +176,20 @@ pub fn build_job_manifest(
     assert_ne!(data_mount, "/");
     assert_ne!(data_mount, "/tmp");
 
-    let labels = serde_json::Value::Object(
-        canonical_job_labels(spec)
-            .into_iter()
-            .map(|(key, value)| (key.to_owned(), serde_json::Value::String(value)))
-            .collect(),
-    );
+    let labels_map: serde_json::Map<String, serde_json::Value> = canonical_job_labels(spec)
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), serde_json::Value::String(value)))
+        .collect();
+    assert_eq!(labels_map.len(), CANONICAL_JOB_LABEL_COUNT);
+    let labels = serde_json::Value::Object(labels_map);
 
     let env_entries: Vec<serde_json::Value> = crate::spec::build_runtime_env(
         spec,
-        "/tmp".to_owned(),
-        "/tmp".to_owned(),
-        data_mount.to_owned(),
+        crate::spec::RuntimeEnvPaths {
+            home: "/tmp".to_owned(),
+            tmp_dir: "/tmp".to_owned(),
+            data_dir: data_mount.to_owned(),
+        },
     )
     .into_iter()
     .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))

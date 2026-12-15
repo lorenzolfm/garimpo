@@ -464,9 +464,11 @@ async fn spawn_local_child(
     }
     command.envs(crate::spec::build_runtime_env(
         spec,
-        work_dir.as_os_str().to_os_string(),
-        tmp_dir.as_os_str().to_os_string(),
-        data_dir.as_os_str().to_os_string(),
+        crate::spec::RuntimeEnvPaths {
+            home: work_dir.as_os_str().to_os_string(),
+            tmp_dir: tmp_dir.as_os_str().to_os_string(),
+            data_dir: data_dir.as_os_str().to_os_string(),
+        },
     ));
 
     command.spawn().map_err(|source| crate::error::RunnerError::Io {

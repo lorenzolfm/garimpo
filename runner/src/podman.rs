@@ -141,9 +141,11 @@ pub fn build_podman_run_args(
 
     for (key, value) in crate::spec::build_runtime_env(
         spec,
-        "/tmp".to_owned(),
-        "/tmp".to_owned(),
-        data_mount.to_owned(),
+        crate::spec::RuntimeEnvPaths {
+            home: "/tmp".to_owned(),
+            tmp_dir: "/tmp".to_owned(),
+            data_dir: data_mount.to_owned(),
+        },
     ) {
         args.push("--env".to_owned());
         args.push(format!("{key}={value}"));
