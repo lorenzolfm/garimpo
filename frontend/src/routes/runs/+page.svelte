@@ -140,7 +140,7 @@
   >
     <div class="flex flex-wrap items-end gap-3">
       <label class="flex flex-col gap-1">
-        <span class="font-mono text-[11px] tracking-wider text-zinc-500 uppercase">Project</span>
+        <span class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">Project</span>
         <select
           aria-label="Filter by project"
           value={filters.projectId}
@@ -156,7 +156,7 @@
       </label>
 
       <label class="flex flex-col gap-1">
-        <span class="font-mono text-[11px] tracking-wider text-zinc-500 uppercase">State</span>
+        <span class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">State</span>
         <select
           aria-label="Filter by state"
           value={filters.state}
@@ -172,7 +172,7 @@
       </label>
 
       <div class="flex flex-col gap-1">
-        <span class="font-mono text-[11px] tracking-wider text-zinc-500 uppercase">Limit</span>
+        <span class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">Limit</span>
         <div
           role="group"
           aria-label="Result limit"
@@ -198,7 +198,7 @@
     </div>
 
     <div class="flex items-center gap-3">
-      <span class="font-mono text-xs text-zinc-500">
+      <span class="font-mono text-xs text-fg-muted">
         {filteredRuns.length}
         {#if filters.state.length > 0}
           of {data.runs.length}
@@ -263,7 +263,7 @@
       <div class="overflow-x-auto rounded-lg border border-zinc-800">
         <table class="w-full text-left text-sm">
           <thead
-            class="bg-zinc-900/80 font-mono text-[11px] tracking-wider text-zinc-500 uppercase"
+            class="bg-zinc-900/80 font-mono text-[11px] tracking-wider text-fg-muted uppercase"
           >
             <tr>
               <th class="px-4 py-2.5">run</th>
@@ -326,11 +326,11 @@
             {loadingOlder ? "Loading older runs…" : "Load older runs"}
           </button>
         {:else if data.paging.state === "capped"}
-          <p class="text-xs text-zinc-500">
+          <p class="text-xs text-fg-muted">
             Showing the latest {data.runs.length} runs (display limit reached).
           </p>
         {:else}
-          <p class="text-xs text-zinc-500">
+          <p class="text-xs text-fg-muted">
             {data.runs.length === 1
               ? "1 run: that's all."
               : `${data.runs.length} runs: that's all of them.`}

@@ -205,7 +205,7 @@
         aria-label={`Search logs of ${jobName}`}
         id={`log-search-${jobId}`}
         class="w-56 rounded-md border border-zinc-700/80 bg-zinc-950 py-1 pr-20 pl-2.5 font-mono
-               text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400
+               text-xs text-zinc-100 placeholder:text-fg-muted focus:border-amber-400
                focus:outline-none sm:w-64"
       />
       {#if debouncedQuery.length > 0}
@@ -293,7 +293,7 @@
     bind:this={pane}
     onscroll={(event) => onScroll(event.currentTarget)}
     class={LOG_CLASS}
-    aria-label={`log of ${jobName}`}>{#if !hasLog}<span class="text-zinc-600"
+    aria-label={`log of ${jobName}`}>{#if !hasLog}<span class="text-fg-muted"
         >{placeholder(jobState)}</span
       >{:else if searchResult !== null}{#each searchResult.segments as seg, i (i)}<span
           class={streamClass(seg.stream)}

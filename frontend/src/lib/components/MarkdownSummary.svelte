@@ -48,7 +48,7 @@
     {:else if block.type === "list"}
       <ul class="space-y-1.5 pl-4 text-zinc-300">
         {#each block.items as item, itemIdx (itemIdx)}
-          <li class="list-disc leading-relaxed marker:text-zinc-600">
+          <li class="list-disc leading-relaxed marker:text-fg-muted">
             {@render renderInline(item)}
           </li>
         {/each}

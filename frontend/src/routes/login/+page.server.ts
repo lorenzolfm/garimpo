@@ -11,7 +11,8 @@ import type { Actions, PageServerLoad } from "./$types";
 
 export const load: PageServerLoad = async ({ url }) => {
   return {
-    next: safeRedirectTarget(url.searchParams.get("next"), "/admin"),
+    pageTitle: "Sign in",
+    next: safeRedirectTarget(url.searchParams.get("next")),
   };
 };
 
@@ -55,6 +56,6 @@ export const actions: Actions = {
     if (response.passwordMustChange) {
       redirect(303, "/admin/password");
     }
-    redirect(303, safeRedirectTarget(next, "/admin"));
+    redirect(303, safeRedirectTarget(next));
   },
 };
