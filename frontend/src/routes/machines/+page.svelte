@@ -1,6 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { invalidate } from "$app/navigation";
+  import { DataTable, type DataTableColumns } from "$lib/components/ui";
   import {
     PAIRING_TTL_DEFAULT,
     formatExpiryCountdown,
@@ -16,6 +17,16 @@
 
   const REFRESH_MS = 5_000;
   const COPY_FEEDBACK_MS = 1_500;
+
+  const machineColumns: DataTableColumns = [
+    { label: "Machine", class: "whitespace-nowrap" },
+    { label: "Status", class: "whitespace-nowrap" },
+    { label: "Hardware", class: "whitespace-nowrap" },
+    { label: "Slots", class: "whitespace-nowrap" },
+    { label: "Labels", class: "whitespace-nowrap" },
+    { label: "Heartbeat", class: "whitespace-nowrap" },
+    { label: "Actions", align: "right", class: "whitespace-nowrap" },
+  ];
 
   let { data, form = null }: { data: PageData; form?: ActionData } = $props();
 
@@ -388,333 +399,299 @@
       <code class="font-mono text-fg-primary">--token-file</code>.
     </p>
   {:else}
-    <div class="overflow-hidden rounded-xl border border-border-default bg-surface">
-      <div class="overflow-x-auto">
-        <table class="w-full border-collapse text-left text-sm">
-          <thead>
-            <tr
-              class="border-b border-border-default bg-canvas font-mono text-[11px] uppercase
-                     tracking-wider text-fg-secondary"
+    <DataTable caption="Machines" columns={machineColumns} density="compact">
+      {#each data.workers as worker (worker.id)}
+        {@const isEditing = editingWorkerId === worker.id}
+        {@const isConfirmingRevoke = confirmingRevokeId === worker.id}
+        {@const busy = isWorkerBusy(worker.id)}
+        {@const isRevoked = worker.status === "revoked"}
+        <tr
+          class={[
+            "transition-colors hover:bg-surface-elevated/60",
+            isEditing && "bg-surface-elevated/40",
+          ]}
+        >
+          <td class="whitespace-nowrap px-3 py-3">
+            <div
+              class={[
+                "font-mono text-xs font-medium",
+                isRevoked ? "text-fg-secondary" : "text-fg-primary",
+              ]}
             >
-              <th class="whitespace-nowrap px-3 py-3">Machine</th>
-              <th class="whitespace-nowrap px-3 py-3">Status</th>
-              <th class="whitespace-nowrap px-3 py-3">Hardware</th>
-              <th class="whitespace-nowrap px-3 py-3">Slots</th>
-              <th class="whitespace-nowrap px-3 py-3">Labels</th>
-              <th class="whitespace-nowrap px-3 py-3">Heartbeat</th>
-              <th class="whitespace-nowrap px-3 py-3 text-right">Actions</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-border-subtle">
-            {#each data.workers as worker (worker.id)}
-              {@const isEditing = editingWorkerId === worker.id}
-              {@const isConfirmingRevoke = confirmingRevokeId === worker.id}
-              {@const busy = isWorkerBusy(worker.id)}
-              {@const isRevoked = worker.status === "revoked"}
-              <tr
-                class={[
-                  "transition-colors hover:bg-surface-elevated/60",
-                  isEditing && "bg-surface-elevated/40",
-                ]}
-              >
-                <td class="whitespace-nowrap px-3 py-3">
-                  <div
-                    class={[
-                      "font-mono text-xs font-medium",
-                      isRevoked ? "text-fg-secondary" : "text-fg-primary",
-                    ]}
-                  >
-                    {worker.name}
-                  </div>
-                  <div class="font-mono text-[11px] text-fg-muted">
-                    {worker.os}/{worker.arch}
-                  </div>
-                </td>
+              {worker.name}
+            </div>
+            <div class="font-mono text-[11px] text-fg-muted">
+              {worker.os}/{worker.arch}
+            </div>
+          </td>
 
-                <td class="whitespace-nowrap px-3 py-3">
-                  <div class="inline-flex flex-nowrap items-center gap-1.5">
-                    <span
-                      class={`inline-flex items-center gap-1.5 rounded-control border px-2 py-0.5
-                              font-mono text-[11px] ${workerStatusTone(worker.status)}`}
+          <td class="whitespace-nowrap px-3 py-3">
+            <div class="inline-flex flex-nowrap items-center gap-1.5">
+              <span
+                class={`inline-flex items-center gap-1.5 rounded-control border px-2 py-0.5
+                        font-mono text-[11px] ${workerStatusTone(worker.status)}`}
+              >
+                <span
+                  aria-hidden="true"
+                  class={`h-1.5 w-1.5 rounded-full ${workerStatusDot(worker.status)}`}
+                ></span>
+                {worker.status}
+              </span>
+              {#if worker.paused}
+                <span
+                  class="inline-flex items-center gap-1.5 rounded-control border
+                         border-border-default bg-surface-elevated px-2 py-0.5 font-mono
+                         text-[11px] text-fg-secondary"
+                >
+                  <span aria-hidden="true" class="h-1.5 w-1.5 rounded-full bg-fg-muted"></span>
+                  paused
+                </span>
+              {/if}
+            </div>
+          </td>
+
+          <td class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary">
+            <div>
+              {worker.cpuCores}c · {formatMib(worker.memoryMib)} ·
+              {formatMib(worker.diskFreeMib)} free
+            </div>
+            {#if worker.capabilities.length > 0}
+              <div class="text-[11px] text-fg-muted">
+                {worker.capabilities.join(", ")}
+              </div>
+            {/if}
+          </td>
+
+          <td
+            class={[
+              "whitespace-nowrap px-3 py-3 font-mono text-xs",
+              isRevoked ? "text-fg-secondary" : "text-fg-primary",
+            ]}
+          >
+            {worker.maxConcurrency}
+          </td>
+
+          <td class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary">
+            {worker.labels.length > 0 ? worker.labels.join(", ") : "—"}
+          </td>
+
+          <td
+            class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary"
+            title={formatTime(worker.lastHeartbeatAt)}
+          >
+            {formatRelativeTime(worker.lastHeartbeatAt)}
+          </td>
+
+          <td class="whitespace-nowrap px-3 py-3 text-right">
+            {#if isRevoked}
+              <span class="font-mono text-[11px] text-fg-muted">Revoked</span>
+            {:else if isConfirmingRevoke}
+              <div class="inline-flex items-center gap-1.5">
+                <span class="font-mono text-[11px] text-rose-300">
+                  Revoke {worker.name}?
+                </span>
+                <form
+                  method="POST"
+                  action="?/revoke"
+                  class="inline"
+                  use:enhance={() => {
+                    pendingWorkerKey = `${worker.id}:revoke`;
+                    dismissedRowError = false;
+                    return async ({ result, update }) => {
+                      await update({ reset: false });
+                      pendingWorkerKey = null;
+                      if (result.type === "success") {
+                        confirmingRevokeId = null;
+                      }
+                    };
+                  }}
+                >
+                  <input type="hidden" name="workerId" value={worker.id} />
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    class="rounded border border-rose-500/50 bg-rose-500/20 px-2 py-1
+                           font-mono text-[11px] font-medium text-rose-200 transition-colors
+                           hover:bg-rose-500/30 disabled:cursor-not-allowed
+                           disabled:opacity-50"
+                  >
+                    {pendingWorkerKey === `${worker.id}:revoke` ? "Revoking…" : "Confirm revoke"}
+                  </button>
+                </form>
+                <button type="button" disabled={busy} onclick={cancelRevoke} class={rowButtonClass}>
+                  Cancel
+                </button>
+              </div>
+            {:else}
+              <div class="inline-flex items-center gap-1.5">
+                <form
+                  method="POST"
+                  action="?/togglePause"
+                  class="inline"
+                  use:enhance={() => {
+                    pendingWorkerKey = `${worker.id}:pause`;
+                    dismissedRowError = false;
+                    return async ({ update }) => {
+                      await update({ reset: false });
+                      pendingWorkerKey = null;
+                    };
+                  }}
+                >
+                  <input type="hidden" name="workerId" value={worker.id} />
+                  <input type="hidden" name="paused" value={worker.paused ? "false" : "true"} />
+                  <button type="submit" disabled={busy} class={rowButtonClass}>
+                    {#if pendingWorkerKey === `${worker.id}:pause`}
+                      {worker.paused ? "Resuming…" : "Pausing…"}
+                    {:else}
+                      {worker.paused ? "Resume" : "Pause"}
+                    {/if}
+                  </button>
+                </form>
+
+                {#if worker.status !== "draining"}
+                  <form
+                    method="POST"
+                    action="?/drain"
+                    class="inline"
+                    use:enhance={() => {
+                      pendingWorkerKey = `${worker.id}:drain`;
+                      dismissedRowError = false;
+                      return async ({ update }) => {
+                        await update({ reset: false });
+                        pendingWorkerKey = null;
+                      };
+                    }}
+                  >
+                    <input type="hidden" name="workerId" value={worker.id} />
+                    <button type="submit" disabled={busy} class={rowButtonClass}>
+                      {pendingWorkerKey === `${worker.id}:drain` ? "Draining…" : "Drain"}
+                    </button>
+                  </form>
+                {/if}
+
+                <button
+                  type="button"
+                  disabled={busy}
+                  aria-expanded={isEditing}
+                  onclick={() => startEdit(worker)}
+                  class={isEditing ? editActiveButtonClass : rowButtonClass}
+                >
+                  Edit
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busy}
+                  onclick={() => startRevoke(worker.id)}
+                  class="rounded border border-rose-500/30 px-2 py-1 font-mono text-[11px]
+                         text-rose-300 transition-colors hover:bg-rose-500/10
+                         disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Revoke
+                </button>
+              </div>
+            {/if}
+          </td>
+        </tr>
+
+        {#if isEditing}
+          <tr class="bg-surface-elevated" id={`edit-row-${worker.id}`}>
+            <td colspan="7" class="px-4 py-3">
+              <form
+                method="POST"
+                action="?/update"
+                class="space-y-2.5"
+                use:enhance={() => {
+                  pendingWorkerKey = `${worker.id}:update`;
+                  dismissedRowError = false;
+                  return async ({ result, update }) => {
+                    await update({ reset: false });
+                    pendingWorkerKey = null;
+                    if (result.type === "success") {
+                      cancelEdit();
+                    }
+                  };
+                }}
+              >
+                <input type="hidden" name="workerId" value={worker.id} />
+                <div class="flex flex-wrap items-center justify-between gap-4">
+                  <div class="flex flex-wrap items-center gap-4">
+                    <div class="flex items-center gap-2">
+                      <label for={`edit-slots-${worker.id}`} class={editLabelClass}> Slots </label>
+                      <input
+                        id={`edit-slots-${worker.id}`}
+                        name="maxConcurrency"
+                        type="text"
+                        inputmode="numeric"
+                        required
+                        bind:value={editSlots}
+                        aria-invalid={activeEditErrors.maxConcurrency ? "true" : undefined}
+                        class="w-20 rounded-control border border-border-default bg-canvas
+                               px-2.5 py-1 font-mono text-xs text-fg-primary
+                               focus:border-accent focus:outline-none"
+                      />
+                    </div>
+                    <div class="flex items-center gap-2">
+                      <label for={`edit-labels-${worker.id}`} class={editLabelClass}>
+                        Labels
+                      </label>
+                      <input
+                        id={`edit-labels-${worker.id}`}
+                        name="labels"
+                        type="text"
+                        placeholder="homelab, nix"
+                        bind:value={editLabels}
+                        aria-invalid={activeEditErrors.labels ? "true" : undefined}
+                        class="w-64 rounded-control border border-border-default bg-canvas
+                               px-2.5 py-1 font-mono text-xs text-fg-primary
+                               placeholder:text-fg-muted focus:border-accent
+                               focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div class="flex items-center gap-2">
+                    <button
+                      type="submit"
+                      disabled={busy}
+                      class="rounded-control bg-accent px-3 py-1 font-mono text-xs
+                             font-semibold text-canvas transition-colors hover:bg-accent-hover
+                             disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      <span
-                        aria-hidden="true"
-                        class={`h-1.5 w-1.5 rounded-full ${workerStatusDot(worker.status)}`}
-                      ></span>
-                      {worker.status}
-                    </span>
-                    {#if worker.paused}
-                      <span
-                        class="inline-flex items-center gap-1.5 rounded-control border
-                               border-border-default bg-surface-elevated px-2 py-0.5 font-mono
-                               text-[11px] text-fg-secondary"
-                      >
-                        <span aria-hidden="true" class="h-1.5 w-1.5 rounded-full bg-fg-muted"
-                        ></span>
-                        paused
-                      </span>
+                      {pendingWorkerKey === `${worker.id}:update` ? "Saving…" : "Save"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onclick={cancelEdit}
+                      class="rounded-control border border-border-default bg-surface px-3 py-1
+                             font-mono text-xs text-fg-secondary transition-colors
+                             hover:border-border-strong hover:text-fg-primary
+                             disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+
+                {#if hasEditError}
+                  <div role="alert" class="space-y-1 text-xs text-rose-300">
+                    {#if activeEditErrors.maxConcurrency}
+                      <p>{activeEditErrors.maxConcurrency}</p>
+                    {/if}
+                    {#if activeEditErrors.labels}
+                      <p>{activeEditErrors.labels}</p>
+                    {/if}
+                    {#if hasEditProblemOnly}
+                      <p>{activeEditErrors.problem}</p>
                     {/if}
                   </div>
-                </td>
-
-                <td class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary">
-                  <div>
-                    {worker.cpuCores}c · {formatMib(worker.memoryMib)} ·
-                    {formatMib(worker.diskFreeMib)} free
-                  </div>
-                  {#if worker.capabilities.length > 0}
-                    <div class="text-[11px] text-fg-muted">
-                      {worker.capabilities.join(", ")}
-                    </div>
-                  {/if}
-                </td>
-
-                <td
-                  class={[
-                    "whitespace-nowrap px-3 py-3 font-mono text-xs",
-                    isRevoked ? "text-fg-secondary" : "text-fg-primary",
-                  ]}
-                >
-                  {worker.maxConcurrency}
-                </td>
-
-                <td class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary">
-                  {worker.labels.length > 0 ? worker.labels.join(", ") : "—"}
-                </td>
-
-                <td
-                  class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary"
-                  title={formatTime(worker.lastHeartbeatAt)}
-                >
-                  {formatRelativeTime(worker.lastHeartbeatAt)}
-                </td>
-
-                <td class="whitespace-nowrap px-3 py-3 text-right">
-                  {#if isRevoked}
-                    <span class="font-mono text-[11px] text-fg-muted">Revoked</span>
-                  {:else if isConfirmingRevoke}
-                    <div class="inline-flex items-center gap-1.5">
-                      <span class="font-mono text-[11px] text-rose-300">
-                        Revoke {worker.name}?
-                      </span>
-                      <form
-                        method="POST"
-                        action="?/revoke"
-                        class="inline"
-                        use:enhance={() => {
-                          pendingWorkerKey = `${worker.id}:revoke`;
-                          dismissedRowError = false;
-                          return async ({ result, update }) => {
-                            await update({ reset: false });
-                            pendingWorkerKey = null;
-                            if (result.type === "success") {
-                              confirmingRevokeId = null;
-                            }
-                          };
-                        }}
-                      >
-                        <input type="hidden" name="workerId" value={worker.id} />
-                        <button
-                          type="submit"
-                          disabled={busy}
-                          class="rounded border border-rose-500/50 bg-rose-500/20 px-2 py-1
-                                 font-mono text-[11px] font-medium text-rose-200 transition-colors
-                                 hover:bg-rose-500/30 disabled:cursor-not-allowed
-                                 disabled:opacity-50"
-                        >
-                          {pendingWorkerKey === `${worker.id}:revoke`
-                            ? "Revoking…"
-                            : "Confirm revoke"}
-                        </button>
-                      </form>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onclick={cancelRevoke}
-                        class={rowButtonClass}
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  {:else}
-                    <div class="inline-flex items-center gap-1.5">
-                      <form
-                        method="POST"
-                        action="?/togglePause"
-                        class="inline"
-                        use:enhance={() => {
-                          pendingWorkerKey = `${worker.id}:pause`;
-                          dismissedRowError = false;
-                          return async ({ update }) => {
-                            await update({ reset: false });
-                            pendingWorkerKey = null;
-                          };
-                        }}
-                      >
-                        <input type="hidden" name="workerId" value={worker.id} />
-                        <input
-                          type="hidden"
-                          name="paused"
-                          value={worker.paused ? "false" : "true"}
-                        />
-                        <button type="submit" disabled={busy} class={rowButtonClass}>
-                          {#if pendingWorkerKey === `${worker.id}:pause`}
-                            {worker.paused ? "Resuming…" : "Pausing…"}
-                          {:else}
-                            {worker.paused ? "Resume" : "Pause"}
-                          {/if}
-                        </button>
-                      </form>
-
-                      {#if worker.status !== "draining"}
-                        <form
-                          method="POST"
-                          action="?/drain"
-                          class="inline"
-                          use:enhance={() => {
-                            pendingWorkerKey = `${worker.id}:drain`;
-                            dismissedRowError = false;
-                            return async ({ update }) => {
-                              await update({ reset: false });
-                              pendingWorkerKey = null;
-                            };
-                          }}
-                        >
-                          <input type="hidden" name="workerId" value={worker.id} />
-                          <button type="submit" disabled={busy} class={rowButtonClass}>
-                            {pendingWorkerKey === `${worker.id}:drain` ? "Draining…" : "Drain"}
-                          </button>
-                        </form>
-                      {/if}
-
-                      <button
-                        type="button"
-                        disabled={busy}
-                        aria-expanded={isEditing}
-                        onclick={() => startEdit(worker)}
-                        class={isEditing ? editActiveButtonClass : rowButtonClass}
-                      >
-                        Edit
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onclick={() => startRevoke(worker.id)}
-                        class="rounded border border-rose-500/30 px-2 py-1 font-mono text-[11px]
-                               text-rose-300 transition-colors hover:bg-rose-500/10
-                               disabled:cursor-not-allowed disabled:opacity-50"
-                      >
-                        Revoke
-                      </button>
-                    </div>
-                  {/if}
-                </td>
-              </tr>
-
-              {#if isEditing}
-                <tr class="bg-surface-elevated" id={`edit-row-${worker.id}`}>
-                  <td colspan="7" class="px-4 py-3">
-                    <form
-                      method="POST"
-                      action="?/update"
-                      class="space-y-2.5"
-                      use:enhance={() => {
-                        pendingWorkerKey = `${worker.id}:update`;
-                        dismissedRowError = false;
-                        return async ({ result, update }) => {
-                          await update({ reset: false });
-                          pendingWorkerKey = null;
-                          if (result.type === "success") {
-                            cancelEdit();
-                          }
-                        };
-                      }}
-                    >
-                      <input type="hidden" name="workerId" value={worker.id} />
-                      <div class="flex flex-wrap items-center justify-between gap-4">
-                        <div class="flex flex-wrap items-center gap-4">
-                          <div class="flex items-center gap-2">
-                            <label for={`edit-slots-${worker.id}`} class={editLabelClass}>
-                              Slots
-                            </label>
-                            <input
-                              id={`edit-slots-${worker.id}`}
-                              name="maxConcurrency"
-                              type="text"
-                              inputmode="numeric"
-                              required
-                              bind:value={editSlots}
-                              aria-invalid={activeEditErrors.maxConcurrency ? "true" : undefined}
-                              class="w-20 rounded-control border border-border-default bg-canvas
-                                     px-2.5 py-1 font-mono text-xs text-fg-primary
-                                     focus:border-accent focus:outline-none"
-                            />
-                          </div>
-                          <div class="flex items-center gap-2">
-                            <label for={`edit-labels-${worker.id}`} class={editLabelClass}>
-                              Labels
-                            </label>
-                            <input
-                              id={`edit-labels-${worker.id}`}
-                              name="labels"
-                              type="text"
-                              placeholder="homelab, nix"
-                              bind:value={editLabels}
-                              aria-invalid={activeEditErrors.labels ? "true" : undefined}
-                              class="w-64 rounded-control border border-border-default bg-canvas
-                                     px-2.5 py-1 font-mono text-xs text-fg-primary
-                                     placeholder:text-fg-muted focus:border-accent
-                                     focus:outline-none"
-                            />
-                          </div>
-                        </div>
-
-                        <div class="flex items-center gap-2">
-                          <button
-                            type="submit"
-                            disabled={busy}
-                            class="rounded-control bg-accent px-3 py-1 font-mono text-xs
-                                   font-semibold text-canvas transition-colors hover:bg-accent-hover
-                                   disabled:cursor-not-allowed disabled:opacity-50"
-                          >
-                            {pendingWorkerKey === `${worker.id}:update` ? "Saving…" : "Save"}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onclick={cancelEdit}
-                            class="rounded-control border border-border-default bg-surface px-3 py-1
-                                   font-mono text-xs text-fg-secondary transition-colors
-                                   hover:border-border-strong hover:text-fg-primary
-                                   disabled:cursor-not-allowed disabled:opacity-50"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      </div>
-
-                      {#if hasEditError}
-                        <div role="alert" class="space-y-1 text-xs text-rose-300">
-                          {#if activeEditErrors.maxConcurrency}
-                            <p>{activeEditErrors.maxConcurrency}</p>
-                          {/if}
-                          {#if activeEditErrors.labels}
-                            <p>{activeEditErrors.labels}</p>
-                          {/if}
-                          {#if hasEditProblemOnly}
-                            <p>{activeEditErrors.problem}</p>
-                          {/if}
-                        </div>
-                      {/if}
-                    </form>
-                  </td>
-                </tr>
-              {/if}
-            {/each}
-          </tbody>
-        </table>
-      </div>
-    </div>
+                {/if}
+              </form>
+            </td>
+          </tr>
+        {/if}
+      {/each}
+    </DataTable>
   {/if}
 </section>
