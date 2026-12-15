@@ -136,6 +136,26 @@ export type PerformanceProjectOption = {
   repository: string;
 };
 
+export type NonEmptyPerformanceProjects = [PerformanceProjectOption, ...PerformanceProjectOption[]];
+
+export type PerformancePageState =
+  | { kind: "empty" }
+  | { kind: "projects_error"; problem: string }
+  | {
+      kind: "performance_error";
+      projects: NonEmptyPerformanceProjects;
+      selectedSlug: string;
+      selectedCheck: string | null;
+      problem: string;
+    }
+  | {
+      kind: "ready";
+      projects: NonEmptyPerformanceProjects;
+      selectedSlug: string;
+      selectedCheck: string | null;
+      performance: ProjectPerformanceView;
+    };
+
 export type ProjectPerformanceView = {
   project: PerformanceProjectOption;
   windowStart: string | null;
@@ -244,6 +264,34 @@ export function parseWindowDays(raw: string | null): WindowDays {
   if (raw === "14") return 14;
   if (raw === "90") return 90;
   return 30;
+}
+
+const CHECK_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+
+export function parseCheckName(raw: string | null): string | null {
+  if (raw === null) return null;
+  return CHECK_NAME_PATTERN.test(raw) ? raw : null;
+}
+
+export function resolveServerSelectedCheck(
+  series: readonly CheckDurationView[],
+  requestedCheck: string | null,
+): string | null {
+  if (requestedCheck === null) return null;
+  if (series.length === 0) return requestedCheck;
+  return series.some((item) => item.checkName === requestedCheck) ? requestedCheck : null;
+}
+
+export function resolveActiveCheck(
+  series: readonly CheckDurationView[],
+  selectedCheckName: string | null,
+): CheckDurationView | null {
+  if (series.length === 0) return null;
+  if (selectedCheckName !== null) {
+    const match = series.find((item) => item.checkName === selectedCheckName);
+    if (match !== undefined) return match;
+  }
+  return series[0];
 }
 
 export function isRatioMetric(metric: InsightMetricName): boolean {

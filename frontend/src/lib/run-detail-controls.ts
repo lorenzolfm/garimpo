@@ -1,7 +1,7 @@
 export const SCROLL_SLACK_PX = 48;
 export const COPY_FEEDBACK_DURATION_MS = 2_000;
 
-export type StreamConnection = "connecting" | "live" | "ended" | "retrying";
+export type StreamConnection = "connecting" | "live" | "retrying" | "paused" | "ended";
 
 export type CancelFlowState = "idle" | "confirming" | "submitting";
 
@@ -114,9 +114,17 @@ export function isAutoScrollPaused(
   ) {
     throw new Error("Invariant violation: scroll metrics must be finite numbers");
   }
-  if (connection === "ended") {
-    return false;
+  switch (connection) {
+    case "ended":
+    case "paused":
+      return false;
+    case "connecting":
+    case "live":
+    case "retrying": {
+      const distanceFromBottomPx = metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight;
+      return distanceFromBottomPx >= slackPx;
+    }
+    default:
+      return assertNever(connection);
   }
-  const distanceFromBottomPx = metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight;
-  return distanceFromBottomPx >= slackPx;
 }

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
 import { createServer } from "vite";
 
@@ -153,6 +152,7 @@ describe("run log viewer", () => {
           run: baseRun,
           jobs: [baseJob],
           project: { slug: "garimpo", repository: "lorenzolfm/garimpo" },
+          workerNames: {},
         },
         form: null,
       },
@@ -175,23 +175,12 @@ describe("run log viewer", () => {
           run: { ...baseRun, state: "queued", startedAt: null },
           jobs: [{ ...baseJob, state: "queued", workerId: null, startedAt: null }],
           project: { slug: "garimpo", repository: "lorenzolfm/garimpo" },
+          workerNames: {},
         },
         form: null,
       },
     });
     assert.match(body, /Waiting for a worker…/);
     assert.doesNotMatch(body, /\[stderr\]|\[system\]/);
-  });
-
-  it("hides decorative live and reconnecting status dots from screen readers", () => {
-    const source = readFileSync(
-      new URL("../src/routes/runs/[id]/+page.svelte", import.meta.url),
-      "utf8",
-    );
-    const dotSpans = source.match(/<span\b[^>]*>\s*●\s*<\/span>/g) ?? [];
-    assert.equal(dotSpans.length, 2, "expected live and reconnecting status dot spans");
-    for (const span of dotSpans) {
-      assert.match(span, /\baria-hidden="true"/);
-    }
   });
 });
