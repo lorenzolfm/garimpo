@@ -201,29 +201,48 @@ pub async fn list_worker_jobs_in_window(
         return Ok(Vec::new());
     }
     assert!(worker_ids.len() <= usize::from(WINDOW_WORKERS_MAX));
-    let rows: Vec<WorkerRunSliceRow> = crate::schema::jobs::table
+    let active_rows: Vec<WorkerRunSliceRow> = crate::schema::jobs::table
         .filter(
             crate::schema::jobs::worker_id
-                .eq_any(worker_ids)
+                .is_not_null()
+                .and(crate::schema::jobs::worker_id.eq_any(worker_ids))
                 .and(crate::schema::jobs::started_at.is_not_null())
                 .and(crate::schema::jobs::started_at.le(to))
-                .and(
-                    crate::schema::jobs::finished_at
-                        .is_null()
-                        .or(crate::schema::jobs::finished_at.ge(from)),
-                ),
+                .and(crate::schema::jobs::finished_at.is_null()),
         )
         .order((crate::schema::jobs::started_at.desc(), crate::schema::jobs::id.desc()))
         .select(WorkerRunSliceRow::as_select())
         .load_up_to(connection, WINDOW_JOBS_MAX_NZ)
         .await?;
-    let mut slices = Vec::with_capacity(rows.len());
-    for row in rows {
+    let completed_rows: Vec<WorkerRunSliceRow> = crate::schema::jobs::table
+        .filter(
+            crate::schema::jobs::worker_id
+                .is_not_null()
+                .and(crate::schema::jobs::worker_id.eq_any(worker_ids))
+                .and(crate::schema::jobs::started_at.is_not_null())
+                .and(crate::schema::jobs::finished_at.is_not_null())
+                .and(crate::schema::jobs::finished_at.ge(from))
+                .and(crate::schema::jobs::started_at.le(to)),
+        )
+        .order((crate::schema::jobs::finished_at.desc(), crate::schema::jobs::id.desc()))
+        .select(WorkerRunSliceRow::as_select())
+        .load_up_to(connection, WINDOW_JOBS_MAX_NZ)
+        .await?;
+    let mut slices = Vec::with_capacity(active_rows.len().saturating_add(completed_rows.len()));
+    for row in active_rows.into_iter().chain(completed_rows) {
         let (Some(worker_id), Some(started_at)) = (row.worker_id, row.started_at) else {
             unreachable!("filtered for non-null worker_id and started_at");
         };
         slices.push(WorkerRunSlice { worker_id, started_at, finished_at: row.finished_at });
     }
+    slices.sort_by(|left, right| {
+        right
+            .started_at
+            .cmp(&left.started_at)
+            .then_with(|| right.finished_at.cmp(&left.finished_at))
+            .then_with(|| right.worker_id.cmp(&left.worker_id))
+    });
+    slices.truncate(usize::from(WINDOW_JOBS_MAX));
     Ok(slices)
 }
 

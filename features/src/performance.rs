@@ -537,6 +537,7 @@ fn compute_worker_utilisation_series(
     window_end: time::OffsetDateTime,
 ) -> Vec<WorkerUtilisationSeries> {
     assert!(window_end >= window_start);
+    assert!(day_keys.windows(2).all(|pair| pair[0] < pair[1]));
     let mut slices_by_worker: std::collections::BTreeMap<
         database::types::WorkerId,
         Vec<&database::queries::performance::WorkerRunSlice>,
@@ -545,35 +546,63 @@ fn compute_worker_utilisation_series(
         slices_by_worker.entry(slice.worker_id).or_default().push(slice);
     }
 
+    let day_bounds: Vec<(time::OffsetDateTime, time::OffsetDateTime)> =
+        day_keys.iter().copied().map(day_bounds_utc).collect();
+    let day_span = day_bounds.first().zip(day_bounds.last()).map(|(first, last)| (first.0, last.1));
+
     let mut out = Vec::with_capacity(workers.len());
     for worker in workers {
         let slots = u32::try_from(worker.max_concurrency.get())
             .unwrap_or_else(|_| unreachable!("WorkerMaxConcurrency is positive"));
         let slices = slices_by_worker.get(&worker.id).map_or(&[][..], Vec::as_slice);
-        let mut daily = Vec::with_capacity(day_keys.len());
-        let mut total_busy = 0.0;
-        let mut total_capacity = 0.0;
-        for &date in day_keys {
-            let (day_start, day_end) = day_bounds_utc(date);
-            let eff_start = day_start.max(window_start).max(worker.created_at);
-            let mut eff_end = day_end.min(window_end);
-            if let Some(revoked_at) = worker.revoked_at {
-                eff_end = eff_end.min(revoked_at);
-            }
+        let worker_eff_start = window_start.max(worker.created_at);
+        let worker_eff_end = match worker.revoked_at {
+            Some(revoked_at) => window_end.min(revoked_at),
+            None => window_end,
+        };
+        let mut capacities = Vec::with_capacity(day_keys.len());
+        for &(day_start, day_end) in &day_bounds {
+            let eff_start = day_start.max(worker_eff_start);
+            let eff_end = day_end.min(worker_eff_end);
             let elapsed = if eff_end > eff_start {
                 non_negative_seconds(eff_start, eff_end).min(DAY_SECONDS)
             } else {
                 0.0
             };
-            let capacity = elapsed * f64::from(slots);
-            let mut busy = 0.0;
-            if capacity > 0.0 {
-                for slice in slices {
-                    let slice_end = slice.finished_at.unwrap_or(window_end);
-                    busy +=
-                        interval_overlap_seconds(slice.started_at, slice_end, eff_start, eff_end);
+            capacities.push(elapsed * f64::from(slots));
+        }
+
+        let mut busy_by_day = vec![0.0_f64; day_keys.len()];
+        if worker_eff_end > worker_eff_start
+            && let Some((first_day_start, last_day_end)) = day_span
+        {
+            for slice in slices {
+                let slice_start = slice.started_at.max(worker_eff_start).max(first_day_start);
+                let slice_end =
+                    slice.finished_at.unwrap_or(window_end).min(worker_eff_end).min(last_day_end);
+                if slice_end <= slice_start {
+                    continue;
+                }
+                let start_idx = day_keys.partition_point(|&date| date < slice_start.date());
+                for idx in start_idx..day_keys.len() {
+                    let (day_start, day_end) = day_bounds[idx];
+                    if day_start >= slice_end {
+                        break;
+                    }
+                    if capacities[idx] > 0.0 {
+                        busy_by_day[idx] +=
+                            interval_overlap_seconds(slice_start, slice_end, day_start, day_end);
+                    }
                 }
             }
+        }
+
+        let mut daily = Vec::with_capacity(day_keys.len());
+        let mut total_busy = 0.0;
+        let mut total_capacity = 0.0;
+        for (idx, &date) in day_keys.iter().enumerate() {
+            let busy = busy_by_day[idx];
+            let capacity = capacities[idx];
             let utilisation = if capacity > 0.0 { (busy / capacity).clamp(0.0, 1.0) } else { 0.0 };
             total_busy += busy;
             total_capacity += capacity;
@@ -1484,5 +1513,112 @@ mod tests {
         };
         assert_eq!(*sample_count, 2);
         assert!((p50.get() - 150.0).abs() < 1e-9, "got {}", p50.get());
+    }
+
+    #[test]
+    fn worker_utilisation_series_handles_window_edges_inflight_multiday_and_revoked() {
+        let day0 = time::Date::from_calendar_date(2026, time::Month::December, 10).unwrap();
+        let window_start = day0.with_hms(6, 0, 0).unwrap().assume_utc();
+        let window_end = window_start + time::Duration::days(3);
+        let day_keys = crate::performance::build_day_keys(window_start, window_end);
+        assert_eq!(day_keys.len(), 4);
+
+        let active_id = database::types::WorkerId::try_from(10).unwrap();
+        let revoked_id = database::types::WorkerId::try_from(11).unwrap();
+        let revoked_at = day0.next_day().unwrap().with_hms(12, 0, 0).unwrap().assume_utc();
+        let workers = vec![
+            database::queries::performance::PerformanceWorker {
+                id: active_id,
+                name: database::types::ci::WorkerName::parse("homelab-1".to_owned()).unwrap(),
+                status: database::types::ci::WorkerStatus::Online,
+                max_concurrency: database::types::ci::MaxConcurrency::try_new(2).unwrap(),
+                created_at: window_start - time::Duration::days(10),
+                revoked_at: None,
+            },
+            database::queries::performance::PerformanceWorker {
+                id: revoked_id,
+                name: database::types::ci::WorkerName::parse("homelab-old".to_owned()).unwrap(),
+                status: database::types::ci::WorkerStatus::Revoked,
+                max_concurrency: database::types::ci::MaxConcurrency::try_new(1).unwrap(),
+                created_at: window_start - time::Duration::days(10),
+                revoked_at: Some(revoked_at),
+            },
+        ];
+
+        let slices = vec![
+            database::queries::performance::WorkerRunSlice {
+                worker_id: active_id,
+                started_at: window_start - time::Duration::hours(4),
+                finished_at: Some(window_start - time::Duration::hours(1)),
+            },
+            database::queries::performance::WorkerRunSlice {
+                worker_id: active_id,
+                started_at: window_start - time::Duration::hours(2),
+                finished_at: Some(window_start + time::Duration::hours(3)),
+            },
+            database::queries::performance::WorkerRunSlice {
+                worker_id: active_id,
+                started_at: day0.with_hms(22, 0, 0).unwrap().assume_utc(),
+                finished_at: Some(
+                    day0.next_day()
+                        .unwrap()
+                        .next_day()
+                        .unwrap()
+                        .with_hms(4, 0, 0)
+                        .unwrap()
+                        .assume_utc(),
+                ),
+            },
+            database::queries::performance::WorkerRunSlice {
+                worker_id: active_id,
+                started_at: day0
+                    .next_day()
+                    .unwrap()
+                    .next_day()
+                    .unwrap()
+                    .with_hms(20, 0, 0)
+                    .unwrap()
+                    .assume_utc(),
+                finished_at: None,
+            },
+            database::queries::performance::WorkerRunSlice {
+                worker_id: revoked_id,
+                started_at: day0.with_hms(18, 0, 0).unwrap().assume_utc(),
+                finished_at: None,
+            },
+        ];
+
+        let series = crate::performance::compute_worker_utilisation_series(
+            &workers,
+            &slices,
+            &day_keys,
+            window_start,
+            window_end,
+        );
+        assert_eq!(series.len(), 2);
+
+        let active = &series[0];
+        assert_eq!(active.daily.len(), 4);
+        assert!((active.daily[0].busy_seconds - 5.0 * 3600.0).abs() < 1e-6);
+        assert!((active.daily[1].busy_seconds - 24.0 * 3600.0).abs() < 1e-6);
+        assert!((active.daily[2].busy_seconds - 8.0 * 3600.0).abs() < 1e-6);
+        assert!((active.daily[3].busy_seconds - 6.0 * 3600.0).abs() < 1e-6);
+        let expected_active_total = 43.0 * 3600.0;
+        assert!((active.total_busy_seconds - expected_active_total).abs() < 1e-6);
+        let expected_active_util = expected_active_total / (72.0 * 3600.0 * 2.0);
+        assert!((active.overall_utilisation - expected_active_util).abs() < 1e-9);
+
+        let revoked = &series[1];
+        assert_eq!(revoked.daily.len(), 4);
+        assert!((revoked.daily[0].busy_seconds - 6.0 * 3600.0).abs() < 1e-6);
+        assert!((revoked.daily[1].busy_seconds - 12.0 * 3600.0).abs() < 1e-6);
+        assert!((revoked.daily[2].busy_seconds - 0.0).abs() < 1e-6);
+        assert!((revoked.daily[3].busy_seconds - 0.0).abs() < 1e-6);
+        assert!((revoked.daily[2].capacity_seconds - 0.0).abs() < 1e-6);
+        assert!((revoked.daily[3].capacity_seconds - 0.0).abs() < 1e-6);
+        let expected_revoked_total = 18.0 * 3600.0;
+        assert!((revoked.total_busy_seconds - expected_revoked_total).abs() < 1e-6);
+        let expected_revoked_util = expected_revoked_total / (30.0 * 3600.0);
+        assert!((revoked.overall_utilisation - expected_revoked_util).abs() < 1e-9);
     }
 }
