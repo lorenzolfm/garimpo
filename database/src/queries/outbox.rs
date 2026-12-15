@@ -1876,6 +1876,40 @@ pub async fn count_by_state(
     })
 }
 
+pub async fn has_live_matching(
+    connection: &mut crate::ReadConnection<'_>,
+    address: Address,
+    match_field: &str,
+    match_values: &[String],
+    tag_field: &str,
+    tag_value: &str,
+) -> Result<bool, crate::Error> {
+    if match_values.is_empty() {
+        return Ok(false);
+    }
+    let found: Vec<MessageId> = crate::schema::outbox::table
+        .select(crate::schema::outbox::id)
+        .filter(live())
+        .filter(crate::schema::outbox::address.eq(address))
+        .filter(
+            crate::queries::sql_functions::jsonb_extract_path_text(
+                crate::schema::outbox::payload,
+                match_field,
+            )
+            .eq_any(match_values),
+        )
+        .filter(
+            crate::queries::sql_functions::jsonb_extract_path_text(
+                crate::schema::outbox::payload,
+                tag_field,
+            )
+            .eq(tag_value),
+        )
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
+        .await?;
+    Ok(!found.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     fn policy(tries_max: u16, first_ms: u64, max_ms: u64) -> crate::queries::outbox::Policy {

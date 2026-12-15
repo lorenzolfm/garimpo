@@ -8,6 +8,7 @@ const LEAF_PATH: &str = "/nix/store/11111111111111111111111111111111-garimpo-lea
 const ROOT_PATH: &str = "/nix/store/22222222222222222222222222222222-garimpo-root";
 const DEDUP_PATH: &str = "/nix/store/33333333333333333333333333333333-garimpo-dedup";
 const UNKNOWN_PATH: &str = "/nix/store/00000000000000000000000000000000-garimpo-unknown";
+const NIX_CONFIG_WITHOUT_SUBSTITUTERS: &str = "substituters =";
 const WRONG_PUBLIC_KEY: &str = "main:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
 struct WritableCleanupDir(std::path::PathBuf);
@@ -236,35 +237,55 @@ async fn cache_socket_serves_signed_narinfo_and_nar_and_public_key_cli_matches()
 struct NixEnv {
     path_env: String,
     home: String,
+    conf_dir: String,
     state_dir: String,
     log_dir: String,
     xdg_cache: String,
+    xdg_config: String,
 }
 
 impl NixEnv {
     fn new(root: &std::path::Path) -> Self {
         let home = root.join("home");
+        let conf_dir = root.join("nix-conf");
         let state_dir = root.join("nix-state");
         let log_dir = root.join("nix-log");
         let xdg_cache = root.join("xdg-cache");
-        for dir in [&home, &state_dir, &log_dir, &xdg_cache] {
+        let xdg_config = root.join("xdg-config");
+        for dir in [&home, &conf_dir, &state_dir, &log_dir, &xdg_cache, &xdg_config] {
             std::fs::create_dir_all(dir).unwrap();
         }
+        std::fs::write(
+            conf_dir.join("nix.conf"),
+            concat!(
+                "substituters =\n",
+                "extra-substituters =\n",
+                "trusted-public-keys =\n",
+                "extra-trusted-public-keys =\n",
+            ),
+        )
+        .unwrap();
         Self {
             path_env: host_path_env(),
             home: home.to_str().unwrap().to_owned(),
+            conf_dir: conf_dir.to_str().unwrap().to_owned(),
             state_dir: state_dir.to_str().unwrap().to_owned(),
             log_dir: log_dir.to_str().unwrap().to_owned(),
             xdg_cache: xdg_cache.to_str().unwrap().to_owned(),
+            xdg_config: xdg_config.to_str().unwrap().to_owned(),
         }
     }
 
     fn apply(&self, cmd: &mut tokio::process::Command) {
         cmd.env("PATH", &self.path_env)
             .env("HOME", &self.home)
+            .env("NIX_CONF_DIR", &self.conf_dir)
             .env("NIX_STATE_DIR", &self.state_dir)
             .env("NIX_LOG_DIR", &self.log_dir)
-            .env("XDG_CACHE_HOME", &self.xdg_cache);
+            .env("XDG_CACHE_HOME", &self.xdg_cache)
+            .env("XDG_CONFIG_HOME", &self.xdg_config)
+            .env("NIX_USER_CONF_FILES", "")
+            .env("NIX_CONFIG", NIX_CONFIG_WITHOUT_SUBSTITUTERS);
     }
 }
 
@@ -357,11 +378,6 @@ async fn run_admin_cache(
             crate::ORIGIN,
             ("DATABASE_URL", database_url),
             ("CACHE_DIR", cache_dir),
-            ("PATH", &env.path_env),
-            ("HOME", &env.home),
-            ("NIX_STATE_DIR", &env.state_dir),
-            ("NIX_LOG_DIR", &env.log_dir),
-            ("XDG_CACHE_HOME", &env.xdg_cache),
             ("NIX_REMOTE", store_uri),
             crate::SENSITIVE,
             crate::REGULAR,
@@ -374,6 +390,7 @@ async fn run_admin_cache(
             crate::MIGRATE_WAIT,
         ],
     );
+    env.apply(&mut cmd);
     cmd.args(["admin", "cache"]).args(args);
     let output = tokio::time::timeout(crate::WAIT_MAX, cmd.output()).await.unwrap().unwrap();
     assert!(
@@ -637,6 +654,12 @@ async fn nix_build_fetches_imported_closure_handles_404_and_rejects_tampering() 
         "path-info",
         "--store",
         &substituter,
+        "--option",
+        "substituters",
+        "",
+        "--option",
+        "substitute",
+        "false",
         UNKNOWN_PATH,
     ]);
     let missing_out =
@@ -648,7 +671,7 @@ async fn nix_build_fetches_imported_closure_handles_404_and_rejects_tampering() 
         "unexpected stderr for 404 path-info: {missing_stderr}"
     );
     assert!(
-        !missing_stderr.contains("500"),
+        !missing_stderr.contains("500") && !missing_stderr.contains("unable to download"),
         "404 must not look like server error: {missing_stderr}"
     );
 
@@ -689,6 +712,349 @@ async fn nix_build_fetches_imported_closure_handles_404_and_rejects_tampering() 
         "unexpected stderr for tampered NAR: {bad_nar_stderr}"
     );
     assert!(!dst_tampered_nar.join(ROOT_PATH.strip_prefix('/').unwrap()).exists());
+
+    booted.terminate().await.well();
+}
+
+fn bearer_request<T>(message: T, token: &str) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
+}
+
+async fn dump_path_from_store(store_uri: &str, store_path: &str, env: &NixEnv) -> Vec<u8> {
+    let mut cmd = tokio::process::Command::new("nix");
+    env.apply(&mut cmd);
+    cmd.args([
+        "--extra-experimental-features",
+        "nix-command",
+        "store",
+        "dump-path",
+        "--store",
+        store_uri,
+        "--",
+        store_path,
+    ]);
+    let output = tokio::time::timeout(crate::WAIT_MAX, cmd.output()).await.unwrap().unwrap();
+    assert!(
+        output.status.success(),
+        "nix store dump-path failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+#[tokio::test]
+async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_builds() {
+    let test_database = database::testing::test_database().await;
+    let work = WritableCleanupDir::new(crate::directory("cache_worker_push_e2e"));
+    let src_store = work.path().join("src-store");
+    let cache_dir = work.path().join("cache-dir");
+    let cli_dir = work.path().join("cli-dir");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::create_dir_all(&cli_dir).unwrap();
+    let cache_dir_str = cache_dir.to_str().unwrap().to_owned();
+    let src_store_uri = format!("local?root={}", src_store.to_str().unwrap());
+    let env = NixEnv::new(work.path());
+
+    let _root_nar_sha256 = seed_local_nix_store(&src_store, &env).await;
+
+    let booted = crate::booted::Booted::start(
+        "cache_worker_push_server",
+        test_database.url(),
+        &[("CACHE_SOCKET", "127.0.0.1:0"), ("CACHE_DIR", &cache_dir_str)],
+    )
+    .await;
+    let listening = booted.line("cache listening address=").await;
+    let cache_addr = cache_address_from_line(&listening);
+    let substituter = format!("http://{cache_addr}/cache/main");
+
+    let channel =
+        tonic::transport::Endpoint::from_shared(format!("http://{}", booted.grpc_address))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+    let mut control =
+        crate::proto::control_service_client::ControlServiceClient::new(channel.clone());
+    let mut worker = crate::proto::worker_service_client::WorkerServiceClient::new(channel);
+
+    let issued = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["nix".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: Some("homelab-2".to_owned()),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker
+        .pair(crate::proto::PairRequest {
+            pairing_token: issued.token,
+            name: "homelab-2".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 8,
+                memory_mib: 16_384,
+                disk_free_mib: 50_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: true,
+                podman: false,
+                docker: false,
+                attic: false,
+            }),
+            labels: vec!["nix".to_owned()],
+            max_concurrency: 2,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "demo".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "demo".to_owned(),
+            github_repo_id: 7701,
+            installation_id: 7702,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+            trust_policy: Some(
+                crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                    crate::proto::TrustedAuthorsPolicyInput {
+                        trusted_authors: vec!["lorenzolfm".to_owned()],
+                        allow_forks: false,
+                    },
+                ),
+            ),
+            default_labels: vec!["nix".to_owned()],
+            config_override_toml: None,
+            enabled: true,
+            cache_name: Some("main".to_owned()),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let triggered = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Push(
+                crate::proto::PushTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "c".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "flake-check".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: vec!["nix".to_owned()],
+                spec_json: "{}".to_owned(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let job_id = triggered.jobs[0].id;
+
+    let lease = worker
+        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    assert_eq!(lease.job.as_ref().unwrap().id, job_id);
+    assert_eq!(lease.cache_push_name.as_deref(), Some("main"));
+
+    worker
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id,
+                lease_id: lease.lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    worker
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id: lease.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: Some("ok".to_owned()) },
+                )),
+                stats: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    let all_paths = vec![LEAF_PATH.to_owned(), DEDUP_PATH.to_owned(), ROOT_PATH.to_owned()];
+    let missing = worker
+        .query_missing_paths(bearer_request(
+            crate::proto::QueryMissingPathsRequest {
+                cache: "main".to_owned(),
+                store_paths: all_paths.clone(),
+                job_id,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .missing_store_paths;
+    assert_eq!(missing, all_paths);
+
+    for (store_path, refs) in [
+        (LEAF_PATH, Vec::new()),
+        (DEDUP_PATH, Vec::new()),
+        (ROOT_PATH, vec![LEAF_PATH.strip_prefix("/nix/store/").unwrap().to_owned()]),
+    ] {
+        let raw_nar = dump_path_from_store(&src_store_uri, store_path, &env).await;
+        let compressed_nar = zstd::stream::encode_all(raw_nar.as_slice(), 3).unwrap();
+        let metadata = crate::proto::UploadNarMetadata {
+            cache: "main".to_owned(),
+            job_id,
+            store_path: store_path.to_owned(),
+            nar_sha256: sha256(&raw_nar).as_bytes().to_vec(),
+            nar_size: u64::try_from(raw_nar.len()).unwrap(),
+            file_sha256: sha256(&compressed_nar).as_bytes().to_vec(),
+            file_size: u64::try_from(compressed_nar.len()).unwrap(),
+            compression: Some(crate::proto::NarCompressionInput {
+                compression: Some(crate::proto::nar_compression_input::Compression::Zstd(())),
+            }),
+            references: refs,
+            deriver: None,
+            signatures: Vec::new(),
+            ca: None,
+        };
+        let mut messages = vec![crate::proto::UploadNarRequest {
+            payload: Some(crate::proto::upload_nar_request::Payload::Metadata(metadata)),
+        }];
+        for chunk in compressed_nar.chunks(64) {
+            messages.push(crate::proto::UploadNarRequest {
+                payload: Some(crate::proto::upload_nar_request::Payload::Chunk(chunk.to_vec())),
+            });
+        }
+        let uploaded = worker
+            .upload_nar(bearer_request(tokio_stream::iter(messages), &bearer))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(uploaded.outcome, Some(crate::proto::upload_nar_response::Outcome::Created(())));
+        assert_eq!(uploaded.bytes_received, u64::try_from(compressed_nar.len()).unwrap());
+    }
+
+    let missing_after = worker
+        .query_missing_paths(bearer_request(
+            crate::proto::QueryMissingPathsRequest {
+                cache: "main".to_owned(),
+                store_paths: all_paths,
+                job_id,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .missing_store_paths;
+    assert_eq!(missing_after, Vec::<String>::new());
+
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let narinfo_count: i64 =
+        client.query_one("SELECT count(*) FROM nix_cache_narinfos", &[]).await.unwrap().get(0);
+    let nar_count: i64 =
+        client.query_one("SELECT count(*) FROM nix_cache_nars", &[]).await.unwrap().get(0);
+    assert_eq!(narinfo_count, 3);
+    assert_eq!(nar_count, 2);
+
+    let public_key = run_admin_cache(
+        &cli_dir,
+        test_database.url(),
+        &cache_dir_str,
+        &src_store_uri,
+        &env,
+        &["public-key", "main"],
+    )
+    .await
+    .trim()
+    .to_owned();
+    assert!(public_key.starts_with("main:"), "{public_key}");
+
+    let dst_store = work.path().join("dst-machine");
+    std::fs::create_dir_all(&dst_store).unwrap();
+    let dst_store_uri = format!("local?root={}", dst_store.to_str().unwrap());
+    let mut build_cmd = tokio::process::Command::new("nix");
+    env.apply(&mut build_cmd);
+    build_cmd.args([
+        "--extra-experimental-features",
+        "nix-command",
+        "build",
+        "--max-jobs",
+        "0",
+        "--store",
+        &dst_store_uri,
+        "--substituters",
+        &substituter,
+        "--trusted-public-keys",
+        &public_key,
+        "--option",
+        "substitute",
+        "true",
+        "--option",
+        "require-sigs",
+        "true",
+        "--option",
+        "narinfo-cache-negative-ttl",
+        "0",
+        "--option",
+        "narinfo-cache-positive-ttl",
+        "0",
+        "--no-link",
+        ROOT_PATH,
+    ]);
+    let build_out =
+        tokio::time::timeout(crate::WAIT_MAX, build_cmd.output()).await.unwrap().unwrap();
+    assert!(
+        build_out.status.success(),
+        "second machine nix build --max-jobs 0 failed: {}{}",
+        String::from_utf8_lossy(&build_out.stdout),
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let fetched_leaf = dst_store
+        .join("nix")
+        .join("store")
+        .join(LEAF_PATH.strip_prefix("/nix/store/").unwrap())
+        .join("data.txt");
+    let fetched_root = dst_store
+        .join("nix")
+        .join("store")
+        .join(ROOT_PATH.strip_prefix("/nix/store/").unwrap())
+        .join("ref.txt");
+    assert_eq!(std::fs::read_to_string(&fetched_leaf).unwrap(), "leaf payload\n");
+    assert_eq!(std::fs::read_to_string(&fetched_root).unwrap(), format!("refs {LEAF_PATH}\n"));
 
     booted.terminate().await.well();
 }
