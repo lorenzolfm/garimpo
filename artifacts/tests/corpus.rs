@@ -378,11 +378,13 @@ fn staging_and_control_paths_never_collide_with_source_corpus() {
     let policy = artifacts::corpus::MinimizationPolicy::new(1, 1, 1, 0).unwrap();
     let now = timestamp(2026, time::Month::December, 12, 12, 0, 0).unwrap();
 
-    let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+    let config = proptest::test_runner::Config {
         failure_persistence: None,
         cases: 128,
         ..proptest::test_runner::Config::default()
-    });
+    };
+    let mut runner =
+        proptest::test_runner::TestRunner::new(proptest::test_runner::contextualize_config(config));
     let ident = "[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}";
     let strategy = (ident, ident, ident);
     let result = runner.run(&strategy, |(project, target, run_id)| {
