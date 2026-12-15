@@ -797,3 +797,252 @@ async fn postgres_rejects_illegal_insight_states_and_transitions() {
 
     close.close();
 }
+
+const TEST_GITHUB_PKCS1_BODY: &str = concat!(
+    "MIIEowIBAAKCAQEAsLlVmiqtgAiSOIzJwUXwnNgXTW7g9ylwlWY9cif/Iws20EJ5",
+    "6uYBxto4b1eq6VjHeb/OHVyk3Aq/LkOqC3zVJ0IvRTIK2xAU4o6OhAoSY1nb0wdd",
+    "kIox2uPp3Zji9WnfuZ6Qr7zsCEKAEvLOE2KMcvp+865SCk/UBC1KjFbgnRDOM5yF",
+    "DAFIIh3Qlg3MwajY5iq+VDFHblDcZXCocbmQFk1Q138tpPYYDN5srXYpzBp+r4TH",
+    "qDyL9iihactCn4I0wgSDWCSZpYMpbXO/6CwqubPwIBoHZneKbqdwgm/z4KvSnjN3",
+    "fXUip0aR2hncJ6Sq2Miz+eY/EkjqQG7InzYNBwIDAQABAoIBABf0x7niVyqn/spT",
+    "q3XbuUZJtL72bOCUaYKXHXVAHsHtXzzUBhrlmxANvOC7DZwcQM4sRhCM4nxBqLDo",
+    "00BDZ9GukyHaKsaPY4VitccIZn25TKdKtFBHq4J0qtszQnDqLT3IVOy9u3FTMnFf",
+    "ILhX/5oGgvcdhlmHgMIgMZ7cmA4yYwz7oa0ogXjtbFYp/edh5kEqcai7pNt8h/M4",
+    "ZmOu0bnwf5ucHxtK5WvkywZzh63bru3M0+XNuJ2tkLb96zvTkqcAqylX3cQu6g3O",
+    "ztClFMcZJoxOD5S4qIpzJ72P4ahwMklS3xKnUQngC2LQksP/ubznaEI+dYTBlyLh",
+    "2sQ7KsECgYEA6wz35Qo9S4nbezstJT+GR7MVWRccF4MPPQElwbSAnP/dJnx7XuCX",
+    "gQ+62ark0ZPnFINkc9MtXxZD1xO+BgFbZBHnFhCPQFPVioAhWOqp64OA/H3ZRsOn",
+    "7yIgPLqzUq2bzvarq9ygtQc4LbDxUcajtzbv3BaqAtIpeRY22YLc7w8CgYEAwHmO",
+    "L/K37Gqlie1Pa6WkTn0thPWyedPu4TbeZF+1gjkRfVeQlM50eCITH2wwzska9Mqe",
+    "1ncSrcGhwN5VGNX5Nve2jLBFRDl0CjdpUl+3V6RzViReJd9RPdiU+IOghyQGXnAr",
+    "sERR1/qfPbIXqqLc0v6Z4EEYvbbBKOGS8dEkAokCgYAh7qRWz0yb/BHQT3Gr/+it",
+    "rx+01c47YrMvdlvyA9HRWGqfpLbWsouMmS27QJ151+UzI+i7g8/3+yneAb6b9VQx",
+    "NRhsKgXUHoYkUWz+/hl7o2dai/xy58n1jrKisb0zgVaN4TRVQit9Fsa4aePcj1WR",
+    "HIAyAJ+Yeqh8D4XpjqfAZwKBgQCR55NxpXznKrDyLYLXB2nWVe37rITu9UlQUFel",
+    "nyfo33nymj5vj1Ga/7mfSFR3bNuSVUazLPBr5yzHF8NKYGna0U0AuV7IqQTd+cNN",
+    "PmGtfmwwEMGN1Aux5kyHVsCJsTViwYVcyW2BW+r6ydZG886R446iALbQmYkzhEvw",
+    "I6o4gQKBgH6mGwLYH0ri8WNrOwlGp1yZKR1Yh49nDcWbgB3vWeqHgpnqm0d2Tme9",
+    "gHMD4cnG+pdSSXpZHVLyuy2tIzPbtzotLfnB739WS+IH/kJvw/3sMSYtsA40q05t",
+    "0XeOVQY63S8dsNCZuRLu5H6f1AquwhM+Ht62I2QyPsaLvSQVFPK4",
+);
+
+fn test_github_private_key() -> garimpo::github::AppPrivateKey {
+    let pem = format!(
+        "-----BEGIN {}-----\n{}\n-----END {}-----\n",
+        "RSA PRIVATE KEY", TEST_GITHUB_PKCS1_BODY, "RSA PRIVATE KEY"
+    );
+    garimpo::github::AppPrivateKey::from_pem(&pem).unwrap()
+}
+
+struct ConcurrencyTrackingFetcher {
+    in_flight: std::sync::atomic::AtomicUsize,
+    max_in_flight: std::sync::atomic::AtomicUsize,
+    closed_at: time::OffsetDateTime,
+}
+
+impl features::insights::IssueStatusFetcher for ConcurrencyTrackingFetcher {
+    fn fetch_issue_state<'a>(
+        &'a self,
+        _owner: &'a database::types::ci::GithubLogin,
+        _repo: &'a database::types::ci::GithubRepoName,
+        _installation_id: Option<database::types::PositiveBigint>,
+        issue_number: database::types::PositiveInteger,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        features::insights::IssueState,
+                        features::insights::IssueFetchError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        let issue = *issue_number;
+        Box::pin(async move {
+            let active = self.in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(active, std::sync::atomic::Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            self.in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            if issue <= 20 {
+                Ok(features::insights::IssueState::Closed {
+                    closed_at: self.closed_at + time::Duration::seconds(i64::from(issue)),
+                })
+            } else if issue <= 22 {
+                Ok(features::insights::IssueState::Open)
+            } else {
+                Err(features::insights::IssueFetchError::new(format!(
+                    "simulated failure for issue {issue}"
+                )))
+            }
+        })
+    }
+}
+
+async fn seed_open_insights(pool: &database::Pool, issue_numbers: std::ops::RangeInclusive<i32>) {
+    let check = database::types::ci::JobName::parse("clippy".to_owned()).unwrap();
+    for issue in issue_numbers {
+        let input = features::insights::CreateInsightInput {
+            project_slug: database::types::ci::CiSlug::parse("garimpo".to_owned()).unwrap(),
+            target: database::types::insights::InsightTarget::try_new(
+                database::types::insights::InsightMetric::JobDurationP95,
+                database::types::insights::InsightScope::Check(check.clone()),
+            )
+            .unwrap(),
+            title: database::types::insights::InsightTitle::parse(format!("Insight #{issue}"))
+                .unwrap(),
+            action: database::types::insights::InsightAction::parse(format!(
+                "Resolve issue #{issue}"
+            ))
+            .unwrap(),
+            github_issue_number: Some(database::types::PositiveInteger::try_from(issue).unwrap()),
+            baseline_days: features::insights::BaselineDays::DEFAULT,
+            threshold_ratio: database::types::insights::ThresholdRatio::try_new(0.10).unwrap(),
+            reflect_window_days: database::types::insights::ReflectWindowDays::try_new(7).unwrap(),
+            reflect_min_runs: database::types::insights::ReflectMinRuns::try_new(10).unwrap(),
+        };
+        let outcome = database::within(
+            database::Budget::of(1),
+            features::insights::create_insight_for_project(pool, &input),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, features::insights::CreateInsightOutcome::Created(_)));
+    }
+}
+
+#[tokio::test]
+async fn reflect_once_bounds_issue_fetch_concurrency_to_eight_and_handles_errors() {
+    let test_db = database::testing::test_database().await;
+    let base_now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(base_now));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+    let (project_id, _) = seed_project_and_worker(&pool).await;
+
+    seed_open_insights(&pool, 1..=24).await;
+
+    let fetcher = ConcurrencyTrackingFetcher {
+        in_flight: std::sync::atomic::AtomicUsize::new(0),
+        max_in_flight: std::sync::atomic::AtomicUsize::new(0),
+        closed_at: base_now + time::Duration::hours(1),
+    };
+
+    *clock.lock().unwrap() = base_now + time::Duration::hours(2);
+    let summary = database::within(
+        database::Budget::of(3),
+        features::insights::reflect_once(&pool, Some(&fetcher)),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(summary.started_tracking, 20);
+    assert_eq!(summary.fetch_errors, 2);
+    assert_eq!(fetcher.in_flight.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(fetcher.max_in_flight.load(std::sync::atomic::Ordering::SeqCst), 8);
+    let limit = std::num::NonZeroU16::new(24).unwrap();
+    let insights = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights(&pool, Some(project_id), limit),
+    )
+    .await
+    .unwrap();
+    assert_eq!(insights.len(), 24);
+    for insight in insights {
+        let issue = *insight.lifecycle.github_issue_number().unwrap();
+        let expected =
+            (issue <= 20).then(|| fetcher.closed_at + time::Duration::seconds(i64::from(issue)));
+        assert_eq!(insight.lifecycle.tracking_started_at(), expected);
+    }
+
+    close.close();
+}
+
+#[tokio::test]
+async fn reflect_once_overlaps_issue_reads_and_reuses_one_token_across_batches() {
+    let test_db = database::testing::test_database().await;
+    let base_now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(base_now));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+    let _ = seed_project_and_worker(&pool).await;
+
+    seed_open_insights(&pool, 1..=32).await;
+
+    let token_mints = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let issue_gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let first_pair = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let mints = std::sync::Arc::clone(&token_mints);
+    let gets = std::sync::Arc::clone(&issue_gets);
+    let app = axum::Router::new()
+        .route(
+            "/app/installations/7001/access_tokens",
+            axum::routing::post(move || async move {
+                mints.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::Json(serde_json::json!({ "token": "ghs_batch" }))
+            }),
+        )
+        .route(
+            "/repos/lorenzolfm/garimpo/issues/{number}",
+            axum::routing::get(move |headers: http::HeaderMap| async move {
+                assert_eq!(headers[http::header::AUTHORIZATION], "Bearer ghs_batch");
+                if gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                    first_pair.wait().await;
+                }
+                axum::Json(serde_json::json!({
+                    "state": "closed",
+                    "closed_at": "2026-12-13T12:00:00Z"
+                }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let api_base: garimpo::github::ApiBaseUrl =
+        format!("http://127.0.0.1:{}", addr.port()).parse().unwrap();
+    let details_base: garimpo::github::DetailsBaseUrl =
+        "https://garimpo.example.test".parse().unwrap();
+    let github_client = garimpo::github::Client::new(
+        database::types::PositiveBigint::try_from(123_456).unwrap(),
+        test_github_private_key(),
+        api_base,
+        details_base,
+        None,
+    )
+    .unwrap();
+
+    *clock.lock().unwrap() = base_now + time::Duration::hours(2);
+    let summary = database::within(
+        database::Budget::of(3),
+        features::insights::reflect_once(&pool, Some(&github_client)),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(summary.started_tracking, 32);
+    assert_eq!(summary.fetch_errors, 0);
+    assert_eq!(issue_gets.load(std::sync::atomic::Ordering::SeqCst), 32);
+    assert_eq!(token_mints.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    seed_open_insights(&pool, 33..=40).await;
+    let second_summary = database::within(
+        database::Budget::of(3),
+        features::insights::reflect_once(&pool, Some(&github_client)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second_summary.started_tracking, 8);
+    assert_eq!(second_summary.fetch_errors, 0);
+    assert_eq!(issue_gets.load(std::sync::atomic::Ordering::SeqCst), 40);
+    assert_eq!(
+        token_mints.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "warm issue token cache must mint 0 additional tokens"
+    );
+
+    server.abort();
+    close.close();
+}
