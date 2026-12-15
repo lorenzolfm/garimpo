@@ -50,11 +50,17 @@
         },
         body: JSON.stringify({ assertion, next: data.next }),
       });
-      const finishData = await readJsonResponse<{ redirectTo?: string }>(
+      const finishData = await readJsonResponse<{ redirectTo?: unknown }>(
         finishRes,
         "Passkey sign-in failed.",
       );
-      await goto(finishData.redirectTo || "/admin", { invalidateAll: true });
+      const redirectTo =
+        typeof finishData.redirectTo === "string" &&
+        finishData.redirectTo.startsWith("/") &&
+        !finishData.redirectTo.startsWith("//")
+          ? finishData.redirectTo
+          : "/";
+      await goto(redirectTo, { invalidateAll: true });
     } catch (caught) {
       passkeyError = caught instanceof Error ? caught.message : String(caught);
     } finally {
