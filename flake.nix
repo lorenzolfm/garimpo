@@ -115,13 +115,25 @@
 
           deps = craneLib.buildDepsOnly common;
 
-          tested = craneLib.buildPackage (
+          testDeps = craneLib.buildDepsOnly (
+            common
+            // {
+              pname = "garimpo-test";
+              CARGO_PROFILE = "";
+              CARGO_PROFILE_DEV_DEBUG = "none";
+            }
+          );
+
+          tested = craneLib.mkCargoDerivation (
             common
             // {
               pnameSuffix = "-tested";
               src = testSrc;
-              cargoArtifacts = deps;
-              doInstallCargoArtifacts = true;
+              cargoArtifacts = testDeps;
+              CARGO_PROFILE = "";
+              CARGO_PROFILE_DEV_DEBUG = "none";
+              doCheck = true;
+              doInstallCargoArtifacts = false;
               nativeCheckInputs = common.nativeCheckInputs ++ [
                 sandboxTestPostgres
                 pkgs.git
@@ -131,17 +143,29 @@
               __darwinAllowLocalNetworking = true;
 
               NEXTEST_SHOW_PROGRESS = "counter";
+              buildPhaseCargoCommand = ''
+                cargo nextest run --no-run --locked ${testRun}
+              '';
               checkPhaseCargoCommand = ''
                 (
                   trap 'test-postgres remove' EXIT
 
-                  ${onTestPostgres ''
-                    cargo nextest run --cargo-profile "$CARGO_PROFILE" --profile ci \
-                      --test-threads "$NIX_BUILD_CORES" --locked ${testRun}
-                  ''}
+                  test_threads="$NIX_BUILD_CORES"
+                  if [ "$test_threads" -lt 8 ]; then
+                    test_threads=8
+                  fi
+                  cpus="$(nproc)"
+                  if [ "$test_threads" -gt "$cpus" ]; then
+                    test_threads="$cpus"
+                  fi
 
-                  ${doctestLimit} cargo test --profile "$CARGO_PROFILE" --doc --locked ${testRun}
+                  ${onTestPostgres ''
+                    cargo nextest run --profile ci --test-threads "$test_threads" \
+                      --locked ${testRun}
+                  ''}
                 )
+
+                ${doctestLimit} cargo test --doc --locked ${testRun}
               '';
             }
           );
@@ -149,7 +173,7 @@
           ciServer = craneLib.buildPackage (
             common
             // {
-              cargoArtifacts = tested;
+              cargoArtifacts = deps;
               cargoExtraArgs = "--locked --package garimpo --bin garimpo";
               doCheck = false;
 
@@ -167,7 +191,7 @@
             common
             // {
               pname = "garimpo-worker";
-              cargoArtifacts = tested;
+              cargoArtifacts = deps;
               cargoExtraArgs = "--locked --package garimpo-worker --bin garimpo-worker";
               doCheck = false;
 
