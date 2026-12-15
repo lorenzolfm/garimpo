@@ -941,6 +941,7 @@ diesel::table! {
         finished_at -> Nullable<Timestamptz>,
         updated_at -> Timestamptz,
         root_flake_has_x86_64_linux_checks -> Nullable<Bool>,
+        github_check_run_id -> Nullable<PositiveBigint>,
     }
 }
 

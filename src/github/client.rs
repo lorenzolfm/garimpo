@@ -806,6 +806,21 @@ impl Drop for AbortOnDrop {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CheckRunLockKey {
+    Job(i64),
+    Run(i64),
+}
+
+impl From<features::github::CheckRunTarget> for CheckRunLockKey {
+    fn from(target: features::github::CheckRunTarget) -> Self {
+        match target {
+            features::github::CheckRunTarget::Job(job_id) => Self::Job(*job_id),
+            features::github::CheckRunTarget::Run(run_id) => Self::Run(*run_id),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     app_id: database::types::PositiveBigint,
@@ -819,8 +834,10 @@ pub struct Client {
     installation_ids: std::sync::Arc<
         tokio::sync::Mutex<std::collections::BTreeMap<(String, String), CachedInstallation>>,
     >,
-    job_locks: std::sync::Arc<
-        std::sync::Mutex<std::collections::BTreeMap<i64, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    check_run_locks: std::sync::Arc<
+        std::sync::Mutex<
+            std::collections::BTreeMap<CheckRunLockKey, std::sync::Weak<tokio::sync::Mutex<()>>>,
+        >,
     >,
     repo_ids: std::sync::Arc<
         tokio::sync::Mutex<std::collections::BTreeMap<(String, String), CachedRepoId>>,
@@ -864,9 +881,9 @@ impl Client {
             installation_ids: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
             )),
-            job_locks: std::sync::Arc::new(
-                std::sync::Mutex::new(std::collections::BTreeMap::new()),
-            ),
+            check_run_locks: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::BTreeMap::new(),
+            )),
             repo_ids: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
             )),
@@ -874,21 +891,22 @@ impl Client {
         })
     }
 
-    pub(crate) async fn lock_job(
+    pub(crate) async fn lock_check_run_target(
         &self,
-        job_id: database::types::JobId,
+        target: features::github::CheckRunTarget,
     ) -> tokio::sync::OwnedMutexGuard<()> {
+        let key = CheckRunLockKey::from(target);
         let mutex = {
             let mut guard =
-                self.job_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.check_run_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if guard.len() >= JOB_LOCKS_PRUNE_THRESHOLD {
                 guard.retain(|_, weak| weak.strong_count() > 0);
             }
-            if let Some(existing) = guard.get(&*job_id).and_then(std::sync::Weak::upgrade) {
+            if let Some(existing) = guard.get(&key).and_then(std::sync::Weak::upgrade) {
                 existing
             } else {
                 let created = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-                guard.insert(*job_id, std::sync::Arc::downgrade(&created));
+                guard.insert(key, std::sync::Arc::downgrade(&created));
                 created
             }
         };
