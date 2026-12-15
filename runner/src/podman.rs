@@ -128,52 +128,25 @@ pub fn build_podman_run_args(
         format!("--memory-swap={memory}"),
         tmpfs_opts,
         format!("--volume={data_dir_str}:{data_mount}:rw,nodev,nosuid"),
-        format!(
-            "--label={}={}",
-            crate::k8s_manifest::APP_LABEL,
-            crate::k8s_manifest::APP_JOB_VALUE,
-        ),
-        format!(
-            "--label={}={}",
-            crate::k8s_manifest::MANAGED_BY_LABEL,
-            crate::k8s_manifest::MANAGED_BY_VALUE,
-        ),
-        format!("--label={}={}", crate::k8s_manifest::RUN_ID_LABEL, spec.run_id),
-        format!(
-            "--label={}={}",
-            crate::k8s_manifest::PROJECT_LABEL,
-            crate::k8s_manifest::sanitize_label_value(&spec.project_slug),
-        ),
-        format!(
-            "--label={}={}",
-            crate::k8s_manifest::TARGET_LABEL,
-            crate::k8s_manifest::sanitize_label_value(&spec.target_name),
-        ),
-        format!("--label={}={}", crate::k8s_manifest::KIND_LABEL, spec.kind.as_str()),
-        format!("--annotation={}={}", crate::k8s_manifest::COMMIT_REF_ANNOTATION, spec.commit_ref),
     ];
 
-    let mut env_map = std::collections::BTreeMap::new();
-    for (key, value) in &spec.env {
-        assert!(!crate::spec::is_reserved_env_key(key));
-        let previous = env_map.insert(key.clone(), value.clone());
-        assert!(previous.is_none());
+    for (key, value) in crate::k8s_manifest::canonical_job_labels(spec) {
+        args.push(format!("--label={key}={value}"));
     }
-    for (key, value) in [
-        ("GARIMPO_RUN_ID", spec.run_id.to_string()),
-        ("GARIMPO_PROJECT", spec.project_slug.clone()),
-        ("GARIMPO_TARGET", spec.target_name.clone()),
-        ("GARIMPO_KIND", spec.kind.as_str().to_owned()),
-        ("GARIMPO_COMMIT_REF", spec.commit_ref.clone()),
-        ("GARIMPO_TIME_BUDGET_SECONDS", spec.deadline_seconds.get().to_string()),
-        ("GARIMPO_DATA_DIR", data_mount.to_owned()),
-        ("HOME", "/tmp".to_owned()),
-        ("TMPDIR", "/tmp".to_owned()),
-    ] {
-        let previous = env_map.insert(key.to_owned(), value);
-        assert!(previous.is_none());
-    }
-    for (key, value) in env_map {
+    args.push(format!(
+        "--annotation={}={}",
+        crate::k8s_manifest::COMMIT_REF_ANNOTATION,
+        spec.commit_ref,
+    ));
+
+    for (key, value) in crate::spec::build_runtime_env(
+        spec,
+        crate::spec::RuntimeEnvPaths {
+            home: "/tmp".to_owned(),
+            tmp_dir: "/tmp".to_owned(),
+            data_dir: data_mount.to_owned(),
+        },
+    ) {
         args.push("--env".to_owned());
         args.push(format!("{key}={value}"));
     }
@@ -495,7 +468,7 @@ impl crate::spec::Runner for PodmanRunner {
         max_bytes: usize,
     ) -> Result<crate::spec::LogChunk, crate::error::RunnerError> {
         if let Some(cached) = self.log_cache.get(handle) {
-            return Ok(crate::log_cache::slice_log_chunk(&cached, offset, max_bytes, true));
+            return Ok(crate::spec::slice_log_buffer(&cached, offset, max_bytes, true));
         }
 
         let state = self.poll(handle).await?;
@@ -531,7 +504,7 @@ impl crate::spec::Runner for PodmanRunner {
         if is_terminal {
             self.log_cache.insert(handle.clone(), payload.clone());
         }
-        Ok(crate::log_cache::slice_log_chunk(&payload, offset, max_bytes, is_terminal))
+        Ok(crate::spec::slice_log_buffer(&payload, offset, max_bytes, is_terminal))
     }
 }
 
