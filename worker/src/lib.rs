@@ -1,5 +1,6 @@
 pub mod batch;
 pub mod config;
+pub mod logging;
 pub mod logs;
 pub mod nix;
 pub mod pipeline;
@@ -17,12 +18,27 @@ pub mod proto {
 }
 
 pub mod agent;
+pub mod cache_push;
 mod job;
+pub mod nix_daemon;
 pub mod options;
 mod process;
 mod upload;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[must_use]
+pub fn proto_duration(duration: std::time::Duration) -> prost_types::Duration {
+    let result = prost_types::Duration {
+        seconds: i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+        nanos: i32::try_from(duration.subsec_nanos())
+            .unwrap_or_else(|_| unreachable!("subsec_nanos < 1_000_000_000 fits in i32")),
+    };
+    assert!(result.seconds >= 0, "proto_duration seconds must be non-negative");
+    assert!(result.nanos >= 0, "proto_duration nanos must be non-negative");
+    assert!(result.nanos < 1_000_000_000, "proto_duration nanos must be < 1_000_000_000");
+    result
+}
 
 const USAGE: &str = "\
 usage: garimpo-worker <command> [options]
@@ -42,7 +58,8 @@ options (run):
   --name <name>               the name this worker pairs under (required)
   --state-dir <dir>           holds the credential (0600) and the job scratch dirs (required)
   --token-file <file>         a pairing token, exchanged once for the credential
-  --github-token-file <file>  a token git sends to the --git-base-url host to clone
+  --github-token-file <file>  a token git sends to the --git-base-url host to clone when
+                              a lease carries no clone token from garimpo's GitHub App
   --max-concurrency <n>       jobs run at once, 1..=256 (default: 1)
   --label <label>             a label to pair with (repeatable)
   --command <args>            what each job runs in its checkout, split on whitespace with
@@ -50,6 +67,9 @@ options (run):
   --git-base-url <url>        clones <url>/<owner>/<repo>.git (default: https://github.com)
   --lease-ttl-secs <n>        each lease's life, renewed at a third of it (default: 30)
   --job-timeout-secs <n>      a job's time before it is killed as timed out (default: 10800)
+  --nix-binary <bin>          path or name of nix binary (default: nix)
+  --nix-eval-jobs <bin>       path or name of nix-eval-jobs binary (default: nix-eval-jobs)
+  --memory-ceiling-mib <mib>  Nix daemon memory ceiling in MiB for eval (default: 8192)
 
 options (eval-nix / run-local):
   --flake-ref <ref>           override flake reference (default: .)

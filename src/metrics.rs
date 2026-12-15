@@ -1,0 +1,38 @@
+pub async fn gauges(
+    database: database_runtime::Database,
+    outbox_addresses: Vec<database::queries::outbox::Address>,
+    stop: stop::Stop,
+) {
+    let mut outbox = crate::outbox::Gauge::new(outbox_addresses.clone());
+    let mut domain = features::metrics::DomainGauges::new();
+    loop {
+        let named = outbox_addresses.clone();
+        let count = database::within(
+            database::Budget::of(1),
+            database.read(async move |connection| {
+                let outbox_counts =
+                    database::queries::outbox::count_by_state(connection, &named).await?;
+                let job_counts =
+                    database::queries::metrics::count_jobs_by_state(connection).await?;
+                let worker_counts =
+                    database::queries::metrics::count_workers_by_status(connection).await?;
+                Ok((outbox_counts, job_counts, worker_counts))
+            }),
+        );
+        let counted = tokio::select! {
+            () = stop.closed() => return,
+            counted = count => counted,
+        };
+        match counted {
+            Ok((outbox_counts, job_counts, worker_counts)) => {
+                outbox.record(outbox_counts);
+                domain.record(job_counts, &worker_counts);
+            },
+            Err(error) => tracing::warn!(%error, "the leader's gauges weren't counted"),
+        }
+        tokio::select! {
+            () = stop.closed() => return,
+            () = tokio::time::sleep(telemetry::METRICS_INTERVAL) => {},
+        }
+    }
+}

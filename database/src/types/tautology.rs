@@ -1,6 +1,6 @@
 #[derive(diesel::expression::AsExpression, diesel::deserialize::FromSqlRow)]
 #[diesel(sql_type = crate::schema::sql_types::Tautology)]
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tautology;
 
 impl std::ops::Deref for Tautology {

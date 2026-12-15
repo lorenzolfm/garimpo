@@ -1,4 +1,12 @@
 import { env } from "$env/dynamic/private";
+import {
+  type BackendConnectedStatus,
+  type BackendErrorReason,
+  type BackendErrorStatus,
+  type BackendStatus,
+  makeBackendConnectedStatus,
+  makeBackendErrorStatus,
+} from "$lib/backend-status";
 import { AdminServiceClient } from "$lib/proto/garimpo/admin/v1/admin.grpc-client";
 import { ControlServiceClient } from "$lib/proto/garimpo/v1/control.grpc-client";
 import { GarimpoServiceClient } from "$lib/proto/garimpo/v1/garimpo.grpc-client";
@@ -10,6 +18,8 @@ import {
   credentials,
   status as grpcStatus,
 } from "@grpc/grpc-js";
+
+export { grpcStatus as GrpcStatus };
 
 const CHANNEL_OPTIONS = {
   "grpc.keepalive_time_ms": 60_000,
@@ -23,8 +33,7 @@ const STATUS_CHECK_TIMEOUT_MS = 2_000;
 const DEV_GARIMPO_GRPC_TARGET = "127.0.0.1:50051";
 const DEV_GARIMPO_ADMIN_GRPC_TARGET = "127.0.0.1:50052";
 
-export type BackendStatus =
-  { state: "connected" } | { state: "error"; label: string; guidance: string };
+export type { BackendConnectedStatus, BackendErrorReason, BackendErrorStatus, BackendStatus };
 
 export class EndpointConfigError extends Error {
   constructor(message: string) {
@@ -33,9 +42,47 @@ export class EndpointConfigError extends Error {
   }
 }
 
+export class InvalidResponseError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidResponseError";
+  }
+}
+
+const HEADER_SAFE_TOKEN_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+const SAFE_UNAVAILABLE_MESSAGES = new Set([
+  "the database is unavailable, try again",
+  "every password check is in use: try again",
+]);
+
+const CLIENT_SAFE_STATUS_CODES = new Set<grpcStatus>([
+  grpcStatus.INVALID_ARGUMENT,
+  grpcStatus.UNAUTHENTICATED,
+  grpcStatus.PERMISSION_DENIED,
+  grpcStatus.NOT_FOUND,
+  grpcStatus.ALREADY_EXISTS,
+  grpcStatus.FAILED_PRECONDITION,
+  grpcStatus.ABORTED,
+  grpcStatus.RESOURCE_EXHAUSTED,
+]);
+
 let ciClient: GarimpoServiceClient | undefined;
 let controlClient: ControlServiceClient | undefined;
 let adminClient: AdminServiceClient | undefined;
+
+export function invariant(condition: unknown, message: string): asserts condition {
+  if (!condition) {
+    throw new Error(`Invariant violation: ${message}`);
+  }
+}
+
+invariant(
+  Number.isInteger(STATUS_CHECK_TIMEOUT_MS) &&
+    STATUS_CHECK_TIMEOUT_MS >= 1 &&
+    STATUS_CHECK_TIMEOUT_MS <= TIMEOUT_MS_MAX,
+  "STATUS_CHECK_TIMEOUT_MS must be within valid unary timeout bounds",
+);
 
 function parseEndpoint(name: string, raw: string | undefined, devDefault: string): string {
   if (raw === undefined) {
@@ -94,6 +141,109 @@ export function admin(): AdminServiceClient {
   return adminClient;
 }
 
+export function authMetadata(token: string): Metadata {
+  invariant(
+    token.length > 0 && HEADER_SAFE_TOKEN_PATTERN.test(token),
+    "session token must be non-empty header-safe base64url",
+  );
+  const metadata = new Metadata();
+  metadata.set("authorization", `Bearer ${token}`);
+  return metadata;
+}
+
+export function isServiceError(error: unknown): error is ServiceError {
+  return (
+    error instanceof Error && "code" in error && typeof (error as ServiceError).code === "number"
+  );
+}
+
+export interface GrpcErrorInfo {
+  code: grpcStatus;
+  message: string;
+  isUnauthenticated: boolean;
+  isPermissionDenied: boolean;
+  isUnavailable: boolean;
+  isFailedPrecondition: boolean;
+  isInvalidArgument: boolean;
+  isAlreadyExists: boolean;
+  isNotFound: boolean;
+}
+
+function sanitizeGrpcMessage(code: grpcStatus, rawMessage: string): string {
+  if (CLIENT_SAFE_STATUS_CODES.has(code) && rawMessage.length > 0) {
+    return rawMessage;
+  }
+  if (code === grpcStatus.UNAVAILABLE) {
+    if (SAFE_UNAVAILABLE_MESSAGES.has(rawMessage)) {
+      return rawMessage;
+    }
+    return "Admin service is temporarily unavailable. Please try again.";
+  }
+  if (code === grpcStatus.DEADLINE_EXCEEDED) {
+    return "Admin service request timed out. Please try again.";
+  }
+  return "An unexpected error occurred. Please try again.";
+}
+
+export function describeGrpcError(error: unknown): GrpcErrorInfo {
+  if (isServiceError(error)) {
+    const code = error.code;
+    const rawMessage = error.details || error.message || "";
+    const message = sanitizeGrpcMessage(code, rawMessage);
+    if (!CLIENT_SAFE_STATUS_CODES.has(code) && !SAFE_UNAVAILABLE_MESSAGES.has(rawMessage)) {
+      console.error(`gRPC error [${grpcStatus[code] ?? code}]: ${rawMessage}`);
+    }
+    return {
+      code,
+      message,
+      isUnauthenticated: code === grpcStatus.UNAUTHENTICATED,
+      isPermissionDenied: code === grpcStatus.PERMISSION_DENIED,
+      isUnavailable: code === grpcStatus.UNAVAILABLE || code === grpcStatus.DEADLINE_EXCEEDED,
+      isFailedPrecondition: code === grpcStatus.FAILED_PRECONDITION,
+      isInvalidArgument: code === grpcStatus.INVALID_ARGUMENT,
+      isAlreadyExists: code === grpcStatus.ALREADY_EXISTS,
+      isNotFound: code === grpcStatus.NOT_FOUND,
+    };
+  }
+  console.error("Unexpected non-gRPC error:", error);
+  return {
+    code: grpcStatus.UNKNOWN,
+    message: "An unexpected error occurred. Please try again.",
+    isUnauthenticated: false,
+    isPermissionDenied: false,
+    isUnavailable: false,
+    isFailedPrecondition: false,
+    isInvalidArgument: false,
+    isAlreadyExists: false,
+    isNotFound: false,
+  };
+}
+
+export function grpcStatusToHttp(code: grpcStatus): number {
+  switch (code) {
+    case grpcStatus.INVALID_ARGUMENT:
+      return 400;
+    case grpcStatus.UNAUTHENTICATED:
+      return 401;
+    case grpcStatus.PERMISSION_DENIED:
+      return 403;
+    case grpcStatus.NOT_FOUND:
+      return 404;
+    case grpcStatus.ALREADY_EXISTS:
+    case grpcStatus.ABORTED:
+      return 409;
+    case grpcStatus.FAILED_PRECONDITION:
+      return 412;
+    case grpcStatus.RESOURCE_EXHAUSTED:
+      return 429;
+    case grpcStatus.UNAVAILABLE:
+    case grpcStatus.DEADLINE_EXCEEDED:
+      return 503;
+    default:
+      return 500;
+  }
+}
+
 type UnaryMethod<Req, Res> = (
   req: Req,
   metadata: Metadata,
@@ -120,7 +270,7 @@ export function unary<Client, Req, Res>(
       if (err) {
         reject(err);
       } else if (res === undefined) {
-        reject(new Error("gRPC call returned no response"));
+        reject(new InvalidResponseError("gRPC call returned no response"));
       } else {
         resolve(res);
       }
@@ -131,38 +281,29 @@ export function unary<Client, Req, Res>(
 export async function ping(timeoutMs: number): Promise<string> {
   const client = ci();
   const response = await unary(client, client.ping, {}, { timeoutMs });
-  if (response.message.length === 0) {
-    throw new Error("gRPC Ping returned an empty message");
+  if (response.message.trim().length === 0) {
+    throw new InvalidResponseError("gRPC Ping returned an empty message");
   }
   return response.message;
 }
 
-export function classifyBackendError(error: unknown): Extract<BackendStatus, { state: "error" }> {
+export function classifyBackendError(error: unknown): BackendErrorStatus {
   if (error instanceof EndpointConfigError) {
-    return {
-      state: "error",
-      label: "Backend configuration error",
-      guidance: "Check the GARIMPO_GRPC_URL configuration on the server, then try again.",
-    };
+    return makeBackendErrorStatus("configuration");
   }
-  if ((error as Partial<ServiceError> | null)?.code === grpcStatus.DEADLINE_EXCEEDED) {
-    return {
-      state: "error",
-      label: "Connection timed out",
-      guidance: "The control plane did not respond in time. Try again or inspect server logs.",
-    };
+  if (isServiceError(error) && error.code === grpcStatus.DEADLINE_EXCEEDED) {
+    return makeBackendErrorStatus("timeout");
   }
-  return {
-    state: "error",
-    label: "Control plane unreachable",
-    guidance: "Verify the backend service is running, then try again.",
-  };
+  if (error instanceof InvalidResponseError) {
+    return makeBackendErrorStatus("invalid_response");
+  }
+  return makeBackendErrorStatus("unreachable");
 }
 
 export async function checkBackendStatus(): Promise<BackendStatus> {
   try {
     await ping(STATUS_CHECK_TIMEOUT_MS);
-    return { state: "connected" };
+    return makeBackendConnectedStatus();
   } catch (error) {
     console.error("Control plane status check failed:", error);
     return classifyBackendError(error);

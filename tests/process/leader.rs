@@ -155,6 +155,7 @@ async fn one_that_cant_take_the_migrations_lock_before_its_deadline_exits_1() {
     let environment = [
         ("GRPC_SOCKET", "127.0.0.1:0"),
         ("REST_SOCKET", "127.0.0.1:0"),
+        crate::MCP_SOCKET,
         crate::ADMIN_SOCKET,
         crate::ADMIN_SLOTS,
         crate::ERROR_FLOOR,
@@ -317,7 +318,37 @@ async fn the_gauges_come_from_the_leader_alone() {
                       kind, concurrency
                     ) VALUES
                       ('a-removed-message', '{}', now(), 0, now(), NULL, NULL, NULL, NULL, 12,
-                       1000, 600000, 0, 'lasting', 'concurrent')";
+                       1000, 600000, 0, 'lasting', 'concurrent');
+                    INSERT INTO projects (
+                      public_id, slug, github_owner, github_repo, github_repo_id, installation_id,
+                      default_branch, visibility, trusted_authors_only, trusted_authors,
+                      allow_forks, default_labels, enabled, created_at, updated_at
+                    ) VALUES (
+                      '01950000-0000-7000-8000-000000000201', 'leader-demo', 'lorenzolfm',
+                      'leader-demo', 555201, 555202, 'main', 'public', TRUE, '{lorenzolfm}',
+                      FALSE, '{}', TRUE, now(), now()
+                    );
+                    INSERT INTO runs (
+                      public_id, project_id, trigger_event, ref_name, head_sha, actor, state,
+                      version, created_at, updated_at
+                    ) VALUES (
+                      '01950000-0000-7000-8000-000000000202',
+                      (SELECT id FROM projects WHERE slug = 'leader-demo'),
+                      'manual', 'refs/heads/main',
+                      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'lorenzolfm', 'pending', 1,
+                      now(), now()
+                    );
+                    INSERT INTO jobs (
+                      public_id, run_id, name, kind, depends_on, required_arch, required_labels,
+                      spec_json, state, attempt, max_attempts, lease_id, summary_json, created_at,
+                      updated_at
+                    ) VALUES (
+                      '01950000-0000-7000-8000-000000000203',
+                      (SELECT id FROM runs
+                       WHERE public_id = '01950000-0000-7000-8000-000000000202'),
+                      'nix-flake-check', 'step', '{}', 'x86_64', '{}', '{}',
+                      'queued', 0, 1, 0, '{}', now(), now()
+                    )";
     look.batch_execute(messages).await.unwrap();
     let (leader, standby) =
         leader_and_standby("gauge", test_database.url(), &environment, &look).await;
@@ -365,7 +396,18 @@ async fn the_gauges_come_from_the_leader_alone() {
         points
     };
     let outbox = last_points("garimpo.outbox", &["message.state", "message.address"]);
-    let each = [("unhandled", "a-removed-message", 1)]
+    let each = [("unhandled", "a-removed-message", 1), ("waiting", "github-check-run", 0)]
         .map(|(state, address, count)| (vec![state.to_owned(), address.to_owned()], count));
     assert_eq!(outbox, each);
+
+    let jobs = last_points("garimpo.jobs", &["project.slug", "check.name", "job.state"]);
+    assert_eq!(
+        jobs,
+        [(vec!["leader-demo".to_owned(), "nix-flake-check".to_owned(), "queued".to_owned()], 1)]
+    );
+
+    let workers = last_points("garimpo.workers", &["worker.status"]);
+    let statuses = [("draining", 0), ("offline", 0), ("online", 0), ("revoked", 0)]
+        .map(|(status, count)| (vec![status.to_owned()], count));
+    assert_eq!(workers, statuses);
 }

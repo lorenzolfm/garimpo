@@ -4,10 +4,14 @@ use tokio::io::AsyncWriteExt as _;
 mod admin;
 #[path = "process/booted.rs"]
 mod booted;
+#[path = "process/cache.rs"]
+mod cache;
 #[path = "process/collector.rs"]
 mod collector;
 #[path = "process/leader.rs"]
 mod leader;
+#[path = "process/mcp.rs"]
+mod mcp;
 #[path = "process/shutdown.rs"]
 mod shutdown;
 #[path = "process/telemetry.rs"]
@@ -53,6 +57,7 @@ const BLIND_INDEX: (&str, &str) = (
     "BLIND_INDEX_KEY",
     "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw==",
 );
+const MCP_SOCKET: (&str, &str) = ("MCP_SOCKET", "127.0.0.1:0");
 const ADMIN_SOCKET: (&str, &str) = ("ADMIN_GRPC_SOCKET", "127.0.0.1:0");
 const ADMIN_SLOTS: (&str, &str) = ("ADMIN_HASHER_SLOTS", "1");
 const ERROR_FLOOR: (&str, &str) = ("ADMIN_ERROR_FLOOR_MILLIS", "1");
@@ -74,7 +79,7 @@ async fn hold(
 #[tokio::test]
 async fn serves_on_each_socket_until_sigterm() {
     let (grpc_address, rest_address) = free_addresses();
-    let (admin_address, _) = free_addresses();
+    let (mcp_address, admin_address) = free_addresses();
     let test_database = database::testing::test_database().await;
 
     let directory = directory("serves_on_each_socket_until_sigterm");
@@ -83,6 +88,7 @@ async fn serves_on_each_socket_until_sigterm() {
         &[
             ("GRPC_SOCKET", &grpc_address.to_string()),
             ("REST_SOCKET", &rest_address.to_string()),
+            ("MCP_SOCKET", &mcp_address.to_string()),
             ("ADMIN_GRPC_SOCKET", &admin_address.to_string()),
             ADMIN_SLOTS,
             ERROR_FLOOR,
@@ -132,6 +138,9 @@ async fn serves_on_each_socket_until_sigterm() {
     let response = get_healthz(rest_address).await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
 
+    let mcp_response = booted::rest(mcp_address, "POST", "/mcp", &[], "{}").await;
+    assert!(mcp_response.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{mcp_response}");
+
     let admin = connect(&mut server, admin_address).await;
     let mut services = list_services(admin.clone()).await;
     services.sort_unstable();
@@ -160,7 +169,8 @@ async fn reads_the_settings_files_in_its_working_directory() {
     let (grpc_address, rest_address) = free_addresses();
     let directory = directory("reads_the_settings_files_in_its_working_directory");
     let base = format!(
-        "GRPC_SOCKET={grpc_address}\nREST_SOCKET=127.0.0.1:1\nADMIN_GRPC_SOCKET=127.0.0.1:0\n\
+        "GRPC_SOCKET={grpc_address}\nREST_SOCKET=127.0.0.1:1\nMCP_SOCKET=127.0.0.1:0\n\
+         ADMIN_GRPC_SOCKET=127.0.0.1:0\n\
          ADMIN_HASHER_SLOTS=1\nADMIN_ERROR_FLOOR_MILLIS=1\nTRUSTED_PROXIES=none\n\
          WEBAUTHN_RELYING_PARTY_ID=localhost\n\
          WEBAUTHN_ORIGIN=http://localhost\n{}",
@@ -192,7 +202,7 @@ const DATABASE: &[(&str, &str)] = &[("DATABASE_URL", NO_DATABASE)];
 
 #[tokio::test]
 async fn a_wrong_setting_stops_the_boot_and_is_named() {
-    let refusals: [Refused; 26] = [
+    let refusals: [Refused; 27] = [
         Refused {
             name: "missing",
             base: Some(settings()),
@@ -386,6 +396,13 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
                         \\\"trace\\\", or a number 0-5",
         },
         Refused {
+            name: "log_format",
+            base: Some(format!("{}LOG_FORMAT=pretty\n", settings())),
+            over: None,
+            environment: DATABASE,
+            error: "LOG_FORMAT=pretty: text or json",
+        },
+        Refused {
             name: "at_the_most",
             base: Some(padded(BYTES_MAX)),
             over: None,
@@ -415,7 +432,8 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
 }
 
 fn sockets() -> String {
-    "GRPC_SOCKET=127.0.0.1:1\nREST_SOCKET=127.0.0.1:2\nADMIN_GRPC_SOCKET=127.0.0.1:3\n\
+    "GRPC_SOCKET=127.0.0.1:1\nREST_SOCKET=127.0.0.1:2\nMCP_SOCKET=127.0.0.1:4\n\
+     ADMIN_GRPC_SOCKET=127.0.0.1:3\n\
      ADMIN_HASHER_SLOTS=1\nADMIN_ERROR_FLOOR_MILLIS=1\nTRUSTED_PROXIES=none\n\
      WEBAUTHN_RELYING_PARTY_ID=localhost\nWEBAUTHN_ORIGIN=http://localhost\n"
         .to_owned()
@@ -529,7 +547,7 @@ async fn an_undersized_database_stops_the_boot_before_migrating() {
 
 #[tokio::test]
 async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
-    for variable in ["GRPC_SOCKET", "REST_SOCKET", "ADMIN_GRPC_SOCKET"] {
+    for variable in ["GRPC_SOCKET", "REST_SOCKET", "MCP_SOCKET", "ADMIN_GRPC_SOCKET"] {
         let collector = collector::Collector::start().await;
         let endpoint = collector.endpoint();
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -538,11 +556,16 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
         let address = |of: &str| if of == variable { held_address.clone() } else { free() };
         let directory = directory(&format!("a_socket_that_cant_be_bound_{variable}"));
         let test_database = database::testing::test_database().await;
-        let (grpc, rest, admin) =
-            (address("GRPC_SOCKET"), address("REST_SOCKET"), address("ADMIN_GRPC_SOCKET"));
+        let (grpc, rest, mcp, admin) = (
+            address("GRPC_SOCKET"),
+            address("REST_SOCKET"),
+            address("MCP_SOCKET"),
+            address("ADMIN_GRPC_SOCKET"),
+        );
         let environment = [
             ("GRPC_SOCKET", grpc.as_str()),
             ("REST_SOCKET", rest.as_str()),
+            ("MCP_SOCKET", mcp.as_str()),
             ("ADMIN_GRPC_SOCKET", admin.as_str()),
             ADMIN_SLOTS,
             ERROR_FLOOR,

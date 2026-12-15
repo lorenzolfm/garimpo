@@ -13,6 +13,7 @@ pub struct Booted {
     _test_database: Option<database::testing::TestDatabase>,
     pub grpc_address: std::net::SocketAddr,
     pub rest_address: std::net::SocketAddr,
+    pub mcp_address: std::net::SocketAddr,
     pub admin_address: std::net::SocketAddr,
     lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     stdout: tokio::task::JoinHandle<String>,
@@ -39,22 +40,34 @@ impl Booted {
         let (pipe, lines_so_far) = (child.stdout.take().unwrap(), std::sync::Arc::clone(&lines));
         let stdout = tokio::spawn(async move {
             let mut lines = tokio::io::BufReader::new(pipe).lines();
-            let (mut grpc, mut rest, mut admin, mut bound) = (None, None, None, Some(bound));
+            let (mut grpc, mut rest, mut mcp, mut admin, mut bound) =
+                (None, None, None, None, Some(bound));
             let mut text = String::new();
             while let Some(line) = lines.next_line().await.unwrap() {
                 let address = |server: &str| {
-                    let (before, after) = line.split_once(" listening address=")?;
-                    let named = before.strip_suffix(server)?;
-                    (named.ends_with(' ') && !named.ends_with(" admin ")).then_some(())?;
-                    after.split_whitespace().next()?.parse::<std::net::SocketAddr>().ok()
+                    if let Some((before, after)) = line.split_once(" listening address=") {
+                        let named = before.strip_suffix(server)?;
+                        (named.ends_with(' ') && !named.ends_with(" admin ")).then_some(())?;
+                        return after
+                            .split_whitespace()
+                            .next()?
+                            .parse::<std::net::SocketAddr>()
+                            .ok();
+                    }
+                    let parsed: serde_json::Value = serde_json::from_str(&line).ok()?;
+                    let message = parsed.get("message")?.as_str()?;
+                    let expected = format!("{server} listening");
+                    (message == expected).then_some(())?;
+                    parsed.get("address")?.as_str()?.parse::<std::net::SocketAddr>().ok()
                 };
                 grpc = grpc.or_else(|| address("gRPC"));
                 rest = rest.or_else(|| address("REST"));
+                mcp = mcp.or_else(|| address("MCP"));
                 admin = admin.or_else(|| address("admin gRPC"));
-                if let (Some(grpc), Some(rest), Some(admin)) = (grpc, rest, admin)
+                if let (Some(grpc), Some(rest), Some(mcp), Some(admin)) = (grpc, rest, mcp, admin)
                     && let Some(bound) = bound.take()
                 {
-                    let _gone = bound.send(Addresses { grpc, rest, admin });
+                    let _gone = bound.send(Addresses { grpc, rest, mcp, admin });
                 }
                 text.push_str(&line);
                 text.push('\n');
@@ -68,8 +81,12 @@ impl Booted {
             pipe.read_to_string(&mut text).await.unwrap();
             text
         });
-        let Ok(Addresses { grpc: grpc_address, rest: rest_address, admin: admin_address }) =
-            tokio::time::timeout(crate::WAIT_MAX, addresses).await.unwrap()
+        let Ok(Addresses {
+            grpc: grpc_address,
+            rest: rest_address,
+            mcp: mcp_address,
+            admin: admin_address,
+        }) = tokio::time::timeout(crate::WAIT_MAX, addresses).await.unwrap()
         else {
             let status = child.wait().await.unwrap();
             let (stdout, stderr) = (stdout.await.unwrap(), stderr.await.unwrap());
@@ -81,6 +98,7 @@ impl Booted {
             _test_database: None,
             grpc_address,
             rest_address,
+            mcp_address,
             admin_address,
             lines,
             stdout,
@@ -175,6 +193,7 @@ fn command(
     let mut all = vec![
         ("GRPC_SOCKET", "127.0.0.1:0"),
         ("REST_SOCKET", "127.0.0.1:0"),
+        crate::MCP_SOCKET,
         crate::ADMIN_SOCKET,
         crate::ADMIN_SLOTS,
         crate::ERROR_FLOOR,
@@ -201,6 +220,7 @@ fn command(
 pub struct Addresses {
     grpc: std::net::SocketAddr,
     rest: std::net::SocketAddr,
+    mcp: std::net::SocketAddr,
     admin: std::net::SocketAddr,
 }
 

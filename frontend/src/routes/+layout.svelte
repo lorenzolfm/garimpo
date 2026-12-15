@@ -2,18 +2,30 @@
   import { page } from "$app/state";
   import { formatErrorPageTitle, formatPageTitle } from "$lib/page-title";
   import "../app.css";
+  import type { LayoutProps } from "./$types";
 
-  let { children } = $props();
+  let { data, children }: LayoutProps = $props();
 
   // The matched route, not the raw pathname: the router has already parsed the URL, and an
   // unknown path (route id null) can never be mistaken for any section.
   const sections = [
     { href: "/", label: "Overview", owns: (id: string) => id === "/" },
     { href: "/projects", label: "Projects", owns: (id: string) => id === "/projects" },
+    { href: "/machines", label: "Machines", owns: (id: string) => id === "/machines" },
     {
       href: "/runs",
       label: "Runs",
       owns: (id: string) => id === "/runs" || id.startsWith("/runs/"),
+    },
+    {
+      href: "/performance",
+      label: "Performance",
+      owns: (id: string) => id === "/performance",
+    },
+    {
+      href: "/admin",
+      label: "Admin",
+      owns: (id: string) => id === "/admin" || id.startsWith("/admin/"),
     },
   ];
   const routeId = $derived(page.route.id);
@@ -25,6 +37,19 @@
 <svelte:head>
   <title>{resolvedTitle}</title>
 </svelte:head>
+
+{#snippet signOut()}
+  <form method="POST" action="/logout">
+    <button
+      type="submit"
+      class="inline-flex min-h-9 items-center rounded-control border border-border-default
+             bg-surface-subtle px-3 py-1.5 text-xs font-medium text-fg-secondary
+             transition-colors hover:border-border-strong hover:text-fg-primary"
+    >
+      Sign out
+    </button>
+  </form>
+{/snippet}
 
 <div class="min-h-screen">
   <a
@@ -57,22 +82,38 @@
           control plane
         </span>
       </div>
-      <nav aria-label="Primary" class="flex items-center gap-6 text-sm font-medium">
-        {#each sections as section (section.href)}
-          <a
-            href={section.href}
-            aria-current={routeId !== null && section.owns(routeId) ? "page" : undefined}
-            class="relative -mx-3 inline-flex h-16 items-center rounded-sm px-3 text-fg-secondary
-                   transition-colors hover:text-fg-primary focus-visible:-outline-offset-2
-                   aria-[current=page]:text-fg-primary aria-[current=page]:after:absolute
-                   aria-[current=page]:after:inset-x-2 aria-[current=page]:after:bottom-0
-                   aria-[current=page]:after:h-0.5 aria-[current=page]:after:rounded-full
-                   aria-[current=page]:after:bg-accent"
+
+      {#if data.admin?.status === "authenticated"}
+        <div class="flex items-center gap-6">
+          <nav aria-label="Primary" class="flex items-center gap-6 text-sm font-medium">
+            {#each sections as section (section.href)}
+              <a
+                href={section.href}
+                aria-current={routeId !== null && section.owns(routeId) ? "page" : undefined}
+                class="relative -mx-3 inline-flex h-16 items-center rounded-sm px-3
+                       text-fg-secondary transition-colors hover:text-fg-primary
+                       focus-visible:-outline-offset-2 aria-[current=page]:text-fg-primary
+                       aria-[current=page]:after:absolute aria-[current=page]:after:inset-x-2
+                       aria-[current=page]:after:bottom-0 aria-[current=page]:after:h-0.5
+                       aria-[current=page]:after:rounded-full aria-[current=page]:after:bg-accent"
+              >
+                {section.label}
+              </a>
+            {/each}
+          </nav>
+          {@render signOut()}
+        </div>
+      {:else if data.admin?.status === "must_change_password"}
+        <div class="flex items-center gap-4">
+          <span
+            class="rounded-control border border-accent/40 bg-accent/10 px-2.5 py-1 font-mono
+                   text-xs whitespace-nowrap text-accent-hover"
           >
-            {section.label}
-          </a>
-        {/each}
-      </nav>
+            Password change required
+          </span>
+          {@render signOut()}
+        </div>
+      {/if}
     </div>
   </header>
 
