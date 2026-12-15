@@ -20,6 +20,7 @@ pub mod proto {
 pub mod agent;
 pub mod cache_push;
 mod job;
+pub mod nix_daemon;
 pub mod options;
 mod process;
 mod upload;

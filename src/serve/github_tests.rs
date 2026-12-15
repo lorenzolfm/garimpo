@@ -1497,43 +1497,87 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
     let job_b = json_b["job_id"].as_i64().unwrap();
     wait_for_check_run_id(&mut control, run_b, 9001).await;
 
-    let leased_b = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("leased job before worker revocation");
-    assert_eq!(leased_b.job.as_ref().unwrap().id, job_b);
-    drop(
-        worker
-            .renew_lease(bearer_request(
-                crate::proto::RenewLeaseRequest {
-                    job_id: job_b,
-                    lease_id: leased_b.lease_id,
+    for attempt in 1_u32..=3 {
+        let (worker_id, bearer) = if attempt == 1 {
+            (worker_id, bearer.clone())
+        } else {
+            let extra_pairing = control
+                .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+                    labels: vec!["homelab-2".to_owned()],
+                    ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                    machine_name: None,
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            let extra_paired = worker
+                .pair(crate::proto::PairRequest {
+                    pairing_token: extra_pairing.token,
+                    name: format!("homelab-2-rollback-{attempt}"),
+                    target: Some(crate::proto::WorkerTargetInput {
+                        target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+                    }),
+                    hardware: Some(crate::proto::WorkerHardware {
+                        cpu_cores: 8,
+                        memory_mib: 16_384,
+                        disk_free_mib: 100_000,
+                    }),
+                    capabilities: Some(crate::proto::WorkerCapabilities {
+                        nix: true,
+                        nix_eval_jobs: false,
+                        podman: false,
+                        docker: false,
+                        attic: false,
+                    }),
+                    labels: vec!["homelab-2".to_owned()],
+                    max_concurrency: 1,
+                    accepting_work: true,
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            (extra_paired.worker.unwrap().id, extra_paired.bearer_token)
+        };
+        let leased_b = worker
+            .lease_job(bearer_request(
+                crate::proto::LeaseJobRequest {
                     lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-                    mark_running: true,
                 },
                 &bearer,
             ))
             .await
-            .unwrap(),
-    );
-    let in_progress_b = wait_for_check_event(
-        &harness.mock_state,
-        "PATCH",
-        "in_progress",
-        "/repos/lorenzolfm/garimpo/check-runs/9001",
-    )
-    .await;
-    assert_eq!(in_progress_b.body["status"], "in_progress");
-
-    drop(control.revoke_worker(crate::proto::RevokeWorkerRequest { worker_id }).await.unwrap());
+            .unwrap()
+            .into_inner()
+            .assignment
+            .expect("leased job before worker revocation");
+        assert_eq!(leased_b.job.as_ref().unwrap().id, job_b);
+        assert_eq!(leased_b.job.as_ref().unwrap().attempt, attempt);
+        drop(
+            worker
+                .renew_lease(bearer_request(
+                    crate::proto::RenewLeaseRequest {
+                        job_id: job_b,
+                        lease_id: leased_b.lease_id,
+                        lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                        mark_running: true,
+                    },
+                    &bearer,
+                ))
+                .await
+                .unwrap(),
+        );
+        if attempt == 1 {
+            let in_progress_b = wait_for_check_event(
+                &harness.mock_state,
+                "PATCH",
+                "in_progress",
+                "/repos/lorenzolfm/garimpo/check-runs/9001",
+            )
+            .await;
+            assert_eq!(in_progress_b.body["status"], "in_progress");
+        }
+        drop(control.revoke_worker(crate::proto::RevokeWorkerRequest { worker_id }).await.unwrap());
+    }
 
     let revoked_check = wait_for_check_event(
         &harness.mock_state,
@@ -3894,4 +3938,487 @@ fn webhook_and_outbox_spans_carry_run_id_job_id_and_project() {
             }
         });
     });
+}
+
+fn temp_e2e_dir(name: &str) -> std::path::PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("g-e2e-{name}-{}-{seq}", std::process::id()))
+}
+
+fn run_git_test_cmd(cwd: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args(["-c", "user.name=garimpo", "-c", "user.email=garimpo@example.invalid"])
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", cwd)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn create_local_bare_repo(root: &std::path::Path, owner: &str, repo: &str) -> String {
+    let author = root.join("author");
+    std::fs::create_dir_all(&author).unwrap();
+    run_git_test_cmd(&author, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(author.join("README.md"), "test repo\n").unwrap();
+    run_git_test_cmd(&author, &["add", "README.md"]);
+    run_git_test_cmd(&author, &["commit", "--quiet", "-m", "initial"]);
+    let sha = run_git_test_cmd(&author, &["rev-parse", "HEAD"]);
+    let owner_dir = root.join(owner);
+    std::fs::create_dir_all(&owner_dir).unwrap();
+    let bare = owner_dir.join(format!("{repo}.git"));
+    run_git_test_cmd(
+        root,
+        &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
+    );
+    sha
+}
+
+fn spawn_fake_nix_daemon(
+    sock_path: &std::path::Path,
+) -> (tokio_util::sync::CancellationToken, tokio::task::JoinHandle<()>) {
+    use tokio::io::AsyncReadExt as _;
+    use tokio::io::AsyncWriteExt as _;
+
+    let listener = tokio::net::UnixListener::bind(sock_path).unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let stop_child = stop.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                () = stop_child.cancelled() => break,
+                res = listener.accept() => res,
+            };
+            let Ok((mut stream, _)) = accepted else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut magic1 = [0_u8; 8];
+                if stream.read_exact(&mut magic1).await.is_err() {
+                    return;
+                }
+                if u64::from_le_bytes(magic1) != 0x6e69_7863 {
+                    return;
+                }
+                let mut reply = [0_u8; 16];
+                reply[..8].copy_from_slice(&0x6478_696f_u64.to_le_bytes());
+                reply[8..16].copy_from_slice(&0x0126_u64.to_le_bytes());
+                if stream.write_all(&reply).await.is_err() || stream.flush().await.is_err() {
+                    return;
+                }
+                let mut client_ver = [0_u8; 8];
+                if stream.read_exact(&mut client_ver).await.is_ok() {
+                    drop(stream);
+                }
+            });
+        }
+    });
+    (stop, handle)
+}
+
+fn write_executable_script(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+async fn spawn_test_worker(
+    grpc_url: &str,
+    control: &mut ControlClient,
+    name: &str,
+    state_dir: &std::path::Path,
+    git_root: &std::path::Path,
+    command: Vec<String>,
+    sock_path: &std::path::Path,
+) -> (
+    tokio_util::sync::CancellationToken,
+    tokio::task::JoinHandle<Result<(), garimpo_worker::agent::Error>>,
+) {
+    let pairing = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["homelab-2".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    std::fs::create_dir_all(state_dir).unwrap();
+    let token_file = state_dir.join("pairing-token");
+    std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
+
+    let options = garimpo_worker::options::RunOptions {
+        server: grpc_url.to_owned(),
+        name: name.to_owned(),
+        state_dir: state_dir.to_path_buf(),
+        token_file: Some(token_file),
+        github_token_file: None,
+        max_concurrency: std::num::NonZeroU16::MIN,
+        labels: vec!["homelab-2".to_owned()],
+        command,
+        git_base_url: format!("file://{}", git_root.display()),
+        lease_ttl: std::time::Duration::from_secs(10),
+        job_timeout: std::time::Duration::from_mins(1),
+    };
+    let mut runtime_env = garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal();
+    runtime_env.nix_remote = Some(format!("unix://{}", sock_path.display()));
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let worker_shutdown = shutdown.clone();
+    let handle = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
+        options,
+        runtime_env,
+        std::time::Duration::from_millis(50),
+        worker_shutdown,
+    ));
+    (shutdown, handle)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nix_daemon_socket_refuses_then_recovers_without_failing_waiting_job() {
+    let harness = WalkingHarness::start(false).await;
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel);
+    assert!(harness.register_garimpo_project(&mut control).await > 0);
+
+    let temp = temp_e2e_dir("refused");
+    let git_root = temp.join("git");
+    let state_dir = temp.join("worker-state");
+    let sock_path = temp.join("s");
+    std::fs::create_dir_all(&git_root).unwrap();
+    let head_sha = create_local_bare_repo(&git_root, "lorenzolfm", "garimpo");
+
+    {
+        let stale = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        drop(stale);
+    }
+
+    let body = push_payload(REPO_ID, "lorenzolfm", "feat/daemon-refused", &head_sha);
+    let (status, resp) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-daemon-refused-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &body)),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let json: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    let run_id = json["run_id"].as_i64().unwrap();
+
+    let queued_check = wait_for_check_event(
+        &harness.mock_state,
+        "POST",
+        "queued",
+        "/repos/lorenzolfm/garimpo/check-runs",
+    )
+    .await;
+    assert_eq!(queued_check.body["head_sha"], head_sha);
+
+    let pass_script = temp.join("pass.sh");
+    write_executable_script(&pass_script, "#!/bin/sh\necho check passed\nexit 0\n");
+
+    let (worker_stop, worker_task) = spawn_test_worker(
+        &harness.grpc_url,
+        &mut control,
+        "homelab-refused",
+        &state_dir,
+        &git_root,
+        vec![pass_script.display().to_string()],
+        &sock_path,
+    )
+    .await;
+
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    let while_down =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(while_down.run.as_ref().unwrap().state, i32::from(crate::proto::RunState::Pending));
+    assert_eq!(while_down.jobs[0].state, i32::from(crate::proto::JobState::Queued));
+    assert_eq!(while_down.jobs[0].attempt, 0);
+
+    std::fs::remove_file(&sock_path).unwrap();
+    let (daemon_stop, daemon_task) = spawn_fake_nix_daemon(&sock_path);
+
+    let completed = wait_for_check_event(
+        &harness.mock_state,
+        "PATCH",
+        "completed",
+        "/repos/lorenzolfm/garimpo/check-runs/9000",
+    )
+    .await;
+    assert_eq!(completed.body["conclusion"], "success");
+
+    let final_run =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(final_run.run.as_ref().unwrap().state, i32::from(crate::proto::RunState::Succeeded));
+    assert_eq!(final_run.jobs[0].state, i32::from(crate::proto::JobState::Succeeded));
+    assert_eq!(final_run.jobs[0].attempt, 1);
+
+    worker_stop.cancel();
+    worker_task.await.unwrap().unwrap();
+    daemon_stop.cancel();
+    daemon_task.await.unwrap();
+    drop(std::fs::remove_dir_all(&temp));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nix_daemon_disconnect_mid_job_requeues_and_passes_on_next_attempt() {
+    let harness = WalkingHarness::start(false).await;
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel);
+    assert!(harness.register_garimpo_project(&mut control).await > 0);
+
+    let temp = temp_e2e_dir("drop");
+    let git_root = temp.join("git");
+    let state_dir = temp.join("worker-state");
+    let sock_path = temp.join("s");
+    let marker = temp.join("dropped-once");
+    std::fs::create_dir_all(&git_root).unwrap();
+    let head_sha = create_local_bare_repo(&git_root, "lorenzolfm", "garimpo");
+
+    let (daemon_stop, daemon_task) = spawn_fake_nix_daemon(&sock_path);
+
+    let flaky_daemon_script = temp.join("drop-once.sh");
+    write_executable_script(
+        &flaky_daemon_script,
+        &format!(
+            "#!/bin/sh\nif [ ! -f '{marker}' ]; then\n  touch '{marker}'\n  \
+             exec nix --extra-experimental-features nix-command store info\n\
+             fi\necho passed on retry\nexit 0\n",
+            marker = marker.display()
+        ),
+    );
+
+    let body = push_payload(REPO_ID, "lorenzolfm", "feat/daemon-drop", &head_sha);
+    let (status, resp) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-daemon-drop-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &body)),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let json: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    let run_id = json["run_id"].as_i64().unwrap();
+
+    let (worker_stop, worker_task) = spawn_test_worker(
+        &harness.grpc_url,
+        &mut control,
+        "homelab-drop",
+        &state_dir,
+        &git_root,
+        vec![flaky_daemon_script.display().to_string()],
+        &sock_path,
+    )
+    .await;
+
+    let completed = wait_for_check_event(
+        &harness.mock_state,
+        "PATCH",
+        "completed",
+        "/repos/lorenzolfm/garimpo/check-runs/9000",
+    )
+    .await;
+    assert_eq!(completed.body["conclusion"], "success");
+
+    let any_failure_check = harness.mock_state.recorded().await.into_iter().any(|req| {
+        req.body.get("conclusion").and_then(serde_json::Value::as_str) == Some("failure")
+    });
+    assert!(!any_failure_check, "requeued job must never post a failure Check Run");
+
+    let final_run =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(final_run.run.as_ref().unwrap().state, i32::from(crate::proto::RunState::Succeeded));
+    assert_eq!(final_run.jobs[0].state, i32::from(crate::proto::JobState::Succeeded));
+    assert_eq!(final_run.jobs[0].attempt, 2);
+
+    worker_stop.cancel();
+    worker_task.await.unwrap().unwrap();
+    daemon_stop.cancel();
+    daemon_task.await.unwrap();
+    drop(std::fs::remove_dir_all(&temp));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nix_daemon_infra_failure_after_attempts_limit_reports_infrastructure_failure_check_run() {
+    let harness = WalkingHarness::start(false).await;
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel);
+    assert!(harness.register_garimpo_project(&mut control).await > 0);
+
+    let temp = temp_e2e_dir("exhaust");
+    let git_root = temp.join("git");
+    let state_dir = temp.join("worker-state");
+    let sock_path = temp.join("s");
+    std::fs::create_dir_all(&git_root).unwrap();
+    let head_sha = create_local_bare_repo(&git_root, "lorenzolfm", "garimpo");
+
+    let (daemon_stop, daemon_task) = spawn_fake_nix_daemon(&sock_path);
+
+    let always_drop_script = temp.join("always-drop.sh");
+    write_executable_script(
+        &always_drop_script,
+        "#!/bin/sh\necho 'error: Nix daemon disconnected unexpectedly (maybe it crashed?)' >&2\n\
+         exit 1\n",
+    );
+
+    let body = push_payload(REPO_ID, "lorenzolfm", "feat/daemon-exhaust", &head_sha);
+    let (status, resp) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-daemon-exhaust-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &body)),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let json: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    let run_id = json["run_id"].as_i64().unwrap();
+
+    let (worker_stop, worker_task) = spawn_test_worker(
+        &harness.grpc_url,
+        &mut control,
+        "homelab-exhaust",
+        &state_dir,
+        &git_root,
+        vec![always_drop_script.display().to_string()],
+        &sock_path,
+    )
+    .await;
+
+    let completed = wait_for_check_event(
+        &harness.mock_state,
+        "PATCH",
+        "completed",
+        "/repos/lorenzolfm/garimpo/check-runs/9000",
+    )
+    .await;
+    let title = completed.body["output"]["title"].as_str().unwrap();
+    let summary = completed.body["output"]["summary"].as_str().unwrap();
+    assert_eq!(title, "garimpo / nix flake check: infrastructure failure");
+    assert!(summary.contains("Infrastructure failure"), "{summary}");
+    assert!(summary.contains("Nix daemon disconnected"), "{summary}");
+
+    let final_run =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(final_run.run.as_ref().unwrap().state, i32::from(crate::proto::RunState::Failed));
+    assert_eq!(final_run.jobs[0].state, i32::from(crate::proto::JobState::WorkerLost));
+    assert_eq!(final_run.jobs[0].attempt, 3);
+
+    worker_stop.cancel();
+    worker_task.await.unwrap().unwrap();
+    daemon_stop.cancel();
+    daemon_task.await.unwrap();
+    drop(std::fs::remove_dir_all(&temp));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failing_derivation_still_reports_failure_on_first_attempt() {
+    let harness = WalkingHarness::start(false).await;
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel);
+    assert!(harness.register_garimpo_project(&mut control).await > 0);
+
+    let temp = temp_e2e_dir("drvfail");
+    let git_root = temp.join("git");
+    let state_dir = temp.join("worker-state");
+    let sock_path = temp.join("s");
+    std::fs::create_dir_all(&git_root).unwrap();
+    let head_sha = create_local_bare_repo(&git_root, "lorenzolfm", "garimpo");
+
+    let (daemon_stop, daemon_task) = spawn_fake_nix_daemon(&sock_path);
+
+    let fail_drv_script = temp.join("fail-drv.sh");
+    write_executable_script(
+        &fail_drv_script,
+        "#!/bin/sh\necho \"error: Cannot build \
+         '/nix/store/00000000000000000000000000000000-check.drv'.\" >&2\n\
+         echo '       Reason: builder failed with exit code 1.' >&2\nexit 1\n",
+    );
+
+    let body = push_payload(REPO_ID, "lorenzolfm", "feat/drv-fail", &head_sha);
+    let (status, resp) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-drv-fail-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &body)),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let json: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    let run_id = json["run_id"].as_i64().unwrap();
+
+    let (worker_stop, worker_task) = spawn_test_worker(
+        &harness.grpc_url,
+        &mut control,
+        "homelab-drvfail",
+        &state_dir,
+        &git_root,
+        vec![fail_drv_script.display().to_string()],
+        &sock_path,
+    )
+    .await;
+
+    let completed = wait_for_check_event(
+        &harness.mock_state,
+        "PATCH",
+        "completed",
+        "/repos/lorenzolfm/garimpo/check-runs/9000",
+    )
+    .await;
+    assert_eq!(completed.body["conclusion"], "failure");
+    assert_eq!(
+        completed.body["output"]["title"].as_str().unwrap(),
+        "garimpo / nix flake check: failed (exit code 1)"
+    );
+
+    let final_run =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(final_run.run.as_ref().unwrap().state, i32::from(crate::proto::RunState::Failed));
+    assert_eq!(final_run.jobs[0].state, i32::from(crate::proto::JobState::Failed));
+    assert_eq!(final_run.jobs[0].attempt, 1);
+    assert_eq!(final_run.jobs[0].exit_code, Some(1));
+
+    worker_stop.cancel();
+    worker_task.await.unwrap().unwrap();
+    daemon_stop.cancel();
+    daemon_task.await.unwrap();
+    drop(std::fs::remove_dir_all(&temp));
 }

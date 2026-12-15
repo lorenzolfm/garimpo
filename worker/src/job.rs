@@ -52,6 +52,32 @@ fn failed(exit_code: Option<i32>, summary: String) -> Ending {
     ))
 }
 
+fn infra_failed(summary: String) -> Ending {
+    Ending::Complete(crate::proto::complete_job_request::Outcome::InfraFailed(
+        crate::proto::JobInfraFailedInput { summary_markdown: Some(summary) },
+    ))
+}
+
+async fn detect_nix_daemon_failure(
+    daemon: Option<&crate::nix_daemon::DaemonSocket>,
+    shutdown: &tokio_util::sync::CancellationToken,
+    stderr_tail: &[u8],
+) -> Option<crate::nix_daemon::NixDaemonFailure> {
+    let daemon = daemon?;
+    match crate::nix_daemon::classify_stderr_outcome(stderr_tail) {
+        crate::nix_daemon::StderrClassification::Definite(failure) => Some(failure),
+        crate::nix_daemon::StderrClassification::PossibleIpcIoError(detail) => {
+            let probed = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return None,
+                result = daemon.probe() => result,
+            };
+            probed.is_err().then_some(crate::nix_daemon::NixDaemonFailure::Disconnected(detail))
+        },
+        crate::nix_daemon::StderrClassification::None => None,
+    }
+}
+
 #[must_use]
 pub fn exited(status: std::process::ExitStatus, command: &str, elapsed: &str) -> Ending {
     match (status.code(), status.signal()) {
@@ -203,8 +229,12 @@ fn is_valid_mirror_commit_ref(ref_name: &str) -> bool {
         .is_some_and(is_commit)
 }
 
-fn job_env(state_dir: &std::path::Path, scratch: &std::path::Path) -> Vec<(String, String)> {
-    let mut runtime = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+fn job_env(
+    runtime_env: &crate::secrets::WorkerRuntimeEnv,
+    state_dir: &std::path::Path,
+    scratch: &std::path::Path,
+) -> Vec<(String, String)> {
+    let mut runtime = runtime_env.clone();
     let cache = state_dir.join(crate::agent::CACHE_DIR);
     runtime.xdg_cache_home = Some(cache.to_string_lossy().into_owned());
     let scrubbed = crate::secrets::ScrubbedEnv::build(
@@ -267,8 +297,8 @@ async fn run_git_step(
     };
     let text = git_step_label(argv);
     match crate::process::run(&step, logs, stopper).await {
-        crate::process::StepEnd::Exited(status) if status.success() => None,
-        crate::process::StepEnd::Exited(status) => {
+        crate::process::StepEnd::Exited { status, .. } if status.success() => None,
+        crate::process::StepEnd::Exited { status, .. } => {
             Some(failed(None, format!("`{text}` failed ({status}), see the log.")))
         },
         crate::process::StepEnd::SpawnFailed(error) => {
@@ -895,7 +925,19 @@ async fn execute(
     };
     let elapsed = elapsed_text(build_elapsed);
     let ending = match end {
-        crate::process::StepEnd::Exited(status) => exited(status, &command, &elapsed),
+        crate::process::StepEnd::Exited { status, .. } if status.success() => {
+            exited(status, &command, &elapsed)
+        },
+        crate::process::StepEnd::Exited { status, stderr_tail } => match detect_nix_daemon_failure(
+            context.nix_daemon.as_ref(),
+            &context.shutdown,
+            &stderr_tail,
+        )
+        .await
+        {
+            Some(failure) => infra_failed(failure.summary(&command, &elapsed)),
+            None => exited(status, &command, &elapsed),
+        },
         crate::process::StepEnd::SpawnFailed(error) => {
             failed(None, format!("Could not start `{command}`: {error}."))
         },
@@ -931,6 +973,12 @@ fn ending_line(ending: &Ending) -> String {
         },
         Ending::Complete(crate::proto::complete_job_request::Outcome::TimedOut(input)) => {
             format!("timed out: {}", input.summary_markdown.as_deref().unwrap_or_default())
+        },
+        Ending::Complete(crate::proto::complete_job_request::Outcome::InfraFailed(input)) => {
+            format!(
+                "infrastructure failure: {}",
+                input.summary_markdown.as_deref().unwrap_or_default()
+            )
         },
         Ending::Abandon(cause) => format!("stopped ({cause:?}); not reporting an outcome"),
     }
@@ -1040,7 +1088,7 @@ pub async fn run(
     async {
         tracing::info!(name = job.name, "leased a job");
         let scratch = context.jobs_dir.join(format!("job-{}-lease-{lease_id}", job.id));
-        let env = job_env(&context.options.state_dir, &scratch);
+        let env = job_env(&context.runtime_env, &context.options.state_dir, &scratch);
         let (logs, uploaded) = crate::upload::start(context.client.clone(), job.id, lease_id);
         let keeper = tokio::spawn(
             keep_lease(context.client.clone(), job.id, lease_id, context.options.lease_ttl)
@@ -1510,7 +1558,11 @@ mod tests {
         auth: Option<&crate::secrets::GitCloneAuth>,
     ) -> (Option<crate::job::Ending>, String) {
         let dir = scratch.join("src");
-        let env = crate::job::job_env(scratch, scratch);
+        let env = crate::job::job_env(
+            &crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+            scratch,
+            scratch,
+        );
         let checkout = crate::job::Checkout {
             url: crate::job::clone_url(base, "lorenzolfm", "private"),
             sha,
@@ -1544,7 +1596,11 @@ mod tests {
 
     async fn job_step(scratch: &std::path::Path, argv: &[&str]) -> String {
         let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
-        let env = crate::job::job_env(scratch, scratch);
+        let env = crate::job::job_env(
+            &crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+            scratch,
+            scratch,
+        );
         let masker = std::sync::Arc::new(crate::secrets::SecretMasker::empty());
         let step = crate::process::Step {
             argv: &argv,
@@ -1556,7 +1612,9 @@ mod tests {
         };
         let (ending, log) = logged(async |logs, stopper| {
             let end = crate::process::run(&step, logs, stopper).await;
-            assert!(matches!(end, crate::process::StepEnd::Exited(status) if status.success()));
+            assert!(
+                matches!(end, crate::process::StepEnd::Exited { status, .. } if status.success())
+            );
             None
         })
         .await;
@@ -1825,7 +1883,11 @@ mod tests {
         let scratch = std::env::temp_dir().join(format!("garimpo-lock-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&scratch).unwrap();
         let dir = scratch.join("src");
-        let env = crate::job::job_env(&scratch, &scratch);
+        let env = crate::job::job_env(
+            &crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+            &scratch,
+            &scratch,
+        );
         let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
         let held = lock.lock().await;
         let checkout = crate::job::Checkout {
@@ -1879,5 +1941,46 @@ mod tests {
         let checkout_argv: Vec<String> =
             ["git", "checkout", "--quiet", "--detach"].into_iter().map(str::to_owned).collect();
         assert_eq!(crate::job::git_step_label(&checkout_argv), "git checkout");
+    }
+
+    #[tokio::test]
+    async fn detect_nix_daemon_failure_requires_configured_daemon_and_corroborates_ipc_errors() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let definite = b"error: Nix daemon disconnected unexpectedly (maybe it crashed?)\n";
+        assert_eq!(crate::job::detect_nix_daemon_failure(None, &shutdown, definite).await, None);
+
+        let id = uuid::Uuid::new_v4().as_simple().to_string();
+        let dir = std::env::temp_dir().join(format!("nd-j-{}", &id[..10]));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = crate::nix_daemon::DaemonSocket::from_path(dir.join("s")).unwrap();
+        let probe_err = missing.probe().await.unwrap_err();
+        assert!(
+            matches!(
+                probe_err,
+                crate::nix_daemon::DaemonProbeError::Connect { ref source, .. }
+                    if source.kind() == std::io::ErrorKind::NotFound
+            ),
+            "{probe_err}"
+        );
+
+        assert!(matches!(
+            crate::job::detect_nix_daemon_failure(Some(&missing), &shutdown, definite).await,
+            Some(crate::nix_daemon::NixDaemonFailure::Disconnected(_))
+        ));
+
+        let ipc_err = b"error: reading from file: Connection reset by peer\n";
+        assert!(matches!(
+            crate::job::detect_nix_daemon_failure(Some(&missing), &shutdown, ipc_err).await,
+            Some(crate::nix_daemon::NixDaemonFailure::Disconnected(_))
+        ));
+
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(
+            crate::job::detect_nix_daemon_failure(Some(&missing), &cancelled, ipc_err).await,
+            None
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

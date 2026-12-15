@@ -123,6 +123,10 @@ message JobTimedOutInput {
   optional string summary_markdown = 1;
 }
 
+message JobInfraFailedInput {
+  optional string summary_markdown = 1;
+}
+
 message NixBuildCounts {
   uint32 built = 1;
   uint32 cached = 2;
@@ -154,6 +158,7 @@ message CompleteJobRequest {
     JobFailedInput failed = 4;
     JobCancelledInput cancelled = 5;
     JobTimedOutInput timed_out = 6;
+    JobInfraFailedInput infra_failed = 8;
   }
   optional JobExecutionStats stats = 7;
 }

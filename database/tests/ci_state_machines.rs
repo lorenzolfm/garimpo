@@ -3530,3 +3530,195 @@ async fn list_runs_pages_newest_first_by_id_until_the_oldest_run() {
     assert_eq!(other.rows().len(), 0);
     assert!(other.more_after().is_none());
 }
+
+#[tokio::test]
+async fn infra_failure_requeues_within_max_attempts_and_terminates_as_worker_lost_after_limit() {
+    let setup = Setup::new().await;
+    let project = create_sample_project(&setup.database).await.unwrap();
+    let (worker, _) = pair_named_worker(&setup.database, "infra-worker", vec!["nix".to_owned()], 2)
+        .await
+        .unwrap();
+    let lease_ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60)).unwrap();
+
+    let create_input = |head_sha: &str, jobs: Vec<database::queries::ci_runs::NewJobSpec>| {
+        database::queries::ci_runs::CreateRunInput {
+            project_id: project.id,
+            trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+            head_sha: database::types::ci::GitCommit::parse(head_sha).unwrap(),
+            actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+            jobs,
+        }
+    };
+
+    let run_input = create_input(
+        &"a".repeat(40),
+        vec![
+            job_spec("build", database::types::ci::JobKind::Step, vec![], 2).unwrap(),
+            job_spec("after-build", database::types::ci::JobKind::Step, vec!["build"], 2).unwrap(),
+        ],
+    );
+    let database::queries::ci_runs::CreateRunOutcome::Created(created) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Created");
+    };
+    let build_job_id = created.jobs[0].id;
+
+    let first_lease = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(first_lease) = first_lease else {
+        panic!("expected first lease");
+    };
+    assert_eq!(first_lease.job.id, build_job_id);
+    assert_eq!(*first_lease.job.attempt, 1);
+
+    let infra_summary = database::types::ci::SummaryMarkdown::parse(
+        "Infrastructure failure: Nix daemon disconnected unexpectedly".to_owned(),
+    )
+    .unwrap();
+    let first_complete = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                first_lease.job.id,
+                first_lease.lease_id,
+                &database::queries::ci_runs::JobCompletion::InfraFailed {
+                    summary_markdown: Some(infra_summary.clone()),
+                },
+                None,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::CompleteJobOutcome::Requeued { job: requeued, run: mid_run } =
+        first_complete
+    else {
+        panic!("expected Requeued on attempt 1 of 2, got {first_complete:?}");
+    };
+    assert_eq!(requeued.lifecycle.state(), database::types::ci::JobState::Queued);
+    assert_eq!(*requeued.attempt, 1);
+    assert_eq!(mid_run.lifecycle.state(), database::types::ci::RunState::Running);
+
+    let second_lease = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(second_lease) = second_lease else {
+        panic!("expected second lease after infra requeue");
+    };
+    assert_eq!(second_lease.job.id, build_job_id);
+    assert_eq!(*second_lease.job.attempt, 2);
+    assert!(second_lease.lease_id.get() > first_lease.lease_id.get());
+
+    let second_complete = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                second_lease.job.id,
+                second_lease.lease_id,
+                &database::queries::ci_runs::JobCompletion::InfraFailed {
+                    summary_markdown: Some(infra_summary.clone()),
+                },
+                None,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::CompleteJobOutcome::Completed {
+        job: exhausted,
+        run: final_run,
+        cascaded,
+    } = second_complete
+    else {
+        panic!("expected Completed on attempt 2 of 2, got {second_complete:?}");
+    };
+    assert_eq!(exhausted.lifecycle.state(), database::types::ci::JobState::WorkerLost);
+    assert_eq!(final_run.lifecycle.state(), database::types::ci::RunState::Failed);
+    assert_eq!(cascaded.len(), 1);
+    assert_eq!(cascaded[0].job_name.as_str(), "after-build");
+    assert_eq!(cascaded[0].state, database::types::TerminalJobState::Cancelled);
+    let database::queries::ci_runs::JobLifecycle::WorkerLost { summary_markdown, .. } =
+        exhausted.lifecycle
+    else {
+        panic!("expected WorkerLost lifecycle");
+    };
+    assert_eq!(summary_markdown, Some(infra_summary));
+
+    let real_fail_input = create_input(
+        &"b".repeat(40),
+        vec![job_spec("real-fail", database::types::ci::JobKind::Step, vec![], 3).unwrap()],
+    );
+    let database::queries::ci_runs::CreateRunOutcome::Created(real_fail_run) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &real_fail_input).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Created for real-fail run");
+    };
+    let fail_lease = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(fail_lease) = fail_lease else {
+        panic!("expected lease for real-fail job");
+    };
+    assert_eq!(fail_lease.job.id, real_fail_run.jobs[0].id);
+    assert_eq!(*fail_lease.job.attempt, 1);
+
+    let fail_complete = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                fail_lease.job.id,
+                fail_lease.lease_id,
+                &database::queries::ci_runs::JobCompletion::Failed {
+                    exit_code: std::num::NonZeroI32::new(1),
+                    summary_markdown: None,
+                },
+                None,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::CompleteJobOutcome::Completed {
+        job: failed_job,
+        run: failed_run,
+        ..
+    } = fail_complete
+    else {
+        panic!("expected immediate Completed on real build failure, got {fail_complete:?}");
+    };
+    assert_eq!(failed_job.lifecycle.state(), database::types::ci::JobState::Failed);
+    assert_eq!(*failed_job.attempt, 1);
+    assert_eq!(failed_run.lifecycle.state(), database::types::ci::RunState::Failed);
+}
