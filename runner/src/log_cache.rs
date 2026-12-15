@@ -123,28 +123,6 @@ impl std::fmt::Debug for TerminalLogCache {
     }
 }
 
-#[must_use]
-pub(crate) fn slice_log_chunk(
-    data: &bytes::Bytes,
-    offset: u64,
-    max_bytes: usize,
-    is_terminal: bool,
-) -> crate::spec::LogChunk {
-    let capped = max_bytes.min(crate::spec::LOG_READ_MAX_BYTES);
-    let total_len = data.len();
-    let start = usize::try_from(offset).unwrap_or(total_len).min(total_len);
-    let end = start.saturating_add(capped).min(total_len);
-    assert!(start <= end);
-    assert!(end <= total_len);
-    let chunk = data.slice(start..end).to_vec();
-    assert!(chunk.len() <= capped);
-    let delta = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-    let next_offset = offset.saturating_add(delta);
-    assert!(next_offset >= offset);
-    let complete = is_terminal && end >= total_len;
-    crate::spec::LogChunk { bytes: chunk, next_offset, complete }
-}
-
 #[cfg(test)]
 mod tests {
     fn handle(id: u128) -> crate::spec::JobHandle {
@@ -230,46 +208,5 @@ mod tests {
 
         assert_eq!(cache.get(&h1), Some(bytes::Bytes::from_static(b"ab")));
         assert_eq!(cache.get(&h2), Some(bytes::Bytes::from_static(b"12345678")));
-    }
-
-    #[test]
-    fn slice_log_chunk_preserves_offset_limit_and_complete_semantics() {
-        let data = bytes::Bytes::from_static(b"abcdef");
-
-        let zero_read = super::slice_log_chunk(&data, 0, 0, true);
-        assert_eq!(zero_read.bytes, b"");
-        assert_eq!(zero_read.next_offset, 0);
-        assert!(!zero_read.complete);
-
-        let partial = super::slice_log_chunk(&data, 0, 3, true);
-        assert_eq!(partial.bytes, b"abc");
-        assert_eq!(partial.next_offset, 3);
-        assert!(!partial.complete);
-
-        let tail = super::slice_log_chunk(&data, 3, 10, true);
-        assert_eq!(tail.bytes, b"def");
-        assert_eq!(tail.next_offset, 6);
-        assert!(tail.complete);
-
-        let past_eof = super::slice_log_chunk(&data, 100, 10, true);
-        assert_eq!(past_eof.bytes, b"");
-        assert_eq!(past_eof.next_offset, 100);
-        assert!(past_eof.complete);
-
-        let past_eof_zero = super::slice_log_chunk(&data, 6, 0, true);
-        assert_eq!(past_eof_zero.bytes, b"");
-        assert_eq!(past_eof_zero.next_offset, 6);
-        assert!(past_eof_zero.complete);
-
-        let running_tail = super::slice_log_chunk(&data, 0, 10, false);
-        assert_eq!(running_tail.bytes, b"abcdef");
-        assert_eq!(running_tail.next_offset, 6);
-        assert!(!running_tail.complete);
-
-        let empty = bytes::Bytes::new();
-        let empty_zero = super::slice_log_chunk(&empty, 0, 0, true);
-        assert_eq!(empty_zero.bytes, b"");
-        assert_eq!(empty_zero.next_offset, 0);
-        assert!(empty_zero.complete);
     }
 }

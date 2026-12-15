@@ -323,7 +323,7 @@ pub enum ParsedWebhookEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WebhookEvent {
     Push(PushEvent),
-    PullRequest(PullRequestEvent),
+    PullRequest(Box<PullRequestEvent>),
 }
 
 impl WebhookEvent {
@@ -374,6 +374,7 @@ pub struct PushEvent {
     repository_id: Option<std::num::NonZeroU64>,
     branch: String,
     commit_sha: String,
+    before_sha: Option<String>,
     sender_login: Option<String>,
 }
 
@@ -396,6 +397,11 @@ impl PushEvent {
     #[must_use]
     pub fn commit_sha(&self) -> &str {
         &self.commit_sha
+    }
+
+    #[must_use]
+    pub fn before_sha(&self) -> Option<&str> {
+        self.before_sha.as_deref()
     }
 
     #[must_use]
@@ -427,6 +433,7 @@ pub struct PullRequestEvent {
     repository_id: Option<std::num::NonZeroU64>,
     head_repo_id: Option<std::num::NonZeroU64>,
     head_repo_owner: Option<String>,
+    head_branch: Option<String>,
     base_branch: String,
     base_sha: Option<String>,
     number: std::num::NonZeroU64,
@@ -455,6 +462,11 @@ impl PullRequestEvent {
     #[must_use]
     pub fn head_repo_owner(&self) -> Option<&str> {
         self.head_repo_owner.as_deref()
+    }
+
+    #[must_use]
+    pub fn head_branch(&self) -> Option<&str> {
+        self.head_branch.as_deref()
     }
 
     #[must_use]
@@ -775,6 +787,7 @@ struct RawHeadRepo {
 struct RawPushPayload {
     #[serde(rename = "ref")]
     git_ref: String,
+    before: Option<String>,
     after: Option<String>,
     #[serde(default)]
     deleted: bool,
@@ -803,6 +816,8 @@ struct RawPullRequest {
 
 #[derive(serde::Deserialize)]
 struct RawPullRequestHead {
+    #[serde(rename = "ref")]
+    git_ref: Option<String>,
     sha: String,
     repo: Option<RawHeadRepo>,
 }
@@ -841,16 +856,31 @@ fn parse_push_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParse
     if !is_valid_commit_sha(&commit_sha) {
         return Err(WebhookParseError::InvalidCommitSha { value: commit_sha });
     }
+    let before_sha = match raw.before {
+        None => None,
+        Some(ref sha) if sha == ZERO_COMMIT_SHA => None,
+        Some(sha) => {
+            if !is_valid_commit_sha(&sha) {
+                return Err(WebhookParseError::InvalidCommitSha { value: sha });
+            }
+            Some(sha)
+        },
+    };
     assert!(repo_url.starts_with(HTTPS_SCHEME));
     assert_ne!(branch, "");
     assert!(branch.len() <= crate::validate::BRANCH_MAX_LEN);
     assert_eq!(commit_sha.len(), COMMIT_SHA_HEX_LEN);
     assert_ne!(commit_sha, ZERO_COMMIT_SHA);
+    if let Some(ref before) = before_sha {
+        assert_eq!(before.len(), COMMIT_SHA_HEX_LEN);
+        assert_ne!(before, ZERO_COMMIT_SHA);
+    }
     Ok(ParsedWebhookEvent::Event(WebhookEvent::Push(PushEvent {
         repo_url,
         repository_id,
         branch: branch.to_owned(),
         commit_sha,
+        before_sha,
         sender_login,
     })))
 }
@@ -912,6 +942,7 @@ fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, Webh
     if !crate::validate::is_valid_branch(&base.git_ref) {
         return Err(WebhookParseError::InvalidBranch { value: base.git_ref });
     }
+    let head_branch = head.git_ref.filter(|branch| crate::validate::is_valid_branch(branch));
     if !is_valid_commit_sha(&head.sha) {
         return Err(WebhookParseError::InvalidCommitSha { value: head.sha });
     }
@@ -920,11 +951,12 @@ fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, Webh
     assert!(base.git_ref.len() <= crate::validate::BRANCH_MAX_LEN);
     assert_eq!(head.sha.len(), COMMIT_SHA_HEX_LEN);
     assert_ne!(head.sha, ZERO_COMMIT_SHA);
-    Ok(ParsedWebhookEvent::Event(WebhookEvent::PullRequest(PullRequestEvent {
+    Ok(ParsedWebhookEvent::Event(WebhookEvent::PullRequest(Box::new(PullRequestEvent {
         repo_url,
         repository_id,
         head_repo_id,
         head_repo_owner,
+        head_branch,
         base_branch: base.git_ref,
         base_sha,
         number,
@@ -932,7 +964,7 @@ fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, Webh
         action,
         sender_login,
         author_login,
-    })))
+    }))))
 }
 
 fn extract_repo_url(repository: Option<&RawRepository>) -> Result<String, WebhookParseError> {

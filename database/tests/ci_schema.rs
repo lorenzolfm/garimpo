@@ -78,6 +78,20 @@ const FIXTURES: &str = "
 
 const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     (
+        "pull request with both a branch and an independent head",
+        "INSERT INTO github_ref_heads (project_id, ref_name, source_ref, head_sha)
+         SELECT id, 'refs/heads/main', 'refs/heads/main', repeat('a', 40) FROM projects;
+         INSERT INTO github_ref_heads (project_id, ref_name, source_ref, head_sha)
+         SELECT id, 'refs/pull/1/head', 'refs/heads/main', repeat('b', 40) FROM projects",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "pull request pointing at an unrecorded branch",
+        "INSERT INTO github_ref_heads (project_id, ref_name, source_ref, head_sha)
+         SELECT id, 'refs/pull/1/head', 'refs/heads/absent', NULL FROM projects",
+        tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
+    ),
+    (
         "pairing token expiring at creation",
         "INSERT INTO pairing_tokens (token_sha256, labels, created_at, expires_at, consumed_at)
          VALUES (decode(repeat('44', 32), 'hex'), ARRAY[]::text[], '2026-12-12 12:00:00+00',
@@ -269,6 +283,33 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
+        "run github_check_run_id overwritten after assignment",
+        "UPDATE runs SET github_check_run_id = 100;
+         UPDATE runs SET github_check_run_id = 200",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "succeeded run mutated alongside github_check_run_id assignment",
+        "UPDATE runs SET state = 'running', started_at = created_at, version = 2;
+         UPDATE runs SET state = 'succeeded', finished_at = created_at, version = 3;
+         UPDATE runs SET github_check_run_id = 100, version = 4",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "two runs sharing the same github_check_run_id",
+        "UPDATE runs SET github_check_run_id = 100;
+         INSERT INTO runs (
+           public_id, project_id, trigger_event, ref_name, head_sha, base_sha, pr_number, actor,
+           state, cancel_reason, version, github_check_run_id, created_at, started_at, finished_at,
+           updated_at
+         )
+         SELECT
+           uuidv7(), id, 'push', 'refs/heads/other', repeat('b', 40), NULL, NULL, 'lorenzolfm',
+           'pending', NULL, 1, 100, '2026-12-12 12:06:00+00', NULL, NULL, '2026-12-12 12:06:00+00'
+         FROM projects",
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+    ),
+    (
         "cancelled run cancel_reason rewritten in place",
         "UPDATE runs SET state = 'cancelled', cancel_reason = 'user_requested',
            finished_at = created_at, version = 2;
@@ -381,6 +422,21 @@ async fn postgres_constraints_and_triggers_refuse_every_illegal_ci_state() {
         let error = outcome.expect_err(&format!("{name}: expected Postgres refusal"));
         assert_eq!(error.code(), Some(expected_state), "{name}: got {error}");
     }
+}
+
+#[tokio::test]
+async fn inserting_a_webhook_run_records_its_original_ref() {
+    let (_test_database, client) = setup().await.unwrap();
+    let stored: String = client
+        .query_one(
+            "SELECT refs.ref_name FROM github_run_refs AS refs JOIN runs ON runs.id = refs.run_id
+             WHERE runs.trigger_event = 'push' AND runs.ref_name = 'refs/heads/main'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(stored, "refs/heads/main");
 }
 
 #[tokio::test]

@@ -1,8 +1,17 @@
 use tokio::io::AsyncReadExt as _;
 
 pub const TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+pub const STDERR_TAIL_BYTES_MAX: usize = 64 * 1024;
+const STDERR_TAIL_CAP: std::num::NonZeroUsize =
+    match std::num::NonZeroUsize::new(STDERR_TAIL_BYTES_MAX) {
+        Some(cap) => cap,
+        None => unreachable!(),
+    };
 const READ_BYTES: usize = 16 * 1024;
 const READERS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+const _: () = assert!(STDERR_TAIL_CAP.get() == STDERR_TAIL_BYTES_MAX);
+const _: () = assert!(!READERS_WAIT.is_zero());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopCause {
@@ -26,6 +35,14 @@ impl Stopper {
         keeper: tokio::task::JoinHandle<StopCause>,
     ) -> Self {
         Self { shutdown, deadline, keeper: Some(keeper), cause: None }
+    }
+
+    pub fn tighten_deadline(&mut self, deadline: tokio::time::Instant) {
+        let previous = self.deadline;
+        if deadline < self.deadline {
+            self.deadline = deadline;
+        }
+        assert!(self.deadline <= previous);
     }
 
     pub async fn wait(&mut self) -> StopCause {
@@ -69,7 +86,7 @@ impl Drop for Stopper {
 
 #[derive(Debug)]
 pub enum StepEnd {
-    Exited(std::process::ExitStatus),
+    Exited { status: std::process::ExitStatus, stderr_tail: Vec<u8> },
     SpawnFailed(std::io::Error),
     WaitFailed(std::io::Error),
     Stopped(StopCause),
@@ -94,25 +111,103 @@ pub(crate) fn signal_group(group: rustix::process::Pid, signal: rustix::process:
     }
 }
 
+fn push_bounded_tail(tail: &mut Vec<u8>, bytes: &[u8], cap: std::num::NonZeroUsize) {
+    let limit = cap.get();
+    assert!(tail.len() <= limit, "tail buffer exceeded its bound before push");
+    if bytes.is_empty() {
+        return;
+    }
+    if bytes.len() >= limit {
+        tail.clear();
+        tail.extend_from_slice(&bytes[bytes.len() - limit..]);
+    } else {
+        let keep = limit - bytes.len();
+        if tail.len() > keep {
+            let excess = tail.len() - keep;
+            tail.drain(..excess);
+        }
+        tail.extend_from_slice(bytes);
+    }
+    assert!(tail.len() <= limit, "tail buffer exceeded its bound after push");
+}
+
 async fn read_into(
     mut reader: impl tokio::io::AsyncRead + Unpin,
     stream: crate::upload::Stream,
     logs: crate::upload::Sender,
     masker: std::sync::Arc<crate::secrets::SecretMasker>,
-) {
+    tail_cap: Option<std::num::NonZeroUsize>,
+) -> Vec<u8> {
     let mut stream_masker = masker.new_stream();
     let mut buffer = zeroize::Zeroizing::new(vec![0_u8; READ_BYTES]);
+    let mut tail =
+        tail_cap.map_or_else(Vec::new, |cap| Vec::with_capacity(cap.get().min(READ_BYTES)));
     loop {
         match reader.read(&mut buffer).await {
             Ok(0) => break,
-            Ok(read) => logs.send(stream, stream_masker.push(&buffer[..read])).await,
+            Ok(read) => {
+                let redacted = stream_masker.push(&buffer[..read]);
+                if let Some(cap) = tail_cap {
+                    push_bounded_tail(&mut tail, &redacted, cap);
+                }
+                logs.send(stream, redacted).await;
+            },
             Err(error) => {
                 tracing::warn!(%error, "failed to read a job's output");
                 break;
             },
         }
     }
-    logs.send(stream, stream_masker.finish()).await;
+    let final_bytes = stream_masker.finish();
+    if let Some(cap) = tail_cap {
+        push_bounded_tail(&mut tail, &final_bytes, cap);
+    }
+    logs.send(stream, final_bytes).await;
+    assert!(tail.len() <= tail_cap.map_or(0, std::num::NonZeroUsize::get));
+    tail
+}
+
+async fn drain_readers(
+    mut stdout_reader: Option<tokio::task::JoinHandle<Vec<u8>>>,
+    mut stderr_reader: Option<tokio::task::JoinHandle<Vec<u8>>>,
+    wait: std::time::Duration,
+) -> Vec<u8> {
+    assert!(!wait.is_zero(), "reader drain timeout must be positive");
+    let mut stdout_done = stdout_reader.is_none();
+    let mut stderr_done = stderr_reader.is_none();
+    let mut stderr_tail = Vec::new();
+    let timed_out = tokio::time::timeout(wait, async {
+        let wait_stdout = async {
+            if let Some(handle) = stdout_reader.as_mut() {
+                if let Err(error) = handle.await {
+                    tracing::warn!(%error, "stdout reader task failed");
+                }
+                stdout_done = true;
+            }
+        };
+        let wait_stderr = async {
+            if let Some(handle) = stderr_reader.as_mut() {
+                match handle.await {
+                    Ok(tail) => stderr_tail = tail,
+                    Err(error) => tracing::warn!(%error, "stderr reader task failed"),
+                }
+                stderr_done = true;
+            }
+        };
+        tokio::join!(wait_stdout, wait_stderr);
+    })
+    .await
+    .is_err();
+    if timed_out {
+        tracing::warn!("a job's output stayed open after its process group was killed");
+        if !stdout_done && let Some(handle) = stdout_reader.take() {
+            handle.abort();
+        }
+        if !stderr_done && let Some(handle) = stderr_reader.take() {
+            handle.abort();
+        }
+    }
+    stderr_tail
 }
 
 async fn terminate(group: rustix::process::Pid, child: &mut tokio::process::Child) {
@@ -153,32 +248,86 @@ pub async fn run(step: &Step<'_>, logs: &crate::upload::Sender, stopper: &mut St
     let Some(group) = group else {
         return StepEnd::WaitFailed(std::io::Error::other("the spawned job has no pid"));
     };
-    let mut readers = tokio::task::JoinSet::new();
-    if let Some(stdout) = child.stdout.take() {
-        readers.spawn(read_into(stdout, step.stdout, logs.clone(), step.masker.clone()));
-    }
-    if let Some(stderr) = child.stderr.take() {
-        readers.spawn(read_into(stderr, step.stderr, logs.clone(), step.masker.clone()));
-    }
-    let end = tokio::select! {
+    let stdout_reader = child.stdout.take().map(|stdout| {
+        tokio::spawn(read_into(stdout, step.stdout, logs.clone(), step.masker.clone(), None))
+    });
+    let stderr_reader = child.stderr.take().map(|stderr| {
+        tokio::spawn(read_into(
+            stderr,
+            step.stderr,
+            logs.clone(),
+            step.masker.clone(),
+            Some(STDERR_TAIL_CAP),
+        ))
+    });
+    let raw_end = tokio::select! {
         waited = child.wait() => match waited {
-            Ok(status) => StepEnd::Exited(status),
-            Err(error) => StepEnd::WaitFailed(error),
+            Ok(status) => Ok(status),
+            Err(error) => Err(StepEnd::WaitFailed(error)),
         },
         cause = stopper.wait() => {
             terminate(group, &mut child).await;
-            StepEnd::Stopped(cause)
+            Err(StepEnd::Stopped(cause))
         },
     };
     signal_group(group, rustix::process::Signal::KILL);
-    let drained =
-        tokio::time::timeout(READERS_WAIT, async { while readers.join_next().await.is_some() {} })
-            .await;
-    if drained.is_err() {
-        tracing::warn!("a job's output stayed open after its process group was killed");
-        readers.abort_all();
+    let stderr_tail = drain_readers(stdout_reader, stderr_reader, READERS_WAIT).await;
+    match raw_end {
+        Ok(status) => StepEnd::Exited { status, stderr_tail },
+        Err(end) => end,
     }
-    end
+}
+
+#[derive(Debug)]
+pub(crate) struct PipedChild {
+    pub(crate) child: tokio::process::Child,
+    pub(crate) stdout: tokio::process::ChildStdout,
+    pub(crate) stderr: tokio::process::ChildStderr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcessGroup {
+    Inherit,
+    New,
+}
+
+pub(crate) fn spawn_scrubbed_piped<I, S>(
+    program: &str,
+    args: I,
+    current_dir: Option<&std::path::Path>,
+    env: &crate::secrets::ScrubbedEnv,
+    process_group: ProcessGroup,
+) -> Result<PipedChild, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    assert!(env.vars().contains_key("PATH"), "scrubbed env must define PATH");
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(dir) = current_dir {
+        command.current_dir(dir);
+    }
+    if process_group == ProcessGroup::New {
+        command.process_group(0);
+    }
+    env.apply_to_tokio_command(&mut command);
+
+    let mut child =
+        command.spawn().map_err(|error| format!("failed to spawn {program}: {error}"))?;
+    assert!(child.id().is_some(), "newly spawned child must have a pid");
+    let Some(stdout) = child.stdout.take() else {
+        unreachable!("spawn_scrubbed_piped configured piped stdout");
+    };
+    let Some(stderr) = child.stderr.take() else {
+        unreachable!("spawn_scrubbed_piped configured piped stderr");
+    };
+    Ok(PipedChild { child, stdout, stderr })
 }
 
 #[cfg(test)]
@@ -209,7 +358,7 @@ mod tests {
             tokio::spawn(std::future::pending()),
         );
         let end = crate::process::run(&step, &logs, &mut stopper).await;
-        assert!(matches!(end, crate::process::StepEnd::Exited(status) if status.success()));
+        assert!(matches!(end, crate::process::StepEnd::Exited { status, .. } if status.success()));
         drop(logs);
         let mut log = Vec::new();
         while let Some((stream, bytes)) = receiver.recv().await {
@@ -217,5 +366,125 @@ mod tests {
             log.extend_from_slice(&bytes);
         }
         assert_eq!(String::from_utf8(log).unwrap(), "token [REDACTED] done\n");
+    }
+
+    #[tokio::test]
+    async fn spawn_scrubbed_piped_runs_with_scrubbed_env_and_formats_spawn_error() {
+        use tokio::io::AsyncReadExt as _;
+
+        let runtime = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let scrubbed = crate::secrets::ScrubbedEnv::build(
+            &runtime,
+            std::path::Path::new("/tmp"),
+            std::path::Path::new("/tmp"),
+            &std::collections::BTreeMap::new(),
+            &[],
+            false,
+        );
+        let crate::process::PipedChild { mut child, mut stdout, mut stderr } =
+            crate::process::spawn_scrubbed_piped(
+                "sh",
+                ["-c", "printf 'ok:%s' \"$GARIMPO\"; printf 'err' >&2"],
+                Some(std::path::Path::new("/")),
+                &scrubbed,
+                crate::process::ProcessGroup::Inherit,
+            )
+            .unwrap();
+        let mut out = String::new();
+        let mut err = String::new();
+        stdout.read_to_string(&mut out).await.unwrap();
+        stderr.read_to_string(&mut err).await.unwrap();
+        let status = child.wait().await.unwrap();
+        assert!(status.success());
+        assert_eq!(out, "ok:true");
+        assert_eq!(err, "err");
+
+        let spawn_err = crate::process::spawn_scrubbed_piped(
+            "/nonexistent/garimpo-binary",
+            std::iter::empty::<&str>(),
+            None,
+            &scrubbed,
+            crate::process::ProcessGroup::Inherit,
+        )
+        .unwrap_err();
+        assert!(
+            spawn_err.starts_with("failed to spawn /nonexistent/garimpo-binary: "),
+            "unexpected error: {spawn_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_scrubbed_piped_places_child_in_new_process_group_when_requested() {
+        use tokio::io::AsyncReadExt as _;
+
+        let runtime = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let scrubbed = crate::secrets::ScrubbedEnv::build(
+            &runtime,
+            std::path::Path::new("/tmp"),
+            std::path::Path::new("/tmp"),
+            &std::collections::BTreeMap::new(),
+            &[],
+            false,
+        );
+        let crate::process::PipedChild { mut child, mut stdout, stderr: _ } =
+            crate::process::spawn_scrubbed_piped(
+                "sh",
+                ["-c", "printf ready; exec sleep 60"],
+                None,
+                &scrubbed,
+                crate::process::ProcessGroup::New,
+            )
+            .unwrap();
+        let mut ready = [0_u8; 5];
+        stdout.read_exact(&mut ready).await.unwrap();
+        assert_eq!(&ready, b"ready");
+        let child_pid_raw = i32::try_from(child.id().unwrap()).unwrap();
+        let child_pid = rustix::process::Pid::from_raw(child_pid_raw).unwrap();
+        let child_group = rustix::process::getpgid(Some(child_pid)).unwrap();
+        let parent_group = rustix::process::getpgid(None).unwrap();
+        assert_eq!(child_group, child_pid);
+        assert_ne!(child_group, parent_group);
+        child.kill().await.unwrap();
+        let _ = child.wait().await.unwrap();
+    }
+
+    #[test]
+    fn push_bounded_tail_keeps_most_recent_bytes_within_cap() {
+        let cap = std::num::NonZeroUsize::new(8).unwrap();
+        let mut tail = Vec::new();
+        crate::process::push_bounded_tail(&mut tail, b"", cap);
+        assert_eq!(tail, b"");
+        crate::process::push_bounded_tail(&mut tail, b"abcd", cap);
+        assert_eq!(tail, b"abcd");
+        crate::process::push_bounded_tail(&mut tail, b"efgh", cap);
+        assert_eq!(tail, b"abcdefgh");
+        crate::process::push_bounded_tail(&mut tail, b"ij", cap);
+        assert_eq!(tail, b"cdefghij");
+        crate::process::push_bounded_tail(&mut tail, b"0123456789", cap);
+        assert_eq!(tail, b"23456789");
+    }
+
+    #[tokio::test]
+    async fn drain_readers_aborts_stuck_stdout_and_preserves_finished_stderr_tail() {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let stdout_handle = tokio::spawn(async move {
+            let _guard = done_tx;
+            std::future::pending::<Vec<u8>>().await
+        });
+        let stderr_handle = tokio::spawn(async { b"error: Nix daemon disconnected".to_vec() });
+        let tail = crate::process::drain_readers(
+            Some(stdout_handle),
+            Some(stderr_handle),
+            std::time::Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(tail, b"error: Nix daemon disconnected");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), done_rx)
+                .await
+                .unwrap()
+                .is_err(),
+            "stuck stdout reader task must be aborted on timeout"
+        );
     }
 }

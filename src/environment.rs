@@ -104,6 +104,7 @@ impl Settings {
                 service_name: env!("CARGO_PKG_NAME").to_owned(),
                 service_version: sources.take("SERVICE_VERSION")?.as_str().to_owned(),
                 stdout: sources.parse("RUST_LOG")?,
+                log_format: sources.maybe_parse("LOG_FORMAT")?.unwrap_or_default(),
                 protocol: sources.optional("OTEL_EXPORTER_OTLP_PROTOCOL")?.unwrap_or_default(),
                 endpoints: telemetry::Endpoints::new(
                     sources.optional_endpoint("OTEL_EXPORTER_OTLP_ENDPOINT")?.as_ref(),
@@ -327,6 +328,7 @@ impl Public for std::net::SocketAddr {}
 impl Public for std::num::NonZeroU8 {}
 impl Public for features::forwarded::TrustedProxies {}
 impl Public for telemetry::Filter {}
+impl Public for telemetry::LogFormat {}
 impl Public for telemetry::Protocol {}
 impl Public for telemetry::ResourceAttributes {}
 impl Public for telemetry::LogsExporter {}
@@ -366,6 +368,7 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
                     service_name: _,
                     service_version: _,
                     stdout: _,
+                    log_format: _,
                     protocol: _,
                     endpoints: _,
                     headers: _,
@@ -819,6 +822,7 @@ mod tests {
         .unwrap();
         assert_eq!(format!("{:?}", settings.database_url), "Secret(..)");
         assert_eq!(settings.telemetry.service_name, "garimpo");
+        assert_eq!(settings.telemetry.log_format, telemetry::LogFormat::Text);
         assert_eq!(settings.telemetry.endpoints, telemetry::Endpoints::default());
         assert_eq!(settings.trusted_proxies, features::forwarded::TrustedProxies::none());
         assert_eq!(settings.relying_party.id(), "localhost");
@@ -1340,6 +1344,60 @@ D=postgres://host/db?options=-c%20x=y
             .err()
             .unwrap();
         assert_eq!(empty_projects, "PROJECTS_FILE: empty");
+    }
+
+    #[test]
+    fn log_format_defaults_to_text_and_accepts_json_or_refuses_unknown() {
+        let base = include_str!("../.env");
+        let db = ("DATABASE_URL", "postgres://localhost/garimpo");
+
+        let without_log_format = base.replace("LOG_FORMAT=text\n", "");
+        let defaulted = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(&without_log_format),
+            process: process(&[db]),
+        })
+        .unwrap();
+        assert_eq!(defaulted.telemetry.log_format, telemetry::LogFormat::Text);
+
+        let json_from_process =
+            crate::environment::Settings::from_sources(crate::environment::Sources {
+                files: files(&without_log_format),
+                process: process(&[db, ("LOG_FORMAT", "json")]),
+            })
+            .unwrap();
+        assert_eq!(json_from_process.telemetry.log_format, telemetry::LogFormat::Json);
+
+        let json_from_override = crate::environment::layer(
+            crate::environment::parse(crate::environment::SettingsFile::Base, base).unwrap(),
+            crate::environment::parse(
+                crate::environment::SettingsFile::Override,
+                "LOG_FORMAT=json\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let overridden = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: json_from_override,
+            process: process(&[db]),
+        })
+        .unwrap();
+        assert_eq!(overridden.telemetry.log_format, telemetry::LogFormat::Json);
+
+        let invalid = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(&without_log_format),
+            process: process(&[db, ("LOG_FORMAT", "pretty")]),
+        })
+        .err()
+        .unwrap();
+        assert_eq!(invalid, "LOG_FORMAT=pretty: text or json");
+
+        let empty = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(&without_log_format),
+            process: process(&[db, ("LOG_FORMAT", "")]),
+        })
+        .err()
+        .unwrap();
+        assert_eq!(empty, "LOG_FORMAT: empty");
     }
 
     #[test]

@@ -165,8 +165,11 @@ bodies, and every held finding with its reason. `garimpo sentinel sweep --act` c
 
 **v1 (this note):** pure `sentinel` crate; Grafana and GitHub clients and the
 `garimpo sentinel sweep [--act]` command in the root crate (reusing the HTTP/TLS transport in
-`src/github/client.rs`); deployed from `lorenzolfm/homelab` under `apps/garimpo/`. Initial probes
-watch `garimpo` itself and route findings to `lorenzolfm/garimpo`; other homelab repos come later.
+`src/github/client.rs`); deployed from `lorenzolfm/homelab` under `apps/garimpo/` (see
+[gitops-runbook.md](../gitops-runbook.md)). `examples/sentinel-garimpo.toml` watches `garimpo`
+itself and routes exclusively to `lorenzolfm/garimpo`; `examples/sentinel-homelab.toml` watches
+the full homelab and routes each service to its repository (`garimpo`, `elo`, `serialmint`,
+`lune`, `hohoyou`, `despesas`, falling back to `homelab`) with `templates` evidence by default.
 
 **v2:**
 
