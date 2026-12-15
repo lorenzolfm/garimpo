@@ -30,6 +30,12 @@ let
     && !lib.hasInfix "\r" value
     && builtins.match "[[:space:]]*" value == null;
 
+  isBlank = value: builtins.isString value && builtins.match "[[:space:]]*" value != null;
+
+  isCredName = matches "[a-z][a-z0-9-]*";
+
+  isDiskPercent = value: builtins.isInt value && value >= 1 && value <= 99;
+
   isAbsoluteHostPath =
     path: matches "[^[:space:]%]+" path && lib.hasPrefix "/" path && !hasTraversalOrDupSlash path;
 
@@ -333,6 +339,386 @@ let
         '';
       }
     ];
+
+  sharedGateOptions =
+    {
+      enableDescription,
+      commandDescription ? ''
+        Optional custom executable hook (exit 0 = available, non-zero = veto).
+        When combined with built-in checks, runs after all built-in checks pass.
+      '',
+      maxRootDiskPercentDefault ? null,
+      maxRootDiskPercentExample ? null,
+      maxRootDiskPercentDescription ? "Maximum root filesystem usage percent before vetoing.",
+      intervalSecondsDefault ? 5,
+      intervalSecondsDefaultText ? null,
+      hysteresisSecondsDefault ? 600,
+    }:
+    assert lib.assertMsg (isSingleLineNonEmpty enableDescription)
+      "sharedGateOptions: enableDescription must be a non-empty single-line string";
+    assert lib.assertMsg (
+      maxRootDiskPercentDefault == null || isDiskPercent maxRootDiskPercentDefault
+    ) "sharedGateOptions: maxRootDiskPercentDefault must be null or in 1..99";
+    assert lib.assertMsg (
+      maxRootDiskPercentExample == null || isDiskPercent maxRootDiskPercentExample
+    ) "sharedGateOptions: maxRootDiskPercentExample must be null or in 1..99";
+    assert lib.assertMsg (
+      intervalSecondsDefaultText == null
+      || builtins.isString intervalSecondsDefaultText
+      || (builtins.isAttrs intervalSecondsDefaultText && intervalSecondsDefaultText ? _type)
+    ) "sharedGateOptions: intervalSecondsDefaultText must be null, string, or literalExpression";
+    assert lib.assertMsg (
+      builtins.isInt hysteresisSecondsDefault && hysteresisSecondsDefault >= 0
+    ) "sharedGateOptions: hysteresisSecondsDefault must be a non-negative integer";
+    {
+      enable = lib.mkEnableOption enableDescription;
+
+      command = lib.mkOption {
+        type = lib.types.nullOr (
+          lib.types.either lib.types.package (lib.types.either lib.types.path lib.types.str)
+        );
+        default = null;
+        description = commandDescription;
+      };
+
+      maxRootDiskPercent = lib.mkOption (
+        {
+          type = lib.types.nullOr (lib.types.ints.between 1 99);
+          default = maxRootDiskPercentDefault;
+          description = maxRootDiskPercentDescription;
+        }
+        // lib.optionalAttrs (maxRootDiskPercentExample != null) {
+          example = maxRootDiskPercentExample;
+        }
+      );
+
+      intervalSeconds = lib.mkOption (
+        {
+          type = lib.types.ints.positive;
+          default =
+            assert lib.assertMsg (
+              builtins.isInt intervalSecondsDefault && intervalSecondsDefault > 0
+            ) "sharedGateOptions: intervalSecondsDefault must be a positive integer";
+            intervalSecondsDefault;
+          description = "Polling interval in seconds for in-flight gate re-checks.";
+        }
+        // lib.optionalAttrs (intervalSecondsDefaultText != null) {
+          defaultText = intervalSecondsDefaultText;
+        }
+      );
+
+      hysteresisSeconds = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = hysteresisSecondsDefault;
+        description = "Cooldown seconds after a veto clears before resuming leases.";
+      };
+    };
+
+  sharedGateAssertions =
+    {
+      gate,
+      hasBuiltinGateChecks,
+      customGateExecutable,
+    }:
+    assert lib.assertMsg (builtins.isBool gate.enable)
+      "sharedGateAssertions: gate.enable must be a bool";
+    assert lib.assertMsg (builtins.isBool hasBuiltinGateChecks)
+      "sharedGateAssertions: hasBuiltinGateChecks must be a bool";
+    assert lib.assertMsg (
+      customGateExecutable == null || builtins.isString customGateExecutable
+    ) "sharedGateAssertions: customGateExecutable must be null or a string";
+    [
+      {
+        assertion = !gate.enable || hasBuiltinGateChecks || customGateExecutable != null;
+        message = ''
+          services.garimpo-worker.availabilityGate.enable requires either a
+          custom command or at least one built-in gate check.
+        '';
+      }
+      {
+        assertion =
+          let
+            ok = customGateExecutable == null || isNonRootHostPath customGateExecutable;
+          in
+          !gate.enable || ok;
+        message = ''
+          services.garimpo-worker.availabilityGate.command must resolve to a
+          non-root absolute path.
+        '';
+      }
+    ];
+
+  resolveCustomGateExecutable =
+    command:
+    let
+      isPathOrString = builtins.isPath command || builtins.isString command;
+      isSupported = command == null || lib.isDerivation command || isPathOrString;
+      mainProgram = if lib.isDerivation command then command.meta.mainProgram or null else null;
+      hasMainProgram = builtins.isString mainProgram && mainProgram != "";
+      resolved =
+        if command == null then
+          null
+        else if hasMainProgram then
+          lib.getExe command
+        else
+          "${command}";
+    in
+    assert lib.assertMsg isSupported
+      "resolveCustomGateExecutable: expected null, derivation, path, or string";
+    assert lib.assertMsg (
+      resolved == null || builtins.isString resolved
+    ) "resolveCustomGateExecutable: resolved path must be null or string";
+    resolved;
+
+  resolveGatePath =
+    {
+      enable,
+      hasBuiltinGateChecks,
+      customGateExecutable,
+      builtinGateScript,
+    }:
+    assert lib.assertMsg (builtins.isBool enable) "resolveGatePath: enable must be a bool";
+    assert lib.assertMsg (builtins.isBool hasBuiltinGateChecks)
+      "resolveGatePath: hasBuiltinGateChecks must be a bool";
+    assert lib.assertMsg (
+      customGateExecutable == null || builtins.isString customGateExecutable
+    ) "resolveGatePath: customGateExecutable must be null or a string";
+    if !enable then
+      null
+    else
+      assert lib.assertMsg (
+        hasBuiltinGateChecks || customGateExecutable != null
+      ) "resolveGatePath: enabled gate requires built-in checks or a custom command";
+      if hasBuiltinGateChecks then lib.getExe builtinGateScript else customGateExecutable;
+
+  mkBuiltinGateScript =
+    {
+      pkgs,
+      name,
+      inhibitFile ? null,
+      maxRootDiskPercent ? null,
+      customGateExecutable ? null,
+      extraRuntimeInputs ? [ ],
+      checksBeforeDisk ? "",
+      checksAfterDisk ? "",
+    }:
+    assert lib.assertMsg (isSafeIdentifier name)
+      "mkBuiltinGateScript: invalid script name ${toString name}";
+    assert lib.assertMsg (
+      inhibitFile == null || isNonRootHostPath inhibitFile
+    ) "mkBuiltinGateScript: inhibitFile must be null or a non-root absolute path";
+    assert lib.assertMsg (
+      maxRootDiskPercent == null || isDiskPercent maxRootDiskPercent
+    ) "mkBuiltinGateScript: maxRootDiskPercent must be null or in 1..99";
+    assert lib.assertMsg (
+      customGateExecutable == null || isNonRootHostPath customGateExecutable
+    ) "mkBuiltinGateScript: customGateExecutable must be null or a non-root absolute path";
+    assert lib.assertMsg (builtins.isList extraRuntimeInputs)
+      "mkBuiltinGateScript: extraRuntimeInputs must be a list";
+    assert lib.assertMsg (builtins.isString checksBeforeDisk)
+      "mkBuiltinGateScript: checksBeforeDisk must be a string";
+    assert lib.assertMsg (builtins.isString checksAfterDisk)
+      "mkBuiltinGateScript: checksAfterDisk must be a string";
+    assert lib.assertMsg (
+      inhibitFile != null
+      || maxRootDiskPercent != null
+      || customGateExecutable != null
+      || !isBlank checksBeforeDisk
+      || !isBlank checksAfterDisk
+    ) "mkBuiltinGateScript: at least one gate check or custom executable is required";
+    pkgs.writeShellApplication {
+      inherit name;
+      runtimeInputs = [
+        pkgs.coreutils
+        pkgs.gawk
+        pkgs.gnugrep
+      ]
+      ++ extraRuntimeInputs;
+      text = ''
+        ${lib.optionalString (inhibitFile != null) ''
+          if [ -e ${lib.escapeShellArg inhibitFile} ]; then
+            exit 1
+          fi
+        ''}
+
+        ${checksBeforeDisk}
+
+        ${lib.optionalString (maxRootDiskPercent != null) ''
+          disk_pct="$(df --output=pcent / | tail -n1 | tr -dc '0-9')"
+          if [[ ! "$disk_pct" =~ ^[0-9]+$ ]] \
+            || [ "$disk_pct" -ge ${toString maxRootDiskPercent} ]; then
+            exit 1
+          fi
+        ''}
+
+        ${checksAfterDisk}
+
+        ${lib.optionalString (customGateExecutable != null) ''
+          exec ${lib.escapeShellArg customGateExecutable}
+        ''}
+
+        exit 0
+      '';
+    };
+
+  mkLauncherScript =
+    {
+      pkgs,
+      name,
+      cfg,
+      gatePath,
+      stateDir,
+      tokenMode,
+      runtimeInputs ? [ ],
+      preLaunch ? "",
+      extraExports ? { },
+    }:
+    assert lib.assertMsg (isSafeIdentifier name)
+      "mkLauncherScript: invalid script name ${toString name}";
+    assert lib.assertMsg (builtins.elem tokenMode [
+      "systemd-credentials"
+      "direct-file"
+    ]) "mkLauncherScript: unsupported tokenMode ${toString tokenMode}";
+    let
+      stateDirKeys = if builtins.isAttrs stateDir then builtins.attrNames stateDir else [ ];
+      hasValidStateDirShape = stateDirKeys == [ "literal" ] || stateDirKeys == [ "shellVar" ];
+      gate = cfg.availabilityGate;
+      gateIntervalArg = lib.escapeShellArg (toString gate.intervalSeconds);
+      gateHysteresisArg = lib.escapeShellArg (toString gate.hysteresisSeconds);
+
+      stateDirShellExpr =
+        if stateDir ? literal then
+          lib.escapeShellArg stateDir.literal
+        else
+          "\"$" + stateDir.shellVar + "\"";
+
+      formatExport = envName: value: "export ${envName}=${lib.escapeShellArg value}";
+      extraExportLines = lib.concatStringsSep "\n" (lib.mapAttrsToList formatExport extraExports);
+
+      mkTokenBlock =
+        credName: filePath:
+        assert lib.assertMsg (isCredName credName)
+          "mkLauncherScript: invalid credential name ${toString credName}";
+        assert lib.assertMsg (
+          filePath == null || isSecretPath filePath
+        ) "mkLauncherScript: ${credName} filePath must be null or a secret host path";
+        let
+          varName = "${lib.replaceStrings [ "-" ] [ "_" ] credName}_file";
+          varRef = "$" + varName;
+          envVar = "GARIMPO_WORKER_${lib.toUpper varName}";
+          flag = "--${credName}-file";
+          label = "${lib.replaceStrings [ "-" ] [ " " ] credName} file";
+        in
+        if filePath == null then
+          ""
+        else if tokenMode == "systemd-credentials" then
+          ''
+            if [ -z "''${CREDENTIALS_DIRECTORY:-}" ] \
+              || [ ! -f "$CREDENTIALS_DIRECTORY/${credName}" ] \
+              || [ ! -r "$CREDENTIALS_DIRECTORY/${credName}" ] \
+              || [ ! -s "$CREDENTIALS_DIRECTORY/${credName}" ]; then
+              echo "garimpo-worker: missing systemd ${credName} credential" >&2
+              exit 1
+            fi
+            export ${envVar}="$CREDENTIALS_DIRECTORY/${credName}"
+            args+=(${flag} "$CREDENTIALS_DIRECTORY/${credName}")
+          ''
+        else if tokenMode == "direct-file" then
+          ''
+            ${varName}=${lib.escapeShellArg filePath}
+            if [ ! -f "${varRef}" ] || [ ! -r "${varRef}" ] || [ ! -s "${varRef}" ]; then
+              echo "garimpo-worker: ${label} missing, empty, or unreadable: ${varRef}" >&2
+              exit 1
+            fi
+            export ${envVar}="${varRef}"
+            args+=(${flag} "${varRef}")
+          ''
+        else
+          throw "mkLauncherScript: unsupported tokenMode ${toString tokenMode}";
+    in
+    assert lib.assertMsg hasValidStateDirShape
+      "mkLauncherScript: stateDir must be either { literal = ...; } or { shellVar = ...; }";
+    assert lib.assertMsg (
+      !(stateDir ? literal) || isNonRootHostPath stateDir.literal
+    ) "mkLauncherScript: stateDir.literal must be a non-root absolute path";
+    assert lib.assertMsg (
+      !(stateDir ? shellVar) || isEnvVarName stateDir.shellVar
+    ) "mkLauncherScript: stateDir.shellVar must be a valid POSIX variable name";
+    assert lib.assertMsg (
+      cfg.serverUrl != null && isHttpUrl cfg.serverUrl
+    ) "mkLauncherScript: cfg.serverUrl must be a valid http(s) URL";
+    assert lib.assertMsg (
+      gatePath == null || isNonRootHostPath gatePath
+    ) "mkLauncherScript: gatePath must be null or a non-root absolute path";
+    assert lib.assertMsg (builtins.isList runtimeInputs)
+      "mkLauncherScript: runtimeInputs must be a list";
+    assert lib.assertMsg (builtins.isString preLaunch)
+      "mkLauncherScript: preLaunch must be a bash string";
+    assert lib.assertMsg (
+      builtins.isAttrs extraExports
+      && lib.all isEnvVarName (builtins.attrNames extraExports)
+      && lib.all builtins.isString (builtins.attrValues extraExports)
+    ) "mkLauncherScript: extraExports must map valid POSIX variable names to strings";
+    pkgs.writeShellApplication {
+      inherit name runtimeInputs;
+      inheritPath = true;
+      text = ''
+        ${preLaunch}
+
+        export GARIMPO_WORKER_SERVER_URL=${lib.escapeShellArg cfg.serverUrl}
+        export GARIMPO_WORKER_NAME=${lib.escapeShellArg cfg.name}
+        export GARIMPO_WORKER_STATE_DIR=${stateDirShellExpr}
+        export GARIMPO_WORKER_MAX_CONCURRENCY=${lib.escapeShellArg (toString cfg.maxConcurrency)}
+
+        ${extraExportLines}
+
+        args=(
+          run
+          --server ${lib.escapeShellArg cfg.serverUrl}
+          --name ${lib.escapeShellArg cfg.name}
+          --state-dir ${stateDirShellExpr}
+          --max-concurrency ${lib.escapeShellArg (toString cfg.maxConcurrency)}
+        )
+
+        ${lib.optionalString (cfg.labels != [ ]) ''
+          export GARIMPO_WORKER_LABELS=${lib.escapeShellArg (lib.concatStringsSep "," cfg.labels)}
+          ${lib.concatMapStringsSep "\n" (label: ''
+            args+=(--label ${lib.escapeShellArg label})
+          '') cfg.labels}
+        ''}
+
+        ${mkTokenBlock "token" cfg.tokenFile}
+
+        ${lib.optionalString (cfg.attic.endpoint != null) ''
+          export GARIMPO_WORKER_ATTIC_ENDPOINT=${lib.escapeShellArg cfg.attic.endpoint}
+          args+=(--attic-endpoint ${lib.escapeShellArg cfg.attic.endpoint})
+        ''}
+
+        ${lib.optionalString (cfg.attic.cache != null) ''
+          export GARIMPO_WORKER_ATTIC_CACHE=${lib.escapeShellArg cfg.attic.cache}
+          args+=(--attic-cache ${lib.escapeShellArg cfg.attic.cache})
+        ''}
+
+        ${mkTokenBlock "attic-token" cfg.attic.tokenFile}
+
+        ${lib.optionalString (gatePath != null) ''
+          export GARIMPO_WORKER_GATE_CMD=${lib.escapeShellArg gatePath}
+          export GARIMPO_WORKER_GATE_INTERVAL_SECS=${gateIntervalArg}
+          export GARIMPO_WORKER_HYSTERESIS_SECS=${gateHysteresisArg}
+          args+=(
+            --gate-cmd ${lib.escapeShellArg gatePath}
+            --gate-interval-secs ${gateIntervalArg}
+            --hysteresis-secs ${gateHysteresisArg}
+          )
+        ''}
+
+        ${lib.concatMapStringsSep "\n" (arg: ''
+          args+=(${lib.escapeShellArg arg})
+        '') cfg.extraArgs}
+
+        exec ${lib.escapeShellArg (lib.getExe cfg.package)} "''${args[@]}"
+      '';
+    };
 in
 {
   inherit
@@ -358,5 +744,11 @@ in
     escapeEre
     sharedOptions
     sharedAssertions
+    sharedGateOptions
+    sharedGateAssertions
+    resolveCustomGateExecutable
+    resolveGatePath
+    mkBuiltinGateScript
+    mkLauncherScript
     ;
 }

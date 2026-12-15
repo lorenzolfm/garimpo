@@ -2,6 +2,11 @@ pub(crate) const SHUTDOWN_MAX: std::time::Duration = std::time::Duration::from_s
 
 pub(crate) const FLUSH_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
+pub(crate) const STDOUT_FLUSH_MIN: std::time::Duration = std::time::Duration::from_millis(200);
+
+const _: () = assert!(!STDOUT_FLUSH_MIN.is_zero());
+const _: () = assert!(STDOUT_FLUSH_MIN.as_nanos() < FLUSH_MAX.as_nanos());
+
 pub(crate) const FINISHED_BY: std::time::Duration = SHUTDOWN_MAX.checked_sub(FLUSH_MAX).unwrap();
 
 pub(crate) const DRAIN_MAX: std::time::Duration = std::time::Duration::from_secs(4);

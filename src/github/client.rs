@@ -8,8 +8,16 @@ pub const GITHUB_ACCEPT: &str = "application/vnd.github+json";
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2_500);
 const OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(8_000);
 const TOKEN_CACHE_TTL: std::time::Duration = std::time::Duration::from_mins(50);
+const JWT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(480);
+const IDLE_CONNECTIONS_MAX: usize = 8;
+const IDLE_CONNECTION_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const JOB_LOCKS_PRUNE_THRESHOLD: usize = 256;
 const TOKEN_CACHE_ENTRIES_MAX: usize = 64;
 const INSTALLATION_CACHE_ENTRIES_MAX: usize = 512;
+const INSTALLATIONS_MAX: usize = 64;
+const INSTALLATION_REPOS_PER_PAGE: usize = 100;
+const INSTALLATION_REPOS_PAGES_MAX: usize = 10;
+const ACCESSIBLE_REPOS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 const ACCESS_TOKEN_BYTES_MAX: usize = 4_096;
 const RESPONSE_BODY_MAX_BYTES: usize = 1024 * 1024;
 const RESPONSE_FRAMES_MAX: usize = 4_096;
@@ -32,6 +40,10 @@ const _: () = assert!(RESPONSE_FRAMES_MAX > 0);
 const _: () = assert!(TOKEN_CACHE_TTL.as_secs() > 0);
 const _: () = assert!(TOKEN_CACHE_ENTRIES_MAX > 0);
 const _: () = assert!(INSTALLATION_CACHE_ENTRIES_MAX > 0);
+const _: () = assert!(INSTALLATIONS_MAX > 0);
+const _: () = assert!(INSTALLATION_REPOS_PER_PAGE > 0 && INSTALLATION_REPOS_PER_PAGE <= 100);
+const _: () = assert!(INSTALLATION_REPOS_PAGES_MAX > 0);
+const _: () = assert!(ACCESSIBLE_REPOS_CACHE_TTL.as_secs() > 0);
 const _: () = assert!(ACCESS_TOKEN_BYTES_MAX > 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +255,12 @@ pub struct TransportRequest<'a> {
     pub json_body: Option<bytes::Bytes>,
 }
 
+struct PooledConnection {
+    sender: hyper::client::conn::http1::SendRequest<http_body_util::Full<bytes::Bytes>>,
+    _driver: AbortOnDrop,
+    idle_since: tokio::time::Instant,
+}
+
 #[derive(Clone)]
 pub struct HttpTransport {
     base_url: ApiBaseUrl,
@@ -250,6 +268,7 @@ pub struct HttpTransport {
     request_timeout: std::time::Duration,
     response_body_max_bytes: usize,
     response_frames_max: usize,
+    pool: std::sync::Arc<std::sync::Mutex<Vec<PooledConnection>>>,
 }
 
 impl std::fmt::Debug for HttpTransport {
@@ -276,7 +295,14 @@ impl HttpTransport {
             Scheme::Https => Some(std::sync::Arc::new(load_tls_config(ca_cert_file)?)),
         };
         let response_frames_max = response_body_max_bytes.div_ceil(256).max(RESPONSE_FRAMES_MAX);
-        Ok(Self { base_url, tls, request_timeout, response_body_max_bytes, response_frames_max })
+        Ok(Self {
+            base_url,
+            tls,
+            request_timeout,
+            response_body_max_bytes,
+            response_frames_max,
+            pool: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        })
     }
 
     #[must_use]
@@ -297,37 +323,61 @@ impl HttpTransport {
     ) -> Result<(http::StatusCode, bytes::Bytes), TransportError> {
         assert!(request.path_and_query.starts_with('/'));
         let uri_path = self.base_url.full_path(request.path_and_query);
-        let mut builder = http::Request::builder()
-            .method(request.method)
-            .uri(&uri_path)
-            .header(http::header::HOST, &self.base_url.authority)
-            .header(request.auth_header.0, request.auth_header.1)
-            .header(http::header::ACCEPT, request.accept)
-            .header(http::header::USER_AGENT, request.user_agent)
-            .header(http::header::CONNECTION, "close");
-        for (name, value) in request.extra_headers {
-            builder = builder.header(name, value);
-        }
-        let payload = match request.json_body {
-            Some(bytes) => {
-                builder = builder.header(http::header::CONTENT_TYPE, "application/json");
-                bytes
-            },
-            None => bytes::Bytes::new(),
-        };
-        let http_request = builder
-            .body(http_body_util::Full::new(payload))
-            .map_err(|error| TransportError::Transport(format!("request build failed: {error}")))?;
-
-        tokio::time::timeout(self.request_timeout, self.execute(http_request))
+        tokio::time::timeout(self.request_timeout, self.execute(&uri_path, &request))
             .await
             .map_err(|_| TransportError::Timeout { after: self.request_timeout })?
     }
 
-    async fn execute(
+    fn build_http_request(
         &self,
-        request: http::Request<http_body_util::Full<bytes::Bytes>>,
-    ) -> Result<(http::StatusCode, bytes::Bytes), TransportError> {
+        uri_path: &str,
+        request: &TransportRequest<'_>,
+    ) -> Result<http::Request<http_body_util::Full<bytes::Bytes>>, TransportError> {
+        let mut builder = http::Request::builder()
+            .method(request.method.clone())
+            .uri(uri_path)
+            .header(http::header::HOST, &self.base_url.authority)
+            .header(request.auth_header.0.clone(), request.auth_header.1.clone())
+            .header(http::header::ACCEPT, request.accept)
+            .header(http::header::USER_AGENT, request.user_agent);
+        for (name, value) in request.extra_headers {
+            builder = builder.header(name, value);
+        }
+        let payload = match request.json_body.as_ref() {
+            Some(bytes) => {
+                builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+                bytes.clone()
+            },
+            None => bytes::Bytes::new(),
+        };
+        builder
+            .body(http_body_util::Full::new(payload))
+            .map_err(|error| TransportError::Transport(format!("request build failed: {error}")))
+    }
+
+    fn pop_pooled(&self) -> Option<PooledConnection> {
+        let now = tokio::time::Instant::now();
+        let mut guard = self.pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|conn| {
+            !conn.sender.is_closed()
+                && now.saturating_duration_since(conn.idle_since) < IDLE_CONNECTION_TTL
+        });
+        guard.pop()
+    }
+
+    fn return_pooled(&self, mut conn: PooledConnection) {
+        if conn.sender.is_closed() {
+            return;
+        }
+        conn.idle_since = tokio::time::Instant::now();
+        let mut guard = self.pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|entry| !entry.sender.is_closed());
+        if guard.len() < IDLE_CONNECTIONS_MAX {
+            guard.push(conn);
+        }
+    }
+
+    async fn connect(&self) -> Result<PooledConnection, TransportError> {
         let connect_host =
             self.base_url.host.trim_start_matches('[').trim_end_matches(']').to_owned();
         let tcp = tokio::net::TcpStream::connect((connect_host.as_str(), self.base_url.port))
@@ -335,7 +385,7 @@ impl HttpTransport {
             .map_err(|error| TransportError::Transport(format!("connect failed: {error}")))?;
         drop(tcp.set_nodelay(true));
 
-        let (response, driver) = if let Some(tls_config) = self.tls.as_ref() {
+        let (sender, driver) = if let Some(tls_config) = self.tls.as_ref() {
             let server_name = rustls_pki_types::ServerName::try_from(connect_host)
                 .map_err(|error| TransportError::TlsConfig(format!("invalid host: {error}")))?;
             let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::clone(tls_config));
@@ -344,32 +394,60 @@ impl HttpTransport {
                 .await
                 .map_err(|error| TransportError::Transport(format!("TLS handshake: {error}")))?;
             let io = hyper_util::rt::TokioIo::new(tls_stream);
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            let (sender, conn) = hyper::client::conn::http1::handshake(io)
                 .await
                 .map_err(|error| TransportError::Transport(format!("HTTP handshake: {error}")))?;
             let driver = AbortOnDrop(tokio::spawn(async move {
                 drop(conn.await);
             }));
-            let response = sender
-                .send_request(request)
-                .await
-                .map_err(|error| TransportError::Transport(format!("HTTP send: {error}")))?;
-            (response, driver)
+            (sender, driver)
         } else {
             let io = hyper_util::rt::TokioIo::new(tcp);
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            let (sender, conn) = hyper::client::conn::http1::handshake(io)
                 .await
                 .map_err(|error| TransportError::Transport(format!("HTTP handshake: {error}")))?;
             let driver = AbortOnDrop(tokio::spawn(async move {
                 drop(conn.await);
             }));
-            let response = sender
-                .send_request(request)
-                .await
-                .map_err(|error| TransportError::Transport(format!("HTTP send: {error}")))?;
-            (response, driver)
+            (sender, driver)
+        };
+        Ok(PooledConnection { sender, _driver: driver, idle_since: tokio::time::Instant::now() })
+    }
+
+    async fn acquire_connection(&self) -> Result<(PooledConnection, bool), TransportError> {
+        while let Some(mut pooled) = self.pop_pooled() {
+            if pooled.sender.ready().await.is_ok() {
+                return Ok((pooled, true));
+            }
+            drop(pooled);
+        }
+        let fresh = self.connect().await?;
+        Ok((fresh, false))
+    }
+
+    async fn execute(
+        &self,
+        uri_path: &str,
+        request: &TransportRequest<'_>,
+    ) -> Result<(http::StatusCode, bytes::Bytes), TransportError> {
+        let (mut conn, reused) = self.acquire_connection().await?;
+        let http_request = self.build_http_request(uri_path, request)?;
+        let response = match conn.sender.send_request(http_request).await {
+            Ok(response) => response,
+            Err(error) if reused && (error.is_closed() || error.is_incomplete_message()) => {
+                drop(conn);
+                conn = self.connect().await?;
+                let retry_request = self.build_http_request(uri_path, request)?;
+                conn.sender.send_request(retry_request).await.map_err(|retry_error| {
+                    TransportError::Transport(format!("HTTP send: {retry_error}"))
+                })?
+            },
+            Err(error) => {
+                return Err(TransportError::Transport(format!("HTTP send: {error}")));
+            },
         };
 
+        let close_after = response_closes_connection(&response);
         let status = response.status();
         let mut body = Vec::new();
         let mut incoming = response.into_body();
@@ -397,9 +475,24 @@ impl HttpTransport {
                 body.extend_from_slice(chunk);
             }
         }
-        drop(driver);
+        if close_after {
+            drop(conn);
+        } else {
+            self.return_pooled(conn);
+        }
         Ok((status, bytes::Bytes::from(body)))
     }
+}
+
+fn response_closes_connection(response: &http::Response<hyper::body::Incoming>) -> bool {
+    if response.version() < http::Version::HTTP_11 {
+        return true;
+    }
+    response.headers().get_all(http::header::CONNECTION).iter().any(|value| {
+        value.to_str().map_or(true, |text| {
+            text.split(',').any(|token| token.trim().eq_ignore_ascii_case("close"))
+        })
+    })
 }
 
 #[derive(Debug)]
@@ -411,6 +504,23 @@ pub enum GithubError {
     HttpStatus { status: u16, body: String },
     InvalidResponse(String),
     AppNotInstalled { owner: String, repo: String },
+}
+
+impl GithubError {
+    #[must_use]
+    pub fn operator_summary(&self) -> String {
+        match self {
+            Self::Jwt(_) => "GitHub App authentication failed".to_owned(),
+            Self::TlsConfig(_) => "GitHub TLS configuration error".to_owned(),
+            Self::Transport(_) => "GitHub API transport error".to_owned(),
+            Self::Timeout => "GitHub API request timed out".to_owned(),
+            Self::HttpStatus { status, .. } => format!("GitHub API returned HTTP {status}"),
+            Self::InvalidResponse(_) => "GitHub API returned an invalid response".to_owned(),
+            Self::AppNotInstalled { owner, repo } => {
+                format!("GitHub App is not installed on {owner}/{repo}")
+            },
+        }
+    }
 }
 
 impl std::fmt::Display for GithubError {
@@ -510,10 +620,56 @@ struct RepoInstallationResponse {
     id: i64,
 }
 
+#[derive(serde::Deserialize)]
+struct IssueStatusResponse {
+    state: String,
+    closed_at: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct AppInstallationSummary {
+    id: i64,
+    #[serde(default)]
+    suspended_at: Option<serde_json::Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct RepoOwnerResponse {
+    login: String,
+}
+
+#[derive(serde::Deserialize)]
+struct RepoResponse {
+    id: i64,
+    name: String,
+    owner: RepoOwnerResponse,
+    #[serde(default)]
+    private: bool,
+    #[serde(default)]
+    default_branch: Option<String>,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    disabled: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct InstallationReposResponse {
+    #[serde(default)]
+    total_count: Option<u64>,
+    repositories: Vec<RepoResponse>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepoInstallation {
     Installed(database::types::PositiveBigint),
     NotInstalled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoIdLookup {
+    Found(database::types::PositiveBigint),
+    NotVisible,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -561,6 +717,16 @@ struct CachedInstallation {
     cached_at: tokio::time::Instant,
 }
 
+struct CachedRepoId {
+    github_repo_id: database::types::PositiveBigint,
+    cached_at: tokio::time::Instant,
+}
+
+struct CachedAccessibleRepos {
+    repos: Vec<features::github::AccessibleRepo>,
+    expires_at: tokio::time::Instant,
+}
+
 fn repo_cache_key(
     owner: &database::types::ci::GithubLogin,
     repo: &database::types::ci::GithubRepoName,
@@ -582,10 +748,20 @@ pub struct Client {
     private_key: crate::github::jwt::AppPrivateKey,
     transport: HttpTransport,
     details_base_url: DetailsBaseUrl,
+    cached_jwt: std::sync::Arc<tokio::sync::Mutex<Option<CachedToken>>>,
     check_tokens: std::sync::Arc<tokio::sync::Mutex<std::collections::BTreeMap<i64, CachedToken>>>,
+    metadata_tokens:
+        std::sync::Arc<tokio::sync::Mutex<std::collections::BTreeMap<i64, CachedToken>>>,
     installation_ids: std::sync::Arc<
         tokio::sync::Mutex<std::collections::BTreeMap<(String, String), CachedInstallation>>,
     >,
+    job_locks: std::sync::Arc<
+        std::sync::Mutex<std::collections::BTreeMap<i64, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    >,
+    repo_ids: std::sync::Arc<
+        tokio::sync::Mutex<std::collections::BTreeMap<(String, String), CachedRepoId>>,
+    >,
+    accessible_repos: std::sync::Arc<tokio::sync::Mutex<Option<CachedAccessibleRepos>>>,
 }
 
 impl std::fmt::Debug for Client {
@@ -614,13 +790,58 @@ impl Client {
             private_key,
             transport,
             details_base_url,
+            cached_jwt: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             check_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(
+                std::collections::BTreeMap::new(),
+            )),
+            metadata_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
             )),
             installation_ids: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
             )),
+            job_locks: std::sync::Arc::new(
+                std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            ),
+            repo_ids: std::sync::Arc::new(tokio::sync::Mutex::new(
+                std::collections::BTreeMap::new(),
+            )),
+            accessible_repos: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         })
+    }
+
+    pub(crate) async fn lock_job(
+        &self,
+        job_id: database::types::JobId,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = {
+            let mut guard =
+                self.job_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= JOB_LOCKS_PRUNE_THRESHOLD {
+                guard.retain(|_, weak| weak.strong_count() > 0);
+            }
+            if let Some(existing) = guard.get(&*job_id).and_then(std::sync::Weak::upgrade) {
+                existing
+            } else {
+                let created = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+                guard.insert(*job_id, std::sync::Arc::downgrade(&created));
+                created
+            }
+        };
+        mutex.lock_owned().await
+    }
+
+    async fn get_or_sign_jwt(&self) -> Result<zeroize::Zeroizing<String>, GithubError> {
+        let now = tokio::time::Instant::now();
+        let mut guard = self.cached_jwt.lock().await;
+        if let Some(entry) = guard.as_ref()
+            && entry.expires_at > now
+        {
+            return Ok(entry.token.clone());
+        }
+        let token = self.private_key.sign_jwt_now(self.app_id)?;
+        *guard = Some(CachedToken { token: token.clone(), expires_at: now + JWT_CACHE_TTL });
+        Ok(token)
     }
 
     #[must_use]
@@ -657,7 +878,7 @@ impl Client {
         if let Some(old) = evicted {
             self.evict_cached_token(old.installation_id).await;
         }
-        let jwt = self.private_key.sign_jwt_now(self.app_id)?;
+        let jwt = self.get_or_sign_jwt().await?;
         let path = format!("/repos/{}/{}/installation", owner.as_str(), repo.as_str());
         let response: RepoInstallationResponse = match self.send_get(&path, jwt.as_str()).await {
             Ok(response) => response,
@@ -697,6 +918,185 @@ impl Client {
         guard.remove(&key);
     }
 
+    pub async fn resolve_repo_id(
+        &self,
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
+        installation_id: database::types::PositiveBigint,
+    ) -> Result<RepoIdLookup, GithubError> {
+        let key = repo_cache_key(owner, repo);
+        {
+            let guard = self.repo_ids.lock().await;
+            assert!(guard.len() <= INSTALLATION_CACHE_ENTRIES_MAX);
+            if let Some(entry) = guard.get(&key) {
+                return Ok(RepoIdLookup::Found(entry.github_repo_id));
+            }
+        }
+        self.refresh_repo_id(owner, repo, installation_id).await
+    }
+
+    pub async fn refresh_repo_id(
+        &self,
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
+        installation_id: database::types::PositiveBigint,
+    ) -> Result<RepoIdLookup, GithubError> {
+        let key = repo_cache_key(owner, repo);
+        {
+            let mut guard = self.repo_ids.lock().await;
+            guard.remove(&key);
+        }
+        let path = format!("/repos/{}/{}", owner.as_str(), repo.as_str());
+        let response: RepoResponse = match tokio::time::timeout(
+            OPERATION_TIMEOUT,
+            self.send_get_with_metadata_token(installation_id, &path),
+        )
+        .await
+        .map_err(|_| GithubError::Timeout)?
+        {
+            Ok(response) => response,
+            Err(GithubError::HttpStatus { status: 404, .. }) => {
+                return Ok(RepoIdLookup::NotVisible);
+            },
+            Err(error) => return Err(error),
+        };
+        let github_repo_id =
+            database::types::PositiveBigint::try_from(response.id).map_err(|_| {
+                GithubError::InvalidResponse(format!(
+                    "repository id {} is not positive",
+                    response.id
+                ))
+            })?;
+        let now = tokio::time::Instant::now();
+        let mut guard = self.repo_ids.lock().await;
+        if !guard.contains_key(&key)
+            && guard.len() >= INSTALLATION_CACHE_ENTRIES_MAX
+            && let Some(oldest_key) =
+                guard.iter().min_by_key(|(_, entry)| entry.cached_at).map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(key, CachedRepoId { github_repo_id, cached_at: now });
+        assert!(guard.len() <= INSTALLATION_CACHE_ENTRIES_MAX);
+        Ok(RepoIdLookup::Found(github_repo_id))
+    }
+
+    pub async fn evict_cached_repo_id(
+        &self,
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
+    ) {
+        let key = repo_cache_key(owner, repo);
+        let mut guard = self.repo_ids.lock().await;
+        guard.remove(&key);
+    }
+
+    pub async fn clear_accessible_repos_cache(&self) {
+        let mut guard = self.accessible_repos.lock().await;
+        *guard = None;
+    }
+
+    pub async fn list_accessible_repos(
+        &self,
+    ) -> Result<Vec<features::github::AccessibleRepo>, GithubError> {
+        let now = tokio::time::Instant::now();
+        {
+            let guard = self.accessible_repos.lock().await;
+            if let Some(cached) = guard.as_ref()
+                && cached.expires_at > now
+            {
+                return Ok(cached.repos.clone());
+            }
+        }
+        let repos = tokio::time::timeout(OPERATION_TIMEOUT, self.list_accessible_repos_uncached())
+            .await
+            .map_err(|_| GithubError::Timeout)??;
+        let mut guard = self.accessible_repos.lock().await;
+        *guard = Some(CachedAccessibleRepos {
+            repos: repos.clone(),
+            expires_at: tokio::time::Instant::now() + ACCESSIBLE_REPOS_CACHE_TTL,
+        });
+        Ok(repos)
+    }
+
+    async fn list_accessible_repos_uncached(
+        &self,
+    ) -> Result<Vec<features::github::AccessibleRepo>, GithubError> {
+        let jwt = self.get_or_sign_jwt().await?;
+        let path = format!("/app/installations?per_page={INSTALLATIONS_MAX}");
+        let installations: Vec<AppInstallationSummary> = self.send_get(&path, jwt.as_str()).await?;
+        let mut repos = Vec::new();
+        let mut seen_repo_ids = std::collections::BTreeSet::new();
+        for installation in installations.into_iter().take(INSTALLATIONS_MAX) {
+            if installation.suspended_at.is_some() {
+                continue;
+            }
+            let installation_id = database::types::PositiveBigint::try_from(installation.id)
+                .map_err(|_| {
+                    GithubError::InvalidResponse(format!(
+                        "installation id {} is not positive",
+                        installation.id
+                    ))
+                })?;
+            let mut installation_seen: u64 = 0;
+            for page in 1..=INSTALLATION_REPOS_PAGES_MAX {
+                let page_path = format!(
+                    "/installation/repositories?per_page={INSTALLATION_REPOS_PER_PAGE}&page={page}"
+                );
+                let response: InstallationReposResponse =
+                    match self.send_get_with_metadata_token(installation_id, &page_path).await {
+                        Ok(response) => response,
+                        Err(GithubError::HttpStatus { status: 404, .. }) => break,
+                        Err(error) => return Err(error),
+                    };
+                let page_count = response.repositories.len();
+                installation_seen =
+                    installation_seen.saturating_add(u64::try_from(page_count).unwrap_or(u64::MAX));
+                for item in response.repositories {
+                    if item.disabled {
+                        continue;
+                    }
+                    if repos.len() >= features::github::ACCESSIBLE_REPOS_MAX {
+                        break;
+                    }
+                    let parsed = parse_accessible_repo(item, installation_id)?;
+                    if seen_repo_ids.insert(*parsed.github_repo_id) {
+                        repos.push(parsed);
+                    }
+                }
+                let reached_total =
+                    response.total_count.is_some_and(|total| installation_seen >= total);
+                if repos.len() >= features::github::ACCESSIBLE_REPOS_MAX
+                    || page_count < INSTALLATION_REPOS_PER_PAGE
+                    || reached_total
+                {
+                    break;
+                }
+            }
+            if repos.len() >= features::github::ACCESSIBLE_REPOS_MAX {
+                break;
+            }
+        }
+        assert!(repos.len() <= features::github::ACCESSIBLE_REPOS_MAX);
+        repos.sort_by(|left, right| {
+            left.archived
+                .cmp(&right.archived)
+                .then_with(|| {
+                    left.github_owner
+                        .as_str()
+                        .to_ascii_lowercase()
+                        .cmp(&right.github_owner.as_str().to_ascii_lowercase())
+                })
+                .then_with(|| {
+                    left.github_repo
+                        .as_str()
+                        .to_ascii_lowercase()
+                        .cmp(&right.github_repo.as_str().to_ascii_lowercase())
+                })
+        });
+        Ok(repos)
+    }
+
     async fn initial_installation_id(
         &self,
         owner: &database::types::ci::GithubLogin,
@@ -728,7 +1128,7 @@ impl Client {
         installation_id: database::types::PositiveBigint,
         repository: &database::types::ci::GithubRepoName,
     ) -> Result<zeroize::Zeroizing<String>, GithubError> {
-        let jwt = self.private_key.sign_jwt_now(self.app_id)?;
+        let jwt = self.get_or_sign_jwt().await?;
         let path = format!("/app/installations/{}/access_tokens", *installation_id);
         let body = serde_json::json!({
             "repositories": [repository.as_str()],
@@ -789,6 +1189,74 @@ impl Client {
             },
             Err(error) => Err(error),
         }
+    }
+
+    pub async fn fetch_issue_state(
+        &self,
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        issue_number: database::types::PositiveInteger,
+    ) -> Result<features::insights::IssueState, GithubError> {
+        tokio::time::timeout(
+            OPERATION_TIMEOUT,
+            self.fetch_issue_state_inner(owner, repo, hint_installation_id, issue_number),
+        )
+        .await
+        .map_err(|_| GithubError::Timeout)?
+    }
+
+    async fn fetch_issue_state_inner(
+        &self,
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        issue_number: database::types::PositiveInteger,
+    ) -> Result<features::insights::IssueState, GithubError> {
+        let initial = self.initial_installation_id(owner, repo, hint_installation_id).await?;
+        let installation_id = initial.id();
+        let token = match self.mint_issues_read_token(installation_id, repo).await {
+            Ok(token) => token,
+            Err(error @ GithubError::HttpStatus { status: 401 | 404, .. })
+                if initial.can_refresh_on_auth_failure() =>
+            {
+                self.evict_cached_token(installation_id).await;
+                match self.refresh_repo_installation(owner, repo).await? {
+                    RepoInstallation::Installed(fresh_id) if fresh_id != installation_id => {
+                        self.mint_issues_read_token(fresh_id, repo).await?
+                    },
+                    RepoInstallation::Installed(_) => return Err(error),
+                    RepoInstallation::NotInstalled => {
+                        return Err(GithubError::AppNotInstalled {
+                            owner: owner.as_str().to_owned(),
+                            repo: repo.as_str().to_owned(),
+                        });
+                    },
+                }
+            },
+            Err(error) => return Err(error),
+        };
+        let path = format!("/repos/{}/{}/issues/{}", owner.as_str(), repo.as_str(), *issue_number);
+        let response: IssueStatusResponse = self.send_get(&path, token.as_str()).await?;
+        parse_issue_status_response(response)
+    }
+
+    async fn mint_issues_read_token(
+        &self,
+        installation_id: database::types::PositiveBigint,
+        repository: &database::types::ci::GithubRepoName,
+    ) -> Result<zeroize::Zeroizing<String>, GithubError> {
+        let jwt = self.private_key.sign_jwt_now(self.app_id)?;
+        let token_path = format!("/app/installations/{}/access_tokens", *installation_id);
+        let body = serde_json::json!({
+            "repositories": [repository.as_str()],
+            "permissions": {
+                "issues": "read"
+            }
+        });
+        let token_resp: AccessTokenResponse =
+            self.send_json(http::Method::POST, &token_path, jwt.as_str(), &body).await?;
+        parse_access_token(token_resp.token)
     }
 
     pub async fn create_check_run(
@@ -956,7 +1424,7 @@ impl Client {
                 return Ok((entry.token.clone(), true));
             }
         }
-        let jwt = self.private_key.sign_jwt_now(self.app_id)?;
+        let jwt = self.get_or_sign_jwt().await?;
         let path = format!("/app/installations/{}/access_tokens", *installation_id);
         let body = serde_json::json!({
             "permissions": {
@@ -982,9 +1450,76 @@ impl Client {
         Ok((token, false))
     }
 
-    async fn evict_cached_token(&self, installation_id: database::types::PositiveBigint) {
-        let mut guard = self.check_tokens.lock().await;
+    async fn send_get_with_metadata_token<Resp>(
+        &self,
+        installation_id: database::types::PositiveBigint,
+        path: &str,
+    ) -> Result<Resp, GithubError>
+    where
+        Resp: serde::de::DeserializeOwned,
+    {
+        let (token, from_cache) = self.get_or_mint_metadata_token(installation_id).await?;
+        match self.send_get(path, token.as_str()).await {
+            Ok(response) => Ok(response),
+            Err(GithubError::HttpStatus { status: 401, .. }) if from_cache => {
+                self.evict_cached_metadata_token(installation_id).await;
+                let (fresh, _) = self.get_or_mint_metadata_token(installation_id).await?;
+                self.send_get(path, fresh.as_str()).await
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn get_or_mint_metadata_token(
+        &self,
+        installation_id: database::types::PositiveBigint,
+    ) -> Result<(zeroize::Zeroizing<String>, bool), GithubError> {
+        let now = tokio::time::Instant::now();
+        {
+            let guard = self.metadata_tokens.lock().await;
+            if let Some(entry) = guard.get(&*installation_id)
+                && entry.expires_at > now
+            {
+                return Ok((entry.token.clone(), true));
+            }
+        }
+        let jwt = self.get_or_sign_jwt().await?;
+        let path = format!("/app/installations/{}/access_tokens", *installation_id);
+        let body = serde_json::json!({
+            "permissions": {
+                "metadata": "read"
+            }
+        });
+        let response: AccessTokenResponse =
+            self.send_json(http::Method::POST, &path, jwt.as_str(), &body).await?;
+        let token = parse_access_token(response.token)?;
+        let mut guard = self.metadata_tokens.lock().await;
+        guard.retain(|_, entry| entry.expires_at > now);
+        if !guard.contains_key(&*installation_id)
+            && guard.len() >= TOKEN_CACHE_ENTRIES_MAX
+            && let Some((&oldest_key, _)) = guard.iter().min_by_key(|(_, entry)| entry.expires_at)
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(
+            *installation_id,
+            CachedToken { token: token.clone(), expires_at: now + TOKEN_CACHE_TTL },
+        );
+        assert!(guard.len() <= TOKEN_CACHE_ENTRIES_MAX);
+        Ok((token, false))
+    }
+
+    async fn evict_cached_metadata_token(&self, installation_id: database::types::PositiveBigint) {
+        let mut guard = self.metadata_tokens.lock().await;
         drop(guard.remove(&*installation_id));
+    }
+
+    async fn evict_cached_token(&self, installation_id: database::types::PositiveBigint) {
+        {
+            let mut guard = self.check_tokens.lock().await;
+            drop(guard.remove(&*installation_id));
+        }
+        self.evict_cached_metadata_token(installation_id).await;
     }
 
     async fn send_get<Resp>(&self, path: &str, bearer: &str) -> Result<Resp, GithubError>
@@ -1053,6 +1588,42 @@ impl Client {
     }
 }
 
+fn parse_accessible_repo(
+    item: RepoResponse,
+    installation_id: database::types::PositiveBigint,
+) -> Result<features::github::AccessibleRepo, GithubError> {
+    let github_repo_id = database::types::PositiveBigint::try_from(item.id).map_err(|_| {
+        GithubError::InvalidResponse(format!("repository id {} is not positive", item.id))
+    })?;
+    let github_owner =
+        database::types::ci::GithubLogin::parse(item.owner.login).map_err(|err| {
+            GithubError::InvalidResponse(format!("repository owner login invalid: {err}"))
+        })?;
+    let github_repo = database::types::ci::GithubRepoName::parse(item.name)
+        .map_err(|err| GithubError::InvalidResponse(format!("repository name invalid: {err}")))?;
+    let visibility = if item.private {
+        database::types::ci::ProjectVisibility::Private
+    } else {
+        database::types::ci::ProjectVisibility::Public
+    };
+    let branch_text = item
+        .default_branch
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "main".to_owned());
+    let default_branch = database::types::NonEmptyText::try_from(branch_text).map_err(|err| {
+        GithubError::InvalidResponse(format!("repository default_branch invalid: {err}"))
+    })?;
+    Ok(features::github::AccessibleRepo {
+        github_owner,
+        github_repo,
+        github_repo_id,
+        installation_id,
+        visibility,
+        default_branch,
+        archived: item.archived,
+    })
+}
+
 fn parse_access_token(raw: String) -> Result<zeroize::Zeroizing<String>, GithubError> {
     let token = zeroize::Zeroizing::new(raw);
     if token.is_empty() {
@@ -1103,6 +1674,80 @@ impl features::github::CloneTokenMinter for Client {
     }
 }
 
+impl features::insights::IssueStatusFetcher for Client {
+    fn fetch_issue_state<'a>(
+        &'a self,
+        owner: &'a database::types::ci::GithubLogin,
+        repo: &'a database::types::ci::GithubRepoName,
+        installation_id: Option<database::types::PositiveBigint>,
+        issue_number: database::types::PositiveInteger,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        features::insights::IssueState,
+                        features::insights::IssueFetchError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            self.fetch_issue_state(owner, repo, installation_id, issue_number)
+                .await
+                .map_err(|error| features::insights::IssueFetchError::new(error.to_string()))
+        })
+    }
+}
+
+impl features::github::AccessibleRepoLister for Client {
+    fn list_accessible_repos<'a>(
+        &'a self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        Vec<features::github::AccessibleRepo>,
+                        features::github::AccessibleReposError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            self.list_accessible_repos().await.map_err(|error| {
+                tracing::warn!(%error, "failed to list repositories visible to GitHub App");
+                features::github::AccessibleReposError::new(error.operator_summary())
+            })
+        })
+    }
+}
+
+fn parse_issue_status_response(
+    response: IssueStatusResponse,
+) -> Result<features::insights::IssueState, GithubError> {
+    match response.state.as_str() {
+        "open" => Ok(features::insights::IssueState::Open),
+        "closed" => {
+            let Some(raw_closed_at) = response.closed_at else {
+                return Err(GithubError::InvalidResponse(
+                    "closed GitHub issue missing closed_at".to_owned(),
+                ));
+            };
+            let closed_at = time::OffsetDateTime::parse(
+                &raw_closed_at,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .map_err(|error| {
+                GithubError::InvalidResponse(format!("invalid issue closed_at: {error}"))
+            })?;
+            Ok(features::insights::IssueState::Closed { closed_at })
+        },
+        other => {
+            Err(GithubError::InvalidResponse(format!("unexpected GitHub issue state {other:?}")))
+        },
+    }
+}
 fn load_tls_config(
     ca_cert_file: Option<&std::path::Path>,
 ) -> Result<rustls::ClientConfig, TransportError> {
@@ -1239,5 +1884,83 @@ mod tests {
                 "conclusion": "success"
             })
         );
+    }
+
+    #[tokio::test]
+    async fn http_transport_reuses_keep_alive_connection_and_reconnects_on_close() {
+        use tokio::io::AsyncReadExt as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_server = std::sync::Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let count = accepts_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    for req_idx in 0..3_usize {
+                        let Ok(read) = stream.read(&mut buf).await else {
+                            break;
+                        };
+                        if read == 0 {
+                            break;
+                        }
+                        let close = count == 1 && req_idx == 2;
+                        let body = format!("{count}:{req_idx}");
+                        let conn_header = if close { "close" } else { "keep-alive" };
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\
+                             connection: {conn_header}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if stream.write_all(reply.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if close {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let base_url: crate::github::client::ApiBaseUrl =
+            format!("http://127.0.0.1:{}", addr.port()).parse().unwrap();
+        let transport = crate::github::client::HttpTransport::new(
+            base_url,
+            None,
+            std::time::Duration::from_secs(2),
+            4096,
+        )
+        .unwrap();
+
+        let mut bodies = Vec::new();
+        for _ in 0..4 {
+            let (status, body) = transport
+                .send(crate::github::client::TransportRequest {
+                    method: http::Method::GET,
+                    path_and_query: "/ping",
+                    auth_header: (
+                        http::header::AUTHORIZATION,
+                        http::HeaderValue::from_static("Bearer test"),
+                    ),
+                    accept: "application/json",
+                    user_agent: "garimpo-test",
+                    extra_headers: &[],
+                    json_body: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(status, http::StatusCode::OK);
+            bodies.push(String::from_utf8(body.to_vec()).unwrap());
+        }
+        assert_eq!(bodies, ["1:0", "1:1", "1:2", "2:0"]);
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        server.abort();
     }
 }

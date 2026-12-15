@@ -67,6 +67,14 @@ path = "std::process::Command"
 reason = "no subprocesses in handlers or features"
 
 [[disallowed-types]]
+path = "telemetry::Exporters"
+reason = "handlers don't own telemetry shutdown"
+
+[[disallowed-types]]
+path = "telemetry::StdoutGuard"
+reason = "handlers don't own telemetry shutdown"
+
+[[disallowed-types]]
 path = "telemetry::Telemetry"
 reason = "handlers don't own telemetry shutdown"
 

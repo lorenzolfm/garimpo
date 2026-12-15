@@ -24,11 +24,17 @@ pub(crate) struct GithubAppSettings {
     pub(crate) ca_cert_file: Option<std::path::PathBuf>,
 }
 
+pub(crate) struct CacheSettings {
+    pub(crate) socket: Option<std::net::SocketAddr>,
+    pub(crate) dir: std::path::PathBuf,
+}
+
 pub(crate) struct Settings {
     pub(crate) grpc_socket: std::net::SocketAddr,
     pub(crate) rest_socket: std::net::SocketAddr,
     pub(crate) mcp_socket: std::net::SocketAddr,
     pub(crate) admin_grpc_socket: std::net::SocketAddr,
+    pub(crate) cache: Option<CacheSettings>,
     pub(crate) webhook: Option<WebhookSettings>,
     pub(crate) github_app: Option<GithubAppSettings>,
     pub(crate) projects_file: Option<std::path::PathBuf>,
@@ -65,6 +71,7 @@ impl Settings {
         let trusted_proxies = sources.parse("TRUSTED_PROXIES")?;
         let relying_party = sources.relying_party()?;
         let webhook = sources.webhook()?;
+        let cache = sources.cache()?;
         let github_app = sources.github_app(relying_party.origin())?;
         let projects_file = sources.projects_file()?;
         let settings = Self {
@@ -72,6 +79,7 @@ impl Settings {
             rest_socket,
             mcp_socket,
             admin_grpc_socket,
+            cache,
             webhook,
             github_app,
             projects_file,
@@ -340,6 +348,7 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
             rest_socket: _,
             mcp_socket: _,
             admin_grpc_socket: _,
+            cache: _,
             webhook: _,
             github_app: _,
             projects_file: _,
@@ -579,6 +588,24 @@ impl<P: Process> Sources<P> {
                     ca_cert_file,
                 }))
             },
+        }
+    }
+
+    fn cache(&mut self) -> Result<Option<CacheSettings>, String> {
+        let socket = self.maybe_parse::<std::net::SocketAddr>("CACHE_SOCKET")?;
+        let dir = match self.maybe_take("CACHE_DIR")? {
+            Some(raw) => {
+                if raw.contains('\0') {
+                    return Err("CACHE_DIR: must not contain NUL".to_owned());
+                }
+                Some(std::path::PathBuf::from(raw.as_str()))
+            },
+            None => None,
+        };
+        match (socket, dir) {
+            (None, None) => Ok(None),
+            (Some(_), None) => Err("CACHE_DIR: required when CACHE_SOCKET is set".to_owned()),
+            (socket, Some(dir)) => Ok(Some(CacheSettings { socket, dir })),
         }
     }
 
@@ -1455,5 +1482,47 @@ D=postgres://host/db?options=-c%20x=y
                 crate::environment::SentinelSettings::from_process(process(&env)).unwrap_err();
             assert!(error.starts_with(expected_prefix), "{error}");
         }
+    }
+
+    #[test]
+    fn cache_settings_require_dir_when_socket_is_set_and_accept_dir_alone() {
+        let base_files = || files(include_str!("../.env"));
+
+        let missing_dir = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: base_files(),
+            process: process(&[
+                ("DATABASE_URL", "postgres://localhost/garimpo"),
+                ("CACHE_SOCKET", "127.0.0.1:8082"),
+            ]),
+        });
+        assert_eq!(
+            missing_dir.err().as_deref(),
+            Some("CACHE_DIR: required when CACHE_SOCKET is set")
+        );
+
+        let dir_only = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: base_files(),
+            process: process(&[
+                ("DATABASE_URL", "postgres://localhost/garimpo"),
+                ("CACHE_DIR", "/var/lib/garimpo/cache"),
+            ]),
+        })
+        .unwrap();
+        let cache = dir_only.cache.unwrap();
+        assert_eq!(cache.socket, None);
+        assert_eq!(cache.dir, std::path::PathBuf::from("/var/lib/garimpo/cache"));
+
+        let both = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: base_files(),
+            process: process(&[
+                ("DATABASE_URL", "postgres://localhost/garimpo"),
+                ("CACHE_SOCKET", "127.0.0.1:8082"),
+                ("CACHE_DIR", "/var/lib/garimpo/cache"),
+            ]),
+        })
+        .unwrap();
+        let cache = both.cache.unwrap();
+        assert_eq!(cache.socket, Some("127.0.0.1:8082".parse().unwrap()));
+        assert_eq!(cache.dir, std::path::PathBuf::from("/var/lib/garimpo/cache"));
     }
 }

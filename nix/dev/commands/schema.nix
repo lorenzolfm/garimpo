@@ -4,7 +4,15 @@
   usage = "";
   help = "regenerate database/src/schema.rs from the migrations, rewriting it only if it changed";
   tools = [
-    (postgres.cluster { directory = ''"$THROWAWAY_POSTGRES"''; })
+    (postgres.cluster {
+      directory = ''"$THROWAWAY_POSTGRES"'';
+      reach = postgres.socket;
+      settings = {
+        fsync = "off";
+        synchronous_commit = "off";
+        full_page_writes = "off";
+      };
+    })
     pkgs.coreutils
     pkgs.diesel-cli
     pkgs.diffutils
@@ -29,7 +37,7 @@
     trap - INT TERM HUP
 
     DATABASE_URL="$(postgres-cluster url)"
-    export DATABASE_URL
+    export DATABASE_URL PGREQUIREAUTH=none
     diesel migration run > /dev/null
 
     diesel print-schema > "$candidate"
