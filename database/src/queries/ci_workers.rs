@@ -518,7 +518,11 @@ pub enum RevokeWorkerOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum RevokeWorkerDetailedOutcome {
-    Revoked { worker: Worker, terminated_jobs: Vec<crate::queries::ci_runs::TerminatedJobRef> },
+    Revoked {
+        worker: Worker,
+        terminated_jobs: Vec<crate::queries::ci_runs::TerminatedJobRef>,
+        terminated_runs: Vec<crate::queries::ci_runs::TerminatedRunRef>,
+    },
     AlreadyRevoked,
     NotFound,
 }
@@ -571,9 +575,13 @@ pub async fn revoke_worker_detailed(
     .returning(WorkerRow::as_select())
     .get_one(connection)
     .await?;
-    let terminated_jobs =
+    let (terminated_jobs, terminated_runs) =
         crate::queries::ci_runs::release_worker_leases(connection, worker_id).await?;
-    Ok(RevokeWorkerDetailedOutcome::Revoked { worker: Worker::from_row(row)?, terminated_jobs })
+    Ok(RevokeWorkerDetailedOutcome::Revoked {
+        worker: Worker::from_row(row)?,
+        terminated_jobs,
+        terminated_runs,
+    })
 }
 
 pub async fn revoke_worker_by_name_detailed(

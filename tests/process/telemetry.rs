@@ -913,6 +913,7 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
             default_labels: vec!["nix".to_owned()],
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
         })
         .await
         .unwrap()
@@ -1202,6 +1203,7 @@ async fn json_log_format_writes_structured_lines_and_ci_spans_carry_run_job_proj
             default_labels: vec!["nix".to_owned()],
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
         })
         .await
         .unwrap()
