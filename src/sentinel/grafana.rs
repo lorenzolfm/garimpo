@@ -34,7 +34,7 @@ impl From<sentinel::sources::SourceError> for Error {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Grafana {
     client: crate::sentinel::http::Client,
 }

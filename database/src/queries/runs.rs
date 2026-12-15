@@ -165,6 +165,8 @@ pub async fn insert_run(
             crate::schema::runs::state.eq(crate::types::RunState::Pending),
             crate::schema::runs::cancel_reason.eq(Option::<crate::types::RunCancelReason>::None),
             crate::schema::runs::version.eq(version),
+            crate::schema::runs::github_check_run_id
+                .eq(Option::<crate::types::PositiveBigint>::None),
             crate::schema::runs::created_at.eq(now),
             crate::schema::runs::started_at.eq(Option::<time::OffsetDateTime>::None),
             crate::schema::runs::finished_at.eq(Option::<time::OffsetDateTime>::None),

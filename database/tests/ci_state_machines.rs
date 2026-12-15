@@ -612,7 +612,8 @@ async fn fenced_lease_transitions_block_stale_worker_after_expiry_and_reassignme
         .unwrap();
     assert!(matches!(
         reported,
-        database::queries::ci_runs::ReportEvalJobsOutcome::Inserted(ref jobs) if jobs.len() == 2
+        database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { ref jobs, .. }
+            if jobs.len() == 2
     ));
 
     let blocked_child = setup
@@ -3969,4 +3970,287 @@ async fn reconcile_git_projects_batches_multi_entry_matching_without_cross_produ
         .unwrap();
     assert!(!unchanged_cross.managed_in_git);
     assert!(unchanged_cross.enabled);
+}
+
+#[tokio::test]
+async fn run_check_run_id_can_be_recorded_even_after_run_succeeds() {
+    let setup = Setup::new().await;
+    let project = create_sample_project(&setup.database).await.unwrap();
+    let (worker, _) =
+        pair_named_worker(&setup.database, "run-check-worker", vec!["nix".to_owned()], 2)
+            .await
+            .unwrap();
+    let created = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(
+                connection,
+                &database::queries::ci_runs::CreateRunInput {
+                    project_id: project.id,
+                    trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+                    ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+                    head_sha: database::types::ci::GitCommit::parse("e".repeat(40)).unwrap(),
+                    actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+                    jobs: vec![
+                        job_spec("nix-eval", database::types::ci::JobKind::NixEval, vec![], 1)
+                            .unwrap(),
+                    ],
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::CreateRunOutcome::Created(created) = created else {
+        panic!("expected Created");
+    };
+    let run_id = created.run.id;
+    let job_id = created.jobs[0].id;
+    let ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60)).unwrap();
+
+    let leased = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, ttl).await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = leased else {
+        panic!("expected Leased");
+    };
+    assert!(leased.run_started);
+    let lease_id = match leased.job.lifecycle {
+        database::queries::ci_runs::JobLifecycle::Leased { lease_id, .. } => lease_id,
+        other => panic!("expected Leased lifecycle, got {other:?}"),
+    };
+
+    let renewed = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection, worker.id, job_id, lease_id, ttl, true,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(renewed, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+
+    let completed = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                job_id,
+                lease_id,
+                &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+                None,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::CompleteJobOutcome::Completed { run, .. } = completed else {
+        panic!("expected Completed");
+    };
+    assert_eq!(run.lifecycle.state(), database::types::ci::RunState::Succeeded);
+
+    let check_run_id = database::types::PositiveBigint::try_from(777).unwrap();
+    let first = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::set_run_github_check_run_id(
+                connection,
+                run_id,
+                check_run_id,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(first, database::queries::ci_runs::SetCheckRunIdOutcome::Updated);
+
+    let second = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::set_run_github_check_run_id(
+                connection,
+                run_id,
+                database::types::PositiveBigint::try_from(888).unwrap(),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(second, database::queries::ci_runs::SetCheckRunIdOutcome::AlreadySet(check_run_id));
+
+    let context = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::get_run_check_context(connection, run_id).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(context.run.github_check_run_id, Some(check_run_id));
+    assert_eq!(context.jobs.len(), 1);
+}
+
+#[tokio::test]
+async fn report_eval_jobs_is_idempotent_on_exact_retry_and_rejects_reserved_all() {
+    let setup = Setup::new().await;
+    let project = create_sample_project(&setup.database).await.unwrap();
+    let (worker, _) =
+        pair_named_worker(&setup.database, "idempotent-eval-worker", vec!["nix".to_owned()], 2)
+            .await
+            .unwrap();
+    let created = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(
+                connection,
+                &database::queries::ci_runs::CreateRunInput {
+                    project_id: project.id,
+                    trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+                    ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+                    head_sha: database::types::ci::GitCommit::parse("f".repeat(40)).unwrap(),
+                    actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+                    jobs: vec![
+                        job_spec("nix-eval", database::types::ci::JobKind::NixEval, vec![], 1)
+                            .unwrap(),
+                    ],
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::CreateRunOutcome::Created(created) = created else {
+        panic!("expected Created");
+    };
+    let eval_job_id = created.jobs[0].id;
+    let ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60)).unwrap();
+
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, ttl).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Leased");
+    };
+    let database::queries::ci_runs::JobLifecycle::Leased { lease_id, .. } = leased.job.lifecycle
+    else {
+        panic!("expected Leased lifecycle");
+    };
+    assert!(matches!(
+        setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::renew_lease(
+                    connection,
+                    worker.id,
+                    eval_job_id,
+                    lease_id,
+                    ttl,
+                    true,
+                )
+                .await
+            })
+            .await
+            .unwrap(),
+        database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }
+    ));
+
+    let reserved = vec![job_spec("all", database::types::ci::JobKind::Step, vec![], 1).unwrap()];
+    let reserved_outcome = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::report_eval_jobs(
+                connection,
+                worker.id,
+                eval_job_id,
+                lease_id,
+                &reserved,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(reserved_outcome, database::queries::ci_runs::ReportEvalJobsOutcome::InvalidDag);
+
+    let batch = vec![
+        job_spec("fmtRust", database::types::ci::JobKind::NixBuild, vec![], 1).unwrap(),
+        job_spec("lint", database::types::ci::JobKind::Step, vec!["fmtRust"], 1).unwrap(),
+    ];
+    let first = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::report_eval_jobs(
+                connection,
+                worker.id,
+                eval_job_id,
+                lease_id,
+                &batch,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { jobs: first_jobs, .. } =
+        first
+    else {
+        panic!("expected Inserted, got {first:?}");
+    };
+
+    let retry = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::report_eval_jobs(
+                connection,
+                worker.id,
+                eval_job_id,
+                lease_id,
+                &batch,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::ReportEvalJobsOutcome::AlreadyReported {
+        jobs: retry_jobs, ..
+    } = retry
+    else {
+        panic!("expected AlreadyReported on exact retry, got {retry:?}");
+    };
+    assert_eq!(retry_jobs.len(), first_jobs.len());
+    assert_eq!(
+        retry_jobs.iter().map(|job| job.id).collect::<Vec<_>>(),
+        first_jobs.iter().map(|job| job.id).collect::<Vec<_>>()
+    );
+
+    let conflicting = vec![
+        job_spec("fmtRust", database::types::ci::JobKind::Step, vec![], 1).unwrap(),
+        job_spec("lint", database::types::ci::JobKind::Step, vec!["fmtRust"], 1).unwrap(),
+    ];
+    let conflict = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::report_eval_jobs(
+                connection,
+                worker.id,
+                eval_job_id,
+                lease_id,
+                &conflicting,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(conflict, database::queries::ci_runs::ReportEvalJobsOutcome::InvalidDag);
 }

@@ -123,12 +123,12 @@ impl GitMirrorLocks {
 
 pub struct Context {
     pub client: Client,
-    pub host_nix_system: crate::NixSystem,
     pub options: crate::options::RunOptions,
     pub runtime_env: crate::secrets::WorkerRuntimeEnv,
     pub nix_daemon: Option<crate::nix_daemon::DaemonSocket>,
     pub nix_daemon_health: crate::nix_daemon::DaemonHealth,
     pub poll_every: std::time::Duration,
+    pub host: crate::HostInfo,
     pub jobs_dir: std::path::PathBuf,
     pub git_cache_dir: std::path::PathBuf,
     pub git_mirrors: GitMirrorLocks,
@@ -186,6 +186,7 @@ impl Context {
 struct Probe {
     host: crate::HostInfo,
     nix: bool,
+    nix_eval_jobs: bool,
 }
 
 impl Probe {
@@ -211,7 +212,7 @@ impl Probe {
     const fn capabilities(self) -> crate::proto::WorkerCapabilities {
         crate::proto::WorkerCapabilities {
             nix: self.nix,
-            nix_eval_jobs: false,
+            nix_eval_jobs: self.nix_eval_jobs,
             podman: false,
             docker: false,
             attic: false,
@@ -265,12 +266,12 @@ async fn hardware(
     })
 }
 
-async fn has_nix(home: &std::path::Path) -> bool {
-    assert!(home.is_absolute(), "nix probe HOME must be an absolute path: {}", home.display());
-    assert!(home.is_dir(), "nix probe HOME must be an existing directory: {}", home.display());
+async fn has_tool(binary: &str, capability: &str, home: &std::path::Path) -> bool {
+    assert!(home.is_absolute(), "tool probe HOME must be an absolute path: {}", home.display());
+    assert!(home.is_dir(), "tool probe HOME must be an existing directory: {}", home.display());
     let probed = tokio::time::timeout(
         PROBE_TIMEOUT,
-        tokio::process::Command::new("nix")
+        tokio::process::Command::new(binary)
             .arg("--version")
             .env("HOME", home)
             .stdin(std::process::Stdio::null())
@@ -283,15 +284,25 @@ async fn has_nix(home: &std::path::Path) -> bool {
     match probed {
         Ok(Ok(status)) if status.success() => true,
         Ok(Ok(status)) => {
-            tracing::warn!(%status, "nix --version failed; pairing without the nix capability");
+            tracing::warn!(
+                %status,
+                binary,
+                capability,
+                "tool --version failed; pairing without capability"
+            );
             false
         },
         Ok(Err(error)) => {
-            tracing::warn!(%error, "no nix on PATH; pairing without the nix capability");
+            tracing::warn!(
+                %error,
+                binary,
+                capability,
+                "tool unavailable; pairing without capability"
+            );
             false
         },
         Err(_) => {
-            tracing::warn!("nix --version hung, so this worker pairs without the nix capability");
+            tracing::warn!(binary, capability, "tool --version hung; pairing without capability");
             false
         },
     }
@@ -359,7 +370,7 @@ pub fn parse_token(text: &str) -> Option<&str> {
 pub struct Token(zeroize::Zeroizing<String>);
 
 impl Token {
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         parse_token(text).map(|token| Self(zeroize::Zeroizing::new(token.to_owned())))
     }
 
@@ -401,7 +412,7 @@ fn write_credential(path: &std::path::Path, token: &Token) -> Result<(), Error> 
     std::fs::File::open(dir).and_then(|dir| dir.sync_all()).map_err(fail)
 }
 
-fn bearer(token: &Token) -> Bearer {
+pub(crate) fn bearer(token: &Token) -> Bearer {
     let parsed: Result<tonic::metadata::MetadataValue<tonic::metadata::Ascii>, _> =
         format!("Bearer {}", token.as_str()).parse();
     let Ok(mut value) = parsed else {
@@ -580,7 +591,10 @@ pub async fn serve_with_runtime(
     assert!(!poll_every.is_zero(), "worker poll_every must be positive");
     let host = crate::HostInfo::detect().map_err(Error::Detect)?;
     let jobs_dir = prepare_state_dir(&options.state_dir)?;
-    let probe = Probe { host, nix: has_nix(&jobs_dir).await };
+    let nix = has_tool(&options.nix_binary, "nix", &jobs_dir).await;
+    let nix_eval_jobs =
+        nix && has_tool(&options.nix_eval_jobs_binary, "nix_eval_jobs", &jobs_dir).await;
+    let probe = Probe { host, nix, nix_eval_jobs };
     let nix_daemon =
         crate::nix_daemon::DaemonSocket::for_worker(probe.nix, runtime_env.nix_remote.as_deref());
     let channel = tonic::transport::Endpoint::from_shared(options.server.clone())
@@ -597,11 +611,11 @@ pub async fn serve_with_runtime(
         client: crate::proto::worker_service_client::WorkerServiceClient::with_interceptor(
             channel, bearer,
         ),
-        host_nix_system: host.nix_system(),
         runtime_env,
         nix_daemon,
         nix_daemon_health: crate::nix_daemon::DaemonHealth::default(),
         poll_every,
+        host,
         jobs_dir,
         git_cache_dir,
         git_mirrors: GitMirrorLocks::default(),
@@ -635,6 +649,7 @@ pub async fn serve_with_runtime(
         slots = context.options.max_concurrency.get(),
         command = context.options.command.join(" "),
         nix = probe.nix,
+        nix_eval_jobs = probe.nix_eval_jobs,
         nix_daemon_socket = ?context.nix_daemon.as_ref().map(crate::nix_daemon::DaemonSocket::path),
         "garimpo-worker is online and leasing jobs"
     );
