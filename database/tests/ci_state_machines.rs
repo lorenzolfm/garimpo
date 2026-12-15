@@ -3282,7 +3282,6 @@ async fn supersede(
                 replacing_run_id,
                 &event_ref,
                 head_branch,
-                "refs/heads/main",
             )
             .await
         })

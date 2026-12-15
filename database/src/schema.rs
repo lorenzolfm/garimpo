@@ -580,18 +580,15 @@ diesel::table! {
     github_ref_heads (project_id, ref_name) {
         project_id -> Int8,
         ref_name -> Text,
-        head_sha -> GitCommit,
+        source_ref -> Text,
+        head_sha -> Nullable<GitCommit>,
     }
 }
 
 diesel::table! {
-    use diesel::sql_types::*;
-    use super::sql_types::GitRefName;
-
     github_run_refs (run_id, ref_name) {
         run_id -> Int8,
-        ref_name -> GitRefName,
-        source_ref -> Text,
+        ref_name -> Text,
     }
 }
 

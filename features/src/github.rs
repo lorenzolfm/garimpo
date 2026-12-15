@@ -1581,14 +1581,9 @@ async fn ingest_github_webhook_inner(
                     "deduplicated GitHub webhook against existing run for commit"
                 );
                 requeue_superseded_run(connection, existing_run_id).await?;
-                let superseded_events = observe_webhook_ref(
-                    connection,
-                    existing_run_id,
-                    &project,
-                    event,
-                    &create_input.ref_name,
-                )
-                .await?;
+                let superseded_events =
+                    observe_webhook_ref(connection, existing_run_id, event, &create_input.ref_name)
+                        .await?;
                 return Ok((
                     IngestWebhookOutcome::Deduplicated {
                         delivery_id: delivery_id_ref.as_str().to_owned(),
@@ -1629,7 +1624,6 @@ async fn ingest_github_webhook_inner(
             let superseded_events = observe_webhook_ref(
                 connection,
                 run_with_jobs.run.id,
-                &project,
                 event,
                 &create_input.ref_name,
             )
@@ -1679,7 +1673,6 @@ async fn ingest_github_webhook_inner(
 async fn observe_webhook_ref(
     connection: &mut database::WriteConnection<'_>,
     replacing_run_id: database::types::RunId,
-    project: &database::queries::ci_projects::Project,
     event: &project_config::WebhookEvent,
     event_ref: &database::types::ci::GitRefName,
 ) -> Result<Vec<crate::metrics::TerminalJobEvent>, database::Error> {
@@ -1689,13 +1682,11 @@ async fn observe_webhook_ref(
         },
         _ => None,
     };
-    let default_ref = format!("refs/heads/{}", &*project.default_branch);
     let superseded = database::queries::ci_runs::observe_webhook_ref(
         connection,
         replacing_run_id,
         event_ref,
         source_ref.as_deref(),
-        &default_ref,
     )
     .await?;
     let mut events = Vec::with_capacity(superseded.len());

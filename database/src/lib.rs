@@ -7,12 +7,6 @@
 )]
 pub mod schema;
 
-impl diesel::expression::FallibleCastsTo<diesel::sql_types::Text>
-    for schema::sql_types::GitRefName
-{
-}
-impl diesel::expression::CastsTo<diesel::sql_types::Text> for schema::sql_types::GitRefName {}
-
 pub mod listen;
 pub mod queries;
 pub mod types;
