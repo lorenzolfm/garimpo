@@ -24,6 +24,7 @@ zeroize = { workspace = true }
 [dev-dependencies]
 database_runtime = { path = ".", features = ["testing"] }
 deadpool = { workspace = true, features = ["managed"] }
+doctest_macros = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [lints]
