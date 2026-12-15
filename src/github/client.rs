@@ -96,6 +96,11 @@ impl ApiBaseUrl {
     }
 
     #[must_use]
+    pub const fn is_https(&self) -> bool {
+        matches!(self.scheme, Scheme::Https)
+    }
+
+    #[must_use]
     fn full_path(&self, suffix: &str) -> String {
         assert!(suffix.starts_with('/'));
         if self.base_path.is_empty() {
@@ -281,6 +286,51 @@ impl std::fmt::Debug for HttpTransport {
     }
 }
 
+#[derive(Debug)]
+enum SharedTlsState {
+    Unloaded { ca_cert_file: Option<std::path::PathBuf> },
+    Loaded(std::sync::Arc<rustls::ClientConfig>),
+}
+
+#[derive(Debug)]
+pub struct SharedTls {
+    state: SharedTlsState,
+}
+
+impl Default for SharedTls {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl SharedTls {
+    #[must_use]
+    pub fn new(ca_cert_file: Option<&std::path::Path>) -> Self {
+        Self {
+            state: SharedTlsState::Unloaded {
+                ca_cert_file: ca_cert_file.map(std::path::Path::to_path_buf),
+            },
+        }
+    }
+
+    pub fn for_url(
+        &mut self,
+        url: &ApiBaseUrl,
+    ) -> Result<Option<std::sync::Arc<rustls::ClientConfig>>, TransportError> {
+        if !url.is_https() {
+            return Ok(None);
+        }
+        match &self.state {
+            SharedTlsState::Loaded(config) => Ok(Some(std::sync::Arc::clone(config))),
+            SharedTlsState::Unloaded { ca_cert_file } => {
+                let loaded = std::sync::Arc::new(load_tls_config(ca_cert_file.as_deref())?);
+                self.state = SharedTlsState::Loaded(std::sync::Arc::clone(&loaded));
+                Ok(Some(loaded))
+            },
+        }
+    }
+}
+
 impl HttpTransport {
     pub fn new(
         base_url: ApiBaseUrl,
@@ -288,21 +338,35 @@ impl HttpTransport {
         request_timeout: std::time::Duration,
         response_body_max_bytes: usize,
     ) -> Result<Self, TransportError> {
+        let mut tls = SharedTls::new(ca_cert_file);
+        Self::new_with_tls(base_url, &mut tls, request_timeout, response_body_max_bytes)
+    }
+
+    pub fn new_with_tls(
+        base_url: ApiBaseUrl,
+        tls: &mut SharedTls,
+        request_timeout: std::time::Duration,
+        response_body_max_bytes: usize,
+    ) -> Result<Self, TransportError> {
         assert!(!request_timeout.is_zero());
         assert!(response_body_max_bytes > 0);
-        let tls = match base_url.scheme {
-            Scheme::Http => None,
-            Scheme::Https => Some(std::sync::Arc::new(load_tls_config(ca_cert_file)?)),
-        };
+        let tls_config = tls.for_url(&base_url)?;
+        assert_eq!(base_url.is_https(), tls_config.is_some());
         let response_frames_max = response_body_max_bytes.div_ceil(256).max(RESPONSE_FRAMES_MAX);
         Ok(Self {
             base_url,
-            tls,
+            tls: tls_config,
             request_timeout,
             response_body_max_bytes,
             response_frames_max,
             pool: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         })
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn tls_config(&self) -> Option<&std::sync::Arc<rustls::ClientConfig>> {
+        self.tls.as_ref()
     }
 
     #[must_use]
@@ -1962,5 +2026,55 @@ mod tests {
         assert_eq!(bodies, ["1:0", "1:1", "1:2", "2:0"]);
         assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 2);
         server.abort();
+    }
+
+    #[test]
+    fn shared_tls_loads_ca_bundle_once_and_reuses_arc_across_https_transports() {
+        const TEST_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBiTCCAS6gAwIBAgITZQQ10SPj41DQzv+LgUPHyoIXTzAKBggqhkjOPQQDAjAa
+MRgwFgYDVQQDDA9nYXJpbXBvLXRlc3QtY2EwHhcNMjYxMjE1MDAzNDM5WhcNMzYx
+MjEyMDAzNDM5WjAaMRgwFgYDVQQDDA9nYXJpbXBvLXRlc3QtY2EwWTATBgcqhkjO
+PQIBBggqhkjOPQMBBwNCAARt+6tW7KhiQc1ntNT1igaYrp3YW7ZMNjreg+TQBjOq
+Ufs6oABKc2uZU8CV6KdFmPgbnAvMlwFo/HeZLvt678Xuo1MwUTAdBgNVHQ4EFgQU
+dC4w9MOOb7ZoFfnVCZb1DTUPZAYwHwYDVR0jBBgwFoAUdC4w9MOOb7ZoFfnVCZb1
+DTUPZAYwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNJADBGAiEA3MLq7BJs
+69KwCZ1g+GBf8AdD7WP8RmdtGLP28gHnbfsCIQCZdodrhMue2b9hfKlR6LZEGgCk
+fkNCo6xzgu++DC8bJw==
+-----END CERTIFICATE-----
+";
+        let path = std::env::temp_dir()
+            .join(format!("garimpo-shared-tls-test-{}.pem", std::process::id()));
+        std::fs::write(&path, TEST_CA_PEM).unwrap();
+
+        let mut tls = crate::github::client::SharedTls::new(Some(&path));
+        let plain = crate::github::client::HttpTransport::new_with_tls(
+            "http://127.0.0.1:8080".parse().unwrap(),
+            &mut tls,
+            std::time::Duration::from_secs(2),
+            4096,
+        )
+        .unwrap();
+        assert!(plain.tls_config().is_none());
+
+        let first = crate::github::client::HttpTransport::new_with_tls(
+            "https://grafana.example".parse().unwrap(),
+            &mut tls,
+            std::time::Duration::from_secs(2),
+            4096,
+        )
+        .unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let second = crate::github::client::HttpTransport::new_with_tls(
+            "https://api.github.com".parse().unwrap(),
+            &mut tls,
+            std::time::Duration::from_secs(2),
+            4096,
+        )
+        .unwrap();
+        let first_cfg = first.tls_config().unwrap();
+        let second_cfg = second.tls_config().unwrap();
+        assert!(std::sync::Arc::ptr_eq(first_cfg, second_cfg));
     }
 }
