@@ -1,6 +1,11 @@
 <script lang="ts">
   import { goto, invalidate } from "$app/navigation";
-  import { DataTable, type DataTableColumns } from "$lib/components/ui";
+  import {
+    AlertBanner,
+    DataTable,
+    LiveRefreshControl,
+    type DataTableColumns,
+  } from "$lib/components/ui";
   import { formatDuration, formatTime, isTerminalRun, shortSha, stateTone } from "$lib/runs";
   import type { PageData } from "./$types";
 
@@ -20,6 +25,8 @@
   let { data }: { data: PageData } = $props();
 
   let now = $state(new Date());
+  let paused = $state(false);
+  let refreshing = false;
   let loadingOlder = $state(false);
   let loadOlderError = $state<string | null>(null);
   let sentinel: HTMLElement | undefined = $state();
@@ -62,13 +69,37 @@
     return () => observer.disconnect();
   });
 
+  async function refresh() {
+    if (refreshing || loadingOlder) {
+      return;
+    }
+    now = new Date();
+    refreshing = true;
+    try {
+      await invalidate("garimpo:runs");
+    } catch (caught) {
+      console.error("Refreshing runs failed:", caught);
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function togglePause() {
+    paused = !paused;
+    if (!paused) {
+      now = new Date();
+      void refresh();
+    }
+  }
+
   $effect(() => {
+    if (paused) {
+      return;
+    }
     const timer = setInterval(() => {
       now = new Date();
-      if (!loadingOlder && data.runs.some((run) => !isTerminalRun(run.state))) {
-        invalidate("garimpo:runs").catch((caught) => {
-          console.error("Refreshing runs failed:", caught);
-        });
+      if (data.runs.some((run) => !isTerminalRun(run.state))) {
+        void refresh();
       }
     }, REFRESH_MS);
     return () => clearInterval(timer);
@@ -83,19 +114,20 @@
         Every run, newest first. Older runs load as you scroll.
       </p>
     </div>
-    <a
-      href="/projects"
-      class="rounded bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950
-             transition-colors hover:bg-amber-300"
-    >
-      Run a project
-    </a>
+    <div class="flex flex-wrap items-center gap-3">
+      <LiveRefreshControl {paused} onToggle={togglePause} onRefresh={() => void refresh()} />
+      <a
+        href="/projects"
+        class="inline-flex min-h-9 items-center rounded bg-amber-400 px-3.5 py-1.5 text-xs
+               font-semibold text-zinc-950 transition-colors hover:bg-amber-300"
+      >
+        Run a project
+      </a>
+    </div>
   </div>
 
   {#if data.problem !== null}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      Could not list runs: {data.problem}
-    </p>
+    <AlertBanner tone="error">Could not list runs: {data.problem}</AlertBanner>
   {:else if data.runs.length === 0}
     <p class="text-sm text-zinc-400">No runs yet.</p>
   {:else}
@@ -103,7 +135,11 @@
       {#each data.runs as run (run.id)}
         <tr class="hover:bg-zinc-900">
           <td class="px-4 py-2.5 font-mono">
-            <a href={`/runs/${run.id}`} class="text-amber-300 hover:text-amber-200">#{run.id}</a>
+            <a
+              href={`/runs/${run.id}`}
+              class="inline-flex min-h-7 min-w-7 items-center py-1 text-amber-300
+                     hover:text-amber-200">#{run.id}</a
+            >
           </td>
           <td class="px-4 py-2.5">
             <span class={`rounded border px-2 py-0.5 font-mono text-xs ${stateTone(run.state)}`}>

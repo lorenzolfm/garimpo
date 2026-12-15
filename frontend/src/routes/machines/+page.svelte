@@ -1,7 +1,12 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { invalidate } from "$app/navigation";
-  import { DataTable, type DataTableColumns } from "$lib/components/ui";
+  import {
+    AlertBanner,
+    DataTable,
+    LiveRefreshControl,
+    type DataTableColumns,
+  } from "$lib/components/ui";
   import {
     PAIRING_TTL_DEFAULT,
     formatExpiryCountdown,
@@ -29,6 +34,9 @@
   ];
 
   let { data, form = null }: { data: PageData; form?: ActionData } = $props();
+
+  let paused = $state(false);
+  let refreshing = false;
 
   let pairingPanelOpen = $state(false);
   let pairingDismissed = $state(false);
@@ -91,15 +99,36 @@
   });
 
   const isPollingPaused = $derived(
-    editingWorkerId !== null || confirmingRevokeId !== null || pendingWorkerKey !== null,
+    paused || editingWorkerId !== null || confirmingRevokeId !== null || pendingWorkerKey !== null,
   );
+
+  async function refresh() {
+    if (refreshing) {
+      return;
+    }
+    refreshing = true;
+    try {
+      await invalidate("garimpo:machines");
+    } catch (caught) {
+      console.error("Refreshing machines failed:", caught);
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function togglePause() {
+    paused = !paused;
+    if (!paused) {
+      void refresh();
+    }
+  }
 
   $effect(() => {
     if (isPollingPaused) {
       return;
     }
     const timer = setInterval(() => {
-      void invalidate("garimpo:machines");
+      void refresh();
     }, REFRESH_MS);
     return () => clearInterval(timer);
   });
@@ -184,22 +213,23 @@
 </script>
 
 <section class="space-y-6">
-  <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+  <div class="flex flex-wrap items-end justify-between gap-4">
     <div>
       <h1 class="text-2xl font-semibold tracking-tight text-fg-primary">Machines</h1>
       <p class="mt-1 text-sm text-fg-secondary">
         Manage enrolled build workers and mint one-time pairing tokens.
       </p>
     </div>
-    <div>
+    <div class="flex flex-wrap items-center gap-3">
+      <LiveRefreshControl {paused} onToggle={togglePause} onRefresh={() => void refresh()} />
       <button
         type="button"
         id="toggle-pairing-btn"
         aria-expanded={isPairingPanelVisible}
         aria-controls="pairing-panel"
         onclick={togglePairingPanel}
-        class="rounded-control bg-accent px-4 py-2 font-mono text-xs font-semibold text-canvas
-               transition-colors hover:bg-accent-hover"
+        class="inline-flex min-h-9 items-center rounded-control bg-accent px-4 py-2 font-mono
+               text-xs font-semibold text-canvas transition-colors hover:bg-accent-hover"
       >
         {isPairingPanelVisible ? "Hide pairing panel" : "Pair machine"}
       </button>
@@ -383,12 +413,7 @@
   {/if}
 
   {#if data.problem}
-    <p
-      role="alert"
-      class="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300"
-    >
-      Could not list machines: {data.problem}
-    </p>
+    <AlertBanner tone="error">Could not list machines: {data.problem}</AlertBanner>
   {:else if data.workers.length === 0}
     <p class="text-sm text-fg-secondary">
       No machines enrolled yet. Use <strong class="font-medium text-fg-primary">Pair machine</strong
