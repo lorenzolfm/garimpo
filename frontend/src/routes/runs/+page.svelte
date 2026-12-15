@@ -26,6 +26,7 @@
 
   let now = $state(new Date());
   let paused = $state(false);
+  let refreshing = false;
   let loadingOlder = $state(false);
   let loadOlderError = $state<string | null>(null);
   let sentinel: HTMLElement | undefined = $state();
@@ -68,25 +69,41 @@
     return () => observer.disconnect();
   });
 
+  async function refresh() {
+    if (refreshing || loadingOlder) {
+      return;
+    }
+    now = new Date();
+    refreshing = true;
+    try {
+      await invalidate("garimpo:runs");
+    } catch (caught) {
+      console.error("Refreshing runs failed:", caught);
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function togglePause() {
+    paused = !paused;
+    if (!paused) {
+      now = new Date();
+      void refresh();
+    }
+  }
+
   $effect(() => {
     if (paused) {
       return;
     }
     const timer = setInterval(() => {
       now = new Date();
-      if (!loadingOlder && data.runs.some((run) => !isTerminalRun(run.state))) {
-        invalidate("garimpo:runs").catch((caught) => {
-          console.error("Refreshing runs failed:", caught);
-        });
+      if (data.runs.some((run) => !isTerminalRun(run.state))) {
+        void refresh();
       }
     }, REFRESH_MS);
     return () => clearInterval(timer);
   });
-
-  function refresh() {
-    now = new Date();
-    void invalidate("garimpo:runs");
-  }
 </script>
 
 <section class="space-y-6">
@@ -98,7 +115,7 @@
       </p>
     </div>
     <div class="flex flex-wrap items-center gap-3">
-      <LiveRefreshControl {paused} onToggle={() => (paused = !paused)} onRefresh={refresh} />
+      <LiveRefreshControl {paused} onToggle={togglePause} onRefresh={() => void refresh()} />
       <a
         href="/projects"
         class="inline-flex min-h-9 items-center rounded bg-amber-400 px-3.5 py-1.5 text-xs

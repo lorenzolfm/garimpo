@@ -25,20 +25,38 @@
 
   let { data }: { data: PageData } = $props();
   let paused = $state(false);
+  let refreshing = false;
+
+  async function refresh() {
+    if (refreshing) {
+      return;
+    }
+    refreshing = true;
+    try {
+      await invalidate("garimpo:machines");
+    } catch (caught) {
+      console.error("Refreshing machines failed:", caught);
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function togglePause() {
+    paused = !paused;
+    if (!paused) {
+      void refresh();
+    }
+  }
 
   $effect(() => {
     if (paused) {
       return;
     }
     const timer = setInterval(() => {
-      void invalidate("garimpo:machines");
+      void refresh();
     }, REFRESH_MS);
     return () => clearInterval(timer);
   });
-
-  function refresh() {
-    void invalidate("garimpo:machines");
-  }
 </script>
 
 <section class="space-y-6">
@@ -51,7 +69,7 @@
         ).
       </p>
     </div>
-    <LiveRefreshControl {paused} onToggle={() => (paused = !paused)} onRefresh={refresh} />
+    <LiveRefreshControl {paused} onToggle={togglePause} onRefresh={() => void refresh()} />
   </div>
 
   {#if data.problem}

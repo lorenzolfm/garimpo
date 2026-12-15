@@ -1,5 +1,15 @@
+<script module lang="ts">
+  export type { LiveRefreshState, LiveRefreshStatus } from "$lib/live-refresh";
+</script>
+
 <script lang="ts">
-  export type LiveRefreshStatus = "live" | "connecting" | "retrying";
+  import {
+    resolveLiveRefreshAnnouncement,
+    resolveLiveRefreshIndicator,
+    resolveLiveRefreshState,
+    type LiveRefreshState,
+    type LiveRefreshStatus,
+  } from "$lib/live-refresh";
 
   interface Props {
     paused: boolean;
@@ -11,47 +21,18 @@
 
   let { paused, onToggle, onRefresh, disabled = false, status = "live" }: Props = $props();
 
+  const liveState = $derived(resolveLiveRefreshState(paused, status));
+  const indicator = $derived(resolveLiveRefreshIndicator(liveState));
+
   let announcement = $state("");
-  let previousPaused: boolean | undefined;
+  let previousState: LiveRefreshState | undefined;
 
   $effect(() => {
-    if (previousPaused !== undefined && previousPaused !== paused) {
-      announcement = paused ? "Live updates paused" : "Live updates active";
+    const nextAnnouncement = resolveLiveRefreshAnnouncement(previousState, liveState);
+    if (nextAnnouncement !== null) {
+      announcement = nextAnnouncement;
     }
-    previousPaused = paused;
-  });
-
-  const indicator = $derived.by(() => {
-    if (paused) {
-      return {
-        dot: "bg-status-neutral-dot",
-        text: "text-fg-muted",
-        label: "Paused",
-        pulse: false,
-      };
-    }
-    if (status === "retrying") {
-      return {
-        dot: "bg-amber-400",
-        text: "text-amber-300",
-        label: "Reconnecting",
-        pulse: true,
-      };
-    }
-    if (status === "connecting") {
-      return {
-        dot: "bg-status-neutral-dot",
-        text: "text-fg-muted",
-        label: "Connecting",
-        pulse: true,
-      };
-    }
-    return {
-      dot: "bg-status-ok-dot",
-      text: "text-status-ok-text",
-      label: "Live",
-      pulse: true,
-    };
+    previousState = liveState;
   });
 </script>
 
