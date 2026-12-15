@@ -31,6 +31,12 @@ enum ProjectVisibility {
   PROJECT_VISIBILITY_PRIVATE = 2;
 }
 
+enum ProjectMode {
+  PROJECT_MODE_UNSPECIFIED = 0;
+  PROJECT_MODE_GATE = 1;
+  PROJECT_MODE_SHADOW = 2;
+}
+
 enum RunTriggerEvent {
   RUN_TRIGGER_EVENT_UNSPECIFIED = 0;
   RUN_TRIGGER_EVENT_PUSH = 1;
@@ -208,6 +214,7 @@ message Project {
   google.protobuf.Timestamp updated_at = 13;
   bool managed_in_git = 14;
   optional bool last_run_has_x86_64_linux_checks = 15;
+  ProjectMode mode = 16;
 }
 
 message ProjectSecretMeta {

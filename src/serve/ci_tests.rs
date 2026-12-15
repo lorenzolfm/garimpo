@@ -1308,3 +1308,103 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
         .unwrap();
     assert_eq!(second.job.unwrap().attempt, 2);
 }
+
+#[tokio::test]
+async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel);
+
+    for invalid_before_id in [0, -1] {
+        let rejected = control
+            .list_runs(crate::proto::ListRunsRequest {
+                project_id: None,
+                limit: Some(10),
+                before_id: Some(invalid_before_id),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.code(), tonic::Code::InvalidArgument);
+        assert!(rejected.message().contains("before_id"), "{}", rejected.message());
+    }
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "paging".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "paging".to_owned(),
+            github_repo_id: 7009,
+            installation_id: 8009,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let mut created_ids = Vec::new();
+    for ch in ["a", "b", "c"] {
+        let triggered = control
+            .trigger_run(crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput { base_sha: None },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: ch.repeat(40),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "flake-check".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: Vec::new(),
+                    spec_json: "{}".to_owned(),
+                    max_attempts: Some(1),
+                }],
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        created_ids.push(triggered.run.unwrap().id);
+    }
+
+    let first = control
+        .list_runs(crate::proto::ListRunsRequest {
+            project_id: Some(project.id),
+            limit: Some(2),
+            before_id: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let first_ids: Vec<i64> = first.runs.iter().map(|run| run.id).collect();
+    assert_eq!(first_ids, vec![created_ids[2], created_ids[1]]);
+    assert_eq!(first.next_before_id, Some(created_ids[1]));
+
+    let second = control
+        .list_runs(crate::proto::ListRunsRequest {
+            project_id: Some(project.id),
+            limit: Some(2),
+            before_id: first.next_before_id,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let second_ids: Vec<i64> = second.runs.iter().map(|run| run.id).collect();
+    assert_eq!(second_ids, vec![created_ids[0]]);
+    assert_eq!(second.next_before_id, None);
+}

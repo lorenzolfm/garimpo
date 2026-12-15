@@ -21,6 +21,7 @@ pub mod insights;
 pub mod mcp;
 pub mod mcp_tokens;
 pub mod metrics;
+pub mod nix_cache;
 pub mod outbox;
 pub mod performance;
 pub mod ping;
