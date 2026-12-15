@@ -1,12 +1,12 @@
 <script lang="ts">
   import { goto, invalidate } from "$app/navigation";
-  import { DataTable, type DataTableColumn } from "$lib/components/ui";
+  import { DataTable, type DataTableColumns } from "$lib/components/ui";
   import { formatDuration, formatTime, isTerminalRun, shortSha, stateTone } from "$lib/runs";
   import type { PageData } from "./$types";
 
   const REFRESH_MS = 5_000;
 
-  const runColumns: readonly DataTableColumn[] = [
+  const runColumns: DataTableColumns = [
     { label: "run" },
     { label: "state" },
     { label: "project" },

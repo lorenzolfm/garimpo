@@ -1,5 +1,10 @@
 export { default as DataTable } from "./DataTable.svelte";
-export type { DataTableColumn, DataTableDensity } from "./DataTable.svelte";
+export type {
+  DataTableAlign,
+  DataTableColumn,
+  DataTableColumns,
+  DataTableDensity,
+} from "./DataTable.svelte";
 export { default as PageHeader } from "./PageHeader.svelte";
 export { default as SectionHeading } from "./SectionHeading.svelte";
 export { default as StatusBadge } from "./StatusBadge.svelte";

@@ -2,10 +2,14 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { createServer } from "vite";
 
-/** @type {import("vite").ViteDevServer} */
+const EXTRACTED_ELEMENTS_MAX = 64;
+
+/** @type {import("vite").ViteDevServer | undefined} */
 let vite;
 /** @type {typeof import("svelte/server").render} */
 let render;
+/** @type {typeof import("svelte").createRawSnippet} */
+let createRawSnippet;
 /** @type {import("svelte").Component<any>} */
 let adminPage;
 /** @type {import("svelte").Component<any>} */
@@ -17,46 +21,114 @@ let runsPage;
 /** @type {import("svelte").Component<any>} */
 let projectsPage;
 /** @type {import("svelte").Component<any>} */
+let dataTable;
+/** @type {import("svelte").Component<any>} */
 let statusBadge;
 
 before(async () => {
   vite = await createServer({
     logLevel: "error",
-    server: { middlewareMode: true, hmr: false },
+    server: { middlewareMode: true, hmr: false, ws: false },
     appType: "custom",
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
+  ({ createRawSnippet } = await vite.ssrLoadModule("svelte"));
   adminPage = (await vite.ssrLoadModule("/src/routes/admin/+page.svelte")).default;
   passkeysPage = (await vite.ssrLoadModule("/src/routes/admin/passkeys/+page.svelte")).default;
   machinesPage = (await vite.ssrLoadModule("/src/routes/machines/+page.svelte")).default;
   runsPage = (await vite.ssrLoadModule("/src/routes/runs/+page.svelte")).default;
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
+  dataTable = (await vite.ssrLoadModule("/src/lib/components/ui/DataTable.svelte")).default;
   statusBadge = (await vite.ssrLoadModule("/src/lib/components/ui/StatusBadge.svelte")).default;
 });
 
 after(async () => {
-  await vite.close();
+  if (vite) {
+    await vite.close();
+  }
 });
 
 /**
- * Extract all `<table ...>...</table>` blocks from rendered HTML.
- * @param {string} html
+ * Escape literal text for safe interpolation in a RegExp.
+ * @param {string} value
  */
-function extractTables(html) {
-  return [...html.matchAll(/<table\b[\s\S]*?<\/table>/g)].map((match) => match[0]);
+function escapeRegExp(value) {
+  assert.equal(typeof value, "string", "escapeRegExp value must be a string");
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Extract all matching blocks for a non-nested HTML tag from rendered HTML.
+ * @param {string} html
+ * @param {"table" | "fieldset" | "button"} tagName
+ */
+function extractElements(html, tagName) {
+  assert.ok(html.length > 0, `expected non-empty HTML when extracting <${tagName}>`);
+  const pattern = new RegExp(`<${tagName}\\b[^>]*>[\\s\\S]*?<\\/${tagName}>`, "g");
+  const elements = [...html.matchAll(pattern)].map((match) => match[0]);
+  assert.ok(
+    elements.length <= EXTRACTED_ELEMENTS_MAX,
+    `extracted <${tagName}> count ${elements.length} exceeded ${EXTRACTED_ELEMENTS_MAX}`,
+  );
+  return elements;
+}
+
+/**
+ * Find a `<button>` element in `html` whose opening tag matches every attribute expectation and
+ * whose inner text equals `expectedText` (order-independent across attributes, bounded to a single
+ * button element).
+ * @param {string} html
+ * @param {Record<string, string>} expectedAttrs
+ * @param {string} expectedText
+ */
+function assertSingleButton(html, expectedAttrs, expectedText) {
+  const attrEntries = Object.entries(expectedAttrs);
+  assert.ok(attrEntries.length > 0, "expectedAttrs must include at least one attribute");
+  assert.ok(expectedText.trim().length > 0, "expectedText must be non-empty");
+
+  const buttons = extractElements(html, "button");
+  const matching = buttons.filter((buttonHtml) => {
+    const match = /^<button\b([^>]*)>([\s\S]*?)<\/button>$/.exec(buttonHtml);
+    if (match === null) {
+      return false;
+    }
+    const [, openAttrs, innerHtml] = match;
+    const text = innerHtml
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .replace(/<[^>]+>/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (text !== expectedText) {
+      return false;
+    }
+    return attrEntries.every(([name, value]) =>
+      new RegExp(`\\b${escapeRegExp(name)}="${escapeRegExp(value)}"`).test(openAttrs),
+    );
+  });
+
+  assert.equal(
+    matching.length,
+    1,
+    `expected 1 button with text "${expectedText}" and attrs ${JSON.stringify(expectedAttrs)}, ` +
+      `found ${matching.length}`,
+  );
 }
 
 /**
  * Assert that a table HTML block has the expected sr-only caption and `<th scope="col">` headers.
  * @param {string} tableHtml
  * @param {string} expectedCaption
- * @param {string[]} expectedHeaders
+ * @param {Array<string | { label: string; align?: "left" | "right" }>} expectedHeaders
  */
 function assertAccessibleTable(tableHtml, expectedCaption, expectedHeaders) {
+  assert.ok(expectedCaption.trim().length > 0, "expectedCaption must be non-empty");
+  assert.ok(expectedHeaders.length > 0, "expectedHeaders must be non-empty");
+
   assert.match(
     tableHtml,
     new RegExp(
-      `<caption[^>]*class="[^"]*\\bsr-only\\b[^"]*"[^>]*>\\s*${expectedCaption}\\s*</caption>`,
+      `<caption[^>]*class="[^"]*\\bsr-only\\b[^"]*"[^>]*>\\s*` +
+        `${escapeRegExp(expectedCaption)}\\s*</caption>`,
     ),
     `expected sr-only caption "${expectedCaption}"`,
   );
@@ -69,15 +141,92 @@ function assertAccessibleTable(tableHtml, expectedCaption, expectedHeaders) {
   );
 
   for (let i = 0; i < expectedHeaders.length; i += 1) {
+    const expected = expectedHeaders[i];
+    const label = typeof expected === "string" ? expected : expected.label;
+    const align = typeof expected === "string" ? "left" : (expected.align ?? "left");
     const [, attrs, content] = thMatches[i];
     assert.match(
       attrs,
       /\bscope="col"/,
-      `expected scope="col" on header "${expectedHeaders[i]}" in "${expectedCaption}"`,
+      `expected scope="col" on header "${label}" in "${expectedCaption}"`,
     );
-    assert.equal(content.trim(), expectedHeaders[i]);
+    if (align === "right") {
+      assert.match(
+        attrs,
+        /\btext-right\b/,
+        `expected text-right on right-aligned header "${label}" in "${expectedCaption}"`,
+      );
+    } else {
+      assert.doesNotMatch(
+        attrs,
+        /\btext-right\b/,
+        `unexpected text-right on left-aligned header "${label}" in "${expectedCaption}"`,
+      );
+    }
+    assert.equal(content.trim(), label);
   }
 }
+
+describe("DataTable semantics", () => {
+  it("renders visible captions, right-aligned headers, and compact density when requested", () => {
+    const rows = createRawSnippet(() => ({
+      render: () => "<tr><td>alpha</td><td class='text-right'>1</td></tr>",
+    }));
+    const { body } = render(dataTable, {
+      props: {
+        caption: "Sample Metrics",
+        captionVisible: true,
+        density: "compact",
+        columns: [{ label: "Name" }, { label: "Count", align: "right" }],
+        children: rows,
+      },
+    });
+
+    assert.match(body, /<caption[^>]*>\s*Sample Metrics\s*<\/caption>/);
+    assert.doesNotMatch(body, /<caption[^>]*class="[^"]*\bsr-only\b[^"]*"[^>]*>/);
+    assert.match(body, /<th[^>]*scope="col"[^>]*class="[^"]*\btext-right\b[^"]*"[^>]*>\s*Count/);
+  });
+
+  it("rejects empty captions, empty columns, and blank column labels", () => {
+    const emptyRows = createRawSnippet(() => ({ render: () => "" }));
+
+    assert.throws(
+      () =>
+        render(dataTable, {
+          props: {
+            caption: "   ",
+            columns: [{ label: "Name" }],
+            children: emptyRows,
+          },
+        }).body,
+      /caption must be non-empty/,
+    );
+
+    assert.throws(
+      () =>
+        render(dataTable, {
+          props: {
+            caption: "Empty Table",
+            columns: [],
+            children: emptyRows,
+          },
+        }).body,
+      /at least one column/,
+    );
+
+    assert.throws(
+      () =>
+        render(dataTable, {
+          props: {
+            caption: "Blank Header",
+            columns: [{ label: " " }],
+            children: emptyRows,
+          },
+        }).body,
+      /column label must be non-empty/,
+    );
+  });
+});
 
 describe("StatusBadge semantics", () => {
   it("keeps role=status by default and hides decorative dot from assistive technology", () => {
@@ -96,6 +245,13 @@ describe("StatusBadge semantics", () => {
     assert.doesNotMatch(body, /role="status"/);
     assert.match(body, /<span[^>]*aria-hidden="true"[^>]*><\/span>/);
     assert.match(body, /Disabled/);
+  });
+
+  it("rejects blank labels", () => {
+    assert.throws(
+      () => render(statusBadge, { props: { tone: "ok", label: "   " } }).body,
+      /label must be non-empty/,
+    );
   });
 });
 
@@ -123,6 +279,17 @@ describe("admin route accessibility", () => {
           timeoutSeconds: 120,
           state: { kind: "never_changed" },
         },
+        {
+          key: "sync_mirrors",
+          intervalSeconds: 900,
+          timeoutSeconds: 120,
+          state: {
+            kind: "changed",
+            enabled: false,
+            at: "2026-12-13T14:00:00.000Z",
+            by: "admin-0192f3b4",
+          },
+        },
       ],
     },
     permissions: {
@@ -144,7 +311,7 @@ describe("admin route accessibility", () => {
       props: { data: sampleAdminData, form: null },
     });
 
-    const tables = extractTables(body);
+    const tables = extractElements(body, "table");
     assert.equal(tables.length, 2, "expected Background Crons and Granted Permissions tables");
 
     const [cronsTable, permissionsTable] = tables;
@@ -154,7 +321,7 @@ describe("admin route accessibility", () => {
       "Schedule",
       "Status",
       "Last Changed",
-      "Action",
+      { label: "Action", align: "right" },
     ]);
     assertAccessibleTable(permissionsTable, "Granted Permissions", [
       "RPC Method",
@@ -163,23 +330,20 @@ describe("admin route accessibility", () => {
       "Origin / Expiry",
     ]);
 
-    // Cron status badges must not be polite live regions, and their decorative dots
-    // must be aria-hidden.
     assert.doesNotMatch(cronsTable, /role="status"/);
     const hiddenDots = [...cronsTable.matchAll(/<span[^>]*aria-hidden="true"[^>]*><\/span>/g)];
-    assert.equal(hiddenDots.length, 2, "expected aria-hidden decorative dot on each cron badge");
-    assert.match(cronsTable, /Enabled/);
-    assert.match(cronsTable, /Disabled \(default\)/);
+    assert.equal(hiddenDots.length, 3, "expected aria-hidden decorative dot on each cron badge");
+    assert.match(cronsTable, />Enabled</);
+    assert.match(cronsTable, />Disabled \(default\)</);
+    assert.match(cronsTable, />Disabled</);
 
-    // Toggle buttons must include cron.key in their accessible names.
-    assert.match(
+    assertSingleButton(
       cronsTable,
-      /<button[^>]*aria-label="Turn Off cron cleanup_expired_sessions"[^>]*>[\s\S]*Turn Off/,
+      { "aria-label": "Turn Off cron cleanup_expired_sessions" },
+      "Turn Off",
     );
-    assert.match(
-      cronsTable,
-      /<button[^>]*aria-label="Turn On cron prune_artifacts"[^>]*>[\s\S]*Turn On/,
-    );
+    assertSingleButton(cronsTable, { "aria-label": "Turn On cron prune_artifacts" }, "Turn On");
+    assertSingleButton(cronsTable, { "aria-label": "Turn On cron sync_mirrors" }, "Turn On");
   });
 });
 
@@ -202,35 +366,31 @@ describe("admin passkeys route accessibility", () => {
     },
   };
 
-  /**
-   * Build a regex matching a passkey removal disclosure toggle button.
-   * @param {"true" | "false"} expanded
-   * @param {string} credentialId
-   * @param {string} label
-   * @param {string} text
-   */
-  function passkeyButtonPattern(expanded, credentialId, label, text) {
-    return new RegExp(
-      `<button[^>]*aria-expanded="${expanded}"` +
-        `[^>]*aria-controls="rm-form-${credentialId}"` +
-        `[^>]*aria-label="${label}"[^>]*>[\\s\\S]*${text}`,
-    );
-  }
-
   it("exposes collapsed disclosure attributes and passkey-scoped labels by default", () => {
     const { body } = render(passkeysPage, {
       props: { data: samplePasskeysData, form: null },
     });
 
-    assert.match(
+    assertSingleButton(
       body,
-      passkeyButtonPattern("false", "cred-alpha-1234", "Remove passkey YubiKey 5C", "Remove"),
+      {
+        "aria-expanded": "false",
+        "aria-controls": "rm-form-cred-alpha-1234",
+        "aria-label": "Remove passkey YubiKey 5C",
+      },
+      "Remove",
     );
-    assert.match(
+    assertSingleButton(
       body,
-      passkeyButtonPattern("false", "cred-beta-5678", "Remove passkey Work Laptop", "Remove"),
+      {
+        "aria-expanded": "false",
+        "aria-controls": "rm-form-cred-beta-5678",
+        "aria-label": "Remove passkey Work Laptop",
+      },
+      "Remove",
     );
     assert.doesNotMatch(body, /id="rm-form-cred-alpha-1234"/);
+    assert.doesNotMatch(body, /id="rm-form-cred-beta-5678"/);
   });
 
   it("exposes expanded disclosure state and matching form id when removal form is open", () => {
@@ -244,20 +404,48 @@ describe("admin passkeys route accessibility", () => {
       },
     });
 
-    assert.match(
+    assertSingleButton(
       body,
-      passkeyButtonPattern(
-        "true",
-        "cred-alpha-1234",
-        "Cancel removing passkey YubiKey 5C",
-        "Cancel",
-      ),
+      {
+        "aria-expanded": "true",
+        "aria-controls": "rm-form-cred-alpha-1234",
+        "aria-label": "Cancel removing passkey YubiKey 5C",
+      },
+      "Cancel",
     );
     assert.match(body, /<form[^>]*id="rm-form-cred-alpha-1234"[^>]*>/);
-    assert.match(
+    assertSingleButton(
       body,
-      passkeyButtonPattern("false", "cred-beta-5678", "Remove passkey Work Laptop", "Remove"),
+      {
+        "aria-expanded": "false",
+        "aria-controls": "rm-form-cred-beta-5678",
+        "aria-label": "Remove passkey Work Laptop",
+      },
+      "Remove",
     );
+    assert.doesNotMatch(body, /id="rm-form-cred-beta-5678"/);
+  });
+
+  it("keeps removal forms collapsed after removal succeeds or when credentialId is empty", () => {
+    for (const form of [
+      { removed: true },
+      { removeCredentialId: "", removeError: "Invalid credentialId" },
+    ]) {
+      const { body } = render(passkeysPage, {
+        props: { data: samplePasskeysData, form },
+      });
+
+      assertSingleButton(
+        body,
+        {
+          "aria-expanded": "false",
+          "aria-controls": "rm-form-cred-alpha-1234",
+          "aria-label": "Remove passkey YubiKey 5C",
+        },
+        "Remove",
+      );
+      assert.doesNotMatch(body, /id="rm-form-/);
+    }
   });
 });
 
@@ -291,7 +479,7 @@ describe("machines route accessibility", () => {
       },
     });
 
-    const tables = extractTables(body);
+    const tables = extractElements(body, "table");
     assert.equal(tables.length, 1);
     assertAccessibleTable(tables[0], "Machines", [
       "machine",
@@ -334,7 +522,7 @@ describe("runs route accessibility", () => {
       },
     });
 
-    const tables = extractTables(body);
+    const tables = extractElements(body, "table");
     assert.equal(tables.length, 1);
     assertAccessibleTable(tables[0], "Runs", [
       "run",
@@ -351,16 +539,20 @@ describe("runs route accessibility", () => {
 
 describe("projects route accessibility", () => {
   /**
-   * Build a regex matching a project run fieldset with sr-only legend and scoped submit button.
+   * Assert that an isolated `<fieldset>` block contains the project's sr-only legend and
+   * WCAG 2.5.3 Label-in-Name-compliant submit button.
+   * @param {string} fieldsetHtml
    * @param {string} slug
    */
-  function projectFieldsetPattern(slug) {
-    return new RegExp(
-      `<fieldset\\b[^>]*>[\\s\\S]*?` +
-        `<legend[^>]*class="[^"]*\\bsr-only\\b[^"]*"[^>]*>Run ${slug}</legend>[\\s\\S]*?` +
-        `<button[^>]*aria-label="Run ${slug} now"[^>]*>[\\s\\S]*?Run now[\\s\\S]*?</button>` +
-        `[\\s\\S]*?</fieldset>`,
+  function assertProjectFieldset(fieldsetHtml, slug) {
+    assert.ok(slug.length > 0, "slug must be non-empty");
+    assert.match(
+      fieldsetHtml,
+      new RegExp(
+        `<legend[^>]*class="[^"]*\\bsr-only\\b[^"]*"[^>]*>Run ${escapeRegExp(slug)}</legend>`,
+      ),
     );
+    assertSingleButton(fieldsetHtml, { "aria-label": `Run now for ${slug}` }, "Run now");
   }
 
   it("wraps project run forms in fieldsets with sr-only legends and scoped submit labels", () => {
@@ -377,6 +569,7 @@ describe("projects route accessibility", () => {
               repository: "lorenzolfm/ci",
               githubRepoId: "1001",
               visibility: "public",
+              mode: "gate",
               labels: ["nix"],
               trustedAuthors: ["lorenzolfm"],
               allowForks: false,
@@ -392,6 +585,7 @@ describe("projects route accessibility", () => {
               repository: "lorenzolfm/garimpo",
               githubRepoId: "1002",
               visibility: "public",
+              mode: "gate",
               labels: [],
               trustedAuthors: ["lorenzolfm"],
               allowForks: false,
@@ -407,7 +601,9 @@ describe("projects route accessibility", () => {
       },
     });
 
-    assert.match(body, projectFieldsetPattern("ci"));
-    assert.match(body, projectFieldsetPattern("garimpo"));
+    const fieldsets = extractElements(body, "fieldset");
+    assert.equal(fieldsets.length, 2, "expected one run fieldset per project");
+    assertProjectFieldset(fieldsets[0], "ci");
+    assertProjectFieldset(fieldsets[1], "garimpo");
   });
 });

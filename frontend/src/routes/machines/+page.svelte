@@ -1,13 +1,13 @@
 <script lang="ts">
   import { invalidate } from "$app/navigation";
-  import { DataTable, type DataTableColumn } from "$lib/components/ui";
+  import { DataTable, type DataTableColumns } from "$lib/components/ui";
   import { formatMib, workerStatusTone } from "$lib/machines";
   import { formatTime } from "$lib/runs";
   import type { PageData } from "./$types";
 
   const REFRESH_MS = 5_000;
 
-  const machineColumns: readonly DataTableColumn[] = [
+  const machineColumns: DataTableColumns = [
     { label: "machine" },
     { label: "status" },
     { label: "platform" },

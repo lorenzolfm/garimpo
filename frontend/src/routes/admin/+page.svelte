@@ -1,14 +1,21 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import { DataTable, StatusBadge, type DataTableColumn } from "$lib/components/ui";
+  import {
+    DataTable,
+    StatusBadge,
+    type DataTableColumns,
+    type StatusTone,
+  } from "$lib/components/ui";
   import { formatDuration, formatTimestamp, shortId } from "$lib/format";
   import type { ActionData, PageData } from "./$types";
+
+  type CronState = Extract<PageData["crons"], { status: "ok" }>["items"][number]["state"];
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let togglingKey = $state<string | null>(null);
 
-  const cronColumns: readonly DataTableColumn[] = [
+  const cronColumns: DataTableColumns = [
     { label: "Cron Key" },
     { label: "Schedule" },
     { label: "Status" },
@@ -16,12 +23,28 @@
     { label: "Action", align: "right" },
   ];
 
-  const permissionColumns: readonly DataTableColumn[] = [
+  const permissionColumns: DataTableColumns = [
     { label: "RPC Method" },
     { label: "State" },
     { label: "Granted" },
     { label: "Origin / Expiry" },
   ];
+
+  function assertNever(value: never): never {
+    throw new Error(`Unexpected variant: ${String(value)}`);
+  }
+
+  function cronStatusBadge(state: CronState): { tone: StatusTone; label: string } {
+    if (state.kind === "never_changed") {
+      return { tone: "neutral", label: "Disabled (default)" };
+    }
+    if (state.kind === "changed") {
+      return state.enabled
+        ? { tone: "ok", label: "Enabled" }
+        : { tone: "neutral", label: "Disabled" };
+    }
+    return assertNever(state);
+  }
 </script>
 
 <section class="space-y-8">
@@ -186,6 +209,8 @@
       <DataTable caption="Background Crons" columns={cronColumns}>
         {#each data.crons.items as cron (cron.key)}
           {@const isEnabled = cron.state.kind === "changed" && cron.state.enabled}
+          {@const badge = cronStatusBadge(cron.state)}
+          {@const isToggling = togglingKey === cron.key}
           <tr class="hover:bg-zinc-900/50">
             <td class="px-4 py-3.5 font-mono text-xs text-zinc-100">{cron.key}</td>
             <td class="px-4 py-3.5 font-mono text-xs text-zinc-400">
@@ -194,16 +219,7 @@
               timeout {formatDuration(cron.timeoutSeconds)}
             </td>
             <td class="px-4 py-3.5">
-              <StatusBadge
-                tone={isEnabled ? "ok" : "neutral"}
-                label={isEnabled
-                  ? "Enabled"
-                  : cron.state.kind === "never_changed"
-                    ? "Disabled (default)"
-                    : "Disabled"}
-                live={false}
-                size="sm"
-              />
+              <StatusBadge tone={badge.tone} label={badge.label} live={false} size="sm" />
             </td>
             <td class="px-4 py-3.5 text-xs text-zinc-400">
               {#if cron.state.kind === "never_changed"}
@@ -231,8 +247,12 @@
                 <input type="hidden" name="enabled" value={isEnabled ? "false" : "true"} />
                 <button
                   type="submit"
-                  disabled={togglingKey === cron.key}
-                  aria-label={isEnabled ? `Turn Off cron ${cron.key}` : `Turn On cron ${cron.key}`}
+                  disabled={isToggling}
+                  aria-label={isToggling
+                    ? `Saving... cron ${cron.key}`
+                    : isEnabled
+                      ? `Turn Off cron ${cron.key}`
+                      : `Turn On cron ${cron.key}`}
                   class={isEnabled
                     ? "rounded border border-rose-500/40 bg-rose-500/10 px-3 py-1 text-xs " +
                       "font-medium text-rose-300 transition-colors hover:bg-rose-500/20 " +
@@ -241,7 +261,7 @@
                       "text-xs font-medium text-emerald-300 transition-colors " +
                       "hover:bg-emerald-500/20 disabled:opacity-50"}
                 >
-                  {#if togglingKey === cron.key}
+                  {#if isToggling}
                     Saving...
                   {:else}
                     {isEnabled ? "Turn Off" : "Turn On"}

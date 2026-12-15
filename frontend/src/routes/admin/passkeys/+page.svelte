@@ -25,14 +25,21 @@
   let addError = $state<string | null>(null);
   let addSuccess = $state<string | null>(null);
 
-  let openRemoveId = $state<string | null | undefined>(undefined);
-  const activeRemoveId = $derived(
-    openRemoveId !== undefined
-      ? openRemoveId
-      : form?.removed
-        ? null
-        : (form?.removeCredentialId ?? null),
-  );
+  type RemoveDisclosureOverride =
+    | { readonly forForm: ActionData; readonly state: "closed" }
+    | { readonly forForm: ActionData; readonly state: "open"; readonly credentialId: string };
+
+  let removeOverride = $state.raw<RemoveDisclosureOverride | null>(null);
+  const activeRemoveId = $derived.by((): string | null => {
+    if (removeOverride !== null && removeOverride.forForm === form) {
+      return removeOverride.state === "open" ? removeOverride.credentialId : null;
+    }
+    if (form?.removed) {
+      return null;
+    }
+    const serverCredentialId = form?.removeCredentialId;
+    return serverCredentialId ? serverCredentialId : null;
+  });
   let removeSecondFactorKind = $state<"none" | "totp" | "recovery">("none");
   let removing = $state(false);
 
@@ -40,14 +47,11 @@
     if (!data.passkeys.ok || data.passkeys.items.length === 0) {
       stepUpKind = "password";
     }
-    if (form?.removeCredentialId) {
-      openRemoveId = form.removeCredentialId;
-    }
+  });
+
+  $effect(() => {
     if (form?.removeSecondFactorKind) {
       removeSecondFactorKind = form.removeSecondFactorKind;
-    }
-    if (form?.removed) {
-      openRemoveId = null;
     }
   });
 
@@ -229,7 +233,9 @@
                   ? `Cancel removing passkey ${passkey.name}`
                   : `Remove passkey ${passkey.name}`}
                 onclick={() => {
-                  openRemoveId = isRemoveOpen ? null : passkey.credentialId;
+                  removeOverride = isRemoveOpen
+                    ? { forForm: form, state: "closed" }
+                    : { forForm: form, state: "open", credentialId: passkey.credentialId };
                 }}
                 class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-1 text-xs
                        font-medium text-rose-300 transition-colors hover:bg-rose-500/20"
@@ -247,6 +253,7 @@
                   removing = true;
                   return async ({ update }) => {
                     removing = false;
+                    removeOverride = null;
                     await update();
                   };
                 }}
