@@ -107,6 +107,9 @@ Additional `dev` commands (`dev help` lists all):
 - `dev migrate`: run pending migrations on local Postgres
 - `dev mutants`: run `cargo mutants` on nextest
 - `dev fuzz <target | all>`: run `libFuzzer` against `fuzz/corpus`
+- `dev publish`: push the three images of a clean `HEAD` to GHCR, tagged with the commit.
+  On `main`, CI runs it once `nix` passes, then deploys `garimpo` and `garimpo-web`
+  through an auto-merged homelab pull request; `garimpo-worker` is bumped by hand
 
 ## Repository Guardrails
 

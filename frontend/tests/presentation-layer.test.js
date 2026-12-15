@@ -279,6 +279,8 @@ describe("SSR rendering of unified labels and alerts", () => {
           pageTitle: "Runs",
           runs: [run],
           slugs: { 1: "garimpo" },
+          show: 100,
+          paging: { state: "complete" },
           problem: null,
         },
       },
