@@ -99,9 +99,10 @@ system, for example `x86_64-linux` or `aarch64-darwin`):
 - CI `dev lint`: `dev lint` (`statix`, `deadnix`, `buf`, `ast-grep`, comments, layers;
   CI runs `dev lint --against HEAD^1`)
 - Scheduled `dev vulnix`: `dev vulnix` (runtime closure NVD vulnerability scan)
-- Scheduled `properties`:
-  `PROPTEST_RNG_SEED=<seed> PROPTEST_CASES=2048 dev test --profile sweep`
-  (weekly randomized property test sweep; use the failing CI seed to reproduce locally)
+- The weekly `properties` sweep uses 2048 base cases. To replay a failure in the dev shell,
+  copy the logged `PROPTEST_RNG_SEED=… PROPTEST_CASES=… dev test --profile sweep` command.
+  Manual sweeps start at the normal 256-case budget because tests check generated coverage.
+  Some tests double the base count, so twice that count must fit in a `u32`.
 
 Additional `dev` commands (`dev help` lists all):
 

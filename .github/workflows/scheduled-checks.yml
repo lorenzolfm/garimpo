@@ -6,17 +6,13 @@ on:
   workflow_dispatch:
     inputs:
       proptest_cases:
-        description: Number of proptest cases for randomized sweep (>= 1)
+        description: Base proptest case count (256 to 2147483647)
         type: string
         required: false
         default: '2048'
 
 permissions:
   contents: read
-
-concurrency:
-  group: scheduled-checks-${{ github.ref }}
-  cancel-in-progress: false
 
 jobs:
   security-scan:
@@ -137,6 +133,9 @@ jobs:
           ./scripts/harden-public-repos.sh --check
 
   properties:
+    concurrency:
+      group: scheduled-properties-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: >-
       ${{
         (vars.SELF_HOSTED_RUNNER != ''
@@ -150,7 +149,6 @@ jobs:
       contents: read
     steps:
       - name: Validate workflow inputs
-        id: validate
         env:
           SELF_HOSTED_RUNNER: ${{ vars.SELF_HOSTED_RUNNER }}
           PROPTEST_CASES: ${{ inputs.proptest_cases || '2048' }}
@@ -163,10 +161,12 @@ jobs:
               exit 1
             fi
           fi
-          if [[ ! "$PROPTEST_CASES" =~ ^[1-9][0-9]*$ ]]; then
-            echo "proptest_cases must be a positive integer, got: $PROPTEST_CASES" >&2
+          if [[ ! "$PROPTEST_CASES" =~ ^[1-9][0-9]{0,9}$ ]] ||
+             (( PROPTEST_CASES < 256 || PROPTEST_CASES > 2147483647 )); then
+            echo "proptest_cases must be a decimal integer from 256 to 2147483647" >&2
             exit 1
           fi
+          echo "PROPTEST_CASES=$PROPTEST_CASES" >> "$GITHUB_ENV"
 
       - id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -205,8 +205,6 @@ jobs:
           save: false
 
       - name: Property tests on a random seed
-        env:
-          PROPTEST_CASES: ${{ inputs.proptest_cases || '2048' }}
         run: |
           set -euo pipefail
           seed=$(od --address-radix=n --read-bytes=8 --format=u8 /dev/urandom \
