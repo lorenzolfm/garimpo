@@ -7,6 +7,7 @@
     isTerminalRun,
     shortSha,
     stateTone,
+    streamBadgeClass,
     type JobView,
     type LogChunkView,
     type LogStreamName,
@@ -19,6 +20,7 @@
     hasJobLogOutput,
     joinJobLogText,
     LogChunkDecoder,
+    segmentStreamBadge,
     type JobLog,
   } from "$lib/run-log";
   import {
@@ -40,7 +42,7 @@
   const PENDING_CHUNKS_MAX = 256;
   const LOG_CLASS =
     "max-h-[65vh] overflow-auto bg-zinc-950 px-4 py-3 font-mono text-xs leading-relaxed " +
-    "whitespace-pre-wrap break-all";
+    "whitespace-pre-wrap break-all focus-visible:-outline-offset-2";
 
   function placeholder(state: string): string {
     return state === "queued" ? "Waiting for a worker…" : "No output yet.";
@@ -338,9 +340,9 @@
     <div class="flex flex-wrap items-center gap-3">
       <span class="font-mono text-xs text-fg-secondary" aria-live="polite">
         {#if connection === "live"}
-          <span class="text-emerald-400">●</span> live
+          <span class="text-emerald-400" aria-hidden="true">●</span> live
         {:else if connection === "retrying"}
-          <span class="text-amber-400">●</span> reconnecting
+          <span class="text-amber-400" aria-hidden="true">●</span> reconnecting
         {:else if connection === "ended"}
           stream ended
         {:else}
@@ -485,13 +487,17 @@
         <p class="border-b border-zinc-800 px-4 py-2 text-xs text-zinc-300">{job.summary}</p>
       {/if}
       <div class="relative">
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <pre
           bind:this={panes[job.id]}
-          tabindex="-1"
           onscroll={(event) => onScroll(job, event.currentTarget)}
           class={LOG_CLASS}
-          aria-label={`log of ${job.name}`}>{#if log}{#each log.segments as part, i (i)}<span
-                class={streamClass(part.stream)}>{part.text}</span
+          role="region"
+          aria-label={`log of ${job.name}`}
+          tabindex="0">{#if log}{#each log.segments as part, i (i)}{@const badge =
+                segmentStreamBadge(log.segments, i)}<span class={streamClass(part.stream)}
+                >{#if badge}<span class={streamBadgeClass(badge.stream)}>{badge.label}</span
+                  >{" "}{/if}{part.text}</span
               >{/each}{:else}<span class="text-fg-muted">{placeholder(job.state)}</span>{/if}</pre>
         {#if unfollowed[job.id]}
           <button
