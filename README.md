@@ -7,8 +7,29 @@ Self-hosted Rust + Nix CI, continuous fuzzing and mutation testing for `lorenzol
 1. **Order-of-magnitude faster PR CI** (target: 1–3 min per PR instead of 10–90 min) at **$0/month** marginal infra cost.
 2. **Homelab-first self-hosted execution:** Reuse existing homelab hardware (`homelab-2` + LAN Attic binary cache + Tailscale/VPS networking) without interfering with the `nixos` workstation during work hours.
 3. **Nightly batch jobs on `garimpo`:** Move heavy `libFuzzer` and full `cargo-mutants` sweeps off GitHub Actions into `garimpo`'s nightly scheduler.
-4. **Zero DoS / untrusted-code exposure on self-hosted machines:** Never execute fork PRs or PRs not authored by `lorenzolfm` on self-hosted runners.
+4. **Zero DoS / untrusted-code exposure on self-hosted machines:** Never execute fork PRs on self-hosted runners (same-repo PRs, including trusted repo bots, run on `homelab-2` while only `lorenzolfm` writes code here; #203 tracks a multi-contributor trust policy).
 5. **Single source of truth for Rust + Nix CI:** Eliminate duplicating workflow fixes across `elo`, `serialmint`, `scaffold`, `lune`, `pg-state-machine`, `wt`, etc.
+
+## Onboarding a Repository
+
+Adding a repository to `garimpo` takes two steps — and configuration always stays in git (`garimpo` never enrolls a repository on its own):
+
+1. **Give the GitHub App access once.** In GitHub (`Settings → Applications → Installed GitHub Apps → garimpo → Configure`), grant repository access to **All repositories** (recommended, so you never repeat this step — `garimpo` still refuses any repository not declared in `projects.toml`) or add the specific repository.
+2. **Add one entry in `projects.toml` in git** (`lorenzolfm/homelab` `apps/garimpo/`):
+
+   ```toml
+   [[projects]]
+   slug = "my-repo"
+   repo = "lorenzolfm/my-repo"
+   ```
+
+   Both `github_repo_id` and `installation_id` are optional: when omitted, `garimpo` reads them from the GitHub App installation at startup/reload and logs them. Open `/projects` to:
+
+   - see any declared repository the App cannot see (which fails loudly instead of silently),
+   - copy the exact ready-to-paste `[[projects]]` block for any repository visible to the App that is not yet declared, and
+   - verify per project whether its root flake exposed `checks.x86_64-linux` on the last run.
+
+See the [GitOps Runbook](docs/gitops-runbook.md) for the full `projects.toml` reference and machine enrollment commands.
 
 ## Documents
 
@@ -25,6 +46,6 @@ See GitHub Issues for active tracking:
 1. **Unblock private repos** — fix GitHub Actions billing/spending limit.
 2. **Immediate workflow fixes** — fix `**/*.rs` cache-key busting, wire up Attic, cache `mutants` builds, stop over-fragmenting VMs.
 3. **Move batch fuzzing & full mutants to `garimpo`** — immediately cut `scaffold` (~273 min/run fuzz) and `serialmint`/`garimpo`/`elo` (60–90m mutants).
-4. **Scale & harden `homelab-2` self-hosted runners** — persistent warm `/nix/store`, right-sized resources, multi-repo runner strategy (free GitHub Org vs. JIT webhook spawner), and strict fork/author security guardrails.
+4. **Scale & harden `homelab-2` self-hosted runners** — persistent warm `/nix/store`, right-sized resources, multi-repo runner strategy (free GitHub Org vs. JIT webhook spawner), and strict fork-PR security guardrails.
 5. **Unify Rust + Nix CI across all repos** — evaluate reusable workflows + shared Nix CI flake vs. `buildbot-nix` vs. custom Nix-native GitHub Checks daemon.
 6. **Optional desktop idle overflow & multi-arch (`lune`)** — keep workstation untouched during work hours; evaluate idle/off-hours `garimpo` capacity and MacBook remote builder for `aarch64-darwin`/`aarch64-linux`.
