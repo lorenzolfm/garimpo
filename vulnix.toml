@@ -14,3 +14,33 @@ comment = [
   "Disputed, and AArch64 only: -fstack-protector leaves dynamically sized locals unguarded there.",
   "The published image is x86_64. gcc is in the closure for its runtime libraries.",
 ]
+
+["ada"]
+cve = ["CVE-2024-9410"]
+until = "2027-02-09"
+comment = [
+  "The record is for the Ada.cx web service. This ada is the URL parser that Node links.",
+]
+
+["brotli"]
+cve = ["CVE-2026-111497"]
+until = "2027-02-09"
+comment = [
+  "Fixed in 1.2.1, the version that Node links.",
+]
+
+["sqlite"]
+cve = ["CVE-2026-119586"]
+until = "2027-02-09"
+comment = [
+  "Only the .recover command of the sqlite3 shell is affected. Node links the library,",
+  "and checkImage refuses the web image if it holds the shell.",
+]
+
+["zlib"]
+cve = ["CVE-2023-6992", "CVE-2026-27820"]
+until = "2027-02-09"
+comment = [
+  "CVE-2023-6992 is in Cloudflare's fork, and its record says upstream is not affected.",
+  "CVE-2026-27820 is in the zlib gem of Ruby.",
+]

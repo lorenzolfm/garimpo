@@ -887,6 +887,9 @@ pub async fn run(
                         message.address = message.address().get(),
                         message.kind = handling,
                         message.tries = message.tries().get(),
+                        run_id = tracing::field::Empty,
+                        job_id = tracing::field::Empty,
+                        project = tracing::field::Empty,
                     );
                     let (context, writes) = (context.clone(), writes.clone());
                     let delivery = async move {

@@ -78,36 +78,8 @@ jobs:
           fi
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
-  attest:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-
-    steps:
-      - name: Validate image digest
-        id: digest
-        env:
-          DIGEST: ${{ needs.build.outputs.digest }}
-        run: |
-          set -euo pipefail
-          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "build job output digest is missing or malformed: $DIGEST" >&2
-            exit 1
-          fi
-          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
-
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
-        with:
-          subject-name: docker.io/lorenzolfm/garimpo-site
-          subject-digest: ${{ steps.digest.outputs.digest }}
-
   deploy:
-    needs: [build, attest]
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

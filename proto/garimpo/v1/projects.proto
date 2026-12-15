@@ -132,7 +132,7 @@ message DomainProject {
   string slug = 3;
   string github_owner = 4;
   string github_repo = 5;
-  int64 github_repo_id = 6;
+  optional int64 github_repo_id = 6;
   optional int64 installation_id = 7;
   string default_branch = 8;
   ProjectVisibility visibility = 9;
@@ -146,6 +146,7 @@ message DomainProject {
   google.protobuf.Timestamp created_at = 17;
   google.protobuf.Timestamp updated_at = 18;
   bool managed_in_git = 19;
+  ProjectMode mode = 20;
 }
 
 message Target {
