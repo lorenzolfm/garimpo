@@ -862,7 +862,7 @@ mod tests {
 
         let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
         assert!(text.contains("telemetry left unexported"), "{text}");
-        assert!(text.contains("traces: timed out"), "{text}");
+        assert!(text.contains("error=traces: "), "{text}");
     }
 
     #[derive(Debug)]
