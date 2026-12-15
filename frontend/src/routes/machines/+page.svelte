@@ -3,6 +3,7 @@
   import {
     AlertBanner,
     DataTable,
+    LiveRefreshControl,
     PageHeader,
     StatusBadge,
     SurfaceCard,
@@ -26,10 +27,36 @@
   ];
 
   let { data }: { data: PageData } = $props();
+  let paused = $state(false);
+  let refreshing = false;
+
+  async function refresh() {
+    if (refreshing) {
+      return;
+    }
+    refreshing = true;
+    try {
+      await invalidate("garimpo:machines");
+    } catch (caught) {
+      console.error("Refreshing machines failed:", caught);
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function togglePause() {
+    paused = !paused;
+    if (!paused) {
+      void refresh();
+    }
+  }
 
   $effect(() => {
+    if (paused) {
+      return;
+    }
     const timer = setInterval(() => {
-      void invalidate("garimpo:machines");
+      void refresh();
     }, REFRESH_MS);
     return () => clearInterval(timer);
   });
@@ -45,6 +72,9 @@
       garimpo admin pairing-token create
     </code>
     ).
+    {#snippet status()}
+      <LiveRefreshControl {paused} onToggle={togglePause} onRefresh={() => void refresh()} />
+    {/snippet}
   </PageHeader>
 
   {#if data.problem}

@@ -161,7 +161,7 @@
     <SectionHeading title="Registered Passkeys" />
 
     {#if form?.removed}
-      <AlertBanner tone="success">Passkey removed.</AlertBanner>
+      <AlertBanner tone="ok">Passkey removed.</AlertBanner>
     {/if}
 
     {#if form?.removeError}
@@ -292,7 +292,7 @@
       {/if}
 
       {#if addSuccess}
-        <AlertBanner tone="success">{addSuccess}</AlertBanner>
+        <AlertBanner tone="ok">{addSuccess}</AlertBanner>
       {/if}
 
       <form onsubmit={handleAddPasskey} class="space-y-4">

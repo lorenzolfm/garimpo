@@ -10,5 +10,8 @@ ctutils = { workspace = true }
 getrandom = { workspace = true }
 zeroize = { workspace = true }
 
+[dev-dependencies]
+doctest_macros = { workspace = true }
+
 [lints]
 workspace = true

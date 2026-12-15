@@ -134,7 +134,8 @@
               <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-secondary">
                 <a
                   href={`https://github.com/${project.repository}`}
-                  class="font-mono text-fg-secondary transition-colors hover:text-fg-primary"
+                  class="inline-flex min-h-7 items-center py-1 font-mono text-fg-secondary
+                         transition-colors hover:text-fg-primary"
                   rel="noreferrer"
                   target="_blank">{project.repository}</a
                 >

@@ -4,6 +4,7 @@
     AlertBanner,
     Button,
     DataTable,
+    LiveRefreshControl,
     PageHeader,
     StatusBadge,
     SurfaceCard,
@@ -28,6 +29,8 @@
   let { data }: { data: PageData } = $props();
 
   let now = $state(new Date());
+  let paused = $state(false);
+  let refreshing = false;
   let loadingOlder = $state(false);
   let loadOlderError = $state<string | null>(null);
   let sentinel: HTMLElement | undefined = $state();
@@ -70,13 +73,37 @@
     return () => observer.disconnect();
   });
 
+  async function refresh() {
+    if (refreshing || loadingOlder) {
+      return;
+    }
+    now = new Date();
+    refreshing = true;
+    try {
+      await invalidate("garimpo:runs");
+    } catch (caught) {
+      console.error("Refreshing runs failed:", caught);
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function togglePause() {
+    paused = !paused;
+    if (!paused) {
+      now = new Date();
+      void refresh();
+    }
+  }
+
   $effect(() => {
+    if (paused) {
+      return;
+    }
     const timer = setInterval(() => {
       now = new Date();
-      if (!loadingOlder && data.runs.some((run) => !isTerminalRun(run.state))) {
-        invalidate("garimpo:runs").catch((caught) => {
-          console.error("Refreshing runs failed:", caught);
-        });
+      if (data.runs.some((run) => !isTerminalRun(run.state))) {
+        void refresh();
       }
     }, REFRESH_MS);
     return () => clearInterval(timer);
@@ -87,7 +114,10 @@
   <PageHeader title="Runs">
     Every run, newest first. Older runs load as you scroll.
     {#snippet status()}
-      <Button href="/projects" variant="primary" size="sm">Run a project</Button>
+      <div class="flex flex-wrap items-center gap-3">
+        <LiveRefreshControl {paused} onToggle={togglePause} onRefresh={() => void refresh()} />
+        <Button href="/projects" variant="primary" size="sm" class="min-h-9">Run a project</Button>
+      </div>
     {/snippet}
   </PageHeader>
 
@@ -104,7 +134,8 @@
           <td class="px-4 py-2.5 font-mono">
             <a
               href={`/runs/${run.id}`}
-              class="text-accent transition-colors hover:text-accent-hover"
+              class="inline-flex min-h-7 min-w-7 items-center py-1 text-accent transition-colors
+                     hover:text-accent-hover"
             >
               #{run.id}
             </a>

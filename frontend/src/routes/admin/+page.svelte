@@ -67,10 +67,11 @@
         <SectionHeading title="Account" />
         <p class="mt-3 break-all font-mono text-xs text-fg-primary">{data.publicId}</p>
       </div>
-      <div class="mt-5">
+      <div class="mt-4">
         <a
           href="/admin/password"
-          class="text-xs font-medium text-accent transition-colors hover:text-accent-hover"
+          class="inline-flex min-h-9 items-center text-xs font-medium text-accent transition-colors
+                 hover:text-accent-hover"
         >
           Change password &rarr;
         </a>
@@ -84,10 +85,11 @@
           Enroll an authenticator app, generate recovery codes, or remove TOTP.
         </p>
       </div>
-      <div class="mt-5">
+      <div class="mt-4">
         <a
           href="/admin/totp"
-          class="text-xs font-medium text-accent transition-colors hover:text-accent-hover"
+          class="inline-flex min-h-9 items-center text-xs font-medium text-accent transition-colors
+                 hover:text-accent-hover"
         >
           Manage TOTP &rarr;
         </a>
@@ -106,10 +108,11 @@
           <p class="mt-3 text-xs text-status-error-text">{data.passkeys.message}</p>
         {/if}
       </div>
-      <div class="mt-5">
+      <div class="mt-4">
         <a
           href="/admin/passkeys"
-          class="text-xs font-medium text-accent transition-colors hover:text-accent-hover"
+          class="inline-flex min-h-9 items-center text-xs font-medium text-accent transition-colors
+                 hover:text-accent-hover"
         >
           Manage passkeys &rarr;
         </a>
@@ -141,7 +144,7 @@
     {/if}
 
     {#if form?.cronSuccess}
-      <AlertBanner tone="success">
+      <AlertBanner tone="ok">
         Cron
         <code
           class="rounded-control border border-status-ok-border bg-canvas/40 px-1.5 py-0.5 font-mono

@@ -50,7 +50,7 @@
   {/if}
 
   {#if form?.success}
-    <AlertBanner tone="success">Password updated successfully.</AlertBanner>
+    <AlertBanner tone="ok">Password updated successfully.</AlertBanner>
   {/if}
 
   <SurfaceCard as="section">
