@@ -1,6 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { invalidateAll } from "$app/navigation";
+  import { AlertBanner } from "$lib/components/ui";
   import { formatTimestamp, shortId } from "$lib/format";
   import {
     createPasskeyCredential,
@@ -204,9 +205,7 @@
     {/if}
 
     {#if !data.passkeys.ok}
-      <div class="rounded-lg border border-rose-500/40 bg-rose-950/40 p-4 text-sm text-rose-200">
-        {data.passkeys.message}
-      </div>
+      <AlertBanner tone="error">{data.passkeys.message}</AlertBanner>
     {:else if data.passkeys.items.length === 0}
       <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-zinc-400">
         No passkeys registered yet.

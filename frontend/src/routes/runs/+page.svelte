@@ -1,6 +1,6 @@
 <script lang="ts">
   import { goto, invalidate } from "$app/navigation";
-  import { DataTable, type DataTableColumns } from "$lib/components/ui";
+  import { AlertBanner, DataTable, type DataTableColumns } from "$lib/components/ui";
   import { formatDuration, formatTime, isTerminalRun, shortSha, stateTone } from "$lib/runs";
   import type { PageData } from "./$types";
 
@@ -93,9 +93,7 @@
   </div>
 
   {#if data.problem !== null}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      Could not list runs: {data.problem}
-    </p>
+    <AlertBanner tone="error">Could not list runs: {data.problem}</AlertBanner>
   {:else if data.runs.length === 0}
     <p class="text-sm text-zinc-400">No runs yet.</p>
   {:else}
