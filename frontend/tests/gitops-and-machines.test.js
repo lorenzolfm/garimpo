@@ -26,7 +26,7 @@ let ProjectMode;
 before(async () => {
   vite = await createServer({
     logLevel: "error",
-    server: { middlewareMode: true, hmr: false },
+    server: { middlewareMode: true, hmr: false, ws: false },
     appType: "custom",
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
@@ -246,6 +246,8 @@ describe("shadow mode on runs and projectSummaries", () => {
         data: {
           pageTitle: "Runs",
           problem: null,
+          show: 100,
+          paging: { state: "complete" },
           projects: {
             1: { slug: "garimpo", mode: "gate" },
             2: { slug: "nix-infra", mode: "shadow" },

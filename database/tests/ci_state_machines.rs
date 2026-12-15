@@ -3243,3 +3243,70 @@ async fn find_github_webhook_run_for_commit_uses_covering_index() {
         generic_plan.join("\n")
     );
 }
+
+#[tokio::test]
+async fn list_runs_pages_newest_first_by_id_until_the_oldest_run() {
+    let setup = Setup::new().await;
+    let project = create_sample_project(&setup.database).await.unwrap();
+    for sha in ["a", "b", "c", "d", "e"] {
+        let run_input = database::queries::ci_runs::CreateRunInput {
+            project_id: project.id,
+            trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+            head_sha: database::types::ci::GitCommit::parse(sha.repeat(40)).unwrap(),
+            actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+            jobs: vec![
+                job_spec("nix-eval", database::types::ci::JobKind::NixEval, vec![], 1).unwrap(),
+            ],
+        };
+        let created = setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::create_run(connection, &run_input).await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(created, database::queries::ci_runs::CreateRunOutcome::Created(_)));
+    }
+
+    let limit = std::num::NonZeroU16::new(2).unwrap();
+    let mut before_id = None;
+    let mut pages: Vec<Vec<database::types::RunId>> = Vec::new();
+    for _ in 0..4 {
+        let page = setup
+            .database
+            .read(async |connection| {
+                database::queries::ci_runs::list_runs(connection, None, before_id, limit).await
+            })
+            .await
+            .unwrap();
+        pages.push(page.rows().iter().map(|run| run.id).collect());
+        before_id = page.more_after().map(|run| run.id);
+        if before_id.is_none() {
+            break;
+        }
+    }
+    let page_sizes: Vec<usize> = pages.iter().map(Vec::len).collect();
+    assert_eq!(page_sizes, vec![2, 2, 1]);
+    let all: Vec<database::types::RunId> = pages.concat();
+    let mut sorted = all.clone();
+    sorted.sort_by(|left, right| right.cmp(left));
+    sorted.dedup();
+    assert_eq!(all, sorted, "pages run newest first with no repeats or gaps");
+
+    let other = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::list_runs(
+                connection,
+                Some(database::types::ProjectId::try_from(*project.id + 1).unwrap()),
+                None,
+                limit,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(other.rows().len(), 0);
+    assert!(other.more_after().is_none());
+}

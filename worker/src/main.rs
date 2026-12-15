@@ -1,4 +1,5 @@
 use std::io::Write as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 fn main() -> std::process::ExitCode {
     let args = std::env::args_os().skip(1);
@@ -9,15 +10,18 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         },
     };
+    let log_format = match garimpo_worker::logging::log_format_from_env() {
+        Ok(format) => format,
+        Err(error) => {
+            drop(writeln!(std::io::stderr().lock(), "{error}"));
+            return std::process::ExitCode::from(2);
+        },
+    };
 
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::builder()
-                .with_default_directive(tracing::level_filters::LevelFilter::INFO.into())
-                .from_env_lossy(),
-        )
-        .init();
+    let filter = tracing_subscriber::EnvFilter::builder()
+        .with_default_directive(tracing::level_filters::LevelFilter::INFO.into())
+        .from_env_lossy();
+    garimpo_worker::logging::subscriber(log_format, filter, std::io::stderr).init();
 
     if let Err(error) = garimpo_worker::run(&command, &mut std::io::stdout().lock()) {
         drop(writeln!(std::io::stderr().lock(), "garimpo-worker: {error}"));

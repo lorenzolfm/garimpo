@@ -1,25 +1,44 @@
 import {
-  RUNS_LIMIT,
+  collectRunsPages,
   grpcProblem,
   projectSummaries,
   runView,
   type ProjectSummary,
 } from "$lib/server/ci";
 import { control, unary } from "$lib/server/grpc";
+import { parseRunsShow, runsPaging, type RunsPaging } from "$lib/runs";
 import type { PageServerLoad } from "./$types";
 
-export const load: PageServerLoad = async ({ depends }) => {
+export const load: PageServerLoad = async ({ depends, url }) => {
   depends("garimpo:runs");
+  const show = parseRunsShow(url.searchParams.get("show"));
   try {
     const client = control();
-    const [response, projects] = await Promise.all([
-      unary(client, client.listRuns, { limit: RUNS_LIMIT }),
+    const [{ runs, hasOlder }, projects] = await Promise.all([
+      collectRunsPages(show, (request, timeoutMs) =>
+        unary(client, client.listRuns, request, { timeoutMs }),
+      ),
       projectSummaries(),
     ]);
-    return { pageTitle: "Runs", runs: response.runs.map(runView), projects, problem: null };
+    const paging: RunsPaging = runsPaging(show, hasOlder);
+    return {
+      pageTitle: "Runs",
+      runs: runs.map(runView),
+      projects,
+      show,
+      paging,
+      problem: null as null,
+    };
   } catch (caught) {
     console.error("ListRuns failed:", caught);
     const projects: Record<string, ProjectSummary> = {};
-    return { pageTitle: "Runs", runs: [], projects, problem: grpcProblem(caught) };
+    return {
+      pageTitle: "Runs",
+      runs: [],
+      projects,
+      show,
+      paging: null as null,
+      problem: grpcProblem(caught),
+    };
   }
 };
