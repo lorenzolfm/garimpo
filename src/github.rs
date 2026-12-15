@@ -471,6 +471,10 @@ async fn report_job_check_run_inner(
         },
     };
 
+    if stage == features::github::CheckRunStage::Queued {
+        assert!(check_context.job.github_check_run_id.is_none());
+    }
+    assert_shadow_check_state(mode, &check_state);
     let outcome = if let Some(check_run_id) = check_context.job.github_check_run_id {
         let request = crate::github::client::UpdateCheckRunRequest {
             details_url,

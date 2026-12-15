@@ -776,12 +776,77 @@ struct CachedToken {
     expires_at: tokio::time::Instant,
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RepoCacheKey {
+    owner_lower: String,
+    repo_lower: String,
+}
+
+impl RepoCacheKey {
+    fn new(
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
+    ) -> Self {
+        Self {
+            owner_lower: owner.as_str().to_ascii_lowercase(),
+            repo_lower: repo.as_str().to_ascii_lowercase(),
+        }
+    }
+}
+
 struct CachedRepoValue<T> {
     value: T,
     cached_at: tokio::time::Instant,
 }
 
-type RepoCache<T> = std::collections::BTreeMap<(String, String), CachedRepoValue<T>>;
+struct BoundedRepoCache<T, const MAX_ENTRIES: usize> {
+    entries: std::collections::BTreeMap<RepoCacheKey, CachedRepoValue<T>>,
+}
+
+impl<T, const MAX_ENTRIES: usize> BoundedRepoCache<T, MAX_ENTRIES> {
+    const fn new() -> Self {
+        const {
+            assert!(MAX_ENTRIES > 0);
+        }
+        Self { entries: std::collections::BTreeMap::new() }
+    }
+
+    fn get(&self, key: &RepoCacheKey) -> Option<T>
+    where
+        T: Copy,
+    {
+        assert!(self.entries.len() <= MAX_ENTRIES);
+        self.entries.get(key).map(|entry| entry.value)
+    }
+
+    fn insert(&mut self, key: RepoCacheKey, value: T, now: tokio::time::Instant) {
+        assert!(self.entries.len() <= MAX_ENTRIES);
+        if !self.entries.contains_key(&key) && self.entries.len() == MAX_ENTRIES {
+            let oldest_key =
+                self.entries.iter().min_by_key(|(_, entry)| entry.cached_at).map_or_else(
+                    || unreachable!("non-empty bounded repo cache always has an oldest entry"),
+                    |(entry_key, _)| entry_key.clone(),
+                );
+            let removed = self.entries.remove(&oldest_key);
+            assert!(removed.is_some());
+        }
+        self.entries.insert(key, CachedRepoValue { value, cached_at: now });
+        assert!(!self.entries.is_empty());
+        assert!(self.entries.len() <= MAX_ENTRIES);
+    }
+
+    fn remove(&mut self, key: &RepoCacheKey) -> Option<T> {
+        assert!(self.entries.len() <= MAX_ENTRIES);
+        let removed = self.entries.remove(key).map(|entry| entry.value);
+        assert!(self.entries.len() <= MAX_ENTRIES);
+        removed
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 #[derive(Clone, Copy)]
 enum InstallationTokenScope {
@@ -798,50 +863,38 @@ impl InstallationTokenScope {
     }
 }
 
-fn lookup_bounded_repo_cache<T: Copy>(
-    cache: &RepoCache<T>,
-    key: &(String, String),
-    max_entries: usize,
-) -> Option<T> {
-    assert!(cache.len() <= max_entries);
-    cache.get(key).map(|entry| entry.value)
+#[derive(Clone, Copy)]
+enum RepoTokenScope {
+    ContentsRead,
+    IssuesRead,
 }
 
-fn insert_bounded_repo_cache<T>(
-    cache: &mut RepoCache<T>,
-    key: (String, String),
-    value: T,
-    now: tokio::time::Instant,
-    max_entries: usize,
-) {
-    assert!(max_entries > 0);
-    if !cache.contains_key(&key)
-        && cache.len() >= max_entries
-        && let Some(oldest_key) =
-            cache.iter().min_by_key(|(_, entry)| entry.cached_at).map(|(k, _)| k.clone())
-    {
-        cache.remove(&oldest_key);
+impl RepoTokenScope {
+    const fn permission(self) -> (&'static str, &'static str) {
+        match self {
+            Self::ContentsRead => ("contents", "read"),
+            Self::IssuesRead => ("issues", "read"),
+        }
     }
-    cache.insert(key, CachedRepoValue { value, cached_at: now });
-    assert!(cache.len() <= max_entries);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenOrigin {
+    Cached,
+    Minted,
 }
 
 fn encode_json_body<Req: serde::Serialize>(payload: &Req) -> Result<bytes::Bytes, GithubError> {
-    serde_json::to_vec(payload)
+    let encoded = serde_json::to_vec(payload)
         .map(bytes::Bytes::from)
-        .map_err(|error| GithubError::Transport(format!("JSON encode failed: {error}")))
+        .map_err(|error| GithubError::Transport(format!("JSON encode failed: {error}")))?;
+    assert!(!encoded.is_empty());
+    Ok(encoded)
 }
 
 struct CachedAccessibleRepos {
     repos: Vec<features::github::AccessibleRepo>,
     expires_at: tokio::time::Instant,
-}
-
-fn repo_cache_key(
-    owner: &database::types::ci::GithubLogin,
-    repo: &database::types::ci::GithubRepoName,
-) -> (String, String) {
-    (owner.as_str().to_ascii_lowercase(), repo.as_str().to_ascii_lowercase())
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -877,14 +930,21 @@ pub struct Client {
     check_tokens: std::sync::Arc<tokio::sync::Mutex<std::collections::BTreeMap<i64, CachedToken>>>,
     metadata_tokens:
         std::sync::Arc<tokio::sync::Mutex<std::collections::BTreeMap<i64, CachedToken>>>,
-    installation_ids:
-        std::sync::Arc<tokio::sync::Mutex<RepoCache<database::types::PositiveBigint>>>,
+    installation_ids: std::sync::Arc<
+        tokio::sync::Mutex<
+            BoundedRepoCache<database::types::PositiveBigint, INSTALLATION_CACHE_ENTRIES_MAX>,
+        >,
+    >,
     check_run_locks: std::sync::Arc<
         std::sync::Mutex<
             std::collections::BTreeMap<CheckRunLockKey, std::sync::Weak<tokio::sync::Mutex<()>>>,
         >,
     >,
-    repo_ids: std::sync::Arc<tokio::sync::Mutex<RepoCache<database::types::PositiveBigint>>>,
+    repo_ids: std::sync::Arc<
+        tokio::sync::Mutex<
+            BoundedRepoCache<database::types::PositiveBigint, INSTALLATION_CACHE_ENTRIES_MAX>,
+        >,
+    >,
     accessible_repos: std::sync::Arc<tokio::sync::Mutex<Option<CachedAccessibleRepos>>>,
 }
 
@@ -921,15 +981,11 @@ impl Client {
             metadata_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
             )),
-            installation_ids: std::sync::Arc::new(tokio::sync::Mutex::new(
-                std::collections::BTreeMap::new(),
-            )),
+            installation_ids: std::sync::Arc::new(tokio::sync::Mutex::new(BoundedRepoCache::new())),
             check_run_locks: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
             )),
-            repo_ids: std::sync::Arc::new(tokio::sync::Mutex::new(
-                std::collections::BTreeMap::new(),
-            )),
+            repo_ids: std::sync::Arc::new(tokio::sync::Mutex::new(BoundedRepoCache::new())),
             accessible_repos: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
@@ -979,12 +1035,8 @@ impl Client {
         owner: &database::types::ci::GithubLogin,
         repo: &database::types::ci::GithubRepoName,
     ) -> Result<RepoInstallation, GithubError> {
-        let key = repo_cache_key(owner, repo);
-        let cached = lookup_bounded_repo_cache(
-            &*self.installation_ids.lock().await,
-            &key,
-            INSTALLATION_CACHE_ENTRIES_MAX,
-        );
+        let key = RepoCacheKey::new(owner, repo);
+        let cached = self.installation_ids.lock().await.get(&key);
         if let Some(installation_id) = cached {
             return Ok(RepoInstallation::Installed(installation_id));
         }
@@ -996,13 +1048,10 @@ impl Client {
         owner: &database::types::ci::GithubLogin,
         repo: &database::types::ci::GithubRepoName,
     ) -> Result<RepoInstallation, GithubError> {
-        let key = repo_cache_key(owner, repo);
-        let evicted = {
-            let mut guard = self.installation_ids.lock().await;
-            guard.remove(&key)
-        };
-        if let Some(old) = evicted {
-            self.evict_cached_token(old.value).await;
+        let key = RepoCacheKey::new(owner, repo);
+        let evicted = self.installation_ids.lock().await.remove(&key);
+        if let Some(old_installation_id) = evicted {
+            self.evict_all_cached_tokens(old_installation_id).await;
         }
         let jwt = self.get_or_sign_jwt().await?;
         let path = format!("/repos/{}/{}/installation", owner.as_str(), repo.as_str());
@@ -1021,13 +1070,7 @@ impl Client {
                 ))
             })?;
         let now = tokio::time::Instant::now();
-        insert_bounded_repo_cache(
-            &mut *self.installation_ids.lock().await,
-            key,
-            installation_id,
-            now,
-            INSTALLATION_CACHE_ENTRIES_MAX,
-        );
+        self.installation_ids.lock().await.insert(key, installation_id, now);
         Ok(RepoInstallation::Installed(installation_id))
     }
 
@@ -1036,9 +1079,8 @@ impl Client {
         owner: &database::types::ci::GithubLogin,
         repo: &database::types::ci::GithubRepoName,
     ) {
-        let key = repo_cache_key(owner, repo);
-        let mut guard = self.installation_ids.lock().await;
-        guard.remove(&key);
+        let key = RepoCacheKey::new(owner, repo);
+        self.installation_ids.lock().await.remove(&key);
     }
 
     pub async fn resolve_repo_id(
@@ -1047,12 +1089,8 @@ impl Client {
         repo: &database::types::ci::GithubRepoName,
         installation_id: database::types::PositiveBigint,
     ) -> Result<RepoIdLookup, GithubError> {
-        let key = repo_cache_key(owner, repo);
-        let cached = lookup_bounded_repo_cache(
-            &*self.repo_ids.lock().await,
-            &key,
-            INSTALLATION_CACHE_ENTRIES_MAX,
-        );
+        let key = RepoCacheKey::new(owner, repo);
+        let cached = self.repo_ids.lock().await.get(&key);
         if let Some(github_repo_id) = cached {
             return Ok(RepoIdLookup::Found(github_repo_id));
         }
@@ -1065,11 +1103,8 @@ impl Client {
         repo: &database::types::ci::GithubRepoName,
         installation_id: database::types::PositiveBigint,
     ) -> Result<RepoIdLookup, GithubError> {
-        let key = repo_cache_key(owner, repo);
-        {
-            let mut guard = self.repo_ids.lock().await;
-            guard.remove(&key);
-        }
+        let key = RepoCacheKey::new(owner, repo);
+        self.repo_ids.lock().await.remove(&key);
         let path = format!("/repos/{}/{}", owner.as_str(), repo.as_str());
         let response: RepoResponse = match tokio::time::timeout(
             OPERATION_TIMEOUT,
@@ -1098,13 +1133,7 @@ impl Client {
                 ))
             })?;
         let now = tokio::time::Instant::now();
-        insert_bounded_repo_cache(
-            &mut *self.repo_ids.lock().await,
-            key,
-            github_repo_id,
-            now,
-            INSTALLATION_CACHE_ENTRIES_MAX,
-        );
+        self.repo_ids.lock().await.insert(key, github_repo_id, now);
         Ok(RepoIdLookup::Found(github_repo_id))
     }
 
@@ -1113,9 +1142,8 @@ impl Client {
         owner: &database::types::ci::GithubLogin,
         repo: &database::types::ci::GithubRepoName,
     ) {
-        let key = repo_cache_key(owner, repo);
-        let mut guard = self.repo_ids.lock().await;
-        guard.remove(&key);
+        let key = RepoCacheKey::new(owner, repo);
+        self.repo_ids.lock().await.remove(&key);
     }
 
     pub async fn clear_accessible_repos_cache(&self) {
@@ -1241,12 +1269,8 @@ impl Client {
         if let Some(hint_id) = hint {
             return Ok(InitialInstallation::FromHint(hint_id));
         }
-        let key = repo_cache_key(owner, repo);
-        let cached = lookup_bounded_repo_cache(
-            &*self.installation_ids.lock().await,
-            &key,
-            INSTALLATION_CACHE_ENTRIES_MAX,
-        );
+        let key = RepoCacheKey::new(owner, repo);
+        let cached = self.installation_ids.lock().await.get(&key);
         if let Some(installation_id) = cached {
             return Ok(InitialInstallation::FromCache(installation_id));
         }
@@ -1272,37 +1296,47 @@ impl Client {
     {
         let initial = self.initial_installation_id(owner, repo, hint_installation_id).await?;
         let installation_id = initial.id();
-        match operation(installation_id).await {
-            Ok(value) => Ok((value, initial.refreshed_id())),
+        let (value, refreshed_id) = match operation(installation_id).await {
+            Ok(value) => (value, initial.refreshed_id()),
             Err(error @ GithubError::HttpStatus { status: 401 | 404, .. })
                 if initial.can_refresh_on_auth_failure() =>
             {
-                self.evict_cached_token(installation_id).await;
+                self.evict_all_cached_tokens(installation_id).await;
                 match self.refresh_repo_installation(owner, repo).await? {
                     RepoInstallation::Installed(fresh_id) if fresh_id != installation_id => {
                         let value = operation(fresh_id).await?;
-                        Ok((value, Some(fresh_id)))
+                        (value, Some(fresh_id))
                     },
-                    RepoInstallation::Installed(_) => Err(error),
-                    RepoInstallation::NotInstalled => Err(GithubError::AppNotInstalled {
-                        owner: owner.as_str().to_owned(),
-                        repo: repo.as_str().to_owned(),
-                    }),
+                    RepoInstallation::Installed(_) => return Err(error),
+                    RepoInstallation::NotInstalled => {
+                        return Err(GithubError::AppNotInstalled {
+                            owner: owner.as_str().to_owned(),
+                            repo: repo.as_str().to_owned(),
+                        });
+                    },
                 }
             },
-            Err(error) => Err(error),
+            Err(error) => return Err(error),
+        };
+        if let Some(hint_id) = hint_installation_id {
+            assert_ne!(refreshed_id, Some(hint_id));
+        } else {
+            assert!(refreshed_id.is_some());
         }
+        Ok((value, refreshed_id))
     }
 
     async fn mint_repo_scoped_token(
         &self,
         installation_id: database::types::PositiveBigint,
         repository: &database::types::ci::GithubRepoName,
-        permission: &str,
-        access: &str,
+        scope: RepoTokenScope,
     ) -> Result<zeroize::Zeroizing<String>, GithubError> {
         let jwt = self.get_or_sign_jwt().await?;
         let path = format!("/app/installations/{}/access_tokens", *installation_id);
+        let (permission, access) = scope.permission();
+        assert_ne!(permission, "");
+        assert_ne!(access, "");
         let body = serde_json::json!({
             "repositories": [repository.as_str()],
             "permissions": {
@@ -1319,7 +1353,7 @@ impl Client {
         installation_id: database::types::PositiveBigint,
         repository: &database::types::ci::GithubRepoName,
     ) -> Result<zeroize::Zeroizing<String>, GithubError> {
-        self.mint_repo_scoped_token(installation_id, repository, "contents", "read").await
+        self.mint_repo_scoped_token(installation_id, repository, RepoTokenScope::ContentsRead).await
     }
 
     pub async fn mint_clone_token_for_repo(
@@ -1387,7 +1421,7 @@ impl Client {
         installation_id: database::types::PositiveBigint,
         repository: &database::types::ci::GithubRepoName,
     ) -> Result<zeroize::Zeroizing<String>, GithubError> {
-        self.mint_repo_scoped_token(installation_id, repository, "issues", "read").await
+        self.mint_repo_scoped_token(installation_id, repository, RepoTokenScope::IssuesRead).await
     }
 
     pub async fn create_check_run(
@@ -1522,12 +1556,15 @@ impl Client {
         installation_id: database::types::PositiveBigint,
         scope: InstallationTokenScope,
     ) {
-        match scope {
-            InstallationTokenScope::ChecksWrite => self.evict_cached_token(installation_id).await,
-            InstallationTokenScope::MetadataRead => {
-                self.evict_cached_metadata_token(installation_id).await;
-            },
-        }
+        let mut guard = self.token_cache(scope).lock().await;
+        assert!(guard.len() <= TOKEN_CACHE_ENTRIES_MAX);
+        drop(guard.remove(&*installation_id));
+        assert!(guard.len() <= TOKEN_CACHE_ENTRIES_MAX);
+    }
+
+    async fn evict_all_cached_tokens(&self, installation_id: database::types::PositiveBigint) {
+        self.evict_token_for_scope(installation_id, InstallationTokenScope::ChecksWrite).await;
+        self.evict_token_for_scope(installation_id, InstallationTokenScope::MetadataRead).await;
     }
 
     async fn send_with_scoped_token<Resp>(
@@ -1541,11 +1578,11 @@ impl Client {
     where
         Resp: serde::de::DeserializeOwned,
     {
-        let (token, from_cache) =
-            self.get_or_mint_installation_token(installation_id, scope).await?;
+        assert!(path.starts_with('/'));
+        let (token, origin) = self.get_or_mint_installation_token(installation_id, scope).await?;
         match self.send_request(method.clone(), path, token.as_str(), json_body.clone()).await {
             Ok(response) => Ok(response),
-            Err(GithubError::HttpStatus { status: 401, .. }) if from_cache => {
+            Err(GithubError::HttpStatus { status: 401, .. }) if origin == TokenOrigin::Cached => {
                 self.evict_token_for_scope(installation_id, scope).await;
                 let (fresh, _) =
                     self.get_or_mint_installation_token(installation_id, scope).await?;
@@ -1559,20 +1596,23 @@ impl Client {
         &self,
         installation_id: database::types::PositiveBigint,
         scope: InstallationTokenScope,
-    ) -> Result<(zeroize::Zeroizing<String>, bool), GithubError> {
+    ) -> Result<(zeroize::Zeroizing<String>, TokenOrigin), GithubError> {
         let now = tokio::time::Instant::now();
         let cache = self.token_cache(scope);
         {
             let guard = cache.lock().await;
+            assert!(guard.len() <= TOKEN_CACHE_ENTRIES_MAX);
             if let Some(entry) = guard.get(&*installation_id)
                 && entry.expires_at > now
             {
-                return Ok((entry.token.clone(), true));
+                return Ok((entry.token.clone(), TokenOrigin::Cached));
             }
         }
         let jwt = self.get_or_sign_jwt().await?;
         let path = format!("/app/installations/{}/access_tokens", *installation_id);
         let (permission, access) = scope.permission();
+        assert_ne!(permission, "");
+        assert_ne!(access, "");
         let body = serde_json::json!({
             "permissions": {
                 permission: access
@@ -1583,31 +1623,20 @@ impl Client {
         let token = parse_access_token(response.token)?;
         let mut guard = cache.lock().await;
         guard.retain(|_, entry| entry.expires_at > now);
-        if !guard.contains_key(&*installation_id)
-            && guard.len() >= TOKEN_CACHE_ENTRIES_MAX
-            && let Some((&oldest_key, _)) = guard.iter().min_by_key(|(_, entry)| entry.expires_at)
-        {
-            guard.remove(&oldest_key);
+        if !guard.contains_key(&*installation_id) && guard.len() == TOKEN_CACHE_ENTRIES_MAX {
+            let oldest_key = guard.iter().min_by_key(|(_, entry)| entry.expires_at).map_or_else(
+                || unreachable!("non-empty bounded token cache always has an oldest entry"),
+                |(&entry_key, _)| entry_key,
+            );
+            let removed = guard.remove(&oldest_key);
+            assert!(removed.is_some());
         }
         guard.insert(
             *installation_id,
             CachedToken { token: token.clone(), expires_at: now + TOKEN_CACHE_TTL },
         );
         assert!(guard.len() <= TOKEN_CACHE_ENTRIES_MAX);
-        Ok((token, false))
-    }
-
-    async fn evict_cached_metadata_token(&self, installation_id: database::types::PositiveBigint) {
-        let mut guard = self.metadata_tokens.lock().await;
-        drop(guard.remove(&*installation_id));
-    }
-
-    async fn evict_cached_token(&self, installation_id: database::types::PositiveBigint) {
-        {
-            let mut guard = self.check_tokens.lock().await;
-            drop(guard.remove(&*installation_id));
-        }
-        self.evict_cached_metadata_token(installation_id).await;
+        Ok((token, TokenOrigin::Minted))
     }
 
     async fn send_get<Resp>(&self, path: &str, bearer: &str) -> Result<Resp, GithubError>
@@ -2053,38 +2082,47 @@ mod tests {
 
     #[test]
     fn bounded_repo_cache_evicts_oldest_entry_and_updates_in_place() {
-        let mut cache = crate::github::client::RepoCache::new();
+        let mut cache = crate::github::client::BoundedRepoCache::<i64, 2>::new();
         let t0 = tokio::time::Instant::now();
         let t1 = t0 + std::time::Duration::from_secs(1);
         let t2 = t0 + std::time::Duration::from_secs(2);
         let t3 = t0 + std::time::Duration::from_secs(3);
 
-        let key_a = ("acme".to_owned(), "alpha".to_owned());
-        let key_b = ("acme".to_owned(), "beta".to_owned());
-        let key_c = ("acme".to_owned(), "gamma".to_owned());
+        let owner_lower = database::types::ci::GithubLogin::parse("acme".to_owned()).unwrap();
+        let owner_mixed = database::types::ci::GithubLogin::parse("Acme".to_owned()).unwrap();
+        let alpha = database::types::ci::GithubRepoName::parse("alpha".to_owned()).unwrap();
+        let alpha_upper = database::types::ci::GithubRepoName::parse("Alpha".to_owned()).unwrap();
+        let beta = database::types::ci::GithubRepoName::parse("beta".to_owned()).unwrap();
+        let gamma = database::types::ci::GithubRepoName::parse("gamma".to_owned()).unwrap();
 
-        crate::github::client::insert_bounded_repo_cache(&mut cache, key_a.clone(), 10_i64, t0, 2);
-        crate::github::client::insert_bounded_repo_cache(&mut cache, key_b.clone(), 20_i64, t1, 2);
-        assert_eq!(crate::github::client::lookup_bounded_repo_cache(&cache, &key_a, 2), Some(10));
-        assert_eq!(crate::github::client::lookup_bounded_repo_cache(&cache, &key_b, 2), Some(20));
+        let key_a = crate::github::client::RepoCacheKey::new(&owner_lower, &alpha);
+        let key_a_mixed = crate::github::client::RepoCacheKey::new(&owner_mixed, &alpha_upper);
+        let key_b = crate::github::client::RepoCacheKey::new(&owner_lower, &beta);
+        let key_c = crate::github::client::RepoCacheKey::new(&owner_lower, &gamma);
 
-        crate::github::client::insert_bounded_repo_cache(&mut cache, key_a.clone(), 11_i64, t2, 2);
+        cache.insert(key_a.clone(), 10_i64, t0);
+        cache.insert(key_b.clone(), 20_i64, t1);
+        assert_eq!(cache.get(&key_a_mixed), Some(10));
+        assert_eq!(cache.get(&key_b), Some(20));
+
+        cache.insert(key_a_mixed.clone(), 11_i64, t2);
         assert_eq!(cache.len(), 2);
-        assert_eq!(crate::github::client::lookup_bounded_repo_cache(&cache, &key_a, 2), Some(11));
-        assert_eq!(crate::github::client::lookup_bounded_repo_cache(&cache, &key_b, 2), Some(20));
+        assert_eq!(cache.get(&key_a), Some(11));
+        assert_eq!(cache.get(&key_b), Some(20));
 
-        crate::github::client::insert_bounded_repo_cache(&mut cache, key_c.clone(), 30_i64, t3, 2);
+        cache.insert(key_c.clone(), 30_i64, t3);
         assert_eq!(cache.len(), 2);
-        assert_eq!(crate::github::client::lookup_bounded_repo_cache(&cache, &key_a, 2), Some(11));
-        assert_eq!(crate::github::client::lookup_bounded_repo_cache(&cache, &key_b, 2), None);
-        assert_eq!(crate::github::client::lookup_bounded_repo_cache(&cache, &key_c, 2), Some(30));
+        assert_eq!(cache.get(&key_a), Some(11));
+        assert_eq!(cache.get(&key_b), None);
+        assert_eq!(cache.get(&key_c), Some(30));
+
+        assert_eq!(cache.remove(&key_a), Some(11));
+        assert_eq!(cache.get(&key_a), None);
+        assert_eq!(cache.len(), 1);
     }
 
     #[tokio::test]
     async fn repo_scoped_token_minting_reuses_cached_jwt_across_permissions() {
-        use tokio::io::AsyncReadExt as _;
-        use tokio::io::AsyncWriteExt as _;
-
         const TEST_PKCS1_BODY: &str = concat!(
             "MIIEowIBAAKCAQEAsLlVmiqtgAiSOIzJwUXwnNgXTW7g9ylwlWY9cif/Iws20EJ5",
             "6uYBxto4b1eq6VjHeb/OHVyk3Aq/LkOqC3zVJ0IvRTIK2xAU4o6OhAoSY1nb0wdd",
@@ -2113,33 +2151,49 @@ mod tests {
             "0XeOVQY63S8dsNCZuRLu5H6f1AquwhM+Ht62I2QyPsaLvSQVFPK4",
         );
 
+        struct RecordedTokenRequest {
+            method: http::Method,
+            path: String,
+            authorization: String,
+            body: serde_json::Value,
+        }
+
+        type RecordedTokenRequests = std::sync::Arc<tokio::sync::Mutex<Vec<RecordedTokenRequest>>>;
+
+        let captured: RecordedTokenRequests =
+            std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .fallback(
+                async |axum::extract::State(state): axum::extract::State<RecordedTokenRequests>,
+                       method: http::Method,
+                       uri: http::Uri,
+                       headers: http::HeaderMap,
+                       body: bytes::Bytes| {
+                    let authorization = headers
+                        .get(http::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap()
+                        .to_owned();
+                    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let mut guard = state.lock().await;
+                    let idx = guard.len();
+                    guard.push(RecordedTokenRequest {
+                        method,
+                        path: uri.path().to_owned(),
+                        authorization,
+                        body,
+                    });
+                    (
+                        http::StatusCode::CREATED,
+                        axum::Json(serde_json::json!({ "token": format!("ghs_scoped_{idx}") })),
+                    )
+                },
+            )
+            .with_state(std::sync::Arc::clone(&captured));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<(String, String)>::new()));
-        let captured_server = std::sync::Arc::clone(&captured);
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = [0_u8; 4096];
-            for idx in 0..2_usize {
-                let read = stream.read(&mut buf).await.unwrap();
-                let raw = String::from_utf8_lossy(&buf[..read]);
-                let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
-                let auth = headers
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("authorization").then(|| value.trim().to_owned())
-                    })
-                    .unwrap();
-                captured_server.lock().await.push((auth, body.to_owned()));
-                let resp_body = format!(r#"{{"token":"ghs_scoped_{idx}"}}"#);
-                let reply = format!(
-                    "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\n\
-                     content-length: {}\r\nconnection: keep-alive\r\n\r\n{resp_body}",
-                    resp_body.len()
-                );
-                stream.write_all(reply.as_bytes()).await.unwrap();
-            }
+            drop(axum::serve(listener, app).await);
         });
 
         let pem = format!(
@@ -2168,23 +2222,28 @@ mod tests {
 
         let recorded = captured.lock().await;
         assert_eq!(recorded.len(), 2);
-        assert_eq!(recorded[0].0, recorded[1].0);
+        assert_eq!(recorded[0].method, http::Method::POST);
+        assert_eq!(recorded[1].method, http::Method::POST);
+        assert_eq!(recorded[0].path, "/app/installations/777/access_tokens");
+        assert_eq!(recorded[1].path, "/app/installations/777/access_tokens");
+        assert!(recorded[0].authorization.starts_with("Bearer "));
+        assert_eq!(recorded[0].authorization, recorded[1].authorization);
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&recorded[0].1).unwrap(),
+            recorded[0].body,
             serde_json::json!({
                 "repositories": ["garimpo"],
                 "permissions": { "contents": "read" }
             })
         );
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&recorded[1].1).unwrap(),
+            recorded[1].body,
             serde_json::json!({
                 "repositories": ["garimpo"],
                 "permissions": { "issues": "read" }
             })
         );
         drop(recorded);
-        server.await.unwrap();
+        server.abort();
     }
 
     #[test]
