@@ -1,5 +1,6 @@
 <script lang="ts">
   import { goto, invalidate } from "$app/navigation";
+  import { DataTable, type DataTableColumns } from "$lib/components/ui";
   import {
     RUN_LIMIT_DEFAULT,
     RUN_LIMIT_MAX,
@@ -14,6 +15,17 @@
   import type { PageData } from "./$types";
 
   const REFRESH_MS = 5_000;
+
+  const runColumns: DataTableColumns = [
+    { label: "run" },
+    { label: "state" },
+    { label: "project" },
+    { label: "ref" },
+    { label: "commit" },
+    { label: "trigger" },
+    { label: "created" },
+    { label: "took" },
+  ];
 
   let { data }: { data: PageData } = $props();
 
@@ -260,54 +272,32 @@
         {/if}
       </div>
     {:else}
-      <div class="overflow-x-auto rounded-lg border border-zinc-800">
-        <table class="w-full text-left text-sm">
-          <thead
-            class="bg-zinc-900/80 font-mono text-[11px] tracking-wider text-fg-muted uppercase"
-          >
-            <tr>
-              <th class="px-4 py-2.5">run</th>
-              <th class="px-4 py-2.5">state</th>
-              <th class="px-4 py-2.5">project</th>
-              <th class="px-4 py-2.5">ref</th>
-              <th class="px-4 py-2.5">commit</th>
-              <th class="px-4 py-2.5">trigger</th>
-              <th class="px-4 py-2.5">created</th>
-              <th class="px-4 py-2.5">took</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-zinc-800 bg-zinc-900/40">
-            {#each filteredRuns as run (run.id)}
-              <tr class="hover:bg-zinc-900">
-                <td class="px-4 py-2.5 font-mono">
-                  <a href={`/runs/${run.id}`} class="text-amber-300 hover:text-amber-200"
-                    >#{run.id}</a
-                  >
-                </td>
-                <td class="px-4 py-2.5">
-                  <span
-                    class={`rounded border px-2 py-0.5 font-mono text-xs ${stateTone(run.state)}`}
-                  >
-                    {run.state}
-                  </span>
-                </td>
-                <td class="px-4 py-2.5 font-mono text-xs"
-                  >{data.slugs[run.projectId] ?? run.projectId}</td
-                >
-                <td class="px-4 py-2.5 font-mono text-xs text-zinc-300">
-                  {run.refName.replace(/^refs\/heads\//, "")}
-                </td>
-                <td class="px-4 py-2.5 font-mono text-xs text-zinc-400">{shortSha(run.headSha)}</td>
-                <td class="px-4 py-2.5 text-xs text-zinc-400">{run.trigger} · {run.actor}</td>
-                <td class="px-4 py-2.5 text-xs text-zinc-400">{formatTime(run.createdAt)}</td>
-                <td class="px-4 py-2.5 font-mono text-xs text-zinc-400">
-                  {formatDuration(run.startedAt, run.finishedAt, now)}
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
+      <DataTable caption="Runs" columns={runColumns} density="compact">
+        {#each filteredRuns as run (run.id)}
+          <tr class="hover:bg-zinc-900">
+            <td class="px-4 py-2.5 font-mono">
+              <a href={`/runs/${run.id}`} class="text-amber-300 hover:text-amber-200">#{run.id}</a>
+            </td>
+            <td class="px-4 py-2.5">
+              <span class={`rounded border px-2 py-0.5 font-mono text-xs ${stateTone(run.state)}`}>
+                {run.state}
+              </span>
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs">
+              {data.slugs[run.projectId] ?? run.projectId}
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs text-zinc-300">
+              {run.refName.replace(/^refs\/heads\//, "")}
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs text-zinc-400">{shortSha(run.headSha)}</td>
+            <td class="px-4 py-2.5 text-xs text-zinc-400">{run.trigger} · {run.actor}</td>
+            <td class="px-4 py-2.5 text-xs text-zinc-400">{formatTime(run.createdAt)}</td>
+            <td class="px-4 py-2.5 font-mono text-xs text-zinc-400">
+              {formatDuration(run.startedAt, run.finishedAt, now)}
+            </td>
+          </tr>
+        {/each}
+      </DataTable>
     {/if}
 
     {#if data.paging}
