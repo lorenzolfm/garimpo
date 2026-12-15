@@ -121,8 +121,10 @@ impl PollSchedule {
     #[must_use]
     pub const fn for_backend(backend: &BatchBackend) -> Self {
         match backend {
-            BatchBackend::Kubernetes { .. } => Self::kubernetes_default(),
-            BatchBackend::Podman { .. } | BatchBackend::Local => Self::fixed(DEFAULT_POLL_INTERVAL),
+            BatchBackend::Kubernetes { .. } | BatchBackend::Podman { .. } => {
+                Self::kubernetes_default()
+            },
+            BatchBackend::Local => Self::fixed(DEFAULT_POLL_INTERVAL),
         }
     }
 
@@ -697,7 +699,9 @@ mod tests {
             crate::batch::PollSchedule::for_backend(&crate::batch::BatchBackend::Podman {
                 binary: std::path::PathBuf::from("podman"),
             });
-        assert_eq!(podman_schedule, local_schedule);
+        assert_eq!(podman_schedule.initial_interval(), std::time::Duration::from_millis(100));
+        assert_eq!(podman_schedule.max_interval(), std::time::Duration::from_secs(2));
+        assert_ne!(podman_schedule, local_schedule);
 
         let k8s_schedule =
             crate::batch::PollSchedule::for_backend(&crate::batch::BatchBackend::Kubernetes {
@@ -707,6 +711,7 @@ mod tests {
             });
         assert_eq!(k8s_schedule.initial_interval(), std::time::Duration::from_millis(100));
         assert_eq!(k8s_schedule.max_interval(), std::time::Duration::from_secs(2));
+        assert_eq!(podman_schedule, k8s_schedule);
 
         let dir = std::env::temp_dir()
             .join(format!("garimpo-worker-backoff-deadline-{}", uuid::Uuid::new_v4()));
@@ -727,6 +732,87 @@ mod tests {
         assert_eq!(elapsed, expected_budget);
 
         let poll_times = mock_runner.poll_times();
+        let deltas: Vec<std::time::Duration> =
+            poll_times.windows(2).map(|pair| pair[1].saturating_duration_since(pair[0])).collect();
+        assert!(deltas.len() >= 7);
+        assert_eq!(
+            &deltas[..7],
+            &[
+                std::time::Duration::from_millis(100),
+                std::time::Duration::from_millis(200),
+                std::time::Duration::from_millis(400),
+                std::time::Duration::from_millis(800),
+                std::time::Duration::from_millis(1_600),
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(2),
+            ],
+        );
+        for delta in &deltas {
+            assert!(*delta <= std::time::Duration::from_secs(2));
+        }
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn podman_backoff_reduces_60_second_polls_and_enforces_exact_deadline_grace_window() {
+        let dir = std::env::temp_dir()
+            .join(format!("garimpo-worker-podman-backoff-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let podman_backend =
+            crate::batch::BatchBackend::Podman { binary: std::path::PathBuf::from("podman") };
+        let podman_schedule = crate::batch::PollSchedule::for_backend(&podman_backend);
+
+        let run_spec = sample_spec(120);
+        let run_duration = std::time::Duration::from_secs(60);
+
+        let fixed_runner = TimedMockRunner::new(Some(run_duration));
+        let fixed_report = crate::batch::execute_batch_job_with_schedule(
+            &fixed_runner,
+            &run_spec,
+            &dir,
+            crate::batch::PollSchedule::fixed(crate::batch::DEFAULT_POLL_INTERVAL),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fixed_report.state, runner::JobState::Succeeded);
+        let baseline_polls = fixed_runner.poll_times().len();
+
+        let podman_runner = TimedMockRunner::new(Some(run_duration));
+        let podman_report = crate::batch::execute_batch_job_with_schedule(
+            &podman_runner,
+            &run_spec,
+            &dir,
+            podman_schedule,
+        )
+        .await
+        .unwrap();
+        assert_eq!(podman_report.state, runner::JobState::Succeeded);
+        let adaptive_polls = podman_runner.poll_times().len();
+
+        assert_eq!(baseline_polls, 601);
+        assert_eq!(adaptive_polls, 35);
+        assert!(adaptive_polls * 10 <= baseline_polls);
+
+        let overdue_spec = sample_spec(10);
+        let expected_budget = std::time::Duration::from_secs(10 + crate::batch::POLL_GRACE_SECONDS);
+        let started_at = tokio::time::Instant::now();
+        let overdue_runner = TimedMockRunner::new(None);
+        let err = crate::batch::execute_batch_job_with_schedule(
+            &overdue_runner,
+            &overdue_spec,
+            &dir,
+            podman_schedule,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, crate::batch::BatchError::PollLimitExceeded), "{err:?}");
+        assert!(overdue_runner.was_cancelled());
+
+        let elapsed = tokio::time::Instant::now().saturating_duration_since(started_at);
+        assert_eq!(elapsed, expected_budget);
+
+        let poll_times = overdue_runner.poll_times();
         let deltas: Vec<std::time::Duration> =
             poll_times.windows(2).map(|pair| pair[1].saturating_duration_since(pair[0])).collect();
         assert!(deltas.len() >= 7);
