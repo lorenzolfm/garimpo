@@ -273,7 +273,8 @@
               autocomplete="one-time-code"
               placeholder="123456"
               class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-sm
-                     text-zinc-100 placeholder-zinc-500 focus:border-amber-400 focus:outline-none"
+                     text-zinc-100 placeholder:text-fg-muted focus:border-amber-400
+                     focus:outline-none"
             />
           </div>
 
@@ -382,7 +383,8 @@
             autocomplete={removeSecondFactorKind === "totp" ? "one-time-code" : "off"}
             placeholder={removeSecondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
             class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-sm
-                   text-zinc-100 placeholder-zinc-500 focus:border-amber-400 focus:outline-none"
+                   text-zinc-100 placeholder:text-fg-muted focus:border-amber-400
+                   focus:outline-none"
           />
         </div>
       </div>

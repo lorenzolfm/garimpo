@@ -32,7 +32,7 @@
 
   const inputClass =
     "w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs " +
-    "text-zinc-100 placeholder:text-zinc-600 focus:border-amber-400 focus:outline-none";
+    "text-zinc-100 placeholder:text-fg-muted focus:border-amber-400 focus:outline-none";
 </script>
 
 <section class="space-y-6">
@@ -115,21 +115,21 @@
                 rel="noreferrer"
                 target="_blank">{project.repository}</a
               >
-              <span aria-hidden="true" class="text-zinc-600">·</span>
+              <span aria-hidden="true" class="text-fg-muted">·</span>
               <span>{project.visibility}</span>
               {#if project.managedInGit}
-                <span aria-hidden="true" class="text-zinc-600">·</span>
+                <span aria-hidden="true" class="text-fg-muted">·</span>
                 <span>managed in git</span>
               {/if}
               {#if project.trustedAuthors.length > 0}
-                <span aria-hidden="true" class="text-zinc-600">·</span>
-                <span class="font-mono text-zinc-400">
+                <span aria-hidden="true" class="text-fg-muted">·</span>
+                <span class="font-mono text-fg-muted">
                   trusted: {project.trustedAuthors.join(", ")}
                 </span>
               {/if}
               {#if project.labels.length > 0}
-                <span aria-hidden="true" class="text-zinc-600">·</span>
-                <span class="font-mono text-zinc-400">
+                <span aria-hidden="true" class="text-fg-muted">·</span>
+                <span class="font-mono text-fg-muted">
                   labels: {project.labels.join(", ")}
                 </span>
               {/if}
@@ -167,11 +167,11 @@
             }}
           >
             <input type="hidden" name="projectId" value={project.id} />
-            <label class="flex flex-col gap-1 text-[11px] text-zinc-500">
+            <label class="flex flex-col gap-1 text-[11px] text-fg-secondary">
               branch
               <input name="branch" value="main" required class={`${inputClass} w-32`} />
             </label>
-            <label class="flex flex-col gap-1 text-[11px] text-zinc-500">
+            <label class="flex flex-col gap-1 text-[11px] text-fg-secondary">
               commit (optional)
               <input
                 name="sha"
@@ -215,11 +215,11 @@
         Could not list repositories visible to the GitHub App: {data.undeclaredState.problem}
       </p>
     {:else if data.undeclaredState.kind === "not_configured"}
-      <p class="text-xs text-zinc-500">
+      <p class="text-xs text-fg-muted">
         GitHub App is not configured; undeclared repository discovery is inactive.
       </p>
     {:else if data.undeclaredState.repos.length === 0}
-      <p class="text-xs text-zinc-500">
+      <p class="text-xs text-fg-muted">
         Every repository visible to the GitHub App is already declared.
       </p>
     {:else}
@@ -243,7 +243,7 @@
                 {#if repo.archived}
                   <span
                     class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
-                           uppercase text-zinc-500"
+                           uppercase text-fg-muted"
                   >
                     archived
                   </span>
@@ -331,7 +331,7 @@
         <input type="checkbox" name="private" class="accent-amber-400" />
         private repository
       </label>
-      <p class="text-xs text-zinc-500 sm:col-span-2">
+      <p class="text-xs text-fg-muted sm:col-span-2">
         Saved with the trust policy "trusted authors only: the owner, no forks".
       </p>
       {#if form?.action === "upsert" && form.problem}
