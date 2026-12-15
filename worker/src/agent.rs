@@ -123,6 +123,7 @@ impl GitMirrorLocks {
 
 pub struct Context {
     pub client: Client,
+    pub host_nix_system: crate::NixSystem,
     pub options: crate::options::RunOptions,
     pub jobs_dir: std::path::PathBuf,
     pub git_cache_dir: std::path::PathBuf,
@@ -531,6 +532,7 @@ pub async fn serve(options: crate::options::RunOptions) -> Result<(), Error> {
         client: crate::proto::worker_service_client::WorkerServiceClient::with_interceptor(
             channel, bearer,
         ),
+        host_nix_system: host.nix_system(),
         jobs_dir,
         git_cache_dir,
         git_mirrors: GitMirrorLocks::default(),

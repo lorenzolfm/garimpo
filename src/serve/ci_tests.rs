@@ -129,6 +129,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
             default_labels: vec!["nix".to_owned()],
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
         })
         .await
         .unwrap()
@@ -404,6 +405,7 @@ async fn watch_run_releases_permits_on_client_drop_and_non_follow_logs_skip_watc
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
         })
         .await
         .unwrap()
@@ -544,6 +546,7 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
         })
         .await
         .unwrap()
@@ -699,6 +702,7 @@ default_labels = [\"nix\"]
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
         })
         .await
         .unwrap_err();
@@ -841,6 +845,7 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
         })
         .await
         .unwrap()
@@ -1038,6 +1043,7 @@ async fn control_grpc_returns_project_performance_and_insights() {
             default_labels: vec![],
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
         })
         .await
         .unwrap()
@@ -1215,6 +1221,7 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
         })
         .await
         .unwrap()

@@ -3,6 +3,7 @@ package garimpo.v1;
 
 import "garimpo/v1/types.proto";
 import "google/protobuf/duration.proto";
+import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
 
 service WorkerService {
@@ -13,6 +14,8 @@ service WorkerService {
   rpc StreamLogs(stream StreamLogsRequest) returns (StreamLogsResponse);
   rpc ReportEvalJobs(ReportEvalJobsRequest) returns (ReportEvalJobsResponse);
   rpc CompleteJob(CompleteJobRequest) returns (CompleteJobResponse);
+  rpc QueryMissingPaths(QueryMissingPathsRequest) returns (QueryMissingPathsResponse);
+  rpc UploadNar(stream UploadNarRequest) returns (UploadNarResponse);
 }
 
 message PairRequest {
@@ -60,6 +63,7 @@ message LeasedJobAssignment {
   repeated ResolvedSecret secrets = 5;
   Project project = 6;
   optional string clone_token = 7;
+  optional string cache_push_name = 8;
 }
 
 message LeaseJobResponse {
@@ -157,4 +161,48 @@ message CompleteJobRequest {
 message CompleteJobResponse {
   Job job = 1;
   Run run = 2;
+}
+
+message QueryMissingPathsRequest {
+  string cache = 1;
+  repeated string store_paths = 2;
+  int64 job_id = 3;
+}
+
+message QueryMissingPathsResponse {
+  repeated string missing_store_paths = 1;
+}
+
+message NarCompressionInput {
+  oneof compression {
+    google.protobuf.Empty zstd = 1;
+  }
+}
+
+message UploadNarMetadata {
+  string cache = 1;
+  int64 job_id = 2;
+  string store_path = 3;
+  bytes nar_sha256 = 4;
+  uint64 nar_size = 5;
+  bytes file_sha256 = 6;
+  uint64 file_size = 7;
+  NarCompressionInput compression = 8;
+  repeated string references = 9;
+  optional string deriver = 10;
+  repeated string signatures = 11;
+  optional string ca = 12;
+}
+
+message UploadNarRequest {
+  oneof payload {
+    UploadNarMetadata metadata = 1;
+    bytes chunk = 2;
+  }
+}
+
+message UploadNarResponse {
+  bool created = 1;
+  bool already_present = 2;
+  uint64 bytes_received = 3;
 }

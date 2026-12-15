@@ -772,6 +772,7 @@ async fn execute(
     clone_token: Option<crate::secrets::SecretValue>,
     job: &crate::proto::Job,
     scratch: &std::path::Path,
+    env: &[(String, String)],
     logs: &crate::upload::Sender,
     stopper: &mut crate::process::Stopper,
 ) -> (Ending, ExecutionTimings, Option<bool>) {
@@ -848,7 +849,6 @@ async fn execute(
             );
         },
     };
-    let env = job_env(&context.options.state_dir, scratch);
     let source = scratch.join("src");
     let url = clone_url(&context.options.git_base_url, &project.github_owner, &project.github_repo);
     let key = mirror_key(&url);
@@ -862,7 +862,7 @@ async fn execute(
         parent: &context.jobs_dir,
         dir: &source,
         mirror,
-        env: &env,
+        env,
         auth: auth.as_ref().map(|auth| &auth.git),
     };
     let with = auth.as_ref().map_or("no credential", |auth| auth.credential.describe());
@@ -881,7 +881,7 @@ async fn execute(
     let step = crate::process::Step {
         argv: &context.options.command,
         cwd: &source,
-        env: &env,
+        env,
         stdout: crate::upload::Stream::Stdout,
         stderr: crate::upload::Stream::Stderr,
         masker: &std::sync::Arc::new(crate::secrets::SecretMasker::empty()),
@@ -911,7 +911,7 @@ async fn execute(
                 | crate::proto::complete_job_request::Outcome::Failed(_)
         )
     ) {
-        probe_root_flake_x86_64_linux_checks(&source, &env, stopper).await
+        probe_root_flake_x86_64_linux_checks(&source, env, stopper).await
     } else {
         None
     };
@@ -966,7 +966,7 @@ async fn complete(
     lease_id: i64,
     outcome: crate::proto::complete_job_request::Outcome,
     execution_stats: Option<crate::proto::JobExecutionStats>,
-) {
+) -> bool {
     let mut message = crate::proto::CompleteJobRequest {
         job_id,
         lease_id,
@@ -987,7 +987,7 @@ async fn complete(
                     run_state = response.run.map(|run| run.state),
                     "reported the job's outcome"
                 );
-                return;
+                return true;
             },
             Err(status) => match complete_retry_action(&status, message.stats.is_some(), attempt) {
                 CompleteRetryAction::RetryWithoutStats => {
@@ -1016,7 +1016,7 @@ async fn complete(
                              worker_lost"
                         );
                     }
-                    return;
+                    return false;
                 },
             },
         }
@@ -1029,6 +1029,7 @@ pub async fn run(
     mut assignment: crate::proto::LeasedJobAssignment,
 ) {
     let clone_token = assignment.clone_token.take().map(crate::secrets::SecretValue::new);
+    let cache_push_name = assignment.cache_push_name.take();
     let lease_id = assignment.lease_id;
     let Some(job) = assignment.job.clone() else {
         tracing::error!(lease_id, "garimpo leased a job without the job; leaving it to expire");
@@ -1038,6 +1039,7 @@ pub async fn run(
     async {
         tracing::info!(name = job.name, "leased a job");
         let scratch = context.jobs_dir.join(format!("job-{}-lease-{lease_id}", job.id));
+        let env = job_env(&context.options.state_dir, &scratch);
         let (logs, uploaded) = crate::upload::start(context.client.clone(), job.id, lease_id);
         let keeper = tokio::spawn(keep_lease(
             context.client.clone(),
@@ -1051,7 +1053,8 @@ pub async fn run(
             keeper,
         );
         let (ending, timings, root_flake_has_x86_64_linux_checks) =
-            execute(context, &assignment, clone_token, &job, &scratch, &logs, &mut stopper).await;
+            execute(context, &assignment, clone_token, &job, &scratch, &env, &logs, &mut stopper)
+                .await;
         drop(assignment);
         let line = ending_line(&ending);
         tracing::info!(ending = line, "the job ended");
@@ -1074,7 +1077,11 @@ pub async fn run(
                     (None, None)
                 },
             };
-        if let Ending::Complete(outcome) = ending {
+        let succeeded = matches!(
+            ending,
+            Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(_))
+        );
+        let reported = if let Ending::Complete(outcome) = ending {
             let stats = crate::proto::JobExecutionStats {
                 nix_builds: None,
                 eval_cache_status: None,
@@ -1090,9 +1097,38 @@ pub async fn run(
                 || stats.upload_duration.is_some()
                 || stats.log_bytes_lost.is_some()
                 || stats.root_flake_has_x86_64_linux_checks.is_some();
-            complete(context, job.id, lease_id, outcome, has_any_stat.then_some(stats)).await;
-        }
+            complete(context, job.id, lease_id, outcome, has_any_stat.then_some(stats)).await
+        } else {
+            false
+        };
         drop(stopper);
+        if succeeded
+            && reported
+            && !context.shutdown.is_cancelled()
+            && let Some(cache_name) = cache_push_name
+        {
+            let source = scratch.join("src");
+            let tmp_dir = scratch.join("tmp");
+            if let Err(error) = crate::cache_push::push_job_outputs(
+                &context.client,
+                &cache_name,
+                job.id,
+                &source,
+                &tmp_dir,
+                &context.options.command,
+                &env,
+                context.host_nix_system,
+                &context.shutdown,
+            )
+            .await
+            {
+                tracing::warn!(
+                    cache = cache_name,
+                    %error,
+                    "pushing build outputs to garimpo cache failed"
+                );
+            }
+        }
         let scratch_to_remove = scratch;
         match tokio::task::spawn_blocking(move || crate::agent::remove_tree(&scratch_to_remove))
             .await

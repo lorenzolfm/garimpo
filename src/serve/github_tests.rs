@@ -495,6 +495,8 @@ impl WalkingHarness {
             job_logs_watch,
             clone_token_minter: Some(minter),
             accessible_repo_lister: Some(lister),
+            nar_writer: None,
+            cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
         };
         let webhook_state = handlers::rest::webhook::WebhookState {
             database: public_db.pool(),
@@ -561,6 +563,7 @@ impl WalkingHarness {
                 default_labels: vec!["homelab-2".to_owned()],
                 config_override_toml: None,
                 enabled: true,
+                cache_name: None,
             })
             .await
             .unwrap()
@@ -2249,6 +2252,7 @@ async fn explicit_upsert_installation_id_is_not_overridden_by_stale_cache() {
             default_labels: vec!["homelab-2".to_owned()],
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
         })
         .await
         .unwrap();

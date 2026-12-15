@@ -385,3 +385,235 @@ async fn stream_nar_file(
         },
     }
 }
+
+struct TempFileGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) -> std::path::PathBuf {
+        self.path.take().unwrap_or_else(|| unreachable!("TempFileGuard disarmed twice"))
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            drop(std::fs::remove_file(path));
+        }
+    }
+}
+
+fn verify_zstd_nar_file(
+    temp_path: &std::path::Path,
+    expected_nar_sha256: database::types::Sha256Digest,
+    expected_nar_size: u64,
+) -> Result<(), features::nix_cache::NarWriteError> {
+    let file = std::fs::File::open(temp_path)
+        .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
+    let mut decoder = zstd::stream::read::Decoder::new(file).map_err(|error| {
+        features::nix_cache::NarWriteError::InvalidData(format!("invalid zstd stream: {error}"))
+    })?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = vec![0_u8; HASH_READ_BUFFER_BYTES];
+    let mut total: u64 = 0;
+    let mut eintr_retries: u32 = 0;
+    loop {
+        let read = match decoder.read(&mut buffer) {
+            Ok(count) => {
+                eintr_retries = 0;
+                count
+            },
+            Err(error)
+                if error.kind() == std::io::ErrorKind::Interrupted
+                    && eintr_retries < EINTR_RETRIES_MAX =>
+            {
+                eintr_retries += 1;
+                continue;
+            },
+            Err(error) => {
+                return Err(features::nix_cache::NarWriteError::InvalidData(format!(
+                    "decompressing uploaded NAR: {error}"
+                )));
+            },
+        };
+        if read == 0 {
+            break;
+        }
+        let chunk_len = u64::try_from(read).unwrap_or(u64::MAX);
+        total = total.saturating_add(chunk_len);
+        if total > features::nix_cache::CACHE_NAR_UNCOMPRESSED_BYTES_MAX {
+            return Err(features::nix_cache::NarWriteError::TooLarge {
+                size_bytes: total,
+                max_bytes: features::nix_cache::CACHE_NAR_UNCOMPRESSED_BYTES_MAX,
+            });
+        }
+        if total > expected_nar_size {
+            return Err(features::nix_cache::NarWriteError::InvalidData(
+                "decompressed NAR exceeds declared nar_size".to_owned(),
+            ));
+        }
+        hasher.update(&buffer[..read]);
+    }
+    if total != expected_nar_size {
+        return Err(features::nix_cache::NarWriteError::InvalidData(format!(
+            "decompressed NAR size {total} does not match declared nar_size {expected_nar_size}"
+        )));
+    }
+    let digest: [u8; database::types::SHA256_BYTES] = hasher.finalize().into();
+    if database::types::Sha256Digest::from(digest) != expected_nar_sha256 {
+        return Err(features::nix_cache::NarWriteError::InvalidData(
+            "decompressed NAR SHA-256 does not match declared nar_sha256".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn receive_and_store_nar_blocking(
+    store: &LocalNarStore,
+    nar_sha256: database::types::Sha256Digest,
+    expected_nar_size: database::types::PositiveBigint,
+    expected_file_sha256: database::types::Sha256Digest,
+    expected_file_size: database::types::PositiveBigint,
+    mut chunks: tokio::sync::mpsc::Receiver<features::nix_cache::NarUploadChunk>,
+) -> Result<features::nix_cache::StagedNar, features::nix_cache::NarWriteError> {
+    let expected_nar_size_u64 = u64::try_from(*expected_nar_size)
+        .unwrap_or_else(|_| unreachable!("PositiveBigint is strictly positive"));
+    let expected_file_size_u64 = u64::try_from(*expected_file_size)
+        .unwrap_or_else(|_| unreachable!("PositiveBigint is strictly positive"));
+    if expected_file_size_u64 > features::nix_cache::CACHE_NAR_BYTES_MAX {
+        return Err(features::nix_cache::NarWriteError::TooLarge {
+            size_bytes: expected_file_size_u64,
+            max_bytes: features::nix_cache::CACHE_NAR_BYTES_MAX,
+        });
+    }
+    if expected_nar_size_u64 > features::nix_cache::CACHE_NAR_UNCOMPRESSED_BYTES_MAX {
+        return Err(features::nix_cache::NarWriteError::TooLarge {
+            size_bytes: expected_nar_size_u64,
+            max_bytes: features::nix_cache::CACHE_NAR_UNCOMPRESSED_BYTES_MAX,
+        });
+    }
+
+    let (temp_path, mut temp_file) = store
+        .allocate_temp_file()
+        .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
+    let mut guard = TempFileGuard::new(temp_path);
+
+    let mut file_hasher = sha2::Sha256::new();
+    let mut total_compressed: u64 = 0;
+    let mut finished = false;
+    while let Some(item) = chunks.blocking_recv() {
+        match item {
+            features::nix_cache::NarUploadChunk::Data(chunk) => {
+                if chunk.is_empty() || chunk.len() > features::nix_cache::UPLOAD_NAR_CHUNK_BYTES_MAX
+                {
+                    return Err(features::nix_cache::NarWriteError::InvalidData(
+                        "upload chunk size out of bounds".to_owned(),
+                    ));
+                }
+                let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+                total_compressed = total_compressed.saturating_add(chunk_len);
+                if total_compressed > features::nix_cache::CACHE_NAR_BYTES_MAX {
+                    return Err(features::nix_cache::NarWriteError::TooLarge {
+                        size_bytes: total_compressed,
+                        max_bytes: features::nix_cache::CACHE_NAR_BYTES_MAX,
+                    });
+                }
+                if total_compressed > expected_file_size_u64 {
+                    return Err(features::nix_cache::NarWriteError::InvalidData(
+                        "uploaded bytes exceed declared file_size".to_owned(),
+                    ));
+                }
+                temp_file
+                    .write_all(&chunk)
+                    .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
+                file_hasher.update(&chunk);
+            },
+            features::nix_cache::NarUploadChunk::Finish => {
+                finished = true;
+                break;
+            },
+        }
+    }
+    if !finished {
+        return Err(features::nix_cache::NarWriteError::Io(
+            "upload stream closed before completion".to_owned(),
+        ));
+    }
+    if total_compressed != expected_file_size_u64 {
+        return Err(features::nix_cache::NarWriteError::InvalidData(format!(
+            "uploaded {total_compressed} bytes, expected file_size {expected_file_size_u64}"
+        )));
+    }
+    let file_digest: [u8; database::types::SHA256_BYTES] = file_hasher.finalize().into();
+    if database::types::Sha256Digest::from(file_digest) != expected_file_sha256 {
+        return Err(features::nix_cache::NarWriteError::InvalidData(
+            "uploaded compressed NAR SHA-256 does not match declared file_sha256".to_owned(),
+        ));
+    }
+    temp_file
+        .sync_all()
+        .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
+    drop(temp_file);
+
+    let temp_path_ref =
+        guard.path.as_deref().unwrap_or_else(|| unreachable!("TempFileGuard holds temp path"));
+    verify_zstd_nar_file(temp_path_ref, nar_sha256, expected_nar_size_u64)?;
+
+    let final_temp_path = guard.disarm();
+    match store
+        .place_compressed_nar_from_temp(&final_temp_path, &nar_sha256)
+        .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?
+    {
+        PlacedNar::PlacedNew => Ok(features::nix_cache::StagedNar {
+            file_sha256: expected_file_sha256,
+            file_size: expected_file_size,
+        }),
+        PlacedNar::AlreadyExisted { file_sha256, file_size } => {
+            Ok(features::nix_cache::StagedNar { file_sha256, file_size })
+        },
+    }
+}
+
+impl features::nix_cache::NarWriter for LocalNarStore {
+    fn receive_and_store_nar<'a>(
+        &'a self,
+        nar_sha256: database::types::Sha256Digest,
+        expected_nar_size: database::types::PositiveBigint,
+        expected_file_sha256: database::types::Sha256Digest,
+        expected_file_size: database::types::PositiveBigint,
+        chunks: tokio::sync::mpsc::Receiver<features::nix_cache::NarUploadChunk>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        features::nix_cache::StagedNar,
+                        features::nix_cache::NarWriteError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        let store = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                receive_and_store_nar_blocking(
+                    &store,
+                    nar_sha256,
+                    expected_nar_size,
+                    expected_file_sha256,
+                    expected_file_size,
+                    chunks,
+                )
+            })
+            .await
+            .map_err(|error| {
+                features::nix_cache::NarWriteError::Io(format!("NAR writer task failed: {error}"))
+            })?
+        })
+    }
+}

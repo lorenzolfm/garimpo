@@ -128,6 +128,7 @@ async fn create_sample_project(
         trust_policy: database::types::ci::TrustPolicy::trusted_only(authors),
         default_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()])?,
         config_override_toml: None,
+        cache_name: None,
         enabled: true,
     };
     let outcome = pool
@@ -847,6 +848,7 @@ async fn upsert_project_reports_repo_conflict_even_when_two_projects_conflict() 
         trust_policy: database::types::ci::TrustPolicy::trusted_only(authors.clone()),
         default_labels: database::types::ci::Labels::empty(),
         config_override_toml: None,
+        cache_name: None,
         enabled: true,
     };
     let project_b = database::queries::ci_projects::UpsertProjectInput {
@@ -859,6 +861,7 @@ async fn upsert_project_reports_repo_conflict_even_when_two_projects_conflict() 
         trust_policy: database::types::ci::TrustPolicy::trusted_only(authors.clone()),
         default_labels: database::types::ci::Labels::empty(),
         config_override_toml: None,
+        cache_name: None,
         enabled: true,
     };
     let both_conflict = database::queries::ci_projects::UpsertProjectInput {
@@ -871,6 +874,7 @@ async fn upsert_project_reports_repo_conflict_even_when_two_projects_conflict() 
         trust_policy: database::types::ci::TrustPolicy::trusted_only(authors),
         default_labels: database::types::ci::Labels::empty(),
         config_override_toml: None,
+        cache_name: None,
         enabled: true,
     };
 
@@ -1077,6 +1081,7 @@ fn declared_project(
         trust_policy: database::types::ci::TrustPolicy::trusted_only(authors),
         default_labels: database::types::ci::Labels::empty(),
         config_override_toml: None,
+        cache_name: None,
         enabled: true,
     })
 }

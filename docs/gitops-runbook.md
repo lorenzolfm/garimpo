@@ -79,6 +79,7 @@ volumes:
 | `[defaults]` | `trusted_authors` | No | — | Non-empty list of GitHub logins trusted to trigger runs. |
 | `[defaults]` | `allow_forks` | No | `false` | Fail-closed default: `false`. |
 | `[defaults]` | `default_labels` | No | `[]` | Default worker labels required by jobs. |
+| `[defaults]` | `cache` | No | — | Optional default garimpo binary cache name (e.g. `"main"`) for trusted builds to push outputs to. |
 | `[[projects]]` | `repo` | **Yes** | — | `"owner/name"` format. |
 | `[[projects]]` | `github_repo_id` | No | Auto-resolved | Optional positive numeric GitHub repository ID; resolved from the GitHub App installation and logged when omitted. |
 | `[[projects]]` | `slug` | No | Lowercase repo name | Lowercase words joined by `-`, max 64 bytes. |
@@ -90,6 +91,7 @@ volumes:
 | `[[projects]]` | `default_branch` | No | `[defaults]` | Non-empty branch name. |
 | `[[projects]]` | `default_labels` | No | `[defaults]` | Unique worker labels (at most 32). |
 | `[[projects]]` | `allow_forks` | No | `[defaults]` | Boolean. |
+| `[[projects]]` | `cache` | No | `[defaults]` | Optional garimpo binary cache name to push trusted build outputs to (pushes to `default_branch` or PRs from `trusted_authors` with `allow_forks = false`). Set `""` to disable pushing for a project when `[defaults].cache` is set. |
 | `[[projects]]` | `config_override_toml` | No | — | Optional inline project config override. |
 
 ---

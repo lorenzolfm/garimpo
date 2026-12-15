@@ -232,6 +232,10 @@ pub async fn find_nar_by_hash(
         .await
 }
 
+pub const QUERY_MISSING_PATHS_MAX: u16 = 1_024;
+
+const _: () = assert!(QUERY_MISSING_PATHS_MAX > 0);
+
 pub async fn has_store_hash(
     connection: &mut crate::ReadConnection<'_>,
     cache_id: crate::types::NixCacheId,
@@ -244,6 +248,27 @@ pub async fn has_store_hash(
         .load_at_most_one(connection)
         .await?;
     Ok(found.is_some())
+}
+
+pub async fn find_present_store_hashes(
+    connection: &mut crate::ReadConnection<'_>,
+    cache_name: &crate::types::nix_cache::NixCacheName,
+    store_hashes: &[crate::types::nix_cache::NixStoreHash],
+) -> Result<Vec<crate::types::nix_cache::NixStoreHash>, crate::Error> {
+    assert!(store_hashes.len() <= usize::from(QUERY_MISSING_PATHS_MAX));
+    if store_hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+    crate::schema::nix_cache_narinfos::table
+        .inner_join(
+            crate::schema::nix_caches::table
+                .on(crate::schema::nix_cache_narinfos::cache_id.eq(crate::schema::nix_caches::id)),
+        )
+        .filter(crate::schema::nix_caches::name.eq(cache_name))
+        .filter(crate::schema::nix_cache_narinfos::store_hash.eq_any(store_hashes))
+        .select(crate::schema::nix_cache_narinfos::store_hash)
+        .load_at_most(connection, QUERY_MISSING_PATHS_MAX)
+        .await
 }
 
 pub async fn record_narinfo(
