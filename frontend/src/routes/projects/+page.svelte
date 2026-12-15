@@ -1,28 +1,41 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { tick } from "svelte";
   import { AlertBanner } from "$lib/components/ui";
+  import {
+    INITIAL_COPY_FEEDBACK,
+    copyAnnouncement,
+    copyButtonAriaLabel,
+    copyButtonLabel,
+    copyButtonTone,
+    createCopyController,
+    projectStatus,
+    type CopyFeedback,
+  } from "$lib/projects";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let pending = $state<string | null>(null);
-  let copiedRepo = $state<string | null>(null);
+  let copyFeedback = $state<CopyFeedback>(INITIAL_COPY_FEEDBACK);
   let invisibleDeclared = $derived(
     data.projects.filter((project) => project.enabled && !project.appVisible),
   );
 
-  async function copySnippet(repository: string, snippet: string) {
-    try {
-      await navigator.clipboard.writeText(snippet);
-      copiedRepo = repository;
-      setTimeout(() => {
-        if (copiedRepo === repository) {
-          copiedRepo = null;
-        }
-      }, 2000);
-    } catch {
-      copiedRepo = null;
-    }
+  const copyController = createCopyController({
+    flushTick: () => tick(),
+    onChange: (next) => {
+      copyFeedback = next;
+    },
+    onError: (caught) => {
+      console.error("Copying projects.toml snippet failed:", caught);
+    },
+  });
+
+  $effect(() => () => copyController.dispose());
+
+  function copySnippet(repository: string, snippet: string) {
+    void copyController.copy(repository, snippet);
   }
 
   const upsertValues = $derived(form?.action === "upsert" ? form.values : null);
@@ -88,81 +101,29 @@
   {:else}
     <ul class="divide-y divide-zinc-800 rounded-lg border border-zinc-800 bg-zinc-900/50">
       {#each data.projects as project (project.id)}
+        {@const status = projectStatus(project)}
         <li class="space-y-3 px-5 py-4">
           <div class="flex flex-wrap items-center justify-between gap-4">
-            <div class="min-w-0 space-y-1">
+            <div class="min-w-0 space-y-1.5">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="font-mono text-sm font-semibold text-zinc-100">{project.slug}</span>
                 <span
-                  class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
-                         uppercase text-zinc-400"
+                  class={`inline-flex items-center rounded border px-2 py-0.5 font-mono text-[11px]
+                          font-medium ${status.tone}`}
                 >
-                  {project.visibility}
+                  {status.label}
                 </span>
-                {#if project.managedInGit}
-                  <span
-                    class="rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 font-mono
-                           text-[10px] uppercase text-sky-300"
-                  >
-                    managed in git
-                  </span>
-                {/if}
                 {#if project.mode === "shadow"}
                   <span
-                    class="rounded border border-violet-500/40 bg-violet-500/10 px-1.5 py-0.5
-                           font-mono text-[10px] uppercase text-violet-300"
+                    class="inline-flex items-center rounded border border-violet-500/40
+                           bg-violet-500/10 px-2 py-0.5 font-mono text-[11px] font-medium
+                           text-violet-300"
                   >
-                    shadow
-                  </span>
-                {/if}
-                {#if !project.appInstalled}
-                  <span
-                    class="rounded border border-rose-500/50 bg-rose-500/15 px-1.5 py-0.5 font-mono
-                           text-[10px] uppercase text-rose-200"
-                  >
-                    App not installed
-                  </span>
-                {/if}
-                {#if project.githubRepoId === null}
-                  <span
-                    class="rounded border border-rose-500/50 bg-rose-500/15 px-1.5 py-0.5 font-mono
-                           text-[10px] uppercase text-rose-200"
-                  >
-                    Repo ID unresolved
-                  </span>
-                {/if}
-                {#if project.lastRunHasX8664LinuxChecks === true}
-                  <span
-                    class="rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5
-                           font-mono text-[10px] text-emerald-300"
-                  >
-                    checks.x86_64-linux
-                  </span>
-                {:else if project.lastRunHasX8664LinuxChecks === false}
-                  <span
-                    class="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5
-                           font-mono text-[10px] text-amber-300"
-                  >
-                    no checks.x86_64-linux
-                  </span>
-                {:else}
-                  <span
-                    class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
-                           text-fg-muted"
-                  >
-                    checks.x86_64-linux: not checked
-                  </span>
-                {/if}
-                {#if !project.enabled}
-                  <span
-                    class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
-                           uppercase text-fg-muted"
-                  >
-                    disabled
+                    Shadow
                   </span>
                 {/if}
               </div>
-              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-secondary">
+              <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-secondary">
                 <a
                   href={`https://github.com/${project.repository}`}
                   class="inline-flex min-h-7 items-center py-1 font-mono text-fg-secondary
@@ -170,39 +131,39 @@
                   rel="noreferrer"
                   target="_blank">{project.repository}</a
                 >
+                <span aria-hidden="true" class="text-fg-muted">·</span>
+                <span>{project.visibility}</span>
+                {#if project.managedInGit}
+                  <span aria-hidden="true" class="text-fg-muted">·</span>
+                  <span>managed in git</span>
+                {/if}
                 {#if project.trustedAuthors.length > 0}
-                  <span class="font-mono text-[11px] text-fg-muted">
+                  <span aria-hidden="true" class="text-fg-muted">·</span>
+                  <span class="font-mono text-fg-muted">
                     trusted: {project.trustedAuthors.join(", ")}
                   </span>
                 {/if}
                 {#if project.labels.length > 0}
-                  <span class="font-mono text-[11px] text-fg-muted">
+                  <span aria-hidden="true" class="text-fg-muted">·</span>
+                  <span class="font-mono text-fg-muted">
                     labels: {project.labels.join(", ")}
                   </span>
                 {/if}
               </div>
-              {#if !project.appVisible}
-                <p class="text-xs text-rose-300" role="alert">
+              {#if status.kind === "app_access_needed"}
+                <p class="text-xs text-rose-300">
                   Install the GitHub App on
                   <code class="font-mono text-rose-200">{project.repository}</code>
                   {#if project.githubRepoId === null}
-                    (repository ID could not be resolved from the App installation)
+                    (repository ID unresolved)
                   {/if}
                   to run builds.
                 </p>
-              {/if}
-              {#if project.lastRunHasX8664LinuxChecks === false}
-                <p class="text-[11px] text-amber-300/90">
-                  Last run found no
-                  <code class="font-mono text-amber-200">checks.x86_64-linux</code>
+              {:else if status.kind === "no_linux_checks"}
+                <p class="text-xs text-amber-300/90">
+                  Last run found no <code class="font-mono text-amber-200">checks.x86_64-linux</code
+                  >
                   in the root flake.
-                </p>
-              {/if}
-              {#if project.managedInGit}
-                <p class="text-[11px] text-fg-muted">
-                  Read-only; edit
-                  <code class="font-mono text-fg-secondary">projects.toml</code>
-                  in git.
                 </p>
               {/if}
             </div>
@@ -262,8 +223,10 @@
       <h2 class="text-lg font-semibold tracking-tight text-zinc-100">Undeclared repositories</h2>
       <p class="mt-1 text-xs text-zinc-400">
         Repositories the GitHub App can see that are not yet in
-        <code class="font-mono text-zinc-300">projects.toml</code>. Config stays in git — paste an
-        entry into <code class="font-mono text-zinc-300">lorenzolfm/homelab</code> to onboard it.
+        <code class="font-mono text-zinc-300">projects.toml</code>. Config stays in git. Paste an
+        entry into the
+        <code class="font-mono text-zinc-300">projects.toml</code>
+        repository to onboard it.
       </p>
     </div>
 
@@ -311,12 +274,12 @@
               </div>
               <button
                 type="button"
+                aria-label={copyButtonAriaLabel(copyFeedback, repo.repository)}
                 onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
-                class="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px]
-                       font-medium text-zinc-300 transition-colors hover:border-zinc-600
-                       hover:bg-zinc-800"
+                class={`rounded border px-2.5 py-1 text-[11px] font-medium transition-colors
+                        ${copyButtonTone(copyFeedback, repo.repository)}`}
               >
-                {copiedRepo === repo.repository ? "Copied" : "Copy TOML"}
+                {copyButtonLabel(copyFeedback, repo.repository)}
               </button>
             </div>
             <pre
@@ -326,6 +289,9 @@
         {/each}
       </ul>
     {/if}
+    <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
+      {copyAnnouncement(copyFeedback)}
+    </span>
   </div>
 
   <details

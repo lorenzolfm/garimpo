@@ -1,3 +1,10 @@
+macro_rules! pair_not_equal {
+    ($a:path, $b:path) => {
+        impl diesel::query_source::TableNotEqual<$b> for $a {}
+        impl diesel::query_source::TableNotEqual<$a> for $b {}
+    };
+}
+
 pub mod admin_logs;
 pub mod admin_passkey_challenges;
 pub mod admin_sessions;
