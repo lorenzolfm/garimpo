@@ -1888,6 +1888,62 @@ pub async fn complete_job(
     Ok(CompleteJobOutcome::Completed { job: Box::new(job), run: Box::new(run), cascaded })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum ReportRunFlakeChecksOutcome {
+    Updated,
+    Unchanged,
+}
+
+pub async fn report_run_flake_checks(
+    connection: &mut crate::WriteConnection<'_>,
+    run_id: crate::types::RunId,
+    root_flake_has_x86_64_linux_checks: bool,
+) -> Result<ReportRunFlakeChecksOutcome, crate::Error> {
+    let now = connection.now();
+    let run_row: Option<RunRow> = crate::schema::runs::table
+        .filter(crate::schema::runs::id.eq(run_id))
+        .select(RunRow::as_select())
+        .for_update()
+        .load_at_most_one(connection)
+        .await?;
+    let Some(run_row) = run_row else {
+        return Ok(ReportRunFlakeChecksOutcome::Unchanged);
+    };
+    if run_row.root_flake_has_x86_64_linux_checks.is_some() || run_row.started_at.is_none() {
+        return Ok(ReportRunFlakeChecksOutcome::Unchanged);
+    }
+    let next_version = next_run_version(run_row.version)?;
+    let updated: Option<RunRow> = diesel::update(
+        crate::schema::runs::table
+            .filter(crate::schema::runs::id.eq(run_id))
+            .filter(crate::schema::runs::version.eq(run_row.version))
+            .filter(crate::schema::runs::root_flake_has_x86_64_linux_checks.is_null())
+            .filter(crate::schema::runs::started_at.is_not_null()),
+    )
+    .set((
+        crate::schema::runs::root_flake_has_x86_64_linux_checks
+            .eq(Some(root_flake_has_x86_64_linux_checks)),
+        crate::schema::runs::version.eq(next_version),
+        crate::schema::runs::updated_at.eq(now),
+    ))
+    .returning(RunRow::as_select())
+    .get_at_most_one(connection)
+    .await?;
+    let Some(updated) = updated else {
+        return Ok(ReportRunFlakeChecksOutcome::Unchanged);
+    };
+    assert_eq!(updated.id, run_id);
+    assert_eq!(updated.version, next_version);
+    assert_eq!(
+        updated.root_flake_has_x86_64_linux_checks,
+        Some(root_flake_has_x86_64_linux_checks)
+    );
+    assert!(updated.started_at.is_some());
+    notify_run_changed(connection, run_id).await?;
+    Ok(ReportRunFlakeChecksOutcome::Updated)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum ReleaseUnstartedLeaseOutcome {

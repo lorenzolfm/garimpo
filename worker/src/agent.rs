@@ -16,13 +16,19 @@ pub const CACHE_DIR: &str = "cache";
 pub const GIT_CACHE_DIR: &str = "git";
 const TOKEN_BYTES_MAX: usize = 256;
 const MIB: u64 = 1024 * 1024;
+pub const FLAKE_CACHE_ENTRIES_MAX: usize = 512;
+pub const FLAKE_PROBE_CONCURRENCY_MAX: usize = 2;
+pub const DEFAULT_NIX_BINARY: &str = "nix";
+
+const _: () = assert!(FLAKE_CACHE_ENTRIES_MAX > 0);
+const _: () = assert!(FLAKE_PROBE_CONCURRENCY_MAX > 0);
 
 pub type Client = crate::proto::worker_service_client::WorkerServiceClient<
     tonic::service::interceptor::InterceptedService<tonic::transport::Channel, Bearer>,
 >;
 
 #[derive(Clone)]
-pub struct Bearer(tonic::metadata::MetadataValue<tonic::metadata::Ascii>);
+pub struct Bearer(pub(crate) tonic::metadata::MetadataValue<tonic::metadata::Ascii>);
 
 impl tonic::service::Interceptor for Bearer {
     fn call(
@@ -121,12 +127,149 @@ impl GitMirrorLocks {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FlakeChecksKey {
+    pub mirror_key: artifacts::layout::Sha256Hex,
+    pub head_sha: String,
+}
+
+#[derive(Default)]
+struct FlakeChecksCacheState {
+    entries: std::collections::BTreeMap<FlakeChecksKey, bool>,
+    order: std::collections::VecDeque<FlakeChecksKey>,
+    in_flight: std::collections::BTreeSet<FlakeChecksKey>,
+}
+
+#[derive(Clone)]
+pub struct FlakeChecksCache {
+    capacity: usize,
+    state: std::sync::Arc<std::sync::Mutex<FlakeChecksCacheState>>,
+}
+
+impl Default for FlakeChecksCache {
+    fn default() -> Self {
+        Self::with_capacity(FLAKE_CACHE_ENTRIES_MAX)
+    }
+}
+
+pub enum FlakeProbeClaim {
+    Cached(bool),
+    AlreadyInFlight,
+    StartProbe(FlakeProbeGuard),
+}
+
+pub struct FlakeProbeGuard {
+    cache: FlakeChecksCache,
+    key: FlakeChecksKey,
+    finished: bool,
+}
+
+impl FlakeProbeGuard {
+    pub fn finish(mut self, result: Option<bool>) {
+        self.finished = true;
+        self.cache.finish_probe(&self.key, result);
+    }
+}
+
+impl Drop for FlakeProbeGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.cache.finish_probe(&self.key, None);
+        }
+    }
+}
+
+impl FlakeChecksCache {
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        assert!(capacity > 0, "flake checks cache capacity must be positive");
+        Self {
+            capacity,
+            state: std::sync::Arc::new(std::sync::Mutex::new(FlakeChecksCacheState::default())),
+        }
+    }
+
+    #[must_use]
+    pub fn try_begin_probe(&self, key: &FlakeChecksKey) -> FlakeProbeClaim {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&value) = state.entries.get(key) {
+            return FlakeProbeClaim::Cached(value);
+        }
+        if state.in_flight.contains(key) {
+            return FlakeProbeClaim::AlreadyInFlight;
+        }
+        let inserted = state.in_flight.insert(key.clone());
+        assert!(inserted, "new in-flight flake probe key must be inserted");
+        FlakeProbeClaim::StartProbe(FlakeProbeGuard {
+            cache: self.clone(),
+            key: key.clone(),
+            finished: false,
+        })
+    }
+
+    fn finish_probe(&self, key: &FlakeChecksKey, result: Option<bool>) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.in_flight.remove(key);
+        if let Some(value) = result {
+            if !state.entries.contains_key(key) {
+                while state.entries.len() >= self.capacity {
+                    let Some(oldest) = state.order.pop_front() else {
+                        break;
+                    };
+                    state.entries.remove(&oldest);
+                }
+                state.order.push_back(key.clone());
+            }
+            state.entries.insert(key.clone(), value);
+        }
+        assert!(state.entries.len() <= self.capacity);
+    }
+}
+
+#[derive(Default)]
+pub struct FlakeProbeTasks {
+    tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
+}
+
+impl FlakeProbeTasks {
+    pub fn spawn<F>(&self, future: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut set = self.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while set.try_join_next().is_some() {}
+        set.spawn(future);
+    }
+
+    pub async fn drain(&self) {
+        loop {
+            let mut set = {
+                let mut guard =
+                    self.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                std::mem::take(&mut *guard)
+            };
+            if set.is_empty() {
+                break;
+            }
+            while let Some(joined) = set.join_next().await {
+                if let Err(error) = joined {
+                    tracing::warn!(%error, "a background flake probe task failed");
+                }
+            }
+        }
+    }
+}
+
 pub struct Context {
     pub client: Client,
     pub options: crate::options::RunOptions,
     pub jobs_dir: std::path::PathBuf,
     pub git_cache_dir: std::path::PathBuf,
     pub git_mirrors: GitMirrorLocks,
+    pub flake_checks: FlakeChecksCache,
+    pub flake_probe_permits: std::sync::Arc<tokio::sync::Semaphore>,
+    pub flake_probes: FlakeProbeTasks,
+    pub nix_binary: String,
     pub github_token: Option<Token>,
     pub shutdown: tokio_util::sync::CancellationToken,
     pub draining: std::sync::atomic::AtomicBool,
@@ -534,6 +677,12 @@ pub async fn serve(options: crate::options::RunOptions) -> Result<(), Error> {
         jobs_dir,
         git_cache_dir,
         git_mirrors: GitMirrorLocks::default(),
+        flake_checks: FlakeChecksCache::default(),
+        flake_probe_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+            FLAKE_PROBE_CONCURRENCY_MAX,
+        )),
+        flake_probes: FlakeProbeTasks::default(),
+        nix_binary: DEFAULT_NIX_BINARY.to_owned(),
         github_token,
         draining: std::sync::atomic::AtomicBool::new(false),
         shutdown,
@@ -575,6 +724,7 @@ pub async fn serve(options: crate::options::RunOptions) -> Result<(), Error> {
         joined.map_err(Error::Task)?;
     }
     context.shutdown.cancel();
+    context.flake_probes.drain().await;
     beating.await.map_err(Error::Task)??;
     tracing::info!("garimpo-worker stopped");
     Ok(())
@@ -662,5 +812,69 @@ mod tests {
         assert!(!guard.contains_key(&key_a));
         drop(guard);
         drop(lock_b);
+    }
+
+    #[test]
+    fn flake_checks_cache_deduplicates_in_flight_and_evicts_bounded_entries() {
+        let cache = crate::agent::FlakeChecksCache::with_capacity(2);
+        let mirror = artifacts::layout::Sha256Hex::digest(b"https://github.com/a/repo.git");
+        let key_a =
+            crate::agent::FlakeChecksKey { mirror_key: mirror.clone(), head_sha: "a".repeat(40) };
+        let key_b =
+            crate::agent::FlakeChecksKey { mirror_key: mirror.clone(), head_sha: "b".repeat(40) };
+        let key_c = crate::agent::FlakeChecksKey { mirror_key: mirror, head_sha: "c".repeat(40) };
+
+        let crate::agent::FlakeProbeClaim::StartProbe(guard_a) = cache.try_begin_probe(&key_a)
+        else {
+            panic!("expected StartProbe for key_a");
+        };
+        assert!(matches!(
+            cache.try_begin_probe(&key_a),
+            crate::agent::FlakeProbeClaim::AlreadyInFlight
+        ));
+
+        drop(guard_a);
+        let crate::agent::FlakeProbeClaim::StartProbe(guard_a) = cache.try_begin_probe(&key_a)
+        else {
+            panic!("dropping guard must release in_flight key");
+        };
+        guard_a.finish(None);
+        let crate::agent::FlakeProbeClaim::StartProbe(guard_a) = cache.try_begin_probe(&key_a)
+        else {
+            panic!("finishing with None must not populate cache");
+        };
+        guard_a.finish(Some(true));
+        assert!(matches!(
+            cache.try_begin_probe(&key_a),
+            crate::agent::FlakeProbeClaim::Cached(true)
+        ));
+
+        let crate::agent::FlakeProbeClaim::StartProbe(guard_b) = cache.try_begin_probe(&key_b)
+        else {
+            panic!("expected StartProbe for key_b");
+        };
+        guard_b.finish(Some(false));
+        assert!(matches!(
+            cache.try_begin_probe(&key_b),
+            crate::agent::FlakeProbeClaim::Cached(false)
+        ));
+
+        let crate::agent::FlakeProbeClaim::StartProbe(guard_c) = cache.try_begin_probe(&key_c)
+        else {
+            panic!("expected StartProbe for key_c");
+        };
+        guard_c.finish(Some(true));
+        assert!(matches!(
+            cache.try_begin_probe(&key_c),
+            crate::agent::FlakeProbeClaim::Cached(true)
+        ));
+        assert!(matches!(
+            cache.try_begin_probe(&key_b),
+            crate::agent::FlakeProbeClaim::Cached(false)
+        ));
+        assert!(matches!(
+            cache.try_begin_probe(&key_a),
+            crate::agent::FlakeProbeClaim::StartProbe(_)
+        ));
     }
 }

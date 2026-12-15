@@ -778,6 +778,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     );
     const REPORT_EVAL_JOBS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const COMPLETE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const REPORT_RUN_FLAKE_CHECKS_TRANSACTIONS: database::Budget = database::Budget::of(2);
 
     async fn pair(
         &self,
@@ -1270,6 +1271,26 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 Err(tonic::Status::failed_precondition("stale or inactive job lease"))
             },
         }
+    }
+
+    async fn report_run_flake_checks(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ReportRunFlakeChecksRequest>,
+    ) -> Result<tonic::Response<crate::proto::ReportRunFlakeChecksResponse>, tonic::Status> {
+        let _worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let request = request.into_inner();
+        let run_id = database::types::RunId::try_from(request.run_id)
+            .map_err(|_| tonic::Status::invalid_argument("run_id must be positive"))?;
+        let outcome = features::ci_runs::report_run_flake_checks(
+            &self.state.database,
+            run_id,
+            request.root_flake_has_x86_64_linux_checks,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        let updated =
+            matches!(outcome, database::queries::ci_runs::ReportRunFlakeChecksOutcome::Updated);
+        Ok(tonic::Response::new(crate::proto::ReportRunFlakeChecksResponse { updated }))
     }
 }
 

@@ -1128,3 +1128,199 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
         )])
     );
 }
+
+#[tokio::test]
+async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects() {
+    let mut booted = crate::booted::Booted::start_on_its_own(
+        "report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects",
+        &[],
+    )
+    .await;
+
+    let channel = booted.channel().await;
+    let mut control =
+        crate::proto::control_service_client::ControlServiceClient::new(channel.clone());
+    let mut worker_client = crate::proto::worker_service_client::WorkerServiceClient::new(channel);
+
+    let issued = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: Vec::new(),
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: issued.token,
+            name: "flake-worker-1".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8_192,
+                disk_free_mib: 50_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: false,
+                podman: false,
+                docker: false,
+                attic: false,
+            }),
+            labels: vec!["nix".to_owned()],
+            max_concurrency: 2,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "flake-rpc".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "flake-rpc".to_owned(),
+            github_repo_id: 207_001,
+            installation_id: 207_002,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: vec!["nix".to_owned()],
+            config_override_toml: None,
+            enabled: true,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let triggered = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "flake-check".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: vec!["nix".to_owned()],
+                spec_json: "{}".to_owned(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let run_id = triggered.run.unwrap().id;
+
+    let before_start = worker_client
+        .report_run_flake_checks(bearer_rpc(
+            crate::proto::ReportRunFlakeChecksRequest {
+                run_id,
+                root_flake_has_x86_64_linux_checks: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!before_start.updated);
+
+    let leased = worker_client
+        .lease_job(bearer_rpc(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    let job_id = leased.job.unwrap().id;
+    worker_client
+        .renew_lease(bearer_rpc(
+            crate::proto::RenewLeaseRequest {
+                job_id,
+                lease_id: leased.lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+    worker_client
+        .complete_job(bearer_rpc(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id: leased.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+                stats: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    let first_report = worker_client
+        .report_run_flake_checks(bearer_rpc(
+            crate::proto::ReportRunFlakeChecksRequest {
+                run_id,
+                root_flake_has_x86_64_linux_checks: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(first_report.updated);
+
+    let duplicate_report = worker_client
+        .report_run_flake_checks(bearer_rpc(
+            crate::proto::ReportRunFlakeChecksRequest {
+                run_id,
+                root_flake_has_x86_64_linux_checks: false,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!duplicate_report.updated);
+
+    let listed = control
+        .list_projects(crate::proto::ListProjectsRequest { limit: Some(10) })
+        .await
+        .unwrap()
+        .into_inner();
+    let found = listed.projects.into_iter().find(|item| item.id == project.id).unwrap();
+    assert_eq!(found.last_run_has_x86_64_linux_checks, Some(true));
+
+    let fetched = control
+        .get_run(crate::proto::GetRunRequest { run_id })
+        .await
+        .unwrap()
+        .into_inner()
+        .run
+        .unwrap();
+    assert_eq!(fetched.root_flake_has_x86_64_linux_checks, Some(true));
+
+    booted.terminate().await.well();
+}

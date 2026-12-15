@@ -3235,3 +3235,121 @@ async fn find_github_webhook_run_for_commit_uses_covering_index() {
         generic_plan.join("\n")
     );
 }
+
+#[tokio::test]
+async fn report_run_flake_checks_persists_once_and_requires_started_run() {
+    let setup = Setup::new().await;
+    let project = create_sample_project(&setup.database).await.unwrap();
+    let (worker, _) =
+        pair_named_worker(&setup.database, "flake-async-worker", vec!["nix".to_owned()], 2)
+            .await
+            .unwrap();
+    let run_input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+        head_sha: database::types::ci::GitCommit::parse("c".repeat(40)).unwrap(),
+        actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+        jobs: vec![job_spec("check", database::types::ci::JobKind::Step, vec![], 2).unwrap()],
+    };
+    let created = match setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await
+        .unwrap()
+    {
+        database::queries::ci_runs::CreateRunOutcome::Created(created) => created,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    let run_id = created.run.id;
+
+    let before_start = setup
+        .database
+        .write(async move |connection| {
+            database::queries::ci_runs::report_run_flake_checks(connection, run_id, true).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(before_start, database::queries::ci_runs::ReportRunFlakeChecksOutcome::Unchanged);
+
+    let lease_ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60)).unwrap();
+    let leased = match setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
+        })
+        .await
+        .unwrap()
+    {
+        database::queries::ci_runs::LeaseJobOutcome::Leased(leased) => leased,
+        other => panic!("expected Leased, got {other:?}"),
+    };
+    let renewed = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                worker.id,
+                leased.job.id,
+                leased.lease_id,
+                lease_ttl,
+                true,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(renewed, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+
+    let completed = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                leased.job.id,
+                leased.lease_id,
+                &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+                None,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(completed, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+
+    let first_report = setup
+        .database
+        .write(async move |connection| {
+            database::queries::ci_runs::report_run_flake_checks(connection, run_id, true).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(first_report, database::queries::ci_runs::ReportRunFlakeChecksOutcome::Updated);
+
+    let duplicate_report = setup
+        .database
+        .write(async move |connection| {
+            database::queries::ci_runs::report_run_flake_checks(connection, run_id, false).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        duplicate_report,
+        database::queries::ci_runs::ReportRunFlakeChecksOutcome::Unchanged
+    );
+
+    let limit = std::num::NonZeroU16::new(10).unwrap();
+    let projects = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_projects::list_projects(connection, limit).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].last_run_has_x86_64_linux_checks, Some(true));
+}

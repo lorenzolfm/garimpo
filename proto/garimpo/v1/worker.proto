@@ -13,6 +13,7 @@ service WorkerService {
   rpc StreamLogs(stream StreamLogsRequest) returns (StreamLogsResponse);
   rpc ReportEvalJobs(ReportEvalJobsRequest) returns (ReportEvalJobsResponse);
   rpc CompleteJob(CompleteJobRequest) returns (CompleteJobResponse);
+  rpc ReportRunFlakeChecks(ReportRunFlakeChecksRequest) returns (ReportRunFlakeChecksResponse);
 }
 
 message PairRequest {
@@ -157,4 +158,13 @@ message CompleteJobRequest {
 message CompleteJobResponse {
   Job job = 1;
   Run run = 2;
+}
+
+message ReportRunFlakeChecksRequest {
+  int64 run_id = 1;
+  bool root_flake_has_x86_64_linux_checks = 2;
+}
+
+message ReportRunFlakeChecksResponse {
+  bool updated = 1;
 }
