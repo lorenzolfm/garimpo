@@ -269,6 +269,33 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
+        "run github_check_run_id overwritten after assignment",
+        "UPDATE runs SET github_check_run_id = 100;
+         UPDATE runs SET github_check_run_id = 200",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "succeeded run mutated alongside github_check_run_id assignment",
+        "UPDATE runs SET state = 'running', started_at = created_at, version = 2;
+         UPDATE runs SET state = 'succeeded', finished_at = created_at, version = 3;
+         UPDATE runs SET github_check_run_id = 100, version = 4",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "two runs sharing the same github_check_run_id",
+        "UPDATE runs SET github_check_run_id = 100;
+         INSERT INTO runs (
+           public_id, project_id, trigger_event, ref_name, head_sha, base_sha, pr_number, actor,
+           state, cancel_reason, version, github_check_run_id, created_at, started_at, finished_at,
+           updated_at
+         )
+         SELECT
+           uuidv7(), id, 'push', 'refs/heads/other', repeat('b', 40), NULL, NULL, 'lorenzolfm',
+           'pending', NULL, 1, 100, '2026-12-12 12:06:00+00', NULL, NULL, '2026-12-12 12:06:00+00'
+         FROM projects",
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+    ),
+    (
         "cancelled run cancel_reason rewritten in place",
         "UPDATE runs SET state = 'cancelled', cancel_reason = 'user_requested',
            finished_at = created_at, version = 2;

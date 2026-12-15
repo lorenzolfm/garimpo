@@ -71,6 +71,7 @@ let
   pathEntries =
     lib.optionals cfg.enableNix [
       (config.nix.package or pkgs.nix)
+      pkgs.nix-eval-jobs
       pkgs.git
       pkgs.coreutils
     ]
