@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { goto, invalidate, replaceState } from "$app/navigation";
+  import { afterNavigate, goto, invalidate, replaceState } from "$app/navigation";
   import { navigating, page } from "$app/state";
   import TrendChart, { type ChartSeries } from "$lib/components/performance/TrendChart.svelte";
   import {
@@ -12,6 +12,7 @@
     insightStateLabel,
     insightStateTone,
     metricLabel,
+    resolveActiveCheck,
     windowOptions,
     type InsightEvaluationView,
     type InsightMetricName,
@@ -24,47 +25,48 @@
 
   let { data }: { data: PageData } = $props();
 
-  const perf = $derived(data.performance);
-  const insights = $derived(perf?.insights ?? []);
-
-  let localCheckSelection = $state<{
-    slug: string | null;
-    serverCheck: string | null;
-    checkName: string;
-  } | null>(null);
-  const selectedCheckName = $derived(
-    localCheckSelection !== null &&
-      localCheckSelection.slug === data.selectedSlug &&
-      localCheckSelection.serverCheck === (data.selectedCheck ?? null)
-      ? localCheckSelection.checkName
-      : (data.selectedCheck ?? null),
+  const projectControls = $derived(
+    data.state.kind === "ready" || data.state.kind === "performance_error" ? data.state : null,
   );
-  const activeCheck = $derived.by(() => {
-    const list = perf?.checkDurationSeries ?? [];
-    if (list.length === 0) return null;
-    if (selectedCheckName !== null) {
-      const match = list.find((c) => c.checkName === selectedCheckName);
-      if (match) return match;
-    }
-    return list[0];
+  const readyPerformance = $derived(data.state.kind === "ready" ? data.state.performance : null);
+  const insights = $derived(readyPerformance?.insights ?? []);
+
+  let localCheckSelection = $state.raw<{ data: PageData; checkName: string } | null>(null);
+  let retryFailure = $state.raw<{ data: PageData; message: string } | null>(null);
+
+  afterNavigate(() => {
+    localCheckSelection = null;
+    retryFailure = null;
   });
 
-  let retrying = $state(false);
-  const isPending = $derived(navigating.to?.url.pathname === "/performance" || retrying);
+  const serverSelectedCheck = $derived(projectControls?.selectedCheck ?? null);
+  const selectedCheckName = $derived(
+    localCheckSelection !== null && localCheckSelection.data === data
+      ? localCheckSelection.checkName
+      : serverSelectedCheck,
+  );
+  const activeCheck = $derived(
+    readyPerformance
+      ? resolveActiveCheck(readyPerformance.checkDurationSeries, selectedCheckName)
+      : null,
+  );
 
-  const runDates = $derived(perf?.runDurationDaily.map((d) => d.date) ?? []);
+  let retrying = $state(false);
+  const isPending = $derived(navigating.to?.route.id === "/performance" || retrying);
+
+  const runDates = $derived(readyPerformance?.runDurationDaily.map((d) => d.date) ?? []);
   const runSeries: ChartSeries[] = $derived(
-    perf
+    readyPerformance
       ? [
           {
             label: "p50",
             color: "#38bdf8",
-            values: perf.runDurationDaily.map((d) => d.p50Seconds),
+            values: readyPerformance.runDurationDaily.map((d) => d.p50Seconds),
           },
           {
             label: "p95",
             color: "#fbbf24",
-            values: perf.runDurationDaily.map((d) => d.p95Seconds),
+            values: readyPerformance.runDurationDaily.map((d) => d.p95Seconds),
             dashed: true,
           },
         ]
@@ -73,19 +75,19 @@
   const RUN_METRICS: readonly InsightMetricName[] = ["run_duration_p50", "run_duration_p95"];
   const runAnnotations = $derived(buildAnnotations(insights, runDates, RUN_METRICS));
 
-  const waitDates = $derived(perf?.queueWaitDaily.map((d) => d.date) ?? []);
+  const waitDates = $derived(readyPerformance?.queueWaitDaily.map((d) => d.date) ?? []);
   const waitSeries: ChartSeries[] = $derived(
-    perf
+    readyPerformance
       ? [
           {
             label: "p50",
             color: "#34d399",
-            values: perf.queueWaitDaily.map((d) => d.p50Seconds),
+            values: readyPerformance.queueWaitDaily.map((d) => d.p50Seconds),
           },
           {
             label: "p95",
             color: "#f59e0b",
-            values: perf.queueWaitDaily.map((d) => d.p95Seconds),
+            values: readyPerformance.queueWaitDaily.map((d) => d.p95Seconds),
             dashed: true,
           },
         ]
@@ -94,19 +96,19 @@
   const WAIT_METRICS: readonly InsightMetricName[] = ["queue_wait_p50", "queue_wait_p95"];
   const waitAnnotations = $derived(buildAnnotations(insights, waitDates, WAIT_METRICS));
 
-  const failDates = $derived(perf?.failureRateDaily.map((d) => d.date) ?? []);
+  const failDates = $derived(readyPerformance?.failureRateDaily.map((d) => d.date) ?? []);
   const failSeries: ChartSeries[] = $derived(
-    perf
+    readyPerformance
       ? [
           {
             label: "infra",
             color: "#fbbf24",
-            values: perf.failureRateDaily.map((d) => d.infraFailureRate),
+            values: readyPerformance.failureRateDaily.map((d) => d.infraFailureRate),
           },
           {
             label: "code",
             color: "#fb7185",
-            values: perf.failureRateDaily.map((d) => d.codeFailureRate),
+            values: readyPerformance.failureRateDaily.map((d) => d.codeFailureRate),
           },
         ]
       : [],
@@ -118,14 +120,14 @@
   ];
   const failAnnotations = $derived(buildAnnotations(insights, failDates, FAIL_METRICS));
 
-  const flakyDates = $derived(perf?.flakyRateDaily.map((d) => d.date) ?? []);
+  const flakyDates = $derived(readyPerformance?.flakyRateDaily.map((d) => d.date) ?? []);
   const flakySeries: ChartSeries[] = $derived(
-    perf
+    readyPerformance
       ? [
           {
             label: "flaky rate",
             color: "#c084fc",
-            values: perf.flakyRateDaily.map((d) => d.flakyRate),
+            values: readyPerformance.flakyRateDaily.map((d) => d.flakyRate),
           },
         ]
       : [],
@@ -165,10 +167,12 @@
   );
 
   const WORKER_COLORS = ["#34d399", "#38bdf8", "#fbbf24", "#c084fc", "#fb7185"];
-  const workerDates = $derived(perf?.workerUtilisation[0]?.daily.map((d) => d.date) ?? []);
+  const workerDates = $derived(
+    readyPerformance?.workerUtilisation[0]?.daily.map((d) => d.date) ?? [],
+  );
   const workerSeries: ChartSeries[] = $derived(
-    perf
-      ? perf.workerUtilisation.map((worker, idx) => ({
+    readyPerformance
+      ? readyPerformance.workerUtilisation.map((worker, idx) => ({
           key: worker.workerId,
           label:
             worker.status === "revoked"
@@ -182,47 +186,70 @@
   const WORKER_METRICS: readonly InsightMetricName[] = ["worker_utilisation"];
   const workerAnnotations = $derived(buildAnnotations(insights, workerDates, WORKER_METRICS));
 
+  function navigatePerformance(params: URLSearchParams): void {
+    void goto(`/performance?${params.toString()}`).catch((caught) => {
+      console.error("Performance navigation failed:", caught);
+    });
+  }
+
   function selectProject(slug: string): void {
-    localCheckSelection = null;
-    void goto(`/performance?project=${encodeURIComponent(slug)}&days=${data.windowDays}`);
+    if (projectControls === null) return;
+    if (!projectControls.projects.some((project) => project.slug === slug)) return;
+    const params = new URLSearchParams();
+    params.set("project", slug);
+    params.set("days", String(data.windowDays));
+    navigatePerformance(params);
   }
 
   function selectWindow(days: WindowDays): void {
-    const slug = data.selectedSlug ?? perf?.project.slug;
+    if (projectControls === null) return;
+    if (days === data.windowDays && data.state.kind === "ready") return;
     const params = new URLSearchParams();
-    if (slug) params.set("project", slug);
+    params.set("project", projectControls.selectedSlug);
     params.set("days", String(days));
     const check = activeCheck?.checkName ?? selectedCheckName;
-    if (check) params.set("check", check);
-    void goto(`/performance?${params.toString()}`);
+    if (check !== null) params.set("check", check);
+    navigatePerformance(params);
   }
 
   function selectCheck(checkName: string): void {
-    localCheckSelection = {
-      slug: data.selectedSlug,
-      serverCheck: data.selectedCheck ?? null,
-      checkName,
-    };
+    if (readyPerformance === null) return;
+    if (!readyPerformance.checkDurationSeries.some((item) => item.checkName === checkName)) return;
+    if (selectedCheckName === checkName) return;
+    localCheckSelection = { data, checkName };
     const nextUrl = new URL(page.url);
     nextUrl.searchParams.set("check", checkName);
-    replaceState(nextUrl, page.state);
+    try {
+      replaceState(nextUrl, page.state);
+    } catch (caught) {
+      console.error("Failed to sync selected check to URL:", caught);
+    }
   }
 
   async function retry(): Promise<void> {
-    if (retrying) return;
+    if (isPending) return;
     retrying = true;
+    retryFailure = null;
     try {
       await invalidate("garimpo:performance");
+    } catch (caught) {
+      console.error("Retry performance load failed:", caught);
+      const message =
+        caught instanceof Error && caught.message.trim().length > 0
+          ? caught.message.trim()
+          : "Retry request failed.";
+      retryFailure = { data, message };
     } finally {
       retrying = false;
     }
   }
 
   function checkRowButtonClass(active: boolean): string {
-    const base = "cursor-pointer rounded-control text-left font-mono transition-colors";
+    const base =
+      "cursor-pointer rounded-control border px-2.5 py-1 text-left font-mono transition-colors";
     return active
-      ? `${base} border border-accent/40 bg-accent/15 px-2.5 py-1 font-semibold text-accent`
-      : `${base} text-fg-primary hover:text-accent`;
+      ? `${base} border-accent/40 bg-accent/15 font-semibold text-accent`
+      : `${base} border-transparent text-fg-primary hover:border-border-default hover:text-accent`;
   }
 
   function issueUrl(repository: string, issueNumber: number): string {
@@ -248,69 +275,73 @@
       </p>
     </div>
 
-    {#if data.projects.length > 0 || isPending}
-      <div class="flex flex-wrap items-center gap-3">
-        {#if isPending}
-          <span role="status" aria-live="polite" class="font-mono text-xs text-fg-muted">
-            Updating…
-          </span>
-        {/if}
+    <div class="flex flex-wrap items-center gap-3">
+      <span
+        role="status"
+        aria-live="polite"
+        class={isPending ? "font-mono text-xs text-fg-muted" : "sr-only"}
+      >
+        {isPending ? "Updating…" : ""}
+      </span>
 
-        {#if data.projects.length > 0}
-          <label class="flex items-center gap-2 text-xs text-fg-secondary">
-            <span class="font-mono uppercase tracking-wider text-fg-muted">project</span>
-            <select
-              aria-label="Project"
-              class="rounded-control border border-border-default bg-surface px-3 py-1.5 font-mono
-                     text-xs text-fg-primary focus:border-accent focus:outline-none"
-              value={data.selectedSlug ?? ""}
-              onchange={(event) => selectProject(event.currentTarget.value)}
-            >
-              {#each data.projects as proj (proj.id)}
-                <option value={proj.slug}>{proj.slug} ({proj.repository})</option>
-              {/each}
-            </select>
-          </label>
-
-          <div
-            class="inline-flex rounded-control border border-border-default bg-surface p-0.5
-                   font-mono text-xs"
-            role="group"
-            aria-label="Time window"
+      {#if projectControls !== null}
+        <label class="flex items-center gap-2 text-xs text-fg-secondary">
+          <span class="font-mono uppercase tracking-wider text-fg-muted">project</span>
+          <select
+            aria-label="Project"
+            class="rounded-control border border-border-default bg-surface px-3 py-1.5 font-mono
+                   text-xs text-fg-primary focus:border-accent focus:outline-none"
+            value={projectControls.selectedSlug}
+            onchange={(event) => selectProject(event.currentTarget.value)}
           >
-            {#each windowOptions() as days (days)}
-              <button
-                type="button"
-                onclick={() => selectWindow(days)}
-                aria-pressed={data.windowDays === days}
-                class={`rounded px-2.5 py-1 transition-colors ${
-                  data.windowDays === days
-                    ? "bg-accent text-canvas font-semibold"
-                    : "text-fg-secondary hover:text-fg-primary"
-                }`}
-              >
-                {days}d
-              </button>
+            {#each projectControls.projects as proj (proj.id)}
+              <option value={proj.slug}>{proj.slug} ({proj.repository})</option>
             {/each}
-          </div>
-        {/if}
-      </div>
-    {/if}
+          </select>
+        </label>
+
+        <div
+          class="inline-flex rounded-control border border-border-default bg-surface p-0.5
+                 font-mono text-xs"
+          role="group"
+          aria-label="Time window"
+        >
+          {#each windowOptions() as days (days)}
+            <button
+              type="button"
+              onclick={() => selectWindow(days)}
+              aria-pressed={data.windowDays === days}
+              class={`rounded px-2.5 py-1 transition-colors ${
+                data.windowDays === days
+                  ? "bg-accent text-canvas font-semibold"
+                  : "text-fg-secondary hover:text-fg-primary"
+              }`}
+            >
+              {days}d
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
   </div>
 
-  {#if data.problem}
+  {#if data.state.kind === "projects_error" || data.state.kind === "performance_error"}
+    {@const activeProblem =
+      retryFailure !== null && retryFailure.data === data
+        ? retryFailure.message
+        : data.state.problem}
     <div
       role="alert"
       class="flex flex-col gap-3 rounded-card border border-status-error-border
              bg-status-error-bg px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between"
     >
-      <p class="text-sm text-rose-200">
-        Could not load performance data: {data.problem}
+      <p class="text-sm text-status-error-text">
+        Could not load performance data: {activeProblem}
       </p>
       <button
         type="button"
         onclick={retry}
-        aria-disabled={retrying}
+        aria-disabled={isPending}
         class="shrink-0 self-start rounded-control border border-border-default bg-surface-elevated
                px-3 py-1.5 text-xs font-medium text-fg-primary transition-colors
                hover:border-border-strong hover:bg-surface aria-disabled:cursor-wait
@@ -319,11 +350,12 @@
         {retrying ? "Retrying…" : "Retry"}
       </button>
     </div>
-  {:else if data.projects.length === 0 || !perf}
+  {:else if data.state.kind === "empty"}
     <p class="text-sm text-fg-secondary">
       No projects registered yet. Once a project has runs, CI performance trends will appear here.
     </p>
   {:else}
+    {@const perf = data.state.performance}
     <div class={`space-y-8 transition-opacity ${isPending ? "opacity-60" : ""}`}>
       <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
         <div class="surface-card rounded-card border border-border-default p-4">
@@ -433,14 +465,14 @@
               Job duration p50/p95, failure breakdown, and flaky commits per check (slowest first).
             </p>
           </div>
-          {#if perf.checkDurationSeries.length > 0}
+          {#if activeCheck !== null}
             <label class="flex items-center gap-2 text-xs text-fg-secondary">
               <span class="font-mono uppercase tracking-wider text-fg-muted">check</span>
               <select
                 aria-label="Check"
                 class="rounded-control border border-border-default bg-surface px-3 py-1.5 font-mono
                      text-xs text-fg-primary focus:border-accent"
-                value={activeCheck?.checkName ?? ""}
+                value={activeCheck.checkName}
                 onchange={(event) => selectCheck(event.currentTarget.value)}
               >
                 {#each perf.checkDurationSeries as check, index (check.checkName)}

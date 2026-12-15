@@ -1,76 +1,92 @@
 import {
+  parseCheckName,
   parseWindowDays,
+  resolveServerSelectedCheck,
+  type NonEmptyPerformanceProjects,
+  type PerformancePageState,
   type PerformanceProjectOption,
-  type ProjectPerformanceView,
 } from "$lib/performance";
 import { getProjectPerformance, grpcProblem, listProjects } from "$lib/server/ci";
 import type { PageServerLoad } from "./$types";
 
+function nonEmptyProblem(caught: unknown): string {
+  const message = grpcProblem(caught).trim();
+  return message.length > 0 ? message : "unexpected error";
+}
+
 export const load: PageServerLoad = async ({ url, depends }) => {
   depends("garimpo:performance");
   const windowDays = parseWindowDays(url.searchParams.get("days"));
-  const requestedSlug = url.searchParams.get("project");
-  const selectedCheck = url.searchParams.get("check") || null;
+  const requestedSlug = url.searchParams.get("project")?.trim() || null;
+  const requestedCheck = parseCheckName(url.searchParams.get("check"));
 
   let rawProjects;
   try {
     rawProjects = await listProjects();
   } catch (caught) {
     console.error("ListProjects failed:", caught);
+    const state: PerformancePageState = {
+      kind: "projects_error",
+      problem: nonEmptyProblem(caught),
+    };
     return {
       pageTitle: "Performance",
-      projects: [] as PerformanceProjectOption[],
-      selectedSlug: requestedSlug,
-      selectedCheck,
       windowDays,
-      performance: null as ProjectPerformanceView | null,
-      problem: grpcProblem(caught),
+      state,
     };
   }
 
-  const projects: PerformanceProjectOption[] = rawProjects.map((project) => ({
+  const mapped: PerformanceProjectOption[] = rawProjects.map((project) => ({
     id: project.id.toString(),
     slug: project.slug,
     repository: `${project.githubOwner}/${project.githubRepo}`,
   }));
-  if (rawProjects.length === 0) {
+  const [firstRaw] = rawProjects;
+  const [firstProject, ...restProjects] = mapped;
+  if (firstRaw === undefined || firstProject === undefined) {
+    const state: PerformancePageState = { kind: "empty" };
     return {
       pageTitle: "Performance",
-      projects,
-      selectedSlug: null,
-      selectedCheck: null,
       windowDays,
-      performance: null as ProjectPerformanceView | null,
-      problem: null,
+      state,
     };
   }
+  const projects: NonEmptyPerformanceProjects = [firstProject, ...restProjects];
 
   const chosen =
-    (requestedSlug ? rawProjects.find((p) => p.slug === requestedSlug) : undefined) ??
-    rawProjects.find((p) => p.slug === "garimpo") ??
-    rawProjects[0];
+    (requestedSlug !== null
+      ? rawProjects.find((project) => project.slug === requestedSlug)
+      : undefined) ??
+    rawProjects.find((project) => project.slug === "garimpo") ??
+    firstRaw;
 
   try {
     const performance = await getProjectPerformance(chosen.id, windowDays);
-    return {
-      pageTitle: "Performance",
+    const state: PerformancePageState = {
+      kind: "ready",
       projects,
       selectedSlug: chosen.slug,
-      selectedCheck,
-      windowDays,
+      selectedCheck: resolveServerSelectedCheck(performance.checkDurationSeries, requestedCheck),
       performance,
-      problem: null,
+    };
+    return {
+      pageTitle: "Performance",
+      windowDays,
+      state,
     };
   } catch (caught) {
     console.error("GetProjectPerformance failed:", caught);
-    return {
-      pageTitle: "Performance",
+    const state: PerformancePageState = {
+      kind: "performance_error",
       projects,
       selectedSlug: chosen.slug,
-      selectedCheck,
+      selectedCheck: requestedCheck,
+      problem: nonEmptyProblem(caught),
+    };
+    return {
+      pageTitle: "Performance",
       windowDays,
-      performance: null as ProjectPerformanceView | null,
-      problem: grpcProblem(caught),
+      state,
     };
   }
 };
