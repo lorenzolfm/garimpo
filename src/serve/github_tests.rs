@@ -939,6 +939,32 @@ async fn wait_for_check_event(
     })
 }
 
+async fn wait_for_check_run_id(
+    control: &mut ControlClient,
+    run_id: i64,
+    expected_check_run_id: i64,
+) {
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let run =
+                control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+            if run.jobs.first().and_then(|job| job.github_check_run_id)
+                == Some(expected_check_run_id)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for run {run_id} to store \
+             github_check_run_id={expected_check_run_id}"
+        )
+    });
+}
+
 #[tokio::test]
 async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_ansi_tail() {
     let harness = WalkingHarness::start(true).await;
@@ -1332,6 +1358,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
     .await;
     assert_eq!(status, http::StatusCode::ACCEPTED);
     let json_a: serde_json::Value = serde_json::from_slice(&resp_a).unwrap();
+    let run_a = json_a["run_id"].as_i64().unwrap();
     let job_a = json_a["job_id"].as_i64().unwrap();
 
     harness.mock_state.fail_first_clone_token.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1370,6 +1397,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
     )
     .await;
     assert_eq!(queued_a.body["head_sha"], sha_a);
+    wait_for_check_run_id(&mut control, run_a, 9000).await;
 
     harness.mock_state.fail_first_in_progress.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(
@@ -1461,7 +1489,9 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
     .await;
     assert_eq!(status, http::StatusCode::ACCEPTED);
     let json_b: serde_json::Value = serde_json::from_slice(&resp_b).unwrap();
+    let run_b = json_b["run_id"].as_i64().unwrap();
     let job_b = json_b["job_id"].as_i64().unwrap();
+    wait_for_check_run_id(&mut control, run_b, 9001).await;
 
     let leased_b = worker
         .lease_job(bearer_request(
@@ -3286,6 +3316,8 @@ async fn push_and_pull_request_for_same_head_sha_deduplicate_and_manual_rerun_cr
     assert_eq!(pr_replay_json["status"], "duplicate");
     assert_eq!(pr_replay_json["delivery_id"], "del-dedup-pr-1");
     assert_eq!(harness.count_runs(&mut control, project_id).await, 1);
+
+    wait_for_check_run_id(&mut control, first_run_id, 9000).await;
 
     let leased = worker
         .lease_job(bearer_request(
