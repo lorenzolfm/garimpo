@@ -13,6 +13,7 @@ keytext = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+doctest_macros = { workspace = true }
 proptest = { workspace = true }
 seal = { path = ".", features = ["testing"] }
 

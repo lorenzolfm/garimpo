@@ -31,9 +31,7 @@ export const POST: RequestHandler = async ({ request, cookies, url }) => {
   try {
     const response = await finishPasskeySignIn(parsedAssertion.assertion);
     setSessionCookie(cookies, response.sessionToken, url, request);
-    const redirectTo = response.passwordMustChange
-      ? "/admin/password"
-      : safeRedirectTarget(next, "/admin");
+    const redirectTo = response.passwordMustChange ? "/admin/password" : safeRedirectTarget(next);
     return json({ redirectTo });
   } catch (caught) {
     const info = describeGrpcError(caught);
