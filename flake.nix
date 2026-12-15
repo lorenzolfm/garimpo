@@ -84,6 +84,8 @@
 
           testRun = "--workspace";
 
+          testThreadsMin = 8;
+
           doctestLimit = "timeout 10m";
 
           testPostgres = import ./nix/test-postgres.nix { inherit pkgs postgres; };
@@ -115,60 +117,87 @@
 
           deps = craneLib.buildDepsOnly common;
 
+          testProfile = {
+            CARGO_PROFILE = "";
+            CARGO_PROFILE_DEV_DEBUG = "none";
+          };
+
           testDeps = craneLib.buildDepsOnly (
             common
+            // testProfile
             // {
               pname = "garimpo-test";
-              CARGO_PROFILE = "";
-              CARGO_PROFILE_DEV_DEBUG = "none";
             }
           );
 
-          tested = craneLib.mkCargoDerivation (
-            common
-            // {
-              pnameSuffix = "-tested";
-              src = testSrc;
-              cargoArtifacts = testDeps;
-              CARGO_PROFILE = "";
-              CARGO_PROFILE_DEV_DEBUG = "none";
-              doCheck = true;
-              doInstallCargoArtifacts = false;
-              nativeCheckInputs = common.nativeCheckInputs ++ [
-                sandboxTestPostgres
-                pkgs.git
-                pkgs.nix
-              ];
+          tested =
+            assert pkgs.lib.assertMsg (
+              builtins.isInt testThreadsMin && testThreadsMin >= 1
+            ) "testThreadsMin must be a positive integer";
+            craneLib.mkCargoDerivation (
+              common
+              // testProfile
+              // {
+                pnameSuffix = "-tested";
+                src = testSrc;
+                cargoArtifacts = testDeps;
+                doCheck = true;
+                doInstallCargoArtifacts = false;
+                nativeBuildInputs = common.nativeBuildInputs ++ [ pkgs.cargo-nextest ];
+                nativeCheckInputs = [
+                  sandboxTestPostgres
+                  pkgs.git
+                  pkgs.nix
+                ];
 
-              __darwinAllowLocalNetworking = true;
+                __darwinAllowLocalNetworking = true;
 
-              NEXTEST_SHOW_PROGRESS = "counter";
-              buildPhaseCargoCommand = ''
-                cargo nextest run --no-run --locked ${testRun}
-              '';
-              checkPhaseCargoCommand = ''
-                (
-                  trap 'test-postgres remove' EXIT
-
-                  test_threads="$NIX_BUILD_CORES"
-                  if [ "$test_threads" -lt 8 ]; then
-                    test_threads=8
-                  fi
+                NEXTEST_SHOW_PROGRESS = "counter";
+                buildPhaseCargoCommand = ''
+                  cargo nextest run --no-run --locked ${testRun}
+                '';
+                checkPhaseCargoCommand = ''
                   cpus="$(nproc)"
+                  if [[ ! "$cpus" =~ ^[1-9][0-9]*$ ]]; then
+                    echo "nproc returned a non-positive CPU count: '$cpus'" >&2
+                    exit 1
+                  fi
+
+                  build_cores="''${NIX_BUILD_CORES:-}"
+                  if [[ ! "$build_cores" =~ ^[1-9][0-9]*$ ]]; then
+                    echo "NIX_BUILD_CORES is not a positive integer: '$build_cores'" >&2
+                    exit 1
+                  fi
+
+                  test_threads="$build_cores"
+                  if [ "$test_threads" -lt ${toString testThreadsMin} ]; then
+                    test_threads=${toString testThreadsMin}
+                  fi
                   if [ "$test_threads" -gt "$cpus" ]; then
                     test_threads="$cpus"
                   fi
+                  if [ "$test_threads" -lt 1 ]; then
+                    echo "test_threads ($test_threads) must be at least 1" >&2
+                    exit 1
+                  fi
+                  if [ "$test_threads" -gt "$cpus" ]; then
+                    echo "test_threads ($test_threads) exceeds cpus ($cpus)" >&2
+                    exit 1
+                  fi
 
-                  ${onTestPostgres ''
-                    cargo nextest run --profile ci --test-threads "$test_threads" \
-                      --locked ${testRun}
-                  ''}
-                )
+                  (
+                    trap 'test-postgres remove' EXIT
 
-                ${doctestLimit} cargo test --doc --locked ${testRun}
-              '';
-            }
-          );
+                    ${onTestPostgres ''
+                      cargo nextest run --profile ci --test-threads "$test_threads" \
+                        --locked ${testRun}
+                    ''}
+                  )
+
+                  ${doctestLimit} cargo test --doc --locked ${testRun}
+                '';
+              }
+            );
 
           ciServer = craneLib.buildPackage (
             common
