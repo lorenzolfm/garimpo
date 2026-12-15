@@ -28,6 +28,7 @@ database = { path = ".", features = ["testing"] }
 database_runtime = { workspace = true, features = ["testing"] }
 deadpool = { workspace = true, features = ["managed"] }
 diesel-async = { workspace = true }
+doctest_macros = { workspace = true }
 opentelemetry = { workspace = true, features = ["metrics", "trace"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 proptest = { workspace = true }
