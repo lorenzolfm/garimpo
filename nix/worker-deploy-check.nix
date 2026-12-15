@@ -7,14 +7,25 @@ let
   cargoToml = builtins.fromTOML (builtins.readFile (root + "/Cargo.toml"));
   members = cargoToml.workspace.members;
   memberDirs = lib.unique (lib.optional (cargoToml ? package) "." ++ members);
+  depPackageNames =
+    attrs:
+    lib.mapAttrsToList (
+      name: spec: if builtins.isAttrs spec && spec ? package then spec.package else name
+    ) attrs;
+  tableDeps =
+    table:
+    let
+      runtime = depPackageNames (table.dependencies or { });
+      build = depPackageNames (table.build-dependencies or { });
+    in
+    runtime ++ build;
   readMember =
     member:
     let
       dir = if member == "." then root else root + "/${member}";
       manifest = builtins.fromTOML (builtins.readFile (dir + "/Cargo.toml"));
-      depNames =
-        builtins.attrNames (manifest.dependencies or { })
-        ++ builtins.attrNames (manifest.build-dependencies or { });
+      targetDeps = builtins.concatMap tableDeps (builtins.attrValues (manifest.target or { }));
+      depNames = tableDeps manifest ++ targetDeps;
     in
     {
       name = manifest.package.name;
@@ -158,7 +169,8 @@ pkgs.runCommand "garimpo-worker-deploy-check"
     digest_2="sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
     write_manifests() {
-      local app_sha="$1" worker_img_sha="$2" worker_ref_sha="$3"
+      local app_sha="$1" worker_img_tag="$2" worker_img_digest="$3"
+      local worker_ref_tag="$4" worker_ref_digest="$5"
       cat > "$work/apps/garimpo/app.yaml" <<EOF
     spec:
       template:
@@ -175,26 +187,29 @@ pkgs.runCommand "garimpo-worker-deploy-check"
         spec:
           containers:
             - name: garimpo-worker
-              image: ghcr.io/lorenzolfm/garimpo-worker:$worker_img_sha@$digest_1
+              image: ghcr.io/lorenzolfm/garimpo-worker:$worker_img_tag@$worker_img_digest
           volumes:
             - name: worker-image
               image:
-                reference: ghcr.io/lorenzolfm/garimpo-worker:$worker_ref_sha@$digest_1
+                reference: ghcr.io/lorenzolfm/garimpo-worker:$worker_ref_tag@$worker_ref_digest
     EOF
     }
 
-    assert_case() {
+    assert_case_pins() {
       local label="$1"
       local app_sha="$2"
-      local worker_img_sha="$3"
-      local worker_ref_sha="$4"
-      local app_json="$5"
-      local worker_json="$6"
-      local worker_fail="$7"
-      local expect_app="$8"
-      local expect_worker="$9"
+      local worker_img_tag="$3"
+      local worker_img_digest="$4"
+      local worker_ref_tag="$5"
+      local worker_ref_digest="$6"
+      local app_json="$7"
+      local worker_json="$8"
+      local worker_fail="$9"
+      local expect_app="''${10}"
+      local expect_worker="''${11}"
 
-      write_manifests "$app_sha" "$worker_img_sha" "$worker_ref_sha"
+      write_manifests "$app_sha" "$worker_img_tag" "$worker_img_digest" \
+        "$worker_ref_tag" "$worker_ref_digest"
       local out_file="$work/github-output"
       : > "$out_file"
       (
@@ -204,7 +219,7 @@ pkgs.runCommand "garimpo-worker-deploy-check"
           GITHUB_SHA="$sha_c" \
           GITHUB_OUTPUT="$out_file" \
           MOCK_APP_BASE="$app_sha" \
-          MOCK_WORKER_BASE="$worker_img_sha" \
+          MOCK_WORKER_BASE="''${worker_img_tag#sha-}" \
           MOCK_APP_JSON="$app_json" \
           MOCK_WORKER_JSON="$worker_json" \
           MOCK_WORKER_FAIL="$worker_fail" \
@@ -218,6 +233,21 @@ pkgs.runCommand "garimpo-worker-deploy-check"
           "got app=$got_app worker=$got_worker" >&2
         exit 1
       fi
+    }
+
+    assert_case() {
+      local label="$1"
+      local app_sha="$2"
+      local worker_img_sha="$3"
+      local worker_ref_sha="$4"
+      local app_json="$5"
+      local worker_json="$6"
+      local worker_fail="$7"
+      local expect_app="$8"
+      local expect_worker="$9"
+      assert_case_pins "$label" "$app_sha" "$worker_img_sha" "$digest_1" \
+        "$worker_ref_sha" "$digest_1" "$app_json" "$worker_json" "$worker_fail" \
+        "$expect_app" "$expect_worker"
     }
 
     ahead_json() {
@@ -309,6 +339,27 @@ pkgs.runCommand "garimpo-worker-deploy-check"
 
     assert_case "worker-already-identical" "$sha_b" "$sha_c" "$sha_c" \
       "$app_ahead" '{"status":"identical","total_commits":0,"files":[]}' false true false
+
+    assert_case "worker-behind" "$sha_b" "$sha_c" "$sha_c" \
+      "$app_ahead" '{"status":"behind","total_commits":0,"files":[]}' false true false
+
+    assert_case "worker-diverged" "$sha_b" "$sha_a" "$sha_a" \
+      "$app_ahead" '{"status":"diverged","total_commits":1,"files":[]}' false true true
+
+    assert_case "malformed-file-entry" "$sha_b" "$sha_a" "$sha_a" \
+      "$app_ahead" '{"status":"ahead","total_commits":1,"files":[{}]}' false true true
+
+    assert_case "invalid-compare-json" "$sha_b" "$sha_a" "$sha_a" \
+      "$app_ahead" 'not-json' false true true
+
+    assert_case_pins "sha-prefix-non-worker" "$sha_b" "sha-$sha_b" "$digest_1" \
+      "sha-$sha_b" "$digest_1" "$app_ahead" "$(ahead_json frontend/src/App.svelte)" false true false
+
+    assert_case_pins "non-commit-tag" "$sha_b" "latest" "$digest_1" \
+      "latest" "$digest_1" "$app_ahead" '{}' false true true
+
+    assert_case_pins "drifted-worker-digests" "$sha_b" "$sha_b" "$digest_1" \
+      "$sha_b" "$digest_2" "$app_ahead" '{}' false true true
 
     touch "$out"
   ''

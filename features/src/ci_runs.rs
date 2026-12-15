@@ -736,13 +736,10 @@ pub async fn release_lease(
                     .await?;
             let (project_slug, events) = match &outcome {
                 database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { run, .. } => {
-                    let slug = database::queries::metrics::get_project_slugs_by_run_ids(
-                        connection,
-                        &[run.id],
-                    )
-                    .await?
-                    .remove(&run.id);
-                    (slug, Vec::new())
+                    let slug =
+                        database::queries::metrics::get_project_slug(connection, run.project_id)
+                            .await?;
+                    (Some(slug), Vec::new())
                 },
                 database::queries::ci_runs::ReleaseLeaseOutcome::WorkerLost {
                     job,

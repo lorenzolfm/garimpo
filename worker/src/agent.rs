@@ -682,9 +682,12 @@ pub async fn serve_with_runtime(
         joined.map_err(Error::Task)?;
     }
     context.shutdown.cancel();
-    if let Some(joined) = beating.join_next().await {
-        joined.map_err(Error::Task)??;
-    }
+    assert_eq!(beating.len(), 1, "beating JoinSet must hold the heartbeat task");
+    let Some(joined) = beating.join_next().await else {
+        unreachable!("beating JoinSet holds one heartbeat task");
+    };
+    joined.map_err(Error::Task)??;
+    assert!(beating.is_empty());
     tracing::info!("garimpo-worker stopped");
     Ok(())
 }

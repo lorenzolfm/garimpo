@@ -335,7 +335,7 @@ jobs:
           if [[ "$status" != "behind" ]]; then
             worker_field='^[[:space:]]*(-[[:space:]]+)?(image|reference):[[:space:]]+'
             worker_repo='ghcr\.io/lorenzolfm/garimpo-worker:'
-            worker_ref='(sha-)?([0-9a-f]{40})@sha256:[0-9a-f]{64}[[:space:]]*$'
+            worker_ref='(sha-)?([0-9a-f]{40})@(sha256:[0-9a-f]{64})[[:space:]]*$'
             worker_pin="${worker_field}${worker_repo}${worker_ref}"
             mapfile -t worker_lines < <(
               grep -E "${worker_field}${worker_repo}" apps/garimpo/worker.yaml || true
@@ -344,28 +344,30 @@ jobs:
               echo "apps/garimpo/worker.yaml does not pin garimpo-worker" >&2
               exit 1
             fi
-            mapfile -t worker_commits < <(
-              printf '%s\n' "${worker_lines[@]}" | sed -nE "s#$worker_pin#\4#p"
+            mapfile -t worker_pins < <(
+              printf '%s\n' "${worker_lines[@]}" | sed -nE "s#$worker_pin#\4@\5#p"
             )
-            if [[ "${#worker_commits[@]}" -ne "${#worker_lines[@]}" ]]; then
+            if [[ "${#worker_pins[@]}" -ne "${#worker_lines[@]}" ]]; then
               echo "garimpo-worker: worker.yaml uses a non-commit tag; deploying"
               deploy_worker=true
             else
-              mapfile -t unique_worker_commits < <(
-                printf '%s\n' "${worker_commits[@]}" | sort -u
+              mapfile -t unique_worker_pins < <(
+                printf '%s\n' "${worker_pins[@]}" | sort -u
               )
-              if [[ "${#unique_worker_commits[@]}" -ne 1 ]]; then
+              if [[ "${#unique_worker_pins[@]}" -ne 1 ]]; then
                 echo "garimpo-worker: worker.yaml pins differ; deploying to align them"
                 deploy_worker=true
               else
-                worker_deployed="${unique_worker_commits[0]}"
+                worker_deployed="${unique_worker_pins[0]%%@*}"
                 worker_url="repos/$GITHUB_REPOSITORY/compare/$worker_deployed...$GITHUB_SHA"
                 if ! compare_json="$(gh api "$worker_url")"; then
                   echo "garimpo-worker: compare API failed for $worker_deployed...$GITHUB_SHA;" \
                     "deploying to be safe" >&2
                   deploy_worker=true
+                elif ! worker_status="$(jq -r '.status // ""' <<< "$compare_json")"; then
+                  echo "garimpo-worker: compare API returned invalid JSON; deploying to be safe" >&2
+                  deploy_worker=true
                 else
-                  worker_status="$(jq -r '.status // ""' <<< "$compare_json")"
                   echo "garimpo-worker: $GITHUB_SHA is $worker_status compared with" \
                     "the deployed $worker_deployed"
                   case "$worker_status" in
@@ -374,6 +376,10 @@ jobs:
                       uncertain="$(jq -r '
                         (.files | type) != "array"
                         or (.files | length) >= 300
+                        or any(
+                          .files[];
+                          (.filename | type) != "string" or (.filename | length) == 0
+                        )
                         or (.total_commits | type) != "number"
                         or (.total_commits > 250)
                       ' <<< "$compare_json")"

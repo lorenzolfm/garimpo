@@ -2367,9 +2367,21 @@ pub async fn release_lease(
         assert_eq!(job.id, job_id);
         assert_eq!(job.lifecycle.state(), crate::types::ci::JobState::Queued);
         assert_eq!(job.max_attempts, next_max_attempts);
+        assert!(
+            *job.attempt < job.max_attempts.get(),
+            "requeued job {} must remain leasable (attempt {} < max_attempts {})",
+            *job_id,
+            *job.attempt,
+            job.max_attempts.get(),
+        );
         let run = bump_run_version_locked(connection, &run_row).await?;
         Ok(ReleaseLeaseOutcome::Requeued { job: Box::new(job), run: Box::new(run) })
     } else {
+        assert_eq!(
+            *active.attempt,
+            crate::types::ci::JOB_MAX_ATTEMPTS_MAX,
+            "release_lease may only mark worker_lost when attempt reaches the max_attempts cap",
+        );
         let lost: JobRow = diesel::update(target)
             .set((
                 crate::schema::jobs::state.eq(crate::types::ci::JobState::WorkerLost),

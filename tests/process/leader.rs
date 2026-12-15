@@ -639,7 +639,7 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
 
     drop(worker1_shutdown);
     worker1_handle.abort();
-    let _ = worker1_handle.await;
+    assert!(worker1_handle.await.unwrap_err().is_cancelled());
 
     let after_crash = job_states(&look).await;
     assert_eq!(after_crash.get("lost-requeue"), Some(&("running".to_owned(), 1)));
