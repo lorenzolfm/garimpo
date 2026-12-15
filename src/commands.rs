@@ -509,7 +509,6 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
     let mut paused: Option<bool> = None;
     let mut drain: Option<bool> = None;
     let mut max_concurrency: Option<database::types::ci::MaxConcurrency> = None;
-    let mut labels_seen = false;
     let mut labels_raw: Vec<String> = Vec::new();
     let mut index = 0;
     while index < args.len() {
@@ -568,7 +567,6 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
             }
             let value = next_flag_value(arg, args, &mut index)
                 .ok_or(UsageError::InvalidWorkerArgs("--label requires a value"))?;
-            labels_seen = true;
             labels_raw.push(value.to_owned());
         } else {
             return Err(UsageError::InvalidWorkerArgs("unknown flag or positional argument"));
@@ -582,12 +580,12 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
             "--machine must be lowercase alphanumeric words joined by '-', at most 64 bytes",
         )
     })?;
-    let labels = if labels_seen {
+    let labels = if labels_raw.is_empty() {
+        None
+    } else {
         Some(database::types::ci::Labels::parse(labels_raw).map_err(|_| {
             UsageError::InvalidWorkerArgs("--label must be valid unique labels, at most 32 entries")
         })?)
-    } else {
-        None
     };
     if paused.is_none() && drain.is_none() && max_concurrency.is_none() && labels.is_none() {
         return Err(UsageError::InvalidWorkerArgs(

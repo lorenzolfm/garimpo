@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack, tick } from "svelte";
   import { enhance } from "$app/forms";
   import { invalidate } from "$app/navigation";
   import {
@@ -9,6 +10,8 @@
   } from "$lib/components/ui";
   import {
     PAIRING_TTL_DEFAULT,
+    LABELS_INPUT_MAX,
+    WORKER_NAME_SIZE_MAX,
     formatExpiryCountdown,
     formatMib,
     formatRelativeTime,
@@ -17,11 +20,11 @@
     type PairingTokenView,
     type WorkerView,
   } from "$lib/machines";
+  import { createCopyController, INITIAL_COPY_FEEDBACK, type CopyFeedback } from "$lib/projects";
   import { formatTime } from "$lib/runs";
-  import type { ActionData, PageData } from "./$types";
+  import type { ActionData, PageData, SubmitFunction } from "./$types";
 
   const REFRESH_MS = 5_000;
-  const COPY_FEEDBACK_MS = 1_500;
 
   const machineColumns: DataTableColumns = [
     { label: "Machine", class: "whitespace-nowrap" },
@@ -38,69 +41,170 @@
   let paused = $state(false);
   let refreshing = false;
 
-  let pairingPanelOpen = $state(false);
-  let pairingDismissed = $state(false);
-  let pairingToken = $state<PairingTokenView | null>(null);
-  let pairingPending = $state(false);
-  let pairMachineName = $state("");
-  let pairLabels = $state("");
-  let pairTtl = $state(PAIRING_TTL_DEFAULT);
-  let copiedToken = $state(false);
+  type Failure = Extract<NonNullable<ActionData>, { ok: false }>;
+  type Row =
+    | {
+        kind: "edit";
+        id: string;
+        slots: string;
+        labels: string;
+        originalSlots: string;
+        originalLabels: string;
+      }
+    | { kind: "revoke"; id: string };
 
-  let editingWorkerId = $state<string | null>(null);
-  let editSlots = $state("");
-  let editLabels = $state("");
-  let confirmingRevokeId = $state<string | null>(null);
-  let pendingWorkerKey = $state<string | null>(null);
-  let dismissedRowError = $state(false);
+  function editRow(worker: WorkerView): Extract<Row, { kind: "edit" }> {
+    const slots = String(worker.maxConcurrency);
+    const labels = worker.labels.join(", ");
+    return {
+      kind: "edit",
+      id: worker.id,
+      slots,
+      labels,
+      originalSlots: slots,
+      originalLabels: labels,
+    };
+  }
 
-  const activePairingToken = $derived.by<PairingTokenView | null>(() => {
-    if (pairingToken !== null) {
-      return pairingToken;
-    }
-    if (!pairingDismissed && form?.action === "pair" && form.ok) {
-      return form.pairing;
-    }
-    return null;
-  });
-
-  const isPairingPanelVisible = $derived(
-    pairingPanelOpen || activePairingToken !== null || (form?.action === "pair" && !form.ok),
-  );
-
-  const pairError = $derived(form?.action === "pair" && !form.ok ? form.problem : null);
-
-  const rowError = $derived.by<string | null>(() => {
-    if (dismissedRowError || !form || form.ok) {
-      return null;
-    }
-    if (form.action === "togglePause" || form.action === "drain" || form.action === "revoke") {
-      return form.problem;
-    }
-    if (form.action === "update" && form.workerId !== editingWorkerId) {
-      return form.problem;
-    }
-    return null;
-  });
-
-  const activeEditErrors = $derived.by<{
-    problem: string | null;
-    maxConcurrency?: string;
-    labels?: string;
-  }>(() => {
-    if (form?.action === "update" && !form.ok && form.workerId === editingWorkerId) {
+  function initialRow(): Row | null {
+    const failed = form?.action === "update" && !form.ok ? form : null;
+    const revokeId = form?.action === "revoke" && !form.ok ? form.workerId : data.controls?.revoke;
+    const id = failed?.workerId ?? data.controls?.edit ?? revokeId;
+    const worker = data.workers.find((item) => item.id === id && canManage(item));
+    if (!worker) return null;
+    if (failed) {
       return {
-        problem: form.problem,
-        maxConcurrency: form.fieldErrors?.maxConcurrency,
-        labels: form.fieldErrors?.labels,
+        ...editRow(worker),
+        slots: failed.values.maxConcurrency,
+        labels: failed.values.labels,
+        originalSlots: failed.values.originalSlots,
+        originalLabels: failed.values.originalLabels,
       };
     }
-    return { problem: null };
-  });
+    return data.controls?.edit ? editRow(worker) : { kind: "revoke", id: worker.id };
+  }
 
-  const isPollingPaused = $derived(
-    paused || editingWorkerId !== null || confirmingRevokeId !== null || pendingWorkerKey !== null,
+  function canManage(worker: WorkerView) {
+    return (
+      worker.status === "online" || worker.status === "offline" || worker.status === "draining"
+    );
+  }
+
+  let row = $state<Row | null>(untrack(initialRow));
+  let failure = $state<Failure | null>(untrack(() => (form && !form.ok ? form : null)));
+  let pairingPanelOpen = $state(untrack(() => form?.action === "pair" || !!data.controls?.pair));
+  let pairingToken = $state<PairingTokenView | null>(
+    untrack(() => (form?.action === "pair" && form.ok ? form.pairing : null)),
   );
+  let pairMachineName = $state(
+    untrack(() => (failure?.action === "pair" ? failure.values.machineName : "")),
+  );
+  let pairLabels = $state(untrack(() => (failure?.action === "pair" ? failure.values.labels : "")));
+  let pairTtl = $state(
+    untrack(() => (failure?.action === "pair" ? failure.values.ttl : PAIRING_TTL_DEFAULT)),
+  );
+  type Pending =
+    | { action: "pair" }
+    | {
+        action: Exclude<NonNullable<ActionData>["action"], "pair">;
+        id: string;
+      };
+  let pending = $state<Pending | null>(null);
+  let now = $state<Date | null>(null);
+  let copyFeedback = $state<CopyFeedback>(INITIAL_COPY_FEEDBACK);
+  const copy = createCopyController({
+    flushTick: tick,
+    onChange: (next) => {
+      copyFeedback = next;
+    },
+  });
+  $effect(() => () => copy.dispose());
+  const copyLabel = $derived(
+    copyFeedback.kind !== "idle" && copyFeedback.repository === pairingToken?.tokenId
+      ? copyFeedback.kind === "copied"
+        ? "Copied"
+        : "Copy failed — select the token to copy it"
+      : "Copy token",
+  );
+
+  const activeRow = $derived(
+    row && data.workers.some((w) => w.id === row?.id && canManage(w)) ? row : null,
+  );
+  const activeEditErrors = $derived(
+    failure?.action === "update" && activeRow?.kind === "edit" && failure.workerId === activeRow.id
+      ? failure
+      : null,
+  );
+  const rowError = $derived(
+    failure && failure.action !== "pair" && !activeEditErrors ? failure.problem : null,
+  );
+  const controlsActive = $derived(activeRow !== null || pending !== null);
+
+  function selectControl(event: SubmitEvent) {
+    event.preventDefault();
+    const button = event.submitter;
+    if (pending !== null || !(button instanceof HTMLButtonElement)) return;
+    switch (button.name) {
+      case "pair":
+        pairingPanelOpen = true;
+        break;
+      case "hide":
+        pairingPanelOpen = false;
+        break;
+      case "dismiss":
+        pairingToken = null;
+        break;
+      case "edit":
+      case "revoke": {
+        const worker = data.workers.find((item) => item.id === button.value && canManage(item));
+        if (!worker) return;
+        row = button.name === "edit" ? editRow(worker) : { kind: "revoke", id: worker.id };
+        failure = null;
+        break;
+      }
+      case "cancel":
+        row = null;
+        failure = null;
+        break;
+    }
+  }
+
+  function submit(operation: Pending): SubmitFunction {
+    const { action } = operation;
+    return ({ cancel }) => {
+      if (pending) {
+        cancel();
+        return;
+      }
+      pending = operation;
+      failure = null;
+      if (action === "pair") pairingToken = null;
+      return async ({ result, update }) => {
+        try {
+          if (result.type === "success" && result.data) {
+            if (result.data.action === "pair") {
+              pairingToken = result.data.pairing;
+              pairMachineName = "";
+              pairLabels = "";
+              pairTtl = PAIRING_TTL_DEFAULT;
+            } else {
+              if (action === "update" || action === "revoke") row = null;
+              await invalidate("garimpo:machines");
+            }
+          } else if (result.type === "failure" && result.data) {
+            failure = result.data;
+            if (action !== "pair" && (result.status === 404 || result.status === 412)) {
+              await invalidate("garimpo:machines");
+            }
+          } else {
+            await update();
+          }
+        } finally {
+          pending = null;
+        }
+      };
+    };
+  }
 
   async function refresh() {
     if (refreshing) {
@@ -124,7 +228,7 @@
   }
 
   $effect(() => {
-    if (isPollingPaused) {
+    if (paused || controlsActive) {
       return;
     }
     const timer = setInterval(() => {
@@ -133,57 +237,20 @@
     return () => clearInterval(timer);
   });
 
-  function togglePairingPanel() {
-    pairingPanelOpen = !isPairingPanelVisible;
-  }
+  $effect(() => {
+    if (!pairingPanelOpen || !pairingToken) return;
+    now = new Date();
+    const timer = setInterval(() => {
+      now = new Date();
+    }, 1_000);
+    return () => clearInterval(timer);
+  });
 
-  function dismissPairingToken() {
-    pairingToken = null;
-    pairingDismissed = true;
-    copiedToken = false;
-  }
-
-  async function copyTokenToClipboard(token: string) {
-    try {
-      await navigator.clipboard.writeText(token);
-      copiedToken = true;
-      setTimeout(() => {
-        copiedToken = false;
-      }, COPY_FEEDBACK_MS);
-    } catch {
-      copiedToken = false;
-    }
-  }
-
-  function startEdit(worker: WorkerView) {
-    if (editingWorkerId === worker.id) {
-      cancelEdit();
-      return;
-    }
-    confirmingRevokeId = null;
-    editingWorkerId = worker.id;
-    editSlots = String(worker.maxConcurrency);
-    editLabels = worker.labels.join(", ");
-  }
-
-  function cancelEdit() {
-    editingWorkerId = null;
-    editSlots = "";
-    editLabels = "";
-  }
-
-  function startRevoke(workerId: string) {
-    editingWorkerId = null;
-    confirmingRevokeId = workerId;
-    dismissedRowError = false;
-  }
-
-  function cancelRevoke() {
-    confirmingRevokeId = null;
-  }
-
-  function isWorkerBusy(workerId: string): boolean {
-    return pendingWorkerKey !== null && pendingWorkerKey.startsWith(`${workerId}:`);
+  function workerCommand(name: string) {
+    return (
+      `garimpo-worker run --name ${name} --server <url> ` +
+      "--state-dir <absolute-directory> --token-file <absolute-file>"
+    );
   }
 
   const inputClass =
@@ -200,19 +267,10 @@
     "text-accent transition-colors disabled:cursor-not-allowed disabled:opacity-50";
 
   const editLabelClass = "font-mono text-[11px] uppercase tracking-wider text-fg-secondary";
-
-  const hasEditError = $derived(
-    Boolean(activeEditErrors.maxConcurrency || activeEditErrors.labels || activeEditErrors.problem),
-  );
-
-  const hasEditProblemOnly = $derived(
-    Boolean(
-      !activeEditErrors.maxConcurrency && !activeEditErrors.labels && activeEditErrors.problem,
-    ),
-  );
 </script>
 
 <section class="space-y-6">
+  <form id="machine-controls" method="GET" onsubmit={selectControl} hidden></form>
   <div class="flex flex-wrap items-end justify-between gap-4">
     <div>
       <h1 class="text-2xl font-semibold tracking-tight text-fg-primary">Machines</h1>
@@ -221,22 +279,29 @@
       </p>
     </div>
     <div class="flex flex-wrap items-center gap-3">
-      <LiveRefreshControl {paused} onToggle={togglePause} onRefresh={() => void refresh()} />
+      <LiveRefreshControl
+        paused={paused || controlsActive}
+        disabled={controlsActive}
+        onToggle={togglePause}
+        onRefresh={controlsActive ? undefined : () => void refresh()}
+      />
       <button
-        type="button"
+        type="submit"
+        form="machine-controls"
+        name={pairingPanelOpen ? "hide" : "pair"}
+        disabled={pending !== null}
         id="toggle-pairing-btn"
-        aria-expanded={isPairingPanelVisible}
+        aria-expanded={pairingPanelOpen}
         aria-controls="pairing-panel"
-        onclick={togglePairingPanel}
         class="inline-flex min-h-9 items-center rounded-control bg-accent px-4 py-2 font-mono
                text-xs font-semibold text-canvas transition-colors hover:bg-accent-hover"
       >
-        {isPairingPanelVisible ? "Hide pairing panel" : "Pair machine"}
+        {pairingPanelOpen ? "Hide pairing panel" : "Pair machine"}
       </button>
     </div>
   </div>
 
-  {#if isPairingPanelVisible}
+  {#if pairingPanelOpen}
     <section
       id="pairing-panel"
       aria-label="Create pairing token"
@@ -250,25 +315,7 @@
         method="POST"
         action="?/pair"
         class="grid grid-cols-1 items-end gap-3 md:grid-cols-12"
-        use:enhance={() => {
-          pairingPending = true;
-          pairingDismissed = false;
-          return async ({ result, update }) => {
-            await update({ reset: false });
-            pairingPending = false;
-            if (result.type === "success") {
-              const payload = result.data as
-                { action: "pair"; ok: true; pairing: PairingTokenView } | undefined;
-              if (payload?.ok && payload.pairing) {
-                pairingToken = payload.pairing;
-                pairingPanelOpen = true;
-                pairMachineName = "";
-                pairLabels = "";
-                pairTtl = PAIRING_TTL_DEFAULT;
-              }
-            }
-          };
-        }}
+        use:enhance={submit({ action: "pair" })}
       >
         <div class="space-y-1.5 md:col-span-4">
           <label
@@ -283,6 +330,8 @@
             type="text"
             required
             placeholder="homelab-3"
+            maxlength={WORKER_NAME_SIZE_MAX}
+            disabled={pending?.action === "pair"}
             bind:value={pairMachineName}
             class={inputClass}
           />
@@ -300,6 +349,8 @@
             name="labels"
             type="text"
             placeholder="homelab, nix"
+            maxlength={LABELS_INPUT_MAX}
+            disabled={pending?.action === "pair"}
             bind:value={pairLabels}
             class={inputClass}
           />
@@ -312,7 +363,13 @@
           >
             TTL
           </label>
-          <select id="token-ttl" name="ttl" bind:value={pairTtl} class={inputClass}>
+          <select
+            id="token-ttl"
+            name="ttl"
+            disabled={pending?.action === "pair"}
+            bind:value={pairTtl}
+            class={inputClass}
+          >
             <option value="15m">15m</option>
             <option value="1h">1h</option>
             <option value="24h">24h</option>
@@ -322,65 +379,66 @@
         <div class="md:col-span-2">
           <button
             type="submit"
-            disabled={pairingPending}
+            disabled={pending !== null}
             class="w-full rounded-control bg-accent px-4 py-2 font-mono text-xs font-semibold
                    text-canvas transition-colors hover:bg-accent-hover disabled:cursor-not-allowed
                    disabled:opacity-50"
           >
-            {pairingPending ? "Creating…" : "Create token"}
+            {pending?.action === "pair" ? "Creating…" : "Create token"}
           </button>
         </div>
       </form>
 
-      {#if pairError}
+      {#if failure?.action === "pair"}
         <p
           role="alert"
           class="rounded-control border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs
                  text-rose-300"
         >
-          {pairError}
+          {failure.problem}
         </p>
       {/if}
 
-      {#if activePairingToken}
+      {#if pairingToken}
+        {@const issued = pairingToken}
         <div
-          role="status"
+          role="group"
+          aria-label="Issued pairing token"
           class="flex flex-col justify-between gap-3 rounded-lg border border-emerald-500/30
                  bg-emerald-500/10 px-4 py-3 md:flex-row md:items-center"
         >
           <div class="flex flex-wrap items-center gap-3">
             <span class="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400"></span>
             <code class="break-all font-mono text-xs font-medium text-emerald-300">
-              {activePairingToken.token}
+              {pairingToken.token}
             </code>
-            {#if activePairingToken.expiresAt}
-              <span
-                class="font-mono text-[11px] text-fg-secondary"
-                title={formatTime(activePairingToken.expiresAt)}
-              >
-                {formatExpiryCountdown(activePairingToken.expiresAt)}
-              </span>
-            {/if}
+            <span
+              class="font-mono text-[11px] text-fg-secondary"
+              title={formatTime(pairingToken.expiresAt)}
+            >
+              {now ? formatExpiryCountdown(issued.expiresAt, now) : issued.expiresAt}
+            </span>
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <code
               class="rounded border border-border-default bg-canvas px-2 py-1 font-mono text-[11px]
                      text-fg-secondary"
             >
-              garimpo-worker --token-file
+              {workerCommand(pairingToken.machineName)}
             </code>
             <button
               type="button"
               id="copy-token-btn"
-              onclick={() => void copyTokenToClipboard(activePairingToken.token)}
+              onclick={() => void copy.copy(issued.tokenId, issued.token)}
               class="rounded-control border border-border-default bg-surface-elevated px-3 py-1.5
                      font-mono text-xs text-fg-primary transition-colors hover:border-border-strong"
             >
-              {copiedToken ? "Copied" : "Copy token"}
+              {copyLabel}
             </button>
             <button
-              type="button"
-              onclick={dismissPairingToken}
+              type="submit"
+              form="machine-controls"
+              name="dismiss"
               class="rounded-control border border-border-default px-2.5 py-1.5 font-mono text-xs
                      text-fg-secondary transition-colors hover:border-border-strong
                      hover:text-fg-primary"
@@ -403,7 +461,7 @@
       <button
         type="button"
         onclick={() => {
-          dismissedRowError = true;
+          failure = null;
         }}
         class="font-mono text-xs text-rose-200 underline-offset-2 hover:underline"
       >
@@ -426,9 +484,9 @@
   {:else}
     <DataTable caption="Machines" columns={machineColumns} density="compact">
       {#each data.workers as worker (worker.id)}
-        {@const isEditing = editingWorkerId === worker.id}
-        {@const isConfirmingRevoke = confirmingRevokeId === worker.id}
-        {@const busy = isWorkerBusy(worker.id)}
+        {@const isEditing = activeRow?.kind === "edit" && activeRow.id === worker.id}
+        {@const isConfirmingRevoke = activeRow?.kind === "revoke" && activeRow.id === worker.id}
+        {@const busy = pending !== null}
         {@const isRevoked = worker.status === "revoked"}
         <tr
           class={[
@@ -508,8 +566,10 @@
           </td>
 
           <td class="whitespace-nowrap px-3 py-3 text-right">
-            {#if isRevoked}
-              <span class="font-mono text-[11px] text-fg-muted">Revoked</span>
+            {#if !canManage(worker)}
+              <span class="font-mono text-[11px] text-fg-muted"
+                >{isRevoked ? "Revoked" : "Unavailable"}</span
+              >
             {:else if isConfirmingRevoke}
               <div class="inline-flex items-center gap-1.5">
                 <span class="font-mono text-[11px] text-rose-300">
@@ -519,17 +579,7 @@
                   method="POST"
                   action="?/revoke"
                   class="inline"
-                  use:enhance={() => {
-                    pendingWorkerKey = `${worker.id}:revoke`;
-                    dismissedRowError = false;
-                    return async ({ result, update }) => {
-                      await update({ reset: false });
-                      pendingWorkerKey = null;
-                      if (result.type === "success") {
-                        confirmingRevokeId = null;
-                      }
-                    };
-                  }}
+                  use:enhance={submit({ action: "revoke", id: worker.id })}
                 >
                   <input type="hidden" name="workerId" value={worker.id} />
                   <button
@@ -540,10 +590,18 @@
                            hover:bg-rose-500/30 disabled:cursor-not-allowed
                            disabled:opacity-50"
                   >
-                    {pendingWorkerKey === `${worker.id}:revoke` ? "Revoking…" : "Confirm revoke"}
+                    {pending?.action === "revoke" && pending.id === worker.id
+                      ? "Revoking…"
+                      : "Confirm revoke"}
                   </button>
                 </form>
-                <button type="button" disabled={busy} onclick={cancelRevoke} class={rowButtonClass}>
+                <button
+                  type="submit"
+                  form="machine-controls"
+                  name="cancel"
+                  disabled={busy}
+                  class={rowButtonClass}
+                >
                   Cancel
                 </button>
               </div>
@@ -553,19 +611,12 @@
                   method="POST"
                   action="?/togglePause"
                   class="inline"
-                  use:enhance={() => {
-                    pendingWorkerKey = `${worker.id}:pause`;
-                    dismissedRowError = false;
-                    return async ({ update }) => {
-                      await update({ reset: false });
-                      pendingWorkerKey = null;
-                    };
-                  }}
+                  use:enhance={submit({ action: "togglePause", id: worker.id })}
                 >
                   <input type="hidden" name="workerId" value={worker.id} />
                   <input type="hidden" name="paused" value={worker.paused ? "false" : "true"} />
                   <button type="submit" disabled={busy} class={rowButtonClass}>
-                    {#if pendingWorkerKey === `${worker.id}:pause`}
+                    {#if pending?.action === "togglePause" && pending.id === worker.id}
                       {worker.paused ? "Resuming…" : "Pausing…"}
                     {:else}
                       {worker.paused ? "Resume" : "Pause"}
@@ -578,36 +629,35 @@
                     method="POST"
                     action="?/drain"
                     class="inline"
-                    use:enhance={() => {
-                      pendingWorkerKey = `${worker.id}:drain`;
-                      dismissedRowError = false;
-                      return async ({ update }) => {
-                        await update({ reset: false });
-                        pendingWorkerKey = null;
-                      };
-                    }}
+                    use:enhance={submit({ action: "drain", id: worker.id })}
                   >
                     <input type="hidden" name="workerId" value={worker.id} />
                     <button type="submit" disabled={busy} class={rowButtonClass}>
-                      {pendingWorkerKey === `${worker.id}:drain` ? "Draining…" : "Drain"}
+                      {pending?.action === "drain" && pending.id === worker.id
+                        ? "Draining…"
+                        : "Drain"}
                     </button>
                   </form>
                 {/if}
 
                 <button
-                  type="button"
+                  type="submit"
+                  form="machine-controls"
+                  name={isEditing ? "cancel" : "edit"}
+                  value={worker.id}
                   disabled={busy}
                   aria-expanded={isEditing}
-                  onclick={() => startEdit(worker)}
                   class={isEditing ? editActiveButtonClass : rowButtonClass}
                 >
                   Edit
                 </button>
 
                 <button
-                  type="button"
+                  type="submit"
+                  form="machine-controls"
+                  name="revoke"
+                  value={worker.id}
                   disabled={busy}
-                  onclick={() => startRevoke(worker.id)}
                   class="rounded border border-rose-500/30 px-2 py-1 font-mono text-[11px]
                          text-rose-300 transition-colors hover:bg-rose-500/10
                          disabled:cursor-not-allowed disabled:opacity-50"
@@ -619,25 +669,17 @@
           </td>
         </tr>
 
-        {#if isEditing}
+        {#if row?.kind === "edit" && isEditing}
           <tr class="bg-surface-elevated" id={`edit-row-${worker.id}`}>
             <td colspan="7" class="px-4 py-3">
               <form
                 method="POST"
                 action="?/update"
                 class="space-y-2.5"
-                use:enhance={() => {
-                  pendingWorkerKey = `${worker.id}:update`;
-                  dismissedRowError = false;
-                  return async ({ result, update }) => {
-                    await update({ reset: false });
-                    pendingWorkerKey = null;
-                    if (result.type === "success") {
-                      cancelEdit();
-                    }
-                  };
-                }}
+                use:enhance={submit({ action: "update", id: worker.id })}
               >
+                <input type="hidden" name="originalSlots" value={row.originalSlots} />
+                <input type="hidden" name="originalLabels" value={row.originalLabels} />
                 <input type="hidden" name="workerId" value={worker.id} />
                 <div class="flex flex-wrap items-center justify-between gap-4">
                   <div class="flex flex-wrap items-center gap-4">
@@ -649,8 +691,11 @@
                         type="text"
                         inputmode="numeric"
                         required
-                        bind:value={editSlots}
-                        aria-invalid={activeEditErrors.maxConcurrency ? "true" : undefined}
+                        disabled={busy}
+                        bind:value={row.slots}
+                        aria-invalid={activeEditErrors?.fieldErrors.maxConcurrency
+                          ? "true"
+                          : undefined}
                         class="w-20 rounded-control border border-border-default bg-canvas
                                px-2.5 py-1 font-mono text-xs text-fg-primary
                                focus:border-accent focus:outline-none"
@@ -665,8 +710,10 @@
                         name="labels"
                         type="text"
                         placeholder="homelab, nix"
-                        bind:value={editLabels}
-                        aria-invalid={activeEditErrors.labels ? "true" : undefined}
+                        disabled={busy}
+                        maxlength={LABELS_INPUT_MAX}
+                        bind:value={row.labels}
+                        aria-invalid={activeEditErrors?.fieldErrors.labels ? "true" : undefined}
                         class="w-64 rounded-control border border-border-default bg-canvas
                                px-2.5 py-1 font-mono text-xs text-fg-primary
                                placeholder:text-fg-muted focus:border-accent
@@ -683,12 +730,16 @@
                              font-semibold text-canvas transition-colors hover:bg-accent-hover
                              disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      {pendingWorkerKey === `${worker.id}:update` ? "Saving…" : "Save"}
+                      {pending?.action === "update" && pending.id === worker.id
+                        ? "Saving…"
+                        : "Save"}
                     </button>
                     <button
-                      type="button"
+                      type="submit"
+                      form="machine-controls"
+                      name="cancel"
+                      formnovalidate
                       disabled={busy}
-                      onclick={cancelEdit}
                       class="rounded-control border border-border-default bg-surface px-3 py-1
                              font-mono text-xs text-fg-secondary transition-colors
                              hover:border-border-strong hover:text-fg-primary
@@ -699,15 +750,16 @@
                   </div>
                 </div>
 
-                {#if hasEditError}
+                {#if activeEditErrors}
+                  {@const { labels, maxConcurrency } = activeEditErrors.fieldErrors}
                   <div role="alert" class="space-y-1 text-xs text-rose-300">
-                    {#if activeEditErrors.maxConcurrency}
-                      <p>{activeEditErrors.maxConcurrency}</p>
+                    {#if maxConcurrency}
+                      <p>{maxConcurrency}</p>
                     {/if}
-                    {#if activeEditErrors.labels}
-                      <p>{activeEditErrors.labels}</p>
+                    {#if labels}
+                      <p>{labels}</p>
                     {/if}
-                    {#if hasEditProblemOnly}
+                    {#if !maxConcurrency && !labels}
                       <p>{activeEditErrors.problem}</p>
                     {/if}
                   </div>

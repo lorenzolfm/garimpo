@@ -21,13 +21,14 @@ export type WorkerView = {
 export type PairingTokenView = {
   tokenId: string;
   token: string;
-  expiresAt: string | null;
+  expiresAt: string;
   machineName: string;
 };
 
 export const WORKER_NAME_SIZE_MAX = 64;
 export const LABEL_SIZE_MAX = 64;
 export const LABELS_COUNT_MAX = 32;
+export const LABELS_INPUT_MAX = LABELS_COUNT_MAX * (LABEL_SIZE_MAX + 2);
 export const WORKER_MAX_CONCURRENCY_MIN = 1;
 export const WORKER_MAX_CONCURRENCY_MAX = 256;
 export const PAIRING_TTL_SECONDS_MIN = 1;
@@ -55,15 +56,18 @@ export function parseMachineName(raw: string): ParseResult<string> {
   return { ok: true, value: name };
 }
 
-export function parseLabelsInput(raw: string): ParseResult<string[]> {
+export function parseLabelsInput(raw: FormDataEntryValue | null): ParseResult<string[]> {
+  if (typeof raw !== "string") {
+    return { ok: false, problem: "Expected a labels field. Leave it blank for no labels." };
+  }
+  if (raw.length > LABELS_INPUT_MAX) {
+    return { ok: false, problem: "Labels input is too long." };
+  }
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
     return { ok: true, value: [] };
   }
-  const items = trimmed
-    .split(",")
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0);
+  const items = trimmed.split(",", LABELS_COUNT_MAX + 1).map((part) => part.trim());
   if (items.length > LABELS_COUNT_MAX) {
     return { ok: false, problem: `At most ${LABELS_COUNT_MAX} labels are allowed.` };
   }
@@ -215,7 +219,7 @@ export function formatExpiryCountdown(iso: string | null, now: Date = new Date()
   if (Number.isNaN(timestamp)) {
     return "";
   }
-  const remainingSeconds = Math.floor((timestamp - now.getTime()) / 1000);
+  const remainingSeconds = Math.ceil((timestamp - now.getTime()) / 1000);
   if (remainingSeconds <= 0) {
     return "Expired";
   }

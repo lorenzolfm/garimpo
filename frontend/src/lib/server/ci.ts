@@ -1,5 +1,5 @@
 import { env } from "$env/dynamic/private";
-import type { WorkerStatusName, WorkerView } from "$lib/machines";
+import type { PairingTokenView, WorkerStatusName, WorkerView } from "$lib/machines";
 import type {
   InsightLifecycleView,
   InsightMetricName,
@@ -241,31 +241,29 @@ export async function listWorkers(): Promise<Worker[]> {
 }
 
 export type CreatePairingTokenInput = {
-  machineName?: string;
+  machineName: string;
   labels: string[];
-  ttlSeconds?: number;
-};
-
-export type CreatedPairingToken = {
-  tokenId: string;
-  token: string;
-  expiresAt: string | null;
+  ttlSeconds: number;
 };
 
 export async function createPairingToken(
   input: CreatePairingTokenInput,
-): Promise<CreatedPairingToken> {
+): Promise<PairingTokenView> {
   const client = control();
   const response = await unary(client, client.createPairingToken, {
     labels: input.labels,
     machineName: input.machineName,
-    ttl:
-      input.ttlSeconds === undefined ? undefined : { seconds: BigInt(input.ttlSeconds), nanos: 0 },
+    ttl: { seconds: BigInt(input.ttlSeconds), nanos: 0 },
   });
+  const expiresAt = iso(response.expiresAt);
+  if (response.tokenId <= 0n || response.token.length === 0 || expiresAt === null) {
+    throw new Error("CreatePairingToken returned an incomplete token.");
+  }
   return {
+    machineName: input.machineName,
     tokenId: response.tokenId.toString(),
     token: response.token,
-    expiresAt: iso(response.expiresAt),
+    expiresAt,
   };
 }
 

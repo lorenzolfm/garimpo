@@ -709,9 +709,90 @@ describe("machines page", () => {
     });
     assert.match(body, /Create pairing token/);
     assert.match(body, /grp_pair_test_token_12345/);
-    assert.match(body, /garimpo-worker --token-file/);
+    assert.match(body, /garimpo-worker run --name homelab-3/);
+    assert.match(body, /--token-file/);
     assert.match(body, /Copy token/);
     assert.match(body, /Dismiss/);
+  });
+
+  it("patches only edited worker settings and distinguishes clearing from omission", async (t) => {
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { Worker } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    /** @import * as Control from "../src/lib/proto/garimpo/v1/control" */
+    /**
+     * @param {Control.UpdateWorkerRequest} request
+     * @param {unknown} _metadata
+     * @param {unknown} _options
+     * @param {import("@grpc/grpc-js").requestCallback<Control.UpdateWorkerResponse>} reply
+     */
+    function update(request, _metadata, _options, reply) {
+      reply(null, { worker: Worker.create({ id: request.workerId }) });
+    }
+    const rpc = t.mock.method(control(), "updateWorker", update);
+
+    const fields = new URLSearchParams({
+      workerId: "7",
+      originalSlots: "2",
+      originalLabels: "nix, gpu",
+      maxConcurrency: "3",
+      labels: "nix,gpu",
+    });
+    const save = async () => {
+      const result = await machinesActions.update({
+        request: new Request("http://localhost/machines", { method: "POST", body: fields }),
+      });
+      assert.equal(result.ok, true);
+      return rpc.mock.calls.at(-1)?.arguments[0];
+    };
+    const slotsOnly = await save();
+    assert.equal(slotsOnly.workerId, 7n);
+    assert.equal(slotsOnly.maxConcurrency, 3);
+    assert.equal(slotsOnly.labels, undefined);
+
+    fields.set("maxConcurrency", "2");
+    fields.set("labels", "");
+    const clearLabels = await save();
+    assert.equal(clearLabels.maxConcurrency, undefined);
+    assert.deepEqual(clearLabels.labels, { labels: [] });
+  });
+
+  it("restores the submitted edit and its baseline on a server-rendered validation failure", () => {
+    const worker = {
+      id: "7",
+      name: "box",
+      status: "online",
+      maxConcurrency: 2,
+      labels: ["new"],
+      os: "linux",
+      arch: "x86_64",
+      capabilities: [],
+      lastHeartbeatAt: null,
+    };
+    const form = {
+      action: "update",
+      ok: false,
+      workerId: "7",
+      problem: "Invalid slots.",
+      fieldErrors: { maxConcurrency: "Invalid slots." },
+      values: { maxConcurrency: "257", labels: "old", originalSlots: "2", originalLabels: "old" },
+    };
+    const view = (status = "online") =>
+      render(machinesPage, {
+        props: { data: { workers: [{ ...worker, status }], problem: null }, form },
+      }).body;
+    assert.match(view(), /name="maxConcurrency"[^>]*value="257"/);
+    assert.match(view(), /name="originalLabels"[^>]*value="old"/);
+    assert.match(view(), /Invalid slots/);
+    for (const status of ["unknown", "revoked"]) {
+      assert.doesNotMatch(view(status), /action="\?\/(?:revoke|update|togglePause|drain)"/);
+    }
+  });
+
+  it("keeps a token valid through its last fractional second", () => {
+    const expires = "2026-12-13T15:00:00.500Z";
+    const before = new Date("2026-12-13T15:00:00.100Z");
+    assert.equal(machinesLib.formatExpiryCountdown(expires, before), "Expires in 1s");
+    assert.equal(machinesLib.formatExpiryCountdown(expires, new Date(expires)), "Expired");
   });
 
   it("validates machine names, labels, slots, and TTLs matching backend rules", () => {
@@ -726,6 +807,11 @@ describe("machines page", () => {
     });
     assert.equal(machinesLib.parseLabelsInput("nix, nix").ok, false);
     assert.equal(machinesLib.parseLabelsInput("BAD LABEL").ok, false);
+    for (const raw of [null, ",", "nix,,gpu", "x,".repeat(32) + "y", " ".repeat(2_113)]) {
+      assert.equal(machinesLib.parseLabelsInput(raw).ok, false);
+    }
+    const full = Array.from({ length: 32 }, (_, i) => String(i).padStart(64, "x"));
+    assert.deepEqual(machinesLib.parseLabelsInput(full.join(", ")), { ok: true, value: full });
 
     assert.deepEqual(machinesLib.parseMaxConcurrency("1"), { ok: true, value: 1 });
     assert.deepEqual(machinesLib.parseMaxConcurrency("256"), { ok: true, value: 256 });
@@ -767,6 +853,18 @@ describe("machines page", () => {
     assert.equal(badUpdate.data.ok, false);
     assert.match(badUpdate.data.fieldErrors.maxConcurrency, /1 and 256/);
     assert.match(badUpdate.data.fieldErrors.labels, /Invalid label/);
+
+    for (const labels of [undefined, new File(["nix"], "labels.txt")]) {
+      const payload = new FormData();
+      payload.set("workerId", "7");
+      payload.set("maxConcurrency", "4");
+      if (labels !== undefined) payload.set("labels", labels);
+      const rejected = await machinesActions.update({
+        request: new Request("http://localhost/machines", { method: "POST", body: payload }),
+      });
+      assert.equal(rejected.status, 400);
+      assert.match(rejected.data.fieldErrors.labels, /Expected a labels field/);
+    }
 
     const badRevoke = await machinesActions.revoke(makeEvent({ workerId: "not-an-id" }));
     assert.equal(badRevoke.status, 400);

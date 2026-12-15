@@ -19,18 +19,24 @@ import { grpcStatusToHttp } from "$lib/server/grpc";
 import { fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
-export const load: PageServerLoad = async ({ depends }) => {
+export const load: PageServerLoad = async ({ depends, url }) => {
   depends("garimpo:machines");
+  const controls = {
+    pair: url.searchParams.has("pair") || url.searchParams.has("dismiss"),
+    edit: url.searchParams.get("edit"),
+    revoke: url.searchParams.get("revoke"),
+  };
   try {
     const workers = await listWorkers();
     return {
       pageTitle: "Machines",
+      controls,
       workers: workers.map(workerView),
       problem: null,
     };
   } catch (caught) {
     console.error("ListWorkers failed:", caught);
-    return { pageTitle: "Machines", workers: [], problem: grpcProblem(caught) };
+    return { pageTitle: "Machines", controls, workers: [], problem: grpcProblem(caught) };
   }
 };
 
@@ -44,13 +50,17 @@ function errorStatus(caught: unknown): number {
   return code === null ? 502 : grpcStatusToHttp(code);
 }
 
-export const actions: Actions = {
+export const actions = {
   pair: async ({ request }) => {
     const form = await request.formData();
     const rawMachineName = text(form, "machineName");
-    const rawLabels = text(form, "labels");
-    const rawTtl = text(form, "ttl") || PAIRING_TTL_DEFAULT;
-    const values = { machineName: rawMachineName, labels: rawLabels, ttl: rawTtl };
+    const rawLabels = form.get("labels");
+    const rawTtl = form.has("ttl") ? text(form, "ttl") : PAIRING_TTL_DEFAULT;
+    const values = {
+      machineName: rawMachineName,
+      labels: text(form, "labels"),
+      ttl: rawTtl,
+    };
 
     const parsedName = parseMachineName(rawMachineName);
     if (!parsedName.ok) {
@@ -61,7 +71,7 @@ export const actions: Actions = {
         values,
       });
     }
-    const parsedLabels = parseLabelsInput(rawLabels);
+    const parsedLabels = parseLabelsInput(rawLabels ?? "");
     if (!parsedLabels.ok) {
       return fail(400, {
         action: "pair" as const,
@@ -81,7 +91,7 @@ export const actions: Actions = {
     }
 
     try {
-      const issued = await createPairingToken({
+      const pairing = await createPairingToken({
         machineName: parsedName.value,
         labels: parsedLabels.value,
         ttlSeconds: parsedTtl.value,
@@ -89,12 +99,7 @@ export const actions: Actions = {
       return {
         action: "pair" as const,
         ok: true as const,
-        pairing: {
-          tokenId: issued.tokenId,
-          token: issued.token,
-          expiresAt: issued.expiresAt,
-          machineName: parsedName.value,
-        },
+        pairing,
       };
     } catch (caught) {
       console.error("CreatePairingToken failed:", caught);
@@ -180,8 +185,13 @@ export const actions: Actions = {
     const form = await request.formData();
     const rawWorkerId = text(form, "workerId");
     const rawMaxConcurrency = text(form, "maxConcurrency");
-    const rawLabels = text(form, "labels");
-    const values = { maxConcurrency: rawMaxConcurrency, labels: rawLabels };
+    const rawLabels = form.get("labels");
+    const values = {
+      maxConcurrency: rawMaxConcurrency,
+      originalSlots: text(form, "originalSlots"),
+      originalLabels: text(form, "originalLabels"),
+      labels: text(form, "labels"),
+    };
 
     const workerId = parseId(rawWorkerId);
     if (workerId === null) {
@@ -195,18 +205,14 @@ export const actions: Actions = {
       });
     }
 
-    const fieldErrors: { maxConcurrency?: string; labels?: string } = {};
     const parsedSlots = parseMaxConcurrency(rawMaxConcurrency);
-    if (!parsedSlots.ok) {
-      fieldErrors.maxConcurrency = parsedSlots.problem;
-    }
     const parsedLabels = parseLabelsInput(rawLabels);
-    if (!parsedLabels.ok) {
-      fieldErrors.labels = parsedLabels.problem;
-    }
-    if (fieldErrors.maxConcurrency !== undefined || fieldErrors.labels !== undefined) {
-      const problem =
-        fieldErrors.maxConcurrency ?? fieldErrors.labels ?? "Invalid worker settings.";
+    if (!parsedSlots.ok || !parsedLabels.ok) {
+      const fieldErrors = {
+        maxConcurrency: parsedSlots.ok ? undefined : parsedSlots.problem,
+        labels: parsedLabels.ok ? undefined : parsedLabels.problem,
+      };
+      const problem = "Check the worker settings below.";
       return fail(400, {
         action: "update" as const,
         ok: false as const,
@@ -218,16 +224,14 @@ export const actions: Actions = {
     }
 
     try {
-      const updated = await updateWorker({
-        workerId,
-        maxConcurrency: parsedSlots.ok ? parsedSlots.value : undefined,
-        labels: parsedLabels.ok ? parsedLabels.value : undefined,
-      });
-      return {
-        action: "update" as const,
-        ok: true as const,
-        worker: workerView(updated),
-      };
+      const maxConcurrency =
+        form.get("originalSlots") === String(parsedSlots.value) ? undefined : parsedSlots.value;
+      const labels =
+        form.get("originalLabels") === parsedLabels.value.join(", ")
+          ? undefined
+          : parsedLabels.value;
+      const updated = await updateWorker({ workerId, maxConcurrency, labels });
+      return { action: "update" as const, ok: true as const, worker: workerView(updated) };
     } catch (caught) {
       console.error("UpdateWorker (update) failed:", caught);
       return fail(errorStatus(caught), {
@@ -270,4 +274,4 @@ export const actions: Actions = {
       });
     }
   },
-};
+} satisfies Actions;
