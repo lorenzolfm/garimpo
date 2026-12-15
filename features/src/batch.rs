@@ -52,13 +52,8 @@ pub async fn prune_expired_artifacts(
     pool.write(async move |connection| {
         let now = connection.now();
         let rows = database::queries::runs::list_retention_artifacts(connection).await?;
-        let protected_sizes =
-            database::queries::runs::list_protected_artifact_sizes(connection).await?;
-        let protected_bytes: u64 = protected_sizes.iter().fold(0_u64, |acc, size| {
-            let value = u64::try_from(**size)
-                .unwrap_or_else(|_| unreachable!("NonNegativeBigint fits in u64"));
-            acc.saturating_add(value)
-        });
+        let protected_bytes =
+            database::queries::runs::sum_protected_artifact_bytes(connection).await?;
 
         let mutation_job_ids: Vec<database::types::JobId> = rows
             .iter()

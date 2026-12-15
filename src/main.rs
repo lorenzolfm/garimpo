@@ -55,7 +55,9 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             crate::commands::write_version(&mut std::io::stdout().lock())?;
             Ok(std::process::ExitCode::SUCCESS)
         },
-        crate::commands::Command::Serve => serve(crate::environment::Settings::read()?).await,
+        crate::commands::Command::Serve => {
+            Box::pin(serve(crate::environment::Settings::read()?)).await
+        },
         crate::commands::Command::Admin(crate::commands::AdminCommand::Create) => {
             crate::commands::admin_create(crate::environment::Settings::read()?).await?;
             Ok(std::process::ExitCode::SUCCESS)

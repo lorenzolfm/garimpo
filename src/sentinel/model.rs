@@ -122,7 +122,7 @@ struct OpenAiMessage {
     content: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Model {
     client: crate::sentinel::http::Client,
     provider: Provider,
@@ -137,7 +137,18 @@ impl Model {
         provider: Provider,
         name: ModelName,
     ) -> Result<Self, crate::sentinel::http::Error> {
-        let mut client = crate::sentinel::http::Client::new(endpoint, ca_cert_file, token, ACCEPT)?;
+        let mut tls = crate::github::client::SharedTls::new(ca_cert_file);
+        Self::build_with_tls(endpoint, &mut tls, token, provider, name)
+    }
+
+    pub fn build_with_tls(
+        endpoint: crate::github::client::ApiBaseUrl,
+        tls: &mut crate::github::client::SharedTls,
+        token: crate::sentinel::http::Token,
+        provider: Provider,
+        name: ModelName,
+    ) -> Result<Self, crate::sentinel::http::Error> {
+        let mut client = crate::sentinel::http::Client::new_with_tls(endpoint, tls, token, ACCEPT)?;
         if provider == Provider::Anthropic {
             client = client
                 .with_auth_header("x-api-key")
