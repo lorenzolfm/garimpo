@@ -1,0 +1,16 @@
+DROP INDEX nix_cache_narinfos_cache_nar;
+DROP TABLE nix_cache_narinfos;
+DROP TABLE nix_cache_nars;
+DROP TABLE nix_caches;
+DROP FUNCTION nix_cache_narinfos_immutable();
+DROP FUNCTION nix_cache_nars_immutable();
+DROP FUNCTION nix_caches_immutable();
+DROP FUNCTION nix_signatures_valid(TEXT[]);
+DROP FUNCTION nix_references_valid(TEXT[]);
+DROP DOMAIN ed25519_public_key;
+DROP DOMAIN nix_ca;
+DROP DOMAIN nix_deriver_name;
+DROP DOMAIN nix_store_path;
+DROP DOMAIN nix_store_hash;
+DROP DOMAIN nix_cache_name;
+DROP TYPE nix_nar_compression;

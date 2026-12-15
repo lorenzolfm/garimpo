@@ -16,10 +16,12 @@ runner = { workspace = true }
 rustix = { workspace = true, features = ["fs", "process"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true, features = [
   "fs",
   "io-util",
   "macros",
+  "net",
   "process",
   "rt-multi-thread",
   "signal",
@@ -34,11 +36,13 @@ tonic-prost = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 zeroize = { workspace = true }
+zstd = { workspace = true }
 
 [build-dependencies]
 tonic-prost-build = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 uuid = { workspace = true, features = ["v4"] }
 
 [lints]

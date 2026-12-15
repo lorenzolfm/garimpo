@@ -17,7 +17,7 @@ pub struct ProjectRow {
     pub slug: crate::types::ProjectSlug,
     pub github_owner: crate::types::GithubLogin,
     pub github_repo: crate::types::GithubRepoName,
-    pub github_repo_id: crate::types::PositiveBigint,
+    pub github_repo_id: Option<crate::types::PositiveBigint>,
     pub installation_id: Option<crate::types::PositiveBigint>,
     pub default_branch: crate::types::NonEmptyText,
     pub visibility: crate::types::ProjectVisibility,
@@ -29,8 +29,16 @@ pub struct ProjectRow {
     pub config_override_toml: Option<crate::types::ConfigToml>,
     pub enabled: bool,
     pub managed_in_git: Option<crate::types::Tautology>,
+    pub mode: Option<crate::types::ProjectMode>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
+}
+
+impl ProjectRow {
+    #[must_use]
+    pub const fn effective_mode(&self) -> crate::types::ProjectMode {
+        crate::types::ProjectMode::from_stored(self.mode)
+    }
 }
 
 #[derive(
@@ -127,7 +135,7 @@ pub async fn upsert_project(
             crate::schema::projects::slug.eq(&input.slug),
             crate::schema::projects::github_owner.eq(&input.github_owner),
             crate::schema::projects::github_repo.eq(&input.github_repo),
-            crate::schema::projects::github_repo_id.eq(input.github_repo_id),
+            crate::schema::projects::github_repo_id.eq(Some(input.github_repo_id)),
             crate::schema::projects::installation_id.eq(Some(input.installation_id)),
             crate::schema::projects::default_branch.eq(&input.default_branch),
             crate::schema::projects::visibility.eq(input.visibility),
@@ -140,6 +148,7 @@ pub async fn upsert_project(
             crate::schema::projects::config_override_toml.eq(&input.config_override_toml),
             crate::schema::projects::enabled.eq(input.enabled),
             crate::schema::projects::managed_in_git.eq(None::<crate::types::Tautology>),
+            crate::schema::projects::mode.eq(Some(crate::types::ProjectMode::Gate)),
             crate::schema::projects::created_at.eq(now),
             crate::schema::projects::updated_at.eq(now),
         ))
@@ -148,7 +157,7 @@ pub async fn upsert_project(
         .set((
             crate::schema::projects::github_owner.eq(&input.github_owner),
             crate::schema::projects::github_repo.eq(&input.github_repo),
-            crate::schema::projects::github_repo_id.eq(input.github_repo_id),
+            crate::schema::projects::github_repo_id.eq(Some(input.github_repo_id)),
             crate::schema::projects::installation_id.eq(Some(input.installation_id)),
             crate::schema::projects::default_branch.eq(&input.default_branch),
             crate::schema::projects::visibility.eq(input.visibility),
@@ -366,6 +375,34 @@ pub async fn list_targets_for_project(
         .order((crate::schema::targets::kind.asc(), crate::schema::targets::name.asc()))
         .select(TargetRow::as_select())
         .load_at_most(connection, TARGETS_PER_PROJECT_MAX)
+        .await
+}
+
+pub async fn list_targets_for_projects(
+    connection: &mut crate::ReadConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
+) -> Result<Vec<TargetRow>, crate::Error> {
+    if project_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(
+        project_ids.len() <= usize::from(LIST_LIMIT_MAX),
+        "list_targets_for_projects exceeded LIST_LIMIT_MAX: {}",
+        project_ids.len(),
+    );
+    let limit = u16::try_from(project_ids.len())
+        .unwrap_or_else(|_| unreachable!("checked <= LIST_LIMIT_MAX"))
+        .checked_mul(TARGETS_PER_PROJECT_MAX)
+        .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX * TARGETS_PER_PROJECT_MAX <= u16::MAX"));
+    crate::schema::targets::table
+        .filter(crate::schema::targets::project_id.eq_any(project_ids))
+        .order((
+            crate::schema::targets::project_id.asc(),
+            crate::schema::targets::kind.asc(),
+            crate::schema::targets::name.asc(),
+        ))
+        .select(TargetRow::as_select())
+        .load_at_most(connection, limit)
         .await
 }
 
