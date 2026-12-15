@@ -9,7 +9,6 @@ pub const JOBS_PER_RUN_MAX: u16 = 256;
 pub const ARTIFACTS_PER_QUERY_MAX: u16 = 500;
 pub const BATCH_TICK_LIMIT: u16 = 64;
 pub const RETENTION_BATCH_MAX: u16 = 500;
-pub const PROTECTED_ARTIFACTS_SCAN_MAX: u16 = 10_000;
 
 const fn nonzero_u16(value: u16) -> std::num::NonZeroU16 {
     match std::num::NonZeroU16::new(value) {
@@ -21,8 +20,6 @@ const fn nonzero_u16(value: u16) -> std::num::NonZeroU16 {
 const ARTIFACTS_PER_QUERY_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(ARTIFACTS_PER_QUERY_MAX);
 const BATCH_TICK_LIMIT_NZ: std::num::NonZeroU16 = nonzero_u16(BATCH_TICK_LIMIT);
 const RETENTION_BATCH_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(RETENTION_BATCH_MAX);
-const PROTECTED_ARTIFACTS_SCAN_MAX_NZ: std::num::NonZeroU16 =
-    nonzero_u16(PROTECTED_ARTIFACTS_SCAN_MAX);
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
@@ -178,51 +175,78 @@ pub async fn insert_run(
         .await
 }
 
-pub async fn insert_job(
+struct PreparedJobInsert<'a> {
+    public_id: crate::types::Uuidv7,
+    depends_on: Vec<Option<&'a str>>,
+    required_labels: Vec<Option<&'a str>>,
+}
+
+pub async fn insert_jobs(
     connection: &mut crate::WriteConnection<'_>,
-    input: &NewJob,
-) -> Result<JobRow, crate::Error> {
+    inputs: &[NewJob],
+) -> Result<Vec<JobRow>, crate::Error> {
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(
+        inputs.len() <= usize::from(JOBS_PER_RUN_MAX),
+        "insert_jobs exceeded JOBS_PER_RUN_MAX: {}",
+        inputs.len(),
+    );
     let now = connection.now();
-    let public_id = crate::types::Uuidv7::new(now);
     let zero_attempt = crate::types::NonNegativeSmallint::try_from(0_i16)
         .unwrap_or_else(|_| unreachable!("0 is non-negative"));
     let zero_lease = crate::types::NonNegativeBigint::try_from(0_i64)
         .unwrap_or_else(|_| unreachable!("0 is non-negative"));
     let empty_summary = serde_json::json!({});
-    let depends_on: Vec<Option<&str>> =
-        input.depends_on.iter().map(String::as_str).map(Some).collect();
-    let required_labels: Vec<Option<&str>> =
-        input.required_labels.iter().map(String::as_str).map(Some).collect();
+    let prepared: Vec<PreparedJobInsert<'_>> = inputs
+        .iter()
+        .map(|input| PreparedJobInsert {
+            public_id: crate::types::Uuidv7::new(now),
+            depends_on: input.depends_on.iter().map(String::as_str).map(Some).collect(),
+            required_labels: input.required_labels.iter().map(String::as_str).map(Some).collect(),
+        })
+        .collect();
+    let rows: Vec<_> = inputs
+        .iter()
+        .zip(prepared.iter())
+        .map(|(input, item)| {
+            (
+                crate::schema::jobs::public_id.eq(item.public_id),
+                crate::schema::jobs::run_id.eq(input.run_id),
+                crate::schema::jobs::target_id.eq(input.target_id),
+                crate::schema::jobs::name.eq(&input.name),
+                crate::schema::jobs::kind.eq(input.kind),
+                crate::schema::jobs::depends_on.eq(&item.depends_on),
+                crate::schema::jobs::required_arch.eq(input.required_arch),
+                crate::schema::jobs::required_labels.eq(&item.required_labels),
+                crate::schema::jobs::spec_json.eq(&input.spec_json),
+                crate::schema::jobs::state.eq(crate::types::JobState::Queued),
+                crate::schema::jobs::attempt.eq(zero_attempt),
+                crate::schema::jobs::max_attempts.eq(input.max_attempts),
+                crate::schema::jobs::worker_id.eq(Option::<crate::types::WorkerId>::None),
+                crate::schema::jobs::lease_id.eq(zero_lease),
+                crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
+                crate::schema::jobs::github_check_run_id
+                    .eq(Option::<crate::types::PositiveBigint>::None),
+                crate::schema::jobs::summary_markdown
+                    .eq(Option::<crate::types::SummaryMarkdown>::None),
+                crate::schema::jobs::summary_json.eq(&empty_summary),
+                crate::schema::jobs::exit_code.eq(Option::<i32>::None),
+                crate::schema::jobs::created_at.eq(now),
+                crate::schema::jobs::started_at.eq(Option::<time::OffsetDateTime>::None),
+                crate::schema::jobs::stopping_at.eq(Option::<time::OffsetDateTime>::None),
+                crate::schema::jobs::finished_at.eq(Option::<time::OffsetDateTime>::None),
+                crate::schema::jobs::updated_at.eq(now),
+            )
+        })
+        .collect();
+    let count =
+        u16::try_from(rows.len()).unwrap_or_else(|_| unreachable!("checked <= JOBS_PER_RUN_MAX"));
     diesel::insert_into(crate::schema::jobs::table)
-        .values((
-            crate::schema::jobs::public_id.eq(public_id),
-            crate::schema::jobs::run_id.eq(input.run_id),
-            crate::schema::jobs::target_id.eq(input.target_id),
-            crate::schema::jobs::name.eq(&input.name),
-            crate::schema::jobs::kind.eq(input.kind),
-            crate::schema::jobs::depends_on.eq(&depends_on),
-            crate::schema::jobs::required_arch.eq(input.required_arch),
-            crate::schema::jobs::required_labels.eq(&required_labels),
-            crate::schema::jobs::spec_json.eq(&input.spec_json),
-            crate::schema::jobs::state.eq(crate::types::JobState::Queued),
-            crate::schema::jobs::attempt.eq(zero_attempt),
-            crate::schema::jobs::max_attempts.eq(input.max_attempts),
-            crate::schema::jobs::worker_id.eq(Option::<crate::types::WorkerId>::None),
-            crate::schema::jobs::lease_id.eq(zero_lease),
-            crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
-            crate::schema::jobs::github_check_run_id
-                .eq(Option::<crate::types::PositiveBigint>::None),
-            crate::schema::jobs::summary_markdown.eq(Option::<crate::types::SummaryMarkdown>::None),
-            crate::schema::jobs::summary_json.eq(empty_summary),
-            crate::schema::jobs::exit_code.eq(Option::<i32>::None),
-            crate::schema::jobs::created_at.eq(now),
-            crate::schema::jobs::started_at.eq(Option::<time::OffsetDateTime>::None),
-            crate::schema::jobs::stopping_at.eq(Option::<time::OffsetDateTime>::None),
-            crate::schema::jobs::finished_at.eq(Option::<time::OffsetDateTime>::None),
-            crate::schema::jobs::updated_at.eq(now),
-        ))
+        .values(rows)
         .returning(JobRow::as_returning())
-        .get_one(connection)
+        .get_exact(connection, count)
         .await
 }
 
@@ -676,10 +700,64 @@ pub async fn list_retention_artifacts(
         .await
 }
 
-pub async fn list_protected_artifact_sizes(
+type ProtectedArtifactBytesSum = crate::queries::sql_functions::sum_non_negative_bigint<
+    crate::schema::job_artifacts::size_bytes,
+>;
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::job_artifacts, check_for_backend(diesel::pg::Pg))]
+struct ProtectedArtifactBytesRow {
+    #[diesel(
+        select_expression = crate::queries::sql_functions::sum_non_negative_bigint(
+            crate::schema::job_artifacts::size_bytes
+        )
+    )]
+    #[diesel(select_expression_type = ProtectedArtifactBytesSum)]
+    total_bytes: Option<diesel::pg::data_types::PgNumeric>,
+}
+
+fn pg_numeric_to_u64_saturating(value: diesel::pg::data_types::PgNumeric) -> u64 {
+    const BASE: u64 = 10_000;
+    match value {
+        diesel::pg::data_types::PgNumeric::Positive { weight, scale, digits } => {
+            assert_eq!(scale, 0, "SUM(non_negative_bigint) has zero fractional scale");
+            if digits.is_empty() {
+                return 0;
+            }
+            let Ok(weight_usize) = usize::try_from(weight) else {
+                unreachable!("integer SUM(non_negative_bigint) has non-negative weight: {weight}");
+            };
+            let group_count = weight_usize.checked_add(1).unwrap_or_else(|| unreachable!());
+            assert!(
+                digits.len() <= group_count,
+                "integer SUM(non_negative_bigint) has no fractional groups"
+            );
+            let mut total = 0_u64;
+            for digit in &digits {
+                let group = u64::try_from(*digit)
+                    .unwrap_or_else(|_| unreachable!("PgNumeric digit is non-negative: {digit}"));
+                assert!(group < BASE, "PgNumeric digit is base 10000: {group}");
+                total = total.saturating_mul(BASE).saturating_add(group);
+            }
+            for _ in 0..(group_count - digits.len()) {
+                if total == 0 || total == u64::MAX {
+                    break;
+                }
+                total = total.saturating_mul(BASE);
+            }
+            total
+        },
+        diesel::pg::data_types::PgNumeric::Negative { .. }
+        | diesel::pg::data_types::PgNumeric::NaN => {
+            unreachable!("SUM(non_negative_bigint) is never negative or NaN")
+        },
+    }
+}
+
+pub async fn sum_protected_artifact_bytes(
     connection: &mut crate::ReadConnection<'_>,
-) -> Result<Vec<crate::types::NonNegativeBigint>, crate::Error> {
-    crate::schema::job_artifacts::table
+) -> Result<u64, crate::Error> {
+    let row: ProtectedArtifactBytesRow = crate::schema::job_artifacts::table
         .filter(
             crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::CorpusSummary).or(
                 crate::schema::job_artifacts::kind
@@ -687,10 +765,10 @@ pub async fn list_protected_artifact_sizes(
                     .and(crate::schema::job_artifacts::acknowledged_at.is_null()),
             ),
         )
-        .order(crate::schema::job_artifacts::id.asc())
-        .select(crate::schema::job_artifacts::size_bytes)
-        .load_up_to(connection, PROTECTED_ARTIFACTS_SCAN_MAX_NZ)
-        .await
+        .select(ProtectedArtifactBytesRow::as_select())
+        .load_one(connection)
+        .await?;
+    Ok(row.total_bytes.map_or(0, pg_numeric_to_u64_saturating))
 }
 
 pub async fn delete_artifacts_by_ids(
@@ -706,4 +784,95 @@ pub async fn delete_artifacts_by_ids(
     )
     .execute_at_most(connection, ids.len())
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn pg_numeric_to_u64_saturating_decodes_zero_multi_group_trailing_zeros_and_overflow() {
+        let positive = |weight, digits| diesel::pg::data_types::PgNumeric::Positive {
+            weight,
+            scale: 0,
+            digits,
+        };
+        assert_eq!(super::pg_numeric_to_u64_saturating(positive(0, vec![])), 0);
+        assert_eq!(super::pg_numeric_to_u64_saturating(positive(0, vec![42])), 42);
+        assert_eq!(super::pg_numeric_to_u64_saturating(positive(1, vec![1])), 10_000);
+        assert_eq!(super::pg_numeric_to_u64_saturating(positive(2, vec![1])), 100_000_000);
+        assert_eq!(super::pg_numeric_to_u64_saturating(positive(1, vec![1, 23])), 10_023);
+        assert_eq!(
+            super::pg_numeric_to_u64_saturating(positive(4, vec![1844, 6744, 737, 955, 1614])),
+            u64::MAX - 1
+        );
+        assert_eq!(
+            super::pg_numeric_to_u64_saturating(positive(4, vec![1844, 6744, 737, 955, 1615])),
+            u64::MAX
+        );
+        assert_eq!(
+            super::pg_numeric_to_u64_saturating(positive(4, vec![1844, 6744, 737, 955, 1616])),
+            u64::MAX
+        );
+        assert_eq!(
+            super::pg_numeric_to_u64_saturating(positive(4, vec![1])),
+            10_000_000_000_000_000
+        );
+        assert_eq!(super::pg_numeric_to_u64_saturating(positive(5, vec![1])), u64::MAX);
+        assert_eq!(super::pg_numeric_to_u64_saturating(positive(100, vec![1])), u64::MAX);
+    }
+
+    #[test]
+    #[should_panic = "SUM(non_negative_bigint) is never negative or NaN"]
+    fn pg_numeric_to_u64_saturating_rejects_negative() {
+        let _ = super::pg_numeric_to_u64_saturating(diesel::pg::data_types::PgNumeric::Negative {
+            weight: 0,
+            scale: 0,
+            digits: vec![1],
+        });
+    }
+
+    #[test]
+    #[should_panic = "SUM(non_negative_bigint) is never negative or NaN"]
+    fn pg_numeric_to_u64_saturating_rejects_nan() {
+        let _ = super::pg_numeric_to_u64_saturating(diesel::pg::data_types::PgNumeric::NaN);
+    }
+
+    #[test]
+    #[should_panic = "SUM(non_negative_bigint) has zero fractional scale"]
+    fn pg_numeric_to_u64_saturating_rejects_fractional_scale() {
+        let _ = super::pg_numeric_to_u64_saturating(diesel::pg::data_types::PgNumeric::Positive {
+            weight: 0,
+            scale: 1,
+            digits: vec![1],
+        });
+    }
+
+    #[test]
+    #[should_panic = "integer SUM(non_negative_bigint) has non-negative weight"]
+    fn pg_numeric_to_u64_saturating_rejects_negative_weight() {
+        let _ = super::pg_numeric_to_u64_saturating(diesel::pg::data_types::PgNumeric::Positive {
+            weight: -1,
+            scale: 0,
+            digits: vec![1],
+        });
+    }
+
+    #[test]
+    #[should_panic = "integer SUM(non_negative_bigint) has no fractional groups"]
+    fn pg_numeric_to_u64_saturating_rejects_fractional_groups() {
+        let _ = super::pg_numeric_to_u64_saturating(diesel::pg::data_types::PgNumeric::Positive {
+            weight: 0,
+            scale: 0,
+            digits: vec![1, 2],
+        });
+    }
+
+    #[test]
+    #[should_panic = "PgNumeric digit is base 10000"]
+    fn pg_numeric_to_u64_saturating_rejects_out_of_range_digit() {
+        let _ = super::pg_numeric_to_u64_saturating(diesel::pg::data_types::PgNumeric::Positive {
+            weight: 0,
+            scale: 0,
+            digits: vec![10_000],
+        });
+    }
 }

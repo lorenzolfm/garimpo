@@ -54,6 +54,40 @@ export type RunSnapshot = {
 
 const TERMINAL_RUN_STATES = new Set(["succeeded", "failed", "cancelled"]);
 
+export type RunsPaging =
+  { state: "more"; nextShow: number } | { state: "capped" } | { state: "complete" };
+
+export const RUNS_SHOW_STEP = 100;
+export const RUNS_SHOW_MAX = 100_000;
+
+const RUNS_SHOW_RAW_CHARS_MAX = 18;
+const RUNS_SHOW_MAX_DIGITS = String(RUNS_SHOW_MAX).length;
+
+export function parseRunsShow(raw: string | null): number {
+  if (
+    raw === null ||
+    raw.length === 0 ||
+    raw.length > RUNS_SHOW_RAW_CHARS_MAX ||
+    !/^[1-9][0-9]*$/.test(raw)
+  ) {
+    return RUNS_SHOW_STEP;
+  }
+  if (raw.length > RUNS_SHOW_MAX_DIGITS) {
+    return RUNS_SHOW_MAX;
+  }
+  return Math.min(Number(raw), RUNS_SHOW_MAX);
+}
+
+export function runsPaging(show: number, hasOlder: boolean): RunsPaging {
+  if (!hasOlder) {
+    return { state: "complete" };
+  }
+  if (show >= RUNS_SHOW_MAX) {
+    return { state: "capped" };
+  }
+  return { state: "more", nextShow: Math.min(show + RUNS_SHOW_STEP, RUNS_SHOW_MAX) };
+}
+
 export function isTerminalRun(state: string): boolean {
   return TERMINAL_RUN_STATES.has(state);
 }

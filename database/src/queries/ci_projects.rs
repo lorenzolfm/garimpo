@@ -7,8 +7,11 @@ use diesel::query_dsl::QueryDsl as _;
 pub const SECRETS_PER_PROJECT_MAX: u16 = 128;
 pub const DECLARED_PROJECTS_MAX: u16 = 256;
 const DISABLE_BATCH_MAX: u16 = 500;
+const PROJECT_MATCH_KEYS_PER_ENTRY: u16 = 3;
+const REPO_FULL_NAME_SEPARATOR: &str = "/";
 
 const _: () = assert!(DISABLE_BATCH_MAX >= DECLARED_PROJECTS_MAX);
+const _: () = assert!(DECLARED_PROJECTS_MAX.checked_mul(PROJECT_MATCH_KEYS_PER_ENTRY).is_some());
 
 #[must_use]
 pub fn sealed_secret_open_error(message: String) -> crate::Error {
@@ -21,16 +24,35 @@ pub struct Project {
     pub slug: crate::types::ci::CiSlug,
     pub github_owner: crate::types::ci::GithubLogin,
     pub github_repo: crate::types::ci::GithubRepoName,
-    pub github_repo_id: crate::types::PositiveBigint,
+    pub github_repo_id: Option<crate::types::PositiveBigint>,
     pub installation_id: Option<crate::types::PositiveBigint>,
+    pub default_branch: crate::types::NonEmptyText,
     pub visibility: crate::types::ci::ProjectVisibility,
+    pub mode: crate::types::ProjectMode,
     pub trust_policy: crate::types::ci::TrustPolicy,
     pub default_labels: crate::types::ci::Labels,
     pub config_override_toml: Option<crate::types::ci::ConfigToml>,
+    pub cache_name: Option<crate::types::nix_cache::NixCacheName>,
     pub enabled: bool,
     pub managed_in_git: bool,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedProject {
+    pub project: Project,
+    pub last_run_has_x86_64_linux_checks: Option<bool>,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+pub struct ProjectRepoIdentity {
+    pub github_owner: crate::types::ci::GithubLogin,
+    pub github_repo: crate::types::ci::GithubRepoName,
+    pub github_repo_id: Option<crate::types::PositiveBigint>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -40,14 +62,17 @@ struct ProjectRow {
     slug: crate::types::ci::CiSlug,
     github_owner: crate::types::ci::GithubLogin,
     github_repo: crate::types::ci::GithubRepoName,
-    github_repo_id: crate::types::PositiveBigint,
+    github_repo_id: Option<crate::types::PositiveBigint>,
     installation_id: Option<crate::types::PositiveBigint>,
+    default_branch: crate::types::NonEmptyText,
     visibility: crate::types::ci::ProjectVisibility,
+    mode: Option<crate::types::ProjectMode>,
     trusted_authors_only: bool,
     trusted_authors: Vec<Option<String>>,
     allow_forks: bool,
     default_labels: crate::types::ci::Labels,
     config_override_toml: Option<crate::types::ci::ConfigToml>,
+    cache_name: Option<crate::types::nix_cache::NixCacheName>,
     enabled: bool,
     managed_in_git: Option<crate::types::Tautology>,
     created_at: time::OffsetDateTime,
@@ -63,12 +88,15 @@ impl Project {
             github_repo,
             github_repo_id,
             installation_id,
+            default_branch,
             visibility,
+            mode,
             trusted_authors_only,
             trusted_authors,
             allow_forks,
             default_labels,
             config_override_toml,
+            cache_name,
             enabled,
             managed_in_git,
             created_at,
@@ -91,10 +119,13 @@ impl Project {
             github_repo,
             github_repo_id,
             installation_id,
+            default_branch,
             visibility,
+            mode: crate::types::ProjectMode::from_stored(mode),
             trust_policy,
             default_labels,
             config_override_toml,
+            cache_name,
             enabled,
             managed_in_git: managed_in_git.is_some(),
             created_at,
@@ -114,6 +145,7 @@ pub struct UpsertProjectInput {
     pub trust_policy: crate::types::ci::TrustPolicy,
     pub default_labels: crate::types::ci::Labels,
     pub config_override_toml: Option<crate::types::ci::ConfigToml>,
+    pub cache_name: Option<crate::types::nix_cache::NixCacheName>,
     pub enabled: bool,
 }
 
@@ -182,7 +214,7 @@ pub async fn upsert_project(
     let conflicting: Vec<crate::types::ProjectId> = crate::schema::projects::table
         .filter(crate::schema::projects::slug.ne(&input.slug))
         .filter(
-            crate::schema::projects::github_repo_id.eq(input.github_repo_id).or(
+            crate::schema::projects::github_repo_id.eq(Some(input.github_repo_id)).or(
                 crate::schema::projects::github_owner
                     .eq(&input.github_owner)
                     .and(crate::schema::projects::github_repo.eq(&input.github_repo)),
@@ -207,7 +239,7 @@ pub async fn upsert_project(
             crate::schema::projects::slug.eq(&input.slug),
             crate::schema::projects::github_owner.eq(&input.github_owner),
             crate::schema::projects::github_repo.eq(&input.github_repo),
-            crate::schema::projects::github_repo_id.eq(input.github_repo_id),
+            crate::schema::projects::github_repo_id.eq(Some(input.github_repo_id)),
             crate::schema::projects::installation_id.eq(Some(input.installation_id)),
             crate::schema::projects::default_branch.eq(&default_branch),
             crate::schema::projects::visibility.eq(input.visibility),
@@ -217,8 +249,10 @@ pub async fn upsert_project(
             crate::schema::projects::default_labels.eq(&input.default_labels),
             crate::schema::projects::synced_config_toml.eq(None::<crate::types::ci::ConfigToml>),
             crate::schema::projects::config_override_toml.eq(input.config_override_toml.as_ref()),
+            crate::schema::projects::cache_name.eq(input.cache_name.as_ref()),
             crate::schema::projects::enabled.eq(input.enabled),
             crate::schema::projects::managed_in_git.eq(None::<crate::types::Tautology>),
+            crate::schema::projects::mode.eq(Some(crate::types::ProjectMode::Gate)),
             crate::schema::projects::created_at.eq(now),
             crate::schema::projects::updated_at.eq(now),
         ))
@@ -227,7 +261,7 @@ pub async fn upsert_project(
         .set((
             crate::schema::projects::github_owner.eq(&input.github_owner),
             crate::schema::projects::github_repo.eq(&input.github_repo),
-            crate::schema::projects::github_repo_id.eq(input.github_repo_id),
+            crate::schema::projects::github_repo_id.eq(Some(input.github_repo_id)),
             crate::schema::projects::installation_id.eq(Some(input.installation_id)),
             crate::schema::projects::visibility.eq(input.visibility),
             crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
@@ -235,6 +269,7 @@ pub async fn upsert_project(
             crate::schema::projects::allow_forks.eq(allow_forks),
             crate::schema::projects::default_labels.eq(&input.default_labels),
             crate::schema::projects::config_override_toml.eq(input.config_override_toml.as_ref()),
+            crate::schema::projects::cache_name.eq(input.cache_name.as_ref()),
             crate::schema::projects::enabled.eq(input.enabled),
             crate::schema::projects::updated_at.eq(now),
         ));
@@ -278,18 +313,46 @@ impl DeclaredInstallation {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeclaredGithubRepoId {
+    Explicit(crate::types::PositiveBigint),
+    Resolved(crate::types::PositiveBigint),
+    NotVisible,
+    Unresolved,
+}
+
+impl DeclaredGithubRepoId {
+    #[must_use]
+    pub const fn explicit_id(self) -> Option<crate::types::PositiveBigint> {
+        match self {
+            Self::Explicit(id) => Some(id),
+            Self::Resolved(_) | Self::NotVisible | Self::Unresolved => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn repo_id(self) -> Option<crate::types::PositiveBigint> {
+        match self {
+            Self::Explicit(id) | Self::Resolved(id) => Some(id),
+            Self::NotVisible | Self::Unresolved => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclaredProject {
     pub slug: crate::types::ci::CiSlug,
     pub github_owner: crate::types::ci::GithubLogin,
     pub github_repo: crate::types::ci::GithubRepoName,
-    pub github_repo_id: crate::types::PositiveBigint,
+    pub github_repo_id: DeclaredGithubRepoId,
     pub installation: DeclaredInstallation,
     pub default_branch: crate::types::NonEmptyText,
     pub visibility: crate::types::ci::ProjectVisibility,
+    pub mode: crate::types::ProjectMode,
     pub trust_policy: crate::types::ci::TrustPolicy,
     pub default_labels: crate::types::ci::Labels,
     pub config_override_toml: Option<crate::types::ci::ConfigToml>,
+    pub cache_name: Option<crate::types::nix_cache::NixCacheName>,
     pub enabled: bool,
 }
 
@@ -338,10 +401,12 @@ impl DeclaredProjects {
                     value: entry.slug.as_str().to_owned(),
                 });
             }
-            if !seen_repo_ids.insert(*entry.github_repo_id) {
+            if let Some(repo_id) = entry.github_repo_id.repo_id()
+                && !seen_repo_ids.insert(*repo_id)
+            {
                 return Err(DeclaredProjectsError::Duplicate {
                     field: DuplicateProjectField::GithubRepoId,
-                    value: (*entry.github_repo_id).to_string(),
+                    value: (*repo_id).to_string(),
                 });
             }
             let repo_key = (
@@ -382,6 +447,11 @@ impl DeclaredProjects {
         assert!(index < self.0.len(), "declared project index {index} out of bounds");
         self.0[index].installation = installation;
     }
+
+    pub fn set_github_repo_id(&mut self, index: usize, github_repo_id: DeclaredGithubRepoId) {
+        assert!(index < self.0.len(), "declared project index {index} out of bounds");
+        self.0[index].github_repo_id = github_repo_id;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -405,7 +475,11 @@ struct DisabledProjectRow {
 #[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
 struct ExistingProjectMatchRow {
     id: crate::types::ProjectId,
-    github_repo_id: crate::types::PositiveBigint,
+    slug: crate::types::ci::CiSlug,
+    github_owner: crate::types::ci::GithubLogin,
+    github_repo: crate::types::ci::GithubRepoName,
+    github_repo_id: Option<crate::types::PositiveBigint>,
+    installation_id: Option<crate::types::PositiveBigint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -421,122 +495,205 @@ pub async fn reconcile_git_projects(
 ) -> Result<ReconcileGitProjectsOutcome, crate::Error> {
     let entries = declared.as_slice();
     assert!(entries.len() <= usize::from(DECLARED_PROJECTS_MAX));
-    let match_cap = std::num::NonZeroU16::new(3).unwrap_or_else(|| unreachable!());
+    let mut seen_resolved_repo_ids = std::collections::BTreeSet::new();
+    for entry in entries {
+        if let Some(repo_id) = entry.github_repo_id.repo_id()
+            && !seen_resolved_repo_ids.insert(*repo_id)
+        {
+            return Ok(ReconcileGitProjectsOutcome::Conflict { slug: entry.slug.clone() });
+        }
+    }
+    let candidates: Vec<ExistingProjectMatchRow> = if entries.is_empty() {
+        Vec::new()
+    } else {
+        let slugs: Vec<&crate::types::ci::CiSlug> =
+            entries.iter().map(|entry| &entry.slug).collect();
+        let repo_ids: Vec<Option<crate::types::PositiveBigint>> =
+            entries.iter().filter_map(|entry| entry.github_repo_id.repo_id()).map(Some).collect();
+        let owners: Vec<&crate::types::ci::GithubLogin> =
+            entries.iter().map(|entry| &entry.github_owner).collect();
+        let repos: Vec<&crate::types::ci::GithubRepoName> =
+            entries.iter().map(|entry| &entry.github_repo).collect();
+        let full_names: Vec<String> = entries
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{}{REPO_FULL_NAME_SEPARATOR}{}",
+                    entry.github_owner.as_str(),
+                    entry.github_repo.as_str()
+                )
+            })
+            .collect();
+        let entries_count = u16::try_from(entries.len())
+            .unwrap_or_else(|_| unreachable!("bounded by DECLARED_PROJECTS_MAX"));
+        let match_cap = entries_count
+            .checked_mul(PROJECT_MATCH_KEYS_PER_ENTRY)
+            .unwrap_or_else(|| unreachable!("DECLARED_PROJECTS_MAX * 3 fits in u16"));
+        let rows = crate::schema::projects::table
+            .filter(
+                crate::schema::projects::slug
+                    .eq_any(&slugs)
+                    .or(crate::schema::projects::github_repo_id.eq_any(&repo_ids))
+                    .or(crate::schema::projects::github_owner
+                        .eq_any(&owners)
+                        .and(crate::schema::projects::github_repo.eq_any(&repos))
+                        .and(
+                            crate::queries::sql_functions::concat_github_repo_full_name(
+                                REPO_FULL_NAME_SEPARATOR,
+                                crate::schema::projects::github_owner,
+                                crate::schema::projects::github_repo,
+                            )
+                            .eq_any(&full_names),
+                        )),
+            )
+            .select(ExistingProjectMatchRow::as_select())
+            .order(crate::schema::projects::id.asc())
+            .for_update()
+            .load_at_most(connection, match_cap)
+            .await?;
+        assert!(rows.len() <= usize::from(match_cap));
+        rows
+    };
+
     let mut matched = Vec::with_capacity(entries.len());
     let mut seen_existing = std::collections::BTreeSet::new();
     for entry in entries {
-        let existing: Vec<ExistingProjectMatchRow> = crate::schema::projects::table
-            .filter(
-                crate::schema::projects::github_repo_id
-                    .eq(entry.github_repo_id)
-                    .or(crate::schema::projects::slug.eq(&entry.slug))
-                    .or(crate::schema::projects::github_owner
-                        .eq(&entry.github_owner)
-                        .and(crate::schema::projects::github_repo.eq(&entry.github_repo))),
-            )
-            .select(ExistingProjectMatchRow::as_select())
-            .load_up_to(connection, match_cap)
-            .await?;
-        let existing_id = match existing.as_slice() {
+        let existing: Vec<&ExistingProjectMatchRow> = candidates
+            .iter()
+            .filter(|candidate| {
+                let by_repo_id = entry
+                    .github_repo_id
+                    .repo_id()
+                    .is_some_and(|entry_repo_id| candidate.github_repo_id == Some(entry_repo_id));
+                let by_slug = candidate.slug == entry.slug;
+                let by_repo = candidate.github_owner == entry.github_owner
+                    && candidate.github_repo == entry.github_repo;
+                by_repo_id || by_slug || by_repo
+            })
+            .collect();
+        assert!(existing.len() <= usize::from(PROJECT_MATCH_KEYS_PER_ENTRY));
+        let existing_row = match existing.as_slice() {
             [] => None,
             [single] => {
-                if single.github_repo_id != entry.github_repo_id || !seen_existing.insert(single.id)
-                {
+                if !seen_existing.insert(single.id) {
                     return Ok(ReconcileGitProjectsOutcome::Conflict { slug: entry.slug.clone() });
                 }
-                Some(single.id)
+                match (single.github_repo_id, entry.github_repo_id.repo_id()) {
+                    (Some(existing_repo_id), Some(entry_repo_id))
+                        if existing_repo_id != entry_repo_id =>
+                    {
+                        return Ok(ReconcileGitProjectsOutcome::Conflict {
+                            slug: entry.slug.clone(),
+                        });
+                    },
+                    (Some(_), None)
+                        if !single
+                            .github_owner
+                            .as_str()
+                            .eq_ignore_ascii_case(entry.github_owner.as_str())
+                            || !single
+                                .github_repo
+                                .as_str()
+                                .eq_ignore_ascii_case(entry.github_repo.as_str()) =>
+                    {
+                        return Ok(ReconcileGitProjectsOutcome::Conflict {
+                            slug: entry.slug.clone(),
+                        });
+                    },
+                    _ => Some((single.id, single.github_repo_id, single.installation_id)),
+                }
             },
             [_, _, ..] => {
                 return Ok(ReconcileGitProjectsOutcome::Conflict { slug: entry.slug.clone() });
             },
         };
-        matched.push((existing_id, entry));
+        matched.push((existing_row, entry));
     }
 
     let now = connection.now();
     let mut upserted = Vec::with_capacity(entries.len());
     let mut kept_ids = Vec::with_capacity(entries.len());
-    for (existing_id, entry) in matched {
+    for (existing_row, entry) in matched {
         let trusted_authors_only = entry.trust_policy.trusted_authors_only();
         let trusted_authors = entry.trust_policy.stored_authors();
         let allow_forks = entry.trust_policy.allow_forks();
-        let row: ProjectRow = if let Some(project_id) = existing_id {
-            let target = crate::schema::projects::table
-                .filter(crate::schema::projects::id.eq(project_id))
-                .filter(crate::schema::projects::github_repo_id.eq(entry.github_repo_id));
-            let base = (
-                crate::schema::projects::slug.eq(&entry.slug),
-                crate::schema::projects::github_owner.eq(&entry.github_owner),
-                crate::schema::projects::github_repo.eq(&entry.github_repo),
-                crate::schema::projects::default_branch.eq(&entry.default_branch),
-                crate::schema::projects::visibility.eq(entry.visibility),
-                crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
-                crate::schema::projects::trusted_authors.eq(&trusted_authors),
-                crate::schema::projects::allow_forks.eq(allow_forks),
-                crate::schema::projects::default_labels.eq(&entry.default_labels),
-                crate::schema::projects::config_override_toml
-                    .eq(entry.config_override_toml.as_ref()),
-                crate::schema::projects::enabled.eq(entry.enabled),
-                crate::schema::projects::managed_in_git.eq(Some(crate::types::Tautology)),
-                crate::schema::projects::updated_at.eq(now),
-            );
-            match entry.installation {
-                DeclaredInstallation::Explicit(id) | DeclaredInstallation::Resolved(id) => {
-                    diesel::update(target)
-                        .set((base, crate::schema::projects::installation_id.eq(Some(id))))
-                        .returning(ProjectRow::as_select())
-                        .get_one(connection)
-                        .await
-                        .map_err(map_reconcile_project_conflict)?
-                },
-                DeclaredInstallation::NotInstalled => diesel::update(target)
-                    .set((
-                        base,
-                        crate::schema::projects::installation_id
-                            .eq(None::<crate::types::PositiveBigint>),
-                    ))
-                    .returning(ProjectRow::as_select())
-                    .get_one(connection)
-                    .await
-                    .map_err(map_reconcile_project_conflict)?,
-                DeclaredInstallation::Unresolved => diesel::update(target)
-                    .set(base)
-                    .returning(ProjectRow::as_select())
-                    .get_one(connection)
-                    .await
-                    .map_err(map_reconcile_project_conflict)?,
-            }
-        } else {
-            let public_id = crate::types::Uuidv7::new(now);
-            diesel::insert_into(crate::schema::projects::table)
-                .values((
-                    crate::schema::projects::public_id.eq(public_id),
+        let row: ProjectRow =
+            if let Some((project_id, existing_repo_id, existing_installation_id)) = existing_row {
+                let next_github_repo_id = match entry.github_repo_id {
+                    DeclaredGithubRepoId::Explicit(id) | DeclaredGithubRepoId::Resolved(id) => {
+                        Some(id)
+                    },
+                    DeclaredGithubRepoId::NotVisible => None,
+                    DeclaredGithubRepoId::Unresolved => existing_repo_id,
+                };
+                let next_installation_id = match entry.installation {
+                    DeclaredInstallation::Explicit(id) | DeclaredInstallation::Resolved(id) => {
+                        Some(id)
+                    },
+                    DeclaredInstallation::NotInstalled => None,
+                    DeclaredInstallation::Unresolved => existing_installation_id,
+                };
+                diesel::update(
+                    crate::schema::projects::table
+                        .filter(crate::schema::projects::id.eq(project_id)),
+                )
+                .set((
                     crate::schema::projects::slug.eq(&entry.slug),
                     crate::schema::projects::github_owner.eq(&entry.github_owner),
                     crate::schema::projects::github_repo.eq(&entry.github_repo),
-                    crate::schema::projects::github_repo_id.eq(entry.github_repo_id),
-                    crate::schema::projects::installation_id
-                        .eq(entry.installation.installation_id()),
+                    crate::schema::projects::github_repo_id.eq(next_github_repo_id),
+                    crate::schema::projects::installation_id.eq(next_installation_id),
                     crate::schema::projects::default_branch.eq(&entry.default_branch),
                     crate::schema::projects::visibility.eq(entry.visibility),
+                    crate::schema::projects::mode.eq(Some(entry.mode)),
                     crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
                     crate::schema::projects::trusted_authors.eq(&trusted_authors),
                     crate::schema::projects::allow_forks.eq(allow_forks),
                     crate::schema::projects::default_labels.eq(&entry.default_labels),
-                    crate::schema::projects::synced_config_toml
-                        .eq(None::<crate::types::ci::ConfigToml>),
                     crate::schema::projects::config_override_toml
                         .eq(entry.config_override_toml.as_ref()),
+                    crate::schema::projects::cache_name.eq(entry.cache_name.as_ref()),
                     crate::schema::projects::enabled.eq(entry.enabled),
                     crate::schema::projects::managed_in_git.eq(Some(crate::types::Tautology)),
-                    crate::schema::projects::created_at.eq(now),
                     crate::schema::projects::updated_at.eq(now),
                 ))
                 .returning(ProjectRow::as_select())
                 .get_one(connection)
                 .await
                 .map_err(map_reconcile_project_conflict)?
-        };
+            } else {
+                let public_id = crate::types::Uuidv7::new(now);
+                diesel::insert_into(crate::schema::projects::table)
+                    .values((
+                        crate::schema::projects::public_id.eq(public_id),
+                        crate::schema::projects::slug.eq(&entry.slug),
+                        crate::schema::projects::github_owner.eq(&entry.github_owner),
+                        crate::schema::projects::github_repo.eq(&entry.github_repo),
+                        crate::schema::projects::github_repo_id.eq(entry.github_repo_id.repo_id()),
+                        crate::schema::projects::installation_id
+                            .eq(entry.installation.installation_id()),
+                        crate::schema::projects::default_branch.eq(&entry.default_branch),
+                        crate::schema::projects::visibility.eq(entry.visibility),
+                        crate::schema::projects::mode.eq(Some(entry.mode)),
+                        crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
+                        crate::schema::projects::trusted_authors.eq(&trusted_authors),
+                        crate::schema::projects::allow_forks.eq(allow_forks),
+                        crate::schema::projects::default_labels.eq(&entry.default_labels),
+                        crate::schema::projects::synced_config_toml
+                            .eq(None::<crate::types::ci::ConfigToml>),
+                        crate::schema::projects::config_override_toml
+                            .eq(entry.config_override_toml.as_ref()),
+                        crate::schema::projects::cache_name.eq(entry.cache_name.as_ref()),
+                        crate::schema::projects::enabled.eq(entry.enabled),
+                        crate::schema::projects::managed_in_git.eq(Some(crate::types::Tautology)),
+                        crate::schema::projects::created_at.eq(now),
+                        crate::schema::projects::updated_at.eq(now),
+                    ))
+                    .returning(ProjectRow::as_select())
+                    .get_one(connection)
+                    .await
+                    .map_err(map_reconcile_project_conflict)?
+            };
         kept_ids.push(row.id);
         upserted.push(Project::from_row(row)?);
     }
@@ -565,16 +722,69 @@ pub async fn reconcile_git_projects(
     Ok(ReconcileGitProjectsOutcome::Reconciled { upserted, disabled })
 }
 
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+struct LatestFlakeChecksRow {
+    project_id: crate::types::ProjectId,
+    root_flake_has_x86_64_linux_checks: Option<bool>,
+}
+
 pub async fn list_projects(
     connection: &mut crate::ReadConnection<'_>,
     limit: std::num::NonZeroU16,
-) -> Result<Vec<Project>, crate::Error> {
+) -> Result<Vec<ListedProject>, crate::Error> {
     let rows: Vec<ProjectRow> = crate::schema::projects::table
         .select(ProjectRow::as_select())
         .order(crate::schema::projects::id.asc())
         .load_up_to(connection, limit)
         .await?;
-    rows.into_iter().map(Project::from_row).collect()
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let project_ids: Vec<crate::types::ProjectId> = rows.iter().map(|row| row.id).collect();
+    let checks_limit = u16::try_from(project_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by list_projects limit"));
+    let latest_checks: Vec<LatestFlakeChecksRow> = crate::schema::runs::table
+        .filter(crate::schema::runs::project_id.eq_any(&project_ids))
+        .filter(crate::schema::runs::root_flake_has_x86_64_linux_checks.is_not_null())
+        .distinct_on(crate::schema::runs::project_id)
+        .order((crate::schema::runs::project_id.asc(), crate::schema::runs::id.desc()))
+        .select(LatestFlakeChecksRow::as_select())
+        .load_at_most(connection, checks_limit)
+        .await?;
+    assert!(latest_checks.len() <= project_ids.len());
+    let mut checks_by_project = std::collections::BTreeMap::new();
+    for row in latest_checks {
+        let Some(value) = row.root_flake_has_x86_64_linux_checks else {
+            return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!(
+                    "project {}: IS NOT NULL filter returned NULL \
+                     root_flake_has_x86_64_linux_checks",
+                    *row.project_id
+                )
+                .into(),
+            )));
+        };
+        let previous = checks_by_project.insert(row.project_id, value);
+        assert!(previous.is_none(), "DISTINCT ON (project_id) returned duplicate project_id");
+    }
+    rows.into_iter()
+        .map(|row| {
+            let last_run_has_x86_64_linux_checks = checks_by_project.get(&row.id).copied();
+            Ok(ListedProject { project: Project::from_row(row)?, last_run_has_x86_64_linux_checks })
+        })
+        .collect()
+}
+
+pub async fn list_project_repo_identities(
+    connection: &mut crate::ReadConnection<'_>,
+    limit: std::num::NonZeroU16,
+) -> Result<Vec<ProjectRepoIdentity>, crate::Error> {
+    crate::schema::projects::table
+        .select(ProjectRepoIdentity::as_select())
+        .order(crate::schema::projects::id.asc())
+        .load_up_to(connection, limit)
+        .await
 }
 
 pub async fn get_project(
@@ -589,12 +799,36 @@ pub async fn get_project(
     Project::from_row(row)
 }
 
+pub async fn find_project_by_id(
+    connection: &mut crate::ReadConnection<'_>,
+    id: crate::types::ProjectId,
+) -> Result<Option<Project>, crate::Error> {
+    let row: Option<ProjectRow> = crate::schema::projects::table
+        .filter(crate::schema::projects::id.eq(id))
+        .select(ProjectRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    row.map(Project::from_row).transpose()
+}
+
+pub async fn find_project_by_slug(
+    connection: &mut crate::ReadConnection<'_>,
+    slug: &crate::types::ci::CiSlug,
+) -> Result<Option<Project>, crate::Error> {
+    let row: Option<ProjectRow> = crate::schema::projects::table
+        .filter(crate::schema::projects::slug.eq(slug))
+        .select(ProjectRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    row.map(Project::from_row).transpose()
+}
+
 pub async fn find_project_by_github_repo_id(
     connection: &mut crate::ReadConnection<'_>,
     github_repo_id: crate::types::PositiveBigint,
 ) -> Result<Option<Project>, crate::Error> {
     let row: Option<ProjectRow> = crate::schema::projects::table
-        .filter(crate::schema::projects::github_repo_id.eq(github_repo_id))
+        .filter(crate::schema::projects::github_repo_id.eq(Some(github_repo_id)))
         .select(ProjectRow::as_select())
         .load_at_most_one(connection)
         .await?;
@@ -654,41 +888,117 @@ pub async fn update_project_installation_id(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum UpdateGithubRepoIdOutcome {
+    Updated,
+    Unchanged,
+    Conflict,
+}
+
+pub async fn update_project_github_repo_id(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    expected_github_repo_id: Option<crate::types::PositiveBigint>,
+    next_github_repo_id: Option<crate::types::PositiveBigint>,
+) -> Result<UpdateGithubRepoIdOutcome, crate::Error> {
+    assert_ne!(
+        expected_github_repo_id, next_github_repo_id,
+        "update_project_github_repo_id requires a distinct target github_repo_id"
+    );
+    if let Some(target_repo_id) = next_github_repo_id {
+        let conflicting: Vec<crate::types::ProjectId> = crate::schema::projects::table
+            .filter(crate::schema::projects::id.ne(project_id))
+            .filter(crate::schema::projects::github_repo_id.eq(Some(target_repo_id)))
+            .select(crate::schema::projects::id)
+            .load_up_to(connection, std::num::NonZeroU16::MIN)
+            .await?;
+        if !conflicting.is_empty() {
+            return Ok(UpdateGithubRepoIdOutcome::Conflict);
+        }
+    }
+    let now = connection.now();
+    let result = match expected_github_repo_id {
+        Some(expected_id) => {
+            diesel::update(
+                crate::schema::projects::table
+                    .filter(crate::schema::projects::id.eq(project_id))
+                    .filter(crate::schema::projects::github_repo_id.eq(Some(expected_id))),
+            )
+            .set((
+                crate::schema::projects::github_repo_id.eq(next_github_repo_id),
+                crate::schema::projects::updated_at.eq(now),
+            ))
+            .execute_at_most_one(connection)
+            .await
+        },
+        None => {
+            diesel::update(
+                crate::schema::projects::table
+                    .filter(crate::schema::projects::id.eq(project_id))
+                    .filter(crate::schema::projects::github_repo_id.is_null()),
+            )
+            .set((
+                crate::schema::projects::github_repo_id.eq(next_github_repo_id),
+                crate::schema::projects::updated_at.eq(now),
+            ))
+            .execute_at_most_one(connection)
+            .await
+        },
+    };
+    let updated = result.map_err(map_project_repo_conflict)?;
+    Ok(if updated {
+        UpdateGithubRepoIdOutcome::Updated
+    } else {
+        UpdateGithubRepoIdOutcome::Unchanged
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MissingInstallationProject {
+pub struct UnresolvedGithubProject {
     pub id: crate::types::ProjectId,
     pub slug: crate::types::ci::CiSlug,
     pub github_owner: crate::types::ci::GithubLogin,
     pub github_repo: crate::types::ci::GithubRepoName,
+    pub github_repo_id: Option<crate::types::PositiveBigint>,
+    pub installation_id: Option<crate::types::PositiveBigint>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
-struct MissingInstallationProjectRow {
+struct UnresolvedGithubProjectRow {
     id: crate::types::ProjectId,
     slug: crate::types::ci::CiSlug,
     github_owner: crate::types::ci::GithubLogin,
     github_repo: crate::types::ci::GithubRepoName,
+    github_repo_id: Option<crate::types::PositiveBigint>,
+    installation_id: Option<crate::types::PositiveBigint>,
 }
 
-pub async fn list_git_projects_without_installation(
+pub async fn list_git_projects_needing_github_resolution(
     connection: &mut crate::ReadConnection<'_>,
-) -> Result<Vec<MissingInstallationProject>, crate::Error> {
-    let rows: Vec<MissingInstallationProjectRow> = crate::schema::projects::table
+) -> Result<Vec<UnresolvedGithubProject>, crate::Error> {
+    let rows: Vec<UnresolvedGithubProjectRow> = crate::schema::projects::table
         .filter(crate::schema::projects::managed_in_git.is_not_null())
         .filter(crate::schema::projects::enabled.eq(true))
-        .filter(crate::schema::projects::installation_id.is_null())
-        .select(MissingInstallationProjectRow::as_select())
+        .filter(
+            crate::schema::projects::installation_id
+                .is_null()
+                .or(crate::schema::projects::github_repo_id.is_null()),
+        )
+        .select(UnresolvedGithubProjectRow::as_select())
         .order(crate::schema::projects::id.asc())
         .load_at_most(connection, DECLARED_PROJECTS_MAX)
         .await?;
     Ok(rows
         .into_iter()
-        .map(|row| MissingInstallationProject {
+        .map(|row| UnresolvedGithubProject {
             id: row.id,
             slug: row.slug,
             github_owner: row.github_owner,
             github_repo: row.github_repo,
+            github_repo_id: row.github_repo_id,
+            installation_id: row.installation_id,
         })
         .collect())
 }

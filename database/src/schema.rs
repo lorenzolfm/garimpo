@@ -98,6 +98,10 @@ pub mod sql_types {
     pub struct CronOutcome;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "ed25519_public_key"))]
+    pub struct Ed25519PublicKey;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "git_commit"))]
     pub struct GitCommit;
 
@@ -124,6 +128,26 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "hostname"))]
     pub struct Hostname;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "insight_action"))]
+    pub struct InsightAction;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "insight_metric"))]
+    pub struct InsightMetric;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "insight_scope_kind"))]
+    pub struct InsightScopeKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "insight_state"))]
+    pub struct InsightState;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "insight_title"))]
+    pub struct InsightTitle;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "job_kind"))]
@@ -156,6 +180,30 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "mcp_token_scope"))]
     pub struct McpTokenScope;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "nix_ca"))]
+    pub struct NixCa;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "nix_cache_name"))]
+    pub struct NixCacheName;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "nix_deriver_name"))]
+    pub struct NixDeriverName;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "nix_nar_compression"))]
+    pub struct NixNarCompression;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "nix_store_hash"))]
+    pub struct NixStoreHash;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "nix_store_path"))]
+    pub struct NixStorePath;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "non_empty_text"))]
@@ -200,6 +248,10 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "positive_smallint"))]
     pub struct PositiveSmallint;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "project_mode"))]
+    pub struct ProjectMode;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "project_visibility"))]
@@ -535,6 +587,48 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
+    use super::sql_types::InsightMetric;
+    use super::sql_types::InsightScopeKind;
+    use super::sql_types::NonEmptyText;
+    use super::sql_types::InsightTitle;
+    use super::sql_types::InsightAction;
+    use super::sql_types::NonNegativeInteger;
+    use super::sql_types::PositiveSmallint;
+    use super::sql_types::PositiveInteger;
+    use super::sql_types::InsightState;
+
+    insights (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        project_id -> Int8,
+        metric -> InsightMetric,
+        scope_kind -> InsightScopeKind,
+        scope_value -> Nullable<NonEmptyText>,
+        title -> InsightTitle,
+        action -> InsightAction,
+        baseline_value -> Float8,
+        baseline_window_start -> Timestamptz,
+        baseline_window_end -> Timestamptz,
+        baseline_sample_count -> NonNegativeInteger,
+        threshold_ratio -> Float8,
+        reflect_window_days -> PositiveSmallint,
+        reflect_min_runs -> PositiveInteger,
+        github_issue_number -> Nullable<PositiveInteger>,
+        state -> InsightState,
+        tracking_started_at -> Nullable<Timestamptz>,
+        result_value -> Nullable<Float8>,
+        result_window_start -> Nullable<Timestamptz>,
+        result_window_end -> Nullable<Timestamptz>,
+        result_sample_count -> Nullable<NonNegativeInteger>,
+        evaluated_at -> Nullable<Timestamptz>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
     use super::sql_types::ArtifactKind;
     use super::sql_types::ArtifactRelativePath;
     use super::sql_types::NonNegativeBigint;
@@ -654,6 +748,64 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::NixStoreHash;
+    use super::sql_types::NixStorePath;
+    use super::sql_types::NixDeriverName;
+    use super::sql_types::NixCa;
+
+    nix_cache_narinfos (id) {
+        id -> Int8,
+        cache_id -> Int8,
+        nar_id -> Int8,
+        store_hash -> NixStoreHash,
+        store_path -> NixStorePath,
+        deriver -> Nullable<NixDeriverName>,
+        references_basenames -> Array<Nullable<Text>>,
+        signatures -> Array<Nullable<Text>>,
+        ca -> Nullable<NixCa>,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Sha256;
+    use super::sql_types::PositiveBigint;
+    use super::sql_types::NixNarCompression;
+
+    nix_cache_nars (id) {
+        id -> Int8,
+        nar_sha256 -> Sha256,
+        nar_size -> PositiveBigint,
+        file_sha256 -> Sha256,
+        file_size -> PositiveBigint,
+        compression -> NixNarCompression,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::NixCacheName;
+    use super::sql_types::SealedSensitive;
+    use super::sql_types::Ed25519PublicKey;
+    use super::sql_types::PositiveInteger;
+
+    nix_caches (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        name -> NixCacheName,
+        signing_key_ciphertext -> SealedSensitive,
+        signing_public_key -> Ed25519PublicKey,
+        priority -> PositiveInteger,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::OutboxAddress;
     use super::sql_types::NonNegativeSmallint;
     use super::sql_types::Uuidv7;
@@ -731,6 +883,8 @@ diesel::table! {
     use super::sql_types::ProjectVisibility;
     use super::sql_types::CiConfigToml;
     use super::sql_types::Tautology;
+    use super::sql_types::ProjectMode;
+    use super::sql_types::NixCacheName;
 
     projects (id) {
         id -> Int8,
@@ -738,7 +892,7 @@ diesel::table! {
         slug -> CiSlug,
         github_owner -> GithubLogin,
         github_repo -> GithubRepoName,
-        github_repo_id -> PositiveBigint,
+        github_repo_id -> Nullable<PositiveBigint>,
         installation_id -> Nullable<PositiveBigint>,
         default_branch -> NonEmptyText,
         visibility -> ProjectVisibility,
@@ -752,6 +906,8 @@ diesel::table! {
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
         managed_in_git -> Nullable<Tautology>,
+        mode -> Nullable<ProjectMode>,
+        cache_name -> Nullable<NixCacheName>,
     }
 }
 
@@ -784,6 +940,7 @@ diesel::table! {
         started_at -> Nullable<Timestamptz>,
         finished_at -> Nullable<Timestamptz>,
         updated_at -> Timestamptz,
+        root_flake_has_x86_64_linux_checks -> Nullable<Bool>,
     }
 }
 
@@ -863,11 +1020,14 @@ diesel::joinable!(admin_user_totps -> admin_user_totp_enrolments (enrolment_id))
 diesel::joinable!(admin_user_totps -> admin_users (admin_user_id));
 diesel::joinable!(cron_runs -> crons (key));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
+diesel::joinable!(insights -> projects (project_id));
 diesel::joinable!(job_artifacts -> jobs (job_id));
 diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(jobs -> runs (run_id));
 diesel::joinable!(jobs -> targets (target_id));
 diesel::joinable!(jobs -> workers (worker_id));
+diesel::joinable!(nix_cache_narinfos -> nix_cache_nars (nar_id));
+diesel::joinable!(nix_cache_narinfos -> nix_caches (cache_id));
 diesel::joinable!(project_secrets -> projects (project_id));
 diesel::joinable!(runs -> projects (project_id));
 diesel::joinable!(targets -> projects (project_id));

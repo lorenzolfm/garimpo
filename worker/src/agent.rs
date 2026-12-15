@@ -13,6 +13,7 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 pub const CREDENTIAL_FILE: &str = "credential";
 pub const JOBS_DIR: &str = "jobs";
 pub const CACHE_DIR: &str = "cache";
+pub const GIT_CACHE_DIR: &str = "git";
 const TOKEN_BYTES_MAX: usize = 256;
 const MIB: u64 = 1024 * 1024;
 
@@ -92,14 +93,93 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+#[derive(Default)]
+pub struct GitMirrorLocks {
+    locks: std::sync::Mutex<
+        std::collections::BTreeMap<
+            artifacts::layout::Sha256Hex,
+            std::sync::Weak<tokio::sync::Mutex<()>>,
+        >,
+    >,
+}
+
+impl GitMirrorLocks {
+    #[must_use]
+    pub fn for_key(
+        &self,
+        key: &artifacts::layout::Sha256Hex,
+    ) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = guard.get(key).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        guard.insert(key.clone(), std::sync::Arc::downgrade(&lock));
+        assert!(guard.contains_key(key), "inserted mirror lock key must be present");
+        lock
+    }
+}
+
 pub struct Context {
     pub client: Client,
+    pub host_nix_system: crate::NixSystem,
     pub options: crate::options::RunOptions,
+    pub runtime_env: crate::secrets::WorkerRuntimeEnv,
+    pub nix_daemon: Option<crate::nix_daemon::DaemonSocket>,
+    pub nix_daemon_health: crate::nix_daemon::DaemonHealth,
+    pub poll_every: std::time::Duration,
     pub jobs_dir: std::path::PathBuf,
+    pub git_cache_dir: std::path::PathBuf,
+    pub git_mirrors: GitMirrorLocks,
     pub github_token: Option<Token>,
     pub shutdown: tokio_util::sync::CancellationToken,
     pub draining: std::sync::atomic::AtomicBool,
     pub active_jobs: std::sync::atomic::AtomicU32,
+}
+
+impl Context {
+    async fn nix_daemon_ready(&self, slot: u16) -> bool {
+        let Some(daemon) = self.nix_daemon.as_ref() else {
+            return true;
+        };
+        let probed = tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => return false,
+            result = daemon.probe() => result,
+        };
+        match probed {
+            Ok(()) => {
+                if self.nix_daemon_health.record_available() {
+                    tracing::info!(
+                        slot,
+                        socket = %daemon.path().display(),
+                        "Nix daemon answered again; resuming job leasing"
+                    );
+                }
+                true
+            },
+            Err(error) => {
+                let reason = error.to_string();
+                if self.nix_daemon_health.record_unavailable(&reason, tokio::time::Instant::now()) {
+                    tracing::warn!(
+                        slot,
+                        socket = %daemon.path().display(),
+                        %reason,
+                        "Nix daemon did not answer; not leasing jobs"
+                    );
+                } else {
+                    tracing::debug!(
+                        slot,
+                        socket = %daemon.path().display(),
+                        %reason,
+                        "Nix daemon still unavailable; not leasing jobs"
+                    );
+                }
+                false
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -185,11 +265,14 @@ async fn hardware(
     })
 }
 
-async fn has_nix() -> bool {
+async fn has_nix(home: &std::path::Path) -> bool {
+    assert!(home.is_absolute(), "nix probe HOME must be an absolute path: {}", home.display());
+    assert!(home.is_dir(), "nix probe HOME must be an existing directory: {}", home.display());
     let probed = tokio::time::timeout(
         PROBE_TIMEOUT,
         tokio::process::Command::new("nix")
             .arg("--version")
+            .env("HOME", home)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -198,7 +281,11 @@ async fn has_nix() -> bool {
     )
     .await;
     match probed {
-        Ok(Ok(status)) => status.success(),
+        Ok(Ok(status)) if status.success() => true,
+        Ok(Ok(status)) => {
+            tracing::warn!(%status, "nix --version failed; pairing without the nix capability");
+            false
+        },
         Ok(Err(error)) => {
             tracing::warn!(%error, "no nix on PATH; pairing without the nix capability");
             false
@@ -256,7 +343,9 @@ fn prepare_state_dir(state_dir: &std::path::Path) -> Result<std::path::PathBuf, 
         Err(error) => return Err(Error::StateDir(jobs_dir, error)),
     }
     private_dir(&jobs_dir)?;
-    private_dir(&state_dir.join(CACHE_DIR))?;
+    let cache_dir = state_dir.join(CACHE_DIR);
+    private_dir(&cache_dir)?;
+    private_dir(&cache_dir.join(GIT_CACHE_DIR))?;
     Ok(jobs_dir)
 }
 
@@ -433,7 +522,11 @@ async fn pause(context: &Context, duration: std::time::Duration) {
 async fn slot(context: std::sync::Arc<Context>, slot: u16) {
     while !context.shutdown.is_cancelled() {
         if context.draining.load(std::sync::atomic::Ordering::Relaxed) {
-            pause(&context, POLL_EVERY).await;
+            pause(&context, context.poll_every).await;
+            continue;
+        }
+        if !context.nix_daemon_ready(slot).await {
+            pause(&context, context.poll_every).await;
             continue;
         }
         match lease(&context).await {
@@ -442,7 +535,7 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) {
                 crate::job::run(&context, assignment).await;
                 context.active_jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             },
-            Ok(None) => pause(&context, POLL_EVERY).await,
+            Ok(None) => pause(&context, context.poll_every).await,
             Err(status) => {
                 tracing::warn!(slot, %status, "leasing a job failed; trying again");
                 pause(&context, RETRY_AFTER).await;
@@ -472,9 +565,24 @@ fn signals(shutdown: tokio_util::sync::CancellationToken) -> Result<(), Error> {
 }
 
 pub async fn serve(options: crate::options::RunOptions) -> Result<(), Error> {
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    signals(shutdown.clone())?;
+    let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+    serve_with_runtime(options, runtime_env, POLL_EVERY, shutdown).await
+}
+
+pub async fn serve_with_runtime(
+    options: crate::options::RunOptions,
+    runtime_env: crate::secrets::WorkerRuntimeEnv,
+    poll_every: std::time::Duration,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> Result<(), Error> {
+    assert!(!poll_every.is_zero(), "worker poll_every must be positive");
     let host = crate::HostInfo::detect().map_err(Error::Detect)?;
     let jobs_dir = prepare_state_dir(&options.state_dir)?;
-    let probe = Probe { host, nix: has_nix().await };
+    let probe = Probe { host, nix: has_nix(&jobs_dir).await };
+    let nix_daemon =
+        crate::nix_daemon::DaemonSocket::for_worker(probe.nix, runtime_env.nix_remote.as_deref());
     let channel = tonic::transport::Endpoint::from_shared(options.server.clone())
         .map_err(Error::Endpoint)?
         .connect_timeout(CONNECT_TIMEOUT)
@@ -484,13 +592,19 @@ pub async fn serve(options: crate::options::RunOptions) -> Result<(), Error> {
         .connect_lazy();
     let bearer = credential(&options, &channel, probe).await?;
     let github_token = options.github_token_file.as_deref().map(read_token).transpose()?;
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    signals(shutdown.clone())?;
+    let git_cache_dir = options.state_dir.join(CACHE_DIR).join(GIT_CACHE_DIR);
     let context = std::sync::Arc::new(Context {
         client: crate::proto::worker_service_client::WorkerServiceClient::with_interceptor(
             channel, bearer,
         ),
+        host_nix_system: host.nix_system(),
+        runtime_env,
+        nix_daemon,
+        nix_daemon_health: crate::nix_daemon::DaemonHealth::default(),
+        poll_every,
         jobs_dir,
+        git_cache_dir,
+        git_mirrors: GitMirrorLocks::default(),
         github_token,
         draining: std::sync::atomic::AtomicBool::new(false),
         shutdown,
@@ -521,6 +635,7 @@ pub async fn serve(options: crate::options::RunOptions) -> Result<(), Error> {
         slots = context.options.max_concurrency.get(),
         command = context.options.command.join(" "),
         nix = probe.nix,
+        nix_daemon_socket = ?context.nix_daemon.as_ref().map(crate::nix_daemon::DaemonSocket::path),
         "garimpo-worker is online and leasing jobs"
     );
     let mut slots = tokio::task::JoinSet::new();
@@ -597,5 +712,27 @@ mod tests {
         crate::agent::write_credential(&path, &again).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "again\n");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn git_mirror_locks_share_active_lock_and_prune_dropped_entries() {
+        let locks = crate::agent::GitMirrorLocks::default();
+        let key_a = artifacts::layout::Sha256Hex::digest(b"https://github.com/a/repo.git");
+        let key_b = artifacts::layout::Sha256Hex::digest(b"https://github.com/b/repo.git");
+
+        let first_a = locks.for_key(&key_a);
+        let second_a = locks.for_key(&key_a);
+        assert!(std::sync::Arc::ptr_eq(&first_a, &second_a));
+
+        drop(first_a);
+        drop(second_a);
+
+        let lock_b = locks.for_key(&key_b);
+        let guard = locks.locks.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        assert!(guard.contains_key(&key_b));
+        assert!(!guard.contains_key(&key_a));
+        drop(guard);
+        drop(lock_b);
     }
 }

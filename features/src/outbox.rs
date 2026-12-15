@@ -148,6 +148,41 @@ pub async fn send(
     .await
 }
 
+pub async fn send_many(
+    connection: &mut database::WriteConnection<'_>,
+    outgoing: &[Outgoing],
+) -> Result<Vec<database::queries::outbox::MessageId>, database::Error> {
+    let Some(first) = outgoing.first() else {
+        return Ok(Vec::new());
+    };
+    assert!(
+        outgoing.iter().all(|item| {
+            item.address == first.address
+                && item.kind == first.kind
+                && item.policy == first.policy
+                && item.concurrency == first.concurrency
+        }),
+        "send_many requires all outgoing messages to share message metadata"
+    );
+    let batch_max = usize::from(database::queries::outbox::SEND_BATCH_MAX);
+    let mut ids = Vec::with_capacity(outgoing.len());
+    for chunk in outgoing.chunks(batch_max) {
+        let payloads: Vec<database::queries::outbox::Payload> =
+            chunk.iter().map(|item| item.payload.clone()).collect();
+        let batch_ids = database::queries::outbox::send_many(
+            connection,
+            first.address,
+            &payloads,
+            first.kind,
+            first.policy,
+            first.concurrency,
+        )
+        .await?;
+        ids.extend(batch_ids);
+    }
+    Ok(ids)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::outbox::Message as _;

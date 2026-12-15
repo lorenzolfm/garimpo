@@ -13,13 +13,11 @@
     type RunSnapshot,
     type RunView,
   } from "$lib/runs";
+  import { appendSegment, groupByJob, LogChunkDecoder, type JobLog } from "$lib/run-log";
   import type { ActionData, PageData } from "./$types";
 
-  type Segment = { stream: LogStreamName; text: string };
-  type JobLog = { segments: Segment[]; bytes: number };
-
-  const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
   const SCROLL_SLACK_PX = 48;
+  const PENDING_CHUNKS_MAX = 256;
   const LOG_CLASS =
     "max-h-[65vh] overflow-auto bg-zinc-950 px-4 py-3 font-mono text-xs leading-relaxed " +
     "whitespace-pre-wrap break-all focus-visible:-outline-offset-2";
@@ -37,38 +35,50 @@
   let connection = $state<"connecting" | "live" | "ended" | "retrying">("connecting");
   let problems = $state<string[]>([]);
   let now = $state(new Date());
-  let appended = $state(0);
+  let flushed = $state(0);
   let panes = $state<Record<string, HTMLElement | undefined>>({});
   let unfollowed = $state<Record<string, boolean>>({});
 
-  const decoders = new Map<string, TextDecoder>();
+  const decoder = new LogChunkDecoder();
+  let pending: LogChunkView[] = [];
+  let frame: number | undefined;
 
-  function decoderFor(jobId: string, stream: LogStreamName): TextDecoder {
-    const key = `${jobId}:${stream}`;
-    let decoder = decoders.get(key);
-    if (decoder === undefined) {
-      decoder = new TextDecoder("utf-8");
-      decoders.set(key, decoder);
+  function cancelFrame() {
+    if (frame !== undefined) {
+      cancelAnimationFrame(frame);
+      frame = undefined;
     }
-    return decoder;
   }
 
-  function append(chunk: LogChunkView) {
-    const binary = atob(chunk.data);
-    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
-    const text = decoderFor(chunk.jobId, chunk.stream)
-      .decode(bytes, { stream: true })
-      .replace(ANSI, "");
-    const log = logs[chunk.jobId] ?? { segments: [], bytes: 0 };
-    const last = log.segments.at(-1);
-    if (last !== undefined && last.stream === chunk.stream) {
-      last.text += text;
-    } else {
-      log.segments.push({ stream: chunk.stream, text });
+  function flush() {
+    cancelFrame();
+    const batch = pending;
+    pending = [];
+    for (const [jobId, delta] of groupByJob(batch.map((chunk) => decoder.decode(chunk)))) {
+      if (logs[jobId] === undefined) {
+        logs[jobId] = { segments: [], bytes: 0 };
+      }
+      const log = logs[jobId];
+      for (const segment of delta.segments) {
+        appendSegment(log.segments, segment.stream, segment.text);
+      }
+      log.bytes += delta.bytes;
     }
-    log.bytes += bytes.length;
-    logs[chunk.jobId] = log;
-    appended += 1;
+    flushed += 1;
+  }
+
+  function enqueue(chunk: LogChunkView) {
+    pending.push(chunk);
+    if (pending.length < PENDING_CHUNKS_MAX) {
+      frame ??= requestAnimationFrame(flush);
+    } else {
+      flush();
+    }
+  }
+
+  function discardPending() {
+    pending = [];
+    cancelFrame();
   }
 
   $effect(() => {
@@ -77,8 +87,9 @@
       connection = "live";
     });
     source.addEventListener("reset", () => {
+      discardPending();
       logs = {};
-      decoders.clear();
+      decoder.clear();
       problems = [];
     });
     source.addEventListener("run", (event) => {
@@ -86,7 +97,7 @@
       live = snapshot;
     });
     source.addEventListener("log", (event) => {
-      append(JSON.parse((event as MessageEvent<string>).data) as LogChunkView);
+      enqueue(JSON.parse((event as MessageEvent<string>).data) as LogChunkView);
     });
     source.addEventListener("problem", (event) => {
       const { message } = JSON.parse((event as MessageEvent<string>).data) as { message: string };
@@ -107,11 +118,12 @@
     return () => {
       source.close();
       clearInterval(timer);
+      discardPending();
     };
   });
 
   $effect(() => {
-    void appended;
+    void flushed;
     for (const [jobId, pane] of Object.entries(panes)) {
       if (pane !== undefined && unfollowed[jobId] !== true) {
         pane.scrollTop = pane.scrollHeight;

@@ -267,6 +267,7 @@ async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_ol
                 },
                 default_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
                 config_override_toml: None,
+                cache_name: None,
                 enabled: true,
             },
         )
@@ -404,6 +405,7 @@ async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_ol
         modern_lease.lease_id,
         &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
         Some(&stats),
+        None,
     )
     .await
     .unwrap();
@@ -416,6 +418,7 @@ async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_ol
         modern_lease.lease_id,
         &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
         Some(&stats),
+        None,
     )
     .await
     .unwrap();
@@ -443,6 +446,7 @@ async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_ol
         old_lease.job.id,
         old_lease.lease_id,
         &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        None,
         None,
     )
     .await
