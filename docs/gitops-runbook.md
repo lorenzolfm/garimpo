@@ -18,8 +18,9 @@ kubectl exec deploy/garimpo -c garimpo -- /proc/1/exe <subcommand>
 `garimpo` reads `PROJECTS_FILE` at boot (failing boot if the file is missing or invalid) and reloads it automatically on change (polling every 5 seconds so Kubernetes ConfigMap symlink swaps are picked up cleanly without restarting the pod).
 
 - Projects in `projects.toml` are upserted with `managed_in_git = true` and shown **read-only** in `/projects` with a **managed in git** badge.
-- `installation_id` is optional in both `[defaults]` and `[[projects]]`. When omitted, `garimpo` resolves it at load time using the GitHub App JWT (`GET /repos/{owner}/{repo}/installation`), caches it per repository, and refreshes it automatically on `404`/`401` (for example, after reinstalling the App). An explicit `installation_id` still overrides automatic lookup.
-- If the GitHub App is not installed on a declared repository, `garimpo` logs an error naming the repository, continues booting, and marks the project **App not installed** in `/projects` (and retries resolution automatically once the App is installed).
+- `github_repo_id` and `installation_id` are both optional in `[[projects]]` (and `installation_id` is optional in `[defaults]`). When omitted, `garimpo` resolves them at load time from the GitHub App installation (`GET /repos/{owner}/{repo}/installation` and `GET /repos/{owner}/{repo}`), logs the resolved IDs, caches them per repository, and refreshes the installation ID automatically on `404`/`401` (for example, after reinstalling the App). Explicit `github_repo_id` or `installation_id` values still override automatic lookup.
+- If the GitHub App cannot see a declared repository (not installed or missing access), `garimpo` logs an error naming the repository, continues booting, fails loudly on `/projects` (marking the project **App not installed** / **Repo ID unresolved** and disabling **Run now**), and retries resolution automatically once the App gains access.
+- `/projects` also lists every repository visible to the GitHub App that is not yet declared in `projects.toml`, each with its ready-to-paste `[[projects]]` block (config stays in git — `garimpo` never enrolls a repo on its own), and shows per project whether its root flake exposed `checks.x86_64-linux` on the last run.
 - Removing a project from `projects.toml` sets `enabled = false` and emits one log line (`disabled project removed from projects.toml`). The project row and all its past runs stay intact and visible in `/runs`.
 - Reload errors (syntax error, duplicate slug/repo, invalid field) are logged and ignored without modifying or disabling existing projects.
 
@@ -43,14 +44,12 @@ data:
     [[projects]]
     slug = "ci"
     repo = "lorenzolfm/ci"
-    github_repo_id = 987654321
     visibility = "public"
     default_labels = ["nix"]
 
     [[projects]]
+    slug = "elo"
     repo = "lorenzolfm/elo"
-    github_repo_id = 123456789
-    enabled = true
 ```
 
 Mount it in `deploy/garimpo`:
@@ -76,46 +75,43 @@ volumes:
 | `[defaults]` | `installation_id` | No | Auto-resolved | Optional fallback GitHub App installation ID for all projects. When omitted (and not set per project), resolved via `GET /repos/{owner}/{repo}/installation`. |
 | `[defaults]` | `default_branch` | No | `"main"` | Fallback default branch. |
 | `[defaults]` | `visibility` | No | `"private"` | `"public"` or `"private"` (fail-closed default: `"private"`). |
+| `[defaults]` | `mode` | No | `"gate"` | `"gate"` or `"shadow"` (default: `"gate"`). Shadow projects post a `neutral` Check Run immediately, still run and record jobs for comparison, and are leased after gating projects. |
 | `[defaults]` | `trusted_authors` | No | — | Non-empty list of GitHub logins trusted to trigger runs. |
 | `[defaults]` | `allow_forks` | No | `false` | Fail-closed default: `false`. |
 | `[defaults]` | `default_labels` | No | `[]` | Default worker labels required by jobs. |
+| `[defaults]` | `cache` | No | — | Optional default garimpo binary cache name (e.g. `"main"`) for trusted builds to push outputs to. |
 | `[[projects]]` | `repo` | **Yes** | — | `"owner/name"` format. |
-| `[[projects]]` | `github_repo_id` | **Yes** | — | Positive numeric GitHub repository ID. |
+| `[[projects]]` | `github_repo_id` | No | Auto-resolved | Optional positive numeric GitHub repository ID; resolved from the GitHub App installation and logged when omitted. |
 | `[[projects]]` | `slug` | No | Lowercase repo name | Lowercase words joined by `-`, max 64 bytes. |
 | `[[projects]]` | `installation_id` | No | `[defaults]` or auto-resolved | Optional positive GitHub App installation ID; overrides `[defaults]` and automatic lookup when set. |
 | `[[projects]]` | `trusted_authors` | Unless in `[defaults]` | `[defaults]` | Must be non-empty (fail-closed). |
 | `[[projects]]` | `enabled` | No | `true` | Set `false` to disable without removing the block. |
 | `[[projects]]` | `visibility` | No | `[defaults]` | `"public"` or `"private"`. |
+| `[[projects]]` | `mode` | No | `[defaults]` | `"gate"` or `"shadow"`. Shadow projects never leave a Check Run pending or failing and yield worker capacity to gating projects. |
 | `[[projects]]` | `default_branch` | No | `[defaults]` | Non-empty branch name. |
 | `[[projects]]` | `default_labels` | No | `[defaults]` | Unique worker labels (at most 32). |
 | `[[projects]]` | `allow_forks` | No | `[defaults]` | Boolean. |
+| `[[projects]]` | `cache` | No | `[defaults]` | Optional garimpo binary cache name to push trusted build outputs to (pushes to `default_branch` or PRs from `trusted_authors` with `allow_forks = false`). Set `""` to disable pushing for a project when `[defaults].cache` is set. |
 | `[[projects]]` | `config_override_toml` | No | — | Optional inline project config override. |
 
 ---
 
 ## 2. Add a Repo
 
-1. Look up the repository's numeric GitHub ID (and verify the GitHub App is installed on it):
-
-   ```bash
-   gh api repos/lorenzolfm/<repo> --jq '{full_name, id, private, default_branch}'
-   ```
-
-2. Add a `[[projects]]` block to the `garimpo-projects` ConfigMap in `lorenzolfm/homelab` (`apps/garimpo/`):
+1. Ensure the GitHub App has access to the repository (recommended: set repository access to **All repositories** once in GitHub Settings → Applications → Installed GitHub Apps → `garimpo` → Configure).
+2. Add a `[[projects]]` block to the `garimpo-projects` ConfigMap in `lorenzolfm/homelab` (`apps/garimpo/`) — or copy the ready-to-paste block directly from the **Undeclared repositories** section on `/projects`:
 
    ```toml
    [[projects]]
+   slug = "<slug>"
    repo = "lorenzolfm/<repo>"
-   github_repo_id = <numeric-id>
-   visibility = "private"
-   default_labels = ["nix"]
    ```
 
 3. Open a PR in `lorenzolfm/homelab`, merge it, and wait for Argo CD to sync the ConfigMap.
 4. Within ~1 minute (kubelet ConfigMap propagation + 5-second reload tick), verify:
-   - `kubectl logs deploy/garimpo -c garimpo` shows `reloaded projects from projects.toml` (and `resolved GitHub App installation ID for project` when `installation_id` was omitted).
-   - `/projects` lists the repo with the **managed in git** badge (or **App not installed** if the GitHub App still needs to be installed on that repository).
-   - Pushing a commit or opening a PR triggers a build with no UI configuration step.
+   - `kubectl logs deploy/garimpo -c garimpo` shows `reloaded projects from projects.toml` along with `resolved GitHub App installation ID for project` and `resolved GitHub repository ID for project`.
+   - `/projects` lists the repo with the **managed in git** badge (or fails loudly if the GitHub App cannot see that repository).
+   - Pushing a commit or opening a PR triggers a build with no UI configuration step, and `/projects` displays whether the repo's root flake has `checks.x86_64-linux`.
 
 ### Remove or Disable a Repo
 
@@ -246,3 +242,57 @@ To permanently decommission a machine or respond to a suspected credential compr
    - **NixOS / nix-darwin**: set `services.garimpo-worker.enable = false`, remove the sops token entry in `lorenzolfm/nixos`, and switch.
 3. **Clean up local state** on the retired host if desired (`rm -rf /var/lib/garimpo-worker`).
 4. **Verify** in `/machines` or `admin worker list` that `<machine-name>` shows as **revoked**.
+
+---
+
+## 6. Sentinel Sweep Deployment (`lorenzolfm/homelab`)
+
+Sentinel runs `garimpo sentinel sweep` from a hardened CronJob declared in `lorenzolfm/homelab`
+(not in this repository — see [design note 007](design/007-sentinel.md)). Start with
+`examples/sentinel-garimpo.toml` for `garimpo`-only probes or `examples/sentinel-homelab.toml`
+to sweep every homelab service and route findings per repository (`garimpo`, `elo`, `serialmint`,
+`lune`, `hohoyou`, `despesas`, and fallback `homelab`).
+
+### Required Environment and Credentials (SealedSecret)
+
+Configure non-secret runtime environment variables on the CronJob container:
+
+- **`SENTINEL_CONFIG`:** path to the mounted `sentinel.toml` ConfigMap file.
+- **`GRAFANA_URL`:** in-cluster Grafana API base URL (for example `http://grafana:3000`); this is
+  separate from `[sentinel].grafana_url` in `sentinel.toml`, which sets the public browser URL
+  for Explore links in GitHub issues.
+
+Create and seal tokens with `kubeseal --scope strict` (tracked in `#110`):
+
+1. **`grafana-token` (`GRAFANA_TOKEN_FILE`):** a Grafana service account with the **Viewer** role
+   only. Viewer can query the Mimir/Loki datasource proxy and read Grafana-managed alerts, and
+   cannot modify dashboards, alerts, or users.
+2. **`github-token` (`GITHUB_TOKEN_FILE`):** a fine-grained PAT scoped strictly to the routed
+   repositories with **Issues: read and write** (no `contents` or `pull_requests` permissions).
+   Sentinel trusts only ledger issues authored by this token's login (or `SENTINEL_GITHUB_LOGIN`
+   for an App installation token). Create the `sentinel` label in each routed repository once.
+3. **Optional AI triage (`#109`):** `GARIMPO_MCP_URL` + `GARIMPO_MCP_TOKEN_FILE` (`read` scope),
+   `MODEL_API_KEY_FILE` + `MODEL_NAME` (+ optional `MODEL_PROVIDER` / `MODEL_API_URL`), and
+   `SENTINEL_MODEL_STATE_FILE` on a small PVC for the 24-hour call budget.
+
+### Network Policy and Dry-Run Verification
+
+- **Grafana ingress (`apps/grafana/netpol.yaml`):** allow TCP `3000` from
+  `app: garimpo-sentinel` (or `app: garimpo-triage`) in namespace `default`.
+- **Sentinel egress:** DNS (`kube-dns:53`), `grafana:3000`, public `:443` (`api.github.com` and
+  optional model API, excluding cluster/LAN/CGNAT CIDRs), and optionally `garimpo:8082` for
+  read-only MCP. Ingress is empty (`[]`).
+- **Dry run first:** deploy the CronJob without `--act` (dry run is the default and prints the
+  plan plus rendered bodies while making zero GitHub writes). Trigger an immediate run:
+
+  ```bash
+  kubectl create job --from=cronjob/garimpo-sentinel sentinel-now -n default
+  kubectl logs job/sentinel-now -n default --follow
+  ```
+
+- **Enable writes:** once dry-run output is tuned, add `--act` to the container `args`. Budgets
+  cap writes (`max_opened_per_sweep`, `max_opened_per_day`, `max_comments_per_sweep`).
+- **Muting and regression tracking:** close a Sentinel issue as **not planned** to mute its
+  fingerprint permanently (until reopened manually). Close as **completed** when fixed; if the
+  signal returns, Sentinel reopens it as a regression. For standing noise, add a `[[mute]]` entry
+  to `sentinel.toml`.

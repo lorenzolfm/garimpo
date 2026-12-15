@@ -2,7 +2,7 @@
 
 This document defines the mandatory security invariants, copy-pasteable guardrails, dispatcher validation rules, runtime isolation controls on `homelab-2`, and future microVM evaluation for running self-hosted CI across `lorenzolfm`'s public and private repositories.
 
-Related tracking: [`lorenzolfm/garimpo#4`](https://github.com/lorenzolfm/garimpo/issues/4), [`lorenzolfm/garimpo#5`](https://github.com/lorenzolfm/garimpo/issues/5), [`lorenzolfm/homelab#520`](https://github.com/lorenzolfm/homelab/issues/520).
+Related tracking: [`lorenzolfm/garimpo#4`](https://github.com/lorenzolfm/garimpo/issues/4), [`lorenzolfm/garimpo#5`](https://github.com/lorenzolfm/garimpo/issues/5), [`lorenzolfm/garimpo#203`](https://github.com/lorenzolfm/garimpo/issues/203), [`lorenzolfm/garimpo#204`](https://github.com/lorenzolfm/garimpo/issues/204), [`lorenzolfm/homelab#520`](https://github.com/lorenzolfm/homelab/issues/520), [`lorenzolfm/homelab#704`](https://github.com/lorenzolfm/homelab/issues/704).
 
 ---
 
@@ -10,7 +10,7 @@ Related tracking: [`lorenzolfm/garimpo#4`](https://github.com/lorenzolfm/garimpo
 
 ### Hard Invariants
 
-1. **Zero untrusted execution on self-hosted machines:** CI jobs on `homelab-2` (or any future self-hosted worker, including `garimpo` / `nixos` / `macbook`) **must never** execute code from a fork pull request or from any author/triggering actor other than `lorenzolfm`. All external and fork PRs on public repositories (`elo`, `serialmint`, `garimpo`, `lune`, `nixos`, `wt`, etc.) must run exclusively on free GitHub-hosted `ubuntu-latest` runners.
+1. **Zero untrusted execution on self-hosted machines:** CI jobs on `homelab-2` (or any future self-hosted worker, including `garimpo` / `nixos` / `macbook`) **must never** execute code from a fork pull request. All fork PRs on public repositories (`elo`, `serialmint`, `garimpo`, `lune`, `nixos`, `wt`, etc.) must run exclusively on free GitHub-hosted `ubuntu-latest` runners. Same-repo events (`push`, `workflow_dispatch`, `schedule`, and same-repo `pull_request` where `head.repo.full_name == github.repository`) may use `homelab-2` regardless of actor (including repo-authorized bots such as `google-labs-stitch`) while `lorenzolfm` is the sole human contributor ([`#204`](https://github.com/lorenzolfm/garimpo/issues/204), [`lorenzolfm/homelab#704`](https://github.com/lorenzolfm/homelab/issues/704)); once other people contribute, [`#203`](https://github.com/lorenzolfm/garimpo/issues/203) tracks introducing a declared per-repo actor allowlist.
 2. **Zero host or cluster secret exposure:** Runner environments must never mount or access host/infrastructure secrets (`sops` age keys, SSH keys, cluster-admin `kubeconfig`, Tailscale admin/auth keys, long-lived GitHub PATs / App private keys, or unrestricted Attic push tokens).
 3. **No single layer is trusted alone:** Workflow YAML is attacker-controlled on pull requests. Every boundary must fail closed independently across four active layers (plus a fifth microVM layer if third-party execution is ever reconsidered).
 
@@ -29,8 +29,8 @@ flowchart TD
     Event --> L1
     L1 -- "Unapproved external fork PR" --> Blocked["Blocked awaiting maintainer approval"]
     L1 -- "Trusted or approved" --> L2
-    L2 -- "Fork PR / external actor / bot" --> GHA
-    L2 -- "lorenzolfm + same-repo + allowed event" --> L3
+    L2 -- "Fork PR / disallowed event" --> GHA
+    L2 -- "Same-repo + allowed event" --> L3
     L3 -- "Any check fails (incl. tampered YAML)" --> Deny
     L3 -- "All fail-closed checks pass" --> L4
 ```
@@ -41,7 +41,7 @@ flowchart TD
 |---|---|---|
 | Fork PR edits `.github/workflows/*.yml` to hardcode `runs-on: self-hosted` | Arbitrary code execution (RCE) on `homelab-2` | Layer 1 (`all_external_contributors`), Layer 3 (scale-to-zero JIT dispatcher inspects `workflow_run` before spawning) |
 | Repeat external contributor opens a malicious fork PR | Bypasses GitHub's default `first_time_contributors` policy | Layer 1 (`all_external_contributors` enforced via [`scripts/harden-public-repos.sh`](../scripts/harden-public-repos.sh)) |
-| Maintainer clicks "Approve and run" or "Re-run" on a fork/contributor PR | `github.actor` / `sender.login` becomes `lorenzolfm` while running untrusted code | Layer 2 (`head.repo.full_name == github.repository` + `pull_request.user.login == 'lorenzolfm'`), Layer 3 (`workflow_run.head_repository.id == repository.id` + PR author check) |
+| Maintainer clicks "Approve and run" or "Re-run" on a fork PR | `github.actor` / `sender.login` becomes `lorenzolfm` while running untrusted fork code | Layer 2 (`head.repo.full_name == github.repository`), Layer 3 (`workflow_run.head_repository.id == repository.id` + same-repo PR check) |
 | Workflow uses `pull_request_target`, `issue_comment`, or `workflow_run` | Bypasses `github.event_name != 'pull_request'` checks; executes untrusted code with repo secrets | Layer 2 (explicit event allowlist + ban on dangerous triggers), Layer 3 (event allowlist on `workflow_run.event`) |
 | `generate-jitconfig` queued-job race on a shared repo label | An untrusted queued job steals a JIT runner spawned for a concurrent trusted job | Layer 1 (blocks untrusted runs from queuing), Layer 3 (pre-spawn check refuses/cancels when untrusted queued runs exist) |
 | Secret exfiltration from inside a running CI job | Compromise of GitHub PAT, Attic cache, k8s cluster, or Tailscale tailnet | Layer 4 (no PAT/App key mounted in runner pod; `automountServiceAccountToken: false`; read-only Attic on PRs) |
@@ -98,20 +98,20 @@ Use [`scripts/harden-public-repos.sh`](../scripts/harden-public-repos.sh) to aud
 
 ## 3. Layer 2: Standardized GitHub Actions Workflow Guardrails
 
-> **Important:** Layer 2 controls **normal routing** so trusted `lorenzolfm` runs use `homelab-2` while external/fork PRs automatically fall back to free GitHub-hosted `ubuntu-latest`. Because a pull request can modify `.github/workflows/*.yml`, Layer 2 is **never** relied upon as the sole security boundary — Layers 1 and 3 enforce the same invariant outside the workflow file.
+> **Important:** Layer 2 controls **normal routing** so trusted same-repo runs use `homelab-2` while fork PRs automatically fall back to free GitHub-hosted `ubuntu-latest`. Because a pull request can modify `.github/workflows/*.yml`, Layer 2 is **never** relied upon as the sole security boundary — Layers 1 and 3 enforce the same invariant outside the workflow file.
 
 ### Canonical `runs-on` Routing Expression (Copy-Pasteable)
 
 #### Why We Tighten the Baseline Predicate
 
 The baseline routing rule is:
-- `github.actor == 'lorenzolfm'` AND (`github.event_name != 'pull_request'` OR `github.event.pull_request.head.repo.full_name == github.repository`).
+- `github.event_name != 'pull_request'` OR `github.event.pull_request.head.repo.full_name == github.repository`.
 
-In production workflows, tighten this into an **explicit event allowlist** plus a **PR author check**:
+In production workflows, tighten this into an **explicit event allowlist** with a fail-closed same-repo check:
 
 1. **Allowlist `github.event_name`** (`push`, `workflow_dispatch`, `schedule`, `pull_request`) instead of `!= 'pull_request'` — prevents accidental self-hosted routing if `pull_request_target`, `issue_comment`, or `workflow_run` is ever added.
-2. **Require `github.triggering_actor == 'lorenzolfm'` and `github.event.pull_request.user.login == 'lorenzolfm'`** in addition to `github.actor == 'lorenzolfm'` — prevents a maintainer clicking "Re-run jobs" on someone else's PR (or another collaborator re-running a `lorenzolfm` run) from routing untrusted or re-triggered runs onto `homelab-2`.
-3. **Compare `head.repo.full_name == github.repository`** (fail-closed) rather than `head.repo.fork != true` (which fails open if `head.repo` is `null` after fork deletion).
+2. **Compare `head.repo.full_name == github.repository`** (fail-closed) rather than `head.repo.fork != true` (which fails open if `head.repo` is `null` after fork deletion).
+3. **Actor gating policy (`#204` / `#203`):** The original `github.actor == 'lorenzolfm' && github.triggering_actor == 'lorenzolfm' && github.event.pull_request.user.login == 'lorenzolfm'` gate was removed in [`#204`](https://github.com/lorenzolfm/garimpo/issues/204) so same-repo bot PRs (e.g. `google-labs-stitch`) use `homelab-2` instead of slow `ubuntu-latest` builds while `lorenzolfm` is the sole human contributor. [`#203`](https://github.com/lorenzolfm/garimpo/issues/203) tracks reintroducing a declared multi-contributor trust policy when other people gain push access.
 
 #### Option A: Inline `runs-on` (Single-Job or Small Workflows)
 
@@ -136,15 +136,13 @@ jobs:
     timeout-minutes: 30
     runs-on: >-
       ${{
-        github.actor == 'lorenzolfm' &&
-        github.triggering_actor == 'lorenzolfm' && (
+        (
           github.event_name == 'push' ||
           github.event_name == 'workflow_dispatch' ||
           github.event_name == 'schedule' ||
           (
             github.event_name == 'pull_request' &&
-            github.event.pull_request.head.repo.full_name == github.repository &&
-            github.event.pull_request.user.login == 'lorenzolfm'
+            github.event.pull_request.head.repo.full_name == github.repository
           )
         )
         && fromJSON('["self-hosted", "linux", "x64", "homelab-2"]')
@@ -171,27 +169,22 @@ jobs:
       - id: decide
         shell: bash
         env:
-          ACTOR: ${{ github.actor }}
-          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           EVENT_NAME: ${{ github.event_name }}
           REPO: ${{ github.repository }}
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           set -euo pipefail
           trusted=false
-          if [[ "${ACTOR}" == "lorenzolfm" && "${TRIGGERING_ACTOR}" == "lorenzolfm" ]]; then
-            case "${EVENT_NAME}" in
-              push|workflow_dispatch|schedule)
+          case "${EVENT_NAME}" in
+            push|workflow_dispatch|schedule)
+              trusted=true
+              ;;
+            pull_request)
+              if [[ -n "${REPO}" && "${PR_HEAD_REPO}" == "${REPO}" ]]; then
                 trusted=true
-                ;;
-              pull_request)
-                if [[ "${PR_HEAD_REPO}" == "${REPO}" && "${PR_AUTHOR}" == "lorenzolfm" ]]; then
-                  trusted=true
-                fi
-                ;;
-            esac
-          fi
+              fi
+              ;;
+          esac
 
           if [[ "${trusted}" == "true" ]]; then
             echo 'runner=["self-hosted","linux","x64","homelab-2"]' >> "$GITHUB_OUTPUT"
@@ -217,8 +210,6 @@ Use this `if:` guard on jobs that **must not** run on `ubuntu-latest` and must b
   push-attic-cache:
     timeout-minutes: 15
     if: >-
-      github.actor == 'lorenzolfm' &&
-      github.triggering_actor == 'lorenzolfm' &&
       github.event_name == 'push' &&
       github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, x64, homelab-2]
@@ -228,16 +219,12 @@ If a self-hosted-only job must also run on trusted same-repo PRs (never pushing 
 
 ```yaml
     if: >-
-      github.actor == 'lorenzolfm' &&
-      github.triggering_actor == 'lorenzolfm' && (
-        github.event_name == 'push' ||
-        github.event_name == 'workflow_dispatch' ||
-        github.event_name == 'schedule' ||
-        (
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          github.event.pull_request.user.login == 'lorenzolfm'
-        )
+      github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'schedule' ||
+      (
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository
       )
 ```
 
@@ -288,17 +275,14 @@ Every incoming webhook request must pass **all** checks below in order; any fail
    - `workflow_run.head_repository.full_name == workflow_run.repository.full_name`
    - `workflow_run.head_sha == payload.workflow_job.head_sha`
    - `workflow_run.event` is in the strict allowlist: `{"push", "pull_request", "workflow_dispatch", "schedule"}`
-   - `workflow_run.actor.login == "lorenzolfm"`
-   - `workflow_run.triggering_actor.login == "lorenzolfm"`
-   - `payload.sender.login == "lorenzolfm"`
+   - *(Note: the earlier `lorenzolfm`-only `actor` / `triggering_actor` / `sender` gate was dropped in [`lorenzolfm/homelab#704`](https://github.com/lorenzolfm/homelab/issues/704) and [`#204`](https://github.com/lorenzolfm/garimpo/issues/204) so same-repo bot PRs can use `homelab-2`; [`#203`](https://github.com/lorenzolfm/garimpo/issues/203) tracks restoring a declared allowlist once other people contribute.)*
 
 5. **Extra verification when `workflow_run.event == "pull_request"`:**
    - Resolve the associated PR(s) via `workflow_run.pull_requests` (or `GET /repos/{owner}/{repo}/commits/{head_sha}/pulls` if `pull_requests` is empty).
    - Require at least one matching open PR where:
-     - `pr.user.login == "lorenzolfm"`
      - `pr.head.repo != null` and `pr.head.repo.id == workflow_run.repository.id`
      - `pr.head.sha == workflow_run.head_sha`
-   - Reject if no matching same-repo `lorenzolfm` PR exists.
+   - Reject if no matching open same-repo PR exists.
 
 6. **Mitigate the `generate-jitconfig` queued-job race condition:**
    - GitHub's `POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig` creates a single-use runner scoped to `{owner}/{repo}` + its effective labels (`{"self-hosted", "linux", "x64", "homelab-2"}`), **not** bound to a specific `workflow_job.id`. Any queued job on `{owner}/{repo}` whose requested `labels` are a subset of the JIT runner's effective labels (for example `runs-on: self-hosted` or `runs-on: [self-hosted, homelab-2]`) can race and steal the runner.
@@ -323,7 +307,7 @@ Every incoming webhook request must pass **all** checks below in order; any fail
 ```python
 import re
 
-TRUSTED_USER = "lorenzolfm"
+TRUSTED_OWNER = "lorenzolfm"
 ALLOWED_EVENTS = frozenset({"push", "pull_request", "workflow_dispatch", "schedule"})
 ACTIVE_RUN_STATUSES = ("queued", "in_progress", "waiting", "requested", "pending")
 HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -372,11 +356,9 @@ def is_trusted_run(run: dict, repo_id: int, expected_sha: str, gh_client) -> tup
 
     repo = run.get("repository") or {}
     head_repo = run.get("head_repository")
-    actor = (run.get("actor") or {}).get("login")
-    triggering_actor = (run.get("triggering_actor") or {}).get("login")
     event = run.get("event")
 
-    if repo.get("id") != repo_id or (repo.get("owner") or {}).get("login") != TRUSTED_USER:
+    if repo.get("id") != repo_id or (repo.get("owner") or {}).get("login") != TRUSTED_OWNER:
         return False, "repository mismatch"
     if not head_repo or head_repo.get("id") != repo_id:
         return False, "fork or missing head_repository"
@@ -386,21 +368,18 @@ def is_trusted_run(run: dict, repo_id: int, expected_sha: str, gh_client) -> tup
         return False, "head_sha mismatch"
     if event not in ALLOWED_EVENTS:
         return False, f"disallowed event: {event}"
-    if actor != TRUSTED_USER or triggering_actor != TRUSTED_USER:
-        return False, f"untrusted actor={actor} triggering_actor={triggering_actor}"
 
     if event == "pull_request":
         prs = gh_client.get_prs_for_commit(repo["full_name"], expected_sha)
         matching = [
             pr for pr in prs
             if pr.get("state") == "open"
-            and (pr.get("user") or {}).get("login") == TRUSTED_USER
             and ((pr.get("base") or {}).get("repo") or {}).get("id") == repo_id
             and ((pr.get("head") or {}).get("repo") or {}).get("id") == repo_id
             and (pr.get("head") or {}).get("sha") == expected_sha
         ]
         if not matching:
-            return False, "no matching open same-repo lorenzolfm PR for head_sha"
+            return False, "no matching open same-repo PR for head_sha"
 
     return True, "ok"
 
@@ -416,7 +395,6 @@ def handle_workflow_job_webhook(headers: dict, raw_body: bytes, payload: dict, g
 
     repo = payload.get("repository") or {}
     job = payload.get("workflow_job") or {}
-    sender = (payload.get("sender") or {}).get("login")
     repo_id = repo.get("id")
     repo_full_name = repo.get("full_name")
     job_head_sha = job.get("head_sha")
@@ -425,8 +403,6 @@ def handle_workflow_job_webhook(headers: dict, raw_body: bytes, payload: dict, g
         return "denied: repo not allowlisted"
     if REQUIRED_LABEL not in (job.get("labels") or []):
         return "ignored: label not matched"
-    if sender != TRUSTED_USER:
-        return f"denied: untrusted sender {sender}"
     if not isinstance(repo_id, int) or repo_id <= 0 or not is_valid_sha(job_head_sha):
         return "denied: invalid repository id or head_sha"
 
@@ -461,9 +437,9 @@ If Issue #6 adopts `buildbot-nix` or a custom `nix-fast-build` GitHub Checks dae
 
 Apply the same fail-closed webhook rules before queuing any build:
 - Verify `X-Hub-Signature-256` and allowlisted `repository.full_name`.
-- On `push`: require `sender.login == "lorenzolfm"` and `pusher.name == "lorenzolfm"` (reject tags/branches pushed by anyone else).
-- On `pull_request`: require `action in {"opened", "synchronize", "reopened"}`, `sender.login == "lorenzolfm"`, `pull_request.user.login == "lorenzolfm"`, `pull_request.head.repo != null`, and `pull_request.head.repo.id == repository.id`.
-- For `buildbot-nix`: disable `build_pull_requests` for untrusted/fork PRs (or enforce a custom GitHub webhook filter / `change_filter` that rejects any change where `head_repo != base_repo` or `author != "lorenzolfm"`).
+- On `push`: require the repository is in `ALLOWED_REPOS` (once other contributors exist, enforce a declared actor allowlist per `#203`).
+- On `pull_request`: require `action in {"opened", "synchronize", "reopened"}`, `pull_request.head.repo != null`, and `pull_request.head.repo.id == repository.id`.
+- For `buildbot-nix`: disable `build_pull_requests` for untrusted/fork PRs (or enforce a custom GitHub webhook filter / `change_filter` that rejects any change where `head_repo != base_repo`).
 
 ---
 
@@ -680,7 +656,7 @@ Standard Kubernetes `NetworkPolicy` (and Calico OSS) filters by IP/CIDR, not DNS
 ### Persistent `/nix/store` Isolation Rules
 
 A shared persistent `/nix/store` on `homelab-2` (Issue #5) is the key performance lever for 1–3 min Nix/Rust builds, and introduces specific security requirements:
-- **Valid ONLY under the strict `lorenzolfm`-only invariant.** A shared writable `/nix/store` must **never** be attached to untrusted/third-party builds (where a malicious build could fill the PVC or leave bogus GC roots).
+- **Valid ONLY under the strict same-repo-only invariant** (while only `lorenzolfm` and repo-authorized apps can push branches; see [`#203`](https://github.com/lorenzolfm/garimpo/issues/203) and [`#204`](https://github.com/lorenzolfm/garimpo/issues/204)). A shared writable `/nix/store` must **never** be attached to untrusted fork/third-party builds (where a malicious build could fill the PVC or leave bogus GC roots).
 - **Never share a direct writable `/nix` PVC across concurrent single-user runner pods:** Concurrent direct writers corrupt `/nix/var/nix/db/db.sqlite`. For concurrent runner pods (`2–4` pods), connect to a dedicated multi-user `nix-daemon` Unix socket (with runner UID **excluded** from `trusted-users`); otherwise use one isolated PVC per runner slot or serialize to 1 pod per PVC.
 - **Never grant Nix `trusted-users` to the runner UID** if connecting to a multi-user `nix-daemon` socket (`trusted-users` allows passing arbitrary `substituters`, `post-build-hook`, or disabling sandboxing, which is equivalent to root on the Nix daemon host).
 - **Keep `sandbox = true`** (or isolated single-user PVC per runner pool with regular `nix-collect-garbage --delete-older-than` and PVC quota caps) and schedule periodic GC so `/mnt/data` NVMe cannot be exhausted.
@@ -721,8 +697,8 @@ If we ever decide to run **third-party / fork PRs** on self-hosted hardware (for
 
 ### Decision
 
-- **Now (Phases 1–2):** **Do not** introduce microVMs yet. Enforce **Layers 1–4** strictly so only `lorenzolfm`'s same-repo runs touch `homelab-2`, while all external/fork PRs fall back cleanly to free GitHub-hosted `ubuntu-latest`. This captures 100% of the speed and `$0/mo` cost wins without microVM operational overhead.
-- **Future Trigger:** Ephemeral microVM isolation (`microvm.nix` + Firecracker/Cloud Hypervisor or Kata Containers with read-only `virtiofs` `/nix/store`, egress allowlist proxy, and zero secrets) is a **hard, non-negotiable prerequisite** before ever relaxing the `lorenzolfm`-only / non-fork policy on any self-hosted runner.
+- **Now (Phases 1–2):** **Do not** introduce microVMs yet. Enforce **Layers 1–4** strictly so only same-repo runs (no forks) touch `homelab-2`, while all fork PRs fall back cleanly to free GitHub-hosted `ubuntu-latest`. This captures 100% of the speed and `$0/mo` cost wins without microVM operational overhead.
+- **Future Trigger:** Ephemeral microVM isolation (`microvm.nix` + Firecracker/Cloud Hypervisor or Kata Containers with read-only `virtiofs` `/nix/store`, egress allowlist proxy, and zero secrets) is a **hard, non-negotiable prerequisite** before ever allowing fork or untrusted third-party PRs on any self-hosted runner.
 
 ---
 
