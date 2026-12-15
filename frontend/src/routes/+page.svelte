@@ -6,7 +6,13 @@
     formatCheckedAt,
     makeBackendErrorStatus,
   } from "$lib/backend-status";
-  import { PageHeader, SectionHeading, StatusBadge, SurfaceCard } from "$lib/components/ui";
+  import {
+    AlertBanner,
+    PageHeader,
+    SectionHeading,
+    StatusBadge,
+    SurfaceCard,
+  } from "$lib/components/ui";
   import type { PageData } from "./$types";
 
   let { data }: { data: PageData } = $props();
@@ -85,13 +91,11 @@
 </PageHeader>
 
 {#if overview.kind === "error"}
-  <section
-    role="alert"
+  <AlertBanner
+    tone="error"
     aria-label="Control plane status notice"
     data-reason={overview.status.reasonCode}
-    class="mt-6 flex flex-col justify-between gap-2 rounded-card border
-           border-status-error-border bg-status-error-bg px-5 py-3.5
-           sm:flex-row sm:items-center"
+    class="mt-6 flex flex-col justify-between gap-2 sm:flex-row sm:items-center"
   >
     <div class="space-y-0.5">
       <p class="text-sm font-medium text-status-error-text">{overview.status.label}</p>
@@ -103,7 +107,7 @@
         {formatCheckedAt(overview.status.checkedAt)}
       </time>
     </p>
-  </section>
+  </AlertBanner>
 {/if}
 
 <section aria-label="Fleet Overview" class="mt-6 grid grid-cols-1 gap-5 md:grid-cols-3">
