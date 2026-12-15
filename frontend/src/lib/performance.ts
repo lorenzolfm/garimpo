@@ -186,6 +186,13 @@ export type ChartAnnotation = {
     }
 );
 
+export type AnnotationEncoding = {
+  stroke: string;
+  dashArray: string;
+  prefix: string;
+  label: string;
+};
+
 export type SeriesMarkerShape = "circle" | "diamond" | "square" | "triangle";
 
 export type SeriesDashPattern = "solid" | "dashed" | "dotted" | "dash-dot";
@@ -238,7 +245,6 @@ export function workerSeriesStyle(index: number): WorkerSeriesStyle {
     markerShape: WORKER_MARKER_SHAPES[safeIndex % WORKER_MARKER_SHAPES.length],
   };
 }
-
 export type WindowDays = 7 | 14 | 30 | 90;
 
 const WINDOW_OPTIONS: readonly WindowDays[] = [7, 14, 30, 90];
@@ -420,19 +426,48 @@ export function insightStateTone(state: InsightStateName): string {
   }
 }
 
-export function annotationStroke(state: InsightStateName): string {
+export function annotationEncoding(state: InsightStateName): AnnotationEncoding {
   switch (state) {
     case "improved":
-      return "#34d399";
+      return {
+        stroke: "#34d399",
+        dashArray: "6 2",
+        prefix: "IMP",
+        label: insightStateLabel(state),
+      };
     case "worse":
-      return "#fb7185";
+      return {
+        stroke: "#fb7185",
+        dashArray: "2 2",
+        prefix: "WRS",
+        label: insightStateLabel(state),
+      };
     case "tracking":
-      return "#38bdf8";
+      return {
+        stroke: "#38bdf8",
+        dashArray: "6 2 2 2",
+        prefix: "TRK",
+        label: insightStateLabel(state),
+      };
     case "no_change":
-      return "#a1a1aa";
+      return {
+        stroke: "#a1a1aa",
+        dashArray: "4 4",
+        prefix: "EQ",
+        label: insightStateLabel(state),
+      };
     case "open":
-      return "#fbbf24";
+      return {
+        stroke: "#fbbf24",
+        dashArray: "1 3",
+        prefix: "OPN",
+        label: insightStateLabel(state),
+      };
   }
+}
+
+export function annotationStroke(state: InsightStateName): string {
+  return annotationEncoding(state).stroke;
 }
 
 export function buildAnnotations(
