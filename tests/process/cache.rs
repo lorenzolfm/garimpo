@@ -938,8 +938,7 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
             .await
             .unwrap()
             .into_inner();
-        assert!(uploaded.created);
-        assert!(!uploaded.already_present);
+        assert_eq!(uploaded.outcome, Some(crate::proto::upload_nar_response::Outcome::Created(())));
         assert_eq!(uploaded.bytes_received, u64::try_from(compressed_nar.len()).unwrap());
     }
 

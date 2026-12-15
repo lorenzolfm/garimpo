@@ -1,6 +1,5 @@
 use base64::Engine as _;
 use sha2::Digest as _;
-use std::io::Read as _;
 use std::io::Write as _;
 use tokio::io::AsyncReadExt as _;
 
@@ -11,6 +10,7 @@ pub const CACHE_PUSH_BYTES_MAX: u64 = 32 * 1024 * 1024 * 1024;
 pub const CACHE_NAR_BYTES_MAX: u64 = 4 * 1024 * 1024 * 1024;
 pub const CACHE_NAR_UNCOMPRESSED_BYTES_MAX: u64 = 16 * 1024 * 1024 * 1024;
 pub const UPLOAD_NAR_CHUNK_BYTES: usize = 256 * 1024;
+pub const UPLOAD_NAR_CHUNKS_MAX: u32 = 131_072;
 pub const OUTPUT_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 pub const PATH_INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 pub const UPLOAD_SINGLE_NAR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
@@ -21,29 +21,39 @@ const NIX_STORE_HASH_LEN: usize = 32;
 const NIX_STORE_PATH_SIZE_MAX: usize = 512;
 const NIX_BASE32_SHA256_LEN: usize = 52;
 const NIX_HEX_SHA256_LEN: usize = 64;
+const NIX_REFERENCES_COUNT_MAX: usize = 4_096;
+const NIX_SIGNATURES_COUNT_MAX: usize = 64;
+const NIX_SIGNATURE_SIZE_MAX: usize = 512;
+const NIX_CA_SIZE_MAX: usize = 256;
 const SHA256_BYTES: usize = 32;
+const PATH_INFO_ROOT_BATCH_MAX: usize = 256;
 const PATH_INFO_JSON_BYTES_MAX: usize = 64 * 1024 * 1024;
 const EVAL_OUTPUT_BYTES_MAX: usize = 16 * 1024 * 1024;
 const STDERR_BYTES_MAX: usize = 64 * 1024;
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 const DUMP_BUFFER_BYTES: usize = 64 * 1024;
 const UPLOAD_CHANNEL_BUFFER: usize = 4;
-const EINTR_RETRIES_MAX: u32 = 16;
 const TEMP_ATTEMPTS_MAX: u32 = 16;
 const DIR_ENTRIES_MAX: usize = 4_096;
+const COMPRESSOR_CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 const CHECKS_OUTPUTS_APPLY_EXPR: &str = "checks: if builtins.isAttrs checks then \
     builtins.concatMap (name: let drv = checks.${name}; in if builtins.isAttrs drv && (drv.type \
-    or null) == \"derivation\" then builtins.map (outName: builtins.unsafeDiscardStringContext \
-    drv.${outName}.outPath) (drv.outputs or [ \"out\" ]) else [ ]) (builtins.attrNames checks) \
-    else [ ]";
+    or null) == \"derivation\" then builtins.concatMap (outName: if drv ? ${outName} && \
+    builtins.isAttrs drv.${outName} && drv.${outName} ? outPath then [ \
+    (builtins.unsafeDiscardStringContext drv.${outName}.outPath) ] else if outName == \"out\" && \
+    drv ? outPath then [ (builtins.unsafeDiscardStringContext drv.outPath) ] else [ ]) \
+    (drv.outputs or [ \"out\" ]) else [ ]) (builtins.attrNames checks) else [ ]";
 
 const ALL_SYSTEMS_CHECKS_OUTPUTS_APPLY_EXPR: &str = "allChecks: if builtins.isAttrs allChecks \
     then builtins.concatMap (sys: let checks = allChecks.${sys}; in if builtins.isAttrs checks \
     then builtins.concatMap (name: let drv = checks.${name}; in if builtins.isAttrs drv && \
-    (drv.type or null) == \"derivation\" then builtins.map (outName: \
-    builtins.unsafeDiscardStringContext drv.${outName}.outPath) (drv.outputs or [ \"out\" ]) \
-    else [ ]) (builtins.attrNames checks) else [ ]) (builtins.attrNames allChecks) else [ ]";
+    (drv.type or null) == \"derivation\" then builtins.concatMap (outName: if drv ? ${outName} && \
+    builtins.isAttrs drv.${outName} && drv.${outName} ? outPath then [ \
+    (builtins.unsafeDiscardStringContext drv.${outName}.outPath) ] else if outName == \"out\" && \
+    drv ? outPath then [ (builtins.unsafeDiscardStringContext drv.outPath) ] else [ ]) \
+    (drv.outputs or [ \"out\" ]) else [ ]) (builtins.attrNames checks) else [ ]) \
+    (builtins.attrNames allChecks) else [ ]";
 
 const _: () = assert!(QUERY_MISSING_PATHS_BATCH_MAX > 0);
 const _: () = assert!(CACHE_PUSH_ROOT_PATHS_MAX > 0);
@@ -52,6 +62,8 @@ const _: () = assert!(CACHE_NAR_BYTES_MAX <= CACHE_NAR_UNCOMPRESSED_BYTES_MAX);
 const _: () = assert!(CACHE_PUSH_BYTES_MAX >= CACHE_NAR_BYTES_MAX);
 const _: () = assert!(UPLOAD_NAR_CHUNK_BYTES > 0);
 const _: () = assert!(UPLOAD_NAR_CHUNK_BYTES <= 256 * 1024);
+const _: () = assert!(UPLOAD_NAR_CHUNKS_MAX > 0);
+const _: () = assert!(PATH_INFO_ROOT_BATCH_MAX > 0);
 const _: () = assert!(NIX_STORE_PREFIX.len() == 11);
 const _: () = assert!(NIX_STORE_HASH_LEN == 32);
 const _: () = assert!(SHA256_BYTES == 32);
@@ -90,6 +102,7 @@ pub enum NixCommandKind {
 pub struct NixInvocation {
     pub nix_binary: String,
     pub store_uri: Option<String>,
+    pub system_override: Option<String>,
     pub impure: bool,
     pub kind: NixCommandKind,
 }
@@ -220,6 +233,25 @@ struct RawPathInfo {
     ca: Option<String>,
 }
 
+fn is_valid_signature_text(text: &str) -> bool {
+    if text.is_empty() || text.len() > NIX_SIGNATURE_SIZE_MAX {
+        return false;
+    }
+    let Some((name, sig)) = text.split_once(':') else {
+        return false;
+    };
+    if name.is_empty() || sig.is_empty() {
+        return false;
+    }
+    text.bytes().all(|byte| byte > 0x20 && byte < 0x7f)
+}
+
+fn is_valid_ca_text(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= NIX_CA_SIZE_MAX
+        && text.bytes().all(|byte| byte > 0x20 && byte < 0x7f)
+}
+
 fn convert_raw_path_info(store_path: String, raw: RawPathInfo) -> Result<LocalPathInfo, String> {
     if !is_valid_store_path(&store_path) {
         return Err(format!("invalid store path: {store_path:?}"));
@@ -232,6 +264,12 @@ fn convert_raw_path_info(store_path: String, raw: RawPathInfo) -> Result<LocalPa
             raw.nar_size
         ));
     }
+    if raw.references.len() > NIX_REFERENCES_COUNT_MAX {
+        return Err(format!(
+            "{store_path}: {} references exceed maximum {NIX_REFERENCES_COUNT_MAX}",
+            raw.references.len()
+        ));
+    }
     let mut references = Vec::with_capacity(raw.references.len());
     for raw_ref in raw.references {
         let basename = raw_ref.strip_prefix(NIX_STORE_PREFIX).unwrap_or(&raw_ref);
@@ -242,27 +280,50 @@ fn convert_raw_path_info(store_path: String, raw: RawPathInfo) -> Result<LocalPa
     }
     references.sort();
     references.dedup();
+    assert!(references.len() <= NIX_REFERENCES_COUNT_MAX);
 
     let deriver = match raw.deriver.as_deref() {
         None | Some("" | "unknown-deriver") => None,
         Some(value) => {
             let basename = value.strip_prefix(NIX_STORE_PREFIX).unwrap_or(value);
-            if basename.strip_suffix(".drv").is_none() || !is_valid_store_basename(basename) {
+            let Some(stem) = basename.strip_suffix(".drv") else {
+                return Err(format!("{store_path}: invalid deriver {value:?}"));
+            };
+            if stem.len() <= NIX_STORE_HASH_LEN + 1 || !is_valid_store_basename(basename) {
                 return Err(format!("{store_path}: invalid deriver {value:?}"));
             }
             Some(basename.to_owned())
         },
     };
 
+    if raw.signatures.len() > NIX_SIGNATURES_COUNT_MAX {
+        return Err(format!(
+            "{store_path}: {} signatures exceed maximum {NIX_SIGNATURES_COUNT_MAX}",
+            raw.signatures.len()
+        ));
+    }
     let mut signatures = Vec::with_capacity(raw.signatures.len());
     let mut seen_sigs = std::collections::BTreeSet::new();
     for sig in raw.signatures {
+        if !is_valid_signature_text(&sig) {
+            return Err(format!("{store_path}: invalid signature {sig:?}"));
+        }
         if seen_sigs.insert(sig.clone()) {
             signatures.push(sig);
         }
     }
+    assert!(signatures.len() <= NIX_SIGNATURES_COUNT_MAX);
 
-    let ca = raw.ca.filter(|value| !value.is_empty());
+    let ca = match raw.ca {
+        None => None,
+        Some(value) if value.is_empty() => None,
+        Some(value) => {
+            if !is_valid_ca_text(&value) {
+                return Err(format!("{store_path}: invalid ca {value:?}"));
+            }
+            Some(value)
+        },
+    };
 
     Ok(LocalPathInfo {
         store_path,
@@ -370,6 +431,7 @@ pub fn extract_nix_invocation(command: &[String]) -> NixInvocation {
         return NixInvocation {
             nix_binary: "nix".to_owned(),
             store_uri: None,
+            system_override: None,
             impure: false,
             kind: NixCommandKind::Other,
         };
@@ -378,12 +440,14 @@ pub fn extract_nix_invocation(command: &[String]) -> NixInvocation {
         return NixInvocation {
             nix_binary: "nix".to_owned(),
             store_uri: None,
+            system_override: None,
             impure: false,
             kind: NixCommandKind::Other,
         };
     }
 
     let mut store_uri = None;
+    let mut system_override = None;
     let mut impure = false;
     let mut all_systems = false;
     let mut no_build = false;
@@ -434,7 +498,27 @@ pub fn extract_nix_invocation(command: &[String]) -> NixInvocation {
         }
         if arg == "--store" {
             if let Some(uri) = command.get(index + 1) {
-                store_uri = Some(uri.clone());
+                if !uri.is_empty() {
+                    store_uri = Some(uri.clone());
+                }
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if let Some(system) = arg.strip_prefix("--system=") {
+            if !system.is_empty() {
+                system_override = Some(system.to_owned());
+            }
+            index += 1;
+            continue;
+        }
+        if arg == "--system" {
+            if let Some(system) = command.get(index + 1) {
+                if !system.is_empty() {
+                    system_override = Some(system.clone());
+                }
                 index += 2;
             } else {
                 index += 1;
@@ -450,7 +534,9 @@ pub fn extract_nix_invocation(command: &[String]) -> NixInvocation {
         }
         if arg == "-o" || arg == "--out-link" {
             if let Some(link) = command.get(index + 1) {
-                out_link = Some(link.clone());
+                if !link.is_empty() {
+                    out_link = Some(link.clone());
+                }
                 index += 2;
             } else {
                 index += 1;
@@ -478,7 +564,27 @@ pub fn extract_nix_invocation(command: &[String]) -> NixInvocation {
         _ => NixCommandKind::Other,
     };
 
-    NixInvocation { nix_binary: first.clone(), store_uri, impure, kind }
+    NixInvocation { nix_binary: first.clone(), store_uri, system_override, impure, kind }
+}
+
+fn scan_prefixed_symlinks(
+    dir: &std::path::Path,
+    prefix: &str,
+    candidates: &mut Vec<std::path::PathBuf>,
+) {
+    assert_ne!(prefix, "");
+    let dashed_prefix = format!("{prefix}-");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.take(DIR_ENTRIES_MAX).flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str == prefix || name_str.starts_with(&dashed_prefix) {
+                candidates.push(entry.path());
+            }
+        }
+    }
 }
 
 fn collect_result_symlinks(source: &std::path::Path, extra_link: Option<&str>) -> Vec<String> {
@@ -487,24 +593,19 @@ fn collect_result_symlinks(source: &std::path::Path, extra_link: Option<&str>) -
 
     if let Some(link) = extra_link {
         let link_path = std::path::Path::new(link);
-        if link_path.is_absolute() {
-            candidates.push(link_path.to_path_buf());
+        let full_link =
+            if link_path.is_absolute() { link_path.to_path_buf() } else { source.join(link_path) };
+        if let (Some(parent), Some(link_name)) =
+            (full_link.parent(), full_link.file_name().and_then(std::ffi::OsStr::to_str))
+            && !link_name.is_empty()
+        {
+            scan_prefixed_symlinks(parent, link_name, &mut candidates);
         } else {
-            candidates.push(source.join(link_path));
+            candidates.push(full_link);
         }
     }
 
-    if let Ok(entries) = std::fs::read_dir(source) {
-        for entry in entries.take(DIR_ENTRIES_MAX).flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if name_str == "result" || name_str.starts_with("result-") {
-                candidates.push(entry.path());
-            }
-        }
-    }
+    scan_prefixed_symlinks(source, "result", &mut candidates);
 
     for candidate in candidates {
         if found.len() >= CACHE_PUSH_ROOT_PATHS_MAX {
@@ -525,6 +626,7 @@ fn collect_result_symlinks(source: &std::path::Path, extra_link: Option<&str>) -
     }
     found.sort();
     found.dedup();
+    assert!(found.len() <= CACHE_PUSH_ROOT_PATHS_MAX);
     found
 }
 
@@ -629,10 +731,12 @@ pub async fn discover_output_paths(
             if !source.join(crate::config::FLAKE_FILE_NAME).is_file() && flake_ref == "." {
                 return Ok((invocation, Vec::new()));
             }
+            let target_system =
+                invocation.system_override.as_deref().unwrap_or(nix_system.as_str());
             let (attr, expr) = if *all_systems {
                 (format!("{flake_ref}#checks"), ALL_SYSTEMS_CHECKS_OUTPUTS_APPLY_EXPR)
             } else {
-                (format!("{flake_ref}#checks.{}", nix_system.as_str()), CHECKS_OUTPUTS_APPLY_EXPR)
+                (format!("{flake_ref}#checks.{target_system}"), CHECKS_OUTPUTS_APPLY_EXPR)
             };
             let mut args = vec![
                 "--extra-experimental-features".to_owned(),
@@ -648,9 +752,10 @@ pub async fn discover_output_paths(
                 args.push("--store".to_owned());
                 args.push(store_uri.clone());
             }
-            args.push(attr);
             args.push("--apply".to_owned());
             args.push(expr.to_owned());
+            args.push("--".to_owned());
+            args.push(attr);
 
             let (status, stdout, stderr) = run_nix_capture(
                 &invocation.nix_binary,
@@ -677,7 +782,7 @@ pub async fn discover_output_paths(
                         break;
                     }
                     if is_valid_store_path(&path)
-                        && (uses_custom_store || std::path::Path::new(&path).exists())
+                        && (uses_custom_store || std::fs::symlink_metadata(&path).is_ok())
                     {
                         paths.push(path);
                     }
@@ -747,37 +852,126 @@ async fn query_closure_info(
     root_paths: &[String],
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<LocalPathInfo>, String> {
+    assert!(root_paths.len() <= CACHE_PUSH_ROOT_PATHS_MAX);
     if root_paths.is_empty() {
         return Ok(Vec::new());
     }
-    let mut args = vec![
-        "--extra-experimental-features".to_owned(),
-        "nix-command".to_owned(),
-        "path-info".to_owned(),
-        "--recursive".to_owned(),
-        "--json".to_owned(),
-    ];
-    if let Some(store_uri) = &invocation.store_uri {
-        args.push("--store".to_owned());
-        args.push(store_uri.clone());
-    }
-    args.push("--".to_owned());
-    args.extend(root_paths.iter().cloned());
+    let mut merged: std::collections::BTreeMap<String, LocalPathInfo> =
+        std::collections::BTreeMap::new();
+    for batch in root_paths.chunks(PATH_INFO_ROOT_BATCH_MAX) {
+        if shutdown.is_cancelled() {
+            return Err("cancelled by worker shutdown".to_owned());
+        }
+        let mut args = vec![
+            "--extra-experimental-features".to_owned(),
+            "nix-command".to_owned(),
+            "path-info".to_owned(),
+            "--recursive".to_owned(),
+            "--json".to_owned(),
+        ];
+        if let Some(store_uri) = &invocation.store_uri {
+            args.push("--store".to_owned());
+            args.push(store_uri.clone());
+        }
+        args.push("--".to_owned());
+        args.extend(batch.iter().cloned());
 
-    let (status, stdout, stderr) = run_nix_capture(
-        &invocation.nix_binary,
-        &args,
-        cwd,
-        env,
-        PATH_INFO_JSON_BYTES_MAX,
-        PATH_INFO_TIMEOUT,
-        shutdown,
-    )
-    .await?;
-    if !status.success() {
-        return Err(format!("nix path-info --recursive exited with {status}: {stderr}"));
+        let (status, stdout, stderr) = run_nix_capture(
+            &invocation.nix_binary,
+            &args,
+            cwd,
+            env,
+            PATH_INFO_JSON_BYTES_MAX,
+            PATH_INFO_TIMEOUT,
+            shutdown,
+        )
+        .await?;
+        if !status.success() {
+            return Err(format!("nix path-info --recursive exited with {status}: {stderr}"));
+        }
+        for entry in parse_path_info_json(&stdout)? {
+            if !merged.contains_key(&entry.store_path)
+                && merged.len() >= CACHE_PUSH_CLOSURE_PATHS_MAX
+            {
+                return Err(format!(
+                    "closure exceeded maximum {CACHE_PUSH_CLOSURE_PATHS_MAX} paths"
+                ));
+            }
+            merged.entry(entry.store_path.clone()).or_insert(entry);
+        }
     }
-    parse_path_info_json(&stdout)
+    assert!(merged.len() <= CACHE_PUSH_CLOSURE_PATHS_MAX);
+    Ok(merged.into_values().collect())
+}
+
+#[must_use]
+pub fn order_closure_dependencies_first(closure: &[LocalPathInfo]) -> Vec<usize> {
+    assert!(closure.len() <= CACHE_PUSH_CLOSURE_PATHS_MAX);
+    let count = closure.len();
+    if count == 0 {
+        return Vec::new();
+    }
+
+    let mut basename_to_index: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for (index, entry) in closure.iter().enumerate() {
+        let Some(basename) = entry.store_path.strip_prefix(NIX_STORE_PREFIX) else {
+            continue;
+        };
+        basename_to_index.insert(basename, index);
+    }
+
+    let mut in_degree = vec![0_usize; count];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (node, entry) in closure.iter().enumerate() {
+        for reference in &entry.references {
+            let Some(&dep) = basename_to_index.get(reference.as_str()) else {
+                continue;
+            };
+            if dep == node {
+                continue;
+            }
+            dependents[dep].push(node);
+            in_degree[node] += 1;
+        }
+    }
+
+    let mut ready: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    for (node, &degree) in in_degree.iter().enumerate() {
+        if degree == 0 {
+            ready.insert(node);
+        }
+    }
+
+    let mut visited = vec![false; count];
+    let mut ordered = Vec::with_capacity(count);
+    let mut fallback_cursor = 0_usize;
+    for _ in 0..count {
+        let next = if let Some(node) = ready.pop_first() {
+            node
+        } else {
+            while fallback_cursor < count && visited[fallback_cursor] {
+                fallback_cursor += 1;
+            }
+            assert!(fallback_cursor < count);
+            fallback_cursor
+        };
+        assert!(!visited[next]);
+        visited[next] = true;
+        ordered.push(next);
+        for &dependent in &dependents[next] {
+            if visited[dependent] {
+                continue;
+            }
+            assert!(in_degree[dependent] > 0);
+            in_degree[dependent] -= 1;
+            if in_degree[dependent] == 0 {
+                ready.insert(dependent);
+            }
+        }
+    }
+    assert_eq!(ordered.len(), count);
+    ordered
 }
 
 struct TempFileGuard {
@@ -858,51 +1052,99 @@ struct CompressedNar {
     file_size: u64,
 }
 
-type StderrJoin = std::thread::JoinHandle<Result<Vec<u8>, std::io::Error>>;
-
-struct DumpChildGuard {
-    child: Option<std::process::Child>,
-    stderr_thread: Option<StderrJoin>,
+enum CompressChunk {
+    Data(Vec<u8>),
+    Finish,
 }
 
-impl DumpChildGuard {
-    fn wait_and_collect(mut self) -> Result<(std::process::ExitStatus, String), std::io::Error> {
-        let mut child =
-            self.child.take().unwrap_or_else(|| unreachable!("DumpChildGuard owns child"));
-        let status = child.wait()?;
-        let stderr = self
-            .stderr_thread
-            .take()
-            .and_then(|handle| handle.join().ok())
-            .and_then(Result::ok)
-            .map_or_default(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned());
-        Ok((status, stderr))
-    }
-}
-
-impl Drop for DumpChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            drop(child.kill());
-            drop(child.wait());
+fn compress_nar_blocking(
+    tmp_dir: &std::path::Path,
+    store_path: &str,
+    expected_nar_sha256: [u8; SHA256_BYTES],
+    expected_nar_size: u64,
+    mut chunks: tokio::sync::mpsc::Receiver<CompressChunk>,
+) -> Result<CompressedNar, String> {
+    assert!(expected_nar_size > 0);
+    assert!(expected_nar_size <= CACHE_NAR_UNCOMPRESSED_BYTES_MAX);
+    let (file_guard, temp_file) = TempFileGuard::create(tmp_dir)
+        .map_err(|error| format!("{store_path}: creating temporary upload file: {error}"))?;
+    let writer = HashingFileWriter::new(temp_file, CACHE_NAR_BYTES_MAX);
+    let mut encoder = zstd::stream::write::Encoder::new(writer, ZSTD_COMPRESSION_LEVEL)
+        .map_err(|error| format!("{store_path}: initializing zstd encoder: {error}"))?;
+    let mut nar_hasher = sha2::Sha256::new();
+    let mut nar_size: u64 = 0;
+    let mut finished = false;
+    while let Some(item) = chunks.blocking_recv() {
+        match item {
+            CompressChunk::Data(chunk) => {
+                assert_ne!(chunk.len(), 0);
+                let count_u64 = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+                nar_size = nar_size.saturating_add(count_u64);
+                if nar_size > expected_nar_size {
+                    return Err(format!(
+                        "{store_path}: dumped NAR exceeded expected size {expected_nar_size}"
+                    ));
+                }
+                nar_hasher.update(&chunk);
+                encoder
+                    .write_all(&chunk)
+                    .map_err(|error| format!("{store_path}: compressing NAR: {error}"))?;
+            },
+            CompressChunk::Finish => {
+                finished = true;
+                break;
+            },
         }
-        if let Some(handle) = self.stderr_thread.take() {
-            drop(handle.join());
-        }
     }
+    if !finished {
+        return Err(format!("{store_path}: NAR dump aborted before completion"));
+    }
+    let hashing_writer = encoder
+        .finish()
+        .map_err(|error| format!("{store_path}: finalizing zstd stream: {error}"))?;
+    let (file_sha256, file_size) = hashing_writer
+        .finish()
+        .map_err(|error| format!("{store_path}: syncing compressed NAR: {error}"))?;
+    let computed_nar_sha256: [u8; SHA256_BYTES] = nar_hasher.finalize().into();
+    if computed_nar_sha256 != expected_nar_sha256 || nar_size != expected_nar_size {
+        return Err(format!(
+            "{store_path}: dumped NAR hash/size did not match nix path-info metadata"
+        ));
+    }
+    if file_size == 0 || file_size > CACHE_NAR_BYTES_MAX {
+        return Err(format!("{store_path}: compressed NAR size {file_size} out of bounds"));
+    }
+    assert_eq!(nar_size, expected_nar_size);
+    Ok(CompressedNar { temp_file: file_guard, file_sha256, file_size })
 }
 
-fn dump_and_compress_blocking(
+async fn abort_dump_and_compress(
+    chunk_tx: tokio::sync::mpsc::Sender<CompressChunk>,
+    child: &mut tokio::process::Child,
+    group: Option<rustix::process::Pid>,
+    stderr_task: tokio::task::JoinHandle<Result<(Vec<u8>, bool), std::io::Error>>,
+    compressor: tokio::task::JoinHandle<Result<CompressedNar, String>>,
+) {
+    drop(chunk_tx);
+    kill_and_reap(child, group).await;
+    stderr_task.abort();
+    drop(stderr_task.await);
+    drop(tokio::time::timeout(COMPRESSOR_CLEANUP_WAIT, compressor).await);
+}
+
+async fn dump_and_compress(
     nix_binary: &str,
     store_uri: Option<&str>,
     env: &[(String, String)],
     tmp_dir: &std::path::Path,
     info: &LocalPathInfo,
+    deadline: tokio::time::Instant,
+    shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<CompressedNar, String> {
-    let (file_guard, temp_file) = TempFileGuard::create(tmp_dir)
-        .map_err(|error| format!("{}: creating temporary upload file: {error}", info.store_path))?;
+    assert!(info.nar_size > 0);
+    assert!(info.nar_size <= CACHE_NAR_UNCOMPRESSED_BYTES_MAX);
 
-    let mut command = std::process::Command::new(nix_binary);
+    let mut command = tokio::process::Command::new(nix_binary);
     command.args(["--extra-experimental-features", "nix-command", "store", "dump-path"]);
     if let Some(uri) = store_uri {
         command.args(["--store", uri]);
@@ -913,101 +1155,151 @@ fn dump_and_compress_blocking(
         .envs(env.iter().map(|(key, value)| (key.as_str(), value.as_str())))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true);
 
     let mut child = command.spawn().map_err(|error| {
         format!("{}: failed to spawn '{nix_binary} store dump-path': {error}", info.store_path)
     })?;
+    let group =
+        child.id().and_then(|id| i32::try_from(id).ok()).and_then(rustix::process::Pid::from_raw);
     let mut stdout_pipe = child
         .stdout
         .take()
         .ok_or_else(|| format!("{}: nix store dump-path missing stdout pipe", info.store_path))?;
-    let stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| format!("{}: nix store dump-path missing stderr pipe", info.store_path))?;
-    let stderr_thread = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let limit = u64::try_from(STDERR_BYTES_MAX).unwrap_or(u64::MAX);
-        stderr_pipe.take(limit).read_to_end(&mut out)?;
-        Ok(out)
+    let stderr_pipe = child.stderr.take();
+    let stderr_task = tokio::spawn(read_bounded_stream(stderr_pipe, STDERR_BYTES_MAX));
+
+    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel(UPLOAD_CHANNEL_BUFFER);
+    let tmp_dir_owned = tmp_dir.to_path_buf();
+    let store_path_owned = info.store_path.clone();
+    let expected_nar_sha256 = info.nar_sha256;
+    let expected_nar_size = info.nar_size;
+    let compressor = tokio::task::spawn_blocking(move || {
+        compress_nar_blocking(
+            &tmp_dir_owned,
+            &store_path_owned,
+            expected_nar_sha256,
+            expected_nar_size,
+            chunk_rx,
+        )
     });
-    let guard = DumpChildGuard { child: Some(child), stderr_thread: Some(stderr_thread) };
 
-    let writer = HashingFileWriter::new(temp_file, CACHE_NAR_BYTES_MAX);
-    let mut encoder = zstd::stream::write::Encoder::new(writer, ZSTD_COMPRESSION_LEVEL)
-        .map_err(|error| format!("{}: initializing zstd encoder: {error}", info.store_path))?;
-    let mut nar_hasher = sha2::Sha256::new();
-    let mut nar_size: u64 = 0;
     let mut buffer = vec![0_u8; DUMP_BUFFER_BYTES];
-    let mut eintr_retries: u32 = 0;
-
+    let mut dumped_bytes: u64 = 0;
+    let mut compressor_closed_early = false;
     loop {
-        let count = match stdout_pipe.read(&mut buffer) {
-            Ok(read) => {
-                eintr_retries = 0;
-                read
+        let read_res = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {
+                abort_dump_and_compress(chunk_tx, &mut child, group, stderr_task, compressor).await;
+                return Err("cancelled by worker shutdown".to_owned());
             },
-            Err(error)
-                if error.kind() == std::io::ErrorKind::Interrupted
-                    && eintr_retries < EINTR_RETRIES_MAX =>
-            {
-                eintr_retries += 1;
-                continue;
+            () = tokio::time::sleep_until(deadline) => {
+                abort_dump_and_compress(chunk_tx, &mut child, group, stderr_task, compressor).await;
+                return Err(format!("{}: nix store dump-path timed out", info.store_path));
             },
+            res = stdout_pipe.read(&mut buffer) => res,
+        };
+        let count = match read_res {
+            Ok(0) => break,
+            Ok(count) => count,
             Err(error) => {
+                abort_dump_and_compress(chunk_tx, &mut child, group, stderr_task, compressor).await;
                 return Err(format!("{}: reading nix store dump-path: {error}", info.store_path));
             },
         };
-        if count == 0 {
-            break;
-        }
         let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
-        nar_size = nar_size.saturating_add(count_u64);
-        if nar_size > CACHE_NAR_UNCOMPRESSED_BYTES_MAX {
+        dumped_bytes = dumped_bytes.saturating_add(count_u64);
+        if dumped_bytes > expected_nar_size {
+            abort_dump_and_compress(chunk_tx, &mut child, group, stderr_task, compressor).await;
             return Err(format!(
-                "{}: dumped NAR exceeds maximum uncompressed size \
-                 {CACHE_NAR_UNCOMPRESSED_BYTES_MAX}",
+                "{}: dumped NAR exceeded expected size {expected_nar_size}",
                 info.store_path
             ));
         }
-        let chunk = &buffer[..count];
-        nar_hasher.update(chunk);
-        encoder
-            .write_all(chunk)
-            .map_err(|error| format!("{}: compressing NAR: {error}", info.store_path))?;
+        let sent = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {
+                abort_dump_and_compress(chunk_tx, &mut child, group, stderr_task, compressor).await;
+                return Err("cancelled by worker shutdown".to_owned());
+            },
+            () = tokio::time::sleep_until(deadline) => {
+                abort_dump_and_compress(chunk_tx, &mut child, group, stderr_task, compressor).await;
+                return Err(format!("{}: compressing NAR timed out", info.store_path));
+            },
+            res = chunk_tx.send(CompressChunk::Data(buffer[..count].to_vec())) => res,
+        };
+        if sent.is_err() {
+            compressor_closed_early = true;
+            break;
+        }
     }
     drop(stdout_pipe);
 
-    let hashing_writer = encoder
-        .finish()
-        .map_err(|error| format!("{}: finalizing zstd stream: {error}", info.store_path))?;
-    let (file_sha256, file_size) = hashing_writer
-        .finish()
-        .map_err(|error| format!("{}: syncing compressed NAR: {error}", info.store_path))?;
+    if !compressor_closed_early {
+        let finished = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {
+                abort_dump_and_compress(chunk_tx, &mut child, group, stderr_task, compressor).await;
+                return Err("cancelled by worker shutdown".to_owned());
+            },
+            () = tokio::time::sleep_until(deadline) => {
+                abort_dump_and_compress(chunk_tx, &mut child, group, stderr_task, compressor).await;
+                return Err(format!("{}: finalizing compressed NAR timed out", info.store_path));
+            },
+            res = chunk_tx.send(CompressChunk::Finish) => res,
+        };
+        drop(finished);
+    }
+    drop(chunk_tx);
 
-    let (status, stderr) = guard.wait_and_collect().map_err(|error| {
+    let status = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => {
+            kill_and_reap(&mut child, group).await;
+            stderr_task.abort();
+            drop(stderr_task.await);
+            drop(tokio::time::timeout(COMPRESSOR_CLEANUP_WAIT, compressor).await);
+            return Err("cancelled by worker shutdown".to_owned());
+        },
+        () = tokio::time::sleep_until(deadline) => {
+            kill_and_reap(&mut child, group).await;
+            stderr_task.abort();
+            drop(stderr_task.await);
+            drop(tokio::time::timeout(COMPRESSOR_CLEANUP_WAIT, compressor).await);
+            return Err(format!("{}: waiting for nix store dump-path timed out", info.store_path));
+        },
+        res = child.wait() => res,
+    };
+    let status = status.map_err(|error| {
         format!("{}: waiting for nix store dump-path: {error}", info.store_path)
     })?;
+    let stderr = tokio::time::timeout(COMPRESSOR_CLEANUP_WAIT, stderr_task)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(Result::ok)
+        .map_or_default(|(bytes, _)| String::from_utf8_lossy(&bytes).trim().to_owned());
     if !status.success() {
+        drop(tokio::time::timeout(COMPRESSOR_CLEANUP_WAIT, compressor).await);
         return Err(format!(
             "{}: nix store dump-path exited with {status}: {stderr}",
             info.store_path
         ));
     }
 
-    let computed_nar_sha256: [u8; SHA256_BYTES] = nar_hasher.finalize().into();
-    if computed_nar_sha256 != info.nar_sha256 || nar_size != info.nar_size {
-        return Err(format!(
-            "{}: dumped NAR hash/size did not match nix path-info metadata",
-            info.store_path
-        ));
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => Err("cancelled by worker shutdown".to_owned()),
+        () = tokio::time::sleep_until(deadline) => {
+            Err(format!("{}: finalizing compressed NAR timed out", info.store_path))
+        },
+        res = compressor => {
+            res.map_err(|error| format!("NAR dump/compress task failed: {error}"))?
+        },
     }
-    if file_size == 0 || file_size > CACHE_NAR_BYTES_MAX {
-        return Err(format!("{}: compressed NAR size {file_size} out of bounds", info.store_path));
-    }
-
-    Ok(CompressedNar { temp_file: file_guard, file_sha256, file_size })
 }
 
 struct ReceiverStream<T> {
@@ -1034,6 +1326,9 @@ async fn upload_single_nar(
     timeout: std::time::Duration,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<crate::proto::UploadNarResponse, String> {
+    assert!(compressed.file_size > 0);
+    assert!(compressed.file_size <= CACHE_NAR_BYTES_MAX);
+    let expected_file_size = compressed.file_size;
     let metadata = crate::proto::UploadNarMetadata {
         cache: cache_name.to_owned(),
         job_id,
@@ -1071,7 +1366,17 @@ async fn upload_single_nar(
         }
         let mut reader = file;
         let mut buf = vec![0_u8; UPLOAD_NAR_CHUNK_BYTES];
+        let mut chunks_sent: u32 = 0;
+        let mut bytes_sent: u64 = 0;
         loop {
+            if chunks_sent >= UPLOAD_NAR_CHUNKS_MAX {
+                tracing::warn!(
+                    store_path = store_path_for_log,
+                    max_chunks = UPLOAD_NAR_CHUNKS_MAX,
+                    "aborting NAR upload stream after exceeding chunk limit"
+                );
+                return;
+            }
             let read = tokio::select! {
                 biased;
                 () = feeder_shutdown.cancelled() => return,
@@ -1080,6 +1385,18 @@ async fn upload_single_nar(
             match read {
                 Ok(0) => break,
                 Ok(count) => {
+                    let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
+                    bytes_sent = bytes_sent.saturating_add(count_u64);
+                    if bytes_sent > expected_file_size {
+                        tracing::warn!(
+                            store_path = store_path_for_log,
+                            bytes_sent,
+                            expected_file_size,
+                            "compressed NAR file grew past expected file_size while streaming"
+                        );
+                        return;
+                    }
+                    chunks_sent += 1;
                     let msg = crate::proto::UploadNarRequest {
                         payload: Some(crate::proto::upload_nar_request::Payload::Chunk(
                             buf[..count].to_vec(),
@@ -1128,6 +1445,7 @@ pub async fn push_closure(
     closure: &[LocalPathInfo],
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<PushSummary, String> {
+    assert!(closure.len() <= CACHE_PUSH_CLOSURE_PATHS_MAX);
     let mut summary = PushSummary {
         root_paths: 0,
         closure_paths: closure.len(),
@@ -1150,6 +1468,8 @@ pub async fn push_closure(
         if remaining.is_zero() {
             return Err("cache push deadline exceeded during QueryMissingPaths".to_owned());
         }
+        let batch_paths: std::collections::BTreeSet<&str> =
+            batch.iter().map(|entry| entry.store_path.as_str()).collect();
         let mut request = tonic::Request::new(crate::proto::QueryMissingPathsRequest {
             cache: cache_name.to_owned(),
             store_paths: batch.iter().map(|entry| entry.store_path.clone()).collect(),
@@ -1165,7 +1485,9 @@ pub async fn push_closure(
             },
         };
         for path in response.missing_store_paths {
-            missing_set.insert(path);
+            if batch_paths.contains(path.as_str()) {
+                missing_set.insert(path);
+            }
         }
     }
 
@@ -1174,7 +1496,9 @@ pub async fn push_closure(
         return Ok(summary);
     }
 
-    for info in closure {
+    let upload_order = order_closure_dependencies_first(closure);
+    for index in upload_order {
+        let info = &closure[index];
         if !missing_set.contains(&info.store_path) {
             continue;
         }
@@ -1186,22 +1510,16 @@ pub async fn push_closure(
             return Err("cache push deadline exceeded".to_owned());
         }
 
-        let nix_bin = invocation.nix_binary.clone();
-        let store_uri = invocation.store_uri.clone();
-        let env_clone = env.to_vec();
-        let tmp_dir_clone = tmp_dir.to_path_buf();
-        let info_clone = info.clone();
-        let compressed = tokio::task::spawn_blocking(move || {
-            dump_and_compress_blocking(
-                &nix_bin,
-                store_uri.as_deref(),
-                &env_clone,
-                &tmp_dir_clone,
-                &info_clone,
-            )
-        })
-        .await
-        .map_err(|error| format!("NAR dump/compress task failed: {error}"))??;
+        let compressed = dump_and_compress(
+            &invocation.nix_binary,
+            invocation.store_uri.as_deref(),
+            env,
+            tmp_dir,
+            info,
+            deadline,
+            shutdown,
+        )
+        .await?;
 
         let next_total_bytes = summary.bytes_uploaded.saturating_add(compressed.file_size);
         if next_total_bytes > CACHE_PUSH_BYTES_MAX {
@@ -1232,10 +1550,19 @@ pub async fn push_closure(
         .await?;
         drop(compressed);
 
-        if response.created {
-            summary.uploaded += 1;
-        } else if response.already_present {
-            summary.already_present += 1;
+        match response.outcome {
+            Some(crate::proto::upload_nar_response::Outcome::Created(())) => {
+                summary.uploaded += 1;
+            },
+            Some(crate::proto::upload_nar_response::Outcome::AlreadyPresent(())) => {
+                summary.already_present += 1;
+            },
+            None => {
+                return Err(format!(
+                    "{}: server returned UploadNarResponse without outcome",
+                    info.store_path
+                ));
+            },
         }
         summary.bytes_uploaded = summary.bytes_uploaded.saturating_add(response.bytes_received);
     }
@@ -1313,6 +1640,8 @@ mod tests {
             "nix-command flakes",
             "--store",
             "local?root=/tmp/store",
+            "--system",
+            "aarch64-linux",
             "flake",
             "check",
             "--impure",
@@ -1321,6 +1650,7 @@ mod tests {
         ]));
         assert_eq!(check_store.nix_binary, "/usr/bin/nix");
         assert_eq!(check_store.store_uri.as_deref(), Some("local?root=/tmp/store"));
+        assert_eq!(check_store.system_override.as_deref(), Some("aarch64-linux"));
         assert!(check_store.impure);
         assert_eq!(
             check_store.kind,
@@ -1535,13 +1865,17 @@ mod tests {
         assert_eq!(closure[1].store_path, root_path);
         assert_eq!(closure[1].references, vec!["11111111111111111111111111111111-worker-leaf"]);
 
-        let compressed = crate::cache_push::dump_and_compress_blocking(
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let compressed = crate::cache_push::dump_and_compress(
             &invocation.nix_binary,
             invocation.store_uri.as_deref(),
             &env,
             &tmp_dir,
             &closure[1],
+            deadline,
+            &shutdown,
         )
+        .await
         .unwrap();
         let temp_path = compressed.temp_file.path().to_path_buf();
         let zst_bytes = std::fs::read(&temp_path).unwrap();
@@ -1553,7 +1887,70 @@ mod tests {
         drop(compressed);
         assert!(!temp_path.exists());
 
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        cancelled.cancel();
+        let cancelled_res = crate::cache_push::dump_and_compress(
+            &invocation.nix_binary,
+            invocation.store_uri.as_deref(),
+            &env,
+            &tmp_dir,
+            &closure[1],
+            deadline,
+            &cancelled,
+        )
+        .await;
+        assert!(cancelled_res.is_err());
+        assert_eq!(std::fs::read_dir(&tmp_dir).unwrap().count(), 0);
+
         make_writable(&root);
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn orders_closure_dependencies_before_dependents_including_self_refs_and_cycles() {
+        let make = |path: &str, refs: &[&str]| crate::cache_push::LocalPathInfo {
+            store_path: path.to_owned(),
+            nar_sha256: [1_u8; 32],
+            nar_size: 16,
+            references: refs.iter().map(|item| (*item).to_owned()).collect(),
+            deriver: None,
+            signatures: Vec::new(),
+            ca: None,
+        };
+        let root_base = "00000000000000000000000000000000-root";
+        let mid_base = "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm-mid";
+        let leaf_base = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-leaf";
+        let closure = vec![
+            make(&format!("/nix/store/{root_base}"), &[root_base, mid_base, leaf_base]),
+            make(&format!("/nix/store/{mid_base}"), &[leaf_base]),
+            make(&format!("/nix/store/{leaf_base}"), &[leaf_base]),
+        ];
+        let order = crate::cache_push::order_closure_dependencies_first(&closure);
+        assert_eq!(order, vec![2, 1, 0]);
+
+        let cyc_a = "11111111111111111111111111111111-a";
+        let cyc_b = "22222222222222222222222222222222-b";
+        let cyclic = vec![
+            make(&format!("/nix/store/{cyc_a}"), &[cyc_b]),
+            make(&format!("/nix/store/{cyc_b}"), &[cyc_a]),
+        ];
+        let cyc_order = crate::cache_push::order_closure_dependencies_first(&cyclic);
+        assert_eq!(cyc_order, vec![0, 1]);
+    }
+
+    #[test]
+    fn collects_multi_output_custom_out_link_symlinks() {
+        let root =
+            std::env::temp_dir().join(format!("garimpo-worker-outlink-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let out_path = "/nix/store/11111111111111111111111111111111-pkg-out";
+        let dev_path = "/nix/store/22222222222222222222222222222222-pkg-dev";
+        std::os::unix::fs::symlink(out_path, root.join("custom")).unwrap();
+        std::os::unix::fs::symlink(dev_path, root.join("custom-dev")).unwrap();
+
+        let found = crate::cache_push::collect_result_symlinks(&root, Some("custom"));
+        assert_eq!(found, vec![out_path, dev_path]);
+
         drop(std::fs::remove_dir_all(&root));
     }
 }

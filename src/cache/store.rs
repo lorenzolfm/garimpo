@@ -413,6 +413,8 @@ fn verify_zstd_nar_file(
     expected_nar_sha256: database::types::Sha256Digest,
     expected_nar_size: u64,
 ) -> Result<(), features::nix_cache::NarWriteError> {
+    assert!(expected_nar_size > 0);
+    assert!(expected_nar_size <= features::nix_cache::CACHE_NAR_UNCOMPRESSED_BYTES_MAX);
     let file = std::fs::File::open(temp_path)
         .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
     let mut decoder = zstd::stream::read::Decoder::new(file).map_err(|error| {
@@ -444,6 +446,7 @@ fn verify_zstd_nar_file(
         if read == 0 {
             break;
         }
+        assert!(read <= buffer.len());
         let chunk_len = u64::try_from(read).unwrap_or(u64::MAX);
         total = total.saturating_add(chunk_len);
         if total > features::nix_cache::CACHE_NAR_UNCOMPRESSED_BYTES_MAX {
@@ -464,6 +467,7 @@ fn verify_zstd_nar_file(
             "decompressed NAR size {total} does not match declared nar_size {expected_nar_size}"
         )));
     }
+    assert_eq!(total, expected_nar_size);
     let digest: [u8; database::types::SHA256_BYTES] = hasher.finalize().into();
     if database::types::Sha256Digest::from(digest) != expected_nar_sha256 {
         return Err(features::nix_cache::NarWriteError::InvalidData(
@@ -485,6 +489,8 @@ fn receive_and_store_nar_blocking(
         .unwrap_or_else(|_| unreachable!("PositiveBigint is strictly positive"));
     let expected_file_size_u64 = u64::try_from(*expected_file_size)
         .unwrap_or_else(|_| unreachable!("PositiveBigint is strictly positive"));
+    assert!(expected_nar_size_u64 > 0);
+    assert!(expected_file_size_u64 > 0);
     if expected_file_size_u64 > features::nix_cache::CACHE_NAR_BYTES_MAX {
         return Err(features::nix_cache::NarWriteError::TooLarge {
             size_bytes: expected_file_size_u64,
@@ -504,11 +510,17 @@ fn receive_and_store_nar_blocking(
     let mut guard = TempFileGuard::new(temp_path);
 
     let mut file_hasher = sha2::Sha256::new();
+    let mut chunks_received: u32 = 0;
     let mut total_compressed: u64 = 0;
     let mut finished = false;
     while let Some(item) = chunks.blocking_recv() {
         match item {
             features::nix_cache::NarUploadChunk::Data(chunk) => {
+                if chunks_received >= features::nix_cache::UPLOAD_NAR_CHUNKS_MAX {
+                    return Err(features::nix_cache::NarWriteError::InvalidData(
+                        "upload exceeded maximum chunk count".to_owned(),
+                    ));
+                }
                 if chunk.is_empty() || chunk.len() > features::nix_cache::UPLOAD_NAR_CHUNK_BYTES_MAX
                 {
                     return Err(features::nix_cache::NarWriteError::InvalidData(
@@ -528,6 +540,7 @@ fn receive_and_store_nar_blocking(
                         "uploaded bytes exceed declared file_size".to_owned(),
                     ));
                 }
+                chunks_received += 1;
                 temp_file
                     .write_all(&chunk)
                     .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
@@ -549,6 +562,8 @@ fn receive_and_store_nar_blocking(
             "uploaded {total_compressed} bytes, expected file_size {expected_file_size_u64}"
         )));
     }
+    assert_eq!(total_compressed, expected_file_size_u64);
+    assert!(chunks_received <= features::nix_cache::UPLOAD_NAR_CHUNKS_MAX);
     let file_digest: [u8; database::types::SHA256_BYTES] = file_hasher.finalize().into();
     if database::types::Sha256Digest::from(file_digest) != expected_file_sha256 {
         return Err(features::nix_cache::NarWriteError::InvalidData(

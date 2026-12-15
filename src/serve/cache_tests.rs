@@ -924,6 +924,44 @@ async fn worker_grpc_cache_push_enforces_trust_auth_validation_concurrency_and_s
         .unwrap_err();
     assert_eq!(bad_nar_hash_err.code(), tonic::Code::InvalidArgument);
 
+    let mut trailing_garbage = compressed_nar.clone();
+    trailing_garbage.extend_from_slice(b"trailing-garbage");
+    let trailing_meta =
+        upload_metadata("main", job_id, path_one, &raw_nar, &trailing_garbage, Vec::new());
+    let trailing_err = harness
+        .worker
+        .upload_nar(bearer_request(
+            tokio_stream::iter(upload_stream_messages(trailing_meta, &trailing_garbage, 16)),
+            &bearer_a,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(trailing_err.code(), tonic::Code::InvalidArgument);
+
+    let mut empty_deriver_meta = valid_meta.clone();
+    empty_deriver_meta.deriver = Some(String::new());
+    let empty_deriver_err = harness
+        .worker
+        .upload_nar(bearer_request(
+            tokio_stream::iter(upload_stream_messages(empty_deriver_meta, &compressed_nar, 16)),
+            &bearer_a,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(empty_deriver_err.code(), tonic::Code::InvalidArgument);
+
+    let mut empty_ca_meta = valid_meta.clone();
+    empty_ca_meta.ca = Some(String::new());
+    let empty_ca_err = harness
+        .worker
+        .upload_nar(bearer_request(
+            tokio_stream::iter(upload_stream_messages(empty_ca_meta, &compressed_nar, 16)),
+            &bearer_a,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(empty_ca_err.code(), tonic::Code::InvalidArgument);
+
     let tmp_dir = harness.cache_dir.as_ref().unwrap().join("nar").join(".tmp");
     assert_eq!(std::fs::read_dir(&tmp_dir).unwrap().count(), 0);
 
@@ -937,8 +975,16 @@ async fn worker_grpc_cache_push_enforces_trust_auth_validation_concurrency_and_s
     );
     let first_reply = first_outcome.unwrap().into_inner();
     let second_reply = second_outcome.unwrap().into_inner();
-    assert!(first_reply.created || second_reply.created);
-    assert!(!(first_reply.created && second_reply.created));
+    let first_created = matches!(
+        first_reply.outcome,
+        Some(crate::proto::upload_nar_response::Outcome::Created(()))
+    );
+    let second_created = matches!(
+        second_reply.outcome,
+        Some(crate::proto::upload_nar_response::Outcome::Created(()))
+    );
+    assert!(first_created || second_created);
+    assert!(!(first_created && second_created));
 
     let meta_two = upload_metadata("main", job_id, path_two, &raw_nar, &compressed_nar, Vec::new());
     let resp_two = harness
@@ -950,8 +996,7 @@ async fn worker_grpc_cache_push_enforces_trust_auth_validation_concurrency_and_s
         .await
         .unwrap()
         .into_inner();
-    assert!(resp_two.created);
-    assert!(!resp_two.already_present);
+    assert_eq!(resp_two.outcome, Some(crate::proto::upload_nar_response::Outcome::Created(())));
     assert_eq!(resp_two.bytes_received, u64::try_from(compressed_nar.len()).unwrap());
 
     let nar_rows: i64 =
@@ -989,8 +1034,10 @@ async fn worker_grpc_cache_push_enforces_trust_auth_validation_concurrency_and_s
         .await
         .unwrap()
         .into_inner();
-    assert!(!reupload.created);
-    assert!(reupload.already_present);
+    assert_eq!(
+        reupload.outcome,
+        Some(crate::proto::upload_nar_response::Outcome::AlreadyPresent(()))
+    );
     assert_eq!(reupload.bytes_received, 0);
 
     let router = harness.cache_router.as_ref().unwrap();
@@ -1150,7 +1197,7 @@ async fn worker_grpc_cache_push_enforces_per_run_limits_and_disabled_store() {
         .await
         .unwrap()
         .into_inner();
-    assert!(up1.created);
+    assert_eq!(up1.outcome, Some(crate::proto::upload_nar_response::Outcome::Created(())));
 
     let m2 = upload_metadata("main", ok_job, path_b, &raw, &zst, Vec::new());
     let up_exhausted = harness

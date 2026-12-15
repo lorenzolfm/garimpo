@@ -202,7 +202,9 @@ message UploadNarRequest {
 }
 
 message UploadNarResponse {
-  bool created = 1;
-  bool already_present = 2;
+  oneof outcome {
+    google.protobuf.Empty created = 1;
+    google.protobuf.Empty already_present = 2;
+  }
   uint64 bytes_received = 3;
 }

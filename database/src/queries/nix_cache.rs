@@ -259,7 +259,7 @@ pub async fn find_present_store_hashes(
     if store_hashes.is_empty() {
         return Ok(Vec::new());
     }
-    crate::schema::nix_cache_narinfos::table
+    let present = crate::schema::nix_cache_narinfos::table
         .inner_join(
             crate::schema::nix_caches::table
                 .on(crate::schema::nix_cache_narinfos::cache_id.eq(crate::schema::nix_caches::id)),
@@ -268,7 +268,9 @@ pub async fn find_present_store_hashes(
         .filter(crate::schema::nix_cache_narinfos::store_hash.eq_any(store_hashes))
         .select(crate::schema::nix_cache_narinfos::store_hash)
         .load_at_most(connection, QUERY_MISSING_PATHS_MAX)
-        .await
+        .await?;
+    assert!(present.len() <= store_hashes.len());
+    Ok(present)
 }
 
 pub async fn record_narinfo(
