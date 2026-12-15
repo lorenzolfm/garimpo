@@ -12,6 +12,7 @@
     insightStateTone,
     metricLabel,
     windowOptions,
+    workerSeriesStyle,
     type InsightEvaluationView,
     type InsightMetricName,
     type InsightView,
@@ -45,12 +46,16 @@
             label: "p50",
             color: "#38bdf8",
             values: perf.runDurationDaily.map((d) => d.p50Seconds),
+            dashPattern: "solid",
+            markerShape: "circle",
           },
           {
             label: "p95",
             color: "#fbbf24",
             values: perf.runDurationDaily.map((d) => d.p95Seconds),
             dashed: true,
+            dashPattern: "dashed",
+            markerShape: "diamond",
           },
         ]
       : [],
@@ -66,12 +71,16 @@
             label: "p50",
             color: "#34d399",
             values: perf.queueWaitDaily.map((d) => d.p50Seconds),
+            dashPattern: "solid",
+            markerShape: "circle",
           },
           {
             label: "p95",
             color: "#f59e0b",
             values: perf.queueWaitDaily.map((d) => d.p95Seconds),
             dashed: true,
+            dashPattern: "dashed",
+            markerShape: "diamond",
           },
         ]
       : [],
@@ -87,11 +96,15 @@
             label: "infra",
             color: "#fbbf24",
             values: perf.failureRateDaily.map((d) => d.infraFailureRate),
+            dashPattern: "solid",
+            markerShape: "circle",
           },
           {
             label: "code",
             color: "#fb7185",
             values: perf.failureRateDaily.map((d) => d.codeFailureRate),
+            dashPattern: "dashed",
+            markerShape: "square",
           },
         ]
       : [],
@@ -111,6 +124,8 @@
             label: "flaky rate",
             color: "#c084fc",
             values: perf.flakyRateDaily.map((d) => d.flakyRate),
+            dashPattern: "solid",
+            markerShape: "triangle",
           },
         ]
       : [],
@@ -126,12 +141,16 @@
             label: "p50",
             color: "#38bdf8",
             values: activeCheck.daily.map((d) => d.p50Seconds),
+            dashPattern: "solid",
+            markerShape: "circle",
           },
           {
             label: "p95",
             color: "#fbbf24",
             values: activeCheck.daily.map((d) => d.p95Seconds),
             dashed: true,
+            dashPattern: "dashed",
+            markerShape: "diamond",
           },
         ]
       : [],
@@ -149,19 +168,23 @@
     ),
   );
 
-  const WORKER_COLORS = ["#34d399", "#38bdf8", "#fbbf24", "#c084fc", "#fb7185"];
   const workerDates = $derived(perf?.workerUtilisation[0]?.daily.map((d) => d.date) ?? []);
   const workerSeries: ChartSeries[] = $derived(
     perf
-      ? perf.workerUtilisation.map((worker, idx) => ({
-          key: worker.workerId,
-          label:
-            worker.status === "revoked"
-              ? `${worker.workerName} (revoked #${worker.workerId})`
-              : worker.workerName,
-          color: WORKER_COLORS[idx % WORKER_COLORS.length],
-          values: worker.daily.map((d) => d.utilisation),
-        }))
+      ? perf.workerUtilisation.map((worker, idx) => {
+          const style = workerSeriesStyle(idx);
+          return {
+            key: worker.workerId,
+            label:
+              worker.status === "revoked"
+                ? `${worker.workerName} (revoked #${worker.workerId})`
+                : worker.workerName,
+            color: style.color,
+            dashPattern: style.dashPattern,
+            markerShape: style.markerShape,
+            values: worker.daily.map((d) => d.utilisation),
+          };
+        })
       : [],
   );
   const WORKER_METRICS: readonly InsightMetricName[] = ["worker_utilisation"];

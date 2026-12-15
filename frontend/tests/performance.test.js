@@ -92,6 +92,107 @@ describe("performance helpers", () => {
     assert.equal(annotations[0].label, "#76");
     assert.equal(annotations[0].xRatio, 0.5);
     assert.equal(annotations[0].state, "improved");
+    assert.equal(annotations[0].title, "Cache rust deps");
+    assert.equal(annotations[0].before, "3m 00s");
+    assert.equal(annotations[0].after, "1m 30s");
+    assert.equal(annotations[0].delta, "-50.0%");
+  });
+
+  it("clamps edge annotations and staggers or clusters collisions deterministically", () => {
+    const startAndEnd = perfLib.layoutAnnotations([
+      {
+        insightId: "1",
+        date: "2026-11-20",
+        xRatio: 0,
+        label: "#10",
+        tooltip: "Start",
+        state: "open",
+      },
+      {
+        insightId: "2",
+        date: "2026-12-19",
+        xRatio: 1,
+        label: "#51",
+        tooltip: "End",
+        state: "improved",
+      },
+    ]);
+    assert.equal(startAndEnd.rowCount, 1);
+    assert.equal(startAndEnd.items[0].align, "left");
+    assert.equal(startAndEnd.items[0].xPct, 0);
+    assert.equal(startAndEnd.items[1].align, "right");
+    assert.equal(startAndEnd.items[1].xPct, 100);
+
+    const nearby30d = perfLib.layoutAnnotations([
+      {
+        insightId: "10",
+        date: "2026-12-09",
+        xRatio: 14 / 29,
+        label: "#42",
+        tooltip: "A",
+        state: "improved",
+      },
+      {
+        insightId: "11",
+        date: "2026-12-10",
+        xRatio: 15 / 29,
+        label: "#43",
+        tooltip: "B",
+        state: "tracking",
+      },
+    ]);
+    assert.equal(nearby30d.rowCount, 2);
+    assert.equal(nearby30d.items.length, 2);
+    assert.equal(nearby30d.items[0].row, 0);
+    assert.equal(nearby30d.items[1].row, 1);
+
+    const dense90d = perfLib.layoutAnnotations([
+      {
+        insightId: "20",
+        date: "2026-12-01",
+        xRatio: 50 / 89,
+        label: "#60",
+        tooltip: "A",
+        state: "improved",
+      },
+      {
+        insightId: "21",
+        date: "2026-12-04",
+        xRatio: 53 / 89,
+        label: "#61",
+        tooltip: "B",
+        state: "worse",
+      },
+      {
+        insightId: "22",
+        date: "2026-12-06",
+        xRatio: 55 / 89,
+        label: "#62",
+        tooltip: "C",
+        state: "tracking",
+      },
+    ]);
+    assert.equal(dense90d.rowCount, 2);
+    assert.equal(dense90d.items.length, 2);
+    const clustered = dense90d.items.find((item) => item.annotations.length === 2);
+    assert.ok(clustered);
+    assert.match(clustered.label, /\+1$/);
+  });
+
+  it("assigns distinct dash and marker patterns when worker fleets exceed five machines", () => {
+    const styles = Array.from({ length: 10 }, (_, idx) => perfLib.workerSeriesStyle(idx));
+    assert.equal(styles[0].color, styles[5].color);
+    assert.notEqual(styles[0].dashPattern, styles[5].dashPattern);
+    assert.notEqual(styles[0].markerShape, styles[5].markerShape);
+
+    const tuples = new Set(styles.map((s) => `${s.color}|${s.dashPattern}|${s.markerShape}`));
+    assert.equal(tuples.size, 10);
+
+    assert.equal(perfLib.seriesDashArray("solid"), undefined);
+    assert.equal(perfLib.seriesDashArray("dashed"), "6 4");
+    assert.equal(perfLib.seriesDashArray("dotted"), "2 3");
+    assert.equal(perfLib.seriesDashArray("dash-dot"), "7 3 2 3");
+    assert.equal(perfLib.seriesDashArray(undefined, true), "6 4");
   });
 
   it("rejects malformed insight responses at the gRPC boundary", () => {
@@ -319,5 +420,14 @@ describe("performance page", () => {
     assert.match(body, /3m 25s/);
     assert.match(body, /-50\.0%/);
     assert.match(body, /data-annotation="9"/);
+    assert.doesNotMatch(body, /role="img"/);
+    assert.doesNotMatch(body, /<svg[^>]*>[\s\S]*?<title>/);
+    assert.match(body, /aria-hidden="true"/);
+    assert.match(body, /aria-live="polite"/);
+    assert.match(body, /role="slider"/);
+    assert.match(body, /data-y-axis/);
+    assert.match(body, /data-x-axis/);
+    assert.match(body, /data-chart-readout/);
+    assert.match(body, /aria-expanded="false"[^>]*>\s*Table\s*<\/button>/);
   });
 });
