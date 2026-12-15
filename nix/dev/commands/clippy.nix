@@ -50,7 +50,7 @@
 
     if [ "$#" -eq 0 ]; then
       ${clippyGated "clippy_fuzz"}
-      for crate in ${pkgs.lib.concatStringsSep " " isolatedCrates}; do
+      for crate in ${pkgs.lib.escapeShellArgs isolatedCrates}; do
         ${clippyGated ''clippy_isolated "$crate"''}
       done
     fi

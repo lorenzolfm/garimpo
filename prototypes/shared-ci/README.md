@@ -15,7 +15,15 @@ This prototype validates **Option 1** from [ADR-001](../../docs/adr-001-shared-r
 
 ## Running Locally
 
-Validate the prototype flake itself (`shellcheck`, CLI boundary tests, `mkCheckedImage`, `mkVulnixWhitelistCheck`, `actionlint`, `nixfmt --check`):
+All six prototype checks (`shared-ci-*`), `actionlint`, `nixfmt --check`, `statix`, and `deadnix` are wired into the repository root guardrails:
+
+```sh
+nix flake check
+dev lint
+dev fmt --check
+```
+
+You can also validate the prototype flake standalone (`shellcheck`, CLI boundary tests, `mkCheckedImage`, `mkVulnixWhitelistCheck`, `actionlint`, `nixfmt --check`):
 
 ```sh
 nix flake check path:./prototypes/shared-ci

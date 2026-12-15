@@ -1,5 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { AlertBanner } from "$lib/components/ui";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
@@ -26,7 +27,7 @@
 
   const inputClass =
     "w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs " +
-    "text-zinc-100 placeholder:text-zinc-600 focus:border-amber-400 focus:outline-none";
+    "text-zinc-100 placeholder:text-fg-muted focus:border-amber-400 focus:outline-none";
 </script>
 
 <section class="space-y-6">
@@ -41,9 +42,7 @@
   </div>
 
   {#if data.problem}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      Could not list projects: {data.problem}
-    </p>
+    <AlertBanner tone="error">Could not list projects: {data.problem}</AlertBanner>
   {/if}
 
   {#if invisibleDeclared.length > 0}
@@ -69,9 +68,7 @@
   {/if}
 
   {#if form?.action === "run" && form.problem && !form.projectId}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      {form.problem}
-    </p>
+    <AlertBanner tone="error">{form.problem}</AlertBanner>
   {/if}
 
   {#if data.projects.length === 0 && !data.problem}
@@ -140,7 +137,7 @@
               {:else}
                 <span
                   class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
-                         text-zinc-500"
+                         text-fg-muted"
                 >
                   checks.x86_64-linux: not checked
                 </span>
@@ -148,26 +145,27 @@
               {#if !project.enabled}
                 <span
                   class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
-                         uppercase text-zinc-500"
+                         uppercase text-fg-muted"
                 >
                   disabled
                 </span>
               {/if}
             </div>
-            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-400">
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-secondary">
               <a
                 href={`https://github.com/${project.repository}`}
-                class="font-mono text-zinc-400 hover:text-zinc-200"
+                class="inline-flex min-h-7 items-center py-1 font-mono text-fg-secondary
+                       hover:text-fg-primary"
                 rel="noreferrer"
                 target="_blank">{project.repository}</a
               >
               {#if project.trustedAuthors.length > 0}
-                <span class="font-mono text-[11px] text-zinc-500">
+                <span class="font-mono text-[11px] text-fg-muted">
                   trusted: {project.trustedAuthors.join(", ")}
                 </span>
               {/if}
               {#if project.labels.length > 0}
-                <span class="font-mono text-[11px] text-zinc-500">
+                <span class="font-mono text-[11px] text-fg-muted">
                   labels: {project.labels.join(", ")}
                 </span>
               {/if}
@@ -189,8 +187,10 @@
               </p>
             {/if}
             {#if project.managedInGit}
-              <p class="text-[11px] text-zinc-500">
-                Read-only; edit <code class="font-mono text-zinc-400">projects.toml</code> in git.
+              <p class="text-[11px] text-fg-muted">
+                Read-only; edit
+                <code class="font-mono text-fg-secondary">projects.toml</code>
+                in git.
               </p>
             {/if}
             {#if form?.action === "run" && form.projectId === project.id && form.problem}
@@ -201,7 +201,6 @@
           <form
             method="POST"
             action="?/run"
-            class="flex flex-wrap items-end gap-2"
             use:enhance={() => {
               pending = project.id;
               return async ({ update }) => {
@@ -211,28 +210,34 @@
             }}
           >
             <input type="hidden" name="projectId" value={project.id} />
-            <label class="flex flex-col gap-1 text-[11px] text-zinc-500">
-              branch
-              <input name="branch" value="main" required class={`${inputClass} w-32`} />
-            </label>
-            <label class="flex flex-col gap-1 text-[11px] text-zinc-500">
-              commit (optional)
-              <input
-                name="sha"
-                placeholder="branch head"
-                pattern={"[0-9a-fA-F]{40}"}
-                class={`${inputClass} w-44`}
-              />
-            </label>
-            <button
-              type="submit"
-              disabled={pending !== null || !project.enabled || !project.appVisible}
-              class="rounded bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950
-                     transition-colors hover:bg-amber-300 disabled:cursor-not-allowed
-                     disabled:opacity-50"
-            >
-              {pending === project.id ? "Queuing…" : "Run now"}
-            </button>
+            <fieldset class="flex min-w-0 flex-wrap items-end gap-2 border-0 p-0">
+              <legend class="sr-only">Run {project.slug}</legend>
+              <label class="flex flex-col gap-1 text-[11px] text-fg-secondary">
+                branch
+                <input name="branch" value="main" required class={`${inputClass} w-32`} />
+              </label>
+              <label class="flex flex-col gap-1 text-[11px] text-fg-secondary">
+                commit (optional)
+                <input
+                  name="sha"
+                  placeholder="branch head"
+                  pattern={"[0-9a-fA-F]{40}"}
+                  class={`${inputClass} w-44`}
+                />
+              </label>
+              <button
+                type="submit"
+                disabled={pending !== null || !project.enabled || !project.appVisible}
+                aria-label={pending === project.id
+                  ? `Queuing… ${project.slug}`
+                  : `Run now for ${project.slug}`}
+                class="rounded bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950
+                       transition-colors hover:bg-amber-300 disabled:cursor-not-allowed
+                       disabled:opacity-50"
+              >
+                {pending === project.id ? "Queuing…" : "Run now"}
+              </button>
+            </fieldset>
           </form>
         </li>
       {/each}
@@ -257,11 +262,11 @@
         Could not list repositories visible to the GitHub App: {data.undeclaredState.problem}
       </p>
     {:else if data.undeclaredState.kind === "not_configured"}
-      <p class="text-xs text-zinc-500">
+      <p class="text-xs text-fg-muted">
         GitHub App is not configured; undeclared repository discovery is inactive.
       </p>
     {:else if data.undeclaredState.repos.length === 0}
-      <p class="text-xs text-zinc-500">
+      <p class="text-xs text-fg-muted">
         Every repository visible to the GitHub App is already declared.
       </p>
     {:else}
@@ -285,7 +290,7 @@
                 {#if repo.archived}
                   <span
                     class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
-                           uppercase text-zinc-500"
+                           uppercase text-fg-muted"
                   >
                     archived
                   </span>
@@ -372,7 +377,7 @@
         <input type="checkbox" name="private" class="accent-amber-400" />
         private repository
       </label>
-      <p class="text-xs text-zinc-500 sm:col-span-2">
+      <p class="text-xs text-fg-muted sm:col-span-2">
         Saved with the trust policy "trusted authors only: the owner, no forks".
       </p>
       {#if form?.action === "upsert" && form.problem}
