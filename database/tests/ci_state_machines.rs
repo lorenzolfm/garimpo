@@ -3271,18 +3271,18 @@ async fn create_triggered_run(
 async fn supersede(
     pool: &database::Pool,
     replacing_run_id: database::types::RunId,
-    ref_names: &[&str],
+    event_ref: &str,
+    head_branch: Option<&str>,
 ) -> Result<Vec<database::queries::ci_runs::SupersededRun>, Box<dyn std::error::Error>> {
-    let ref_names = ref_names
-        .iter()
-        .map(|ref_name| database::types::ci::GitRefName::parse(*ref_name))
-        .collect::<Result<Vec<_>, _>>()?;
+    let event_ref = database::types::ci::GitRefName::parse(event_ref)?;
     Ok(pool
         .write(async |connection| {
-            database::queries::ci_runs::supersede_queued_webhook_runs(
+            database::queries::ci_runs::observe_webhook_ref(
                 connection,
                 replacing_run_id,
-                &ref_names,
+                &event_ref,
+                head_branch,
+                "refs/heads/main",
             )
             .await
         })
@@ -3337,8 +3337,8 @@ async fn supersede_cancels_only_older_unleased_webhook_runs_on_the_given_refs() 
         create_triggered_run(pool, project.id, push_trigger(), branch, 6).await.unwrap();
     let newer = create_triggered_run(pool, project.id, push_trigger(), branch, 7).await.unwrap();
 
-    assert_eq!(supersede(pool, replacing.run.id, &[]).await.unwrap(), []);
-    let superseded = supersede(pool, replacing.run.id, &[branch, pull_request_ref]).await.unwrap();
+    let superseded =
+        supersede(pool, replacing.run.id, pull_request_ref, Some(branch)).await.unwrap();
     let superseded_ids: Vec<_> = superseded.iter().map(|cancelled| cancelled.run.run.id).collect();
     assert_eq!(superseded_ids, [queued_push.run.id, queued_pull_request.run.id]);
     for cancelled in &superseded {
@@ -3385,7 +3385,10 @@ async fn supersede_cancels_only_older_unleased_webhook_runs_on_the_given_refs() 
             .unwrap();
         assert_eq!(run.run.lifecycle.state(), expected, "run {}", *run_id);
     }
-    assert_eq!(supersede(pool, replacing.run.id, &[branch, pull_request_ref]).await.unwrap(), []);
+    assert_eq!(
+        supersede(pool, replacing.run.id, pull_request_ref, Some(branch)).await.unwrap(),
+        []
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3435,7 +3438,7 @@ async fn supersede_racing_a_lease_either_cancels_the_run_or_leaves_it_leased() {
         };
         let cancel = async {
             barrier.wait().await;
-            supersede(&setup.database, replacing.run.id, &[branch]).await.unwrap()
+            supersede(&setup.database, replacing.run.id, branch, None).await.unwrap()
         };
         let (lease, superseded) = tokio::join!(lease, cancel);
         let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = lease else {

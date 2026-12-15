@@ -5,6 +5,10 @@ use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
+pair_not_equal!(crate::schema::github_run_refs::table, crate::schema::runs::table);
+pair_not_equal!(crate::schema::github_ref_heads::table, crate::schema::runs::table);
+pair_not_equal!(crate::schema::github_ref_heads::table, crate::schema::github_run_refs::table);
+
 pub const LEASE_TTL_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub const LEASE_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(1);
 pub const LEASE_TTL_DEFAULT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -983,6 +987,10 @@ pub async fn create_run(
         .get_one(connection)
         .await?;
     let run = RunRecord::from_row(run_row)?;
+    if crate::types::ci::RunTriggerEvent::GITHUB_WEBHOOK.contains(&input.trigger.event()) {
+        let source_ref = record_run_ref(connection, run.id, &run.ref_name, None).await?;
+        assert_eq!(source_ref, run.ref_name.as_str());
+    }
     let jobs = insert_queued_jobs(connection, run.id, &input.jobs).await?;
     notify_run_changed(connection, run.id).await?;
     Ok(CreateRunOutcome::Created(Box::new(RunWithJobs { run, jobs })))
@@ -1243,22 +1251,102 @@ pub struct SupersededRun {
     pub newly_cancelled: Vec<JobRecord>,
 }
 
-pub async fn supersede_queued_webhook_runs(
+async fn record_run_ref(
+    connection: &mut crate::WriteConnection<'_>,
+    run_id: crate::types::RunId,
+    event_ref: &crate::types::ci::GitRefName,
+    source_ref: Option<&str>,
+) -> Result<String, crate::Error> {
+    let source = crate::schema::github_run_refs::source_ref;
+    let supplied = diesel::upsert::excluded(source);
+    diesel::insert_into(crate::schema::github_run_refs::table)
+        .values((
+            crate::schema::github_run_refs::run_id.eq(run_id),
+            crate::schema::github_run_refs::ref_name.eq(event_ref),
+            source.eq(source_ref.unwrap_or(event_ref.as_str())),
+        ))
+        .on_conflict((
+            crate::schema::github_run_refs::run_id,
+            crate::schema::github_run_refs::ref_name,
+        ))
+        .do_update()
+        .set(source.eq(
+            diesel::dsl::case_when(supplied.eq(event_ref.as_str()), source).otherwise(supplied),
+        ))
+        .returning(source)
+        .get_one(connection)
+        .await
+}
+
+pub async fn observe_webhook_ref(
     connection: &mut crate::WriteConnection<'_>,
     replacing_run_id: crate::types::RunId,
-    ref_names: &[crate::types::ci::GitRefName],
+    event_ref: &crate::types::ci::GitRefName,
+    source_ref: Option<&str>,
+    default_ref: &str,
 ) -> Result<Vec<SupersededRun>, crate::Error> {
-    if ref_names.is_empty() {
-        return Ok(Vec::new());
-    }
     let replacing: RunRow = crate::schema::runs::table
         .filter(crate::schema::runs::id.eq(replacing_run_id))
         .select(RunRow::as_select())
         .load_one(connection)
         .await?;
+    let source = record_run_ref(connection, replacing_run_id, event_ref, source_ref).await?;
+    let mut observed_refs = vec![event_ref.as_str()];
+    if source != event_ref.as_str() {
+        observed_refs.push(&source);
+    }
+    let tips: Vec<_> = observed_refs
+        .iter()
+        .map(|&name| {
+            (
+                crate::schema::github_ref_heads::project_id.eq(replacing.project_id),
+                crate::schema::github_ref_heads::ref_name.eq(name),
+                crate::schema::github_ref_heads::head_sha.eq(&replacing.head_sha),
+            )
+        })
+        .collect();
+    diesel::insert_into(crate::schema::github_ref_heads::table)
+        .values(&tips)
+        .on_conflict((
+            crate::schema::github_ref_heads::project_id,
+            crate::schema::github_ref_heads::ref_name,
+        ))
+        .do_update()
+        .set(crate::schema::github_ref_heads::head_sha.eq(&replacing.head_sha))
+        .execute_exact(connection, tips.len())
+        .await?;
+    if observed_refs.contains(&default_ref) {
+        return Ok(Vec::new());
+    }
+
+    let moved_head =
+        crate::schema::github_ref_heads::table
+            .filter(crate::schema::github_ref_heads::project_id.eq(replacing.project_id))
+            .filter(
+                crate::schema::github_ref_heads::ref_name
+                    .eq(crate::schema::github_run_refs::source_ref)
+                    .or(crate::schema::github_ref_heads::ref_name
+                        .eq(crate::schema::github_run_refs::ref_name
+                            .cast::<diesel::sql_types::Text>())),
+            )
+            .filter(crate::schema::github_ref_heads::head_sha.ne(crate::schema::runs::head_sha));
+    let run_refs = crate::schema::github_run_refs::table
+        .filter(crate::schema::github_run_refs::run_id.eq(crate::schema::runs::id));
+    let affected_refs = run_refs.filter(
+        crate::schema::github_run_refs::ref_name
+            .eq(event_ref)
+            .or(crate::schema::github_run_refs::source_ref.eq_any(&observed_refs)),
+    );
+    let protected_refs = run_refs.filter(
+        crate::schema::github_run_refs::source_ref
+            .eq(default_ref)
+            .or(diesel::dsl::not(diesel::dsl::exists(moved_head))),
+    );
     let queued_run_ids: Vec<crate::types::RunId> = crate::schema::runs::table
         .filter(crate::schema::runs::project_id.eq(replacing.project_id))
-        .filter(crate::schema::runs::ref_name.eq_any(ref_names))
+        .filter(crate::schema::runs::head_sha.ne(&replacing.head_sha))
+        .filter(diesel::dsl::exists(affected_refs))
+        .filter(diesel::dsl::not(diesel::dsl::exists(protected_refs)))
         .filter(crate::schema::runs::id.lt(replacing_run_id))
         .filter(
             crate::schema::runs::trigger_event
