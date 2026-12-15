@@ -198,15 +198,17 @@ pub(crate) async fn begin<M: Mode>(
 
 pub(crate) async fn run<M: Mode, T>(
     _spent: crate::budget::Spent,
-    mut begun: Begun<M>,
-    clock: &Clock,
-    metrics: &crate::metrics::Metrics,
+    pool: &crate::Pool,
     body: impl AsyncFn(&mut M::Session<'_>) -> Result<T, crate::Error>,
 ) -> Result<T, crate::Error> {
-    let connection: &mut crate::Connection = &mut begun.connection;
+    let clock = pool.clock();
+    let metrics = pool.metrics();
+    let mut checkout_remaining = pool.checkout_max();
+    assert!(!checkout_remaining.is_zero());
     let mut attempt: u8 = 1;
     loop {
         assert!((1..=ATTEMPTS_MAX).contains(&attempt), "attempt {attempt}");
+        let mut begun = pool.begin::<M>(&mut checkout_remaining).await?;
 
         let span = tracing::info_span!(
             "transaction",
@@ -219,73 +221,67 @@ pub(crate) async fn run<M: Mode, T>(
             db.response.status_code = tracing::field::Empty,
         );
         let now = crate::TransactionAt::new(clock());
-        let attempted = async {
-            if attempt > 1 {
+        let outcome = {
+            let connection: &mut crate::Connection = &mut begun.connection;
+            let attempted = async {
                 let depth = transaction_depth(connection);
-                assert!(
-                    matches!(depth, Ok(None)),
-                    "an attempt starts outside a transaction: {depth:?}"
-                );
+                let one_deep = matches!(depth, Ok(Some(level)) if level.get() == 1);
+                assert!(one_deep, "the closure runs in one transaction, not nested: {depth:?}");
 
-                if let Err(error) = diesel_async::AnsiTransactionManager::begin_transaction_sql(
-                    connection,
-                    M::BEGIN,
-                )
-                .await
+                let (result, standing) = {
+                    let mut session = M::open(connection, now, metrics);
+                    let result = body(&mut session).await;
+                    if session.standing() == crate::connection::sealed::Standing::InDoubt {
+                        let checked = session.raw().batch_execute("SELECT 1").await;
+                        drop(crate::connection::settled(&mut session, checked));
+                    }
+                    (result, session.standing())
+                };
+                let error = match (result, standing) {
+                    (Ok(value), crate::connection::sealed::Standing::Alive) => {
+                        return commit(connection, Ok(value)).await;
+                    },
+                    (Err(error), crate::connection::sealed::Standing::Alive)
+                        if M::COMMITS_AN_ERROR =>
+                    {
+                        return commit(connection, Err(error)).await;
+                    },
+                    (
+                        Ok(_),
+                        crate::connection::sealed::Standing::Miscounted { least, most, found },
+                    ) => crate::Error::RowCount { expected: least..=most, found },
+                    (Ok(_), crate::connection::sealed::Standing::InDoubt) => {
+                        crate::Error::Aborted(diesel::result::DatabaseErrorKind::Unknown)
+                    },
+                    (Ok(_), crate::connection::sealed::Standing::Aborted(kind)) => {
+                        crate::Error::Aborted(kind)
+                    },
+                    (Err(error), _) => error,
+                };
+                if diesel_async::AnsiTransactionManager::rollback_transaction(connection)
+                    .await
+                    .is_err()
                 {
-                    return Attempt::Done(Err(crate::Error::Query(error)));
+                    return Attempt::Done(Err(error));
                 }
-            }
-            let depth = transaction_depth(connection);
-            let one_deep = matches!(depth, Ok(Some(level)) if level.get() == 1);
-            assert!(one_deep, "the closure runs in one transaction, not nested: {depth:?}");
 
-            let (result, standing) = {
-                let mut session = M::open(connection, now, metrics);
-                let result = body(&mut session).await;
-                if session.standing() == crate::connection::sealed::Standing::InDoubt {
-                    let checked = session.raw().batch_execute("SELECT 1").await;
-                    drop(crate::connection::settled(&mut session, checked));
+                let depth = transaction_depth(connection);
+                assert!(matches!(depth, Ok(None)), "a rollback ends the transaction: {depth:?}");
+                let swallowed = standing
+                    == crate::connection::sealed::Standing::Aborted(
+                        diesel::result::DatabaseErrorKind::SerializationFailure,
+                    );
+                if swallowed && !error.is_serialization_failure() {
+                    return Attempt::ended(Err(crate::Error::Aborted(
+                        diesel::result::DatabaseErrorKind::SerializationFailure,
+                    )));
                 }
-                (result, session.standing())
+                Attempt::ended(Err(error))
             };
-            let error = match (result, standing) {
-                (Ok(value), crate::connection::sealed::Standing::Alive) => {
-                    return commit(connection, Ok(value)).await;
-                },
-                (Err(error), crate::connection::sealed::Standing::Alive) if M::COMMITS_AN_ERROR => {
-                    return commit(connection, Err(error)).await;
-                },
-                (Ok(_), crate::connection::sealed::Standing::Miscounted { least, most, found }) => {
-                    crate::Error::RowCount { expected: least..=most, found }
-                },
-                (Ok(_), crate::connection::sealed::Standing::InDoubt) => {
-                    crate::Error::Aborted(diesel::result::DatabaseErrorKind::Unknown)
-                },
-                (Ok(_), crate::connection::sealed::Standing::Aborted(kind)) => {
-                    crate::Error::Aborted(kind)
-                },
-                (Err(error), _) => error,
-            };
-            if diesel_async::AnsiTransactionManager::rollback_transaction(connection).await.is_err()
-            {
-                return Attempt::Done(Err(error));
-            }
-
-            let depth = transaction_depth(connection);
-            assert!(matches!(depth, Ok(None)), "a rollback ends the transaction: {depth:?}");
-            let swallowed = standing
-                == crate::connection::sealed::Standing::Aborted(
-                    diesel::result::DatabaseErrorKind::SerializationFailure,
-                );
-            if swallowed && !error.is_serialization_failure() {
-                return Attempt::ended(Err(crate::Error::Aborted(
-                    diesel::result::DatabaseErrorKind::SerializationFailure,
-                )));
-            }
-            Attempt::ended(Err(error))
+            attempted.instrument(span.clone()).await
         };
-        match attempted.instrument(span.clone()).await {
+        drop(begun);
+        match outcome {
             Attempt::Done(result) => return result,
             Attempt::Retry(failure) => {
                 span.record("error.type", crate::call::ErrorType::SerializationFailure.name());

@@ -495,6 +495,8 @@ impl WalkingHarness {
             job_logs_watch,
             clone_token_minter: Some(minter),
             accessible_repo_lister: Some(lister),
+            nar_writer: None,
+            cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
         };
         let webhook_state = handlers::rest::webhook::WebhookState {
             database: public_db.pool(),
@@ -561,6 +563,7 @@ impl WalkingHarness {
                 default_labels: vec!["homelab-2".to_owned()],
                 config_override_toml: None,
                 enabled: true,
+                cache_name: None,
                 mode: None,
                 default_branch: None,
             })
@@ -942,6 +945,21 @@ async fn wait_for_check_event(
     })
 }
 
+async fn wait_for_job_check_run_id(control: &mut ControlClient, run_id: i64) {
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let run =
+                control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+            if run.jobs.first().is_some_and(|job| job.github_check_run_id.is_some()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for run {run_id} to store github_check_run_id"));
+}
+
 #[tokio::test]
 async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_ansi_tail() {
     let harness = WalkingHarness::start(true).await;
@@ -978,7 +996,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
             }),
             capabilities: Some(crate::proto::WorkerCapabilities {
                 nix: true,
-                nix_eval_jobs: false,
+                nix_eval_jobs: true,
                 podman: false,
                 docker: false,
                 attic: false,
@@ -1012,29 +1030,46 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
     let job_id = accepted["job_id"].as_i64().unwrap();
     let expected_details_url = format!("{DETAILS_BASE}/runs/{run_id}");
 
-    tokio::time::timeout(WAIT_MAX, async {
+    let job_check_run_id = tokio::time::timeout(WAIT_MAX, async {
         loop {
             let run =
                 control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
-            if run.jobs.first().and_then(|job| job.github_check_run_id) == Some(9000) {
-                break;
+            let recorded = harness.mock_state.recorded().await;
+            let creates = recorded
+                .iter()
+                .filter(|req| {
+                    req.method == "POST" && req.path == "/repos/lorenzolfm/garimpo/check-runs"
+                })
+                .count();
+            if creates == 3
+                && let Some(check_id) = run.jobs.first().and_then(|job| job.github_check_run_id)
+            {
+                break check_id;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("outbox retries transient 502 and stores github_check_run_id=9000");
+    .expect("outbox retries transient 502 and stores job and aggregate check run ids");
+    let agg_check_run_id = if job_check_run_id == 9000 { 9001 } else { 9000 };
+    let job_check_path = format!("/repos/lorenzolfm/garimpo/check-runs/{job_check_run_id}");
+    let agg_check_path = format!("/repos/lorenzolfm/garimpo/check-runs/{agg_check_run_id}");
 
     let recorded_after_queued = harness.mock_state.recorded().await;
     let create_attempts: Vec<&RecordedRequest> = recorded_after_queued
         .iter()
         .filter(|req| req.method == "POST" && req.path == "/repos/lorenzolfm/garimpo/check-runs")
         .collect();
-    assert_eq!(create_attempts.len(), 2, "expected 1 failed 502 + 1 retried 201");
-    assert_eq!(create_attempts[1].body["name"], "garimpo / nix flake check");
-    assert_eq!(create_attempts[1].body["head_sha"], head_sha);
-    assert_eq!(create_attempts[1].body["status"], "queued");
-    assert_eq!(create_attempts[1].body["details_url"], expected_details_url);
+    assert_eq!(create_attempts.len(), 3, "expected 1 failed 502 + 1 aggregate 201 + 1 job 201");
+    let created_names: Vec<&str> =
+        create_attempts[1..].iter().filter_map(|req| req.body["name"].as_str()).collect();
+    assert!(created_names.contains(&"garimpo / all"), "{created_names:?}");
+    assert!(created_names.contains(&"garimpo / nix-eval"), "{created_names:?}");
+    for req in &create_attempts[1..] {
+        assert_eq!(req.body["head_sha"], head_sha);
+        assert_eq!(req.body["status"], "queued");
+        assert_eq!(req.body["details_url"], expected_details_url);
+    }
 
     let leased = worker
         .lease_job(bearer_request(
@@ -1082,13 +1117,8 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
         .into_inner();
     assert!(!renewed.cancel_requested);
 
-    let in_progress = wait_for_check_event(
-        &harness.mock_state,
-        "PATCH",
-        "in_progress",
-        "/repos/lorenzolfm/garimpo/check-runs/9000",
-    )
-    .await;
+    let in_progress =
+        wait_for_check_event(&harness.mock_state, "PATCH", "in_progress", &job_check_path).await;
     assert_eq!(in_progress.body["details_url"], expected_details_url);
     assert!(in_progress.body["started_at"].as_str().is_some());
 
@@ -1141,13 +1171,8 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
         .into_inner();
     assert_eq!(completed_rpc.run.unwrap().state, i32::from(crate::proto::RunState::Succeeded));
 
-    let completed_check = wait_for_check_event(
-        &harness.mock_state,
-        "PATCH",
-        "completed",
-        "/repos/lorenzolfm/garimpo/check-runs/9000",
-    )
-    .await;
+    let completed_check =
+        wait_for_check_event(&harness.mock_state, "PATCH", "completed", &job_check_path).await;
     assert_eq!(completed_check.body["conclusion"], "success");
     assert_eq!(completed_check.body["details_url"], expected_details_url);
     assert!(completed_check.body["completed_at"].as_str().is_some());
@@ -1161,6 +1186,9 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
         completed_check.body["output"]["summary"].as_str(),
         Some("`nix flake check -L` passed in 12.3s.")
     );
+    let completed_aggregate =
+        wait_for_check_event(&harness.mock_state, "PATCH", "completed", &agg_check_path).await;
+    assert_eq!(completed_aggregate.body["conclusion"], "success");
 
     let failing_sha = "fedcba9876543210fedcba9876543210fedcba98";
     let fail_body = push_payload(REPO_ID, "lorenzolfm", "feat/fail", failing_sha);
@@ -1237,14 +1265,24 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
                 .await
                 .unwrap()
                 .into_inner();
-            if run.jobs.first().and_then(|job| job.github_check_run_id) == Some(9001) {
+            if run.jobs.first().and_then(|job| job.github_check_run_id).is_some() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("completed failing job stores github_check_run_id=9001");
+    .expect("completed failing job stores github_check_run_id");
+
+    let fail_job_check_id = control
+        .get_run(crate::proto::GetRunRequest { run_id: fail_run_id })
+        .await
+        .unwrap()
+        .into_inner()
+        .jobs[0]
+        .github_check_run_id
+        .unwrap();
+    let fail_job_path = format!("/repos/lorenzolfm/garimpo/check-runs/{fail_job_check_id}");
 
     let failed_check = tokio::time::timeout(WAIT_MAX, async {
         loop {
@@ -1253,9 +1291,10 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
                     && ((req.method == "POST"
                         && req.path == "/repos/lorenzolfm/garimpo/check-runs"
                         && req.body.get("head_sha").and_then(serde_json::Value::as_str)
-                            == Some(failing_sha))
-                        || (req.method == "PATCH"
-                            && req.path == "/repos/lorenzolfm/garimpo/check-runs/9001"))
+                            == Some(failing_sha)
+                        && req.body.get("name").and_then(serde_json::Value::as_str)
+                            == Some("garimpo / nix-eval"))
+                        || (req.method == "PATCH" && req.path == fail_job_path))
             });
             if let Some(req) = found {
                 return req;
@@ -1304,7 +1343,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
             }),
             capabilities: Some(crate::proto::WorkerCapabilities {
                 nix: true,
-                nix_eval_jobs: false,
+                nix_eval_jobs: true,
                 podman: false,
                 docker: false,
                 attic: false,
@@ -1335,6 +1374,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
     .await;
     assert_eq!(status, http::StatusCode::ACCEPTED);
     let json_a: serde_json::Value = serde_json::from_slice(&resp_a).unwrap();
+    let run_a = json_a["run_id"].as_i64().unwrap();
     let job_a = json_a["job_id"].as_i64().unwrap();
 
     harness.mock_state.fail_first_clone_token.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1365,14 +1405,61 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
     assert_eq!(leased_a.job.as_ref().unwrap().id, job_a);
     assert_eq!(leased_a.clone_token.as_deref(), Some("ghs_short_lived_clone_token_ci_read_only"));
 
-    let queued_a = wait_for_check_event(
-        &harness.mock_state,
-        "POST",
-        "queued",
-        "/repos/lorenzolfm/garimpo/check-runs",
-    )
-    .await;
-    assert_eq!(queued_a.body["head_sha"], sha_a);
+    let first_job_check_id = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let run = control
+                .get_run(crate::proto::GetRunRequest { run_id: run_a })
+                .await
+                .unwrap()
+                .into_inner();
+            let creates = harness
+                .mock_state
+                .recorded()
+                .await
+                .into_iter()
+                .filter(|req| {
+                    req.method == "POST"
+                        && req.path == "/repos/lorenzolfm/garimpo/check-runs"
+                        && req.body.get("head_sha").and_then(serde_json::Value::as_str)
+                            == Some(sha_a)
+                })
+                .count();
+            if creates == 2
+                && let Some(check_id) = run.jobs.first().and_then(|job| job.github_check_run_id)
+            {
+                break check_id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("both job and aggregate check runs created for run_a");
+    let first_agg_check_id = if first_job_check_id == 9000 { 9001 } else { 9000 };
+    let first_job_check_path = format!("/repos/lorenzolfm/garimpo/check-runs/{first_job_check_id}");
+    let first_agg_check_path = format!("/repos/lorenzolfm/garimpo/check-runs/{first_agg_check_id}");
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let saw_agg_in_progress = harness.mock_state.recorded().await.iter().any(|req| {
+                let status_in_progress = req.body.get("status").and_then(serde_json::Value::as_str)
+                    == Some("in_progress");
+                status_in_progress
+                    && ((req.method == "PATCH" && req.path == first_agg_check_path)
+                        || (req.method == "POST"
+                            && req.path == "/repos/lorenzolfm/garimpo/check-runs"
+                            && req.body.get("head_sha").and_then(serde_json::Value::as_str)
+                                == Some(sha_a)
+                            && req.body.get("name").and_then(serde_json::Value::as_str)
+                                == Some("garimpo / all")))
+            });
+            if saw_agg_in_progress {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("aggregate check run reached in_progress for run_a");
 
     harness.mock_state.fail_first_in_progress.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(
@@ -1394,7 +1481,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
         loop {
             let saw_failed_in_progress = harness.mock_state.recorded().await.iter().any(|req| {
                 req.method == "PATCH"
-                    && req.path == "/repos/lorenzolfm/garimpo/check-runs/9000"
+                    && req.path == first_job_check_path
                     && req.body.get("status").and_then(serde_json::Value::as_str)
                         == Some("in_progress")
             });
@@ -1424,14 +1511,14 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
             .unwrap(),
     );
 
-    let completed_a = wait_for_check_event(
-        &harness.mock_state,
-        "PATCH",
-        "completed",
-        "/repos/lorenzolfm/garimpo/check-runs/9000",
-    )
-    .await;
+    let completed_a =
+        wait_for_check_event(&harness.mock_state, "PATCH", "completed", &first_job_check_path)
+            .await;
     assert_eq!(completed_a.body["conclusion"], "success");
+    let completed_agg_a =
+        wait_for_check_event(&harness.mock_state, "PATCH", "completed", &first_agg_check_path)
+            .await;
+    assert_eq!(completed_agg_a.body["conclusion"], "success");
 
     tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
     let patches_a: Vec<String> = harness
@@ -1439,9 +1526,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
         .recorded()
         .await
         .into_iter()
-        .filter(|req| {
-            req.method == "PATCH" && req.path == "/repos/lorenzolfm/garimpo/check-runs/9000"
-        })
+        .filter(|req| req.method == "PATCH" && req.path == first_job_check_path)
         .filter_map(|req| {
             req.body.get("status").and_then(serde_json::Value::as_str).map(str::to_owned)
         })
@@ -1464,54 +1549,133 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
     .await;
     assert_eq!(status, http::StatusCode::ACCEPTED);
     let json_b: serde_json::Value = serde_json::from_slice(&resp_b).unwrap();
+    let run_b = json_b["run_id"].as_i64().unwrap();
     let job_b = json_b["job_id"].as_i64().unwrap();
 
-    let leased_b = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("leased job before worker revocation");
-    assert_eq!(leased_b.job.as_ref().unwrap().id, job_b);
-    drop(
-        worker
-            .renew_lease(bearer_request(
-                crate::proto::RenewLeaseRequest {
-                    job_id: job_b,
-                    lease_id: leased_b.lease_id,
+    let second_job_check_id = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let run = control
+                .get_run(crate::proto::GetRunRequest { run_id: run_b })
+                .await
+                .unwrap()
+                .into_inner();
+            let creates = harness
+                .mock_state
+                .recorded()
+                .await
+                .into_iter()
+                .filter(|req| {
+                    req.method == "POST"
+                        && req.path == "/repos/lorenzolfm/garimpo/check-runs"
+                        && req.body.get("head_sha").and_then(serde_json::Value::as_str)
+                            == Some(sha_b)
+                })
+                .count();
+            if creates == 2
+                && let Some(check_id) = run.jobs.first().and_then(|job| job.github_check_run_id)
+            {
+                break check_id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("both job and aggregate check runs created for run_b");
+    let second_agg_check_id = if second_job_check_id == 9002 { 9003 } else { 9002 };
+    let second_job_check_path =
+        format!("/repos/lorenzolfm/garimpo/check-runs/{second_job_check_id}");
+    let second_agg_check_path =
+        format!("/repos/lorenzolfm/garimpo/check-runs/{second_agg_check_id}");
+    for attempt in 1_u32..=3 {
+        let (worker_id, bearer) = if attempt == 1 {
+            (worker_id, bearer.clone())
+        } else {
+            let extra_pairing = control
+                .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+                    labels: vec!["homelab-2".to_owned()],
+                    ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                    machine_name: None,
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            let extra_paired = worker
+                .pair(crate::proto::PairRequest {
+                    pairing_token: extra_pairing.token,
+                    name: format!("homelab-2-rollback-{attempt}"),
+                    target: Some(crate::proto::WorkerTargetInput {
+                        target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+                    }),
+                    hardware: Some(crate::proto::WorkerHardware {
+                        cpu_cores: 8,
+                        memory_mib: 16_384,
+                        disk_free_mib: 100_000,
+                    }),
+                    capabilities: Some(crate::proto::WorkerCapabilities {
+                        nix: true,
+                        nix_eval_jobs: true,
+                        podman: false,
+                        docker: false,
+                        attic: false,
+                    }),
+                    labels: vec!["homelab-2".to_owned()],
+                    max_concurrency: 1,
+                    accepting_work: true,
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            (extra_paired.worker.unwrap().id, extra_paired.bearer_token)
+        };
+        let leased_b = worker
+            .lease_job(bearer_request(
+                crate::proto::LeaseJobRequest {
                     lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-                    mark_running: true,
                 },
                 &bearer,
             ))
             .await
-            .unwrap(),
-    );
-    let in_progress_b = wait_for_check_event(
-        &harness.mock_state,
-        "PATCH",
-        "in_progress",
-        "/repos/lorenzolfm/garimpo/check-runs/9001",
-    )
-    .await;
-    assert_eq!(in_progress_b.body["status"], "in_progress");
+            .unwrap()
+            .into_inner()
+            .assignment
+            .expect("leased job before worker revocation");
+        assert_eq!(leased_b.job.as_ref().unwrap().id, job_b);
+        assert_eq!(leased_b.job.as_ref().unwrap().attempt, attempt);
+        drop(
+            worker
+                .renew_lease(bearer_request(
+                    crate::proto::RenewLeaseRequest {
+                        job_id: job_b,
+                        lease_id: leased_b.lease_id,
+                        lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                        mark_running: true,
+                    },
+                    &bearer,
+                ))
+                .await
+                .unwrap(),
+        );
+        if attempt == 1 {
+            let in_progress_b = wait_for_check_event(
+                &harness.mock_state,
+                "PATCH",
+                "in_progress",
+                &second_job_check_path,
+            )
+            .await;
+            assert_eq!(in_progress_b.body["status"], "in_progress");
+        }
+        drop(control.revoke_worker(crate::proto::RevokeWorkerRequest { worker_id }).await.unwrap());
+    }
 
-    drop(control.revoke_worker(crate::proto::RevokeWorkerRequest { worker_id }).await.unwrap());
-
-    let revoked_check = wait_for_check_event(
-        &harness.mock_state,
-        "PATCH",
-        "completed",
-        "/repos/lorenzolfm/garimpo/check-runs/9001",
-    )
-    .await;
+    let revoked_check =
+        wait_for_check_event(&harness.mock_state, "PATCH", "completed", &second_job_check_path)
+            .await;
     assert_eq!(revoked_check.body["conclusion"], "failure");
+    let revoked_agg =
+        wait_for_check_event(&harness.mock_state, "PATCH", "completed", &second_agg_check_path)
+            .await;
+    assert_eq!(revoked_agg.body["conclusion"], "failure");
 }
 
 fn push_payload_for_repo(
@@ -1626,7 +1790,7 @@ installation_id = 777001
         "expected clear error log naming lorenzolfm/hohoyou, got: {boot_logs}"
     );
 
-    let lookup_paths: Vec<String> = harness
+    let mut lookup_paths: Vec<String> = harness
         .mock_state
         .recorded()
         .await
@@ -1634,6 +1798,7 @@ installation_id = 777001
         .filter(|req| req.method == "GET" && req.path.ends_with("/installation"))
         .map(|req| req.path)
         .collect();
+    lookup_paths.sort();
     assert_eq!(
         lookup_paths,
         vec!["/repos/lorenzolfm/garimpo/installation", "/repos/lorenzolfm/hohoyou/installation",]
@@ -1781,7 +1946,7 @@ installation_id = 777001
             }),
             capabilities: Some(crate::proto::WorkerCapabilities {
                 nix: true,
-                nix_eval_jobs: false,
+                nix_eval_jobs: true,
                 podman: false,
                 docker: false,
                 attic: false,
@@ -2008,7 +2173,7 @@ github_repo_id = 620001
             }),
             capabilities: Some(crate::proto::WorkerCapabilities {
                 nix: true,
-                nix_eval_jobs: false,
+                nix_eval_jobs: true,
                 podman: false,
                 docker: false,
                 attic: false,
@@ -2252,6 +2417,7 @@ async fn explicit_upsert_installation_id_is_not_overridden_by_stale_cache() {
             default_labels: vec!["homelab-2".to_owned()],
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
             mode: None,
             default_branch: None,
         })
@@ -2460,7 +2626,7 @@ repo = \"lorenzolfm/unseen\"
             }),
             capabilities: Some(crate::proto::WorkerCapabilities {
                 nix: true,
-                nix_eval_jobs: false,
+                nix_eval_jobs: true,
                 podman: false,
                 docker: false,
                 attic: false,
@@ -2791,7 +2957,7 @@ github_repo_id = 810002
             }),
             capabilities: Some(crate::proto::WorkerCapabilities {
                 nix: true,
-                nix_eval_jobs: false,
+                nix_eval_jobs: true,
                 podman: false,
                 docker: false,
                 attic: false,
@@ -3215,7 +3381,7 @@ async fn push_and_pull_request_for_same_head_sha_deduplicate_and_manual_rerun_cr
             }),
             capabilities: Some(crate::proto::WorkerCapabilities {
                 nix: true,
-                nix_eval_jobs: false,
+                nix_eval_jobs: true,
                 podman: false,
                 docker: false,
                 attic: false,
@@ -3299,6 +3465,16 @@ async fn push_and_pull_request_for_same_head_sha_deduplicate_and_manual_rerun_cr
     assert_eq!(pr_replay_json["delivery_id"], "del-dedup-pr-1");
     assert_eq!(harness.count_runs(&mut control, project_id).await, 1);
 
+    let queued = wait_for_check_event(
+        &harness.mock_state,
+        "POST",
+        "queued",
+        "/repos/lorenzolfm/garimpo/check-runs",
+    )
+    .await;
+    assert_eq!(queued.body["head_sha"], sha_push_first);
+    wait_for_job_check_run_id(&mut control, first_run_id).await;
+
     let leased = worker
         .lease_job(bearer_request(
             crate::proto::LeaseJobRequest {
@@ -3344,15 +3520,39 @@ async fn push_and_pull_request_for_same_head_sha_deduplicate_and_manual_rerun_cr
             .await
             .unwrap(),
     );
-    let completed = wait_for_check_event(
-        &harness.mock_state,
-        "PATCH",
-        "completed",
-        "/repos/lorenzolfm/garimpo/check-runs/9000",
-    )
-    .await;
-    assert_eq!(completed.body["conclusion"], "success");
-    let created_checks_for_sha: Vec<RecordedRequest> = harness
+    let completed_checks: Vec<RecordedRequest> = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let recorded = harness.mock_state.recorded().await;
+            let completed: Vec<RecordedRequest> = recorded
+                .iter()
+                .filter(|req| {
+                    req.path.starts_with("/repos/lorenzolfm/garimpo/check-runs")
+                        && req.body.get("status").and_then(serde_json::Value::as_str)
+                            == Some("completed")
+                })
+                .cloned()
+                .collect();
+            let created_count = recorded
+                .iter()
+                .filter(|req| {
+                    req.method == "POST"
+                        && req.path == "/repos/lorenzolfm/garimpo/check-runs"
+                        && req.body.get("head_sha").and_then(serde_json::Value::as_str)
+                            == Some(sha_push_first)
+                })
+                .count();
+            if completed.len() == 2 && created_count == 2 {
+                break completed;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("both job and aggregate check runs completed");
+    for req in &completed_checks {
+        assert_eq!(req.body["conclusion"], "success");
+    }
+    let mut created_check_names: Vec<String> = harness
         .mock_state
         .recorded()
         .await
@@ -3363,8 +3563,16 @@ async fn push_and_pull_request_for_same_head_sha_deduplicate_and_manual_rerun_cr
                 && req.body.get("head_sha").and_then(serde_json::Value::as_str)
                     == Some(sha_push_first)
         })
+        .filter_map(|req| {
+            req.body.get("name").and_then(serde_json::Value::as_str).map(str::to_owned)
+        })
         .collect();
-    assert_eq!(created_checks_for_sha.len(), 1, "expected exactly one Check Run for head_sha");
+    created_check_names.sort();
+    assert_eq!(
+        created_check_names,
+        vec!["garimpo / all".to_owned(), "garimpo / nix-eval".to_owned()],
+        "expected exactly one job check run and one aggregate check run for head_sha"
+    );
 
     let untrusted_pr = pr_payload(
         REPO_ID,
@@ -3585,6 +3793,195 @@ async fn push_and_pull_request_for_same_head_sha_deduplicate_and_manual_rerun_cr
     assert_eq!(harness.count_runs(&mut control, project_id).await, runs_before_concurrent + 5);
 }
 
+async fn deliver_webhook(
+    harness: &WalkingHarness,
+    event: &str,
+    body: Vec<u8>,
+) -> serde_json::Value {
+    static DELIVERIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = DELIVERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let delivery_id = format!("delivery-{sequence}");
+    let signature = sign_webhook(WEBHOOK_SECRET, &body);
+    let (status, response) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", delivery_id.as_str()),
+            ("x-github-event", event),
+            ("x-hub-signature-256", &signature),
+        ],
+        body,
+    )
+    .await;
+    assert!(status.is_success(), "{delivery_id} returned {status}");
+    serde_json::from_slice(&response).unwrap()
+}
+
+async fn push_commit(harness: &WalkingHarness, branch: &str, head_sha: &str) -> serde_json::Value {
+    let body = push_payload(REPO_ID, "lorenzolfm", branch, head_sha);
+    deliver_webhook(harness, "push", body).await
+}
+
+async fn synchronize_pull_request(
+    harness: &WalkingHarness,
+    number: u64,
+    head_branch: &str,
+    head_sha: &str,
+) -> serde_json::Value {
+    let head_repo = serde_json::json!({ "id": REPO_ID, "owner": { "login": "lorenzolfm" } });
+    let body = pr_payload(
+        REPO_ID,
+        &head_repo,
+        "lorenzolfm",
+        "lorenzolfm",
+        number,
+        head_sha,
+        "0000000000000000000000000000000000000001",
+    );
+    let mut payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    payload["action"] = serde_json::json!("synchronize");
+    payload["pull_request"]["head"]["ref"] = serde_json::json!(head_branch);
+    let body = serde_json::to_vec(&payload).unwrap();
+    deliver_webhook(harness, "pull_request", body).await
+}
+
+#[track_caller]
+fn accepted_run_id(response: &serde_json::Value) -> i64 {
+    assert_eq!(response["status"], "accepted", "{response}");
+    response["run_id"].as_i64().unwrap()
+}
+
+#[track_caller]
+fn assert_deduplicated(response: &serde_json::Value, run_id: i64) {
+    assert_eq!(response["status"], "deduplicated", "{response}");
+    assert_eq!(response["run_id"], run_id);
+}
+
+async fn assert_run_queued(control: &mut ControlClient, run_id: i64) {
+    let response =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    let run = response.run.unwrap();
+    assert_eq!(run.state(), crate::proto::RunState::Pending, "run {run_id}");
+    assert_eq!(run.cancel_reason, None);
+    for job in &response.jobs {
+        assert_eq!(job.state(), crate::proto::JobState::Queued, "run {run_id}");
+    }
+}
+
+async fn assert_run_superseded(control: &mut ControlClient, run_id: i64) {
+    let response =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    let run = response.run.unwrap();
+    assert_eq!(run.state(), crate::proto::RunState::Cancelled, "run {run_id}");
+    assert_eq!(run.cancel_reason(), crate::proto::RunCancelReason::Superseded);
+    for job in &response.jobs {
+        assert_eq!(job.state(), crate::proto::JobState::Cancelled, "run {run_id}");
+    }
+}
+
+async fn wait_for_superseded_check(harness: &WalkingHarness, run_id: i64, replacing_run_id: i64) {
+    let details_url = format!("{DETAILS_BASE}/runs/{run_id}");
+    let completed = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let found = harness.mock_state.recorded().await.into_iter().find(|request| {
+                request.body["status"] == "completed" && request.body["details_url"] == details_url
+            });
+            if let Some(request) = found {
+                return request;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("run {run_id} never completed its Check Run"));
+    assert_eq!(completed.body["conclusion"], "cancelled");
+    let summary = completed.body["output"]["summary"].as_str().unwrap();
+    assert!(summary.contains(&format!("Superseded by run #{replacing_run_id}")), "{summary}");
+}
+
+#[tokio::test]
+async fn newer_commit_supersedes_queued_run_recorded_as_push_or_pull_request() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let project_id = harness.register_garimpo_project(&mut control).await;
+    let commits: Vec<String> = (1_u64..=4).map(|index| format!("185{index:037x}")).collect();
+
+    let other_branch = accepted_run_id(&push_commit(&harness, "feat/other", &"a".repeat(40)).await);
+    let other_pull_request = accepted_run_id(
+        &synchronize_pull_request(&harness, 6, "feat/other-pr", &"b".repeat(40)).await,
+    );
+
+    let push_run = accepted_run_id(&push_commit(&harness, "feat/pr-5", &commits[0]).await);
+    let same_commit = synchronize_pull_request(&harness, 5, "feat/pr-5", &commits[0]).await;
+    assert_deduplicated(&same_commit, push_run);
+    assert_run_queued(&mut control, push_run).await;
+
+    let pull_request_run =
+        accepted_run_id(&synchronize_pull_request(&harness, 5, "feat/pr-5", &commits[1]).await);
+    assert_run_superseded(&mut control, push_run).await;
+    wait_for_superseded_check(&harness, push_run, pull_request_run).await;
+    let same_commit = push_commit(&harness, "feat/pr-5", &commits[1]).await;
+    assert_deduplicated(&same_commit, pull_request_run);
+    assert_run_queued(&mut control, pull_request_run).await;
+
+    let second_push_run = accepted_run_id(&push_commit(&harness, "feat/pr-5", &commits[2]).await);
+    let same_commit = synchronize_pull_request(&harness, 5, "feat/pr-5", &commits[2]).await;
+    assert_deduplicated(&same_commit, second_push_run);
+    assert_run_superseded(&mut control, pull_request_run).await;
+    wait_for_superseded_check(&harness, pull_request_run, second_push_run).await;
+
+    let newest_run = accepted_run_id(&push_commit(&harness, "feat/pr-5", &commits[3]).await);
+    assert_run_superseded(&mut control, second_push_run).await;
+    for queued in [newest_run, other_branch, other_pull_request] {
+        assert_run_queued(&mut control, queued).await;
+    }
+    assert_eq!(harness.count_runs(&mut control, project_id).await, 6);
+}
+
+#[tokio::test]
+async fn default_branch_runs_are_never_superseded() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    harness.register_garimpo_project(&mut control).await;
+
+    let first = accepted_run_id(&push_commit(&harness, "main", &"1".repeat(40)).await);
+    let second =
+        accepted_run_id(&synchronize_pull_request(&harness, 9, "main", &"2".repeat(40)).await);
+    let covered_main_push = push_commit(&harness, "main", &"2".repeat(40)).await;
+    assert_deduplicated(&covered_main_push, second);
+    let third =
+        accepted_run_id(&synchronize_pull_request(&harness, 9, "main", &"3".repeat(40)).await);
+    let fourth = accepted_run_id(&push_commit(&harness, "main", &"4".repeat(40)).await);
+
+    for run_id in [first, second, third, fourth] {
+        assert_run_queued(&mut control, run_id).await;
+    }
+}
+
+#[tokio::test]
+async fn returning_to_a_superseded_commit_requeues_its_run() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let project_id = harness.register_garimpo_project(&mut control).await;
+    let original_sha = "5".repeat(40);
+
+    let original = accepted_run_id(&push_commit(&harness, "feat/reset", &original_sha).await);
+    let replacement = accepted_run_id(&push_commit(&harness, "feat/reset", &"6".repeat(40)).await);
+    assert_run_superseded(&mut control, original).await;
+
+    let restored = push_commit(&harness, "feat/reset", &original_sha).await;
+    assert_deduplicated(&restored, original);
+    assert_run_queued(&mut control, original).await;
+    assert_run_queued(&mut control, replacement).await;
+
+    let newest = accepted_run_id(&push_commit(&harness, "feat/reset", &"7".repeat(40)).await);
+    assert_run_superseded(&mut control, original).await;
+    assert_run_superseded(&mut control, replacement).await;
+    assert_run_queued(&mut control, newest).await;
+    assert_eq!(harness.count_runs(&mut control, project_id).await, 3);
+}
+
 #[test]
 fn webhook_and_outbox_spans_carry_run_id_job_id_and_project() {
     use opentelemetry::trace::TracerProvider as _;
@@ -3638,11 +4035,15 @@ fn webhook_and_outbox_spans_carry_run_id_job_id_and_project() {
                 .await,
             );
 
+            let is_job_report = |span: &opentelemetry_sdk::trace::SpanData| {
+                span.name == "outbox message"
+                    && span.attributes.iter().any(|kv| kv.key.as_str() == "job_id")
+            };
             let deadline = tokio::time::Instant::now() + WAIT_MAX;
             let spans = loop {
                 let finished = exporter.get_finished_spans().unwrap();
                 let has_webhook = finished.iter().any(|span| span.name == "github_webhook");
-                let has_outbox = finished.iter().any(|span| span.name == "outbox message");
+                let has_outbox = finished.iter().any(is_job_report);
                 if has_webhook && has_outbox {
                     break finished;
                 }
@@ -3654,7 +4055,12 @@ fn webhook_and_outbox_spans_carry_run_id_job_id_and_project() {
                 span.attributes.iter().find(|kv| kv.key.as_str() == key).map(|kv| kv.value.clone())
             };
             for name in ["github_webhook", "outbox message"] {
-                let span = spans.iter().find(|span| span.name == name).unwrap();
+                let span = spans
+                    .iter()
+                    .find(|span| {
+                        span.name == name && (name != "outbox message" || is_job_report(span))
+                    })
+                    .unwrap();
                 assert_eq!(attr(span, "run_id"), Some(opentelemetry::Value::I64(run_id)), "{name}");
                 assert_eq!(attr(span, "job_id"), Some(opentelemetry::Value::I64(job_id)), "{name}");
                 assert_eq!(
@@ -3665,4 +4071,979 @@ fn webhook_and_outbox_spans_carry_run_id_job_id_and_project() {
             }
         });
     });
+}
+
+async fn wait_for_completed_job_check(mock: &MockGithubState) -> RecordedRequest {
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let found = mock.recorded().await.into_iter().find(|req| {
+                req.method == "PATCH"
+                    && req.body["status"] == "completed"
+                    && req.body["output"]["title"]
+                        .as_str()
+                        .is_some_and(|title| title.starts_with("garimpo / nix-eval"))
+            });
+            if let Some(request) = found {
+                return request;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("completed nix-eval check run")
+}
+
+fn temp_e2e_dir(name: &str) -> std::path::PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("g-e2e-{name}-{}-{seq}", std::process::id()))
+}
+
+fn run_git_test_cmd(cwd: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args(["-c", "user.name=garimpo", "-c", "user.email=garimpo@example.invalid"])
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", cwd)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn create_local_bare_repo(root: &std::path::Path, owner: &str, repo: &str) -> String {
+    let author = root.join("author");
+    std::fs::create_dir_all(&author).unwrap();
+    run_git_test_cmd(&author, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(author.join("README.md"), "test repo\n").unwrap();
+    std::fs::write(author.join("flake.nix"), "{ outputs = _: { }; }\n").unwrap();
+    run_git_test_cmd(&author, &["add", "README.md", "flake.nix"]);
+    run_git_test_cmd(&author, &["commit", "--quiet", "-m", "initial"]);
+    let sha = run_git_test_cmd(&author, &["rev-parse", "HEAD"]);
+    let owner_dir = root.join(owner);
+    std::fs::create_dir_all(&owner_dir).unwrap();
+    let bare = owner_dir.join(format!("{repo}.git"));
+    run_git_test_cmd(
+        root,
+        &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
+    );
+    sha
+}
+
+fn spawn_fake_nix_daemon(
+    sock_path: &std::path::Path,
+) -> (tokio_util::sync::CancellationToken, tokio::task::JoinHandle<()>) {
+    use tokio::io::AsyncReadExt as _;
+    use tokio::io::AsyncWriteExt as _;
+
+    let listener = tokio::net::UnixListener::bind(sock_path).unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let stop_child = stop.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                () = stop_child.cancelled() => break,
+                res = listener.accept() => res,
+            };
+            let Ok((mut stream, _)) = accepted else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut magic1 = [0_u8; 8];
+                if stream.read_exact(&mut magic1).await.is_err() {
+                    return;
+                }
+                if u64::from_le_bytes(magic1) != 0x6e69_7863 {
+                    return;
+                }
+                let mut reply = [0_u8; 16];
+                reply[..8].copy_from_slice(&0x6478_696f_u64.to_le_bytes());
+                reply[8..16].copy_from_slice(&0x0126_u64.to_le_bytes());
+                if stream.write_all(&reply).await.is_err() || stream.flush().await.is_err() {
+                    return;
+                }
+                let mut client_ver = [0_u8; 8];
+                if stream.read_exact(&mut client_ver).await.is_ok() {
+                    drop(stream);
+                }
+            });
+        }
+    });
+    (stop, handle)
+}
+
+fn write_nix_eval_jobs_script(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let script = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\n{body}");
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+async fn spawn_test_worker(
+    grpc_url: &str,
+    control: &mut ControlClient,
+    name: &str,
+    state_dir: &std::path::Path,
+    git_root: &std::path::Path,
+    nix_eval_jobs_script: &std::path::Path,
+    sock_path: &std::path::Path,
+) -> (
+    tokio_util::sync::CancellationToken,
+    tokio::task::JoinHandle<Result<(), garimpo_worker::agent::Error>>,
+) {
+    let pairing = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["homelab-2".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    std::fs::create_dir_all(state_dir).unwrap();
+    let token_file = state_dir.join("pairing-token");
+    std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
+
+    let options = garimpo_worker::options::RunOptions {
+        server: grpc_url.to_owned(),
+        name: name.to_owned(),
+        state_dir: state_dir.to_path_buf(),
+        token_file: Some(token_file),
+        github_token_file: None,
+        max_concurrency: std::num::NonZeroU16::MIN,
+        labels: vec!["homelab-2".to_owned()],
+        command: vec!["true".to_owned()],
+        git_base_url: format!("file://{}", git_root.display()),
+        lease_ttl: std::time::Duration::from_secs(10),
+        job_timeout: std::time::Duration::from_mins(1),
+        nix_binary: "nix".to_owned(),
+        nix_eval_jobs_binary: nix_eval_jobs_script.display().to_string(),
+        memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+    };
+    let mut runtime_env = garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal();
+    runtime_env.nix_remote = Some(format!("unix://{}", sock_path.display()));
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let worker_shutdown = shutdown.clone();
+    let handle = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
+        options,
+        runtime_env,
+        std::time::Duration::from_millis(50),
+        worker_shutdown,
+    ));
+    (shutdown, handle)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nix_daemon_socket_refuses_then_recovers_without_failing_waiting_job() {
+    let harness = WalkingHarness::start(false).await;
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel);
+    assert!(harness.register_garimpo_project(&mut control).await > 0);
+
+    let temp = temp_e2e_dir("refused");
+    let git_root = temp.join("git");
+    let state_dir = temp.join("worker-state");
+    let sock_path = temp.join("s");
+    std::fs::create_dir_all(&git_root).unwrap();
+    let head_sha = create_local_bare_repo(&git_root, "lorenzolfm", "garimpo");
+
+    {
+        let stale = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        drop(stale);
+    }
+
+    let body = push_payload(REPO_ID, "lorenzolfm", "feat/daemon-refused", &head_sha);
+    let (status, resp) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-daemon-refused-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &body)),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let json: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    let run_id = json["run_id"].as_i64().unwrap();
+
+    let queued_check = wait_for_check_event(
+        &harness.mock_state,
+        "POST",
+        "queued",
+        "/repos/lorenzolfm/garimpo/check-runs",
+    )
+    .await;
+    assert_eq!(queued_check.body["head_sha"], head_sha);
+
+    let pass_script = temp.join("pass.sh");
+    write_nix_eval_jobs_script(&pass_script, "echo check passed >&2\nexit 0\n");
+
+    let (worker_stop, worker_task) = spawn_test_worker(
+        &harness.grpc_url,
+        &mut control,
+        "homelab-refused",
+        &state_dir,
+        &git_root,
+        &pass_script,
+        &sock_path,
+    )
+    .await;
+
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    let while_down =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(while_down.run.as_ref().unwrap().state, i32::from(crate::proto::RunState::Pending));
+    assert_eq!(while_down.jobs[0].state, i32::from(crate::proto::JobState::Queued));
+    assert_eq!(while_down.jobs[0].attempt, 0);
+
+    std::fs::remove_file(&sock_path).unwrap();
+    let (daemon_stop, daemon_task) = spawn_fake_nix_daemon(&sock_path);
+
+    let completed = wait_for_completed_job_check(&harness.mock_state).await;
+    assert_eq!(completed.body["conclusion"], "success", "{:?}", completed.body);
+
+    let final_run =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(final_run.run.as_ref().unwrap().state, i32::from(crate::proto::RunState::Succeeded));
+    assert_eq!(final_run.jobs[0].state, i32::from(crate::proto::JobState::Succeeded));
+    assert_eq!(final_run.jobs[0].attempt, 1);
+
+    worker_stop.cancel();
+    worker_task.await.unwrap().unwrap();
+    daemon_stop.cancel();
+    daemon_task.await.unwrap();
+    drop(std::fs::remove_dir_all(&temp));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nix_daemon_disconnect_mid_job_requeues_and_passes_on_next_attempt() {
+    let harness = WalkingHarness::start(false).await;
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel);
+    assert!(harness.register_garimpo_project(&mut control).await > 0);
+
+    let temp = temp_e2e_dir("drop");
+    let git_root = temp.join("git");
+    let state_dir = temp.join("worker-state");
+    let sock_path = temp.join("s");
+    let marker = temp.join("dropped-once");
+    std::fs::create_dir_all(&git_root).unwrap();
+    let head_sha = create_local_bare_repo(&git_root, "lorenzolfm", "garimpo");
+
+    let (daemon_stop, daemon_task) = spawn_fake_nix_daemon(&sock_path);
+
+    let flaky_daemon_script = temp.join("drop-once.sh");
+    write_nix_eval_jobs_script(
+        &flaky_daemon_script,
+        &format!(
+            "if [ ! -f '{marker}' ]; then\n  touch '{marker}'\n  \
+             exec nix --extra-experimental-features nix-command store info\n\
+             fi\necho passed on retry >&2\nexit 0\n",
+            marker = marker.display()
+        ),
+    );
+
+    let body = push_payload(REPO_ID, "lorenzolfm", "feat/daemon-drop", &head_sha);
+    let (status, resp) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-daemon-drop-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &body)),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let json: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    let run_id = json["run_id"].as_i64().unwrap();
+
+    let (worker_stop, worker_task) = spawn_test_worker(
+        &harness.grpc_url,
+        &mut control,
+        "homelab-drop",
+        &state_dir,
+        &git_root,
+        &flaky_daemon_script,
+        &sock_path,
+    )
+    .await;
+
+    let completed = wait_for_completed_job_check(&harness.mock_state).await;
+    assert_eq!(completed.body["conclusion"], "success", "{:?}", completed.body);
+
+    let any_failure_check = harness.mock_state.recorded().await.into_iter().any(|req| {
+        req.body.get("conclusion").and_then(serde_json::Value::as_str) == Some("failure")
+    });
+    assert!(!any_failure_check, "requeued job must never post a failure Check Run");
+
+    let final_run =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(final_run.run.as_ref().unwrap().state, i32::from(crate::proto::RunState::Succeeded));
+    assert_eq!(final_run.jobs[0].state, i32::from(crate::proto::JobState::Succeeded));
+    assert_eq!(final_run.jobs[0].attempt, 2);
+
+    worker_stop.cancel();
+    worker_task.await.unwrap().unwrap();
+    daemon_stop.cancel();
+    daemon_task.await.unwrap();
+    drop(std::fs::remove_dir_all(&temp));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nix_daemon_infra_failure_after_attempts_limit_reports_infrastructure_failure_check_run() {
+    let harness = WalkingHarness::start(false).await;
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel);
+    assert!(harness.register_garimpo_project(&mut control).await > 0);
+
+    let temp = temp_e2e_dir("exhaust");
+    let git_root = temp.join("git");
+    let state_dir = temp.join("worker-state");
+    let sock_path = temp.join("s");
+    std::fs::create_dir_all(&git_root).unwrap();
+    let head_sha = create_local_bare_repo(&git_root, "lorenzolfm", "garimpo");
+
+    let (daemon_stop, daemon_task) = spawn_fake_nix_daemon(&sock_path);
+
+    let always_drop_script = temp.join("always-drop.sh");
+    write_nix_eval_jobs_script(
+        &always_drop_script,
+        "echo 'error: Nix daemon disconnected unexpectedly (maybe it crashed?)' >&2\n\
+         exit 1\n",
+    );
+
+    let body = push_payload(REPO_ID, "lorenzolfm", "feat/daemon-exhaust", &head_sha);
+    let (status, resp) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-daemon-exhaust-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &body)),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let json: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    let run_id = json["run_id"].as_i64().unwrap();
+
+    let (worker_stop, worker_task) = spawn_test_worker(
+        &harness.grpc_url,
+        &mut control,
+        "homelab-exhaust",
+        &state_dir,
+        &git_root,
+        &always_drop_script,
+        &sock_path,
+    )
+    .await;
+
+    let completed = wait_for_completed_job_check(&harness.mock_state).await;
+    let title = completed.body["output"]["title"].as_str().unwrap();
+    let summary = completed.body["output"]["summary"].as_str().unwrap();
+    assert_eq!(title, "garimpo / nix-eval: infrastructure failure");
+    assert!(summary.contains("Infrastructure failure"), "{summary}");
+    assert!(summary.contains("Nix daemon disconnected"), "{summary}");
+
+    let final_run =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(final_run.run.as_ref().unwrap().state, i32::from(crate::proto::RunState::Failed));
+    assert_eq!(final_run.jobs[0].state, i32::from(crate::proto::JobState::WorkerLost));
+    assert_eq!(final_run.jobs[0].attempt, 3);
+
+    worker_stop.cancel();
+    worker_task.await.unwrap().unwrap();
+    daemon_stop.cancel();
+    daemon_task.await.unwrap();
+    drop(std::fs::remove_dir_all(&temp));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failing_derivation_still_reports_failure_on_first_attempt() {
+    let harness = WalkingHarness::start(false).await;
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel);
+    assert!(harness.register_garimpo_project(&mut control).await > 0);
+
+    let temp = temp_e2e_dir("drvfail");
+    let git_root = temp.join("git");
+    let state_dir = temp.join("worker-state");
+    let sock_path = temp.join("s");
+    std::fs::create_dir_all(&git_root).unwrap();
+    let head_sha = create_local_bare_repo(&git_root, "lorenzolfm", "garimpo");
+
+    let (daemon_stop, daemon_task) = spawn_fake_nix_daemon(&sock_path);
+
+    let fail_drv_script = temp.join("fail-drv.sh");
+    write_nix_eval_jobs_script(
+        &fail_drv_script,
+        "echo \"error: Cannot build \
+         '/nix/store/00000000000000000000000000000000-check.drv'.\" >&2\n\
+         echo '       Reason: builder failed with exit code 1.' >&2\nexit 1\n",
+    );
+
+    let body = push_payload(REPO_ID, "lorenzolfm", "feat/drv-fail", &head_sha);
+    let (status, resp) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-drv-fail-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &body)),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let json: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    let run_id = json["run_id"].as_i64().unwrap();
+
+    let (worker_stop, worker_task) = spawn_test_worker(
+        &harness.grpc_url,
+        &mut control,
+        "homelab-drvfail",
+        &state_dir,
+        &git_root,
+        &fail_drv_script,
+        &sock_path,
+    )
+    .await;
+
+    let completed = wait_for_completed_job_check(&harness.mock_state).await;
+    assert_eq!(completed.body["conclusion"], "failure");
+    assert_eq!(completed.body["output"]["title"].as_str().unwrap(), "garimpo / nix-eval: failed");
+
+    let final_run =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(final_run.run.as_ref().unwrap().state, i32::from(crate::proto::RunState::Failed));
+    assert_eq!(final_run.jobs[0].state, i32::from(crate::proto::JobState::Failed));
+    assert_eq!(final_run.jobs[0].attempt, 1);
+    assert_eq!(final_run.jobs[0].exit_code, None);
+    let summary = completed.body["output"]["summary"].as_str().unwrap();
+    assert!(summary.contains("builder failed with exit code 1"), "{summary}");
+
+    worker_stop.cancel();
+    worker_task.await.unwrap().unwrap();
+    daemon_stop.cancel();
+    daemon_task.await.unwrap();
+    drop(std::fs::remove_dir_all(&temp));
+}
+
+#[tokio::test]
+async fn projects_file_sync_boot_resolves_installations_concurrently() {
+    let test_database = database::testing::test_database().await;
+    let (database, close_pool) =
+        database_runtime::Database::build(test_database.database_url(), crate::databases::COMMAND);
+
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let barrier_route = std::sync::Arc::clone(&barrier);
+    let router = axum::Router::new().route(
+        "/repos/{owner}/{repo}/installation",
+        axum::routing::get(
+            move |axum::extract::Path((_owner, repo)): axum::extract::Path<(String, String)>| {
+                let barrier = std::sync::Arc::clone(&barrier_route);
+                async move {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), barrier.wait())
+                        .await
+                        .expect("projects_file installation lookups must run concurrently");
+                    let id = if repo == "alpha" { 901_001_i64 } else { 901_002_i64 };
+                    axum::Json(serde_json::json!({ "id": id }))
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, router).await);
+    });
+
+    let github_client = garimpo::github::Client::new(
+        database::types::PositiveBigint::try_from(APP_ID).unwrap(),
+        test_private_key(),
+        format!("http://{address}").parse().unwrap(),
+        DETAILS_BASE.parse().unwrap(),
+        None,
+    )
+    .unwrap();
+
+    let path = temp_projects_toml_path("parallel-boot");
+    let toml_text = "\
+[defaults]
+trusted_authors = [\"lorenzolfm\"]
+
+[[projects]]
+slug = \"alpha\"
+repo = \"lorenzolfm/alpha\"
+github_repo_id = 810001
+
+[[projects]]
+slug = \"beta\"
+repo = \"lorenzolfm/beta\"
+github_repo_id = 810002
+";
+    std::fs::write(&path, toml_text).unwrap();
+
+    crate::projects_file::sync_boot(&database, &path, Some(&github_client)).await.unwrap();
+
+    let pool = database.pool();
+    let limit = std::num::NonZeroU16::new(20).unwrap();
+    let projects = database::within(
+        database::Budget::of(1),
+        features::ci_projects::list_projects(&pool, limit),
+    )
+    .await
+    .unwrap();
+    assert_eq!(projects.len(), 2);
+    let alpha =
+        &projects.iter().find(|entry| entry.project.slug.as_str() == "alpha").unwrap().project;
+    let beta =
+        &projects.iter().find(|entry| entry.project.slug.as_str() == "beta").unwrap().project;
+    assert_eq!(alpha.installation_id.map(|id| *id), Some(901_001));
+    assert_eq!(beta.installation_id.map(|id| *id), Some(901_002));
+
+    drop(std::fs::remove_file(&path));
+    server.abort();
+    close_pool.close();
+}
+
+#[tokio::test]
+async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_all() {
+    let harness = WalkingHarness::start(false).await;
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker = WorkerClient::new(channel);
+    let project_id = harness.register_garimpo_project(&mut control).await;
+    assert!(project_id > 0);
+
+    let pairing = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["homelab-2".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker
+        .pair(crate::proto::PairRequest {
+            pairing_token: pairing.token,
+            name: "fanout-worker".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 8,
+                memory_mib: 16_384,
+                disk_free_mib: 100_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: true,
+                podman: false,
+                docker: false,
+                attic: false,
+            }),
+            labels: vec!["homelab-2".to_owned()],
+            max_concurrency: 4,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let head_sha = "111122223333444455556666777788889999aaaa";
+    let base_sha = "aaaa999988887777666655554444333322221111";
+    let pr_body = pr_payload(
+        REPO_ID,
+        &serde_json::json!({ "id": REPO_ID, "owner": { "login": "lorenzolfm" } }),
+        "lorenzolfm",
+        "lorenzolfm",
+        74,
+        head_sha,
+        base_sha,
+    );
+    let (status, accepted_bytes) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-fanout-pr-1"),
+            ("x-github-event", "pull_request"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &pr_body)),
+        ],
+        pr_body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let accepted: serde_json::Value = serde_json::from_slice(&accepted_bytes).unwrap();
+    let eval_job_id = accepted["job_id"].as_i64().unwrap();
+
+    let leased_eval = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("leased nix-eval job");
+    assert_eq!(leased_eval.job.as_ref().unwrap().id, eval_job_id);
+    assert_eq!(leased_eval.job.as_ref().unwrap().kind, i32::from(crate::proto::JobKind::NixEval));
+    assert_eq!(leased_eval.run.as_ref().unwrap().base_sha.as_deref(), Some(base_sha));
+
+    drop(
+        worker
+            .renew_lease(bearer_request(
+                crate::proto::RenewLeaseRequest {
+                    job_id: eval_job_id,
+                    lease_id: leased_eval.lease_id,
+                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                    mark_running: true,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+
+    let report_resp = worker
+        .report_eval_jobs(bearer_request(
+            crate::proto::ReportEvalJobsRequest {
+                eval_job_id,
+                lease_id: leased_eval.lease_id,
+                jobs: vec![
+                    crate::proto::NewJobInput {
+                        name: "fmtRust".to_owned(),
+                        kind: Some(crate::proto::JobKindInput {
+                            kind: Some(crate::proto::job_kind_input::Kind::NixBuild(())),
+                        }),
+                        depends_on: Vec::new(),
+                        required_arch: Some(crate::proto::WorkerArchInput {
+                            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                        }),
+                        required_labels: vec!["homelab-2".to_owned()],
+                        spec_json: r#"{"flake_attr":"checks.x86_64-linux.fmtRust"}"#.to_owned(),
+                        max_attempts: Some(1),
+                    },
+                    crate::proto::NewJobInput {
+                        name: "clippy".to_owned(),
+                        kind: Some(crate::proto::JobKindInput {
+                            kind: Some(crate::proto::job_kind_input::Kind::NixBuild(())),
+                        }),
+                        depends_on: Vec::new(),
+                        required_arch: Some(crate::proto::WorkerArchInput {
+                            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                        }),
+                        required_labels: vec!["homelab-2".to_owned()],
+                        spec_json: r#"{"flake_attr":"checks.x86_64-linux.clippy"}"#.to_owned(),
+                        max_attempts: Some(1),
+                    },
+                    crate::proto::NewJobInput {
+                        name: "lint".to_owned(),
+                        kind: Some(crate::proto::JobKindInput {
+                            kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                        }),
+                        depends_on: Vec::new(),
+                        required_arch: Some(crate::proto::WorkerArchInput {
+                            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                        }),
+                        required_labels: vec!["homelab-2".to_owned()],
+                        spec_json: r#"{"ci_toml_step":"lint"}"#.to_owned(),
+                        max_attempts: Some(1),
+                    },
+                    crate::proto::NewJobInput {
+                        name: "mutants".to_owned(),
+                        kind: Some(crate::proto::JobKindInput {
+                            kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                        }),
+                        depends_on: Vec::new(),
+                        required_arch: Some(crate::proto::WorkerArchInput {
+                            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                        }),
+                        required_labels: vec!["homelab-2".to_owned()],
+                        spec_json: r#"{"ci_toml_step":"mutants"}"#.to_owned(),
+                        max_attempts: Some(1),
+                    },
+                ],
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(report_resp.jobs.len(), 4);
+
+    drop(
+        worker
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: eval_job_id,
+                    lease_id: leased_eval.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                        crate::proto::JobSucceededInput {
+                            summary_markdown: Some(
+                                "Evaluated 2 flake checks and 2 steps.".to_owned(),
+                            ),
+                        },
+                    )),
+                    stats: None,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+
+    let mut children = Vec::new();
+    for _ in 0..4 {
+        let child = worker
+            .lease_job(bearer_request(
+                crate::proto::LeaseJobRequest {
+                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .assignment
+            .expect("all 4 fanned-out jobs must be leasable in parallel");
+        assert_eq!(child.run.as_ref().unwrap().base_sha.as_deref(), Some(base_sha));
+        children.push(child);
+    }
+
+    for child in &children {
+        let job = child.job.as_ref().unwrap();
+        drop(
+            worker
+                .renew_lease(bearer_request(
+                    crate::proto::RenewLeaseRequest {
+                        job_id: job.id,
+                        lease_id: child.lease_id,
+                        lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                        mark_running: true,
+                    },
+                    &bearer,
+                ))
+                .await
+                .unwrap(),
+        );
+    }
+
+    for child in &children {
+        let job = child.job.as_ref().unwrap();
+        let outcome = if job.name == "fmtRust" {
+            crate::proto::complete_job_request::Outcome::Failed(crate::proto::JobFailedInput {
+                exit_code: Some(1),
+                summary_markdown: Some("rustfmt diff found".to_owned()),
+            })
+        } else {
+            crate::proto::complete_job_request::Outcome::Succeeded(
+                crate::proto::JobSucceededInput { summary_markdown: Some("ok".to_owned()) },
+            )
+        };
+        drop(
+            worker
+                .complete_job(bearer_request(
+                    crate::proto::CompleteJobRequest {
+                        job_id: job.id,
+                        lease_id: child.lease_id,
+                        outcome: Some(outcome),
+                        stats: None,
+                    },
+                    &bearer,
+                ))
+                .await
+                .unwrap(),
+        );
+    }
+
+    let expected_names = [
+        ("garimpo / all", "failure"),
+        ("garimpo / nix-eval", "success"),
+        ("garimpo / fmtRust", "failure"),
+        ("garimpo / clippy", "success"),
+        ("garimpo / lint", "success"),
+        ("garimpo / mutants", "success"),
+    ];
+
+    let recorded = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let log = harness.mock_state.recorded().await;
+            let mut id_to_name = std::collections::BTreeMap::new();
+            let mut next_id = 9000_i64;
+            for req in &log {
+                if req.method == "POST"
+                    && req.path == "/repos/lorenzolfm/garimpo/check-runs"
+                    && req.body.get("head_sha").and_then(serde_json::Value::as_str)
+                        == Some(head_sha)
+                {
+                    if let Some(name) = req.body.get("name").and_then(serde_json::Value::as_str) {
+                        id_to_name.insert(next_id, name.to_owned());
+                    }
+                    next_id += 1;
+                }
+            }
+            let mut completed_count = 0_usize;
+            for req in &log {
+                if req.body.get("status").and_then(serde_json::Value::as_str) == Some("completed") {
+                    if req.method == "PATCH"
+                        && let Some(id_str) =
+                            req.path.strip_prefix("/repos/lorenzolfm/garimpo/check-runs/")
+                        && let Ok(id) = id_str.parse::<i64>()
+                        && id_to_name.contains_key(&id)
+                    {
+                        completed_count += 1;
+                    } else if req.method == "POST"
+                        && req.path == "/repos/lorenzolfm/garimpo/check-runs"
+                        && req.body.get("head_sha").and_then(serde_json::Value::as_str)
+                            == Some(head_sha)
+                    {
+                        completed_count += 1;
+                    }
+                }
+            }
+            if completed_count >= expected_names.len() {
+                return log;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("all 5 job check runs and aggregate garimpo / all must complete");
+
+    let mut id_to_name = std::collections::BTreeMap::new();
+    let mut next_id = 9000_i64;
+    for req in &recorded {
+        if req.method == "POST" && req.path == "/repos/lorenzolfm/garimpo/check-runs" {
+            if let Some(name) = req.body.get("name").and_then(serde_json::Value::as_str) {
+                id_to_name.insert(next_id, name.to_owned());
+            }
+            next_id += 1;
+        }
+    }
+
+    let mut completed_order: Vec<(String, String, Option<String>)> = Vec::new();
+    for req in &recorded {
+        if req.body.get("status").and_then(serde_json::Value::as_str) != Some("completed") {
+            continue;
+        }
+        let conclusion =
+            req.body.get("conclusion").and_then(serde_json::Value::as_str).unwrap().to_owned();
+        let text = req
+            .body
+            .get("output")
+            .and_then(|out| out.get("text"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let name = if req.method == "POST" {
+            req.body.get("name").and_then(serde_json::Value::as_str).unwrap().to_owned()
+        } else {
+            let id: i64 = req
+                .path
+                .strip_prefix("/repos/lorenzolfm/garimpo/check-runs/")
+                .unwrap()
+                .parse()
+                .unwrap();
+            id_to_name.get(&id).unwrap().clone()
+        };
+        completed_order.push((name, conclusion, text));
+    }
+
+    assert_eq!(completed_order.len(), expected_names.len(), "{completed_order:?}");
+    assert_eq!(
+        completed_order.last().map(|(name, _, _)| name.as_str()),
+        Some("garimpo / all"),
+        "garimpo / all must complete strictly after every individual job: {completed_order:?}"
+    );
+    let agg_text = completed_order.last().unwrap().2.as_deref().unwrap_or("");
+    for job_name in ["nix-eval", "fmtRust", "clippy", "lint", "mutants"] {
+        assert!(agg_text.contains(job_name), "aggregate table missing {job_name}: {agg_text}");
+    }
+    for (name, expected_conclusion) in expected_names {
+        let found = completed_order.iter().find(|(seen, _, _)| seen == name);
+        assert_eq!(
+            found.map(|(_, conclusion, _)| conclusion.as_str()),
+            Some(expected_conclusion),
+            "check run {name} conclusion mismatch in {completed_order:?}"
+        );
+    }
+
+    let before_sha = "0123456789abcdef0123456789abcdef01234567";
+    let push_head = "89abcdef0123456789abcdef0123456789abcdef";
+    let push_with_before = serde_json::to_vec(&serde_json::json!({
+        "ref": "refs/heads/main",
+        "before": before_sha,
+        "after": push_head,
+        "deleted": false,
+        "repository": {
+            "id": REPO_ID,
+            "html_url": "https://github.com/lorenzolfm/garimpo",
+            "clone_url": "https://github.com/lorenzolfm/garimpo.git"
+        },
+        "sender": { "login": "lorenzolfm" }
+    }))
+    .unwrap();
+    let (push_status, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-push-before-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &push_with_before)),
+        ],
+        push_with_before,
+    )
+    .await;
+    assert_eq!(push_status, http::StatusCode::ACCEPTED);
+    let leased_push = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("leased push eval job");
+    assert_eq!(leased_push.run.as_ref().unwrap().base_sha.as_deref(), Some(before_sha));
 }

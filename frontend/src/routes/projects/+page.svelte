@@ -89,8 +89,9 @@
     <h1 class="text-2xl font-semibold tracking-tight">Projects</h1>
     <p class="mt-1 text-sm text-zinc-400">
       "Run now" queues
-      <code class="font-mono text-zinc-300">nix flake check -L</code>
-      on a branch head (or a commit you paste) for the next free worker.
+      <code class="font-mono text-zinc-300">nix-eval</code>
+      on a branch head (or a commit you paste) to evaluate flake checks and
+      <code class="font-mono text-zinc-300">ci.toml</code> steps across free workers.
     </p>
   </div>
 

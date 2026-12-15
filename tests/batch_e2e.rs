@@ -269,6 +269,7 @@ async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_ol
                 },
                 default_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
                 config_override_toml: None,
+                cache_name: None,
                 enabled: true,
             },
         )

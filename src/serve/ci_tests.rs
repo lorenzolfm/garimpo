@@ -129,6 +129,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
             default_labels: vec!["nix".to_owned()],
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
             mode: None,
             default_branch: None,
         })
@@ -406,6 +407,7 @@ async fn watch_run_releases_permits_on_client_drop_and_non_follow_logs_skip_watc
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
             mode: None,
             default_branch: None,
         })
@@ -548,6 +550,7 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
             mode: None,
             default_branch: None,
         })
@@ -705,6 +708,7 @@ default_labels = [\"nix\"]
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
             mode: None,
             default_branch: None,
         })
@@ -849,6 +853,7 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
             mode: None,
             default_branch: None,
         })
@@ -1048,6 +1053,7 @@ async fn control_grpc_returns_project_performance_and_insights() {
             default_labels: vec![],
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
             mode: None,
             default_branch: None,
         })
@@ -1227,6 +1233,7 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
             mode: None,
             default_branch: None,
         })
@@ -1345,6 +1352,7 @@ async fn upsert_project_persists_mode_and_default_branch_and_defaults_when_omitt
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
             mode: None,
             default_branch: None,
         })
@@ -1368,6 +1376,7 @@ async fn upsert_project_persists_mode_and_default_branch_and_defaults_when_omitt
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
             mode: Some(i32::from(crate::proto::ProjectMode::Shadow)),
             default_branch: Some("trunk".to_owned()),
         })
@@ -1401,6 +1410,7 @@ async fn upsert_project_persists_mode_and_default_branch_and_defaults_when_omitt
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
             mode: Some(i32::from(crate::proto::ProjectMode::Gate)),
             default_branch: Some("master".to_owned()),
         })
@@ -1424,6 +1434,7 @@ async fn upsert_project_persists_mode_and_default_branch_and_defaults_when_omitt
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
             mode: Some(i32::from(crate::proto::ProjectMode::Shadow)),
             default_branch: Some("   ".to_owned()),
         })
@@ -1467,6 +1478,7 @@ async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor(
             default_labels: Vec::new(),
             config_override_toml: None,
             enabled: true,
+            cache_name: None,
             mode: None,
             default_branch: None,
         })

@@ -126,8 +126,9 @@ message UpsertProjectRequest {
   repeated string default_labels = 10;
   optional string config_override_toml = 11;
   bool enabled = 12;
-  optional ProjectMode mode = 13;
-  optional string default_branch = 14;
+  optional string cache_name = 13;
+  optional ProjectMode mode = 14;
+  optional string default_branch = 15;
 }
 
 message UpsertProjectResponse {

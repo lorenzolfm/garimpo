@@ -72,6 +72,7 @@ async fn seed_project_and_worker(
                 trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
                 default_labels: database::types::ci::Labels::empty(),
                 config_override_toml: None,
+                cache_name: None,
                 enabled: true,
             },
         ),
