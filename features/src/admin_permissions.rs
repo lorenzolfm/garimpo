@@ -158,6 +158,10 @@ impl Permission {
     pub const CONTROL_LIST_PROJECTS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ControlListProjects);
 
+    pub const CONTROL_LIST_UNDECLARED_REPOS: Self = Self(
+        database::queries::admin_user_permissions::PermissionMethod::ControlListUndeclaredRepos,
+    );
+
     pub const CONTROL_UPSERT_PROJECT: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ControlUpsertProject);
 
@@ -233,12 +237,13 @@ impl Permission {
     pub const RUNS_ACKNOWLEDGE_CRASH: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::RunsAcknowledgeCrash);
 
-    pub const CONTROL_PLANE: [Self; 28] = [
+    pub const CONTROL_PLANE: [Self; 29] = [
         Self::CONTROL_CREATE_PAIRING_TOKEN,
         Self::CONTROL_LIST_WORKERS,
         Self::CONTROL_UPDATE_WORKER,
         Self::CONTROL_REVOKE_WORKER,
         Self::CONTROL_LIST_PROJECTS,
+        Self::CONTROL_LIST_UNDECLARED_REPOS,
         Self::CONTROL_UPSERT_PROJECT,
         Self::CONTROL_UPSERT_PROJECT_SECRET,
         Self::CONTROL_LIST_RUNS,

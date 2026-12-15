@@ -8,7 +8,10 @@ import type {
   ProjectPerformanceView,
 } from "$lib/performance";
 import type { LogChunkView, LogStreamName, JobView, RunView } from "$lib/runs";
-import type { GetProjectPerformanceResponse } from "$lib/proto/garimpo/v1/control";
+import type {
+  GetProjectPerformanceResponse,
+  ListUndeclaredReposResponse,
+} from "$lib/proto/garimpo/v1/control";
 import type { Insight, Job, JobLogChunk, Project, Run, Worker } from "$lib/proto/garimpo/v1/types";
 import {
   InsightMetric,
@@ -219,6 +222,13 @@ export async function listProjects(sessionToken: string): Promise<Project[]> {
     { metadata: authMetadata(sessionToken) },
   );
   return response.projects;
+}
+
+export async function listUndeclaredRepos(
+  sessionToken: string,
+): Promise<ListUndeclaredReposResponse> {
+  const client = control();
+  return unary(client, client.listUndeclaredRepos, {}, { metadata: authMetadata(sessionToken) });
 }
 
 export async function listWorkers(sessionToken: string): Promise<Worker[]> {

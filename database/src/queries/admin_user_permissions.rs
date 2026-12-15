@@ -43,6 +43,7 @@ pub enum PermissionMethod {
     ControlUpdateWorker,
     ControlRevokeWorker,
     ControlListProjects,
+    ControlListUndeclaredRepos,
     ControlUpsertProject,
     ControlUpsertProjectSecret,
     ControlListRuns,
@@ -69,7 +70,7 @@ pub enum PermissionMethod {
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -80,6 +81,7 @@ impl PermissionMethod {
         Self::ControlUpdateWorker,
         Self::ControlRevokeWorker,
         Self::ControlListProjects,
+        Self::ControlListUndeclaredRepos,
         Self::ControlUpsertProject,
         Self::ControlUpsertProjectSecret,
         Self::ControlListRuns,
@@ -118,6 +120,7 @@ impl PermissionMethod {
             Self::ControlUpdateWorker => "ControlService/UpdateWorker",
             Self::ControlRevokeWorker => "ControlService/RevokeWorker",
             Self::ControlListProjects => "ControlService/ListProjects",
+            Self::ControlListUndeclaredRepos => "ControlService/ListUndeclaredRepos",
             Self::ControlUpsertProject => "ControlService/UpsertProject",
             Self::ControlUpsertProjectSecret => "ControlService/UpsertProjectSecret",
             Self::ControlListRuns => "ControlService/ListRuns",
@@ -157,6 +160,7 @@ impl PermissionMethod {
             Self::ControlUpdateWorker => "/garimpo.v1.ControlService/UpdateWorker",
             Self::ControlRevokeWorker => "/garimpo.v1.ControlService/RevokeWorker",
             Self::ControlListProjects => "/garimpo.v1.ControlService/ListProjects",
+            Self::ControlListUndeclaredRepos => "/garimpo.v1.ControlService/ListUndeclaredRepos",
             Self::ControlUpsertProject => "/garimpo.v1.ControlService/UpsertProject",
             Self::ControlUpsertProjectSecret => "/garimpo.v1.ControlService/UpsertProjectSecret",
             Self::ControlListRuns => "/garimpo.v1.ControlService/ListRuns",

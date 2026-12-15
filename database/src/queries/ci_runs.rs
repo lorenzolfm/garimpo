@@ -120,6 +120,7 @@ pub struct RunRecord {
     pub actor: crate::types::ci::GithubActor,
     pub lifecycle: RunLifecycle,
     pub version: crate::types::PositiveBigint,
+    pub root_flake_has_x86_64_linux_checks: Option<bool>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
 }
@@ -138,6 +139,7 @@ struct RunRow {
     state: crate::types::ci::RunState,
     cancel_reason: Option<crate::types::ci::RunCancelReason>,
     version: crate::types::PositiveBigint,
+    root_flake_has_x86_64_linux_checks: Option<bool>,
     created_at: time::OffsetDateTime,
     started_at: Option<time::OffsetDateTime>,
     finished_at: Option<time::OffsetDateTime>,
@@ -158,6 +160,7 @@ impl RunRecord {
             state,
             cancel_reason,
             version,
+            root_flake_has_x86_64_linux_checks,
             created_at,
             started_at,
             finished_at,
@@ -211,6 +214,7 @@ impl RunRecord {
             actor,
             lifecycle,
             version,
+            root_flake_has_x86_64_linux_checks,
             created_at,
             updated_at,
         })
@@ -807,8 +811,8 @@ struct ActiveJobLease {
 
 #[must_use]
 enum LeaseReleaseOutcome {
-    Requeued(JobRecord),
-    WorkerLost(JobRecord),
+    Requeued(#[cfg(feature = "testing")] Box<JobRecord>),
+    WorkerLost(Box<JobRecord>),
 }
 
 async fn release_or_lose_job_lease(
@@ -847,7 +851,14 @@ async fn release_or_lose_job_lease(
         let job = JobRecord::from_row(requeued)?;
         assert_eq!(job.id, lease.job_id);
         assert_eq!(job.lifecycle.state(), crate::types::ci::JobState::Queued);
-        Ok(LeaseReleaseOutcome::Requeued(job))
+        #[cfg(feature = "testing")]
+        {
+            Ok(LeaseReleaseOutcome::Requeued(Box::new(job)))
+        }
+        #[cfg(not(feature = "testing"))]
+        {
+            Ok(LeaseReleaseOutcome::Requeued())
+        }
     } else {
         let lost: JobRow = diesel::update(target)
             .set((
@@ -862,7 +873,7 @@ async fn release_or_lose_job_lease(
         let job = JobRecord::from_row(lost)?;
         assert_eq!(job.id, lease.job_id);
         assert_eq!(job.lifecycle.state(), crate::types::ci::JobState::WorkerLost);
-        Ok(LeaseReleaseOutcome::WorkerLost(job))
+        Ok(LeaseReleaseOutcome::WorkerLost(Box::new(job)))
     }
 }
 
@@ -896,6 +907,7 @@ async fn update_run_version_locked(
 #[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
 struct ProjectRunEligibilityRow {
     enabled: bool,
+    github_repo_id: Option<crate::types::PositiveBigint>,
     installation_id: Option<crate::types::PositiveBigint>,
 }
 
@@ -921,10 +933,17 @@ pub async fn create_run(
         Some(ProjectRunEligibilityRow { enabled: false, .. }) => {
             return Ok(CreateRunOutcome::ProjectDisabled);
         },
-        Some(ProjectRunEligibilityRow { enabled: true, installation_id: None }) => {
+        Some(
+            ProjectRunEligibilityRow { enabled: true, installation_id: None, .. }
+            | ProjectRunEligibilityRow { enabled: true, github_repo_id: None, .. },
+        ) => {
             return Ok(CreateRunOutcome::AppNotInstalled);
         },
-        Some(ProjectRunEligibilityRow { enabled: true, installation_id: Some(_) }) => {},
+        Some(ProjectRunEligibilityRow {
+            enabled: true,
+            github_repo_id: Some(_),
+            installation_id: Some(_),
+        }) => {},
     }
     let now = connection.now();
     let one = crate::types::PositiveBigint::try_from(1).unwrap_or_else(|_| unreachable!());
@@ -1720,6 +1739,7 @@ pub async fn complete_job(
     job_id: crate::types::JobId,
     lease_id: crate::types::LeaseId,
     completion: &JobCompletion,
+    root_flake_has_x86_64_linux_checks: Option<bool>,
 ) -> Result<CompleteJobOutcome, crate::Error> {
     let now = connection.now();
     let Some(run_row) = lock_run_for_worker_lease(connection, worker_id, job_id, lease_id).await?
@@ -1782,7 +1802,8 @@ pub async fn complete_job(
     };
     let job = JobRecord::from_row(row)?;
     assert_eq!(job.lifecycle.state(), target_state);
-    let (run, cascaded) = reconcile_run_state_locked(connection, run_row).await?;
+    let (run, cascaded) =
+        reconcile_run_state_locked(connection, run_row, root_flake_has_x86_64_linux_checks).await?;
     Ok(CompleteJobOutcome::Completed { job: Box::new(job), run: Box::new(run), cascaded })
 }
 
@@ -1867,7 +1888,7 @@ pub async fn release_unstarted_lease(
         ))
         .execute_one(connection)
         .await?;
-        let (_, cascade_cancelled) = reconcile_run_state_locked(connection, run_row).await?;
+        let (_, cascade_cancelled) = reconcile_run_state_locked(connection, run_row, None).await?;
         let mut terminated = Vec::with_capacity(1 + cascade_cancelled.len());
         terminated.push(TerminatedJobRef {
             job_id: row.id,
@@ -1949,11 +1970,11 @@ pub async fn expire_lease(
     {
         LeaseReleaseOutcome::Requeued(job) => {
             bump_run_version_locked(connection, &run_row).await?;
-            Ok(ExpireLeaseOutcome::Requeued(job))
+            Ok(ExpireLeaseOutcome::Requeued(*job))
         },
         LeaseReleaseOutcome::WorkerLost(job) => {
-            let (run, _) = reconcile_run_state_locked(connection, run_row).await?;
-            Ok(ExpireLeaseOutcome::WorkerLost { job, run })
+            let (run, _) = reconcile_run_state_locked(connection, run_row, None).await?;
+            Ok(ExpireLeaseOutcome::WorkerLost { job: *job, run })
         },
     }
 }
@@ -2089,7 +2110,7 @@ pub async fn expire_stale_leases_detailed(
         if lost_ids.is_empty() {
             bump_run_version_locked(connection, &run_row).await?;
         } else {
-            let (_, cascaded) = reconcile_run_state_locked(connection, run_row).await?;
+            let (_, cascaded) = reconcile_run_state_locked(connection, run_row, None).await?;
             terminated.extend(lost_terminated);
             terminated.extend(cascaded);
         }
@@ -2141,7 +2162,7 @@ pub(crate) async fn release_worker_leases(
             )
             .await?
             {
-                LeaseReleaseOutcome::Requeued(_) => {},
+                LeaseReleaseOutcome::Requeued(..) => {},
                 LeaseReleaseOutcome::WorkerLost(lost) => {
                     let JobLifecycle::WorkerLost { started_at, finished_at, .. } = lost.lifecycle
                     else {
@@ -2160,7 +2181,7 @@ pub(crate) async fn release_worker_leases(
                 },
             }
         }
-        let (_, cascade_cancelled) = reconcile_run_state_locked(connection, run_row).await?;
+        let (_, cascade_cancelled) = reconcile_run_state_locked(connection, run_row, None).await?;
         terminated.extend(cascade_cancelled);
     }
     Ok(terminated)
@@ -2307,14 +2328,38 @@ async fn bump_run_version_locked(
 async fn reconcile_run_state_locked(
     connection: &mut crate::WriteConnection<'_>,
     run_row: RunRow,
+    observed_flake_checks: Option<bool>,
 ) -> Result<(RunRecord, Vec<TerminatedJobRef>), crate::Error> {
-    if run_row.state != crate::types::ci::RunState::Running {
-        let run = bump_run_version_locked(connection, &run_row).await?;
-        return Ok((run, Vec::new()));
-    }
     let now = connection.now();
     let run_id = run_row.id;
     let trigger_event = run_row.trigger_event;
+    let next_version = next_run_version(run_row.version)?;
+    let next_flake_checks = observed_flake_checks.or(run_row.root_flake_has_x86_64_linux_checks);
+    if run_row.state != crate::types::ci::RunState::Running {
+        assert_ne!(
+            run_row.state,
+            crate::types::ci::RunState::Succeeded,
+            "cannot reconcile succeeded run {}",
+            *run_id,
+        );
+        let updated: RunRow = diesel::update(
+            crate::schema::runs::table
+                .filter(crate::schema::runs::id.eq(run_id))
+                .filter(crate::schema::runs::version.eq(run_row.version)),
+        )
+        .set((
+            crate::schema::runs::version.eq(next_version),
+            crate::schema::runs::root_flake_has_x86_64_linux_checks.eq(next_flake_checks),
+            crate::schema::runs::updated_at.eq(now),
+        ))
+        .returning(RunRow::as_select())
+        .get_one(connection)
+        .await?;
+        assert_eq!(updated.id, run_id);
+        assert_eq!(updated.version, next_version);
+        notify_run_changed(connection, run_id).await?;
+        return Ok((RunRecord::from_row(updated)?, Vec::new()));
+    }
     let mut jobs: Vec<JobReconcileRow> = crate::schema::jobs::table
         .filter(crate::schema::jobs::run_id.eq(run_id))
         .select(JobReconcileRow::as_select())
@@ -2389,10 +2434,25 @@ async fn reconcile_run_state_locked(
         )
     });
     if any_active {
-        let run = bump_run_version_locked(connection, &run_row).await?;
-        return Ok((run, cascade_cancelled));
+        let updated: RunRow = diesel::update(
+            crate::schema::runs::table
+                .filter(crate::schema::runs::id.eq(run_id))
+                .filter(crate::schema::runs::state.eq(crate::types::ci::RunState::Running))
+                .filter(crate::schema::runs::version.eq(run_row.version)),
+        )
+        .set((
+            crate::schema::runs::version.eq(next_version),
+            crate::schema::runs::root_flake_has_x86_64_linux_checks.eq(next_flake_checks),
+            crate::schema::runs::updated_at.eq(now),
+        ))
+        .returning(RunRow::as_select())
+        .get_one(connection)
+        .await?;
+        assert_eq!(updated.id, run_id);
+        assert_eq!(updated.version, next_version);
+        notify_run_changed(connection, run_id).await?;
+        return Ok((RunRecord::from_row(updated)?, cascade_cancelled));
     }
-    let next_version = next_run_version(run_row.version)?;
     let final_state = if jobs.iter().all(|job| job.state == crate::types::ci::JobState::Succeeded) {
         crate::types::ci::RunState::Succeeded
     } else {
@@ -2408,6 +2468,7 @@ async fn reconcile_run_state_locked(
         crate::schema::runs::state.eq(final_state),
         crate::schema::runs::finished_at.eq(Some(now.get())),
         crate::schema::runs::version.eq(next_version),
+        crate::schema::runs::root_flake_has_x86_64_linux_checks.eq(next_flake_checks),
         crate::schema::runs::updated_at.eq(now),
     ))
     .returning(RunRow::as_select())

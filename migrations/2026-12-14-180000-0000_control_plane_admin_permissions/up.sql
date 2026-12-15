@@ -26,6 +26,7 @@ ALTER DOMAIN admin_permission_method
       '/garimpo.v1.ControlService/UpdateWorker',
       '/garimpo.v1.ControlService/RevokeWorker',
       '/garimpo.v1.ControlService/ListProjects',
+      '/garimpo.v1.ControlService/ListUndeclaredRepos',
       '/garimpo.v1.ControlService/UpsertProject',
       '/garimpo.v1.ControlService/UpsertProjectSecret',
       '/garimpo.v1.ControlService/ListRuns',

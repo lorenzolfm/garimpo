@@ -3,6 +3,7 @@ import {
   MANUAL_JOB_NAME,
   grpcProblem,
   listProjects,
+  listUndeclaredRepos,
   parseBranch,
   parseCommit,
   parseId,
@@ -20,29 +21,109 @@ const REPO_PATTERN = /^[A-Za-z0-9._-]{1,100}$/;
 
 export const load: PageServerLoad = async ({ locals }) => {
   const session = requireAuthenticatedSession(locals);
-  try {
-    const projects = await listProjects(session.token);
-    return {
-      pageTitle: "Projects",
-      projects: projects.map((project) => ({
+  const [projectsResult, undeclaredResult] = await Promise.allSettled([
+    listProjects(session.token),
+    listUndeclaredRepos(session.token),
+  ]);
+
+  let projects: {
+    id: string;
+    slug: string;
+    repository: string;
+    githubRepoId: string | null;
+    visibility: string;
+    labels: string[];
+    trustedAuthors: string[];
+    allowForks: boolean;
+    enabled: boolean;
+    managedInGit: boolean;
+    appInstalled: boolean;
+    appVisible: boolean;
+    lastRunHasX8664LinuxChecks: boolean | null;
+  }[] = [];
+  let problem: string | null = null;
+  if (projectsResult.status === "fulfilled") {
+    projects = projectsResult.value.map((project) => {
+      const githubRepoId =
+        project.githubRepoId === undefined ? null : project.githubRepoId.toString();
+      const appInstalled = project.installationId !== undefined;
+      return {
         id: project.id.toString(),
         slug: project.slug,
         repository: `${project.githubOwner}/${project.githubRepo}`,
-        githubRepoId: project.githubRepoId.toString(),
+        githubRepoId,
         visibility: project.visibility === ProjectVisibility.PRIVATE ? "private" : "public",
         labels: project.defaultLabels,
         trustedAuthors: project.trustPolicy?.trustedAuthors ?? [],
         allowForks: project.trustPolicy?.allowForks ?? false,
         enabled: project.enabled,
         managedInGit: project.managedInGit,
-        appInstalled: project.installationId !== undefined,
-      })),
-      problem: null,
-    };
-  } catch (caught) {
-    console.error("ListProjects failed:", caught);
-    return { pageTitle: "Projects", projects: [], problem: grpcProblem(caught) };
+        appInstalled,
+        appVisible: appInstalled && githubRepoId !== null,
+        lastRunHasX8664LinuxChecks: project.lastRunHasX8664LinuxChecks ?? null,
+      };
+    });
+  } else {
+    console.error("ListProjects failed:", projectsResult.reason);
+    problem = grpcProblem(projectsResult.reason);
   }
+
+  type UndeclaredRepoView = {
+    repository: string;
+    githubRepoId: string;
+    visibility: string;
+    defaultBranch: string;
+    archived: boolean;
+    suggestedSlug: string;
+    projectsTomlSnippet: string;
+  };
+  type UndeclaredState =
+    | { kind: "not_configured" }
+    | { kind: "listed"; repos: UndeclaredRepoView[] }
+    | { kind: "error"; problem: string };
+
+  let undeclaredState: UndeclaredState;
+  if (undeclaredResult.status === "fulfilled") {
+    const outcome = undeclaredResult.value.outcome;
+    switch (outcome.oneofKind) {
+      case "notConfigured":
+        undeclaredState = { kind: "not_configured" };
+        break;
+      case "listed":
+        undeclaredState = {
+          kind: "listed",
+          repos: outcome.listed.repos.map((repo) => ({
+            repository: `${repo.githubOwner}/${repo.githubRepo}`,
+            githubRepoId: repo.githubRepoId.toString(),
+            visibility: repo.visibility === ProjectVisibility.PRIVATE ? "private" : "public",
+            defaultBranch: repo.defaultBranch,
+            archived: repo.archived,
+            suggestedSlug: repo.suggestedSlug,
+            projectsTomlSnippet: repo.projectsTomlSnippet,
+          })),
+        };
+        break;
+      case "error":
+        undeclaredState = { kind: "error", problem: outcome.error };
+        break;
+      case undefined:
+        undeclaredState = {
+          kind: "error",
+          problem: "ListUndeclaredRepos returned an empty response.",
+        };
+        break;
+    }
+  } else {
+    console.error("ListUndeclaredRepos failed:", undeclaredResult.reason);
+    undeclaredState = { kind: "error", problem: grpcProblem(undeclaredResult.reason) };
+  }
+
+  return {
+    pageTitle: "Projects",
+    projects,
+    problem,
+    undeclaredState,
+  };
 };
 
 type UpsertValues = {
@@ -94,11 +175,12 @@ export const actions: Actions = {
     if (project === undefined) {
       return runFail(404, null, "No such project.");
     }
-    if (project.installationId === undefined) {
+    if (project.installationId === undefined || project.githubRepoId === undefined) {
       return runFail(
         400,
         projectId,
-        `GitHub App is not installed on ${project.githubOwner}/${project.githubRepo}.`,
+        `GitHub App cannot see ${project.githubOwner}/${project.githubRepo}; ` +
+          "grant App access to run builds.",
       );
     }
     let headSha: string;

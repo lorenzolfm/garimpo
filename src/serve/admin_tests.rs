@@ -1417,6 +1417,7 @@ fn the_oneofs_of_a_response_are_a_permission_s_and_a_cron_s() {
     assert_eq!(
         control,
         [
+            ("/garimpo.v1.ControlService/ListUndeclaredRepos".to_owned(), "outcome".to_owned()),
             (
                 "/garimpo.v1.ControlService/GetProjectPerformance".to_owned(),
                 "insights.lifecycle".to_owned(),

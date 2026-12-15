@@ -1041,6 +1041,7 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
         build_duration: Some(prost_types::Duration { seconds: 18, nanos: 0 }),
         upload_duration: Some(prost_types::Duration { seconds: 0, nanos: 750_000_000 }),
         log_bytes_lost: Some(512),
+        root_flake_has_x86_64_linux_checks: None,
     };
     worker_client
         .complete_job(bearer_rpc(

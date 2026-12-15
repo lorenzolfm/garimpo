@@ -173,6 +173,12 @@ async fn serve(
             let minter: std::sync::Arc<dyn features::github::CloneTokenMinter> = cloned;
             minter
         });
+    let accessible_repo_lister: Option<std::sync::Arc<dyn features::github::AccessibleRepoLister>> =
+        github_client.as_ref().map(|client| {
+            let cloned = std::sync::Arc::clone(client);
+            let lister: std::sync::Arc<dyn features::github::AccessibleRepoLister> = cloned;
+            lister
+        });
     let mcp_state = handlers::mcp::McpState::new(databases.public.pool());
     let state = handlers::state::AppState {
         database: databases.public.pool(),
@@ -181,6 +187,7 @@ async fn serve(
         run_watch,
         job_logs_watch,
         clone_token_minter,
+        accessible_repo_lister,
     };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {

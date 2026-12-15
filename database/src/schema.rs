@@ -800,7 +800,7 @@ diesel::table! {
         slug -> CiSlug,
         github_owner -> GithubLogin,
         github_repo -> GithubRepoName,
-        github_repo_id -> PositiveBigint,
+        github_repo_id -> Nullable<PositiveBigint>,
         installation_id -> Nullable<PositiveBigint>,
         default_branch -> NonEmptyText,
         visibility -> ProjectVisibility,
@@ -846,6 +846,7 @@ diesel::table! {
         started_at -> Nullable<Timestamptz>,
         finished_at -> Nullable<Timestamptz>,
         updated_at -> Timestamptz,
+        root_flake_has_x86_64_linux_checks -> Nullable<Bool>,
     }
 }
 
