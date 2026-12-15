@@ -3,4 +3,5 @@ migrations = [
   "2026-12-13-180000-0000_gitops_projects_and_machine_pairing",
   "2026-12-14-140000-0000_onboarding_optional_repo_id_and_flake_checks",
   "2026-12-15-020000-0000_hot_query_indexes",
+  "2026-12-15-060000-0000_run_github_check_run_id",
 ]

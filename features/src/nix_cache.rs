@@ -1272,6 +1272,7 @@ mod tests {
     ) -> database::queries::ci_runs::RunRecord {
         let now = time::OffsetDateTime::UNIX_EPOCH;
         database::queries::ci_runs::RunRecord {
+            github_check_run_id: None,
             id: database::types::RunId::try_from(10).unwrap(),
             project_id: database::types::ProjectId::try_from(1).unwrap(),
             trigger,
