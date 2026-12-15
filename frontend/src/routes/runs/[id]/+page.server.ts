@@ -7,7 +7,7 @@ import {
   parseId,
   runView,
 } from "$lib/server/ci";
-import { control, unary } from "$lib/server/grpc";
+import { control, invariant, unary } from "$lib/server/grpc";
 import { status as GrpcStatus } from "@grpc/grpc-js";
 import { error, fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
@@ -75,7 +75,11 @@ export const actions: Actions = {
     }
     return { cancelled: true };
   },
-  rerun: async ({ request }) => {
+  rerun: async ({ params, request }) => {
+    const runId = parseId(params.id);
+    if (runId === null) {
+      return fail(404, { problem: "No such run." });
+    }
     const formData = await request.formData();
     const rawJobId = formData.get("jobId");
     const jobId = typeof rawJobId === "string" ? parseId(rawJobId) : null;
@@ -84,7 +88,29 @@ export const actions: Actions = {
     }
     try {
       const client = control();
+      const current = await unary(client, client.getRun, { runId });
+      if (current.run === undefined) {
+        return fail(502, { problem: "GetRun returned no run.", rerunJobId: jobId.toString() });
+      }
+      if (!current.jobs.some((job) => job.id === jobId)) {
+        return fail(404, {
+          problem: "Job not found in this run.",
+          rerunJobId: jobId.toString(),
+        });
+      }
       const response = await unary(client, client.rerunJob, { jobId });
+      if (response.run !== undefined) {
+        invariant(
+          response.run.id === runId,
+          `RerunJob returned run #${response.run.id}, expected #${runId}`,
+        );
+      }
+      if (response.job !== undefined) {
+        invariant(
+          response.job.id === jobId,
+          `RerunJob returned job #${response.job.id}, expected #${jobId}`,
+        );
+      }
       return {
         rerun: true,
         rerunJobId: jobId.toString(),

@@ -222,7 +222,7 @@ describe("operational contrast and target sizes", () => {
           runs: [sampleRun],
           slugs: { 1: "garimpo" },
           projects: [],
-          filters: { projectId: "", state: "" },
+          filters: { projectId: null, state: null },
           show: 50,
           paging: { state: "complete" },
         },

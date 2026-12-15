@@ -145,6 +145,7 @@
       discardPending();
       paused = false;
       connection = "connecting";
+      rerunningJobId = null;
       cancelState = transitionCancelFlow(cancelState, { kind: "run_changed" });
       resetCopyFeedback();
       statusAnnouncement = "";
@@ -207,6 +208,9 @@
       if (!active) {
         return;
       }
+      if (pending.length > 0) {
+        flush();
+      }
       active = false;
       connection = "ended";
       unfollowed = {};
@@ -268,15 +272,9 @@
       : `Following live logs for ${job.name}.`;
   }
 
-  function showRerun(result: Record<string, unknown> | undefined, jobName: string) {
-    const rerun = result as { run?: RunView | null; job?: JobView | null } | undefined;
-    if (rerun?.run && rerun.job) {
-      const { run: nextRun, job: nextJob } = rerun;
-      live = {
-        run: nextRun,
-        jobs: jobs.map((candidate) => (candidate.id === nextJob.id ? nextJob : candidate)),
-      };
-      liveVersion += 1;
+  function onRerunSucceeded(jobName: string, versionBeforeRerun: number) {
+    if (liveVersion === versionBeforeRerun) {
+      live = null;
     }
     streamGeneration += 1;
     statusAnnouncement = `Rerunning ${jobName}.`;
@@ -544,15 +542,20 @@
               action="?/rerun"
               use:enhance={() => {
                 const submittedRunId = data.run.id;
-                rerunningJobId = job.id;
+                const submittedJobId = job.id;
+                const submittedJobName = job.name;
+                const versionBeforeRerun = liveVersion;
+                rerunningJobId = submittedJobId;
                 return async ({ result, update }) => {
                   try {
                     await update({ reset: false });
-                    if (result.type === "success" && data.run.id === submittedRunId) {
-                      showRerun(result.data, job.name);
+                    if (!destroyed && result.type === "success" && data.run.id === submittedRunId) {
+                      onRerunSucceeded(submittedJobName, versionBeforeRerun);
                     }
                   } finally {
-                    rerunningJobId = null;
+                    if (data.run.id === submittedRunId && rerunningJobId === submittedJobId) {
+                      rerunningJobId = null;
+                    }
                   }
                 };
               }}

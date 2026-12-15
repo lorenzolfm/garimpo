@@ -22,6 +22,7 @@
   let { runId, job, log, flushed, connection, unfollowed, onUnfollowedChange }: Props = $props();
 
   const SEARCH_DEBOUNCE_MS = 120;
+  const DOWNLOAD_URL_REVOKE_DELAY_MS = 1_000;
   const LOG_CLASS =
     "max-h-[65vh] overflow-auto bg-zinc-950 px-4 py-3 font-mono text-xs leading-relaxed " +
     "whitespace-pre-wrap break-all focus-visible:-outline-offset-2";
@@ -34,18 +35,24 @@
   let searchInput = $state("");
   let query = $state("");
   let requestedMatch = $state(0);
+  let revealNonce = $state(0);
 
   const segments = $derived(log?.segments ?? []);
   const search = $derived(query === "" ? null : searchLogSegments(segments, query));
   const navigableCount = $derived(search?.highlightedMatches ?? 0);
-  const activeMatch = $derived(Math.max(0, Math.min(requestedMatch, navigableCount - 1)));
+  const activeMatch = $derived<number | null>(
+    navigableCount === 0 ? null : Math.max(0, Math.min(requestedMatch, navigableCount - 1)),
+  );
 
   $effect(() => {
     const next = searchInput.trim();
     const timer = setTimeout(
       () => {
-        query = next;
-        requestedMatch = 0;
+        if (query !== next) {
+          query = next;
+          requestedMatch = 0;
+          revealNonce += 1;
+        }
       },
       next === "" ? 0 : SEARCH_DEBOUNCE_MS,
     );
@@ -54,7 +61,7 @@
 
   $effect(() => {
     void flushed;
-    if (connection !== "paused" && pane !== undefined && !unfollowed) {
+    if (connection !== "paused" && connection !== "ended" && pane !== undefined && !unfollowed) {
       pane.scrollTop = pane.scrollHeight;
     }
   });
@@ -64,12 +71,16 @@
       return;
     }
     void requestedMatch;
+    void revealNonce;
     untrack(revealActiveMatch);
   });
 
   function revealActiveMatch() {
-    const target = pane?.querySelector<HTMLElement>(`mark[data-match-index="${activeMatch}"]`);
-    if (pane === undefined || !target) {
+    if (pane === undefined || activeMatch === null) {
+      return;
+    }
+    const target = pane.querySelector<HTMLElement>(`mark[data-match-index="${activeMatch}"]`);
+    if (target === null) {
       return;
     }
     const paneRect = pane.getBoundingClientRect();
@@ -97,15 +108,23 @@
   }
 
   function stepMatch(step: 1 | -1) {
-    if (navigableCount > 0) {
+    if (navigableCount > 0 && activeMatch !== null) {
       requestedMatch = (activeMatch + step + navigableCount) % navigableCount;
+      revealNonce += 1;
     }
   }
 
   function onSearchKeydown(event: KeyboardEvent) {
     if (event.key === "Enter") {
       event.preventDefault();
-      stepMatch(event.shiftKey ? -1 : 1);
+      const pending = searchInput.trim();
+      if (pending !== query) {
+        query = pending;
+        requestedMatch = 0;
+        revealNonce += 1;
+      } else {
+        stepMatch(event.shiftKey ? -1 : 1);
+      }
     } else if (event.key === "Escape" && searchInput !== "") {
       event.stopPropagation();
       searchInput = "";
@@ -121,24 +140,33 @@
     const link = document.createElement("a");
     link.href = url;
     link.download = logDownloadFilename(runId, job.name);
-    document.body.append(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    try {
+      document.body.append(link);
+      link.click();
+    } finally {
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_URL_REVOKE_DELAY_MS);
+    }
   }
 
   function placeholder(state: string): string {
     return state === "queued" ? "Waiting for a worker…" : "No output yet.";
   }
 
+  function assertNeverStream(stream: never): never {
+    throw new Error(`Invariant violation: unexpected LogStreamName ${String(stream)}`);
+  }
+
   function streamClass(stream: LogStreamName): string {
     switch (stream) {
+      case "stdout":
+        return "text-zinc-100";
       case "stderr":
         return "text-zinc-300";
       case "system":
         return "text-amber-300/80";
       default:
-        return "text-zinc-100";
+        return assertNeverStream(stream);
     }
   }
 
@@ -176,7 +204,7 @@
     >
     <span class="font-mono text-xs text-fg-muted" role="status">
       {#if search !== null}
-        {search.totalMatches === 0 ? "No matches" : `${activeMatch + 1} of ${search.totalMatches}`}
+        {activeMatch === null ? "No matches" : `${activeMatch + 1} of ${search.totalMatches}`}
         {#if search.capped}(first {navigableCount} highlighted){/if}
       {/if}
     </span>

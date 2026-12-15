@@ -197,7 +197,7 @@ describe("monitoring routes adopt LiveRefreshControl", () => {
           runs: [],
           slugs: {},
           projects: [],
-          filters: { projectId: "", state: "" },
+          filters: { projectId: null, state: null },
           show: 50,
           paging: { state: "complete" },
         },

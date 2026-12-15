@@ -566,7 +566,7 @@ describe("route status message live regions", () => {
           runs: [],
           slugs: {},
           projects: [],
-          filters: { projectId: "", state: "" },
+          filters: { projectId: null, state: null },
           show: 50,
           paging: null,
         },

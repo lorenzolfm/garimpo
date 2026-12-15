@@ -44,8 +44,9 @@ describe("runs helpers", () => {
     assert.equal(runsLib.parseRunStateFilter("failed"), "failed");
     assert.equal(runsLib.parseRunStateFilter("RUNNING"), "running");
     assert.equal(runsLib.parseRunStateFilter("pending"), "pending");
-    assert.equal(runsLib.parseRunStateFilter("unknown"), "");
-    assert.equal(runsLib.parseRunStateFilter(null), "");
+    assert.equal(runsLib.parseRunStateFilter("unknown"), null);
+    assert.equal(runsLib.parseRunStateFilter(""), null);
+    assert.equal(runsLib.parseRunStateFilter(null), null);
   });
 
   it("identifies rerunnable job states", () => {
@@ -57,11 +58,15 @@ describe("runs helpers", () => {
     }
   });
 
-  it("resolves worker names with a fallback to worker #{id}", () => {
-    const names = { 7: "homelab-nix-01" };
+  it("resolves worker names safely without prototype leaks", () => {
+    const names = { 7: "homelab-nix-01", 8: "   " };
     assert.equal(runsLib.formatWorkerLabel("7", names), "homelab-nix-01");
+    assert.equal(runsLib.formatWorkerLabel("8", names), "worker #8");
     assert.equal(runsLib.formatWorkerLabel("99", names), "worker #99");
+    assert.equal(runsLib.formatWorkerLabel("constructor", names), "worker #constructor");
+    assert.equal(runsLib.formatWorkerLabel("toString", names), "worker #toString");
     assert.equal(runsLib.formatWorkerLabel(null, names), null);
+    assert.throws(() => runsLib.formatWorkerLabel("", names), /Invariant violation/);
   });
 });
 
@@ -117,6 +122,23 @@ describe("markdown parser", () => {
       },
     ]);
   });
+
+  it("does not misparse inline triple-backtick code as a code fence", () => {
+    const blocks = markdownLib.parseMarkdown("```inline```\n\n**Bold `code`**");
+    assert.equal(blocks.length, 2);
+    assert.equal(blocks[0].type, "paragraph");
+    assert.deepEqual(blocks[0].children, [{ type: "code", text: "inline" }]);
+    assert.equal(blocks[1].type, "paragraph");
+    assert.deepEqual(blocks[1].children, [
+      {
+        type: "strong",
+        children: [
+          { type: "text", text: "Bold " },
+          { type: "code", text: "code" },
+        ],
+      },
+    ]);
+  });
 });
 
 describe("log search", () => {
@@ -136,11 +158,32 @@ describe("log search", () => {
     assert.equal(capped.capped, true);
   });
 
-  it("sanitizes log download filenames", () => {
+  it("preserves text alignment when case folding changes UTF-16 length", () => {
+    const segments = [{ stream: /** @type {const} */ ("stdout"), text: "\u0130 error tail" }];
+    const result = logSearchLib.searchLogSegments(segments, "error");
+    assert.equal(result.totalMatches, 1);
+    assert.deepEqual(result.segments[0].parts, [
+      { text: "\u0130 ", matchIndex: null },
+      { text: "error", matchIndex: 0 },
+      { text: " tail", matchIndex: null },
+    ]);
+  });
+
+  it("rejects invalid highlight bounds", () => {
+    const segments = [{ stream: /** @type {const} */ ("stdout"), text: "error" }];
+    assert.throws(() => logSearchLib.searchLogSegments(segments, "error", -1), /Invariant/);
+    assert.throws(() => logSearchLib.searchLogSegments(segments, "error", 1.5), /Invariant/);
+    assert.throws(() => logSearchLib.searchLogSegments(segments, "error", NaN), /Invariant/);
+  });
+
+  it("sanitizes and bounds log download filenames", () => {
     assert.equal(
       logSearchLib.logDownloadFilename("142", "flake-check / x86_64"),
       "run-142-flake-check-x86_64.log",
     );
+    const bounded = logSearchLib.logDownloadFilename("142", "a".repeat(200));
+    assert.ok(bounded.length <= 135, `expected bounded filename, got length ${bounded.length}`);
+    assert.throws(() => logSearchLib.logDownloadFilename("///", "check"), /Invariant/);
   });
 });
 
@@ -185,7 +228,7 @@ describe("runs list page", () => {
             { id: "2", slug: "elo" },
             { id: "1", slug: "garimpo" },
           ],
-          filters: { projectId: "", state: "failed" },
+          filters: { projectId: null, state: "failed" },
           show: 100,
           paging: { state: "more", nextShow: 200 },
           problem: null,
@@ -199,6 +242,25 @@ describe("runs list page", () => {
     assert.match(body, /Load older runs/);
     assert.match(body, /#142/);
     assert.doesNotMatch(body, /#141/);
+  });
+
+  it("renders a fallback project option when filtering by an unlisted project id", () => {
+    const { body } = render(runsPage, {
+      props: {
+        data: {
+          pageTitle: "Runs",
+          runs: [],
+          slugs: { 1: "garimpo" },
+          projects: [{ id: "1", slug: "garimpo" }],
+          filters: { projectId: "999", state: null },
+          show: 100,
+          paging: { state: "complete" },
+          problem: null,
+        },
+      },
+    });
+    assert.match(body, /<option[^>]*value="999"[^>]*>project #999<\/option>/);
+    assert.match(body, /No runs for this project yet\./);
   });
 });
 
@@ -275,6 +337,7 @@ describe("run detail page", () => {
     assert.doesNotMatch(body, /value="502"/);
     assert.match(body, /cannot rerun job while a dependency is failed or cancelled/);
     assert.match(body, /<strong[^>]*>[\s\S]*Status:[\s\S]*<\/strong>/);
+    assert.match(body, /<code[^>]*>flake-check<\/code>/);
     assert.match(body, /&lt;script(?:&gt;|>)alert\(1\)&lt;\/script(?:&gt;|>)/);
     assert.doesNotMatch(body, /<script>alert\(1\)<\/script>/);
     assert.match(body, /Search logs of flake-check/);

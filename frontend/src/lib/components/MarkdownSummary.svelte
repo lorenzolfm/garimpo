@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { parseMarkdown, type MarkdownInline } from "$lib/markdown";
+  import { parseMarkdown, type MarkdownInline, type MarkdownStrongChild } from "$lib/markdown";
 
   interface Props {
     content: string;
@@ -10,20 +10,20 @@
   const blocks = $derived(parseMarkdown(content));
 </script>
 
+{#snippet renderLeaf(node: MarkdownStrongChild)}
+  {#if node.type === "text"}{node.text}{:else}<code
+      class="rounded border border-zinc-800 bg-zinc-950/80 px-1.5 py-0.5 font-mono text-[11px]
+             text-zinc-200">{node.text}</code
+    >{/if}
+{/snippet}
+
 {#snippet renderInline(nodes: MarkdownInline[])}
   {#each nodes as node, idx (idx)}
-    {#if node.type === "text"}
-      {node.text}
-    {:else if node.type === "strong"}
-      <strong class="font-semibold text-zinc-100">{@render renderInline(node.children)}</strong>
-    {:else if node.type === "code"}
-      <code
-        class="rounded border border-zinc-800 bg-zinc-950/80 px-1.5 py-0.5 font-mono text-[11px]
-               text-zinc-200"
-      >
-        {node.text}
-      </code>
-    {/if}
+    {#if node.type === "strong"}<strong class="font-semibold text-zinc-100"
+        >{#each node.children as child, childIdx (childIdx)}{@render renderLeaf(
+            child,
+          )}{/each}</strong
+      >{:else}{@render renderLeaf(node)}{/if}
   {/each}
 {/snippet}
 
