@@ -208,7 +208,7 @@ describe("operational contrast and target sizes", () => {
       booleanAttrs: ["disabled"],
       classes: ["min-h-9"],
     });
-    assert.match(body, /<div class="relative">\s*<pre[^>]*tabindex="-1"/);
+    assert.match(body, /<div class="relative">\s*<pre[^>]*tabindex="0"/);
     assert.match(body, /role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);
   });
 
@@ -446,6 +446,19 @@ describe("run detail live log and cancel controls state machine", () => {
     assert.equal(
       isAutoScrollPaused("ended", { scrollHeight: 1000, scrollTop: 0, clientHeight: 400 }),
       false,
+    );
+    assert.equal(
+      isAutoScrollPaused("paused", { scrollHeight: 1000, scrollTop: 0, clientHeight: 400 }),
+      false,
+    );
+    assert.throws(
+      () =>
+        isAutoScrollPaused(/** @type {any} */ ("unknown"), {
+          scrollHeight: 1000,
+          scrollTop: 0,
+          clientHeight: 400,
+        }),
+      /unexpected variant/,
     );
     assert.throws(
       () => isAutoScrollPaused("live", { scrollHeight: 1000, scrollTop: 0, clientHeight: 400 }, -1),
