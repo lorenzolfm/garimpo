@@ -1255,11 +1255,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             .await
             .map_err(|error| crate::grpc::database_status(&error))?
             {
-                database::queries::ci_runs::ReportEvalJobsOutcome::Inserted(jobs) => {
-                    Ok(tonic::Response::new(crate::proto::ReportEvalJobsResponse {
-                        jobs: jobs.iter().map(proto_job).collect(),
-                    }))
-                },
+                database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { jobs, .. }
+                | database::queries::ci_runs::ReportEvalJobsOutcome::AlreadyReported {
+                    jobs, ..
+                } => Ok(tonic::Response::new(crate::proto::ReportEvalJobsResponse {
+                    jobs: jobs.iter().map(proto_job).collect(),
+                })),
                 database::queries::ci_runs::ReportEvalJobsOutcome::StaleLease => {
                     Err(tonic::Status::failed_precondition("stale or inactive eval job lease"))
                 },
@@ -1329,6 +1330,11 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         summary_markdown: parse_summary(timed_out.summary_markdown)?,
                     }
                 },
+                crate::grpc::whole::public::complete_job_request::Outcome::InfraFailed(
+                    infra_failed,
+                ) => database::queries::ci_runs::JobCompletion::InfraFailed {
+                    summary_markdown: parse_summary(infra_failed.summary_markdown)?,
+                },
             };
             let root_flake_has_x86_64_linux_checks =
                 request.stats.as_ref().and_then(|stats| stats.root_flake_has_x86_64_linux_checks);
@@ -1345,7 +1351,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             .await
             .map_err(|error| crate::grpc::database_status(&error))?
             {
-                database::queries::ci_runs::CompleteJobOutcome::Completed { job, run, .. } => {
+                database::queries::ci_runs::CompleteJobOutcome::Completed { job, run, .. }
+                | database::queries::ci_runs::CompleteJobOutcome::Requeued { job, run } => {
                     Ok(tonic::Response::new(crate::proto::CompleteJobResponse {
                         job: Some(proto_job(&job)),
                         run: Some(proto_run(&run)),

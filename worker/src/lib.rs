@@ -20,6 +20,7 @@ pub mod proto {
 pub mod agent;
 pub mod cache_push;
 mod job;
+pub mod nix_daemon;
 pub mod options;
 mod process;
 mod upload;
@@ -66,6 +67,9 @@ options (run):
   --git-base-url <url>        clones <url>/<owner>/<repo>.git (default: https://github.com)
   --lease-ttl-secs <n>        each lease's life, renewed at a third of it (default: 30)
   --job-timeout-secs <n>      a job's time before it is killed as timed out (default: 10800)
+  --nix-binary <bin>          path or name of nix binary (default: nix)
+  --nix-eval-jobs <bin>       path or name of nix-eval-jobs binary (default: nix-eval-jobs)
+  --memory-ceiling-mib <mib>  Nix daemon memory ceiling in MiB for eval (default: 8192)
 
 options (eval-nix / run-local):
   --flake-ref <ref>           override flake reference (default: .)

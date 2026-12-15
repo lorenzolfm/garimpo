@@ -1,7 +1,15 @@
 pub const CHECK_RUN_OUTPUT_BYTES_MAX: usize = 65_535;
 pub const CHECK_RUN_LOG_TAIL_READ_BYTES: usize = 131_072;
-pub const DEFAULT_JOB_NAME: &str = "nix-flake-check";
-pub const DEFAULT_CHECK_RUN_NAME: &str = "garimpo / nix flake check";
+const AGGREGATE_CELL_SUMMARY_BYTES_MAX: usize = 256;
+const AGGREGATE_TABLE_TRUNCATION_NOTE: &str = "\n… (table truncated)\n";
+
+const _: () = assert!(AGGREGATE_CELL_SUMMARY_BYTES_MAX > 0);
+const _: () = assert!(AGGREGATE_CELL_SUMMARY_BYTES_MAX < CHECK_RUN_OUTPUT_BYTES_MAX);
+const _: () = assert!(AGGREGATE_TABLE_TRUNCATION_NOTE.len() < CHECK_RUN_OUTPUT_BYTES_MAX);
+pub const DEFAULT_JOB_NAME: &str = "nix-eval";
+pub const DEFAULT_CHECK_RUN_NAME: &str = "garimpo / nix-eval";
+pub const AGGREGATE_CHECK_RUN_NAME: &str = "garimpo / all";
+pub const AGGREGATE_METRIC_JOB_NAME: &str = "all";
 pub const WEBHOOK_PAYLOAD_BYTES_MAX: usize = project_config::WEBHOOK_PAYLOAD_BYTES_MAX;
 pub const WEBHOOK_SECRET_BYTES_MAX: usize = 4_096;
 pub const TRUSTED_SENDERS_MAX: usize = 64;
@@ -272,42 +280,71 @@ impl CheckRunStage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckRunTarget {
+    Job(database::types::JobId),
+    Run(database::types::RunId),
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ReportCheckRunWire {
-    job_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    job_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_id: Option<i64>,
     stage: CheckRunStage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReportCheckRun {
-    job_id: database::types::JobId,
+    target: CheckRunTarget,
     stage: CheckRunStage,
 }
 
 impl ReportCheckRun {
     #[must_use]
     pub const fn new(job_id: database::types::JobId, stage: CheckRunStage) -> Self {
-        Self { job_id, stage }
+        Self { target: CheckRunTarget::Job(job_id), stage }
+    }
+
+    #[must_use]
+    pub const fn for_run(run_id: database::types::RunId, stage: CheckRunStage) -> Self {
+        Self { target: CheckRunTarget::Run(run_id), stage }
     }
 
     #[must_use]
     pub const fn queued(job_id: database::types::JobId) -> Self {
-        Self { job_id, stage: CheckRunStage::Queued }
+        Self::new(job_id, CheckRunStage::Queued)
     }
 
     #[must_use]
     pub const fn in_progress(job_id: database::types::JobId) -> Self {
-        Self { job_id, stage: CheckRunStage::InProgress }
+        Self::new(job_id, CheckRunStage::InProgress)
     }
 
     #[must_use]
     pub const fn completed(job_id: database::types::JobId) -> Self {
-        Self { job_id, stage: CheckRunStage::Completed }
+        Self::new(job_id, CheckRunStage::Completed)
     }
 
     #[must_use]
-    pub const fn job_id(&self) -> database::types::JobId {
-        self.job_id
+    pub const fn run_queued(run_id: database::types::RunId) -> Self {
+        Self::for_run(run_id, CheckRunStage::Queued)
+    }
+
+    #[must_use]
+    pub const fn run_in_progress(run_id: database::types::RunId) -> Self {
+        Self::for_run(run_id, CheckRunStage::InProgress)
+    }
+
+    #[must_use]
+    pub const fn run_completed(run_id: database::types::RunId) -> Self {
+        Self::for_run(run_id, CheckRunStage::Completed)
+    }
+
+    #[must_use]
+    pub const fn target(&self) -> CheckRunTarget {
+        self.target
     }
 
     #[must_use]
@@ -318,7 +355,14 @@ impl ReportCheckRun {
 
 impl serde::Serialize for ReportCheckRun {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let wire = ReportCheckRunWire { job_id: *self.job_id, stage: self.stage };
+        let wire = match self.target {
+            CheckRunTarget::Job(job_id) => {
+                ReportCheckRunWire { job_id: Some(*job_id), run_id: None, stage: self.stage }
+            },
+            CheckRunTarget::Run(run_id) => {
+                ReportCheckRunWire { job_id: None, run_id: Some(*run_id), stage: self.stage }
+            },
+        };
         serde::Serialize::serialize(&wire, serializer)
     }
 }
@@ -326,13 +370,30 @@ impl serde::Serialize for ReportCheckRun {
 impl<'de> serde::Deserialize<'de> for ReportCheckRun {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = <ReportCheckRunWire as serde::Deserialize>::deserialize(deserializer)?;
-        let job_id = database::types::JobId::try_from(wire.job_id).map_err(|error| {
-            <D::Error as serde::de::Error>::custom(format!(
-                "invalid job_id {}: {error}",
-                wire.job_id
-            ))
-        })?;
-        Ok(Self { job_id, stage: wire.stage })
+        let target = match (wire.job_id, wire.run_id) {
+            (Some(raw_job_id), None) => {
+                let job_id = database::types::JobId::try_from(raw_job_id).map_err(|error| {
+                    <D::Error as serde::de::Error>::custom(format!(
+                        "invalid job_id {raw_job_id}: {error}"
+                    ))
+                })?;
+                CheckRunTarget::Job(job_id)
+            },
+            (None, Some(raw_run_id)) => {
+                let run_id = database::types::RunId::try_from(raw_run_id).map_err(|error| {
+                    <D::Error as serde::de::Error>::custom(format!(
+                        "invalid run_id {raw_run_id}: {error}"
+                    ))
+                })?;
+                CheckRunTarget::Run(run_id)
+            },
+            _ => {
+                return Err(<D::Error as serde::de::Error>::custom(
+                    "ReportCheckRun must specify exactly one of job_id or run_id",
+                ));
+            },
+        };
+        Ok(Self { target, stage: wire.stage })
     }
 }
 
@@ -378,6 +439,45 @@ pub(crate) async fn enqueue_check_run_reports(
         .collect();
     let ids = crate::outbox::send_many(connection, &outgoing).await?;
     tracing::debug!(count = ids.len(), "enqueued check run reports");
+    Ok(())
+}
+
+pub(crate) async fn enqueue_run_check_run_report(
+    connection: &mut database::WriteConnection<'_>,
+    run_id: database::types::RunId,
+    stage: CheckRunStage,
+) -> Result<(), database::Error> {
+    let message = ReportCheckRun::for_run(run_id, stage);
+    let outgoing = crate::outbox::Outgoing::new(&message)
+        .unwrap_or_else(|error| unreachable!("ReportCheckRun is a tiny JSON payload: {error}"));
+    let message_id = crate::outbox::send(connection, &outgoing).await?;
+    tracing::debug!(
+        run_id = *run_id,
+        ?stage,
+        outbox_id = *message_id,
+        "enqueued aggregate run check run report"
+    );
+    Ok(())
+}
+
+pub(crate) async fn enqueue_run_check_run_reports(
+    connection: &mut database::WriteConnection<'_>,
+    reports: &[(database::types::RunId, CheckRunStage)],
+) -> Result<(), database::Error> {
+    if reports.is_empty() {
+        return Ok(());
+    }
+    let outgoing: Vec<crate::outbox::Outgoing> = reports
+        .iter()
+        .map(|&(run_id, stage)| {
+            let message = ReportCheckRun::for_run(run_id, stage);
+            crate::outbox::Outgoing::new(&message).unwrap_or_else(|error| {
+                unreachable!("ReportCheckRun is a tiny JSON payload: {error}")
+            })
+        })
+        .collect();
+    let ids = crate::outbox::send_many(connection, &outgoing).await?;
+    tracing::debug!(count = ids.len(), "enqueued aggregate run check run reports");
     Ok(())
 }
 
@@ -428,11 +528,261 @@ pub const fn conclusion_for(
 }
 
 #[must_use]
+pub const fn run_conclusion_for(
+    lifecycle: &database::queries::ci_runs::RunLifecycle,
+) -> Option<CheckRunConclusion> {
+    match lifecycle {
+        database::queries::ci_runs::RunLifecycle::Pending
+        | database::queries::ci_runs::RunLifecycle::Running { .. } => None,
+        database::queries::ci_runs::RunLifecycle::Succeeded { .. } => {
+            Some(CheckRunConclusion::Success)
+        },
+        database::queries::ci_runs::RunLifecycle::Failed { .. } => {
+            Some(CheckRunConclusion::Failure)
+        },
+        database::queries::ci_runs::RunLifecycle::Cancelled {
+            reason: database::types::ci::RunCancelReason::Timeout,
+            ..
+        } => Some(CheckRunConclusion::TimedOut),
+        database::queries::ci_runs::RunLifecycle::Cancelled { .. } => {
+            Some(CheckRunConclusion::Cancelled)
+        },
+    }
+}
+
+#[must_use]
 pub fn check_run_name(job_name: &database::types::ci::JobName) -> String {
     match job_name.as_str() {
-        DEFAULT_JOB_NAME | "flake-check" => DEFAULT_CHECK_RUN_NAME.to_owned(),
+        "nix-flake-check" | "flake-check" => "garimpo / nix flake check".to_owned(),
         other => format!("garimpo / {other}"),
     }
+}
+
+#[must_use]
+pub fn aggregate_metric_job_name() -> database::types::ci::JobName {
+    database::types::ci::JobName::parse(AGGREGATE_METRIC_JOB_NAME.to_owned())
+        .unwrap_or_else(|_| unreachable!("AGGREGATE_METRIC_JOB_NAME is a valid JobName"))
+}
+
+#[must_use]
+pub fn queued_run_check_run_output_header(
+    mode: database::types::ProjectMode,
+    run_id: database::types::RunId,
+    ref_name: &database::types::ci::GitRefName,
+) -> (String, String) {
+    let run_id = *run_id;
+    let ref_name = ref_name.as_str();
+    let (title, raw_summary) = match mode {
+        database::types::ProjectMode::Gate => (
+            format!("{AGGREGATE_CHECK_RUN_NAME}: queued"),
+            format!("Run #{run_id} queued for `{ref_name}`."),
+        ),
+        database::types::ProjectMode::Shadow => (
+            format!("{AGGREGATE_CHECK_RUN_NAME}: shadow (queued)"),
+            format!("Shadow run #{run_id} queued, not gating (`{ref_name}`)."),
+        ),
+    };
+    let summary = sanitize_check_run_summary(&raw_summary);
+    assert_ne!(title, "");
+    assert_ne!(summary, "");
+    (title, summary)
+}
+
+#[must_use]
+pub fn run_check_run_output(
+    context: &database::queries::ci_runs::RunCheckContext,
+) -> (String, String, Option<String>) {
+    let total = context.jobs.len();
+    let mut succeeded = 0_usize;
+    let mut failed = 0_usize;
+    let mut cancelled = 0_usize;
+    let mut timed_out = 0_usize;
+    for job in &context.jobs {
+        match job.lifecycle {
+            database::queries::ci_runs::JobLifecycle::Succeeded { .. } => succeeded += 1,
+            database::queries::ci_runs::JobLifecycle::Failed { .. }
+            | database::queries::ci_runs::JobLifecycle::WorkerLost { .. } => failed += 1,
+            database::queries::ci_runs::JobLifecycle::Cancelled { .. } => cancelled += 1,
+            database::queries::ci_runs::JobLifecycle::TimedOut { .. } => timed_out += 1,
+            database::queries::ci_runs::JobLifecycle::Queued { .. }
+            | database::queries::ci_runs::JobLifecycle::Leased { .. }
+            | database::queries::ci_runs::JobLifecycle::Running { .. } => {},
+        }
+    }
+    let finished = succeeded + failed + cancelled + timed_out;
+    assert!(finished <= total, "finished job count {finished} exceeds total {total}");
+
+    let mode = context.project.mode;
+    let run_id = *context.run.id;
+    let ref_name = context.run.ref_name.as_str();
+    let (title, summary, include_table) = match context.run.lifecycle {
+        database::queries::ci_runs::RunLifecycle::Pending => {
+            let (title, summary) =
+                queued_run_check_run_output_header(mode, context.run.id, &context.run.ref_name);
+            (title, summary, false)
+        },
+        database::queries::ci_runs::RunLifecycle::Running { .. } => match mode {
+            database::types::ProjectMode::Gate => (
+                format!("{AGGREGATE_CHECK_RUN_NAME}: in progress"),
+                format!(
+                    "Run #{run_id} running on `{ref_name}` ({finished}/{total} jobs complete)."
+                ),
+                false,
+            ),
+            database::types::ProjectMode::Shadow => (
+                format!("{AGGREGATE_CHECK_RUN_NAME}: shadow (in progress)"),
+                format!(
+                    "Shadow run #{run_id} running, not gating (`{ref_name}`, {finished}/{total} \
+                     jobs complete)."
+                ),
+                false,
+            ),
+        },
+        database::queries::ci_runs::RunLifecycle::Succeeded { .. } => match mode {
+            database::types::ProjectMode::Gate => (
+                format!("{AGGREGATE_CHECK_RUN_NAME}: passed ({succeeded}/{total})"),
+                format!("Run #{run_id} passed on `{ref_name}`: all {succeeded} job(s) succeeded."),
+                true,
+            ),
+            database::types::ProjectMode::Shadow => (
+                format!("{AGGREGATE_CHECK_RUN_NAME}: shadow passed ({succeeded}/{total})"),
+                format!(
+                    "Shadow run #{run_id} passed on `{ref_name}` (not gating): all {succeeded} \
+                     job(s) succeeded."
+                ),
+                true,
+            ),
+        },
+        database::queries::ci_runs::RunLifecycle::Failed { .. } => {
+            let reason_label = if failed > 0 {
+                format!("{failed} failed")
+            } else if timed_out > 0 {
+                format!("{timed_out} timed out")
+            } else {
+                format!("{cancelled} cancelled")
+            };
+            match mode {
+                database::types::ProjectMode::Gate => (
+                    format!(
+                        "{AGGREGATE_CHECK_RUN_NAME}: failed ({reason_label}, {succeeded}/{total} \
+                         passed)"
+                    ),
+                    format!(
+                        "Run #{run_id} failed on `{ref_name}`: {succeeded} passed, {failed} \
+                         failed, {timed_out} timed out, {cancelled} cancelled."
+                    ),
+                    true,
+                ),
+                database::types::ProjectMode::Shadow => (
+                    format!(
+                        "{AGGREGATE_CHECK_RUN_NAME}: shadow failed ({reason_label}, \
+                         {succeeded}/{total} passed)"
+                    ),
+                    format!(
+                        "Shadow run #{run_id} failed on `{ref_name}` (not gating): {succeeded} \
+                         passed, {failed} failed, {timed_out} timed out, {cancelled} cancelled."
+                    ),
+                    true,
+                ),
+            }
+        },
+        database::queries::ci_runs::RunLifecycle::Cancelled {
+            reason: database::types::ci::RunCancelReason::Timeout,
+            ..
+        } => match mode {
+            database::types::ProjectMode::Gate => (
+                format!("{AGGREGATE_CHECK_RUN_NAME}: timed out"),
+                format!(
+                    "Run #{run_id} timed out on `{ref_name}`: {succeeded} passed, {failed} \
+                     failed, {timed_out} timed out, {cancelled} cancelled."
+                ),
+                true,
+            ),
+            database::types::ProjectMode::Shadow => (
+                format!("{AGGREGATE_CHECK_RUN_NAME}: shadow timed out"),
+                format!(
+                    "Shadow run #{run_id} timed out on `{ref_name}` (not gating): {succeeded} \
+                     passed, {failed} failed, {timed_out} timed out, {cancelled} cancelled."
+                ),
+                true,
+            ),
+        },
+        database::queries::ci_runs::RunLifecycle::Cancelled { .. } => match mode {
+            database::types::ProjectMode::Gate => (
+                format!("{AGGREGATE_CHECK_RUN_NAME}: cancelled"),
+                format!(
+                    "Run #{run_id} was cancelled on `{ref_name}`: {succeeded} passed, {failed} \
+                     failed, {timed_out} timed out, {cancelled} cancelled."
+                ),
+                true,
+            ),
+            database::types::ProjectMode::Shadow => (
+                format!("{AGGREGATE_CHECK_RUN_NAME}: shadow cancelled"),
+                format!(
+                    "Shadow run #{run_id} was cancelled on `{ref_name}` (not gating): \
+                     {succeeded} passed, {failed} failed, {timed_out} timed out, {cancelled} \
+                     cancelled."
+                ),
+                true,
+            ),
+        },
+    };
+
+    let clean_summary = truncate_prefix_utf8(&strip_ansi(&summary), CHECK_RUN_OUTPUT_BYTES_MAX);
+    let text = if include_table {
+        let mut table =
+            String::from("| Job | Kind | State | Summary |\n| --- | --- | --- | --- |\n");
+        let max_body = CHECK_RUN_OUTPUT_BYTES_MAX - AGGREGATE_TABLE_TRUNCATION_NOTE.len();
+        let mut truncated = false;
+        for job in &context.jobs {
+            let (state_label, job_summary) = match &job.lifecycle {
+                database::queries::ci_runs::JobLifecycle::Queued { .. } => ("queued", ""),
+                database::queries::ci_runs::JobLifecycle::Leased { .. } => ("leased", ""),
+                database::queries::ci_runs::JobLifecycle::Running { .. } => ("running", ""),
+                database::queries::ci_runs::JobLifecycle::Succeeded {
+                    summary_markdown, ..
+                } => ("succeeded", summary_markdown.as_ref().map_or("", |text| text.as_str())),
+                database::queries::ci_runs::JobLifecycle::Failed { summary_markdown, .. } => {
+                    ("failed", summary_markdown.as_ref().map_or("", |text| text.as_str()))
+                },
+                database::queries::ci_runs::JobLifecycle::Cancelled {
+                    summary_markdown, ..
+                } => ("cancelled", summary_markdown.as_ref().map_or("", |text| text.as_str())),
+                database::queries::ci_runs::JobLifecycle::TimedOut { summary_markdown, .. } => {
+                    ("timed_out", summary_markdown.as_ref().map_or("", |text| text.as_str()))
+                },
+                database::queries::ci_runs::JobLifecycle::WorkerLost {
+                    summary_markdown, ..
+                } => ("worker_lost", summary_markdown.as_ref().map_or("", |text| text.as_str())),
+            };
+            let kind_label = match job.kind {
+                database::types::ci::JobKind::NixEval => "nix_eval",
+                database::types::ci::JobKind::NixBuild => "nix_build",
+                database::types::ci::JobKind::Step => "step",
+            };
+            let stripped = strip_ansi(job_summary).replace(['\r', '\n'], " ").replace('|', "\\|");
+            let clean_cell = truncate_prefix_utf8(&stripped, AGGREGATE_CELL_SUMMARY_BYTES_MAX);
+            let line = format!(
+                "| `{}` | `{kind_label}` | `{state_label}` | {clean_cell} |\n",
+                job.name.as_str(),
+            );
+            if table.len().saturating_add(line.len()) > max_body {
+                truncated = true;
+                break;
+            }
+            table.push_str(&line);
+        }
+        if truncated {
+            table.push_str(AGGREGATE_TABLE_TRUNCATION_NOTE);
+        }
+        assert!(table.len() <= CHECK_RUN_OUTPUT_BYTES_MAX);
+        Some(table)
+    } else {
+        None
+    };
+
+    assert!(clean_summary.len() <= CHECK_RUN_OUTPUT_BYTES_MAX);
+    (title, clean_summary, text)
 }
 
 #[must_use]
@@ -579,21 +929,45 @@ pub fn check_run_output_header(
             (title, summary)
         },
         database::queries::ci_runs::JobLifecycle::WorkerLost { summary_markdown, .. } => {
-            let title = match mode {
-                database::types::ProjectMode::Gate => format!("{name}: worker lost"),
-                database::types::ProjectMode::Shadow => format!("{name}: shadow worker lost"),
-            };
-            let summary = format_terminal_summary(
-                mode,
-                summary_markdown.as_ref(),
-                || format!("Run #{run_id} lost its worker lease on `{ref_name}`."),
-                || {
-                    format!(
-                        "Shadow run #{run_id} lost its worker lease on `{ref_name}` (not gating)."
-                    )
-                },
-            );
-            (title, summary)
+            if summary_markdown.is_some() {
+                let title = match mode {
+                    database::types::ProjectMode::Gate => {
+                        format!("{name}: infrastructure failure")
+                    },
+                    database::types::ProjectMode::Shadow => {
+                        format!("{name}: shadow infrastructure failure")
+                    },
+                };
+                let summary = format_terminal_summary(
+                    mode,
+                    summary_markdown.as_ref(),
+                    || format!("Run #{run_id} hit an infrastructure failure on `{ref_name}`."),
+                    || {
+                        format!(
+                            "Shadow run #{run_id} hit an infrastructure failure on `{ref_name}` \
+                             (not gating)."
+                        )
+                    },
+                );
+                (title, summary)
+            } else {
+                let title = match mode {
+                    database::types::ProjectMode::Gate => format!("{name}: worker lost"),
+                    database::types::ProjectMode::Shadow => format!("{name}: shadow worker lost"),
+                };
+                let summary = format_terminal_summary(
+                    mode,
+                    None,
+                    || format!("Run #{run_id} lost its worker lease on `{ref_name}`."),
+                    || {
+                        format!(
+                            "Shadow run #{run_id} lost its worker lease on `{ref_name}` (not \
+                             gating)."
+                        )
+                    },
+                );
+                (title, summary)
+            }
         },
     };
     let bounded_summary = sanitize_check_run_summary(&fallback_summary);
@@ -1245,6 +1619,8 @@ async fn ingest_github_webhook_inner(
             let Some(job) = run_with_jobs.jobs.first() else {
                 unreachable!("webhook run creates exactly one job");
             };
+            enqueue_run_check_run_report(connection, run_with_jobs.run.id, CheckRunStage::Queued)
+                .await?;
             enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
             let superseded_events =
                 supersede_queued_runs(connection, run_with_jobs.run.id, &superseded_refs).await?;
@@ -1362,6 +1738,7 @@ async fn requeue_superseded_run(
     ) {
         return Ok(());
     }
+    let mut requeued_any = false;
     for job in &existing.jobs {
         let outcome = database::queries::ci_runs::rerun_job(connection, job.id).await?;
         if let database::queries::ci_runs::RerunJobOutcome::Requeued { job, .. } = outcome {
@@ -1371,7 +1748,11 @@ async fn requeue_superseded_run(
                 "requeued superseded run because a ref points at its commit again"
             );
             enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
+            requeued_any = true;
         }
+    }
+    if requeued_any {
+        enqueue_run_check_run_report(connection, run_id, CheckRunStage::Queued).await?;
     }
     Ok(())
 }
@@ -1392,7 +1773,14 @@ fn build_create_run_input(
             let ref_name =
                 database::types::ci::GitRefName::parse(format!("refs/heads/{}", push.branch()))
                     .map_err(|error| format!("invalid ref_name: {error}"))?;
-            (database::queries::ci_runs::RunTrigger::Push { base_sha: None }, ref_name)
+            let base_sha = match push.before_sha() {
+                Some(raw_base) => Some(
+                    database::types::ci::GitCommit::parse(raw_base.to_owned())
+                        .map_err(|error| format!("invalid base_sha: {error}"))?,
+                ),
+                None => None,
+            };
+            (database::queries::ci_runs::RunTrigger::Push { base_sha }, ref_name)
         },
         project_config::WebhookEvent::PullRequest(pull_request) => {
             let raw_base_sha = pull_request.base_sha().ok_or_else(|| {
@@ -1417,11 +1805,9 @@ fn build_create_run_input(
         .unwrap_or_else(|_| unreachable!("DEFAULT_JOB_NAME is a valid JobName"));
     let depends_on = database::types::ci::JobDependencies::parse(Vec::new(), &job_name)
         .unwrap_or_else(|_| unreachable!("empty job dependencies are valid"));
-    let spec_json =
-        database::types::ci::JobSpecJson::parse_str(r#"{"command":["nix","flake","check","-L"]}"#)
-            .unwrap_or_else(|_| unreachable!("static job spec JSON is a valid object"));
-    let max_attempts = database::types::ci::MaxAttempts::try_new(1)
-        .unwrap_or_else(|_| unreachable!("1 is within MaxAttempts bounds"));
+    let spec_json = database::types::ci::JobSpecJson::parse_str("{}")
+        .unwrap_or_else(|_| unreachable!("empty JSON object is a valid JobSpecJson"));
+    let max_attempts = database::types::ci::MaxAttempts::DEFAULT;
 
     Ok(database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
@@ -1431,7 +1817,7 @@ fn build_create_run_input(
         actor,
         jobs: vec![database::queries::ci_runs::NewJobSpec {
             name: job_name,
-            kind: database::types::ci::JobKind::Step,
+            kind: database::types::ci::JobKind::NixEval,
             depends_on,
             required_arch: database::types::ci::WorkerArch::X86_64,
             required_labels: project.default_labels.clone(),
@@ -1485,10 +1871,24 @@ mod tests {
         let round_trip: crate::github::ReportCheckRun = serde_json::from_value(json).unwrap();
         assert_eq!(round_trip, valid);
 
+        let run_valid = crate::github::ReportCheckRun::run_completed(
+            database::types::RunId::try_from(9).unwrap(),
+        );
+        let run_json = serde_json::to_value(run_valid).unwrap();
+        assert_eq!(run_json, serde_json::json!({ "run_id": 9, "stage": "completed" }));
+        let run_round_trip: crate::github::ReportCheckRun =
+            serde_json::from_value(run_json).unwrap();
+        assert_eq!(run_round_trip, run_valid);
+
         let invalid = serde_json::from_value::<crate::github::ReportCheckRun>(
             serde_json::json!({ "job_id": 0, "stage": "queued" }),
         );
         assert!(invalid.is_err());
+
+        let both_ids = serde_json::from_value::<crate::github::ReportCheckRun>(
+            serde_json::json!({ "job_id": 1, "run_id": 1, "stage": "queued" }),
+        );
+        assert!(both_ids.is_err());
     }
 
     #[test]
@@ -1530,7 +1930,9 @@ mod tests {
         let default_name =
             database::types::ci::JobName::parse(crate::github::DEFAULT_JOB_NAME.to_owned())
                 .unwrap();
-        assert_eq!(crate::github::check_run_name(&default_name), "garimpo / nix flake check");
+        assert_eq!(crate::github::check_run_name(&default_name), "garimpo / nix-eval");
+        let legacy = database::types::ci::JobName::parse("nix-flake-check".to_owned()).unwrap();
+        assert_eq!(crate::github::check_run_name(&legacy), "garimpo / nix flake check");
         let custom = database::types::ci::JobName::parse("clippy".to_owned()).unwrap();
         assert_eq!(crate::github::check_run_name(&custom), "garimpo / clippy");
         let run_id = database::types::RunId::try_from(42).unwrap();
@@ -1679,6 +2081,7 @@ mod tests {
                     },
                     version: database::types::PositiveBigint::try_from(1).unwrap(),
                     root_flake_has_x86_64_linux_checks: None,
+                    github_check_run_id: None,
                     created_at: now,
                     updated_at: now,
                 };
@@ -1779,6 +2182,18 @@ mod tests {
                 ": shadow worker lost",
                 "not gating",
             ),
+            (
+                database::queries::ci_runs::JobLifecycle::WorkerLost {
+                    worker_id,
+                    lease_id,
+                    started_at: Some(now),
+                    finished_at: now + time::Duration::seconds(5),
+                    summary_markdown: Some(custom_summary),
+                },
+                ": infrastructure failure",
+                ": shadow infrastructure failure",
+                "Shadow run (not gating): custom detail",
+            ),
         ];
 
         for (lifecycle, gate_suffix, shadow_suffix, shadow_summary_part) in cases {
@@ -1825,5 +2240,107 @@ mod tests {
             shadow_ansi_summary.contains("Shadow run #42 failed"),
             "expected shadow fallback summary, got: {shadow_ansi_summary}"
         );
+    }
+
+    #[test]
+    fn run_check_run_output_handles_timeout_failure_and_truncates_large_job_cells() {
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        let project = database::queries::ci_projects::Project {
+            cache_name: None,
+            default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
+            id: database::types::ProjectId::try_from(1).unwrap(),
+            slug: database::types::ci::CiSlug::parse("garimpo").unwrap(),
+            github_owner: database::types::ci::GithubLogin::parse("lorenzolfm").unwrap(),
+            github_repo: database::types::ci::GithubRepoName::parse("garimpo").unwrap(),
+            github_repo_id: Some(database::types::PositiveBigint::try_from(100).unwrap()),
+            installation_id: Some(database::types::PositiveBigint::try_from(200).unwrap()),
+            visibility: database::types::ci::ProjectVisibility::Private,
+            mode: database::types::ProjectMode::Gate,
+            trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+            default_labels: database::types::ci::Labels::empty(),
+            config_override_toml: None,
+            enabled: true,
+            managed_in_git: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let run = database::queries::ci_runs::RunRecord {
+            id: database::types::RunId::try_from(7).unwrap(),
+            project_id: project.id,
+            trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+            head_sha: database::types::ci::GitCommit::parse("a".repeat(40)).unwrap(),
+            actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+            lifecycle: database::queries::ci_runs::RunLifecycle::Failed {
+                started_at: now,
+                finished_at: now,
+            },
+            version: database::types::PositiveBigint::try_from(2).unwrap(),
+            root_flake_has_x86_64_linux_checks: None,
+            github_check_run_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let run_id = run.id;
+        let make_job = |id: i64, name: &str, lifecycle| database::queries::ci_runs::JobRecord {
+            id: database::types::JobId::try_from(id).unwrap(),
+            run_id,
+            name: database::types::ci::JobName::parse(name).unwrap(),
+            kind: database::types::ci::JobKind::Step,
+            depends_on: database::types::ci::JobDependencies::parse(
+                Vec::new(),
+                &database::types::ci::JobName::parse(name).unwrap(),
+            )
+            .unwrap(),
+            required_arch: database::types::ci::WorkerArch::X86_64,
+            required_labels: database::types::ci::Labels::empty(),
+            spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
+            lifecycle,
+            attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
+            max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
+            github_check_run_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let huge_summary = database::types::ci::SummaryMarkdown::parse("x".repeat(40_000)).unwrap();
+        let worker_id = database::types::WorkerId::try_from(1).unwrap();
+        let lease_id = database::types::LeaseId::try_from(1).unwrap();
+        let context = database::queries::ci_runs::RunCheckContext {
+            project,
+            run,
+            jobs: vec![
+                make_job(
+                    1,
+                    "slow-step",
+                    database::queries::ci_runs::JobLifecycle::TimedOut {
+                        worker_id,
+                        lease_id,
+                        started_at: Some(now),
+                        finished_at: now,
+                        summary_markdown: Some(huge_summary),
+                    },
+                ),
+                make_job(
+                    2,
+                    "fast-step",
+                    database::queries::ci_runs::JobLifecycle::Succeeded {
+                        worker_id,
+                        lease_id,
+                        started_at: now,
+                        finished_at: now,
+                        summary_markdown: Some(
+                            database::types::ci::SummaryMarkdown::parse("ok").unwrap(),
+                        ),
+                    },
+                ),
+            ],
+        };
+        let (title, summary, text) = crate::github::run_check_run_output(&context);
+        assert_eq!(title, "garimpo / all: failed (1 timed out, 1/2 passed)");
+        assert!(summary.contains("1 timed out"));
+        let table = text.expect("terminal run includes table");
+        assert!(table.len() <= crate::github::CHECK_RUN_OUTPUT_BYTES_MAX);
+        assert!(table.contains("`slow-step`"));
+        assert!(table.contains("`fast-step`"));
     }
 }

@@ -107,6 +107,10 @@ system, for example `x86_64-linux` or `aarch64-darwin`):
   CI runs `dev lint --against HEAD^1`)
 - Scheduled `dev vulnix`: `dev vulnix` (runtime closure NVD vulnerability scan)
 
+GitHub Actions skips the checks when Stitch pushes to a pull request. To check such a
+branch, run `gh workflow run ci.yml --ref <branch>`. On `main`, a newer push replaces a
+run that is still queued, and a run that has started finishes.
+
 Additional `dev` commands (`dev help` lists all):
 
 - `dev check`: `cargo check --locked --all-targets --workspace`
