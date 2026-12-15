@@ -176,39 +176,67 @@ export type ChartAnnotation = {
   date: string;
   xRatio: number;
   label: string;
-  tooltip: string;
-  state: InsightStateName;
+  title: string;
+  before: string;
+} & (
+  | { state: "open" | "tracking"; evaluation: null }
+  | {
+      state: "improved" | "no_change" | "worse";
+      evaluation: { after: string; delta: string };
+    }
+);
+
+export type SeriesMarkerShape = "circle" | "diamond" | "square" | "triangle";
+
+export type SeriesDashPattern = "solid" | "dashed" | "dotted" | "dash-dot";
+
+export type WorkerSeriesStyle = {
+  color: string;
+  dashPattern: SeriesDashPattern;
+  markerShape: SeriesMarkerShape;
 };
 
-export type AnnotationPillLayout = {
-  date: string;
-  xRatio: number;
-  lineX: number;
-  pillX: number;
-  pillWidth: number;
-  lane: number;
-  label: string;
-  tooltip: string;
-  state: InsightStateName;
-  primaryInsightId: string;
-  items: ChartAnnotation[];
+export type AnnotationLayoutItem = {
+  leftRatio: number;
+  row: number;
+  annotations: [ChartAnnotation, ...ChartAnnotation[]];
 };
 
-export const WORKER_COLORS = ["#34d399", "#38bdf8", "#fbbf24", "#c084fc", "#fb7185"] as const;
-
-export const WORKER_DASH_PATTERNS: readonly (string | undefined)[] = [
-  undefined,
-  "6 3",
-  "2 3",
-  "6 2 2 2",
+const WORKER_COLORS = ["#34d399", "#38bdf8", "#fbbf24", "#c084fc", "#fb7185"] as const;
+const WORKER_DASH_PATTERNS: readonly SeriesDashPattern[] = [
+  "solid",
+  "dashed",
+  "dotted",
+  "dash-dot",
+];
+const WORKER_MARKER_SHAPES: readonly SeriesMarkerShape[] = [
+  "circle",
+  "diamond",
+  "square",
+  "triangle",
 ];
 
-export function workerSeriesStyle(index: number): { color: string; dashArray?: string } {
+export function seriesDashArray(pattern?: SeriesDashPattern, dashed = false): string | undefined {
+  switch (pattern ?? (dashed ? "dashed" : "solid")) {
+    case "solid":
+      return undefined;
+    case "dashed":
+      return "6 4";
+    case "dotted":
+      return "2 3";
+    case "dash-dot":
+      return "7 3 2 3";
+  }
+}
+
+export function workerSeriesStyle(index: number): WorkerSeriesStyle {
   const safeIndex = Math.max(0, Math.floor(index));
-  const color = WORKER_COLORS[safeIndex % WORKER_COLORS.length];
-  const patternIndex = Math.floor(safeIndex / WORKER_COLORS.length) % WORKER_DASH_PATTERNS.length;
-  const dashArray = WORKER_DASH_PATTERNS[patternIndex];
-  return dashArray ? { color, dashArray } : { color };
+  const cycle = Math.floor(safeIndex / WORKER_MARKER_SHAPES.length);
+  return {
+    color: WORKER_COLORS[safeIndex % WORKER_COLORS.length],
+    dashPattern: WORKER_DASH_PATTERNS[cycle % WORKER_DASH_PATTERNS.length],
+    markerShape: WORKER_MARKER_SHAPES[safeIndex % WORKER_MARKER_SHAPES.length],
+  };
 }
 
 export type WindowDays = 7 | 14 | 30 | 90;
@@ -436,82 +464,60 @@ export function buildAnnotations(
     const label =
       insight.githubIssueNumber !== null ? `#${insight.githubIssueNumber}` : `i${insight.id}`;
     const before = formatMetricValue(insight.metric, insight.baselineValue);
-    const after =
-      insight.state === "improved" || insight.state === "no_change" || insight.state === "worse"
-        ? ` -> ${formatMetricValue(insight.metric, insight.evaluation.resultValue)}`
-        : "";
-    out.push({
+    const anchor = {
       insightId: insight.id,
+      title: insight.title,
       date: anchorDate,
       xRatio,
       label,
-      tooltip: `${insight.title} (${insightStateLabel(insight.state)}: ${before}${after})`,
-      state: insight.state,
-    });
+      before,
+    };
+    if (insight.state === "open" || insight.state === "tracking") {
+      out.push({ ...anchor, state: insight.state, evaluation: null });
+    } else {
+      const result = insight.evaluation.resultValue;
+      out.push({
+        ...anchor,
+        state: insight.state,
+        evaluation: {
+          after: formatMetricValue(insight.metric, result),
+          delta: formatDeltaPercent(insight.baselineValue, result, insight.metric),
+        },
+      });
+    }
   }
   return out;
 }
 
-export function layoutAnnotationPills(
+const ANNOTATION_SLOT_WIDTH_PX = 80;
+
+export function layoutAnnotations(
   annotations: ChartAnnotation[],
-  plotLeft: number,
-  plotWidth: number,
-  minGap = 4,
-): AnnotationPillLayout[] {
-  if (annotations.length === 0) {
-    return [];
-  }
-  const byDate = new Map<string, ChartAnnotation[]>();
-  for (const ann of annotations) {
-    const existing = byDate.get(ann.date);
-    if (existing) {
-      existing.push(ann);
+  railWidth: number,
+): { items: AnnotationLayoutItem[]; rowCount: number; widthRatio: number } {
+  const widthRatio = railWidth > 0 ? Math.min(1, ANNOTATION_SLOT_WIDTH_PX / railWidth) : 0.25;
+  const sorted = [...annotations].sort(
+    (a, b) => a.xRatio - b.xRatio || a.insightId.localeCompare(b.insightId),
+  );
+  const lastInRow: AnnotationLayoutItem[] = [];
+  const items: AnnotationLayoutItem[] = [];
+  for (const ann of sorted) {
+    const leftRatio = Math.max(0, Math.min(1 - widthRatio, ann.xRatio - widthRatio / 2));
+    let row = lastInRow.findIndex((item) => item.leftRatio + widthRatio <= leftRatio);
+    if (row === -1) row = lastInRow.length;
+    if (row < 2) {
+      const item: AnnotationLayoutItem = { leftRatio, row, annotations: [ann] };
+      items.push(item);
+      lastInRow[row] = item;
     } else {
-      byDate.set(ann.date, [ann]);
+      const [first, second] = lastInRow;
+      const firstGap = ann.xRatio - first.annotations[0].xRatio;
+      const secondGap = ann.xRatio - second.annotations[0].xRatio;
+      const closest = firstGap < secondGap ? first : second;
+      closest.annotations.push(ann);
     }
   }
-  const minX = plotLeft;
-  const maxX = plotLeft + plotWidth;
-  const grouped = Array.from(byDate.values()).sort((a, b) => a[0].xRatio - b[0].xRatio);
-  const laneRightEdges: number[] = [];
-  const laidOut: AnnotationPillLayout[] = [];
-
-  for (const items of grouped) {
-    const first = items[0];
-    const label = items.length === 1 ? first.label : `${first.label} +${items.length - 1}`;
-    const tooltip =
-      items.length === 1
-        ? first.tooltip
-        : items.map((item) => `${item.label}: ${item.tooltip}`).join(" · ");
-    const pillWidth = Math.max(28, Math.ceil(label.length * 6.2 + 12));
-    const lineX = plotLeft + first.xRatio * plotWidth;
-    const rawPillX = lineX - pillWidth / 2;
-    const pillX = Math.max(minX, Math.min(rawPillX, maxX - pillWidth));
-
-    let lane = laneRightEdges.findIndex((rightEdge) => rightEdge + minGap <= pillX);
-    if (lane === -1) {
-      lane = laneRightEdges.length;
-      laneRightEdges.push(pillX + pillWidth);
-    } else {
-      laneRightEdges[lane] = pillX + pillWidth;
-    }
-
-    laidOut.push({
-      date: first.date,
-      xRatio: first.xRatio,
-      lineX,
-      pillX,
-      pillWidth,
-      lane,
-      label,
-      tooltip,
-      state: first.state,
-      primaryInsightId: first.insightId,
-      items,
-    });
-  }
-
-  return laidOut;
+  return { items, rowCount: lastInRow.length, widthRatio };
 }
 
 export function maxSeriesValue(seriesList: (number | null)[][], floor = 1): number {

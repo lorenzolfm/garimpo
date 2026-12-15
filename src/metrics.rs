@@ -16,7 +16,12 @@ pub async fn gauges(
                     database::queries::metrics::count_jobs_by_state(connection).await?;
                 let worker_counts =
                     database::queries::metrics::count_workers_by_status(connection).await?;
-                Ok((outbox_counts, job_counts, worker_counts))
+                let overdue_leases = database::queries::metrics::count_overdue_job_leases(
+                    connection,
+                    features::metrics::OVERDUE_LEASE_AFTER,
+                )
+                .await?;
+                Ok((outbox_counts, job_counts, worker_counts, overdue_leases))
             }),
         );
         let counted = tokio::select! {
@@ -24,9 +29,9 @@ pub async fn gauges(
             counted = count => counted,
         };
         match counted {
-            Ok((outbox_counts, job_counts, worker_counts)) => {
+            Ok((outbox_counts, job_counts, worker_counts, overdue_leases)) => {
                 outbox.record(outbox_counts);
-                domain.record(job_counts, &worker_counts);
+                domain.record(job_counts, &worker_counts, overdue_leases);
             },
             Err(error) => tracing::warn!(%error, "the leader's gauges weren't counted"),
         }

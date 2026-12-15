@@ -231,7 +231,7 @@ export async function listProjects(): Promise<Project[]> {
 
 export async function listUndeclaredRepos(): Promise<ListUndeclaredReposResponse> {
   const client = control();
-  return unary(client, client.listUndeclaredRepos, {});
+  return unary(client, client.listUndeclaredRepos, {}, { timeoutMs: 10_000 });
 }
 
 export async function listWorkers(): Promise<Worker[]> {

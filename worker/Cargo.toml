@@ -39,7 +39,7 @@ zeroize = { workspace = true }
 zstd = { workspace = true }
 
 [build-dependencies]
-tonic-prost-build = { workspace = true }
+proto_build = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

@@ -111,6 +111,10 @@ system, for example `x86_64-linux` or `aarch64-darwin`):
   the previous tip (`github.event.before`) on pushes to an existing branch and
   `HEAD^1` on branch creation, pull requests, and manual runs)
 - Scheduled `dev vulnix`: `dev vulnix` (runtime closure NVD vulnerability scan)
+- The weekly `properties` sweep uses 2048 base cases. To replay a failure in the dev shell,
+  copy the logged `PROPTEST_RNG_SEED=… PROPTEST_CASES=… dev test --profile sweep` command.
+  Manual sweeps start at the normal 256-case budget because tests check generated coverage.
+  Some tests double the base count, so twice that count must fit in a `u32`.
 
 GitHub Actions skips the checks when Stitch pushes to a pull request. To check such a
 branch, run `gh workflow run ci.yml --ref <branch>`. On `main`, a newer push replaces a

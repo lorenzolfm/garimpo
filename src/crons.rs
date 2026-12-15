@@ -66,26 +66,6 @@ pub const ARTIFACT_RETENTION: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
-pub const REAP_CI_LEASES: crate::cron::Cron = crate::cron::Cron::new(
-    "reap-ci-leases",
-    std::time::Duration::from_secs(5),
-    std::time::Duration::from_secs(30),
-    database::Budget::of(1),
-    |context, _stop| {
-        Box::pin(async move {
-            let reaped = features::ci_runs::reap_stale(&context.database.pool()).await?;
-            if reaped.offline_workers > 0 || reaped.expired_leases > 0 {
-                tracing::info!(
-                    offline_workers = reaped.offline_workers,
-                    expired_leases = reaped.expired_leases,
-                    "marked silent workers offline and ended the job leases past their expiry"
-                );
-            }
-            Ok(crate::cron::JobEnd::Finished)
-        })
-    },
-);
-
 pub const REFLECT_INSIGHTS: crate::cron::Cron = crate::cron::Cron::new(
     "reflect-insights",
     std::time::Duration::from_mins(5),
@@ -124,6 +104,5 @@ pub static CRONS: &[crate::cron::Cron] = &[
     EXPIRE_CHALLENGES,
     BATCH_SCHEDULER_TICK,
     ARTIFACT_RETENTION,
-    REAP_CI_LEASES,
     REFLECT_INSIGHTS,
 ];

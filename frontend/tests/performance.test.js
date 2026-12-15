@@ -28,9 +28,9 @@ before(async () => {
   ciServer = /** @type {typeof import("../src/lib/server/ci")} */ (
     await vite.ssrLoadModule("/src/lib/server/ci.ts")
   );
-  performancePage = (await vite.ssrLoadModule("/src/routes/performance/+page.svelte")).default;
   trendChart = (await vite.ssrLoadModule("/src/lib/components/performance/TrendChart.svelte"))
     .default;
+  performancePage = (await vite.ssrLoadModule("/src/routes/performance/+page.svelte")).default;
 });
 
 after(async () => {
@@ -158,73 +158,105 @@ describe("performance helpers", () => {
     assert.equal(annotations[0].label, "#76");
     assert.equal(annotations[0].xRatio, 0.5);
     assert.equal(annotations[0].state, "improved");
+    assert.equal(annotations[0].title, "Cache rust deps");
+    assert.equal(annotations[0].before, "3m 00s");
+    assert.deepEqual(annotations[0].evaluation, { after: "1m 30s", delta: "-50.0%" });
   });
 
-  it("groups same-day annotations, clamps final-day pills, and staggers collisions", () => {
-    const plotLeft = 54;
-    const plotWidth = 482;
-    const pills = perfLib.layoutAnnotationPills(
-      [
-        {
-          insightId: "1",
-          date: "2026-12-12",
-          xRatio: 0.5,
-          label: "#74",
-          tooltip: "First change",
-          state: "improved",
-        },
-        {
-          insightId: "2",
-          date: "2026-12-12",
-          xRatio: 0.5,
-          label: "#75",
-          tooltip: "Second change",
-          state: "tracking",
-        },
-        {
-          insightId: "3",
-          date: "2026-12-13",
-          xRatio: 0.96,
-          label: "#76",
-          tooltip: "Adjacent change",
-          state: "tracking",
-        },
-        {
-          insightId: "4",
-          date: "2026-12-14",
-          xRatio: 1,
-          label: "#123456",
-          tooltip: "Final day long label",
-          state: "worse",
-        },
-      ],
-      plotLeft,
-      plotWidth,
+  it("clamps edge annotations and staggers or clusters collisions deterministically", () => {
+    /** @param {number[]} ratios */
+    function layout(ratios, width = 500) {
+      return perfLib.layoutAnnotations(
+        ratios.map((xRatio, index) => ({
+          xRatio,
+          insightId: String(index),
+          label: `#${index}`,
+          title: "Change",
+          date: "2026-12-10",
+          before: "12s",
+          state: "open",
+          evaluation: null,
+        })),
+        width,
+      );
+    }
+
+    const edges = layout([0, 1]);
+    assert.equal(edges.rowCount, 1);
+    assert.deepEqual(
+      edges.items.map((item) => item.leftRatio),
+      [0, 1 - edges.widthRatio],
+    );
+    assert.equal(layout([14 / 29, 15 / 29]).rowCount, 2);
+
+    const dense = layout([50 / 89, 53 / 89, 55 / 89]);
+    assert.equal(dense.rowCount, 2);
+    assert.deepEqual(
+      dense.items.map((item) => item.annotations.map((ann) => ann.insightId)),
+      [["0"], ["1", "2"]],
     );
 
-    assert.equal(pills.length, 3);
-    assert.equal(pills[0].label, "#74 +1");
-    assert.equal(pills[0].items.length, 2);
-    assert.equal(pills[0].lane, 0);
-
-    const lastPill = pills[2];
-    assert.equal(lastPill.label, "#123456");
-    assert.ok(lastPill.pillX >= plotLeft);
-    assert.ok(lastPill.pillX + lastPill.pillWidth <= plotLeft + plotWidth);
-    assert.notEqual(pills[1].lane, lastPill.lane);
+    for (const width of [64, 256, 500]) {
+      const crowded = layout(
+        Array.from({ length: 91 }, (_, index) => index / 90),
+        width,
+      );
+      assert.equal(crowded.items.flatMap((item) => item.annotations).length, 91);
+      for (let row = 0; row < crowded.rowCount; row++) {
+        let end = 0;
+        for (const item of crowded.items.filter((item) => item.row === row)) {
+          assert.ok(item.leftRatio >= end);
+          end = item.leftRatio + crowded.widthRatio;
+          assert.ok(end <= 1);
+        }
+      }
+    }
   });
 
-  it("assigns distinct dash patterns for worker series past 5 machines", () => {
-    for (let i = 0; i < 5; i += 1) {
-      const style = perfLib.workerSeriesStyle(i);
-      assert.equal(style.dashArray, undefined);
-    }
-    const sixth = perfLib.workerSeriesStyle(5);
-    assert.equal(sixth.color, perfLib.workerSeriesStyle(0).color);
-    assert.equal(sixth.dashArray, "6 3");
-    const eleventh = perfLib.workerSeriesStyle(10);
-    assert.equal(eleventh.dashArray, "2 3");
-    assert.notEqual(eleventh.dashArray, sixth.dashArray);
+  it("uses every marker and dash combination before repeating a worker style", () => {
+    const styles = Array.from({ length: 80 }, (_, index) => perfLib.workerSeriesStyle(index));
+    const patterns = styles.slice(0, 16).map((s) => `${s.dashPattern}|${s.markerShape}`);
+    assert.equal(new Set(patterns).size, 16);
+    assert.equal(new Set(styles.map((s) => JSON.stringify(s))).size, 80);
+
+    assert.equal(perfLib.seriesDashArray("solid"), undefined);
+    assert.equal(perfLib.seriesDashArray("dashed"), "6 4");
+    assert.equal(perfLib.seriesDashArray("dotted"), "2 3");
+    assert.equal(perfLib.seriesDashArray("dash-dot"), "7 3 2 3");
+    assert.equal(perfLib.seriesDashArray(undefined, true), "6 4");
+  });
+
+  it("shows an isolated duration sample between gaps in a 30-day chart", () => {
+    const dates = Array.from(
+      { length: 30 },
+      (_, index) => `2026-11-${String(index + 1).padStart(2, "0")}`,
+    );
+    const values = dates.map((_, index) => (index === 3 ? 20 : null));
+    const { body } = render(trendChart, {
+      props: {
+        title: "Run duration",
+        subtitle: "",
+        dates,
+        unit: "seconds",
+        series: [{ label: "p50", color: "#38bdf8", values }],
+      },
+    });
+    assert.match(body, /left:10\.34%;top:/);
+  });
+
+  it("offers daily rows even when a duration series has no samples", () => {
+    const { body } = render(trendChart, {
+      props: {
+        title: "Run duration",
+        subtitle: "",
+        dates: ["2026-12-10"],
+        unit: "seconds",
+        series: [{ label: "p50", color: "#38bdf8", values: [null] }],
+      },
+    });
+    assert.match(body, /No samples in this window yet/);
+    assert.match(body, /aria-expanded="false"[^>]*>\s*Table\s*<\/button>/);
+    assert.doesNotMatch(body, /role="slider"/);
   });
 
   it("rejects malformed insight responses at the gRPC boundary", () => {
@@ -455,113 +487,15 @@ describe("performance page", () => {
     assert.match(body, /3m 25s/);
     assert.match(body, /-50\.0%/);
     assert.match(body, /data-annotation="9"/);
-    assert.match(body, /<table class="sr-only">/);
-    assert.match(body, /role="slider"/);
-    assert.match(body, /aria-live="polite"/);
     assert.doesNotMatch(body, /role="img"/);
-  });
-
-  it("renders distinct worker dash arrays past 5 machines in SSR output", () => {
-    const workers = Array.from({ length: 6 }, (_, i) => ({
-      workerId: String(i + 1),
-      workerName: `homelab-${i + 1}`,
-      status: "online",
-      maxConcurrency: 4,
-      totalBusySeconds: 3600,
-      overallUtilisation: 0.5,
-      daily: [
-        { date: "2026-12-12", busySeconds: 1800, capacitySeconds: 3600, utilisation: 0.5 },
-        { date: "2026-12-13", busySeconds: 2160, capacitySeconds: 3600, utilisation: 0.6 },
-      ],
-    }));
-
-    const { body } = render(performancePage, {
-      props: {
-        data: {
-          pageTitle: "Performance",
-          windowDays: 30,
-          state: {
-            kind: "ready",
-            selectedSlug: "garimpo",
-            selectedCheck: null,
-            projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
-            performance: {
-              project: { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" },
-              windowStart: "2026-11-14T00:00:00.000Z",
-              windowEnd: "2026-12-14T00:00:00.000Z",
-              summary: {
-                totalRuns: 10,
-                runP50Seconds: 120,
-                runP95Seconds: 240,
-                queueWaitP50Seconds: 2,
-                queueWaitP95Seconds: 8,
-                totalTerminalJobs: 20,
-                infraFailures: 0,
-                codeFailures: 1,
-                infraFailureRate: 0,
-                codeFailureRate: 0.05,
-                flakyPairs: 0,
-                evaluatedPairs: 10,
-                flakyRate: 0,
-              },
-              runDurationDaily: [],
-              checkDurationSeries: [],
-              queueWaitDaily: [],
-              workerUtilisation: workers,
-              failureRateDaily: [],
-              flakyRateDaily: [],
-              flakyChecks: [],
-              insights: [],
-            },
-          },
-        },
-      },
-    });
-
-    assert.match(body, /homelab-6/);
-    assert.match(body, /stroke-dasharray="6 3"/);
-  });
-
-  it("renders sr-only table, grouped annotations, and single-point sparse data", () => {
-    const { body } = render(trendChart, {
-      props: {
-        title: "Run duration (p50 / p95)",
-        subtitle: "Daily completed runs",
-        dates: ["2026-12-12"],
-        unit: "seconds",
-        series: [
-          { label: "p50", color: "#38bdf8", values: [110] },
-          { label: "p95", color: "#fbbf24", values: [null], dashed: true },
-        ],
-        annotations: [
-          {
-            insightId: "9",
-            date: "2026-12-12",
-            xRatio: 0.5,
-            label: "#74",
-            tooltip: "Split flake check (improved: 6m 50s -> 3m 25s)",
-            state: "improved",
-          },
-          {
-            insightId: "10",
-            date: "2026-12-12",
-            xRatio: 0.5,
-            label: "#76",
-            tooltip: "Warm cache (tracking: 4m 00s)",
-            state: "tracking",
-          },
-        ],
-      },
-    });
-
-    assert.match(body, /<table class="sr-only">/);
-    assert.match(body, /<caption>Run duration \(p50 \/ p95\) — Daily completed runs<\/caption>/);
-    assert.match(body, /<th scope="row">2026-12-12<\/th>/);
-    assert.match(body, /<td>1m 50s<\/td>/);
-    assert.match(body, /<td>—<\/td>/);
-    assert.match(body, /#74 \+1/);
-    assert.match(body, /data-annotation="9"/);
-    assert.match(body, /data-annotation="10"/);
+    assert.doesNotMatch(body, /<svg[^>]*>[\s\S]*?<title>/);
+    assert.match(body, /aria-hidden="true"/);
+    assert.match(body, /aria-live="polite"/);
+    assert.match(body, /role="slider"/);
+    assert.match(body, /data-y-axis/);
+    assert.match(body, /data-x-axis/);
+    assert.match(body, /data-chart-readout/);
+    assert.match(body, /aria-expanded="false"[^>]*>\s*Table\s*<\/button>/);
   });
 
   it("renders all checks beyond 8 in the selector and activates selectedCheck on SSR", () => {

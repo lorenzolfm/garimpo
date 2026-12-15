@@ -63,12 +63,15 @@
             label: "p50",
             color: "#38bdf8",
             values: readyPerformance.runDurationDaily.map((d) => d.p50Seconds),
+            dashPattern: "solid",
+            markerShape: "circle",
           },
           {
             label: "p95",
             color: "#fbbf24",
             values: readyPerformance.runDurationDaily.map((d) => d.p95Seconds),
-            dashed: true,
+            dashPattern: "dashed",
+            markerShape: "diamond",
           },
         ]
       : [],
@@ -84,12 +87,15 @@
             label: "p50",
             color: "#34d399",
             values: readyPerformance.queueWaitDaily.map((d) => d.p50Seconds),
+            dashPattern: "solid",
+            markerShape: "circle",
           },
           {
             label: "p95",
             color: "#f59e0b",
             values: readyPerformance.queueWaitDaily.map((d) => d.p95Seconds),
-            dashed: true,
+            dashPattern: "dashed",
+            markerShape: "diamond",
           },
         ]
       : [],
@@ -105,11 +111,15 @@
             label: "infra",
             color: "#fbbf24",
             values: readyPerformance.failureRateDaily.map((d) => d.infraFailureRate),
+            dashPattern: "solid",
+            markerShape: "circle",
           },
           {
             label: "code",
             color: "#fb7185",
             values: readyPerformance.failureRateDaily.map((d) => d.codeFailureRate),
+            dashPattern: "dashed",
+            markerShape: "square",
           },
         ]
       : [],
@@ -129,6 +139,8 @@
             label: "flaky rate",
             color: "#c084fc",
             values: readyPerformance.flakyRateDaily.map((d) => d.flakyRate),
+            dashPattern: "solid",
+            markerShape: "triangle",
           },
         ]
       : [],
@@ -144,12 +156,15 @@
             label: "p50",
             color: "#38bdf8",
             values: activeCheck.daily.map((d) => d.p50Seconds),
+            dashPattern: "solid",
+            markerShape: "circle",
           },
           {
             label: "p95",
             color: "#fbbf24",
             values: activeCheck.daily.map((d) => d.p95Seconds),
-            dashed: true,
+            dashPattern: "dashed",
+            markerShape: "diamond",
           },
         ]
       : [],
@@ -181,7 +196,8 @@
                 ? `${worker.workerName} (revoked #${worker.workerId})`
                 : worker.workerName,
             color: style.color,
-            dashArray: style.dashArray,
+            dashPattern: style.dashPattern,
+            markerShape: style.markerShape,
             values: worker.daily.map((d) => d.utilisation),
           };
         })
