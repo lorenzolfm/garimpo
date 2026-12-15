@@ -102,7 +102,7 @@
   {:else}
     <div class="overflow-x-auto rounded-lg border border-zinc-800">
       <table class="w-full text-left text-sm">
-        <thead class="bg-zinc-900/80 font-mono text-[11px] uppercase tracking-wider text-zinc-500">
+        <thead class="bg-zinc-900/80 font-mono text-[11px] uppercase tracking-wider text-fg-muted">
           <tr>
             <th class="px-4 py-2.5">run</th>
             <th class="px-4 py-2.5">state</th>
@@ -160,11 +160,11 @@
           {loadingOlder ? "Loading older runs…" : "Load older runs"}
         </button>
       {:else if data.paging.state === "capped"}
-        <p class="text-xs text-zinc-500">
+        <p class="text-xs text-fg-muted">
           Showing the latest {data.runs.length} runs (display limit reached).
         </p>
       {:else}
-        <p class="text-xs text-zinc-500">
+        <p class="text-xs text-fg-muted">
           {data.runs.length === 1
             ? "1 run: that's all."
             : `${data.runs.length} runs: that's all of them.`}

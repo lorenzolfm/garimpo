@@ -555,6 +555,35 @@ pub fn markdown_fence_for(content: &str) -> String {
 }
 
 #[must_use]
+pub(crate) fn finalize_check_run_summary(
+    mut summary: String,
+    failure_logs: Option<&str>,
+    masker: &SecretMasker,
+) -> String {
+    if let Some(tail_text) = failure_logs {
+        let masked_first = masker.mask_str(tail_text);
+        let cleaned = strip_ansi(&masked_first);
+        let sanitized_tail = masker.mask_str(&cleaned);
+        if !sanitized_tail.trim().is_empty() {
+            let fence = markdown_fence_for(&sanitized_tail);
+            assert!(fence.len() >= 3, "markdown fence must be at least three backticks");
+            summary.push_str("\n#### Failure Logs\n\n");
+            summary.push_str(&fence);
+            summary.push_str("text\n");
+            summary.push_str(&sanitized_tail);
+            if !summary.ends_with('\n') {
+                summary.push('\n');
+            }
+            summary.push_str(&fence);
+            summary.push('\n');
+        }
+    }
+    let result = sanitize_check_run_summary(&summary, masker, CHECK_RUN_MAX_BYTES);
+    assert!(result.len() <= CHECK_RUN_MAX_BYTES);
+    result
+}
+
+#[must_use]
 pub fn truncate_utf8_markdown(input: &str, max_bytes: usize) -> String {
     const NOTICE: &str = "\n...[truncated]";
 
@@ -1077,6 +1106,53 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn finalize_check_run_summary_conditionally_appends_fenced_masked_failure_logs() {
+        let secret = crate::secrets::SecretValue::new("ghs_FailureLogSecret12345");
+        let masker = crate::secrets::SecretMasker::from_secrets([&secret]).unwrap();
+
+        let excluded =
+            crate::secrets::finalize_check_run_summary("### `build`\n".to_owned(), None, &masker);
+        assert_eq!(excluded, "### `build`\n");
+
+        let blank_tail = crate::secrets::finalize_check_run_summary(
+            "### `build`\n".to_owned(),
+            Some("   \n\t "),
+            &masker,
+        );
+        assert_eq!(blank_tail, "### `build`\n");
+
+        let ansi_only = crate::secrets::finalize_check_run_summary(
+            "### `build`\n".to_owned(),
+            Some("\x1b[31m   \x1b[0m\n"),
+            &masker,
+        );
+        assert_eq!(ansi_only, "### `build`\n");
+
+        let included = crate::secrets::finalize_check_run_summary(
+            "### `build`\n".to_owned(),
+            Some("has ``` ticks and ghs_FailureLogSecret12345"),
+            &masker,
+        );
+        assert_eq!(
+            included,
+            "### `build`\n\n#### Failure Logs\n\n````text\n\
+             has ``` ticks and [REDACTED]\n````\n"
+        );
+
+        let ansi_split_fence = crate::secrets::finalize_check_run_summary(
+            "### `build`\n".to_owned(),
+            Some("before\n``\x1b[0m`\n# Injected Heading"),
+            &masker,
+        );
+        assert_eq!(
+            ansi_split_fence,
+            "### `build`\n\n#### Failure Logs\n\n````text\n\
+             before\n```\n# Injected Heading\n````\n"
+        );
+        assert!(crate::secrets::unclosed_backtick_fence(&ansi_split_fence).is_none());
     }
 
     #[test]
