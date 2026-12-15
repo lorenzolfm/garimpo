@@ -13,36 +13,26 @@ const ADMIN_STEP_UP_PROOF: &str = ".garimpo.admin.v1.StepUpProof";
 
 const PROTO_ROOT: &str = "../proto";
 
-#[derive(Clone, Copy)]
-enum PackageKind {
-    GarimpoV1,
-    AdminV1,
-}
-
-struct Package {
-    name: &'static str,
-    kind: PackageKind,
-    files: &'static [&'static str],
+struct PackageTarget {
+    package: proto_build::Package,
     proto: &'static str,
     module: &'static str,
 }
 
-const PACKAGES: [Package; 2] = [
-    Package {
-        name: "garimpo.v1",
-        kind: PackageKind::GarimpoV1,
-        files: proto_build::GARIMPO_V1_FILES,
+const PACKAGES: [PackageTarget; 2] = [
+    PackageTarget {
+        package: proto_build::Package::GarimpoV1,
         proto: "crate::proto",
         module: "public",
     },
-    Package {
-        name: proto_build::ADMIN_PACKAGE,
-        kind: PackageKind::AdminV1,
-        files: proto_build::ADMIN_V1_FILES,
+    PackageTarget {
+        package: proto_build::Package::AdminV1,
         proto: "crate::proto::admin",
         module: "admin",
     },
 ];
+
+const _: () = assert!(PACKAGES.len() == proto_build::Package::ALL.len());
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-changed={PROTO_ROOT}");
@@ -50,29 +40,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = std::env::var("OUT_DIR")?;
     let out_dir = std::path::Path::new(&out_dir);
 
-    let listed: Vec<&str> =
-        PACKAGES.iter().flat_map(|package| package.files.iter().copied()).collect();
-    proto_build::verify_proto_dir(PROTO_ROOT, &listed)?;
+    let packages: [proto_build::Package; PACKAGES.len()] =
+        std::array::from_fn(|index| PACKAGES[index].package);
+    proto_build::verify_packages(PROTO_ROOT, &packages)?;
 
     let mut whole = String::new();
     for package in &PACKAGES {
-        let descriptors_path = out_dir.join(format!("{}.bin", package.name));
-        match package.kind {
-            PackageKind::GarimpoV1 => proto_build::compile_garimpo_v1(PROTO_ROOT, |builder| {
-                builder.build_client(false).file_descriptor_set_path(&descriptors_path)
-            })?,
-            PackageKind::AdminV1 => proto_build::compile_admin_v1(PROTO_ROOT, |builder| {
-                builder.build_client(false).file_descriptor_set_path(&descriptors_path)
-            })?,
-        }
+        let descriptors_path = out_dir.join(format!("{}.bin", package.package.name()));
+        package.package.compile(
+            PROTO_ROOT,
+            proto_build::CompileOptions {
+                build_client: false,
+                build_server: true,
+                file_descriptor_set_path: Some(&descriptors_path),
+            },
+        )?;
 
         let descriptors = std::fs::read(&descriptors_path)?;
         whole_package(&mut whole, package, &descriptors)?;
-        if package.name == proto_build::ADMIN_PACKAGE {
+        if package.package == proto_build::Package::AdminV1 {
             let admin = proto_build::load_admin_service(&descriptors)?;
             let prefix = format!(".{}.", proto_build::ADMIN_PACKAGE);
-            let mut rpcs = Vec::with_capacity(admin.service.method.len());
-            for method in &admin.service.method {
+            let methods = admin.methods();
+            let mut rpcs = Vec::with_capacity(methods.len());
+            for method in methods {
                 let name = method.name().to_owned();
                 if method.client_streaming() || method.server_streaming() {
                     return Err(format!("{name}: an Admin RPC is unary").into());
@@ -101,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         format!("{name}: an Admin RPC answers with a message of its own").into()
                     );
                 }
-                let Some(descriptor) = admin.messages.get(request) else {
+                let Some(descriptor) = admin.message(request) else {
                     return Err(format!("{name}: {request} isn't described").into());
                 };
                 let mut proof_field = None;
@@ -133,6 +124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     proof_field,
                 });
             }
+            assert_eq!(rpcs.len(), methods.len());
             std::fs::write(out_dir.join("admin_requests.rs"), admin_service(&rpcs)?)?;
         }
     }
@@ -290,21 +282,22 @@ fn well_known(type_name: &str) -> Option<&'static str> {
 
 fn whole_package(
     out: &mut String,
-    package: &Package,
+    target: &PackageTarget,
     descriptors: &[u8],
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let package_name = target.package.name();
     let paths = Paths {
-        package: package.name,
-        proto: package.proto,
-        whole: format!("{HELPERS}::{}", package.module),
+        package: package_name,
+        proto: target.proto,
+        whole: format!("{HELPERS}::{}", target.module),
     };
     let set = prost_types::FileDescriptorSet::decode(descriptors)?;
     let mut messages = Messages::new();
     let mut services = Vec::new();
-    for file in set.file.into_iter().filter(|file| file.package() == package.name) {
+    for file in set.file.into_iter().filter(|file| file.package() == package_name) {
         services.extend(file.service);
         for message in file.message_type {
-            match messages.entry(format!(".{}.{}", package.name, message.name())) {
+            match messages.entry(format!(".{package_name}.{}", message.name())) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(message);
                 },
@@ -315,7 +308,7 @@ fn whole_package(
         }
     }
     if services.is_empty() {
-        return Err(format!("{}: a package serves a service", package.name).into());
+        return Err(format!("{package_name}: a package serves a service").into());
     }
     let mut reached = Reached::new();
     for service in &services {
@@ -420,7 +413,7 @@ fn whole_package(
             .collect();
         described.push(Described { name, module: name.to_snake_case(), fields, oneofs });
     }
-    let adapted = package.name != proto_build::ADMIN_PACKAGE;
+    let adapted = target.package != proto_build::Package::AdminV1;
     let mut types = std::collections::BTreeSet::new();
     let declared = described
         .iter()
@@ -431,10 +424,10 @@ fn whole_package(
         .chain(services.iter().filter(|_| adapted).map(prost_types::ServiceDescriptorProto::name));
     for name in declared {
         if !types.insert(name) {
-            return Err(format!("{}: {name} names two whole items", package.name).into());
+            return Err(format!("{package_name}: {name} names two whole items").into());
         }
     }
-    writeln!(out, "pub(crate) mod {} {{", package.module)?;
+    writeln!(out, "pub(crate) mod {} {{", target.module)?;
     for message in &described {
         whole_struct(out, &paths, message)?;
         whole_oneofs(out, &paths, message)?;
