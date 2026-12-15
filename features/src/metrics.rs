@@ -39,7 +39,8 @@ pub const WORKER_PHASE_DURATION_MAX: std::time::Duration = std::time::Duration::
 pub const WORKER_LOG_BYTES_LOST_MAX: u64 = 16 * 1024 * 1024 * 1024;
 
 pub const SHOWN_JOBS_MAX: usize = 2048;
-pub const OVERDUE_LEASE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+pub const OVERDUE_LEASE_AFTER: database::queries::metrics::OverdueAfter =
+    database::queries::metrics::OverdueAfter::new(std::time::Duration::from_secs(60));
 
 const fn buckets_are_strictly_increasing_positive(buckets: &[f64]) -> bool {
     if buckets.is_empty() {
@@ -72,7 +73,8 @@ const _: () = assert!(WORKER_LOG_BYTES_LOST_MAX > 0);
 )]
 const _: () =
     assert!(SHOWN_JOBS_MAX >= database::queries::metrics::COUNTED_JOB_GROUPS_MAX.get() as usize);
-const _: () = assert!(OVERDUE_LEASE_AFTER.as_secs() == 60);
+const _: () = assert!(OVERDUE_LEASE_AFTER.get().as_secs() == 60);
+const _: () = assert!(OVERDUE_LEASE_AFTER.get().subsec_nanos() == 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebhookResult {
@@ -941,16 +943,19 @@ impl DomainGauges {
         }
         self.shown_jobs = job_gauge_held(&job_points, &self.shown_jobs);
 
-        self.leases_overdue.record(overdue_leases.count, &[]);
-        if overdue_leases.count > 0 {
-            let oldest_overdue_seconds = overdue_leases
-                .oldest_overdue_seconds
-                .unwrap_or_else(|| unreachable!("nonzero overdue lease count has oldest expiry"));
-            tracing::warn!(
-                overdue_leases = overdue_leases.count,
+        self.leases_overdue.record(overdue_leases.count(), &[]);
+        match overdue_leases {
+            database::queries::metrics::OverdueJobLeases::None => {},
+            database::queries::metrics::OverdueJobLeases::Some {
+                count,
                 oldest_overdue_seconds,
-                "job leases are more than a minute past their expiry"
-            );
+            } => {
+                tracing::warn!(
+                    overdue_leases = count.get(),
+                    oldest_overdue_seconds,
+                    "job leases are more than a minute past their expiry"
+                );
+            },
         }
 
         let worker_points = worker_gauge_points(workers);

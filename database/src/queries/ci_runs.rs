@@ -2479,10 +2479,16 @@ pub struct ExpiredLeaseDetail {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpiredLeases {
-    pub total: usize,
     pub details: Vec<ExpiredLeaseDetail>,
     pub terminated: Vec<TerminatedJobRef>,
     pub terminated_runs: Vec<TerminatedRunRef>,
+}
+
+impl ExpiredLeases {
+    #[must_use]
+    pub const fn total(&self) -> usize {
+        self.details.len()
+    }
 }
 
 pub async fn expire_stale_leases_detailed(
@@ -2503,7 +2509,6 @@ pub async fn expire_stale_leases_detailed(
         .into_rows();
     if expired.is_empty() {
         return Ok(ExpiredLeases {
-            total: 0,
             details: Vec::new(),
             terminated: Vec::new(),
             terminated_runs: Vec::new(),
@@ -2516,7 +2521,7 @@ pub async fn expire_stale_leases_detailed(
     for row in expired {
         by_run.entry(row.run_id).or_default().insert(row.id, row.lease_id);
     }
-    let mut total = 0;
+    let mut updated_total = 0;
     let mut details = Vec::new();
     let mut terminated = Vec::new();
     let mut terminated_runs = Vec::new();
@@ -2602,7 +2607,7 @@ pub async fn expire_stale_leases_detailed(
             ))
             .execute_exact(connection, requeue_ids.len())
             .await?;
-            total += requeue_ids.len();
+            updated_total += requeue_ids.len();
         }
         if !lost_ids.is_empty() {
             diesel::update(
@@ -2621,7 +2626,7 @@ pub async fn expire_stale_leases_detailed(
             ))
             .execute_exact(connection, lost_ids.len())
             .await?;
-            total += lost_ids.len();
+            updated_total += lost_ids.len();
         }
         if lost_ids.is_empty() {
             bump_run_version_locked(connection, &run_row).await?;
@@ -2639,8 +2644,9 @@ pub async fn expire_stale_leases_detailed(
             }
         }
     }
-    assert_eq!(details.len(), total);
-    Ok(ExpiredLeases { total, details, terminated, terminated_runs })
+    assert_eq!(details.len(), updated_total);
+    assert!(details.len() <= usize::from(batch.get()));
+    Ok(ExpiredLeases { details, terminated, terminated_runs })
 }
 
 pub(crate) async fn release_worker_leases(

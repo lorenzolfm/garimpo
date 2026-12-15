@@ -1327,6 +1327,19 @@ async fn overdue_job_leases_past_a_minute_record_gauge_and_warn_in_logs() {
         .filter(|(message, _)| message == "reaped job lease more than a minute past its expiry")
         .collect();
     assert_eq!(late_reap_warns.len(), 2, "{reap_warns:?}");
+    let mut reaped_overdue: Vec<u64> = late_reap_warns
+        .iter()
+        .map(|(_, fields)| {
+            let run_id: i64 = fields.get("run_id").unwrap().parse().unwrap();
+            let job_id: i64 = fields.get("job_id").unwrap().parse().unwrap();
+            assert!(run_id > 0);
+            assert!(job_id > 0);
+            fields.get("overdue_seconds").unwrap().parse().unwrap()
+        })
+        .collect();
+    reaped_overdue.sort_unstable();
+    assert!(reaped_overdue[0] >= 85, "{reaped_overdue:?}");
+    assert!(reaped_overdue[1] >= 120, "{reaped_overdue:?}");
 
     features::metrics::sample_domain_gauges(&pool, &mut gauges).await.unwrap();
     let after_reap = latest_resource_metrics(&meters, &exporter);
