@@ -1261,6 +1261,30 @@ fn validates_delivery_ids_and_deduplicates_with_bounded_fifo_eviction() {
 }
 
 #[test]
+fn parses_pull_request_head_branch_and_drops_invalid_names() {
+    for (raw_head, expected) in [
+        (serde_json::json!({ "ref": "feat/x", "sha": SAMPLE_SHA }), Some("feat/x")),
+        (serde_json::json!({ "ref": "feat x", "sha": SAMPLE_SHA }), None),
+        (serde_json::json!({ "sha": SAMPLE_SHA }), None),
+    ] {
+        let payload = serde_json::json!({
+            "action": "synchronize",
+            "number": 7,
+            "pull_request": { "number": 7, "head": raw_head, "base": { "ref": "main" } },
+            "repository": { "html_url": "https://github.com/lorenzolfm/garimpo" },
+        })
+        .to_string();
+        let project_config::ParsedWebhookEvent::Event(project_config::WebhookEvent::PullRequest(
+            pull_request,
+        )) = project_config::parse_github_webhook("pull_request", payload.as_bytes()).unwrap()
+        else {
+            panic!("expected a pull_request event");
+        };
+        assert_eq!(pull_request.head_branch(), expected);
+    }
+}
+
+#[test]
 fn parses_push_before_sha_and_treats_zero_before_as_none() {
     let before_sha = "1111111111111111111111111111111111111111";
     let with_before = format!(

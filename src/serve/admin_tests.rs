@@ -1415,6 +1415,7 @@ fn the_oneofs_of_a_response_are_a_permission_s_and_a_cron_s() {
     assert_eq!(
         public,
         [
+            ("/garimpo.v1.ControlService/ListUndeclaredRepos".to_owned(), "outcome".to_owned()),
             (
                 "/garimpo.v1.ControlService/GetProjectPerformance".to_owned(),
                 "insights.lifecycle".to_owned(),
@@ -1428,6 +1429,7 @@ fn the_oneofs_of_a_response_are_a_permission_s_and_a_cron_s() {
                 "/garimpo.v1.ControlService/ListInsights".to_owned(),
                 "insights.scope.scope".to_owned(),
             ),
+            ("/garimpo.v1.WorkerService/UploadNar".to_owned(), "outcome".to_owned()),
         ]
     );
 }
