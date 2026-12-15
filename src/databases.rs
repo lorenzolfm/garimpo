@@ -150,9 +150,11 @@ const _: () = assert!(all_checkouts_under(&ALL, crate::shutdown::WAIT_MIN));
 
 const _: () = assert!(garimpo::outbox::SLOTS_MAX * 2 <= OUTBOX.connections_max().get());
 
+const LEADER_REAPER_CONNECTIONS: usize = 1;
+
 #[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
 const _: () = assert!(
-    garimpo::crons::CRONS.len() + garimpo::cron::CONNECTIONS_EXTRA
+    garimpo::crons::CRONS.len() + garimpo::cron::CONNECTIONS_EXTRA + LEADER_REAPER_CONNECTIONS
         <= CRONS.connections_max().get() as usize
 );
 

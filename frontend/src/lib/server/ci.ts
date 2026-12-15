@@ -238,7 +238,12 @@ export async function listUndeclaredRepos(
   sessionToken: string,
 ): Promise<ListUndeclaredReposResponse> {
   const client = control();
-  return unary(client, client.listUndeclaredRepos, {}, { metadata: authMetadata(sessionToken) });
+  return unary(
+    client,
+    client.listUndeclaredRepos,
+    {},
+    { metadata: authMetadata(sessionToken), timeoutMs: 10_000 },
+  );
 }
 
 export async function listWorkers(sessionToken: string): Promise<Worker[]> {

@@ -13,6 +13,7 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 | OTel Name | Mimir Name (`dev lgtm`) | Type | Unit | Labels | Recorded Where |
 | --- | --- | --- | --- | --- | --- |
 | `garimpo.jobs` | `garimpo_jobs` | Gauge (`u64`) | `{job}` | `project.slug`, `check.name`, `job.state` | Leader-only periodic DB query (`10s`); previously non-zero series are zeroed when their count drops to `0` (capped at `1024` groups per tick). |
+| `garimpo.jobs.leases.overdue` | `garimpo_jobs_leases_overdue` | Gauge (`u64`) | `{job}` | *(none)* | Leader-only periodic DB query (`10s`); active jobs (`leased`, `running`, `stopping`) whose lease is more than `60s` past expiry. Also emits a `WARN` log while non-zero. |
 | `garimpo.workers` | `garimpo_workers` | Gauge (`u64`) | `{worker}` | `worker.status` | Leader-only periodic DB query (`10s`); always emits all four statuses (`online`, `offline`, `draining`, `revoked`). |
 | `garimpo.jobs.completed` | `garimpo_jobs_completed` | Counter (`u64`) | `{job}` | `project.slug`, `check.name`, `job.state`, `worker.name` *(optional)* | Whenever a job transitions into a terminal state (`complete_job`, `cancel_run`, `ingest_github_webhook` when a newer commit supersedes a queued run, `reap_stale`, `release_unstarted_lease`, `revoke_worker`, `tick_batch_scheduler`). |
 | `garimpo.job.queue.wait` | `garimpo_job_queue_wait_{bucket,count,sum}` | Histogram (`f64`) | `s` | `project.slug`, `check.name`, `worker.name` | When a worker leases a queued job (`lease_job`), measuring `leased_at - queued_at`. |
@@ -81,4 +82,4 @@ For completeness, the server also exports these infrastructure instruments:
    dev run
    ```
 
-3. Open Grafana at <http://127.0.0.1:3000> -> **Explore** -> **Mimir** and query any of the PromQL series above (for example, `garimpo_jobs`, `garimpo_workers`, `garimpo_jobs_completed`, `garimpo_job_queue_wait_bucket`, `garimpo_job_run_duration_bucket`, `garimpo_github_webhooks`, `garimpo_github_check_run_failures`).
+3. Open Grafana at <http://127.0.0.1:3000> -> **Explore** -> **Mimir** and query any of the PromQL series above (for example, `garimpo_jobs`, `garimpo_jobs_leases_overdue`, `garimpo_workers`, `garimpo_jobs_completed`, `garimpo_job_queue_wait_bucket`, `garimpo_job_run_duration_bucket`, `garimpo_github_webhooks`, `garimpo_github_check_run_failures`).

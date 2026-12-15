@@ -7,6 +7,8 @@ const CRON_SLOT: &str = "cron slot";
 
 const OUTBOX_CLAIM: &str = "outbox claim";
 
+const CI_LEASE_REAP: &str = "ci lease reap";
+
 fn traces_of(
     spans: &[(
         opentelemetry_proto::tonic::resource::v1::Resource,
@@ -26,6 +28,7 @@ fn background_traces(
 ) -> std::collections::BTreeSet<Vec<u8>> {
     let mut traces = traces_of(spans, CRON_SLOT);
     traces.extend(traces_of(spans, OUTBOX_CLAIM));
+    traces.extend(traces_of(spans, CI_LEASE_REAP));
     traces
 }
 
@@ -523,7 +526,6 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "expire-passkey-challenges",
         "expire-totp-enrolments",
         "prune-cron-runs",
-        "reap-ci-leases",
         "reflect-insights",
     ];
     switcher.on(&keys).await.unwrap();
