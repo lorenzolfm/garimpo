@@ -236,7 +236,10 @@
                   type="button"
                   class="phase-pill is-active"
                   role="tab"
+                  id="phase-tab-0"
                   aria-selected="true"
+                  aria-controls="beat-0"
+                  tabindex="0"
                   data-phase-jump="0"
                 >
                   <span class="mono">01</span> Push
@@ -245,7 +248,10 @@
                   type="button"
                   class="phase-pill"
                   role="tab"
+                  id="phase-tab-1"
                   aria-selected="false"
+                  aria-controls="beat-1"
+                  tabindex="-1"
                   data-phase-jump="1"
                 >
                   <span class="mono">02</span> Lease
@@ -254,7 +260,10 @@
                   type="button"
                   class="phase-pill"
                   role="tab"
+                  id="phase-tab-2"
                   aria-selected="false"
+                  aria-controls="beat-2"
+                  tabindex="-1"
                   data-phase-jump="2"
                 >
                   <span class="mono">03</span> Warm Store
@@ -263,7 +272,10 @@
                   type="button"
                   class="phase-pill"
                   role="tab"
+                  id="phase-tab-3"
                   aria-selected="false"
+                  aria-controls="beat-3"
+                  tabindex="-1"
                   data-phase-jump="3"
                 >
                   <span class="mono">04</span> Green
@@ -278,7 +290,13 @@
                 </div>
 
                 <div class="narrative-stack" id="narrative-stack">
-                  <article class="beat is-active" data-beat="0">
+                  <article
+                    class="beat is-active"
+                    id="beat-0"
+                    role="tabpanel"
+                    aria-labelledby="phase-tab-0"
+                    data-beat="0"
+                  >
                     <p class="beat-tag mono">STAGE 01 &middot; 00:00&ndash;00:04</p>
                     <h3>A push arrives. Untrusted forks stop at the door.</h3>
                     <p>
@@ -301,7 +319,13 @@
                     </dl>
                   </article>
 
-                  <article class="beat" data-beat="1">
+                  <article
+                    class="beat"
+                    id="beat-1"
+                    role="tabpanel"
+                    aria-labelledby="phase-tab-1"
+                    data-beat="1"
+                  >
                     <p class="beat-tag mono">STAGE 02 &middot; 00:04&ndash;01:12</p>
                     <h3>A worker claims the lease and bounds Nix evaluation.</h3>
                     <p>
@@ -323,7 +347,13 @@
                     </dl>
                   </article>
 
-                  <article class="beat" data-beat="2">
+                  <article
+                    class="beat"
+                    id="beat-2"
+                    role="tabpanel"
+                    aria-labelledby="phase-tab-2"
+                    data-beat="2"
+                  >
                     <p class="beat-tag mono">STAGE 03 &middot; 01:12&ndash;06:54</p>
                     <h3>The warm <code translate="no">/nix/store</code> turns hours into minutes.</h3>
                     <p>
@@ -345,7 +375,13 @@
                     </dl>
                   </article>
 
-                  <article class="beat" data-beat="3">
+                  <article
+                    class="beat"
+                    id="beat-3"
+                    role="tabpanel"
+                    aria-labelledby="phase-tab-3"
+                    data-beat="3"
+                  >
                     <p class="beat-tag mono">STAGE 04 &middot; 06:54&ndash;07:18</p>
                     <h3>Gated Attic push seals the store. Check Run turns green.</h3>
                     <p>
@@ -369,7 +405,11 @@
                 </div>
               </div>
 
-              <div class="instrument-bezel" aria-label="Interactive garimpo pipeline telemetry">
+              <div
+                class="instrument-bezel"
+                role="region"
+                aria-label="Interactive garimpo pipeline telemetry"
+              >
                 <div class="bezel-bar mono">
                   <div class="bezel-left">
                     <span class="bezel-led" id="bezel-led" aria-hidden="true"></span>
@@ -553,28 +593,28 @@
                   </ul>
                 </div>
 
-                <div class="wire-trace mono" aria-label="Protocol log trace">
-                  <div class="trace-line is-active" data-trace="0">
+                <ol class="wire-trace mono" aria-label="Protocol log trace">
+                  <li class="trace-line is-active" data-trace="0">
                     <span class="trace-time">00:02</span>
                     <span class="trace-rpc">webhook.push</span>
                     <span class="trace-msg">verified lorenzolfm/garimpo@192c916 (same-repo, fork=false)</span>
-                  </div>
-                  <div class="trace-line" data-trace="1">
+                  </li>
+                  <li class="trace-line" data-trace="1">
                     <span class="trace-time">00:18</span>
                     <span class="trace-rpc">worker.LeaseJob</span>
                     <span class="trace-msg">homelab-2 &rarr; nix-eval-jobs --workers 1 --max-memory-size 2048</span>
-                  </div>
-                  <div class="trace-line" data-trace="2">
+                  </li>
+                  <li class="trace-line" data-trace="2">
                     <span class="trace-time">03:41</span>
                     <span class="trace-rpc">worker.StreamLogs</span>
                     <span class="trace-msg">store hit 94% &middot; ATTIC_TOKEN=<span class="redacted-pill">[REDACTED]</span></span>
-                  </div>
-                  <div class="trace-line" data-trace="3">
+                  </li>
+                  <li class="trace-line" data-trace="3">
                     <span class="trace-time">07:18</span>
                     <span class="trace-rpc">github.CheckRun</span>
                     <span class="trace-msg trace-msg-ok">conclusion=success &middot; 15/15 checks green &middot; attic pushed</span>
-                  </div>
-                </div>
+                  </li>
+                </ol>
               </div>
             </div>
           </div>
@@ -707,6 +747,7 @@
                 id="tab-homelab"
                 aria-selected="true"
                 aria-controls="fleet-stage"
+                tabindex="0"
                 data-machine="homelab-2"
               >
                 <span class="fleet-tab-top">
@@ -723,6 +764,7 @@
                 id="tab-nixos"
                 aria-selected="false"
                 aria-controls="fleet-stage"
+                tabindex="-1"
                 data-machine="nixos"
               >
                 <span class="fleet-tab-top">
@@ -739,6 +781,7 @@
                 id="tab-macbook"
                 aria-selected="false"
                 aria-controls="fleet-stage"
+                tabindex="-1"
                 data-machine="macbook"
               >
                 <span class="fleet-tab-top">
@@ -765,9 +808,9 @@
                   homelab-2 &mdash; Primary 24/7 CI &amp; Attic Host
                 </h3>
                 <p class="fleet-node-desc" id="fleet-node-desc">
-                  Runs directly beside the LAN Attic NVMe cache (100&nbsp;GiB PVC) over
-                  persistent <code translate="no">/nix/store</code>. Serves PRs continuously at
-                  normal scheduling priority without ever touching your desk machine.
+                  Runs directly beside the LAN Attic NVMe cache (100&nbsp;GiB PVC) over a
+                  persistent /nix/store. Serves PR checks around the clock at normal scheduling
+                  priority without disturbing your workstation.
                 </p>
 
                 <dl class="fleet-specs-grid mono" id="fleet-specs">
@@ -835,7 +878,7 @@
                   >
                     <span class="switch-copy">
                       <strong class="switch-title">Maintenance drain active</strong>
-                      <span class="switch-sub mono">garimpo-worker paused via admin UI</span>
+                      <span class="switch-sub mono">worker paused via garimpo-web</span>
                     </span>
                     <span class="switch-track" aria-hidden="true">
                       <span class="switch-thumb"></span>
@@ -844,7 +887,7 @@
                 </div>
 
                 <div class="sim-readout mono" id="sim-readout" aria-live="polite">
-                  gate_eval() &rarr; ALLOW &middot; polling LeaseJob every 1.0s (adaptive backoff)
+                  gate_eval() -> ALLOW &middot; polling LeaseJob every 1.0s (adaptive backoff)
                 </div>
               </div>
             </div>
@@ -996,6 +1039,7 @@
                   id="wb-tab-local"
                   aria-selected="true"
                   aria-controls="wb-panel-local"
+                  tabindex="0"
                   data-wb="local"
                 >
                   Run locally
@@ -1007,6 +1051,7 @@
                   id="wb-tab-citoml"
                   aria-selected="false"
                   aria-controls="wb-panel-citoml"
+                  tabindex="-1"
                   data-wb="citoml"
                 >
                   ci.toml
@@ -1018,6 +1063,7 @@
                   id="wb-tab-onboard"
                   aria-selected="false"
                   aria-controls="wb-panel-onboard"
+                  tabindex="-1"
                   data-wb="onboard"
                 >
                   Onboard repo
@@ -1029,6 +1075,7 @@
                   id="wb-tab-module"
                   aria-selected="false"
                   aria-controls="wb-panel-module"
+                  tabindex="-1"
                   data-wb="module"
                 >
                   NixOS / Darwin
@@ -1040,6 +1087,7 @@
                 class="copy-btn mono"
                 id="wb-copy-btn"
                 aria-label="Copy current snippet"
+                hidden
               >
                 Copy
               </button>
@@ -1084,8 +1132,7 @@ timeout_secs = <span class="tok-num">600</span>
 sandbox = <span class="tok-str">"default"</span>
 when = { branch = [<span class="tok-str">"main"</span>], event = [<span class="tok-str">"push"</span>, <span class="tok-str">"schedule"</span>] }
 
-<span class="tok-dim"># Strictly validate with deny_unknown_fields</span>
-<span class="tok-prompt">$</span> nix run .#garimpo-worker -- validate-config ci.toml</code></pre>
+<span class="tok-dim"># Validate with: nix run .#garimpo-worker -- validate-config ci.toml</span></code></pre>
               </div>
 
               <div

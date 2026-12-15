@@ -1151,6 +1151,8 @@ pre code {
 }
 
 .wire-trace {
+  list-style: none;
+  margin: 0;
   padding: 0.65rem 1rem 0.75rem;
   background: var(--surface-recessed);
   display: grid;
@@ -2382,9 +2384,17 @@ a.link-row:hover .link-meta {
   }
 
   .race-verdict {
-    grid-template-columns: 1fr;
-    gap: 0.8rem;
-    padding-top: 0.9rem;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.65rem;
+    padding-top: 0.75rem;
+  }
+
+  .verdict-big {
+    font-size: clamp(1.35rem, 6vw, 1.85rem);
+  }
+
+  .verdict-caption {
+    font-size: 0.72rem;
   }
 
   .verdict-rule {
@@ -2490,6 +2500,55 @@ a.link-row:hover .link-meta {
   }
 }
 
+@media (max-height: 680px) {
+  .scroll-cue {
+    display: none;
+  }
+
+  .theater-section,
+  .race-section {
+    height: auto;
+  }
+
+  .theater-sticky,
+  .race-sticky {
+    position: relative;
+    height: auto;
+    padding-top: clamp(2.5rem, 5vh, 4rem);
+    padding-bottom: clamp(2.5rem, 5vh, 4rem);
+  }
+
+  .theater-shell {
+    max-height: none;
+  }
+
+  .narrative-rail {
+    display: none;
+  }
+
+  .theater-narrative {
+    grid-template-columns: 1fr;
+  }
+
+  .race-verdict,
+  .race-verdict.is-dim {
+    opacity: 1;
+    visibility: visible;
+    transform: none;
+  }
+}
+
+.no-js .scroll-cue,
+.no-js .narrative-rail,
+.no-js .phase-controls,
+.no-js .workbench-tabs {
+  display: none;
+}
+
+.no-js .theater-narrative {
+  grid-template-columns: 1fr;
+}
+
 .no-js .theater-section,
 .no-js .race-section {
   height: auto;
@@ -2517,6 +2576,11 @@ a.link-row:hover .link-meta {
   opacity: 1;
   transform: none;
   pointer-events: auto;
+}
+
+.no-js .wb-panel[hidden] {
+  display: block;
+  border-top: 1px solid var(--line);
 }
 
 .no-js .reveal-row {
