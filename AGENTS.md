@@ -69,13 +69,16 @@ Every attribute in `checks` (`flake.nix`) and the extra steps in
 `.github/workflows/ci.yml` maps to a local command (replace `<sys>` with your Nix
 system, for example `x86_64-linux` or `aarch64-darwin`):
 
+- `actionlint`: `dev lint` (`actionlint` on `.github/workflows/*.{yml,yaml}`)
 - `clippy`: `dev clippy` (workspace, fuzz, and isolated-crate clippy with `-D warnings`)
 - `fmtRust`: `dev fmt --check` (`cargo fmt --all -- --check`)
-- `fmtNix`: `dev fmt --check` (`nixfmt --check` on `*.nix`, excluding `prototypes`)
+- `fmtNix`: `dev fmt --check` (`nixfmt --check` on `*.nix`)
 - `fmtProto`: `dev fmt --check` (`buf format --diff --exit-code`)
 - `lineWidth`: `dev fmt --check` (100-char UTF-8 line width on tracked files)
 - `migrations`: `nix build .#checks.<sys>.migrations` (up/down symmetry, `dev schema`,
   SQL rules)
+- `shellcheck`: `dev lint` (`shellcheck` on `scripts/*.sh`)
+- `shared-ci-*`: `nix flake check` (all six `prototypes/shared-ci` flake checks)
 - `webCheck`: `npm --prefix frontend run check`, `npm --prefix frontend run format:check`,
   and `npm --prefix frontend test` (Svelte check, Prettier, and frontend tests)
 - `selectExpressionsAreOneValue`: `nix build .#checks.<sys>.selectExpressionsAreOneValue`
@@ -103,8 +106,8 @@ system, for example `x86_64-linux` or `aarch64-darwin`):
 - Flake assertions: `nix flake check` (`mutants.toml` vs `nextest.toml` timeout
   invariants)
 - CI `dev deny`: `dev deny` (RustSec advisories, banned crates, allowed sources)
-- CI `dev lint`: `dev lint` (`statix`, `deadnix`, `buf`, `ast-grep`, comments, layers;
-  CI runs `dev lint --against HEAD^1`)
+- CI `dev lint`: `dev lint` (`statix`, `deadnix`, `shellcheck`, `actionlint`, `buf`,
+  `ast-grep`, comments, layers; CI runs `dev lint --against HEAD^1`)
 - Scheduled `dev vulnix`: `dev vulnix` (runtime closure NVD vulnerability scan)
 
 GitHub Actions skips the checks when Stitch pushes to a pull request. To check such a
