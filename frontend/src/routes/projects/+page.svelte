@@ -1,5 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { tick } from "svelte";
   import {
     AlertBanner,
     Button,
@@ -8,29 +9,61 @@
     StatusBadge,
     SurfaceCard,
     TextInput,
+    type ButtonVariant,
+    type StatusTone,
   } from "$lib/components/ui";
+  import {
+    INITIAL_COPY_FEEDBACK,
+    copyAnnouncement,
+    copyButtonAriaLabel,
+    copyButtonLabel,
+    createCopyController,
+    projectStatus,
+    type CopyFeedback,
+    type ProjectStatusKind,
+  } from "$lib/projects";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let pending = $state<string | null>(null);
-  let copiedRepo = $state<string | null>(null);
+  let copyFeedback = $state<CopyFeedback>(INITIAL_COPY_FEEDBACK);
   let invisibleDeclared = $derived(
     data.projects.filter((project) => project.enabled && !project.appVisible),
   );
 
-  async function copySnippet(repository: string, snippet: string) {
-    try {
-      await navigator.clipboard.writeText(snippet);
-      copiedRepo = repository;
-      setTimeout(() => {
-        if (copiedRepo === repository) {
-          copiedRepo = null;
-        }
-      }, 2000);
-    } catch {
-      copiedRepo = null;
+  const projectStatusTones: Record<ProjectStatusKind, StatusTone> = {
+    disabled: "neutral",
+    app_access_needed: "error",
+    no_linux_checks: "warning",
+    ready: "ok",
+    unchecked: "neutral",
+  };
+
+  function copyButtonVariant(state: CopyFeedback, repository: string): ButtonVariant {
+    if (state.kind === "copied" && state.repository === repository) {
+      return "success";
     }
+    if (state.kind === "failed" && state.repository === repository) {
+      return "destructive";
+    }
+    return "secondary";
+  }
+
+  const copyController = createCopyController({
+    flushTick: () => tick(),
+    onChange: (next) => {
+      copyFeedback = next;
+    },
+    onError: (caught) => {
+      console.error("Copying projects.toml snippet failed:", caught);
+    },
+  });
+
+  $effect(() => () => copyController.dispose());
+
+  function copySnippet(repository: string, snippet: string) {
+    void copyController.copy(repository, snippet);
   }
 </script>
 
@@ -93,45 +126,22 @@
     <SurfaceCard as="section" padding="none" class="overflow-hidden">
       <ul class="divide-y divide-border-subtle">
         {#each data.projects as project (project.id)}
+          {@const status = projectStatus(project)}
           <li class="flex flex-wrap items-center justify-between gap-4 px-6 py-5">
             <div class="min-w-0 space-y-1.5">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="font-mono text-sm font-semibold text-fg-primary">{project.slug}</span>
-                <StatusBadge tone="neutral" label={project.visibility} size="sm" live={false} />
-                {#if project.managedInGit}
-                  <StatusBadge tone="info" label="managed in git" size="sm" live={false} />
-                {/if}
+                <StatusBadge
+                  tone={projectStatusTones[status.kind]}
+                  label={status.label}
+                  size="sm"
+                  live={false}
+                />
                 {#if project.mode === "shadow"}
-                  <StatusBadge tone="info" label="shadow" size="sm" live={false} />
-                {/if}
-                {#if !project.appInstalled}
-                  <StatusBadge tone="error" label="App not installed" size="sm" live={false} />
-                {/if}
-                {#if project.githubRepoId === null}
-                  <StatusBadge tone="error" label="Repo ID unresolved" size="sm" live={false} />
-                {/if}
-                {#if project.lastRunHasX8664LinuxChecks === true}
-                  <StatusBadge tone="ok" label="checks.x86_64-linux" size="sm" live={false} />
-                {:else if project.lastRunHasX8664LinuxChecks === false}
-                  <StatusBadge
-                    tone="warning"
-                    label="no checks.x86_64-linux"
-                    size="sm"
-                    live={false}
-                  />
-                {:else}
-                  <StatusBadge
-                    tone="neutral"
-                    label="checks.x86_64-linux: not checked"
-                    size="sm"
-                    live={false}
-                  />
-                {/if}
-                {#if !project.enabled}
-                  <StatusBadge tone="neutral" label="disabled" size="sm" live={false} />
+                  <StatusBadge tone="info" label="Shadow" size="sm" live={false} />
                 {/if}
               </div>
-              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-secondary">
+              <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-secondary">
                 <a
                   href={`https://github.com/${project.repository}`}
                   class="inline-flex min-h-7 items-center py-1 font-mono text-fg-secondary
@@ -139,38 +149,39 @@
                   rel="noreferrer"
                   target="_blank">{project.repository}</a
                 >
+                <span aria-hidden="true" class="text-fg-muted">·</span>
+                <span>{project.visibility}</span>
+                {#if project.managedInGit}
+                  <span aria-hidden="true" class="text-fg-muted">·</span>
+                  <span>managed in git</span>
+                {/if}
                 {#if project.trustedAuthors.length > 0}
-                  <span class="font-mono text-[11px] text-fg-muted">
+                  <span aria-hidden="true" class="text-fg-muted">·</span>
+                  <span class="font-mono text-fg-muted">
                     trusted: {project.trustedAuthors.join(", ")}
                   </span>
                 {/if}
                 {#if project.labels.length > 0}
-                  <span class="font-mono text-[11px] text-fg-muted">
+                  <span aria-hidden="true" class="text-fg-muted">·</span>
+                  <span class="font-mono text-fg-muted">
                     labels: {project.labels.join(", ")}
                   </span>
                 {/if}
               </div>
-              {#if !project.appVisible}
-                <p class="text-xs text-status-error-text" role="alert">
+              {#if status.kind === "app_access_needed"}
+                <p class="text-xs text-status-error-text">
                   Install the GitHub App on
                   <code class="font-mono text-fg-primary">{project.repository}</code>
                   {#if project.githubRepoId === null}
-                    (repository ID could not be resolved from the App installation)
+                    (repository ID unresolved)
                   {/if}
                   to run builds.
                 </p>
-              {/if}
-              {#if project.lastRunHasX8664LinuxChecks === false}
-                <p class="text-[11px] text-status-warning-text">
+              {:else if status.kind === "no_linux_checks"}
+                <p class="text-xs text-status-warning-text">
                   Last run found no
                   <code class="font-mono text-fg-primary">checks.x86_64-linux</code>
                   in the root flake.
-                </p>
-              {/if}
-              {#if project.managedInGit}
-                <p class="text-[11px] text-fg-muted">
-                  Read-only; edit
-                  <code class="font-mono text-fg-secondary">projects.toml</code> in git.
                 </p>
               {/if}
               {#if form?.action === "run" && form.projectId === project.id && form.problem}
@@ -236,8 +247,10 @@
       <SectionHeading title="Undeclared repositories" />
       <p class="mt-1 text-xs text-fg-secondary">
         Repositories the GitHub App can see that are not yet in
-        <code class="font-mono text-fg-primary">projects.toml</code>. Config stays in git: paste an
-        entry into <code class="font-mono text-fg-primary">lorenzolfm/homelab</code> to onboard it.
+        <code class="font-mono text-fg-primary">projects.toml</code>. Config stays in git. Paste an
+        entry into the
+        <code class="font-mono text-fg-primary">projects.toml</code>
+        repository to onboard it.
       </p>
     </div>
 
@@ -274,11 +287,12 @@
                 </div>
                 <Button
                   type="button"
-                  variant="secondary"
+                  variant={copyButtonVariant(copyFeedback, repo.repository)}
                   size="sm"
+                  aria-label={copyButtonAriaLabel(copyFeedback, repo.repository)}
                   onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
                 >
-                  {copiedRepo === repo.repository ? "Copied" : "Copy TOML"}
+                  {copyButtonLabel(copyFeedback, repo.repository)}
                 </Button>
               </div>
               <pre
@@ -291,6 +305,9 @@
         </ul>
       </SurfaceCard>
     {/if}
+    <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
+      {copyAnnouncement(copyFeedback)}
+    </span>
   </div>
 
   <SurfaceCard as="section" padding="sm">
