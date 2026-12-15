@@ -173,9 +173,13 @@ in
     nix_files() {
       local nix=()
       files nix '*.nix'
+      if [ "''${#nix[@]}" -eq 0 ]; then
+        echo "dev lint: no .nix files found" >&2
+        return 1
+      fi
       local status=0
       statix check . || status=1
-      deadnix --fail "''${nix[@]}" || status=1
+      deadnix --fail -- "''${nix[@]}" || status=1
       return "$status"
     }
 
@@ -186,17 +190,31 @@ in
         echo "dev lint: no .sh files found under scripts/" >&2
         return 1
       fi
-      shellcheck "''${scripts[@]}"
+      shellcheck -- "''${scripts[@]}"
     }
 
     actionlint_workflows() {
-      local workflows=()
-      files workflows 'prototypes/shared-ci/workflows/*.yml' 'prototypes/shared-ci/examples/*.yml'
-      if [ "''${#workflows[@]}" -eq 0 ]; then
-        echo "dev lint: no workflow files found under prototypes/shared-ci/" >&2
+      local root_workflows=() shared_workflows=() shared_examples=()
+      files root_workflows '.github/workflows/*.yml' '.github/workflows/*.yaml'
+      if [ "''${#root_workflows[@]}" -eq 0 ]; then
+        echo "dev lint: no workflow files found under .github/workflows/" >&2
         return 1
       fi
-      actionlint "''${workflows[@]}"
+      files shared_workflows \
+        'prototypes/shared-ci/workflows/*.yml' \
+        'prototypes/shared-ci/workflows/*.yaml'
+      if [ "''${#shared_workflows[@]}" -eq 0 ]; then
+        echo "dev lint: no workflow files found under prototypes/shared-ci/workflows/" >&2
+        return 1
+      fi
+      files shared_examples \
+        'prototypes/shared-ci/examples/*.yml' \
+        'prototypes/shared-ci/examples/*.yaml'
+      if [ "''${#shared_examples[@]}" -eq 0 ]; then
+        echo "dev lint: no workflow files found under prototypes/shared-ci/examples/" >&2
+        return 1
+      fi
+      actionlint -- "''${root_workflows[@]}" "''${shared_workflows[@]}" "''${shared_examples[@]}"
     }
 
     proto() {

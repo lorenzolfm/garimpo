@@ -62,7 +62,7 @@ in
 
     declare -a nix_files
     existing_files nix_files '*.nix'
-    nixfmt "''${check[@]}" "''${nix_files[@]}"
+    nixfmt "''${check[@]}" -- "''${nix_files[@]}"
 
     buf format "''${proto[@]}"
 
