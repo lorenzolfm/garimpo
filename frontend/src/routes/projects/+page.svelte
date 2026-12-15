@@ -1,8 +1,11 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { tick } from "svelte";
   import { AlertBanner } from "$lib/components/ui";
   import {
     INITIAL_COPY_FEEDBACK,
+    copyAnnouncement,
+    copyButtonAriaLabel,
     copyButtonLabel,
     copyButtonTone,
     createCopyController,
@@ -20,8 +23,12 @@
   );
 
   const copyController = createCopyController({
+    flushTick: () => tick(),
     onChange: (next) => {
       copyFeedback = next;
+    },
+    onError: (caught) => {
+      console.error("Copying projects.toml snippet failed:", caught);
     },
   });
 
@@ -132,7 +139,7 @@
                 </span>
               {/if}
             </div>
-            {#if !project.appVisible}
+            {#if status.kind === "app_access_needed"}
               <p class="text-xs text-rose-300">
                 Install the GitHub App on
                 <code class="font-mono text-rose-200">{project.repository}</code>
@@ -141,7 +148,7 @@
                 {/if}
                 to run builds.
               </p>
-            {:else if project.lastRunHasX8664LinuxChecks === false}
+            {:else if status.kind === "no_linux_checks"}
               <p class="text-xs text-amber-300/90">
                 Last run found no <code class="font-mono text-amber-200">checks.x86_64-linux</code>
                 in the root flake.
@@ -254,7 +261,7 @@
               </div>
               <button
                 type="button"
-                aria-label={`Copy projects.toml snippet for ${repo.repository}`}
+                aria-label={copyButtonAriaLabel(copyFeedback, repo.repository)}
                 onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
                 class={`rounded border px-2.5 py-1 text-[11px] font-medium transition-colors
                         ${copyButtonTone(copyFeedback, repo.repository)}`}
@@ -269,7 +276,9 @@
         {/each}
       </ul>
     {/if}
-    <span class="sr-only" role="status" aria-live="polite">{copyFeedback.announcement}</span>
+    <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
+      {copyAnnouncement(copyFeedback)}
+    </span>
   </div>
 
   <details class="rounded-lg border border-zinc-800 bg-zinc-900/30 px-5 py-4">
