@@ -1623,8 +1623,6 @@ async fn ingest_github_webhook_inner(
             assert_eq!(create_input.project_id, project.id);
             assert!(is_github_triggered(create_input.trigger.event()));
 
-            let superseded_refs = superseded_ref_names(&project, event, &create_input.ref_name);
-
             if let Some(existing_run_id) =
                 database::queries::ci_runs::find_github_webhook_run_for_commit(
                     connection,
@@ -1644,7 +1642,8 @@ async fn ingest_github_webhook_inner(
                 );
                 requeue_superseded_run(connection, existing_run_id).await?;
                 let superseded_events =
-                    supersede_queued_runs(connection, existing_run_id, &superseded_refs).await?;
+                    observe_webhook_ref(connection, existing_run_id, event, &create_input.ref_name)
+                        .await?;
                 return Ok((
                     IngestWebhookOutcome::Deduplicated {
                         delivery_id: delivery_id_ref.as_str().to_owned(),
@@ -1682,8 +1681,13 @@ async fn ingest_github_webhook_inner(
             enqueue_run_check_run_report(connection, run_with_jobs.run.id, CheckRunStage::Queued)
                 .await?;
             enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
-            let superseded_events =
-                supersede_queued_runs(connection, run_with_jobs.run.id, &superseded_refs).await?;
+            let superseded_events = observe_webhook_ref(
+                connection,
+                run_with_jobs.run.id,
+                event,
+                &create_input.ref_name,
+            )
+            .await?;
             tracing::info!(
                 delivery_id = delivery_id_ref.as_str(),
                 event = event_name_ref.as_str(),
@@ -1726,40 +1730,23 @@ async fn ingest_github_webhook_inner(
     Ok((outcome, project_slug, superseded_events))
 }
 
-fn superseded_ref_names(
-    project: &database::queries::ci_projects::Project,
-    event: &project_config::WebhookEvent,
-    event_ref: &database::types::GitRefName,
-) -> Vec<database::types::GitRefName> {
-    let branch = match event {
-        project_config::WebhookEvent::Push(push) => Some(push.branch()),
-        project_config::WebhookEvent::PullRequest(pull_request) => {
-            pull_request.head_branch().filter(|_| pull_request.is_same_repository())
-        },
-    };
-    if branch == Some(&*project.default_branch) {
-        return Vec::new();
-    }
-    let mut ref_names = vec![event_ref.clone()];
-    if let Some(branch) = branch
-        && let Ok(branch_ref) =
-            database::types::GitRefName::try_from(format!("refs/heads/{branch}"))
-        && branch_ref != *event_ref
-    {
-        ref_names.push(branch_ref);
-    }
-    ref_names
-}
-
-async fn supersede_queued_runs(
+async fn observe_webhook_ref(
     connection: &mut database::WriteConnection<'_>,
     replacing_run_id: database::types::RunId,
-    ref_names: &[database::types::GitRefName],
+    event: &project_config::WebhookEvent,
+    event_ref: &database::types::GitRefName,
 ) -> Result<Vec<crate::metrics::TerminalJobEvent>, database::Error> {
-    let superseded = database::queries::ci_runs::supersede_queued_webhook_runs(
+    let source_ref = match event {
+        project_config::WebhookEvent::PullRequest(pr) if pr.is_same_repository() => {
+            pr.head_branch().map(|name| format!("refs/heads/{name}"))
+        },
+        _ => None,
+    };
+    let superseded = database::queries::ci_runs::observe_webhook_ref(
         connection,
         replacing_run_id,
-        ref_names,
+        event_ref,
+        source_ref.as_deref(),
     )
     .await?;
     let mut events = Vec::with_capacity(superseded.len());
