@@ -125,7 +125,16 @@ describe("route status message live regions", () => {
     );
 
     const runs = render(runsPage, {
-      props: { data: { pageTitle: "Runs", problem: "timeout", runs: [], slugs: {} } },
+      props: {
+        data: {
+          pageTitle: "Runs",
+          problem: "timeout",
+          runs: [],
+          slugs: {},
+          show: 50,
+          paging: null,
+        },
+      },
     });
     assert.match(runs.body, /role="alert"[^>]*>[\s\S]*Could not list runs: timeout/);
   });
@@ -160,7 +169,12 @@ describe("route status message live regions", () => {
   it("announces top-level list and run errors on /projects with role=alert", () => {
     const { body } = render(projectsPage, {
       props: {
-        data: { pageTitle: "Projects", problem: "list failed", projects: [] },
+        data: {
+          pageTitle: "Projects",
+          problem: "list failed",
+          projects: [],
+          undeclaredState: { kind: "listed", repos: [] },
+        },
         form: { action: "run", problem: "queue full", projectId: "" },
       },
     });
