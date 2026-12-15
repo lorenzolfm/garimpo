@@ -3287,6 +3287,15 @@ async fn push_and_pull_request_for_same_head_sha_deduplicate_and_manual_rerun_cr
     assert_eq!(pr_replay_json["delivery_id"], "del-dedup-pr-1");
     assert_eq!(harness.count_runs(&mut control, project_id).await, 1);
 
+    let queued = wait_for_check_event(
+        &harness.mock_state,
+        "POST",
+        "queued",
+        "/repos/lorenzolfm/garimpo/check-runs",
+    )
+    .await;
+    assert_eq!(queued.body["head_sha"], sha_push_first);
+
     let leased = worker
         .lease_job(bearer_request(
             crate::proto::LeaseJobRequest {
