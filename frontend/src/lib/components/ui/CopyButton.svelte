@@ -1,10 +1,17 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import {
+    COPY_FEEDBACK_DURATION_MS,
+    createCopyButtonController,
+    resolveCopyButtonView,
+    type CopyButtonState,
+  } from "$lib/copy-button";
 
   interface Props {
     value: string;
     label: string;
     copiedLabel?: string;
+    failedLabel?: string;
     statusMessage?: string;
     errorMessage?: string;
     class?: string;
@@ -14,65 +21,65 @@
     value,
     label,
     copiedLabel = "Copied",
+    failedLabel = "Copy failed",
     statusMessage = "Copied to clipboard",
     errorMessage = "Could not copy to clipboard",
     class: className = "",
   }: Props = $props();
 
-  let copied = $state(false);
-  let statusText = $state("");
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  let copyState = $state<CopyButtonState>("idle");
+
+  const view = $derived(
+    resolveCopyButtonView(copyState, {
+      label,
+      copiedLabel,
+      failedLabel,
+      statusMessage,
+      errorMessage,
+    }),
+  );
+
+  const controller = createCopyButtonController({
+    writeText: (text) => {
+      if (
+        typeof navigator === "undefined" ||
+        typeof navigator.clipboard?.writeText !== "function"
+      ) {
+        return Promise.reject(new Error("Clipboard API is unavailable in this browser context."));
+      }
+      return navigator.clipboard.writeText(text);
+    },
+    flushTick: () => tick(),
+    scheduleTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
+    clearScheduledTimeout: (timer) => clearTimeout(timer),
+    onStateChange: (nextState) => {
+      copyState = nextState;
+    },
+    onError: (caught) => {
+      console.error("Copying to clipboard failed:", caught);
+    },
+    durationMs: COPY_FEEDBACK_DURATION_MS,
+  });
 
   $effect(() => {
     return () => {
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
+      controller.dispose();
     };
   });
 
-  async function copy() {
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
-    }
-
-    const hadStatus = statusText !== "";
-    statusText = "";
-
-    try {
-      if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
-        throw new Error("Clipboard API unavailable");
-      }
-      const write = navigator.clipboard.writeText(value);
-      if (hadStatus) {
-        await tick();
-      }
-      await write;
-      copied = true;
-      statusText = statusMessage;
-    } catch {
-      copied = false;
-      if (hadStatus) {
-        await tick();
-      }
-      statusText = errorMessage;
-    }
-
-    timer = setTimeout(() => {
-      copied = false;
-      statusText = "";
-      timer = null;
-    }, 2_000);
-  }
+  $effect(() => {
+    void value;
+    return () => {
+      controller.reset();
+    };
+  });
 </script>
 
 <span class="inline-flex">
-  <button type="button" onclick={copy} class={className}>
-    {copied ? copiedLabel : label}
+  <button type="button" onclick={() => void controller.copy(value)} class={className}>
+    {view.buttonText}
   </button>
   <span role="status" aria-live="polite" aria-atomic="true" class="sr-only">
-    {statusText}
+    {view.statusText}
   </span>
 </span>

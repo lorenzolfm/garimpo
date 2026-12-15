@@ -11,5 +11,6 @@ export { default as PageHeader } from "./PageHeader.svelte";
 export { default as SectionHeading } from "./SectionHeading.svelte";
 export { default as StatusBadge } from "./StatusBadge.svelte";
 export { default as SurfaceCard } from "./SurfaceCard.svelte";
-export type { AlertTone } from "./AlertBanner.svelte";
+export type { AlertRole, AlertTone } from "./AlertBanner.svelte";
+export type { CopyButtonState } from "$lib/copy-button";
 export type { StatusSize, StatusTone } from "./StatusBadge.svelte";
