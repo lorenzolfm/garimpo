@@ -342,14 +342,7 @@ impl crate::outbox::Message for ReportCheckRun {
 
 #[must_use]
 pub const fn is_github_triggered(event: database::types::RunTriggerEvent) -> bool {
-    match event {
-        database::types::RunTriggerEvent::Push | database::types::RunTriggerEvent::PullRequest => {
-            true
-        },
-        database::types::RunTriggerEvent::Manual
-        | database::types::RunTriggerEvent::Schedule
-        | database::types::RunTriggerEvent::Idle => false,
-    }
+    event.is_github_webhook()
 }
 
 pub(crate) async fn enqueue_check_run_report(
@@ -857,6 +850,7 @@ pub enum IngestWebhookOutcome {
     InvalidSignature(project_config::SignatureCheck),
     BadRequest(String),
     Duplicate { delivery_id: String },
+    Deduplicated { delivery_id: String, run_id: database::types::RunId },
     Ignored { delivery_id: String, reason: String },
     Rejected { delivery_id: String, reason: String },
     Accepted(AcceptedWebhook),
@@ -889,6 +883,9 @@ pub async fn ingest_github_webhook(
                 },
                 IngestWebhookOutcome::BadRequest(_) => crate::metrics::WebhookResult::BadRequest,
                 IngestWebhookOutcome::Duplicate { .. } => crate::metrics::WebhookResult::Duplicate,
+                IngestWebhookOutcome::Deduplicated { .. } => {
+                    crate::metrics::WebhookResult::Deduplicated
+                },
                 IngestWebhookOutcome::Ignored { .. } => crate::metrics::WebhookResult::Ignored,
                 IngestWebhookOutcome::Rejected { .. } => crate::metrics::WebhookResult::Rejected,
                 IngestWebhookOutcome::Accepted(_) => crate::metrics::WebhookResult::Accepted,
@@ -1207,6 +1204,34 @@ async fn ingest_github_webhook_inner(
                 ));
             },
         };
+
+        assert_eq!(create_input.project_id, project.id);
+        assert!(is_github_triggered(create_input.trigger.event()));
+
+        if let Some(existing_run_id) =
+            database::queries::ci_runs::find_github_webhook_run_for_commit(
+                connection,
+                project.id,
+                &create_input.head_sha,
+            )
+            .await?
+        {
+            tracing::info!(
+                delivery_id = delivery_id_ref.as_str(),
+                event = event_name_ref.as_str(),
+                project_id = *project.id,
+                run_id = *existing_run_id,
+                head_sha = create_input.head_sha.as_str(),
+                "deduplicated GitHub webhook against existing run for commit"
+            );
+            return Ok((
+                IngestWebhookOutcome::Deduplicated {
+                    delivery_id: delivery_id_ref.as_str().to_owned(),
+                    run_id: existing_run_id,
+                },
+                project_slug,
+            ));
+        }
 
         let created = database::queries::ci_runs::create_run(connection, &create_input).await?;
         let run_with_jobs = match created {

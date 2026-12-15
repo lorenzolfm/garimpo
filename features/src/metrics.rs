@@ -74,6 +74,7 @@ const _: () =
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebhookResult {
     Accepted,
+    Deduplicated,
     Duplicate,
     Ignored,
     Rejected,
@@ -87,6 +88,7 @@ impl WebhookResult {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Accepted => "accepted",
+            Self::Deduplicated => "deduplicated",
             Self::Duplicate => "duplicate",
             Self::Ignored => "ignored",
             Self::Rejected => "rejected",

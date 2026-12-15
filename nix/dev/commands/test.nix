@@ -18,6 +18,7 @@
     ++ [
       localTestPostgres
       pkgs.git
+      pkgs.nix
     ];
   text = ''
     case "''${TERM:-dumb}" in
