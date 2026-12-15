@@ -1,6 +1,11 @@
 <script lang="ts">
   import { invalidate } from "$app/navigation";
-  import { DataTable, type DataTableColumns } from "$lib/components/ui";
+  import {
+    AlertBanner,
+    DataTable,
+    LiveRefreshControl,
+    type DataTableColumns,
+  } from "$lib/components/ui";
   import { formatMib, workerStatusTone } from "$lib/machines";
   import { formatTime } from "$lib/runs";
   import type { PageData } from "./$types";
@@ -19,29 +24,56 @@
   ];
 
   let { data }: { data: PageData } = $props();
+  let paused = $state(false);
+  let refreshing = false;
+
+  async function refresh() {
+    if (refreshing) {
+      return;
+    }
+    refreshing = true;
+    try {
+      await invalidate("garimpo:machines");
+    } catch (caught) {
+      console.error("Refreshing machines failed:", caught);
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function togglePause() {
+    paused = !paused;
+    if (!paused) {
+      void refresh();
+    }
+  }
 
   $effect(() => {
+    if (paused) {
+      return;
+    }
     const timer = setInterval(() => {
-      void invalidate("garimpo:machines");
+      void refresh();
     }, REFRESH_MS);
     return () => clearInterval(timer);
   });
 </script>
 
 <section class="space-y-6">
-  <div>
-    <h1 class="text-2xl font-semibold tracking-tight">Machines</h1>
-    <p class="mt-1 text-sm text-zinc-400">
-      Workers enrolled through CLI pairing tokens (
-      <code class="font-mono text-zinc-300">garimpo admin pairing-token create</code>
-      ).
-    </p>
+  <div class="flex flex-wrap items-end justify-between gap-4">
+    <div>
+      <h1 class="text-2xl font-semibold tracking-tight">Machines</h1>
+      <p class="mt-1 text-sm text-zinc-400">
+        Workers enrolled through CLI pairing tokens (
+        <code class="font-mono text-zinc-300">garimpo admin pairing-token create</code>
+        ).
+      </p>
+    </div>
+    <LiveRefreshControl {paused} onToggle={togglePause} onRefresh={() => void refresh()} />
   </div>
 
   {#if data.problem}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      Could not list machines: {data.problem}
-    </p>
+    <AlertBanner tone="error">Could not list machines: {data.problem}</AlertBanner>
   {:else if data.workers.length === 0}
     <p class="text-sm text-zinc-400">
       No machines enrolled yet. Create a pairing token with
