@@ -261,9 +261,10 @@
         class={LOG_CLASS}
         role="region"
         aria-label={`log of ${job.name}`}
-        tabindex="0">{#if log}{#each log.segments as part, i (i)}{@const label = streamLabel(
-              part.stream,
-            )}<span class={streamClass(part.stream)}
+        tabindex="0">{#if log}{#each log.segments as part, i (i)}{@const label =
+              i === 0 || log.segments[i - 1]?.stream !== part.stream
+                ? streamLabel(part.stream)
+                : null}<span class={streamClass(part.stream)}
               >{#if label}<span class={streamBadgeClass(part.stream)}>{label}</span
                 >{" "}{/if}{part.text}</span
             >{/each}{:else}<span class="text-zinc-600">{placeholder(job.state)}</span>{/if}</pre>
