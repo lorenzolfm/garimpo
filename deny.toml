@@ -81,6 +81,15 @@ deny = [
   { crate = "handlers", wrappers = [
     "garimpo",
   ], reason = "only garimpo wires handlers to a listener" },
+  { crate = "proto_build", wrappers = [
+    "features",
+    "garimpo",
+    "garimpo-worker",
+    "handlers",
+  ], reason = "only crates that compile protobufs depend on proto_build" },
+  { crate = "tonic-prost-build", wrappers = [
+    "proto_build",
+  ], reason = "compile protobufs through proto_build so manifests and skip_debug stay shared" },
   { crate = "axum", wrappers = [
     "handlers",
     "garimpo",
