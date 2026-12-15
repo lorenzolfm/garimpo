@@ -108,7 +108,7 @@ describe("operational contrast and target sizes", () => {
     });
 
     assert.doesNotMatch(body, /\btext-zinc-500\b/);
-    assert.match(body, /<thead[^>]*text-fg-secondary/);
+    assert.match(body, /<thead[^>]*text-fg-muted/);
     assert.match(body, /<a[^>]*href="\/runs\/142"[^>]*min-h-7[^>]*>#142<\/a>/);
   });
 
@@ -182,7 +182,7 @@ describe("operational contrast and target sizes", () => {
     });
 
     assert.doesNotMatch(body, /\btext-zinc-500\b/);
-    assert.match(body, /<thead[^>]*text-fg-secondary/);
+    assert.match(body, /<thead[^>]*text-fg-muted/);
   });
 
   it("renders /admin with min-h-9 card links and accessible cron metadata", () => {
