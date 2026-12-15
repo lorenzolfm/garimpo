@@ -24,11 +24,17 @@ pub(crate) struct GithubAppSettings {
     pub(crate) ca_cert_file: Option<std::path::PathBuf>,
 }
 
+pub(crate) struct CacheSettings {
+    pub(crate) socket: Option<std::net::SocketAddr>,
+    pub(crate) dir: std::path::PathBuf,
+}
+
 pub(crate) struct Settings {
     pub(crate) grpc_socket: std::net::SocketAddr,
     pub(crate) rest_socket: std::net::SocketAddr,
     pub(crate) mcp_socket: std::net::SocketAddr,
     pub(crate) admin_grpc_socket: std::net::SocketAddr,
+    pub(crate) cache: Option<CacheSettings>,
     pub(crate) webhook: Option<WebhookSettings>,
     pub(crate) github_app: Option<GithubAppSettings>,
     pub(crate) projects_file: Option<std::path::PathBuf>,
@@ -65,6 +71,7 @@ impl Settings {
         let trusted_proxies = sources.parse("TRUSTED_PROXIES")?;
         let relying_party = sources.relying_party()?;
         let webhook = sources.webhook()?;
+        let cache = sources.cache()?;
         let github_app = sources.github_app(relying_party.origin())?;
         let projects_file = sources.projects_file()?;
         let settings = Self {
@@ -72,6 +79,7 @@ impl Settings {
             rest_socket,
             mcp_socket,
             admin_grpc_socket,
+            cache,
             webhook,
             github_app,
             projects_file,
@@ -96,6 +104,7 @@ impl Settings {
                 service_name: env!("CARGO_PKG_NAME").to_owned(),
                 service_version: sources.take("SERVICE_VERSION")?.as_str().to_owned(),
                 stdout: sources.parse("RUST_LOG")?,
+                log_format: sources.maybe_parse("LOG_FORMAT")?.unwrap_or_default(),
                 protocol: sources.optional("OTEL_EXPORTER_OTLP_PROTOCOL")?.unwrap_or_default(),
                 endpoints: telemetry::Endpoints::new(
                     sources.optional_endpoint("OTEL_EXPORTER_OTLP_ENDPOINT")?.as_ref(),
@@ -319,6 +328,7 @@ impl Public for std::net::SocketAddr {}
 impl Public for std::num::NonZeroU8 {}
 impl Public for features::forwarded::TrustedProxies {}
 impl Public for telemetry::Filter {}
+impl Public for telemetry::LogFormat {}
 impl Public for telemetry::Protocol {}
 impl Public for telemetry::ResourceAttributes {}
 impl Public for telemetry::LogsExporter {}
@@ -340,6 +350,7 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
             rest_socket: _,
             mcp_socket: _,
             admin_grpc_socket: _,
+            cache: _,
             webhook: _,
             github_app: _,
             projects_file: _,
@@ -357,6 +368,7 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
                     service_name: _,
                     service_version: _,
                     stdout: _,
+                    log_format: _,
                     protocol: _,
                     endpoints: _,
                     headers: _,
@@ -582,6 +594,24 @@ impl<P: Process> Sources<P> {
         }
     }
 
+    fn cache(&mut self) -> Result<Option<CacheSettings>, String> {
+        let socket = self.maybe_parse::<std::net::SocketAddr>("CACHE_SOCKET")?;
+        let dir = match self.maybe_take("CACHE_DIR")? {
+            Some(raw) => {
+                if raw.contains('\0') {
+                    return Err("CACHE_DIR: must not contain NUL".to_owned());
+                }
+                Some(std::path::PathBuf::from(raw.as_str()))
+            },
+            None => None,
+        };
+        match (socket, dir) {
+            (None, None) => Ok(None),
+            (Some(_), None) => Err("CACHE_DIR: required when CACHE_SOCKET is set".to_owned()),
+            (socket, Some(dir)) => Ok(Some(CacheSettings { socket, dir })),
+        }
+    }
+
     fn projects_file(&mut self) -> Result<Option<std::path::PathBuf>, String> {
         let Some(raw) = self.maybe_take("PROJECTS_FILE")? else {
             return Ok(None);
@@ -792,6 +822,7 @@ mod tests {
         .unwrap();
         assert_eq!(format!("{:?}", settings.database_url), "Secret(..)");
         assert_eq!(settings.telemetry.service_name, "garimpo");
+        assert_eq!(settings.telemetry.log_format, telemetry::LogFormat::Text);
         assert_eq!(settings.telemetry.endpoints, telemetry::Endpoints::default());
         assert_eq!(settings.trusted_proxies, features::forwarded::TrustedProxies::none());
         assert_eq!(settings.relying_party.id(), "localhost");
@@ -1316,6 +1347,60 @@ D=postgres://host/db?options=-c%20x=y
     }
 
     #[test]
+    fn log_format_defaults_to_text_and_accepts_json_or_refuses_unknown() {
+        let base = include_str!("../.env");
+        let db = ("DATABASE_URL", "postgres://localhost/garimpo");
+
+        let without_log_format = base.replace("LOG_FORMAT=text\n", "");
+        let defaulted = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(&without_log_format),
+            process: process(&[db]),
+        })
+        .unwrap();
+        assert_eq!(defaulted.telemetry.log_format, telemetry::LogFormat::Text);
+
+        let json_from_process =
+            crate::environment::Settings::from_sources(crate::environment::Sources {
+                files: files(&without_log_format),
+                process: process(&[db, ("LOG_FORMAT", "json")]),
+            })
+            .unwrap();
+        assert_eq!(json_from_process.telemetry.log_format, telemetry::LogFormat::Json);
+
+        let json_from_override = crate::environment::layer(
+            crate::environment::parse(crate::environment::SettingsFile::Base, base).unwrap(),
+            crate::environment::parse(
+                crate::environment::SettingsFile::Override,
+                "LOG_FORMAT=json\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let overridden = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: json_from_override,
+            process: process(&[db]),
+        })
+        .unwrap();
+        assert_eq!(overridden.telemetry.log_format, telemetry::LogFormat::Json);
+
+        let invalid = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(&without_log_format),
+            process: process(&[db, ("LOG_FORMAT", "pretty")]),
+        })
+        .err()
+        .unwrap();
+        assert_eq!(invalid, "LOG_FORMAT=pretty: text or json");
+
+        let empty = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(&without_log_format),
+            process: process(&[db, ("LOG_FORMAT", "")]),
+        })
+        .err()
+        .unwrap();
+        assert_eq!(empty, "LOG_FORMAT: empty");
+    }
+
+    #[test]
     fn sentinel_settings_need_their_four_keys_and_default_the_rest() {
         const SENTINEL_KEYS: [&str; 6] = [
             "SENTINEL_CONFIG",
@@ -1455,5 +1540,47 @@ D=postgres://host/db?options=-c%20x=y
                 crate::environment::SentinelSettings::from_process(process(&env)).unwrap_err();
             assert!(error.starts_with(expected_prefix), "{error}");
         }
+    }
+
+    #[test]
+    fn cache_settings_require_dir_when_socket_is_set_and_accept_dir_alone() {
+        let base_files = || files(include_str!("../.env"));
+
+        let missing_dir = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: base_files(),
+            process: process(&[
+                ("DATABASE_URL", "postgres://localhost/garimpo"),
+                ("CACHE_SOCKET", "127.0.0.1:8082"),
+            ]),
+        });
+        assert_eq!(
+            missing_dir.err().as_deref(),
+            Some("CACHE_DIR: required when CACHE_SOCKET is set")
+        );
+
+        let dir_only = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: base_files(),
+            process: process(&[
+                ("DATABASE_URL", "postgres://localhost/garimpo"),
+                ("CACHE_DIR", "/var/lib/garimpo/cache"),
+            ]),
+        })
+        .unwrap();
+        let cache = dir_only.cache.unwrap();
+        assert_eq!(cache.socket, None);
+        assert_eq!(cache.dir, std::path::PathBuf::from("/var/lib/garimpo/cache"));
+
+        let both = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: base_files(),
+            process: process(&[
+                ("DATABASE_URL", "postgres://localhost/garimpo"),
+                ("CACHE_SOCKET", "127.0.0.1:8082"),
+                ("CACHE_DIR", "/var/lib/garimpo/cache"),
+            ]),
+        })
+        .unwrap();
+        let cache = both.cache.unwrap();
+        assert_eq!(cache.socket, Some("127.0.0.1:8082".parse().unwrap()));
+        assert_eq!(cache.dir, std::path::PathBuf::from("/var/lib/garimpo/cache"));
     }
 }

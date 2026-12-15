@@ -39,6 +39,7 @@ zeroize = { workspace = true }
 proto_build = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 uuid = { workspace = true, features = ["v4"] }
 
 [lints]

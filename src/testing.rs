@@ -77,6 +77,7 @@ impl Served {
             run_watch,
             job_logs_watch,
             clone_token_minter: None,
+            accessible_repo_lister: None,
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
