@@ -6,8 +6,7 @@ message: >-
 note: |
   A doctest is a file of src/doctests/ that src/doctests.rs names.
 ignores:
-  - src/doctests.rs
-  - "*/src/doctests.rs"
+  - doctest_macros/src/lib.rs
 rule:
   any:
     - kind: attribute

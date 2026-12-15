@@ -92,6 +92,13 @@ system, for example `x86_64-linux` or `aarch64-darwin`):
 - `test`: `dev test` (`cargo nextest` on ephemeral Postgres, then doctests)
 - `testPostgres`: `nix build .#checks.<sys>.testPostgres` (`nix/test-postgres.nix`
   harness self-test)
+- `devShell`: `nix build .#checks.<sys>.devShell` (`devShells.default` input derivation)
+- `formatter`: `nix build .#checks.<sys>.formatter` (`garimpo-fmt` wrapper and
+  `shellcheck`)
+- `installGitHooks`: `nix build .#checks.<sys>.installGitHooks` (git hook installer and
+  `shellcheck`)
+- `preCommitHook`: `nix build .#checks.<sys>.preCommitHook` (`pre-commit` hook and
+  `shellcheck`)
 - `darwinModule`: `nix build .#checks.<sys>.darwinModule` (`darwinModules.garimpo-worker`
   assertions and gate tests)
 - `nixosModule` (Linux): `nix build .#checks.<sys>.nixosModule`

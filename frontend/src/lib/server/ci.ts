@@ -356,14 +356,6 @@ export function workerView(worker: Worker): WorkerView {
   };
 }
 
-export async function projectSlugs(): Promise<Record<string, string>> {
-  const slugs: Record<string, string> = {};
-  for (const project of await listProjects()) {
-    slugs[project.id.toString()] = project.slug;
-  }
-  return slugs;
-}
-
 function requireIso(timestamp: Timestamp | undefined, field: string): string {
   const value = iso(timestamp);
   if (value === null) {
