@@ -55,7 +55,9 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             crate::commands::write_version(&mut std::io::stdout().lock())?;
             Ok(std::process::ExitCode::SUCCESS)
         },
-        crate::commands::Command::Serve => serve(crate::environment::Settings::read()?).await,
+        crate::commands::Command::Serve => {
+            Box::pin(serve(crate::environment::Settings::read()?)).await
+        },
         crate::commands::Command::Admin(crate::commands::AdminCommand::Create) => {
             crate::commands::admin_create(crate::environment::Settings::read()?).await?;
             Ok(std::process::ExitCode::SUCCESS)
@@ -186,6 +188,20 @@ async fn serve(
         });
     let mcp_state = handlers::mcp::McpState::new(databases.public.pool());
     let cache_cipher = std::sync::Arc::clone(&cipher);
+    let cache_store = match cache.as_ref() {
+        Some(crate::environment::CacheSettings { dir, .. }) => {
+            let store = std::sync::Arc::new(garimpo::cache::store::LocalNarStore::new(dir.clone()));
+            store.ensure_ready()?;
+            Some(store)
+        },
+        None => None,
+    };
+    let nar_writer: Option<std::sync::Arc<dyn features::nix_cache::NarWriter>> =
+        cache_store.as_ref().map(|store| {
+            let cloned = std::sync::Arc::clone(store);
+            let writer: std::sync::Arc<dyn features::nix_cache::NarWriter> = cloned;
+            writer
+        });
     let state = handlers::state::AppState {
         database: databases.public.pool(),
         cipher,
@@ -194,6 +210,8 @@ async fn serve(
         job_logs_watch,
         clone_token_minter,
         accessible_repo_lister,
+        nar_writer,
+        cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
     };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
@@ -292,13 +310,13 @@ async fn serve(
                 },
                 None => None,
             };
-            let cache_listener = match cache {
-                Some(crate::environment::CacheSettings { socket: Some(socket), dir }) => {
-                    let store = garimpo::cache::store::LocalNarStore::new(dir);
-                    store.ensure_ready()?;
+            let cache_listener = match (cache, cache_store) {
+                (
+                    Some(crate::environment::CacheSettings { socket: Some(socket), .. }),
+                    Some(store),
+                ) => {
                     let listener = bind("cache", "CACHE_SOCKET", socket).await?;
-                    let nar_reader: std::sync::Arc<dyn features::nix_cache::NarReader> =
-                        std::sync::Arc::new(store);
+                    let nar_reader: std::sync::Arc<dyn features::nix_cache::NarReader> = store;
                     Some((
                         listener,
                         handlers::rest::cache::CacheState {
@@ -308,7 +326,7 @@ async fn serve(
                         },
                     ))
                 },
-                Some(crate::environment::CacheSettings { socket: None, .. }) | None => None,
+                _ => None,
             };
             Ok::<_, Box<dyn std::error::Error>>((
                 grpc,

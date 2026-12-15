@@ -1413,7 +1413,7 @@ fn the_oneofs_of_a_response_are_a_permission_s_and_a_cron_s() {
             (path("ListCrons"), "crons.switch".to_owned()),
         ]
     );
-    assert_eq!(public, []);
+    assert_eq!(public, [("/garimpo.v1.WorkerService/UploadNar".to_owned(), "outcome".to_owned())]);
     assert_eq!(
         control,
         [

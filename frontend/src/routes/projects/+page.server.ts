@@ -226,7 +226,7 @@ export const actions: Actions = {
           jobs: [
             {
               name: MANUAL_JOB_NAME,
-              kind: { kind: { oneofKind: "step", step: {} } },
+              kind: { kind: { oneofKind: "nixEval", nixEval: {} } },
               dependsOn: [],
               requiredArch: { arch: { oneofKind: "x8664", x8664: {} } },
               requiredLabels: project.defaultLabels,

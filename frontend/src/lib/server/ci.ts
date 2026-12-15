@@ -36,7 +36,7 @@ import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
 import { authMetadata, control, invariant, unary } from "$lib/server/grpc";
 import { status as GrpcStatus, type ServiceError } from "@grpc/grpc-js";
 
-export const MANUAL_JOB_NAME = "flake-check";
+export const MANUAL_JOB_NAME = "nix-eval";
 export const PROJECTS_LIMIT = 200;
 export const RUNS_FETCH_MAX = 250;
 export const RUNS_LOAD_TIMEOUT_MS = 30_000;
