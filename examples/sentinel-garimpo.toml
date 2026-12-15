@@ -15,7 +15,7 @@ name = "garimpo-alerts"
 matchers = { component = "garimpo" }
 min_active_minutes = 15
 identity_labels = ["alertname", "instance"]
-subject_labels = ["service_name", "app", "container", "alertname"]
+subject_labels = ["service_name", "app", "container", "component", "alertname"]
 default_severity = "warning"
 
 [[metric_probe]]
@@ -86,7 +86,14 @@ name = "garimpo-outbox-failed"
 datasource_uid = "mimir"
 promql = '''
 label_replace(
-  sum by (message_address) (garimpo_outbox{message_state="failed"}),
+  sum by (message_address) (
+    max by (message_address, message_state) (
+      garimpo_outbox{
+        job="garimpo/garimpo",
+        message_state=~"dead|expired|unhandled"
+      }
+    )
+  ),
   "service", "garimpo", "", ""
 )'''
 op = ">"
@@ -103,15 +110,39 @@ downstream availability."""
 name = "garimpo-jobs-stuck-queued"
 datasource_uid = "mimir"
 promql = '''
-min_over_time(
-  sum by (project) (garimpo_jobs{state="queued"})[15m:]
+label_replace(
+  min_over_time(
+    (
+      sum by (project_slug) (
+        max by (project_slug, check_name) (
+          garimpo_jobs{job="garimpo/garimpo", job_state="queued"}
+        )
+      )
+      * on () group_left ()
+      (
+        (
+          sum(max by (project_slug, check_name, job_state) (
+            garimpo_jobs{job="garimpo/garimpo", job_state=~"leased|running"}
+          )) or on () vector(0)
+        ) == bool 0
+      )
+    )[15m:1m]
+  )
+  and (
+    sum by (project_slug) (
+      max by (project_slug, check_name) (
+        garimpo_jobs{job="garimpo/garimpo", job_state="queued"} offset 15m
+      )
+    ) > 0
+  ),
+  "service", "garimpo", "", ""
 )'''
 op = ">"
 threshold = 0
-identity_labels = ["project"]
-subject_label = "project"
+identity_labels = ["project_slug"]
+subject_label = "service"
 severity = "warning"
-title = "{value} jobs stuck queued for at least 15 minutes"
+title = "{value} {project_slug} jobs stuck queued for at least 15 minutes"
 runbook = """
 Check online workers (`garimpo admin worker list`) and verify worker labels match the queued
 job requirements."""
@@ -121,7 +152,9 @@ name = "garimpo-no-online-workers"
 datasource_uid = "mimir"
 promql = '''
 label_replace(
-  max_over_time(sum(garimpo_workers{status="online"})[15m:]),
+  max_over_time(
+    max(garimpo_workers{job="garimpo/garimpo", worker_status="online"})[15m:1m]
+  ),
   "service", "garimpo", "", ""
 )'''
 op = "<="
@@ -138,15 +171,36 @@ connectivity to garimpo."""
 name = "garimpo-job-failures"
 datasource_uid = "mimir"
 promql = '''
-sum by (project, state) (
-  increase(garimpo_job_outcomes_total{state=~"worker_lost|timed_out|crashed"}[1h])
+label_replace(
+  sum by (project_slug, job_state) (
+    clamp_min(
+      garimpo_jobs_completed_total{
+        job="garimpo/garimpo",
+        job_state=~"worker_lost|timed_out|crashed"
+      }
+      - (
+        last_over_time(
+          garimpo_jobs_completed_total{
+            job="garimpo/garimpo",
+            job_state=~"worker_lost|timed_out|crashed"
+          }[2h] offset 1h
+        )
+        or garimpo_jobs_completed_total{
+          job="garimpo/garimpo",
+          job_state=~"worker_lost|timed_out|crashed"
+        } * 0
+      ),
+      0
+    )
+  ),
+  "service", "garimpo", "", ""
 )'''
 op = ">="
 threshold = 3
-identity_labels = ["project", "state"]
-subject_label = "project"
+identity_labels = ["project_slug", "job_state"]
+subject_label = "service"
 severity = "warning"
-title = "{value} jobs ended in {state} in the last hour"
+title = "{value} {project_slug} jobs ended in {job_state} in the last hour"
 runbook = """
 Inspect failed jobs in garimpo for lease loss, runner crashes, or timeouts."""
 
