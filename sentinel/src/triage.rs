@@ -120,13 +120,18 @@ pub fn plan<'p>(
     let mut seen: std::collections::BTreeSet<crate::fingerprint::Fingerprint> =
         std::collections::BTreeSet::new();
     order.retain(|finding| seen.insert(finding.fingerprint));
+    let ledger_index = if order.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        crate::ledger::index_best(ledger)
+    };
     let mut opened_this_sweep = 0_u32;
     let mut comments_this_sweep = 0_u32;
     let mut items = Vec::with_capacity(order.len());
     for finding in order {
         let decision = decide(
             finding,
-            ledger,
+            &ledger_index,
             config,
             now,
             &mut opened_this_sweep,
@@ -146,7 +151,10 @@ pub fn plan<'p>(
 
 fn decide<'p>(
     finding: &'p crate::finding::Finding,
-    ledger: &'p [crate::ledger::LedgerEntry],
+    ledger_index: &std::collections::HashMap<
+        crate::fingerprint::Fingerprint,
+        &'p crate::ledger::LedgerEntry,
+    >,
     config: &'p crate::config::Config,
     now: time::OffsetDateTime,
     opened_this_sweep: &mut u32,
@@ -171,7 +179,7 @@ fn decide<'p>(
         *opened_this_sweep += 1;
         decision
     };
-    let Some(entry) = crate::ledger::best(ledger, finding.fingerprint) else {
+    let Some(entry) = ledger_index.get(&finding.fingerprint).copied() else {
         return spend_opening(Decision::Open { route });
     };
     let entry_route =

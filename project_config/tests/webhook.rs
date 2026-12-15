@@ -1283,3 +1283,40 @@ fn parses_pull_request_head_branch_and_drops_invalid_names() {
         assert_eq!(pull_request.head_branch(), expected);
     }
 }
+
+#[test]
+fn parses_push_before_sha_and_treats_zero_before_as_none() {
+    let before_sha = "1111111111111111111111111111111111111111";
+    let with_before = format!(
+        "{{\"ref\":\"refs/heads/main\",\"before\":{before_sha:?},\"after\":{SAMPLE_SHA:?},\
+         \"deleted\":false,\"repository\":{{\"html_url\":\"https://github.com/lorenzolfm/ci\"}}}}"
+    );
+    let parsed = project_config::parse_github_webhook("push", with_before.as_bytes()).unwrap();
+    let project_config::ParsedWebhookEvent::Event(project_config::WebhookEvent::Push(push)) =
+        parsed
+    else {
+        panic!("expected push event");
+    };
+    assert_eq!(push.before_sha(), Some(before_sha));
+
+    let new_branch = format!(
+        "{{\"ref\":\"refs/heads/feat\",\"before\":{ZERO_SHA:?},\"after\":{SAMPLE_SHA:?},\
+         \"deleted\":false,\"repository\":{{\"html_url\":\"https://github.com/lorenzolfm/ci\"}}}}"
+    );
+    let parsed_new = project_config::parse_github_webhook("push", new_branch.as_bytes()).unwrap();
+    let project_config::ParsedWebhookEvent::Event(project_config::WebhookEvent::Push(push_new)) =
+        parsed_new
+    else {
+        panic!("expected push event");
+    };
+    assert_eq!(push_new.before_sha(), None);
+
+    let bad_before = format!(
+        "{{\"ref\":\"refs/heads/main\",\"before\":\"not-a-sha\",\"after\":{SAMPLE_SHA:?},\
+         \"deleted\":false,\"repository\":{{\"html_url\":\"https://github.com/lorenzolfm/ci\"}}}}"
+    );
+    assert_eq!(
+        project_config::parse_github_webhook("push", bad_before.as_bytes()),
+        Err(project_config::WebhookParseError::InvalidCommitSha { value: "not-a-sha".to_owned() }),
+    );
+}
