@@ -100,8 +100,159 @@ describe("error page", () => {
     assert.equal(response.status, 404);
     assert.match(body, /<title>Error 404 \| garimpo<\/title>/);
     assert.match(body, /<nav aria-label="Primary"/);
+    assert.match(body, /Error 404/);
     assert.match(body, /<h1 id="error-heading"[^>]*>\s*Page not found\s*<\/h1>/);
     assert.match(body, /<a href="\/"[^>]*>\s*Back to Overview\s*<\/a>/);
+    assert.match(body, /<button[^>]*type="button"[^>]*>\s*Try again\s*<\/button>/);
+    assert.doesNotMatch(body, /Error reference:/);
+  });
+
+  it("renders an unhandled 500 with a logged errorId and hides internal details", async () => {
+    const { env } = await vite.ssrLoadModule("$env/dynamic/private");
+    /** @type {unknown[][]} */
+    const logged = [];
+    const originalConsoleError = console.error;
+    const originalGrpcUrl = env.GARIMPO_GRPC_URL;
+    console.error = (...args) => logged.push(args);
+    env.GARIMPO_GRPC_URL = "http://invalid-grpc-target";
+    try {
+      const response = await signedInFetch("/runs/1");
+      const body = await response.text();
+      assert.equal(response.status, 500);
+      assert.match(body, /<title>Error 500 \| garimpo<\/title>/);
+      assert.match(body, /Error 500/);
+      assert.match(body, /<h1 id="error-heading"[^>]*>\s*Something went wrong\s*<\/h1>/);
+      assert.match(body, /<a href="\/"[^>]*>\s*Back to Overview\s*<\/a>/);
+      assert.match(body, /<button[^>]*type="button"[^>]*>\s*Try again\s*<\/button>/);
+      assert.doesNotMatch(body, /GARIMPO_GRPC_URL/);
+      assert.doesNotMatch(body, /invalid-grpc-target/);
+
+      const referenceMatch = body.match(/Error reference:\s*<span[^>]*>([0-9a-f]{8})<\/span>/);
+      assert.ok(referenceMatch, "the 500 page displays an 8-hex-char error reference");
+      const errorId = referenceMatch[1];
+      assert.equal(logged.length, 1);
+      assert.match(String(logged[0][0]), new RegExp(`\\[error:${errorId}\\]`));
+      assert.match(String(logged[0][0]), /GET \/runs\/1/);
+    } finally {
+      console.error = originalConsoleError;
+      if (originalGrpcUrl === undefined) {
+        delete env.GARIMPO_GRPC_URL;
+      } else {
+        env.GARIMPO_GRPC_URL = originalGrpcUrl;
+      }
+    }
+  });
+
+  it("returns 405 without logging a server error on a disallowed method", async () => {
+    /** @type {unknown[][]} */
+    const logged = [];
+    const originalConsoleError = console.error;
+    console.error = (...args) => logged.push(args);
+    try {
+      const response = await fetch(`${origin}/`, {
+        method: "POST",
+        headers: { cookie: SESSION_COOKIE, origin },
+      });
+      assert.equal(response.status, 405);
+      const body = await response.text();
+      assert.doesNotMatch(body, /Error reference:/);
+      assert.equal(logged.length, 0);
+    } finally {
+      console.error = originalConsoleError;
+    }
+  });
+});
+
+describe("parseErrorId", () => {
+  it("accepts 8 lowercase hex characters and rejects malformed values", async () => {
+    const { parseErrorId } = await vite.ssrLoadModule("/src/lib/error-id.ts");
+    assert.equal(parseErrorId("a1b2c3d4"), "a1b2c3d4");
+    assert.equal(parseErrorId("  0123abcd  "), "0123abcd");
+    assert.equal(parseErrorId(undefined), null);
+    assert.equal(parseErrorId(""), null);
+    assert.equal(parseErrorId("   "), null);
+    assert.equal(parseErrorId("--------"), null);
+    assert.equal(parseErrorId("A1B2C3D4"), null);
+    assert.equal(parseErrorId("a1b2c3d"), null);
+    assert.equal(parseErrorId("a1b2c3d4e"), null);
+    assert.equal(parseErrorId("not-an-id"), null);
+  });
+});
+
+describe("server handleError hook", () => {
+  it("logs unexpected errors with a short errorId and returns a safe message", async () => {
+    const { handleError } = await vite.ssrLoadModule("/src/hooks.server.ts");
+    /** @type {unknown[][]} */
+    const logged = [];
+    const originalConsoleError = console.error;
+    console.error = (...args) => logged.push(args);
+    try {
+      const secretError = new Error("GARIMPO_GRPC_URL is required when NODE_ENV=production");
+      const result = handleError({
+        error: secretError,
+        event: {
+          request: { method: "GET" },
+          url: new URL("http://127.0.0.1/runs/123"),
+        },
+        status: 500,
+        message: "Internal Error",
+      });
+      assert.equal(result.message, "An unexpected error occurred.");
+      assert.match(result.errorId, /^[0-9a-f]{8}$/);
+      assert.doesNotMatch(result.message, /GARIMPO_GRPC_URL/);
+      assert.equal(logged.length, 1);
+      assert.match(String(logged[0][0]), new RegExp(`\\[error:${result.errorId}\\]`));
+      assert.match(String(logged[0][0]), /GET \/runs\/123/);
+      assert.equal(logged[0][1], secretError);
+    } finally {
+      console.error = originalConsoleError;
+    }
+  });
+
+  it("returns a plain 404 message without an errorId or server error log", async () => {
+    const { handleError } = await vite.ssrLoadModule("/src/hooks.server.ts");
+    /** @type {unknown[][]} */
+    const logged = [];
+    const originalConsoleError = console.error;
+    console.error = (...args) => logged.push(args);
+    try {
+      const result = handleError({
+        error: new Error("Not found: /missing"),
+        event: {
+          request: { method: "GET" },
+          url: new URL("http://127.0.0.1/missing"),
+        },
+        status: 404,
+        message: "Not Found",
+      });
+      assert.deepEqual(result, { message: "Page not found" });
+      assert.equal(logged.length, 0);
+    } finally {
+      console.error = originalConsoleError;
+    }
+  });
+
+  it("preserves safe 4xx framework messages without an errorId or server error log", async () => {
+    const { handleError } = await vite.ssrLoadModule("/src/hooks.server.ts");
+    /** @type {unknown[][]} */
+    const logged = [];
+    const originalConsoleError = console.error;
+    console.error = (...args) => logged.push(args);
+    try {
+      const result = handleError({
+        error: new Error("POST method not allowed"),
+        event: {
+          request: { method: "POST" },
+          url: new URL("http://127.0.0.1/"),
+        },
+        status: 405,
+        message: "Method Not Allowed",
+      });
+      assert.deepEqual(result, { message: "Method Not Allowed" });
+      assert.equal(logged.length, 0);
+    } finally {
+      console.error = originalConsoleError;
+    }
   });
 });
 

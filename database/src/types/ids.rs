@@ -74,6 +74,10 @@ diesel_ids!(
     JobId(i64) as BigInt,
     JobArtifactId(i64) as BigInt,
     McpTokenId(i64) as BigInt,
+    InsightId(i64) as BigInt,
+    NixCacheId(i64) as BigInt,
+    NixCacheNarId(i64) as BigInt,
+    NixCacheNarinfoId(i64) as BigInt,
 );
 
 positive_ids!(
@@ -84,7 +88,11 @@ positive_ids!(
     RunId,
     JobId,
     JobArtifactId,
-    McpTokenId
+    McpTokenId,
+    InsightId,
+    NixCacheId,
+    NixCacheNarId,
+    NixCacheNarinfoId
 );
 
 #[derive(
