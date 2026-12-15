@@ -12,6 +12,8 @@ let perfLib;
 let ciServer;
 /** @type {import("svelte").Component<any>} */
 let performancePage;
+/** @type {import("svelte").Component<any>} */
+let trendChart;
 
 before(async () => {
   vite = await createServer({
@@ -27,6 +29,8 @@ before(async () => {
     await vite.ssrLoadModule("/src/lib/server/ci.ts")
   );
   performancePage = (await vite.ssrLoadModule("/src/routes/performance/+page.svelte")).default;
+  trendChart = (await vite.ssrLoadModule("/src/lib/components/performance/TrendChart.svelte"))
+    .default;
 });
 
 after(async () => {
@@ -92,6 +96,73 @@ describe("performance helpers", () => {
     assert.equal(annotations[0].label, "#76");
     assert.equal(annotations[0].xRatio, 0.5);
     assert.equal(annotations[0].state, "improved");
+  });
+
+  it("groups same-day annotations, clamps final-day pills, and staggers collisions", () => {
+    const plotLeft = 54;
+    const plotWidth = 482;
+    const pills = perfLib.layoutAnnotationPills(
+      [
+        {
+          insightId: "1",
+          date: "2026-12-12",
+          xRatio: 0.5,
+          label: "#74",
+          tooltip: "First change",
+          state: "improved",
+        },
+        {
+          insightId: "2",
+          date: "2026-12-12",
+          xRatio: 0.5,
+          label: "#75",
+          tooltip: "Second change",
+          state: "tracking",
+        },
+        {
+          insightId: "3",
+          date: "2026-12-13",
+          xRatio: 0.96,
+          label: "#76",
+          tooltip: "Adjacent change",
+          state: "tracking",
+        },
+        {
+          insightId: "4",
+          date: "2026-12-14",
+          xRatio: 1,
+          label: "#123456",
+          tooltip: "Final day long label",
+          state: "worse",
+        },
+      ],
+      plotLeft,
+      plotWidth,
+    );
+
+    assert.equal(pills.length, 3);
+    assert.equal(pills[0].label, "#74 +1");
+    assert.equal(pills[0].items.length, 2);
+    assert.equal(pills[0].lane, 0);
+
+    const lastPill = pills[2];
+    assert.equal(lastPill.label, "#123456");
+    assert.ok(lastPill.pillX >= plotLeft);
+    assert.ok(lastPill.pillX + lastPill.pillWidth <= plotLeft + plotWidth);
+    assert.notEqual(pills[1].lane, lastPill.lane);
+  });
+
+  it("assigns distinct dash patterns for worker series past 5 machines", () => {
+    for (let i = 0; i < 5; i += 1) {
+      const style = perfLib.workerSeriesStyle(i);
+      assert.equal(style.dashArray, undefined);
+    }
+    const sixth = perfLib.workerSeriesStyle(5);
+    assert.equal(sixth.color, perfLib.workerSeriesStyle(0).color);
+    assert.equal(sixth.dashArray, "6 3");
+    const eleventh = perfLib.workerSeriesStyle(10);
+    assert.equal(eleventh.dashArray, "2 3");
+    assert.notEqual(eleventh.dashArray, sixth.dashArray);
   });
 
   it("rejects malformed insight responses at the gRPC boundary", () => {
@@ -319,5 +390,109 @@ describe("performance page", () => {
     assert.match(body, /3m 25s/);
     assert.match(body, /-50\.0%/);
     assert.match(body, /data-annotation="9"/);
+    assert.match(body, /<table class="sr-only">/);
+    assert.match(body, /role="slider"/);
+    assert.match(body, /aria-live="polite"/);
+    assert.doesNotMatch(body, /role="img"/);
+  });
+
+  it("renders distinct worker dash arrays past 5 machines in SSR output", () => {
+    const workers = Array.from({ length: 6 }, (_, i) => ({
+      workerId: String(i + 1),
+      workerName: `homelab-${i + 1}`,
+      status: "online",
+      maxConcurrency: 4,
+      totalBusySeconds: 3600,
+      overallUtilisation: 0.5,
+      daily: [
+        { date: "2026-12-12", busySeconds: 1800, capacitySeconds: 3600, utilisation: 0.5 },
+        { date: "2026-12-13", busySeconds: 2160, capacitySeconds: 3600, utilisation: 0.6 },
+      ],
+    }));
+
+    const { body } = render(performancePage, {
+      props: {
+        data: {
+          pageTitle: "Performance",
+          problem: null,
+          windowDays: 30,
+          selectedSlug: "garimpo",
+          projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+          performance: {
+            project: { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" },
+            windowStart: "2026-11-14T00:00:00.000Z",
+            windowEnd: "2026-12-14T00:00:00.000Z",
+            summary: {
+              totalRuns: 10,
+              runP50Seconds: 120,
+              runP95Seconds: 240,
+              queueWaitP50Seconds: 2,
+              queueWaitP95Seconds: 8,
+              totalTerminalJobs: 20,
+              infraFailures: 0,
+              codeFailures: 1,
+              infraFailureRate: 0,
+              codeFailureRate: 0.05,
+              flakyPairs: 0,
+              evaluatedPairs: 10,
+              flakyRate: 0,
+            },
+            runDurationDaily: [],
+            checkDurationSeries: [],
+            queueWaitDaily: [],
+            workerUtilisation: workers,
+            failureRateDaily: [],
+            flakyRateDaily: [],
+            flakyChecks: [],
+            insights: [],
+          },
+        },
+      },
+    });
+
+    assert.match(body, /homelab-6/);
+    assert.match(body, /stroke-dasharray="6 3"/);
+  });
+
+  it("renders sr-only table, grouped annotations, and single-point sparse data", () => {
+    const { body } = render(trendChart, {
+      props: {
+        title: "Run duration (p50 / p95)",
+        subtitle: "Daily completed runs",
+        dates: ["2026-12-12"],
+        unit: "seconds",
+        series: [
+          { label: "p50", color: "#38bdf8", values: [110] },
+          { label: "p95", color: "#fbbf24", values: [null], dashed: true },
+        ],
+        annotations: [
+          {
+            insightId: "9",
+            date: "2026-12-12",
+            xRatio: 0.5,
+            label: "#74",
+            tooltip: "Split flake check (improved: 6m 50s -> 3m 25s)",
+            state: "improved",
+          },
+          {
+            insightId: "10",
+            date: "2026-12-12",
+            xRatio: 0.5,
+            label: "#76",
+            tooltip: "Warm cache (tracking: 4m 00s)",
+            state: "tracking",
+          },
+        ],
+      },
+    });
+
+    assert.match(body, /<table class="sr-only">/);
+    assert.match(body, /<caption>Run duration \(p50 \/ p95\) — Daily completed runs<\/caption>/);
+    assert.match(body, /<th scope="row">2026-12-12<\/th>/);
+    assert.match(body, /<td>1m 50s<\/td>/);
+    assert.match(body, /<td>—<\/td>/);
+    assert.match(body, /#74 \+1/);
+    assert.match(body, /data-annotation="9"/);
+    assert.match(body, /data-annotation="10"/);
   });
 });

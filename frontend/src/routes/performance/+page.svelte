@@ -1,5 +1,6 @@
 <script lang="ts">
   import { goto } from "$app/navigation";
+  import { navigating } from "$app/state";
   import TrendChart, { type ChartSeries } from "$lib/components/performance/TrendChart.svelte";
   import {
     buildAnnotations,
@@ -12,6 +13,7 @@
     insightStateTone,
     metricLabel,
     windowOptions,
+    workerSeriesStyle,
     type InsightEvaluationView,
     type InsightMetricName,
     type InsightView,
@@ -149,23 +151,28 @@
     ),
   );
 
-  const WORKER_COLORS = ["#34d399", "#38bdf8", "#fbbf24", "#c084fc", "#fb7185"];
   const workerDates = $derived(perf?.workerUtilisation[0]?.daily.map((d) => d.date) ?? []);
   const workerSeries: ChartSeries[] = $derived(
     perf
-      ? perf.workerUtilisation.map((worker, idx) => ({
-          key: worker.workerId,
-          label:
-            worker.status === "revoked"
-              ? `${worker.workerName} (revoked #${worker.workerId})`
-              : worker.workerName,
-          color: WORKER_COLORS[idx % WORKER_COLORS.length],
-          values: worker.daily.map((d) => d.utilisation),
-        }))
+      ? perf.workerUtilisation.map((worker, idx) => {
+          const style = workerSeriesStyle(idx);
+          return {
+            key: worker.workerId,
+            label:
+              worker.status === "revoked"
+                ? `${worker.workerName} (revoked #${worker.workerId})`
+                : worker.workerName,
+            color: style.color,
+            dashArray: style.dashArray,
+            values: worker.daily.map((d) => d.utilisation),
+          };
+        })
       : [],
   );
   const WORKER_METRICS: readonly InsightMetricName[] = ["worker_utilisation"];
   const workerAnnotations = $derived(buildAnnotations(insights, workerDates, WORKER_METRICS));
+
+  const isUpdating = $derived(navigating.to?.url.pathname === "/performance");
 
   function selectProject(slug: string): void {
     void goto(`/performance?project=${encodeURIComponent(slug)}&days=${data.windowDays}`);
@@ -238,6 +245,37 @@
             </button>
           {/each}
         </div>
+
+        {#if isUpdating}
+          <div
+            class="inline-flex items-center gap-1.5 font-mono text-xs text-fg-secondary"
+            role="status"
+            aria-live="polite"
+          >
+            <svg
+              class="h-3.5 w-3.5 animate-spin text-accent"
+              viewBox="0 0 24 24"
+              fill="none"
+              aria-hidden="true"
+            >
+              <circle
+                cx="12"
+                cy="12"
+                r="9"
+                stroke="currentColor"
+                stroke-opacity="0.25"
+                stroke-width="2.5"
+              />
+              <path
+                d="M21 12a9 9 0 0 0-9-9"
+                stroke="currentColor"
+                stroke-linecap="round"
+                stroke-width="2.5"
+              />
+            </svg>
+            <span>Updating…</span>
+          </div>
+        {/if}
       </div>
     {/if}
   </div>
@@ -312,7 +350,10 @@
       </div>
     </div>
 
-    <div class="grid gap-4 lg:grid-cols-2">
+    <div
+      class={`grid gap-4 transition-opacity lg:grid-cols-2 ${isUpdating ? "opacity-60" : ""}`}
+      aria-busy={isUpdating}
+    >
       <TrendChart
         title="Run duration (p50 / p95)"
         subtitle={`Daily completed runs for ${perf.project.slug}`}

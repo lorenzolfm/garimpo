@@ -160,6 +160,37 @@ export type ChartAnnotation = {
   state: InsightStateName;
 };
 
+export type AnnotationPillLayout = {
+  date: string;
+  xRatio: number;
+  lineX: number;
+  pillX: number;
+  pillWidth: number;
+  lane: number;
+  label: string;
+  tooltip: string;
+  state: InsightStateName;
+  primaryInsightId: string;
+  items: ChartAnnotation[];
+};
+
+export const WORKER_COLORS = ["#34d399", "#38bdf8", "#fbbf24", "#c084fc", "#fb7185"] as const;
+
+export const WORKER_DASH_PATTERNS: readonly (string | undefined)[] = [
+  undefined,
+  "6 3",
+  "2 3",
+  "6 2 2 2",
+];
+
+export function workerSeriesStyle(index: number): { color: string; dashArray?: string } {
+  const safeIndex = Math.max(0, Math.floor(index));
+  const color = WORKER_COLORS[safeIndex % WORKER_COLORS.length];
+  const patternIndex = Math.floor(safeIndex / WORKER_COLORS.length) % WORKER_DASH_PATTERNS.length;
+  const dashArray = WORKER_DASH_PATTERNS[patternIndex];
+  return dashArray ? { color, dashArray } : { color };
+}
+
 export type WindowDays = 7 | 14 | 30 | 90;
 
 const WINDOW_OPTIONS: readonly WindowDays[] = [7, 14, 30, 90];
@@ -371,6 +402,68 @@ export function buildAnnotations(
     });
   }
   return out;
+}
+
+export function layoutAnnotationPills(
+  annotations: ChartAnnotation[],
+  plotLeft: number,
+  plotWidth: number,
+  minGap = 4,
+): AnnotationPillLayout[] {
+  if (annotations.length === 0) {
+    return [];
+  }
+  const byDate = new Map<string, ChartAnnotation[]>();
+  for (const ann of annotations) {
+    const existing = byDate.get(ann.date);
+    if (existing) {
+      existing.push(ann);
+    } else {
+      byDate.set(ann.date, [ann]);
+    }
+  }
+  const minX = plotLeft;
+  const maxX = plotLeft + plotWidth;
+  const grouped = Array.from(byDate.values()).sort((a, b) => a[0].xRatio - b[0].xRatio);
+  const laneRightEdges: number[] = [];
+  const laidOut: AnnotationPillLayout[] = [];
+
+  for (const items of grouped) {
+    const first = items[0];
+    const label = items.length === 1 ? first.label : `${first.label} +${items.length - 1}`;
+    const tooltip =
+      items.length === 1
+        ? first.tooltip
+        : items.map((item) => `${item.label}: ${item.tooltip}`).join(" · ");
+    const pillWidth = Math.max(28, Math.ceil(label.length * 6.2 + 12));
+    const lineX = plotLeft + first.xRatio * plotWidth;
+    const rawPillX = lineX - pillWidth / 2;
+    const pillX = Math.max(minX, Math.min(rawPillX, maxX - pillWidth));
+
+    let lane = laneRightEdges.findIndex((rightEdge) => rightEdge + minGap <= pillX);
+    if (lane === -1) {
+      lane = laneRightEdges.length;
+      laneRightEdges.push(pillX + pillWidth);
+    } else {
+      laneRightEdges[lane] = pillX + pillWidth;
+    }
+
+    laidOut.push({
+      date: first.date,
+      xRatio: first.xRatio,
+      lineX,
+      pillX,
+      pillWidth,
+      lane,
+      label,
+      tooltip,
+      state: first.state,
+      primaryInsightId: first.insightId,
+      items,
+    });
+  }
+
+  return laidOut;
 }
 
 export function maxSeriesValue(seriesList: (number | null)[][], floor = 1): number {
