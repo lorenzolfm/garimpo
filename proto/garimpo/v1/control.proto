@@ -126,6 +126,7 @@ message UpsertProjectRequest {
   repeated string default_labels = 10;
   optional string config_override_toml = 11;
   bool enabled = 12;
+  optional string cache_name = 13;
 }
 
 message UpsertProjectResponse {
@@ -146,10 +147,12 @@ message UpsertProjectSecretResponse {
 message ListRunsRequest {
   optional int64 project_id = 1;
   optional uint32 limit = 2;
+  optional int64 before_id = 3;
 }
 
 message ListRunsResponse {
   repeated Run runs = 1;
+  optional int64 next_before_id = 2;
 }
 
 message GetRunRequest {
