@@ -7,7 +7,16 @@
 
   let { form }: { form: ActionData } = $props();
 
-  let enrollment = $state<EnrollmentData | null>(null);
+  let persistedEnrollment = $state<EnrollmentData | null>(null);
+  const enrollment = $derived.by((): EnrollmentData | null => {
+    if (form?.enrollment) {
+      return form.enrollment;
+    }
+    if (form?.recoveryCodes || form?.removed || form?.alreadyEnabled) {
+      return null;
+    }
+    return persistedEnrollment;
+  });
   let removeSecondFactorKind = $state<"totp" | "recovery">("totp");
   let enrolling = $state(false);
   let confirming = $state(false);
@@ -17,9 +26,9 @@
 
   $effect(() => {
     if (form?.enrollment) {
-      enrollment = form.enrollment;
+      persistedEnrollment = form.enrollment;
     } else if (form?.recoveryCodes || form?.removed || form?.alreadyEnabled) {
-      enrollment = null;
+      persistedEnrollment = null;
     }
     if (form?.removeSecondFactorKind) {
       removeSecondFactorKind = form.removeSecondFactorKind;

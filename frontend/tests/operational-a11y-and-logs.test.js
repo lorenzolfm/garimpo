@@ -2,10 +2,14 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { createServer } from "vite";
 
-/** @type {import("vite").ViteDevServer} */
+const EXTRACTED_ELEMENTS_MAX = 64;
+
+/** @type {import("vite").ViteDevServer | undefined} */
 let vite;
 /** @type {typeof import("svelte/server").render} */
 let render;
+/** @type {typeof import("../src/lib/run-detail-controls")} */
+let runDetailControls;
 /** @type {import("svelte").Component<any>} */
 let runDetailPage;
 /** @type {import("svelte").Component<any>} */
@@ -22,10 +26,13 @@ let adminTotpPage;
 before(async () => {
   vite = await createServer({
     logLevel: "error",
-    server: { middlewareMode: true, hmr: false },
+    server: { middlewareMode: true, hmr: false, ws: false },
     appType: "custom",
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
+  runDetailControls = /** @type {typeof import("../src/lib/run-detail-controls")} */ (
+    await vite.ssrLoadModule("/src/lib/run-detail-controls.ts")
+  );
   runDetailPage = (await vite.ssrLoadModule("/src/routes/runs/[id]/+page.svelte")).default;
   runsPage = (await vite.ssrLoadModule("/src/routes/runs/+page.svelte")).default;
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
@@ -35,8 +42,110 @@ before(async () => {
 });
 
 after(async () => {
-  await vite.close();
+  if (vite !== undefined) {
+    await vite.close();
+  }
 });
+
+/**
+ * @param {string} value
+ * @returns {string}
+ */
+function escapeRegExp(value) {
+  assert.equal(typeof value, "string", "escapeRegExp value must be a string");
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * @param {string} html
+ * @param {"a" | "button"} tagName
+ * @returns {string[]}
+ */
+function extractElements(html, tagName) {
+  assert.ok(html.length > 0, `expected non-empty HTML when extracting <${tagName}>`);
+  const pattern = new RegExp(`<${tagName}\\b[^>]*>[\\s\\S]*?<\\/${tagName}>`, "g");
+  const elements = [...html.matchAll(pattern)].map((match) => match[0]);
+  assert.ok(
+    elements.length <= EXTRACTED_ELEMENTS_MAX,
+    `extracted <${tagName}> count ${elements.length} exceeded ${EXTRACTED_ELEMENTS_MAX}`,
+  );
+  return elements;
+}
+
+/**
+ * @param {string} raw
+ * @returns {string}
+ */
+function normalizeInnerText(raw) {
+  return raw
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&rarr;/g, "→")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * @param {string} html
+ * @param {"a" | "button"} tagName
+ * @param {string} expectedText
+ * @param {{
+ *   attrs?: Record<string, string>;
+ *   booleanAttrs?: string[];
+ *   classes?: string[];
+ * }} expectations
+ */
+function assertSingleControl(html, tagName, expectedText, expectations) {
+  assert.ok(expectedText.trim().length > 0, "expectedText must be non-empty");
+  const elements = extractElements(html, tagName);
+  const tagPattern = new RegExp(`^<${tagName}\\b([^>]*)>([\\s\\S]*?)<\\/${tagName}>$`);
+  const attrs = Object.entries(expectations.attrs ?? {});
+  const booleanAttrs = expectations.booleanAttrs ?? [];
+  const classes = expectations.classes ?? [];
+
+  const matching = elements.filter((elementHtml) => {
+    const match = tagPattern.exec(elementHtml);
+    if (match === null) {
+      return false;
+    }
+    const [, openAttrs, innerHtml] = match;
+    if (normalizeInnerText(innerHtml) !== expectedText) {
+      return false;
+    }
+    for (const [name, value] of attrs) {
+      const attrPattern = new RegExp(`\\b${escapeRegExp(name)}="${escapeRegExp(value)}"`);
+      if (!attrPattern.test(openAttrs)) {
+        return false;
+      }
+    }
+    for (const name of booleanAttrs) {
+      const boolPattern = new RegExp(`\\b${escapeRegExp(name)}(?=[\\s=/>]|$)`);
+      if (!boolPattern.test(openAttrs)) {
+        return false;
+      }
+    }
+    if (classes.length > 0) {
+      const classMatch = /\bclass="([^"]*)"/.exec(openAttrs);
+      if (classMatch === null) {
+        return false;
+      }
+      const tokenSet = new Set(classMatch[1].trim().split(/\s+/));
+      for (const token of classes) {
+        if (!tokenSet.has(token)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  });
+
+  assert.equal(
+    matching.length,
+    1,
+    `expected 1 <${tagName}> with text "${expectedText}" and ${JSON.stringify(expectations)}, ` +
+      `found ${matching.length}`,
+  );
+}
 
 const sampleRun = {
   id: "142",
@@ -85,12 +194,22 @@ describe("operational contrast and target sizes", () => {
     assert.doesNotMatch(body, /\btext-zinc-600\b/);
     assert.match(body, /text-fg-secondary/);
     assert.match(body, /text-fg-muted/);
-    assert.match(body, /<a[^>]*href="\/runs"[^>]*min-h-9[^>]*>[\s\S]*← Runs/);
-    assert.match(body, /<button[^>]*type="button"[^>]*min-h-9[^>]*>[\s\S]*Cancel run/);
+    assertSingleControl(body, "a", "← Runs", {
+      attrs: { href: "/runs" },
+      classes: ["min-h-9"],
+    });
+    assertSingleControl(body, "button", "Cancel run", {
+      attrs: { type: "button" },
+      classes: ["min-h-9"],
+    });
     assert.doesNotMatch(body, /action="\?\/cancel"/);
-    assert.match(body, /<button[^>]*disabled[^>]*min-h-9[^>]*>[\s\S]*Copy logs/);
-    assert.match(body, /<div class="relative">\s*<pre/);
-    assert.match(body, /aria-live="polite"/);
+    assertSingleControl(body, "button", "Copy logs", {
+      attrs: { type: "button", "aria-label": "Copy logs for nix-flake-check" },
+      booleanAttrs: ["disabled"],
+      classes: ["min-h-9"],
+    });
+    assert.match(body, /<div class="relative">\s*<pre[^>]*tabindex="-1"/);
+    assert.match(body, /role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);
   });
 
   it("renders /runs with accessible table headers and min-h-7 run links", () => {
@@ -102,14 +221,17 @@ describe("operational contrast and target sizes", () => {
           runs: [sampleRun],
           slugs: { 1: "garimpo" },
           show: 50,
-          paging: { state: "done" },
+          paging: { state: "complete" },
         },
       },
     });
 
     assert.doesNotMatch(body, /\btext-zinc-500\b/);
     assert.match(body, /<thead[^>]*text-fg-muted/);
-    assert.match(body, /<a[^>]*href="\/runs\/142"[^>]*min-h-7[^>]*>#142<\/a>/);
+    assertSingleControl(body, "a", "#142", {
+      attrs: { href: "/runs/142" },
+      classes: ["min-h-7", "min-w-7"],
+    });
   });
 
   it("renders /projects with accessible labels, placeholders, and min-h-7 repository link", () => {
@@ -130,13 +252,13 @@ describe("operational contrast and target sizes", () => {
               allowForks: false,
               enabled: false,
               managedInGit: true,
-              mode: "active",
+              mode: "gate",
               appInstalled: true,
               appVisible: true,
               lastRunHasX8664LinuxChecks: null,
             },
           ],
-          undeclaredState: { kind: "ok", repos: [] },
+          undeclaredState: { kind: "listed", repos: [] },
         },
         form: null,
       },
@@ -145,11 +267,10 @@ describe("operational contrast and target sizes", () => {
     assert.doesNotMatch(body, /\btext-zinc-500\b/);
     assert.doesNotMatch(body, /\bplaceholder:text-zinc-600\b/);
     assert.match(body, /placeholder:text-fg-muted/);
-    const repoLink = new RegExp(
-      '<a[^>]*href="https://github\\.com/lorenzolfm/garimpo"[^>]*min-h-7[^>]*>' +
-        "lorenzolfm/garimpo</a>",
-    );
-    assert.match(body, repoLink);
+    assertSingleControl(body, "a", "lorenzolfm/garimpo", {
+      attrs: { href: "https://github.com/lorenzolfm/garimpo" },
+      classes: ["min-h-7"],
+    });
   });
 
   it("renders /machines with accessible table headers", () => {
@@ -222,9 +343,18 @@ describe("operational contrast and target sizes", () => {
 
     assert.doesNotMatch(body, /\btext-zinc-500\b/);
     assert.doesNotMatch(body, /\btext-zinc-600\b/);
-    assert.match(body, /<a[^>]*href="\/admin\/password"[^>]*min-h-9[^>]*>[\s\S]*Change password/);
-    assert.match(body, /<a[^>]*href="\/admin\/totp"[^>]*min-h-9[^>]*>[\s\S]*Manage TOTP/);
-    assert.match(body, /<a[^>]*href="\/admin\/passkeys"[^>]*min-h-9[^>]*>[\s\S]*Manage passkeys/);
+    assertSingleControl(body, "a", "Change password →", {
+      attrs: { href: "/admin/password" },
+      classes: ["min-h-9"],
+    });
+    assertSingleControl(body, "a", "Manage TOTP →", {
+      attrs: { href: "/admin/totp" },
+      classes: ["min-h-9"],
+    });
+    assertSingleControl(body, "a", "Manage passkeys →", {
+      attrs: { href: "/admin/passkeys" },
+      classes: ["min-h-9"],
+    });
     assert.match(body, /text-fg-muted[^>]*>Never changed<\/span>/);
   });
 
@@ -242,5 +372,93 @@ describe("operational contrast and target sizes", () => {
 
     assert.doesNotMatch(body, /\bplaceholder-zinc-500\b/);
     assert.match(body, /placeholder:text-fg-muted/);
+    assertSingleControl(body, "button", "Copy secret", {
+      attrs: { type: "button" },
+      classes: ["min-h-9"],
+    });
+    assertSingleControl(body, "button", "Copy URI", {
+      attrs: { type: "button" },
+      classes: ["min-h-9"],
+    });
+  });
+});
+
+describe("run detail live log and cancel controls state machine", () => {
+  it("enforces legal cancel confirmation transitions and resets on terminal or run change", () => {
+    const { transitionCancelFlow } = runDetailControls;
+
+    assert.equal(transitionCancelFlow("idle", { kind: "dismiss" }), "idle");
+    assert.equal(transitionCancelFlow("idle", { kind: "submit" }), "idle");
+    assert.equal(transitionCancelFlow("idle", { kind: "request" }), "confirming");
+    assert.equal(transitionCancelFlow("confirming", { kind: "dismiss" }), "idle");
+    assert.equal(transitionCancelFlow("confirming", { kind: "submit" }), "submitting");
+    assert.equal(transitionCancelFlow("submitting", { kind: "dismiss" }), "submitting");
+    assert.equal(transitionCancelFlow("submitting", { kind: "request" }), "submitting");
+    assert.equal(transitionCancelFlow("submitting", { kind: "settled" }), "idle");
+    assert.equal(transitionCancelFlow("submitting", { kind: "run_terminal" }), "idle");
+    assert.equal(transitionCancelFlow("confirming", { kind: "run_changed" }), "idle");
+  });
+
+  it("tracks copied and failed copy feedback with scoped Label-in-Name labels", () => {
+    const {
+      clearCopyFeedbackIfMatching,
+      copyButtonAriaLabel,
+      copyButtonText,
+      copyFeedbackCopied,
+      copyFeedbackFailed,
+    } = runDetailControls;
+
+    const idle = /** @type {const} */ ({ kind: "idle" });
+    assert.equal(copyButtonText(idle, "job-1"), "Copy logs");
+    assert.equal(copyButtonAriaLabel(idle, "job-1", "clippy"), "Copy logs for clippy");
+
+    const copied = copyFeedbackCopied("job-1");
+    assert.equal(copyButtonText(copied, "job-1"), "Copied");
+    assert.equal(copyButtonAriaLabel(copied, "job-1", "clippy"), "Copied logs for clippy");
+    assert.equal(copyButtonText(copied, "job-2"), "Copy logs");
+    assert.deepEqual(clearCopyFeedbackIfMatching(copied, "job-2"), copied);
+    assert.deepEqual(clearCopyFeedbackIfMatching(copied, "job-1"), idle);
+
+    const failed = copyFeedbackFailed("job-1");
+    assert.equal(copyButtonText(failed, "job-1"), "Copy failed");
+    assert.equal(copyButtonAriaLabel(failed, "job-1", "clippy"), "Copy failed for clippy");
+    assert.deepEqual(clearCopyFeedbackIfMatching(failed, "job-1"), idle);
+
+    assert.throws(() => copyFeedbackCopied("   "), /jobId must be non-empty/);
+    assert.throws(() => copyButtonAriaLabel(idle, "job-1", ""), /jobName must be non-empty/);
+  });
+
+  it("pauses auto-scroll only on active streams at or above the slack threshold", () => {
+    const { SCROLL_SLACK_PX, isAutoScrollPaused } = runDetailControls;
+
+    assert.equal(
+      isAutoScrollPaused("live", { scrollHeight: 1000, scrollTop: 553, clientHeight: 400 }),
+      false,
+    );
+    assert.equal(
+      isAutoScrollPaused("live", { scrollHeight: 1000, scrollTop: 552, clientHeight: 400 }),
+      true,
+    );
+    assert.equal(
+      isAutoScrollPaused("retrying", { scrollHeight: 1000, scrollTop: 0, clientHeight: 400 }),
+      true,
+    );
+    assert.equal(
+      isAutoScrollPaused("ended", { scrollHeight: 1000, scrollTop: 0, clientHeight: 400 }),
+      false,
+    );
+    assert.throws(
+      () => isAutoScrollPaused("live", { scrollHeight: 1000, scrollTop: 0, clientHeight: 400 }, -1),
+      /slackPx must be finite/,
+    );
+    assert.throws(
+      () =>
+        isAutoScrollPaused(
+          "live",
+          { scrollHeight: Number.NaN, scrollTop: 0, clientHeight: 400 },
+          SCROLL_SLACK_PX,
+        ),
+      /scroll metrics must be finite/,
+    );
   });
 });

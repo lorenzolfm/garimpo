@@ -1,6 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import { onDestroy } from "svelte";
+  import { onDestroy, tick } from "svelte";
   import {
     formatDuration,
     formatTime,
@@ -13,10 +13,30 @@
     type RunSnapshot,
     type RunView,
   } from "$lib/runs";
-  import { appendSegment, groupByJob, LogChunkDecoder, type JobLog } from "$lib/run-log";
+  import {
+    appendSegment,
+    groupByJob,
+    hasJobLogOutput,
+    joinJobLogText,
+    LogChunkDecoder,
+    type JobLog,
+  } from "$lib/run-log";
+  import {
+    COPY_FEEDBACK_DURATION_MS,
+    SCROLL_SLACK_PX,
+    clearCopyFeedbackIfMatching,
+    copyButtonAriaLabel,
+    copyButtonText,
+    copyFeedbackCopied,
+    copyFeedbackFailed,
+    isAutoScrollPaused,
+    transitionCancelFlow,
+    type CancelFlowState,
+    type CopyFeedback,
+    type StreamConnection,
+  } from "$lib/run-detail-controls";
   import type { ActionData, PageData } from "./$types";
 
-  const SCROLL_SLACK_PX = 48;
   const PENDING_CHUNKS_MAX = 256;
   const LOG_CLASS =
     "max-h-[65vh] overflow-auto bg-zinc-950 px-4 py-3 font-mono text-xs leading-relaxed " +
@@ -32,31 +52,46 @@
   const run = $derived<RunView>(live?.run ?? data.run);
   const jobs = $derived<JobView[]>(live?.jobs ?? data.jobs);
   let logs = $state<Record<string, JobLog>>({});
-  let connection = $state<"connecting" | "live" | "ended" | "retrying">("connecting");
+  let connection = $state<StreamConnection>("connecting");
   let problems = $state<string[]>([]);
   let now = $state(new Date());
   let flushed = $state(0);
   let panes = $state<Record<string, HTMLElement | undefined>>({});
   let unfollowed = $state<Record<string, boolean>>({});
-  let copiedJobId = $state<string | null>(null);
+  let copyFeedback = $state<CopyFeedback>({ kind: "idle" });
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let copyRequestId = 0;
+  let destroyed = false;
   let statusAnnouncement = $state("");
-  let confirmingCancel = $state(false);
-  let cancelling = $state(false);
+  let cancelState = $state<CancelFlowState>("idle");
+  let cancelTriggerButton = $state<HTMLButtonElement | undefined>(undefined);
+  let keepRunningButton = $state<HTMLButtonElement | undefined>(undefined);
 
   const decoder = new LogChunkDecoder();
   let pending: LogChunkView[] = [];
   let frame: number | undefined;
 
-  onDestroy(() => {
+  function clearCopyTimer() {
     if (copyTimer !== null) {
       clearTimeout(copyTimer);
+      copyTimer = null;
     }
+  }
+
+  function resetCopyFeedback() {
+    copyRequestId += 1;
+    clearCopyTimer();
+    copyFeedback = { kind: "idle" };
+  }
+
+  onDestroy(() => {
+    destroyed = true;
+    clearCopyTimer();
   });
 
   $effect(() => {
     if (isTerminalRun(run.state)) {
-      confirmingCancel = false;
+      cancelState = transitionCancelFlow(cancelState, { kind: "run_terminal" });
     }
   });
 
@@ -123,6 +158,7 @@
     });
     source.addEventListener("end", () => {
       connection = "ended";
+      unfollowed = {};
       source.close();
     });
     source.addEventListener("error", () => {
@@ -137,6 +173,9 @@
       source.close();
       clearInterval(timer);
       discardPending();
+      cancelState = transitionCancelFlow(cancelState, { kind: "run_changed" });
+      resetCopyFeedback();
+      statusAnnouncement = "";
     };
   });
 
@@ -150,7 +189,7 @@
   });
 
   function onScroll(job: JobView, pane: HTMLElement) {
-    const paused = pane.scrollHeight - pane.scrollTop - pane.clientHeight >= SCROLL_SLACK_PX;
+    const paused = isAutoScrollPaused(connection, pane, SCROLL_SLACK_PX);
     if (Boolean(unfollowed[job.id]) !== paused) {
       unfollowed[job.id] = paused;
       statusAnnouncement = paused
@@ -164,44 +203,76 @@
     const pane = panes[job.id];
     if (pane !== undefined) {
       pane.scrollTop = pane.scrollHeight;
+      pane.focus();
     }
     statusAnnouncement = `Following live logs for ${job.name}.`;
   }
 
-  function jobLogText(jobId: string): string {
-    const log = logs[jobId];
-    if (log === undefined) {
-      return "";
-    }
-    return log.segments.map((segment) => segment.text).join("");
+  function scheduleCopyFeedbackReset(jobId: string, announcement: string) {
+    clearCopyTimer();
+    copyTimer = setTimeout(() => {
+      copyFeedback = clearCopyFeedbackIfMatching(copyFeedback, jobId);
+      if (statusAnnouncement === announcement) {
+        statusAnnouncement = "";
+      }
+      copyTimer = null;
+    }, COPY_FEEDBACK_DURATION_MS);
   }
 
   async function copyLogs(job: JobView) {
-    const text = jobLogText(job.id);
+    const text = joinJobLogText(logs[job.id]);
     if (text.length === 0) {
       return;
     }
+    const requestId = ++copyRequestId;
     try {
-      await navigator.clipboard.writeText(text);
-      copiedJobId = job.id;
-      statusAnnouncement = `Copied logs for ${job.name}.`;
-      if (copyTimer !== null) {
-        clearTimeout(copyTimer);
+      if (typeof navigator === "undefined" || navigator.clipboard === undefined) {
+        throw new Error("Clipboard API is unavailable in this browser context.");
       }
-      copyTimer = setTimeout(() => {
-        if (copiedJobId === job.id) {
-          copiedJobId = null;
-        }
-        copyTimer = null;
-      }, 2_000);
-    } catch {
-      copiedJobId = null;
+      await navigator.clipboard.writeText(text);
+      if (destroyed || requestId !== copyRequestId) {
+        return;
+      }
+      const announcement = `Copied logs for ${job.name}.`;
+      copyFeedback = copyFeedbackCopied(job.id);
+      statusAnnouncement = announcement;
+      scheduleCopyFeedbackReset(job.id, announcement);
+    } catch (caught) {
+      console.error("Copying job logs failed:", caught);
+      if (destroyed || requestId !== copyRequestId) {
+        return;
+      }
+      const announcement = `Could not copy logs for ${job.name}.`;
+      copyFeedback = copyFeedbackFailed(job.id);
+      statusAnnouncement = announcement;
+      scheduleCopyFeedbackReset(job.id, announcement);
+    }
+  }
+
+  async function openCancelConfirmation() {
+    cancelState = transitionCancelFlow(cancelState, { kind: "request" });
+    statusAnnouncement = `Confirm cancellation for run #${run.id}.`;
+    await tick();
+    if (!destroyed && cancelState === "confirming") {
+      keepRunningButton?.focus();
+    }
+  }
+
+  async function dismissCancelConfirmation() {
+    if (cancelState !== "confirming") {
+      return;
+    }
+    cancelState = transitionCancelFlow(cancelState, { kind: "dismiss" });
+    statusAnnouncement = `Kept run #${run.id} running.`;
+    await tick();
+    if (!destroyed && cancelState === "idle") {
+      cancelTriggerButton?.focus();
     }
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.key === "Escape" && confirmingCancel && !cancelling) {
-      confirmingCancel = false;
+    if (event.key === "Escape" && cancelState === "confirming") {
+      void dismissCancelConfirmation();
     }
   }
 
@@ -220,7 +291,9 @@
 <svelte:window onkeydown={handleWindowKeydown} />
 
 <section class="space-y-6">
-  <span class="sr-only" aria-live="polite">{statusAnnouncement}</span>
+  <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
+    {statusAnnouncement}
+  </span>
 
   <div class="flex flex-wrap items-start justify-between gap-4">
     <div class="space-y-1">
@@ -275,36 +348,45 @@
         {/if}
       </span>
       {#if !isTerminalRun(run.state)}
-        {#if confirmingCancel}
-          <div class="flex flex-wrap items-center gap-2">
+        {#if cancelState !== "idle"}
+          {@const submittingCancel = cancelState === "submitting"}
+          <div
+            role="group"
+            aria-label={`Confirm cancellation for run #${run.id}`}
+            class="flex flex-wrap items-center gap-2"
+          >
             <form
               method="POST"
               action="?/cancel"
               use:enhance={() => {
-                cancelling = true;
+                const submittedRunId = data.run.id;
+                cancelState = transitionCancelFlow(cancelState, { kind: "submit" });
                 return async ({ update }) => {
-                  cancelling = false;
-                  confirmingCancel = false;
-                  await update();
+                  try {
+                    await update();
+                  } finally {
+                    if (data.run.id === submittedRunId) {
+                      cancelState = transitionCancelFlow(cancelState, { kind: "settled" });
+                    }
+                  }
                 };
               }}
             >
               <button
                 type="submit"
-                disabled={cancelling}
+                disabled={submittingCancel}
                 class="inline-flex min-h-9 items-center rounded border border-rose-500/50
                        bg-rose-500/15 px-3.5 text-xs font-medium text-rose-200 transition-colors
                        hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-60"
               >
-                {cancelling ? "Cancelling…" : "Confirm cancel"}
+                {submittingCancel ? "Cancelling…" : "Confirm cancel"}
               </button>
             </form>
             <button
+              bind:this={keepRunningButton}
               type="button"
-              disabled={cancelling}
-              onclick={() => {
-                confirmingCancel = false;
-              }}
+              disabled={submittingCancel}
+              onclick={() => void dismissCancelConfirmation()}
               class="inline-flex min-h-9 items-center rounded border border-zinc-700 bg-zinc-900
                      px-3.5 text-xs font-medium text-zinc-200 transition-colors
                      hover:border-zinc-600 hover:bg-zinc-800 disabled:cursor-not-allowed
@@ -315,10 +397,9 @@
           </div>
         {:else}
           <button
+            bind:this={cancelTriggerButton}
             type="button"
-            onclick={() => {
-              confirmingCancel = true;
-            }}
+            onclick={() => void openCancelConfirmation()}
             class="inline-flex min-h-9 items-center rounded border border-zinc-700 bg-zinc-900
                    px-3.5 text-xs font-medium text-zinc-200 transition-colors
                    hover:border-rose-500/60 hover:text-rose-300"
@@ -343,7 +424,7 @@
 
   {#each jobs as job (job.id)}
     {@const log = logs[job.id]}
-    {@const hasOutput = jobLogText(job.id).length > 0}
+    {@const hasOutput = hasJobLogOutput(log)}
     <article class="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900/40">
       <header
         class="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 px-4 py-3"
@@ -375,7 +456,8 @@
           <button
             type="button"
             disabled={!hasOutput}
-            onclick={() => copyLogs(job)}
+            aria-label={copyButtonAriaLabel(copyFeedback, job.id, job.name)}
+            onclick={() => void copyLogs(job)}
             class="inline-flex min-h-9 items-center gap-1.5 rounded border border-zinc-700
                    bg-zinc-900 px-3 text-xs font-medium text-zinc-200 transition-colors
                    hover:border-zinc-600 hover:bg-zinc-800 disabled:cursor-not-allowed
@@ -395,7 +477,7 @@
                    A1.25 1.25 0 0 0 2.5 3.75v5.5a1.25 1.25 0 0 0 1.25 1.25H5.5"
               />
             </svg>
-            <span>{copiedJobId === job.id ? "Copied" : "Copy logs"}</span>
+            <span>{copyButtonText(copyFeedback, job.id)}</span>
           </button>
         </div>
       </header>
@@ -405,6 +487,7 @@
       <div class="relative">
         <pre
           bind:this={panes[job.id]}
+          tabindex="-1"
           onscroll={(event) => onScroll(job, event.currentTarget)}
           class={LOG_CLASS}
           aria-label={`log of ${job.name}`}>{#if log}{#each log.segments as part, i (i)}<span
@@ -413,6 +496,7 @@
         {#if unfollowed[job.id]}
           <button
             type="button"
+            aria-label={`Follow live logs for ${job.name}`}
             onclick={() => followLogs(job)}
             class="absolute right-4 bottom-4 inline-flex min-h-9 items-center gap-1.5 rounded-full
                    bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 shadow-lg
