@@ -7,7 +7,7 @@
 
   let { data, children }: LayoutProps = $props();
 
-  type SectionIcon = "overview" | "projects" | "machines" | "runs" | "admin";
+  type SectionIcon = "overview" | "projects" | "machines" | "runs" | "performance" | "admin";
   type SignOutVariant = "desktop" | "mobile-drawer" | "mobile-top";
 
   const signOutBaseClass = [
@@ -53,6 +53,7 @@
     {
       href: "/performance",
       label: "Performance",
+      icon: "performance",
       owns: (id: string) => id === "/performance",
     },
     {
@@ -123,6 +124,8 @@
     {:else if icon === "runs"}
       <circle cx="12" cy="12" r="10" />
       <polygon points="10 8 16 12 10 16 10 8" />
+    {:else if icon === "performance"}
+      <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
     {:else}
       <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
     {/if}
