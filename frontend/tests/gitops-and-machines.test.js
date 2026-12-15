@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
 import { after, before, describe, it } from "node:test";
+import { Server, ServerCredentials, status as grpcStatus } from "@grpc/grpc-js";
 import { createServer } from "vite";
 
 /** @type {import("vite").ViteDevServer} */
@@ -38,7 +40,7 @@ describe("projects page", () => {
         data: {
           pageTitle: "Projects",
           problem: null,
-          undeclaredState: { kind: "listed", repos: [] },
+          undeclaredState: new Promise(() => {}),
           projects: [
             {
               id: "1",
@@ -86,6 +88,7 @@ describe("projects page", () => {
     assert.match(body, /checks\.x86_64-linux/);
     assert.match(body, /no checks\.x86_64-linux/);
     assert.match(body, /Last run found no[\s\S]*checks\.x86_64-linux/);
+    assert.match(body, /role="status"[^>]*>[\s\S]*Loading undeclared repositories…/);
   });
 
   it("omits shadow badge for gating-only projects", () => {
@@ -94,7 +97,7 @@ describe("projects page", () => {
         data: {
           pageTitle: "Projects",
           problem: null,
-          undeclaredState: { kind: "listed", repos: [] },
+          undeclaredState: new Promise(() => {}),
           projects: [
             {
               id: "4",
@@ -126,7 +129,7 @@ describe("projects page", () => {
         data: {
           pageTitle: "Projects",
           problem: null,
-          undeclaredState: { kind: "listed", repos: [] },
+          undeclaredState: new Promise(() => {}),
           projects: [
             {
               id: "3",
@@ -189,6 +192,172 @@ describe("projects page", () => {
     assert.match(body, /slug = "serialmint"/);
     assert.match(body, /repo = "lorenzolfm\/serialmint"/);
     assert.match(body, /Copy TOML/);
+  });
+});
+
+describe("projects loader", () => {
+  /** @type {import("@grpc/grpc-js").Server} */
+  let controlService;
+  /** @type {import("vite").ViteDevServer} */
+  let loaderVite;
+  /** @type {string | undefined} */
+  let previousGrpcUrl;
+  /** @type {any} */
+  let loadProjectsPage;
+  /** @type {boolean} */
+  let failUndeclared = false;
+  /** @type {number} */
+  let undeclaredDelayMs = 250;
+
+  before(async () => {
+    const { ListProjectsResponse, ListUndeclaredReposResponse } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/control.ts",
+    );
+    const { ProjectMode, ProjectVisibility } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/types.ts",
+    );
+
+    controlService = new Server();
+    controlService.addService(
+      {
+        listProjects: {
+          path: "/garimpo.v1.ControlService/ListProjects",
+          requestStream: false,
+          responseStream: false,
+          requestSerialize: (/** @type {Buffer} */ value) => value,
+          requestDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+          responseSerialize: (/** @type {Buffer} */ value) => value,
+          responseDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+        },
+        listUndeclaredRepos: {
+          path: "/garimpo.v1.ControlService/ListUndeclaredRepos",
+          requestStream: false,
+          responseStream: false,
+          requestSerialize: (/** @type {Buffer} */ value) => value,
+          requestDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+          responseSerialize: (/** @type {Buffer} */ value) => value,
+          responseDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+        },
+      },
+      {
+        listProjects: (
+          /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
+          /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
+        ) => {
+          const payload = ListProjectsResponse.toBinary({
+            projects: [
+              {
+                id: 1n,
+                slug: "garimpo",
+                githubOwner: "lorenzolfm",
+                githubRepo: "garimpo",
+                githubRepoId: 1004n,
+                installationId: 42n,
+                visibility: ProjectVisibility.PUBLIC,
+                mode: ProjectMode.GATE,
+                defaultLabels: ["nix"],
+                enabled: true,
+                managedInGit: true,
+              },
+            ],
+          });
+          callback(null, Buffer.from(payload));
+        },
+        listUndeclaredRepos: (
+          /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
+          /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
+        ) => {
+          setTimeout(() => {
+            if (failUndeclared) {
+              callback({ code: grpcStatus.DEADLINE_EXCEEDED, details: "github timeout" });
+              return;
+            }
+            const payload = ListUndeclaredReposResponse.toBinary({
+              outcome: {
+                oneofKind: "listed",
+                listed: {
+                  repos: [
+                    {
+                      githubOwner: "lorenzolfm",
+                      githubRepo: "serialmint",
+                      githubRepoId: 9001n,
+                      installationId: 42n,
+                      visibility: ProjectVisibility.PRIVATE,
+                      defaultBranch: "main",
+                      archived: false,
+                      suggestedSlug: "serialmint",
+                      projectsTomlSnippet:
+                        '[[projects]]\nslug = "serialmint"\nrepo = "lorenzolfm/serialmint"',
+                    },
+                  ],
+                },
+              },
+            });
+            callback(null, Buffer.from(payload));
+          }, undeclaredDelayMs);
+        },
+      },
+    );
+
+    const controlPort = await new Promise((resolve, reject) =>
+      controlService.bindAsync("127.0.0.1:0", ServerCredentials.createInsecure(), (error, port) =>
+        error ? reject(error) : resolve(port),
+      ),
+    );
+    previousGrpcUrl = process.env.GARIMPO_GRPC_URL;
+    process.env.GARIMPO_GRPC_URL = `127.0.0.1:${controlPort}`;
+
+    loaderVite = await createServer({
+      logLevel: "error",
+      server: { middlewareMode: true, hmr: false, ws: false },
+      appType: "custom",
+    });
+    ({ load: loadProjectsPage } = await loaderVite.ssrLoadModule(
+      "/src/routes/projects/+page.server.ts",
+    ));
+  });
+
+  after(async () => {
+    if (previousGrpcUrl === undefined) {
+      delete process.env.GARIMPO_GRPC_URL;
+    } else {
+      process.env.GARIMPO_GRPC_URL = previousGrpcUrl;
+    }
+    await loaderVite.close();
+    controlService.forceShutdown();
+  });
+
+  it("resolves without waiting on a delayed listUndeclaredRepos call", async () => {
+    failUndeclared = false;
+    undeclaredDelayMs = 250;
+
+    const startedAt = performance.now();
+    const data = await loadProjectsPage({});
+    const loadElapsedMs = performance.now() - startedAt;
+
+    assert.equal(data.projects.length, 1);
+    assert.equal(data.projects[0].slug, "garimpo");
+    assert.ok(data.undeclaredState instanceof Promise);
+    assert.ok(
+      loadElapsedMs < undeclaredDelayMs / 2,
+      `expected load to resolve before ${undeclaredDelayMs}ms delay, ` +
+        `took ${loadElapsedMs.toFixed(1)}ms`,
+    );
+
+    const undeclared = await data.undeclaredState;
+    assert.equal(undeclared.kind, "listed");
+    assert.equal(undeclared.repos.length, 1);
+    assert.equal(undeclared.repos[0].repository, "lorenzolfm/serialmint");
+  });
+
+  it("resolves undeclaredState to error instead of rejecting on gRPC failure", async () => {
+    failUndeclared = true;
+    undeclaredDelayMs = 20;
+
+    const data = await loadProjectsPage({});
+    const undeclared = await data.undeclaredState;
+    assert.equal(undeclared.kind, "error");
+    assert.equal(undeclared.problem, "github timeout");
   });
 });
 

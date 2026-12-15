@@ -248,65 +248,71 @@
       </p>
     </div>
 
-    {#if data.undeclaredState.kind === "error"}
-      <p
-        role="alert"
-        class="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
-      >
-        Could not list repositories visible to the GitHub App: {data.undeclaredState.problem}
-      </p>
-    {:else if data.undeclaredState.kind === "not_configured"}
-      <p class="text-xs text-zinc-500">
-        GitHub App is not configured; undeclared repository discovery is inactive.
-      </p>
-    {:else if data.undeclaredState.repos.length === 0}
-      <p class="text-xs text-zinc-500">
-        Every repository visible to the GitHub App is already declared.
-      </p>
-    {:else}
-      <ul class="divide-y divide-zinc-800 rounded-lg border border-zinc-800 bg-zinc-900/40">
-        {#each data.undeclaredState.repos as repo (repo.githubRepoId)}
-          <li class="space-y-2.5 px-5 py-4">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex flex-wrap items-center gap-2">
-                <a
-                  href={`https://github.com/${repo.repository}`}
-                  class="font-mono text-sm font-medium text-zinc-100 hover:text-amber-300"
-                  rel="noreferrer"
-                  target="_blank">{repo.repository}</a
-                >
-                <span
-                  class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
-                         uppercase text-zinc-400"
-                >
-                  {repo.visibility}
-                </span>
-                {#if repo.archived}
+    {#await data.undeclaredState}
+      <p role="status" class="text-xs text-zinc-500">Loading undeclared repositories…</p>
+    {:then undeclaredState}
+      {#if undeclaredState.kind === "error"}
+        <p
+          role="alert"
+          class="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs
+                 text-amber-200"
+        >
+          Could not list repositories visible to the GitHub App: {undeclaredState.problem}
+        </p>
+      {:else if undeclaredState.kind === "not_configured"}
+        <p class="text-xs text-zinc-500">
+          GitHub App is not configured; undeclared repository discovery is inactive.
+        </p>
+      {:else if undeclaredState.repos.length === 0}
+        <p class="text-xs text-zinc-500">
+          Every repository visible to the GitHub App is already declared.
+        </p>
+      {:else}
+        <ul class="divide-y divide-zinc-800 rounded-lg border border-zinc-800 bg-zinc-900/40">
+          {#each undeclaredState.repos as repo (repo.githubRepoId)}
+            <li class="space-y-2.5 px-5 py-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <a
+                    href={`https://github.com/${repo.repository}`}
+                    class="font-mono text-sm font-medium text-zinc-100 hover:text-amber-300"
+                    rel="noreferrer"
+                    target="_blank">{repo.repository}</a
+                  >
                   <span
                     class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
-                           uppercase text-zinc-500"
+                           uppercase text-zinc-400"
                   >
-                    archived
+                    {repo.visibility}
                   </span>
-                {/if}
+                  {#if repo.archived}
+                    <span
+                      class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
+                             uppercase text-zinc-500"
+                    >
+                      archived
+                    </span>
+                  {/if}
+                </div>
+                <button
+                  type="button"
+                  onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
+                  class="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px]
+                         font-medium text-zinc-300 transition-colors hover:border-zinc-600
+                         hover:bg-zinc-800"
+                >
+                  {copiedRepo === repo.repository ? "Copied" : "Copy TOML"}
+                </button>
               </div>
-              <button
-                type="button"
-                onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
-                class="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px]
-                       font-medium text-zinc-300 transition-colors hover:border-zinc-600
-                       hover:bg-zinc-800"
-              >
-                {copiedRepo === repo.repository ? "Copied" : "Copy TOML"}
-              </button>
-            </div>
-            <pre
-              class="overflow-x-auto rounded border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono
-                     text-xs text-zinc-200"><code>{repo.projectsTomlSnippet}</code></pre>
-          </li>
-        {/each}
-      </ul>
-    {/if}
+              <pre
+                class="overflow-x-auto rounded border border-zinc-800 bg-zinc-950 px-3 py-2
+                       font-mono text-xs text-zinc-200"><code>{repo.projectsTomlSnippet}</code
+                ></pre>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    {/await}
   </div>
 
   <details class="rounded-lg border border-zinc-800 bg-zinc-900/30 px-5 py-4">
