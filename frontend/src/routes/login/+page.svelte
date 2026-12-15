@@ -123,7 +123,7 @@
         autocomplete="username"
         value={form?.email ?? ""}
         class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100
-               placeholder-zinc-500 focus:border-amber-400 focus:outline-none"
+               placeholder:text-fg-muted focus:border-amber-400 focus:outline-none"
         placeholder="admin@example.com"
       />
     </div>
@@ -142,7 +142,7 @@
         required
         autocomplete="current-password"
         class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100
-               placeholder-zinc-500 focus:border-amber-400 focus:outline-none"
+               placeholder:text-fg-muted focus:border-amber-400 focus:outline-none"
       />
     </div>
 
@@ -182,7 +182,8 @@
             inputmode={secondFactorKind === "totp" ? "numeric" : "text"}
             placeholder={secondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
             class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-sm
-                   text-zinc-100 placeholder-zinc-500 focus:border-amber-400 focus:outline-none"
+                   text-zinc-100 placeholder:text-fg-muted focus:border-amber-400
+                   focus:outline-none"
           />
         </div>
       {/if}
