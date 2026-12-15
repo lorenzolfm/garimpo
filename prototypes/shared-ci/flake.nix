@@ -7,8 +7,8 @@
 
   outputs =
     {
-      self,
       nixpkgs,
+      ...
     }:
     let
       systems = [
@@ -1005,7 +1005,7 @@
 
           nixCiPublishTest = mkNixCiPublish stubNix;
 
-          validVulnixToml = pkgs.writeText "vulnix.toml" ''
+          validVulnixToml = builtins.toFile "vulnix.toml" ''
             [example-pkg]
             cve = ["CVE-2026-0001"]
             until = "2026-12-31"
@@ -1337,11 +1337,35 @@
               vulnixToml = validVulnixToml;
             };
 
-            actionlint = pkgs.runCommand "actionlint" { nativeBuildInputs = [ pkgs.actionlint ]; } ''
-              set -euo pipefail
-              actionlint ${./workflows}/*.yml ${./examples}/*.yml
-              touch "$out"
-            '';
+            actionlint =
+              pkgs.runCommand "actionlint"
+                {
+                  nativeBuildInputs = [
+                    pkgs.actionlint
+                    pkgs.findutils
+                  ];
+                }
+                ''
+                  set -euo pipefail
+                  mapfile -d "" workflow_files < <(
+                    find ${./workflows} -type f \( -name '*.yml' -o -name '*.yaml' \) -print0
+                  )
+                  wait "$!"
+                  if [[ "''${#workflow_files[@]}" -eq 0 ]]; then
+                    echo "actionlint: no workflow files found under workflows/" >&2
+                    exit 1
+                  fi
+                  mapfile -d "" example_files < <(
+                    find ${./examples} -type f \( -name '*.yml' -o -name '*.yaml' \) -print0
+                  )
+                  wait "$!"
+                  if [[ "''${#example_files[@]}" -eq 0 ]]; then
+                    echo "actionlint: no workflow files found under examples/" >&2
+                    exit 1
+                  fi
+                  actionlint -- "''${workflow_files[@]}" "''${example_files[@]}"
+                  touch "$out"
+                '';
 
             fmtNix = ciLib.mkFmtNix {
               pname = "nix-ci-prototype";
