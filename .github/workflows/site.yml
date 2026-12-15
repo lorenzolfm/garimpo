@@ -37,11 +37,53 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tip="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          if [[ ! "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "unexpected GITHUB_SHA: $GITHUB_SHA" >&2
+            exit 1
+          fi
+          tip="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          if [[ ! "$tip" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "unexpected main tip sha: $tip" >&2
+            exit 1
+          fi
+          if [[ "$tip" == "$GITHUB_SHA" ]]; then
+            is_latest=true
+          else
+            status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...$tip" --jq .status)"
+            case "$status" in
+              ahead)
+                head_site="$(git rev-parse HEAD:site)"
+                head_wf="$(git rev-parse HEAD:.github/workflows/site.yml)"
+                tip_site="$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$tip" \
+                  --jq '.tree[] | select(.path == "site") | .sha')"
+                tip_wf="$(gh api \
+                  "repos/$GITHUB_REPOSITORY/contents/.github/workflows/site.yml?ref=$tip" \
+                  --jq .sha)"
+                for sha in "$head_site" "$head_wf" "$tip_site" "$tip_wf"; do
+                  if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+                    echo "unexpected git object sha while checking latest: $sha" >&2
+                    exit 1
+                  fi
+                done
+                if [[ "$head_site" == "$tip_site" && "$head_wf" == "$tip_wf" ]]; then
+                  is_latest=true
+                else
+                  is_latest=false
+                fi
+                ;;
+              behind | diverged)
+                is_latest=false
+                ;;
+              *)
+                echo "unexpected compare status between $GITHUB_SHA and $tip: $status" >&2
+                exit 1
+                ;;
+            esac
+          fi
           {
             echo "tags<<EOF"
             echo "docker.io/lorenzolfm/garimpo-site:${GITHUB_SHA}"
-            if [[ "$tip" == "$GITHUB_SHA" ]]; then
+            if [[ "$is_latest" == "true" ]]; then
               echo "docker.io/lorenzolfm/garimpo-site:latest"
             fi
             echo "EOF"
@@ -79,9 +121,10 @@ jobs:
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
   deploy:
+    if: github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
 
@@ -102,16 +145,46 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: lorenzolfm/homelab
+          ref: main
           token: ${{ secrets.HOMELAB_REPO_TOKEN }}
           path: homelab
           persist-credentials: false
 
+      - name: Compare with the deployed commit
+        id: compare
+        working-directory: homelab
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "unexpected GITHUB_SHA: $GITHUB_SHA" >&2
+            exit 1
+          fi
+          pin='^ *image: docker\.io/lorenzolfm/garimpo-site:([0-9a-f]{40})@sha256:[0-9a-f]{64}$'
+          deployed="$(sed -nE "s#$pin#\1#p" apps/garimpo-site/app.yaml)"
+          if [[ ! "$deployed" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "apps/garimpo-site/app.yaml does not pin garimpo-site to one commit" >&2
+            exit 1
+          fi
+          url="repos/$GITHUB_REPOSITORY/compare/$deployed...$GITHUB_SHA"
+          status="$(gh api "$url" --jq .status)"
+          echo "$GITHUB_SHA is $status compared with the deployed $deployed"
+          case "$status" in
+            ahead) newer=true ;;
+            identical | behind) newer=false ;;
+            *) exit 1 ;;
+          esac
+          echo "newer=$newer" >> "$GITHUB_OUTPUT"
+
       - name: Deploy through a homelab pull request
+        if: ${{ steps.compare.outputs.newer == 'true' }}
         working-directory: homelab
         env:
           GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
           SHA: ${{ github.sha }}
           DIGEST: ${{ steps.digest.outputs.digest }}
+          GIT_TERMINAL_PROMPT: '0'
           GIT_CONFIG_COUNT: '2'
           GIT_CONFIG_KEY_0: credential.https://github.com.helper
           GIT_CONFIG_VALUE_0: ''
