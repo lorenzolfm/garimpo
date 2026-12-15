@@ -66,6 +66,24 @@ describe("LiveRefreshControl", () => {
     });
     assert.match(body, /<button[^>]*aria-pressed="false"[^>]*disabled/);
   });
+
+  it("labels every connection state in text and hides its dot from screen readers", () => {
+    const states = [
+      { paused: false, status: "live", label: "Live" },
+      { paused: false, status: "connecting", label: "Connecting" },
+      { paused: false, status: "retrying", label: "Reconnecting" },
+      { paused: true, status: "live", label: "Paused" },
+    ];
+    for (const { paused, status, label } of states) {
+      const { body } = render(LiveRefreshControl, {
+        props: { paused, status, onToggle: () => {} },
+      });
+      const dots = body.match(/<span\b[^>]*\brounded-full\b[^>]*>/g) ?? [];
+      assert.equal(dots.length, 1, `expected one status dot for ${label}`);
+      assert.match(dots[0], /\baria-hidden="true"/);
+      assert.match(body, new RegExp(`<span>${label}</span>`));
+    }
+  });
 });
 
 describe("monitoring routes adopt LiveRefreshControl", () => {

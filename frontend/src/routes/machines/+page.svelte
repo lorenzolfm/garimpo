@@ -1,6 +1,11 @@
 <script lang="ts">
   import { invalidate } from "$app/navigation";
-  import { DataTable, LiveRefreshControl, type DataTableColumns } from "$lib/components/ui";
+  import {
+    AlertBanner,
+    DataTable,
+    LiveRefreshControl,
+    type DataTableColumns,
+  } from "$lib/components/ui";
   import { formatMib, workerStatusTone } from "$lib/machines";
   import { formatTime } from "$lib/runs";
   import type { PageData } from "./$types";
@@ -50,9 +55,7 @@
   </div>
 
   {#if data.problem}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      Could not list machines: {data.problem}
-    </p>
+    <AlertBanner tone="error">Could not list machines: {data.problem}</AlertBanner>
   {:else if data.workers.length === 0}
     <p class="text-sm text-zinc-400">
       No machines enrolled yet. Create a pairing token with

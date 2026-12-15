@@ -1,5 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { AlertBanner } from "$lib/components/ui";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
@@ -41,9 +42,7 @@
   </div>
 
   {#if data.problem}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      Could not list projects: {data.problem}
-    </p>
+    <AlertBanner tone="error">Could not list projects: {data.problem}</AlertBanner>
   {/if}
 
   {#if invisibleDeclared.length > 0}
@@ -69,9 +68,7 @@
   {/if}
 
   {#if form?.action === "run" && form.problem && !form.projectId}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      {form.problem}
-    </p>
+    <AlertBanner tone="error">{form.problem}</AlertBanner>
   {/if}
 
   {#if data.projects.length === 0 && !data.problem}

@@ -1,3 +1,5 @@
+export { default as AlertBanner } from "./AlertBanner.svelte";
+export { default as CopyButton } from "./CopyButton.svelte";
 export { default as DataTable } from "./DataTable.svelte";
 export type {
   DataTableAlign,
@@ -11,4 +13,6 @@ export { default as PageHeader } from "./PageHeader.svelte";
 export { default as SectionHeading } from "./SectionHeading.svelte";
 export { default as StatusBadge } from "./StatusBadge.svelte";
 export { default as SurfaceCard } from "./SurfaceCard.svelte";
+export type { AlertRole, AlertTone } from "./AlertBanner.svelte";
+export type { CopyButtonState } from "$lib/copy-button";
 export type { StatusSize, StatusTone } from "./StatusBadge.svelte";

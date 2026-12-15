@@ -2,13 +2,14 @@
   import { enhance } from "$app/forms";
   import { invalidateAll } from "$app/navigation";
   import { onDestroy, tick } from "svelte";
-  import { LiveRefreshControl } from "$lib/components/ui";
+  import { AlertBanner, LiveRefreshControl } from "$lib/components/ui";
   import {
     formatDuration,
     formatTime,
     isTerminalRun,
     shortSha,
     stateTone,
+    streamBadgeClass,
     type JobView,
     type LogChunkView,
     type LogStreamName,
@@ -21,6 +22,7 @@
     hasJobLogOutput,
     joinJobLogText,
     LogChunkDecoder,
+    segmentStreamBadge,
     type JobLog,
   } from "$lib/run-log";
   import {
@@ -42,7 +44,7 @@
   const PENDING_CHUNKS_MAX = 256;
   const LOG_CLASS =
     "max-h-[65vh] overflow-auto bg-zinc-950 px-4 py-3 font-mono text-xs leading-relaxed " +
-    "whitespace-pre-wrap break-all";
+    "whitespace-pre-wrap break-all focus-visible:-outline-offset-2";
 
   function placeholder(state: string): string {
     return state === "queued" ? "Waiting for a worker…" : "No output yet.";
@@ -437,14 +439,10 @@
   </div>
 
   {#if form?.problem}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      {form.problem}
-    </p>
+    <AlertBanner tone="error">{form.problem}</AlertBanner>
   {/if}
   {#each problems as message, index (index)}
-    <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      {message}
-    </p>
+    <AlertBanner tone="error">{message}</AlertBanner>
   {/each}
 
   {#each jobs as job (job.id)}
@@ -510,13 +508,17 @@
         <p class="border-b border-zinc-800 px-4 py-2 text-xs text-zinc-300">{job.summary}</p>
       {/if}
       <div class="relative">
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <pre
           bind:this={panes[job.id]}
-          tabindex="-1"
           onscroll={(event) => onScroll(job, event.currentTarget)}
           class={LOG_CLASS}
-          aria-label={`log of ${job.name}`}>{#if log}{#each log.segments as part, i (i)}<span
-                class={streamClass(part.stream)}>{part.text}</span
+          role="region"
+          aria-label={`log of ${job.name}`}
+          tabindex="0">{#if log}{#each log.segments as part, i (i)}{@const badge =
+                segmentStreamBadge(log.segments, i)}<span class={streamClass(part.stream)}
+                >{#if badge}<span class={streamBadgeClass(badge.stream)}>{badge.label}</span
+                  >{" "}{/if}{part.text}</span
               >{/each}{:else}<span class="text-fg-muted">{placeholder(job.state)}</span>{/if}</pre>
         {#if unfollowed[job.id]}
           <button
