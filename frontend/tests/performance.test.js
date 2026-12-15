@@ -259,6 +259,56 @@ describe("performance helpers", () => {
     assert.doesNotMatch(body, /role="slider"/);
   });
 
+  it("enforces metric-scope compatibility and builds deduplicated scope options", () => {
+    assert.deepEqual(perfLib.allowedScopeKindsForMetric("worker_utilisation"), ["machine"]);
+    assert.deepEqual(perfLib.allowedScopeKindsForMetric("run_duration_p50"), ["project"]);
+    assert.deepEqual(perfLib.allowedScopeKindsForMetric("run_duration_p95"), ["project"]);
+    assert.deepEqual(perfLib.allowedScopeKindsForMetric("job_duration_p95"), [
+      "project",
+      "check",
+      "machine",
+    ]);
+
+    assert.equal(perfLib.metricAllowsScopeKind("worker_utilisation", "machine"), true);
+    assert.equal(perfLib.metricAllowsScopeKind("worker_utilisation", "check"), false);
+    assert.equal(perfLib.metricAllowsScopeKind("run_duration_p95", "project"), true);
+    assert.equal(perfLib.metricAllowsScopeKind("run_duration_p95", "check"), false);
+
+    assert.deepEqual(perfLib.parseInsightScope("project"), { kind: "project" });
+    assert.deepEqual(perfLib.parseInsightScope("check:workerImage"), {
+      kind: "check",
+      name: "workerImage",
+    });
+    assert.deepEqual(perfLib.parseInsightScope("machine:homelab-2"), {
+      kind: "machine",
+      name: "homelab-2",
+    });
+    assert.equal(perfLib.parseInsightScope("invalid"), null);
+    assert.equal(perfLib.parseInsightScope("check:"), null);
+
+    const workerOpts = perfLib.buildScopeOptions(
+      "worker_utilisation",
+      "garimpo",
+      ["workerImage"],
+      ["homelab-2", "homelab-2", "mac-mini"],
+    );
+    assert.deepEqual(
+      workerOpts.map((o) => o.value),
+      ["machine:homelab-2", "machine:mac-mini"],
+    );
+
+    const runOpts = perfLib.buildScopeOptions(
+      "run_duration_p95",
+      "garimpo",
+      ["workerImage"],
+      ["homelab-2"],
+    );
+    assert.deepEqual(
+      runOpts.map((o) => o.value),
+      ["project"],
+    );
+  });
+
   it("assigns distinct non-color encodings to every insight state", () => {
     const states = perfLib.INSIGHT_STATES;
     assert.equal(states.length, 5);
@@ -506,6 +556,11 @@ describe("performance page", () => {
     assert.match(body, /3m 25s/);
     assert.match(body, /-50\.0%/);
     assert.match(body, /data-annotation="9"/);
+    assert.match(body, /href="\/runs\?project=garimpo"/);
+    assert.match(body, /href="\/projects"/);
+    assert.match(body, /href="\/machines"/);
+    assert.match(body, /New insight/);
+    assert.doesNotMatch(body, /garimpo admin insight create/);
     assert.doesNotMatch(body, /role="img"/);
     assert.doesNotMatch(body, /<svg[^>]*>[\s\S]*?<title>/);
     assert.match(body, /aria-hidden="true"/);
@@ -576,6 +631,70 @@ describe("performance page", () => {
     assert.match(body, /TRK tracking/);
     assert.match(body, /stroke-dasharray="6 2"/);
     assert.match(body, /stroke-dasharray="6 2 2 2"/);
+  });
+
+  it("renders unknown project fallback banner and all 16 selectable checks", () => {
+    const sixteenChecks = Array.from({ length: 16 }, (_, idx) => ({
+      checkName: `check-${idx + 1}`,
+      sampleCount: 100 - idx,
+      p50Seconds: 60 + idx,
+      p95Seconds: 120 + idx * 5,
+      infraFailures: 0,
+      codeFailures: 1,
+      evaluatedCommits: 20,
+      flakyCommits: 0,
+      daily: [{ date: "2026-12-13", sampleCount: 10, p50Seconds: 60, p95Seconds: 120 }],
+    }));
+
+    const { body } = render(performancePage, {
+      props: {
+        data: {
+          pageTitle: "Performance",
+          windowDays: 30,
+          state: {
+            kind: "ready",
+            selectedSlug: "garimpo",
+            unknownRequestedSlug: "nonexistent",
+            selectedCheck: null,
+            projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+            performance: {
+              project: { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" },
+              windowStart: "2026-11-14T00:00:00.000Z",
+              windowEnd: "2026-12-14T00:00:00.000Z",
+              summary: {
+                totalRuns: 10,
+                runP50Seconds: 100,
+                runP95Seconds: 200,
+                queueWaitP50Seconds: 2,
+                queueWaitP95Seconds: 8,
+                totalTerminalJobs: 160,
+                infraFailures: 0,
+                codeFailures: 2,
+                infraFailureRate: 0,
+                codeFailureRate: 2 / 160,
+                flakyPairs: 0,
+                evaluatedPairs: 10,
+                flakyRate: 0,
+              },
+              runDurationDaily: [],
+              checkDurationSeries: sixteenChecks,
+              queueWaitDaily: [],
+              workerUtilisation: [],
+              failureRateDaily: [],
+              flakyRateDaily: [],
+              flakyChecks: [],
+              insights: [],
+            },
+          },
+        },
+      },
+    });
+
+    assert.match(body, /Project 'nonexistent' not found\. Showing/);
+    assert.match(body, /garimpo/);
+    assert.match(body, /data-check-row="check-1"/);
+    assert.match(body, /data-check-row="check-9"/);
+    assert.match(body, /data-check-row="check-16"/);
   });
 
   it("renders all checks beyond 8 in the selector and activates selectedCheck on SSR", () => {

@@ -19,7 +19,16 @@ import type {
   ListRunsResponse,
   ListUndeclaredReposResponse,
 } from "$lib/proto/garimpo/v1/control";
-import type { Insight, Job, JobLogChunk, Project, Run, Worker } from "$lib/proto/garimpo/v1/types";
+import type {
+  Insight,
+  InsightMetricInput,
+  InsightScope,
+  Job,
+  JobLogChunk,
+  Project,
+  Run,
+  Worker,
+} from "$lib/proto/garimpo/v1/types";
 import {
   InsightMetric,
   JobKind,
@@ -755,4 +764,75 @@ export async function getProjectPerformance(
     windowDays,
   });
   return projectPerformanceView(response);
+}
+
+function insightMetricInput(metric: InsightMetricName): InsightMetricInput {
+  switch (metric) {
+    case "run_duration_p50":
+      return { metric: { oneofKind: "runDurationP50", runDurationP50: {} } };
+    case "run_duration_p95":
+      return { metric: { oneofKind: "runDurationP95", runDurationP95: {} } };
+    case "job_duration_p50":
+      return { metric: { oneofKind: "jobDurationP50", jobDurationP50: {} } };
+    case "job_duration_p95":
+      return { metric: { oneofKind: "jobDurationP95", jobDurationP95: {} } };
+    case "queue_wait_p50":
+      return { metric: { oneofKind: "queueWaitP50", queueWaitP50: {} } };
+    case "queue_wait_p95":
+      return { metric: { oneofKind: "queueWaitP95", queueWaitP95: {} } };
+    case "worker_utilisation":
+      return { metric: { oneofKind: "workerUtilisation", workerUtilisation: {} } };
+    case "failure_rate":
+      return { metric: { oneofKind: "failureRate", failureRate: {} } };
+    case "infra_failure_rate":
+      return { metric: { oneofKind: "infraFailureRate", infraFailureRate: {} } };
+    case "code_failure_rate":
+      return { metric: { oneofKind: "codeFailureRate", codeFailureRate: {} } };
+    case "flaky_rate":
+      return { metric: { oneofKind: "flakyRate", flakyRate: {} } };
+  }
+}
+
+function insightScopeInput(scope: InsightScopeView): InsightScope {
+  switch (scope.kind) {
+    case "project":
+      return { scope: { oneofKind: "project", project: {} } };
+    case "check":
+      return { scope: { oneofKind: "checkName", checkName: scope.name } };
+    case "machine":
+      return { scope: { oneofKind: "machineName", machineName: scope.name } };
+  }
+}
+
+export type CreateInsightParams = {
+  projectSlug: string;
+  metric: InsightMetricName;
+  scope: InsightScopeView;
+  title: string;
+  action: string;
+  githubIssueNumber?: number;
+  baselineDays?: number;
+  thresholdRatio?: number;
+  reflectWindowDays?: number;
+  reflectMinRuns?: number;
+};
+
+export async function createInsight(params: CreateInsightParams): Promise<InsightView> {
+  const client = control();
+  const response = await unary(client, client.createInsight, {
+    projectSlug: params.projectSlug,
+    metric: insightMetricInput(params.metric),
+    scope: insightScopeInput(params.scope),
+    title: params.title,
+    action: params.action,
+    githubIssueNumber: params.githubIssueNumber,
+    baselineDays: params.baselineDays,
+    thresholdRatio: params.thresholdRatio,
+    reflectWindowDays: params.reflectWindowDays,
+    reflectMinRuns: params.reflectMinRuns,
+  });
+  if (!response.insight) {
+    throw new Error("CreateInsight response missing insight payload");
+  }
+  return insightView(response.insight);
 }

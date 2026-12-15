@@ -1,6 +1,7 @@
 <script lang="ts">
   import { afterNavigate, goto, invalidate, replaceState } from "$app/navigation";
   import { navigating, page } from "$app/state";
+  import CreateInsightDrawer from "$lib/components/performance/CreateInsightDrawer.svelte";
   import TrendChart, { type ChartSeries } from "$lib/components/performance/TrendChart.svelte";
   import {
     buildAnnotations,
@@ -22,9 +23,9 @@
   } from "$lib/performance";
   import { workerStatusTone } from "$lib/machines";
   import { formatTime } from "$lib/runs";
-  import type { PageData } from "./$types";
+  import type { ActionData, PageData } from "./$types";
 
-  let { data }: { data: PageData } = $props();
+  let { data, form = null }: { data: PageData; form?: ActionData } = $props();
 
   const projectControls = $derived(
     data.state.kind === "ready" || data.state.kind === "performance_error" ? data.state : null,
@@ -51,6 +52,49 @@
       ? resolveActiveCheck(readyPerformance.checkDurationSeries, selectedCheckName)
       : null,
   );
+
+  const checkNames = $derived(readyPerformance?.checkDurationSeries.map((c) => c.checkName) ?? []);
+  const machineNames = $derived(readyPerformance?.workerUtilisation.map((w) => w.workerName) ?? []);
+
+  let drawerOpen = $state(false);
+  let drawerMetric = $state<InsightMetricName>("job_duration_p95");
+  let drawerScope = $state("project");
+  let drawerTriggerEl = $state<HTMLElement | null>(null);
+  let showFormFeedback = $state(true);
+
+  const formFailure = $derived(
+    showFormFeedback && form && "problem" in form && form.action === "createInsight" ? form : null,
+  );
+
+  $effect(() => {
+    if (form && "problem" in form && form.action === "createInsight") {
+      showFormFeedback = true;
+      drawerOpen = true;
+    }
+  });
+
+  function openDrawer(
+    metric: InsightMetricName,
+    scope: string,
+    trigger: HTMLElement | null = null,
+  ): void {
+    showFormFeedback = false;
+    drawerMetric = metric;
+    drawerScope = scope;
+    drawerTriggerEl = trigger;
+    drawerOpen = true;
+  }
+
+  function closeDrawer(): void {
+    drawerOpen = false;
+    const trigger = drawerTriggerEl;
+    drawerTriggerEl = null;
+    trigger?.focus();
+  }
+
+  function handleInsightCreated(): void {
+    closeDrawer();
+  }
 
   let retrying = $state(false);
   const isPending = $derived(navigating.to?.route.id === "/performance" || retrying);
@@ -341,9 +385,51 @@
             </button>
           {/each}
         </div>
+        <a
+          href={`/runs?project=${encodeURIComponent(projectControls.selectedSlug)}`}
+          class="inline-flex items-center gap-1.5 rounded-control border border-border-default
+                 bg-surface px-3 py-1.5 text-xs font-medium text-fg-primary transition-colors
+                 hover:border-border-strong hover:text-accent"
+        >
+          <span>View runs</span>
+          <span aria-hidden="true">→</span>
+        </a>
+
+        <a
+          href="/projects"
+          class="inline-flex items-center rounded-control border border-border-default bg-surface
+                 px-3 py-1.5 text-xs font-medium text-fg-secondary transition-colors
+                 hover:border-border-strong hover:text-fg-primary"
+        >
+          Projects
+        </a>
       {/if}
     </div>
   </div>
+
+  {#if projectControls?.unknownRequestedSlug}
+    <div
+      role="status"
+      class="flex items-center gap-2.5 rounded-control border border-accent/30 bg-accent/10 px-3.5
+             py-2 text-xs text-accent"
+    >
+      <svg
+        class="h-4 w-4 shrink-0"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.6"
+        aria-hidden="true"
+      >
+        <circle cx="8" cy="8" r="6.5" />
+        <path d="M8 7v4M8 5h.01" stroke-linecap="round" />
+      </svg>
+      <span>
+        Project '{projectControls.unknownRequestedSlug}' not found. Showing
+        <span class="font-mono font-semibold">{projectControls.selectedSlug}</span> instead.
+      </span>
+    </div>
+  {/if}
 
   {#if data.state.kind === "projects_error" || data.state.kind === "performance_error"}
     {@const activeProblem =
@@ -373,6 +459,12 @@
   {:else if data.state.kind === "empty"}
     <p class="text-sm text-fg-secondary">
       No projects registered yet. Once a project has runs, CI performance trends will appear here.
+      <a
+        href="/projects"
+        class="ml-1 text-accent underline underline-offset-4 hover:text-accent-hover"
+      >
+        Manage projects
+      </a>
     </p>
   {:else}
     {@const perf = data.state.performance}
@@ -483,6 +575,7 @@
             <h2 class="text-lg font-semibold text-fg-primary">Checks</h2>
             <p class="text-xs text-fg-secondary">
               Job duration p50/p95, failure breakdown, and flaky commits per check (slowest first).
+              Select any check to inspect its daily trend.
             </p>
           </div>
           {#if activeCheck !== null}
@@ -533,25 +626,46 @@
                   <th class="px-4 py-2.5">infra fails</th>
                   <th class="px-4 py-2.5">code fails</th>
                   <th class="px-4 py-2.5">flaky</th>
+                  <th class="px-4 py-2.5 text-right">action</th>
                 </tr>
               </thead>
               <tbody class="divide-y divide-border-subtle bg-surface">
-                {#each perf.checkDurationSeries as check (check.checkName)}
+                {#each perf.checkDurationSeries as check, idx (check.checkName)}
                   {@const isActive = activeCheck?.checkName === check.checkName}
-                  <tr class={isActive ? "bg-accent/10" : "hover:bg-surface-elevated/60"}>
+                  <tr
+                    data-check-row={check.checkName}
+                    data-selected={isActive ? "true" : undefined}
+                    onclick={() => selectCheck(check.checkName)}
+                    class={`cursor-pointer transition-colors ${
+                      isActive ? "bg-accent/10" : "hover:bg-surface-elevated/60"
+                    }`}
+                  >
                     <td
                       class={`px-4 py-2.5 font-mono font-medium ${
                         isActive ? "border-l-2 border-l-accent pl-3.5" : ""
                       }`}
                     >
-                      <button
-                        type="button"
-                        aria-pressed={isActive}
-                        onclick={() => selectCheck(check.checkName)}
-                        class={checkRowButtonClass(isActive)}
-                      >
-                        {check.checkName}
-                      </button>
+                      <div class="flex items-center gap-2">
+                        <button
+                          type="button"
+                          aria-pressed={isActive}
+                          onclick={(event) => {
+                            event.stopPropagation();
+                            selectCheck(check.checkName);
+                          }}
+                          class={checkRowButtonClass(isActive)}
+                        >
+                          {check.checkName}
+                        </button>
+                        {#if isActive}
+                          <span
+                            class="rounded border border-accent/30 bg-accent/15 px-1.5 py-0.5
+                                   font-mono text-[10px] text-accent"
+                          >
+                            rank {idx + 1}
+                          </span>
+                        {/if}
+                      </div>
                     </td>
                     <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
                       {check.sampleCount}
@@ -579,6 +693,29 @@
                         0
                       {/if}
                     </td>
+                    <td class="px-4 py-2.5 text-right">
+                      <button
+                        type="button"
+                        onclick={(event) => {
+                          event.stopPropagation();
+                          selectCheck(check.checkName);
+                          openDrawer(
+                            "job_duration_p95",
+                            `check:${check.checkName}`,
+                            event.currentTarget,
+                          );
+                        }}
+                        class={`rounded-control border px-2.5 py-1 text-xs font-medium
+                                transition-colors ${
+                                  isActive
+                                    ? "border-accent/40 bg-accent/15 text-accent hover:bg-accent/25"
+                                    : "border-border-default bg-surface text-fg-secondary " +
+                                      "hover:border-border-strong hover:text-fg-primary"
+                                }`}
+                      >
+                        Track
+                      </button>
+                    </td>
                   </tr>
                 {/each}
               </tbody>
@@ -588,11 +725,22 @@
       </div>
 
       <div class="space-y-4">
-        <div>
-          <h2 class="text-lg font-semibold text-fg-primary">Worker utilisation</h2>
-          <p class="text-xs text-fg-secondary">
-            Fraction of available worker slot-time spent executing jobs per machine.
-          </p>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-lg font-semibold text-fg-primary">Worker utilisation</h2>
+            <p class="text-xs text-fg-secondary">
+              Fraction of available worker slot-time spent executing jobs per machine.
+            </p>
+          </div>
+          <a
+            href="/machines"
+            class="inline-flex items-center gap-1 rounded-control border border-border-default
+                   bg-surface px-3 py-1.5 text-xs font-medium text-fg-secondary transition-colors
+                   hover:border-border-strong hover:text-fg-primary"
+          >
+            <span>View machines</span>
+            <span aria-hidden="true">→</span>
+          </a>
         </div>
 
         {#if perf.workerUtilisation.length === 0}
@@ -620,13 +768,19 @@
                   <th class="px-4 py-2.5">slots</th>
                   <th class="px-4 py-2.5">busy time</th>
                   <th class="px-4 py-2.5">utilisation</th>
+                  <th class="px-4 py-2.5 text-right">action</th>
                 </tr>
               </thead>
               <tbody class="divide-y divide-border-subtle bg-surface">
                 {#each perf.workerUtilisation as worker (worker.workerId)}
                   <tr class="hover:bg-surface-elevated/60">
                     <td class="px-4 py-2.5 font-mono font-semibold text-fg-primary">
-                      {worker.workerName}
+                      <a
+                        href="/machines"
+                        class="underline-offset-4 transition-colors hover:text-accent hover:underline"
+                      >
+                        {worker.workerName}
+                      </a>
                     </td>
                     <td class="px-4 py-2.5">
                       <span
@@ -646,6 +800,23 @@
                     <td class="px-4 py-2.5 font-mono text-xs text-emerald-300">
                       {formatPercent(worker.overallUtilisation)}
                     </td>
+                    <td class="px-4 py-2.5 text-right">
+                      <button
+                        type="button"
+                        onclick={(event) => {
+                          openDrawer(
+                            "worker_utilisation",
+                            `machine:${worker.workerName}`,
+                            event.currentTarget,
+                          );
+                        }}
+                        class="rounded-control border border-border-default bg-surface px-2.5 py-1
+                               text-xs font-medium text-fg-secondary transition-colors
+                               hover:border-border-strong hover:text-fg-primary"
+                      >
+                        Track
+                      </button>
+                    </td>
                   </tr>
                 {/each}
               </tbody>
@@ -655,12 +826,27 @@
       </div>
 
       <div class="space-y-4">
-        <div>
-          <h2 class="text-lg font-semibold text-fg-primary">Tracked insights</h2>
-          <p class="text-xs text-fg-secondary">
-            Changes tracked against their baseline metric. Create one via
-            <code class="font-mono text-fg-primary">garimpo admin insight create</code>.
-          </p>
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-lg font-semibold text-fg-primary">Tracked insights</h2>
+            <p class="text-xs text-fg-secondary">
+              Changes tracked against their baseline metric and evaluated after deployment.
+            </p>
+          </div>
+          <button
+            type="button"
+            onclick={(event) => {
+              const defaultScope = activeCheck ? `check:${activeCheck.checkName}` : "project";
+              const defaultMetric: InsightMetricName = activeCheck
+                ? "job_duration_p95"
+                : "run_duration_p95";
+              openDrawer(defaultMetric, defaultScope, event.currentTarget);
+            }}
+            class="rounded-control bg-accent px-3.5 py-1.5 text-xs font-semibold text-canvas
+                   transition-colors hover:bg-accent-hover"
+          >
+            New insight
+          </button>
         </div>
 
         {#if insights.length === 0}
@@ -763,5 +949,19 @@
         {/if}
       </div>
     </div>
+
+    <CreateInsightDrawer
+      open={drawerOpen}
+      projectSlug={perf.project.slug}
+      {checkNames}
+      {machineNames}
+      initialMetric={drawerMetric}
+      initialScope={drawerScope}
+      initialValues={formFailure?.values ?? null}
+      fieldErrors={formFailure?.fieldErrors ?? {}}
+      problem={formFailure?.problem ?? null}
+      onclose={closeDrawer}
+      oncreated={handleInsightCreated}
+    />
   {/if}
 </section>
