@@ -237,39 +237,53 @@ async fn cache_socket_serves_signed_narinfo_and_nar_and_public_key_cli_matches()
 struct NixEnv {
     path_env: String,
     home: String,
+    conf_dir: String,
     state_dir: String,
     log_dir: String,
     xdg_cache: String,
-    conf_dir: String,
+    xdg_config: String,
 }
 
 impl NixEnv {
     fn new(root: &std::path::Path) -> Self {
         let home = root.join("home");
+        let conf_dir = root.join("nix-conf");
         let state_dir = root.join("nix-state");
         let log_dir = root.join("nix-log");
         let xdg_cache = root.join("xdg-cache");
-        let conf_dir = root.join("nix-conf");
-        for dir in [&home, &state_dir, &log_dir, &xdg_cache, &conf_dir] {
+        let xdg_config = root.join("xdg-config");
+        for dir in [&home, &conf_dir, &state_dir, &log_dir, &xdg_cache, &xdg_config] {
             std::fs::create_dir_all(dir).unwrap();
         }
+        std::fs::write(
+            conf_dir.join("nix.conf"),
+            concat!(
+                "substituters =\n",
+                "extra-substituters =\n",
+                "trusted-public-keys =\n",
+                "extra-trusted-public-keys =\n",
+            ),
+        )
+        .unwrap();
         Self {
             path_env: host_path_env(),
             home: home.to_str().unwrap().to_owned(),
+            conf_dir: conf_dir.to_str().unwrap().to_owned(),
             state_dir: state_dir.to_str().unwrap().to_owned(),
             log_dir: log_dir.to_str().unwrap().to_owned(),
             xdg_cache: xdg_cache.to_str().unwrap().to_owned(),
-            conf_dir: conf_dir.to_str().unwrap().to_owned(),
+            xdg_config: xdg_config.to_str().unwrap().to_owned(),
         }
     }
 
     fn apply(&self, cmd: &mut tokio::process::Command) {
         cmd.env("PATH", &self.path_env)
             .env("HOME", &self.home)
+            .env("NIX_CONF_DIR", &self.conf_dir)
             .env("NIX_STATE_DIR", &self.state_dir)
             .env("NIX_LOG_DIR", &self.log_dir)
             .env("XDG_CACHE_HOME", &self.xdg_cache)
-            .env("NIX_CONF_DIR", &self.conf_dir)
+            .env("XDG_CONFIG_HOME", &self.xdg_config)
             .env("NIX_USER_CONF_FILES", "")
             .env("NIX_CONFIG", NIX_CONFIG_WITHOUT_SUBSTITUTERS);
     }
@@ -640,6 +654,12 @@ async fn nix_build_fetches_imported_closure_handles_404_and_rejects_tampering() 
         "path-info",
         "--store",
         &substituter,
+        "--option",
+        "substituters",
+        "",
+        "--option",
+        "substitute",
+        "false",
         UNKNOWN_PATH,
     ]);
     let missing_out =
@@ -651,7 +671,7 @@ async fn nix_build_fetches_imported_closure_handles_404_and_rejects_tampering() 
         "unexpected stderr for 404 path-info: {missing_stderr}"
     );
     assert!(
-        !missing_stderr.contains("500"),
+        !missing_stderr.contains("500") && !missing_stderr.contains("unable to download"),
         "404 must not look like server error: {missing_stderr}"
     );
 

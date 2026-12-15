@@ -1,6 +1,8 @@
 pub const LIST_LIMIT_DEFAULT: u16 = 50;
-pub const LIST_LIMIT_MAX: u16 = 250;
+pub const LIST_LIMIT_MAX: u16 = database::queries::ci_runs::LIST_RUNS_LIMIT_MAX;
 const REAP_BATCH: std::num::NonZeroU16 = std::num::NonZeroU16::new(32).unwrap();
+
+const _: () = assert!(LIST_LIMIT_DEFAULT >= 1 && LIST_LIMIT_DEFAULT <= LIST_LIMIT_MAX);
 
 pub async fn trigger_run(
     pool: &database::Pool,
@@ -35,10 +37,17 @@ pub async fn get_run(
 pub async fn list_runs(
     pool: &database::Pool,
     project_id: Option<database::types::ProjectId>,
+    before_id: Option<database::types::RunId>,
     limit: std::num::NonZeroU16,
-) -> Result<Vec<database::queries::ci_runs::RunRecord>, database::Error> {
+) -> Result<database::Page<database::queries::ci_runs::RunRecord>, database::Error> {
+    assert!(
+        limit.get() <= LIST_LIMIT_MAX,
+        "list_runs limit {} exceeds {}",
+        limit.get(),
+        LIST_LIMIT_MAX,
+    );
     pool.read(async move |connection| {
-        database::queries::ci_runs::list_runs(connection, project_id, limit).await
+        database::queries::ci_runs::list_runs(connection, project_id, before_id, limit).await
     })
     .await
 }

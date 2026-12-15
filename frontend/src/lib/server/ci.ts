@@ -7,9 +7,16 @@ import type {
   InsightView,
   ProjectPerformanceView,
 } from "$lib/performance";
-import type { LogChunkView, LogStreamName, JobView, RunView } from "$lib/runs";
+import {
+  RUNS_SHOW_MAX,
+  type JobView,
+  type LogChunkView,
+  type LogStreamName,
+  type RunView,
+} from "$lib/runs";
 import type {
   GetProjectPerformanceResponse,
+  ListRunsResponse,
   ListUndeclaredReposResponse,
 } from "$lib/proto/garimpo/v1/control";
 import type { Insight, Job, JobLogChunk, Project, Run, Worker } from "$lib/proto/garimpo/v1/types";
@@ -26,13 +33,16 @@ import {
   WorkerStatus,
 } from "$lib/proto/garimpo/v1/types";
 import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
-import { control, unary } from "$lib/server/grpc";
+import { control, invariant, unary } from "$lib/server/grpc";
 import { status as GrpcStatus, type ServiceError } from "@grpc/grpc-js";
 
 export const MANUAL_JOB_NAME = "flake-check";
 export const PROJECTS_LIMIT = 200;
-export const RUNS_LIMIT = 50;
+export const RUNS_FETCH_MAX = 250;
+export const RUNS_LOAD_TIMEOUT_MS = 30_000;
 export const WORKERS_LIMIT = 200;
+
+const RUNS_PAGE_TIMEOUT_MS = 5_000;
 
 const GITHUB_API = "https://api.github.com";
 const GITHUB_TIMEOUT_MS = 10_000;
@@ -228,6 +238,67 @@ export async function listWorkers(): Promise<Worker[]> {
   const client = control();
   const response = await unary(client, client.listWorkers, { limit: WORKERS_LIMIT });
   return response.workers;
+}
+
+export type RunsPageFetcher = (
+  request: { limit: number; beforeId?: bigint },
+  timeoutMs: number,
+) => Promise<ListRunsResponse>;
+
+export async function collectRunsPages(
+  show: number,
+  fetchPage: RunsPageFetcher,
+  nowMs: () => number = Date.now,
+): Promise<{ runs: Run[]; hasOlder: boolean }> {
+  invariant(
+    Number.isInteger(show) && show >= 1 && show <= RUNS_SHOW_MAX,
+    `show must be an integer in 1..=${RUNS_SHOW_MAX}`,
+  );
+  const pagesMax = Math.ceil(show / RUNS_FETCH_MAX);
+  const deadlineMs = nowMs() + RUNS_LOAD_TIMEOUT_MS;
+  const runs: Run[] = [];
+  let beforeId: bigint | undefined = undefined;
+  let hasOlder = true;
+
+  for (let page = 0; hasOlder && runs.length < show; page += 1) {
+    invariant(page < pagesMax, "ListRuns paging exceeded page bound");
+    const remainingMs = Math.floor(deadlineMs - nowMs());
+    if (remainingMs <= 0) {
+      throw new Error("ListRuns timed out while loading runs");
+    }
+    const limit = Math.min(RUNS_FETCH_MAX, show - runs.length);
+    invariant(limit >= 1 && limit <= RUNS_FETCH_MAX, "ListRuns limit out of range");
+    const response = await fetchPage(
+      { limit, beforeId },
+      Math.min(RUNS_PAGE_TIMEOUT_MS, remainingMs),
+    );
+    invariant(
+      response.runs.length <= limit,
+      `ListRuns returned ${response.runs.length} runs for limit ${limit}`,
+    );
+    let previousId: bigint | undefined = beforeId;
+    for (const run of response.runs) {
+      invariant(run.id > 0n, "ListRuns returned non-positive run id");
+      if (previousId !== undefined) {
+        invariant(run.id < previousId, "ListRuns runs must be strictly descending by id");
+      }
+      previousId = run.id;
+    }
+    const nextBeforeId = response.nextBeforeId;
+    if (nextBeforeId !== undefined) {
+      invariant(response.runs.length === limit, "ListRuns set next_before_id on a short page");
+      invariant(
+        nextBeforeId === previousId,
+        "ListRuns next_before_id must equal the last run id in the page",
+      );
+    }
+    runs.push(...response.runs);
+    beforeId = nextBeforeId;
+    hasOlder = nextBeforeId !== undefined;
+  }
+
+  invariant(runs.length <= show, "ListRuns returned more runs than requested");
+  return { runs, hasOlder };
 }
 
 function workerCapabilities(worker: Worker): string[] {
