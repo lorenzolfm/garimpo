@@ -7,7 +7,7 @@
     isTerminalRun,
     shortSha,
     stateTone,
-    streamLabel,
+    streamBadgeClass,
     type JobView,
     type LogChunkView,
     type LogStreamName,
@@ -20,6 +20,7 @@
     hasJobLogOutput,
     joinJobLogText,
     LogChunkDecoder,
+    segmentStreamBadge,
     type JobLog,
   } from "$lib/run-log";
   import {
@@ -287,16 +288,6 @@
         return "text-zinc-100";
     }
   }
-
-  function streamBadgeClass(stream: LogStreamName): string {
-    const base = "inline-block rounded border px-1.5 py-px text-[11px] font-medium leading-tight";
-    switch (stream) {
-      case "system":
-        return `${base} border-amber-500/40 bg-amber-500/10 text-amber-300`;
-      default:
-        return `${base} border-zinc-700 bg-zinc-900 text-zinc-300`;
-    }
-  }
 </script>
 
 <svelte:window onkeydown={handleWindowKeydown} />
@@ -503,11 +494,9 @@
           class={LOG_CLASS}
           role="region"
           aria-label={`log of ${job.name}`}
-          tabindex="0">{#if log}{#each log.segments as part, i (i)}{@const label =
-                i === 0 || log.segments[i - 1]?.stream !== part.stream
-                  ? streamLabel(part.stream)
-                  : null}<span class={streamClass(part.stream)}
-                >{#if label}<span class={streamBadgeClass(part.stream)}>{label}</span
+          tabindex="0">{#if log}{#each log.segments as part, i (i)}{@const badge =
+                segmentStreamBadge(log.segments, i)}<span class={streamClass(part.stream)}
+                >{#if badge}<span class={streamBadgeClass(badge.stream)}>{badge.label}</span
                   >{" "}{/if}{part.text}</span
               >{/each}{:else}<span class="text-fg-muted">{placeholder(job.state)}</span>{/if}</pre>
         {#if unfollowed[job.id]}

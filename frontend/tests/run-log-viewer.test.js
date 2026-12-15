@@ -3,28 +3,37 @@ import { readFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
 import { createServer } from "vite";
 
-/** @type {import("vite").ViteDevServer} */
+/** @type {import("vite").ViteDevServer | undefined} */
 let vite;
 /** @type {typeof import("svelte/server").render} */
 let render;
-/** @type {typeof import("../src/lib/runs").streamLabel} */
-let streamLabel;
+/** @type {typeof import("../src/lib/runs")} */
+let runs;
+/** @type {typeof import("../src/lib/run-log")} */
+let runLog;
 /** @type {import("svelte").Component<any>} */
 let runDetailPage;
 
 before(async () => {
   vite = await createServer({
     logLevel: "error",
-    server: { middlewareMode: true, hmr: false },
+    server: { middlewareMode: true, hmr: false, ws: false },
     appType: "custom",
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
-  ({ streamLabel } = await vite.ssrLoadModule("/src/lib/runs.ts"));
+  runs = /** @type {typeof import("../src/lib/runs")} */ (
+    await vite.ssrLoadModule("/src/lib/runs.ts")
+  );
+  runLog = /** @type {typeof import("../src/lib/run-log")} */ (
+    await vite.ssrLoadModule("/src/lib/run-log.ts")
+  );
   runDetailPage = (await vite.ssrLoadModule("/src/routes/runs/[id]/+page.svelte")).default;
 });
 
 after(async () => {
-  await vite.close();
+  if (vite !== undefined) {
+    await vite.close();
+  }
 });
 
 const baseRun = {
@@ -56,11 +65,82 @@ const baseJob = {
   finishedAt: null,
 };
 
-describe("streamLabel", () => {
-  it("returns explicit text badges for stderr and system and null for stdout", () => {
-    assert.equal(streamLabel("stderr"), "[stderr]");
-    assert.equal(streamLabel("system"), "[system]");
-    assert.equal(streamLabel("stdout"), null);
+describe("stream badges", () => {
+  it("returns typed badges and labels for stderr and system and null for stdout", () => {
+    assert.deepEqual(runs.streamBadge("stderr"), { stream: "stderr", label: "[stderr]" });
+    assert.deepEqual(runs.streamBadge("system"), { stream: "system", label: "[system]" });
+    assert.equal(runs.streamBadge("stdout"), null);
+
+    assert.equal(runs.streamLabel("stderr"), "[stderr]");
+    assert.equal(runs.streamLabel("system"), "[system]");
+    assert.equal(runs.streamLabel("stdout"), null);
+
+    assert.throws(
+      () => runs.streamBadge(/** @type {any} */ ("unknown")),
+      /unexpected LogStreamName/,
+    );
+    assert.throws(
+      () => runs.streamLabel(/** @type {any} */ ("unknown")),
+      /unexpected LogStreamName/,
+    );
+  });
+
+  it("styles badged streams with non-wrapping badges and rejects non-badged streams", () => {
+    const stderrClass = runs.streamBadgeClass("stderr");
+    const systemClass = runs.streamBadgeClass("system");
+
+    assert.match(stderrClass, /\bwhitespace-nowrap\b/);
+    assert.match(stderrClass, /\btext-zinc-300\b/);
+    assert.match(systemClass, /\bwhitespace-nowrap\b/);
+    assert.match(systemClass, /\btext-amber-300\b/);
+
+    assert.throws(
+      () => runs.streamBadgeClass(/** @type {any} */ ("stdout")),
+      /unexpected LogStreamName/,
+    );
+    assert.throws(
+      () => runs.streamBadgeClass(/** @type {any} */ ("toString")),
+      /unexpected LogStreamName/,
+    );
+  });
+
+  it("suppresses repeated badges across bounded same-stream segments", () => {
+    /** @type {import("../src/lib/run-log").LogSegment[]} */
+    const segments = [];
+    runLog.appendSegment(segments, "stderr", "aaaa", 4);
+    runLog.appendSegment(segments, "stderr", "bbbb", 4);
+    runLog.appendSegment(segments, "system", "cccc", 4);
+    runLog.appendSegment(segments, "system", "dddd", 4);
+    runLog.appendSegment(segments, "stdout", "eeee", 4);
+    runLog.appendSegment(segments, "stdout", "ffff", 4);
+    runLog.appendSegment(segments, "stderr", "gggg", 4);
+
+    assert.equal(segments.length, 7);
+    const badges = segments.map((_, index) => runLog.segmentStreamBadge(segments, index));
+    assert.deepEqual(badges, [
+      { stream: "stderr", label: "[stderr]" },
+      null,
+      { stream: "system", label: "[system]" },
+      null,
+      null,
+      null,
+      { stream: "stderr", label: "[stderr]" },
+    ]);
+  });
+
+  it("rejects out-of-bounds, non-integer, and corrupt segment badge lookups", () => {
+    /** @type {import("../src/lib/run-log").LogSegment[]} */
+    const segments = [{ stream: "stderr", text: "boom\n" }];
+    assert.throws(() => runLog.segmentStreamBadge(segments, -1), /out of bounds/);
+    assert.throws(() => runLog.segmentStreamBadge(segments, 1), /out of bounds/);
+    assert.throws(() => runLog.segmentStreamBadge(segments, 0.5), /out of bounds/);
+    assert.throws(() => runLog.segmentStreamBadge([], 0), /out of bounds/);
+
+    const corrupt = [
+      { stream: /** @type {any} */ ("bogus"), text: "a" },
+      { stream: /** @type {any} */ ("bogus"), text: "b" },
+    ];
+    assert.throws(() => runLog.segmentStreamBadge(corrupt, 1), /unexpected LogStreamName/);
   });
 });
 
@@ -108,7 +188,7 @@ describe("run log viewer", () => {
       new URL("../src/routes/runs/[id]/+page.svelte", import.meta.url),
       "utf8",
     );
-    const dotSpans = source.match(/<span\b[^>]*>●<\/span>/g) ?? [];
+    const dotSpans = source.match(/<span\b[^>]*>\s*●\s*<\/span>/g) ?? [];
     assert.equal(dotSpans.length, 2, "expected live and reconnecting status dot spans");
     for (const span of dotSpans) {
       assert.match(span, /\baria-hidden="true"/);

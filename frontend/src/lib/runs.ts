@@ -28,15 +28,45 @@ export type JobView = {
 };
 
 export type LogStreamName = "stdout" | "stderr" | "system";
+export type BadgedLogStreamName = Exclude<LogStreamName, "stdout">;
 
-export function streamLabel(stream: LogStreamName): string | null {
+export type LogStreamBadge =
+  | { readonly stream: "stderr"; readonly label: "[stderr]" }
+  | { readonly stream: "system"; readonly label: "[system]" };
+
+const STREAM_BADGE_BASE_CLASS =
+  "inline-block whitespace-nowrap rounded border px-1.5 py-px text-[11px] font-medium " +
+  "leading-tight";
+
+function assertNeverLogStream(stream: never): never {
+  throw new Error(`Invariant violation: unexpected LogStreamName ${String(stream)}`);
+}
+
+export function streamBadge(stream: LogStreamName): LogStreamBadge | null {
+  switch (stream) {
+    case "stdout":
+      return null;
+    case "stderr":
+      return { stream: "stderr", label: "[stderr]" };
+    case "system":
+      return { stream: "system", label: "[system]" };
+    default:
+      return assertNeverLogStream(stream);
+  }
+}
+
+export function streamLabel(stream: LogStreamName): LogStreamBadge["label"] | null {
+  return streamBadge(stream)?.label ?? null;
+}
+
+export function streamBadgeClass(stream: BadgedLogStreamName): string {
   switch (stream) {
     case "stderr":
-      return "[stderr]";
+      return `${STREAM_BADGE_BASE_CLASS} border-zinc-700 bg-zinc-900 text-zinc-300`;
     case "system":
-      return "[system]";
+      return `${STREAM_BADGE_BASE_CLASS} border-amber-500/40 bg-amber-500/10 text-amber-300`;
     default:
-      return null;
+      return assertNeverLogStream(stream);
   }
 }
 
