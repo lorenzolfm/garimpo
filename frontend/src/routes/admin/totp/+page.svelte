@@ -7,7 +7,16 @@
 
   let { form }: { form: ActionData } = $props();
 
-  let enrollment = $state<EnrollmentData | null>(null);
+  let persistedEnrollment = $state<EnrollmentData | null>(null);
+  const enrollment = $derived.by((): EnrollmentData | null => {
+    if (form?.enrollment) {
+      return form.enrollment;
+    }
+    if (form?.recoveryCodes || form?.removed || form?.alreadyEnabled) {
+      return null;
+    }
+    return persistedEnrollment;
+  });
   let removeSecondFactorKind = $state<"totp" | "recovery">("totp");
   let enrolling = $state(false);
   let confirming = $state(false);
@@ -17,9 +26,9 @@
 
   $effect(() => {
     if (form?.enrollment) {
-      enrollment = form.enrollment;
+      persistedEnrollment = form.enrollment;
     } else if (form?.recoveryCodes || form?.removed || form?.alreadyEnabled) {
-      enrollment = null;
+      persistedEnrollment = null;
     }
     if (form?.removeSecondFactorKind) {
       removeSecondFactorKind = form.removeSecondFactorKind;
@@ -181,7 +190,8 @@
                 <button
                   type="button"
                   onclick={() => copyText("secret", enrollment?.secret ?? "")}
-                  class="text-xs text-amber-400 hover:text-amber-300"
+                  class="inline-flex min-h-9 items-center rounded px-2 text-xs font-medium
+                         text-amber-400 transition-colors hover:bg-zinc-800/60 hover:text-amber-300"
                 >
                   {copiedLabel === "secret" ? "Copied" : "Copy secret"}
                 </button>
@@ -203,7 +213,8 @@
               <button
                 type="button"
                 onclick={() => copyText("uri", enrollment?.otpauthUri ?? "")}
-                class="text-xs text-amber-400 hover:text-amber-300"
+                class="inline-flex min-h-9 items-center rounded px-2 text-xs font-medium
+                       text-amber-400 transition-colors hover:bg-zinc-800/60 hover:text-amber-300"
               >
                 {copiedLabel === "uri" ? "Copied" : "Copy URI"}
               </button>

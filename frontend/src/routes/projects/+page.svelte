@@ -108,10 +108,11 @@
                 </span>
               {/if}
             </div>
-            <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-zinc-400">
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-secondary">
               <a
                 href={`https://github.com/${project.repository}`}
-                class="font-mono text-zinc-300 hover:text-zinc-100"
+                class="inline-flex min-h-7 items-center py-1 font-mono text-fg-secondary
+                       hover:text-fg-primary"
                 rel="noreferrer"
                 target="_blank">{project.repository}</a
               >
@@ -157,7 +158,6 @@
           <form
             method="POST"
             action="?/run"
-            class="flex flex-wrap items-end gap-2"
             use:enhance={() => {
               pending = project.id;
               return async ({ update }) => {
@@ -167,28 +167,34 @@
             }}
           >
             <input type="hidden" name="projectId" value={project.id} />
-            <label class="flex flex-col gap-1 text-[11px] text-fg-secondary">
-              branch
-              <input name="branch" value="main" required class={`${inputClass} w-32`} />
-            </label>
-            <label class="flex flex-col gap-1 text-[11px] text-fg-secondary">
-              commit (optional)
-              <input
-                name="sha"
-                placeholder="branch head"
-                pattern={"[0-9a-fA-F]{40}"}
-                class={`${inputClass} w-44`}
-              />
-            </label>
-            <button
-              type="submit"
-              disabled={pending !== null || !project.enabled || !project.appVisible}
-              class="rounded bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950
-                     transition-colors hover:bg-amber-300 disabled:cursor-not-allowed
-                     disabled:opacity-50"
-            >
-              {pending === project.id ? "Queuing…" : "Run now"}
-            </button>
+            <fieldset class="flex min-w-0 flex-wrap items-end gap-2 border-0 p-0">
+              <legend class="sr-only">Run {project.slug}</legend>
+              <label class="flex flex-col gap-1 text-[11px] text-fg-secondary">
+                branch
+                <input name="branch" value="main" required class={`${inputClass} w-32`} />
+              </label>
+              <label class="flex flex-col gap-1 text-[11px] text-fg-secondary">
+                commit (optional)
+                <input
+                  name="sha"
+                  placeholder="branch head"
+                  pattern={"[0-9a-fA-F]{40}"}
+                  class={`${inputClass} w-44`}
+                />
+              </label>
+              <button
+                type="submit"
+                disabled={pending !== null || !project.enabled || !project.appVisible}
+                aria-label={pending === project.id
+                  ? `Queuing… ${project.slug}`
+                  : `Run now for ${project.slug}`}
+                class="rounded bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950
+                       transition-colors hover:bg-amber-300 disabled:cursor-not-allowed
+                       disabled:opacity-50"
+              >
+                {pending === project.id ? "Queuing…" : "Run now"}
+              </button>
+            </fieldset>
           </form>
         </li>
       {/each}
