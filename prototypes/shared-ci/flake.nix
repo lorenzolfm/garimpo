@@ -7,8 +7,8 @@
 
   outputs =
     {
-      self,
       nixpkgs,
+      ...
     }:
     let
       systems = [
@@ -163,287 +163,311 @@
           pkgs = nixpkgs.legacyPackages.${system};
           ciLib = libFor pkgs;
 
-          nixCiRun = pkgs.writeShellApplication {
-            name = "nix-ci-run";
-            runtimeInputs = [
-              pkgs.attic-client
-              pkgs.coreutils
-              pkgs.jq
-              pkgs.nix
-              pkgs.nix-fast-build
-            ];
-            text = ''
-              usage() {
-                cat <<'EOF'
-              usage: nix-ci-run [options]
+          mkNixCiRun =
+            nixFastBuildPkg:
+            pkgs.writeShellApplication {
+              name = "nix-ci-run";
+              runtimeInputs = [
+                pkgs.attic-client
+                pkgs.coreutils
+                pkgs.jq
+                pkgs.nix
+                nixFastBuildPkg
+              ];
+              text = ''
+                usage() {
+                  cat <<'EOF'
+                usage: nix-ci-run [options]
 
-              Evaluate and build a flake's checks.<system> (plus optional extra outputs)
-              in parallel via nix-fast-build, and render a Markdown summary table.
+                Evaluate and build a flake's checks.<system> (plus optional extra outputs)
+                in parallel via nix-fast-build, and render a Markdown summary table.
 
-              Options:
-                --flake <ref>           Flake reference (default: .)
-                --system <system>       Target Nix system (default: current system)
-                --checks-attr <attr>    Checks attr path (default: checks.<system>)
-                --extra-output <attr>   Additional flake output attr to build (repeatable),
-                                        e.g. packages.x86_64-linux.default
-                --eval-workers <n>      nix-eval-jobs worker count (default: 4, >= 1)
-                --max-jobs <n>          Max parallel Nix builds (passed as -j, >= 0)
-                --attic-cache <name>    Push built outputs to this Attic cache
-                --skip-cached           Skip derivations already cached in substituters
-                --fail-fast             Stop on first build failure
-                --summary-file <path>   Write Markdown summary (default: $GITHUB_STEP_SUMMARY)
-                --report-file <path>    Write merged JSON report to this path
-                -h, --help              Show this help
-              EOF
-              }
+                Options:
+                  --flake <ref>           Flake reference (default: .)
+                  --system <system>       Target Nix system (default: current system)
+                  --checks-attr <attr>    Checks attr path (default: checks.<system>)
+                  --extra-output <attr>   Additional flake output attr to build (repeatable),
+                                          e.g. packages.x86_64-linux.default
+                  --eval-workers <n>      nix-eval-jobs worker count (default: 4, >= 1)
+                  --eval-max-memory-size <MiB>
+                                          Per-worker eval memory budget in MiB (default: 4096, >= 1;
+                                          workers * limit is enforced as a hard combined cap)
+                  --max-jobs <n>          Max parallel Nix builds (passed as -j, >= 0)
+                  --attic-cache <name>    Push built outputs to this Attic cache
+                  --skip-cached           Skip derivations already cached in substituters
+                  --fail-fast             Stop on first build failure
+                  --summary-file <path>   Write Markdown summary (default: $GITHUB_STEP_SUMMARY)
+                  --report-file <path>    Write merged JSON report to this path
+                  -h, --help              Show this help
+                EOF
+                }
 
-              die_usage() {
-                echo "nix-ci-run: $1" >&2
-                usage >&2
-                exit 2
-              }
+                die_usage() {
+                  echo "nix-ci-run: $1" >&2
+                  usage >&2
+                  exit 2
+                }
 
-              require_arg() {
-                local opt="$1"
-                local count="$2"
-                local val="''${3:-}"
-                if [[ "$count" -lt 2 || -z "$val" ]]; then
-                  die_usage "$opt requires a non-empty argument"
+                require_arg() {
+                  local opt="$1"
+                  local count="$2"
+                  local val="''${3:-}"
+                  if [[ "$count" -lt 2 || -z "$val" ]]; then
+                    die_usage "$opt requires a non-empty argument"
+                  fi
+                }
+
+                flake="."
+                system=""
+                checks_attr=""
+                extra_outputs=()
+                eval_workers="4"
+                eval_max_memory_size=""
+                max_jobs=""
+                attic_cache=""
+                skip_cached="false"
+                fail_fast="false"
+                summary_file="''${GITHUB_STEP_SUMMARY:-}"
+                report_file=""
+
+                while [[ $# -gt 0 ]]; do
+                  case "$1" in
+                    --flake)
+                      require_arg "$1" "$#" "''${2:-}"
+                      flake="$2"
+                      shift 2
+                      ;;
+                    --system)
+                      require_arg "$1" "$#" "''${2:-}"
+                      system="$2"
+                      shift 2
+                      ;;
+                    --checks-attr)
+                      require_arg "$1" "$#" "''${2:-}"
+                      checks_attr="$2"
+                      shift 2
+                      ;;
+                    --extra-output)
+                      require_arg "$1" "$#" "''${2:-}"
+                      extra_outputs+=("$2")
+                      shift 2
+                      ;;
+                    --eval-workers)
+                      require_arg "$1" "$#" "''${2:-}"
+                      eval_workers="$2"
+                      shift 2
+                      ;;
+                    --eval-max-memory-size)
+                      require_arg "$1" "$#" "''${2:-}"
+                      eval_max_memory_size="$2"
+                      shift 2
+                      ;;
+                    --max-jobs)
+                      require_arg "$1" "$#" "''${2:-}"
+                      max_jobs="$2"
+                      shift 2
+                      ;;
+                    --attic-cache)
+                      require_arg "$1" "$#" "''${2:-}"
+                      attic_cache="$2"
+                      shift 2
+                      ;;
+                    --skip-cached)
+                      skip_cached="true"
+                      shift
+                      ;;
+                    --fail-fast)
+                      fail_fast="true"
+                      shift
+                      ;;
+                    --summary-file)
+                      require_arg "$1" "$#" "''${2:-}"
+                      summary_file="$2"
+                      shift 2
+                      ;;
+                    --report-file)
+                      require_arg "$1" "$#" "''${2:-}"
+                      report_file="$2"
+                      shift 2
+                      ;;
+                    -h | --help)
+                      usage
+                      exit 0
+                      ;;
+                    *)
+                      die_usage "unknown option: $1"
+                      ;;
+                  esac
+                done
+
+                if [[ ! "$eval_workers" =~ ^[1-9][0-9]*$ ]]; then
+                  die_usage "--eval-workers must be a positive integer, got: $eval_workers"
                 fi
-              }
-
-              flake="."
-              system=""
-              checks_attr=""
-              extra_outputs=()
-              eval_workers="4"
-              max_jobs=""
-              attic_cache=""
-              skip_cached="false"
-              fail_fast="false"
-              summary_file="''${GITHUB_STEP_SUMMARY:-}"
-              report_file=""
-
-              while [[ $# -gt 0 ]]; do
-                case "$1" in
-                  --flake)
-                    require_arg "$1" "$#" "''${2:-}"
-                    flake="$2"
-                    shift 2
-                    ;;
-                  --system)
-                    require_arg "$1" "$#" "''${2:-}"
-                    system="$2"
-                    shift 2
-                    ;;
-                  --checks-attr)
-                    require_arg "$1" "$#" "''${2:-}"
-                    checks_attr="$2"
-                    shift 2
-                    ;;
-                  --extra-output)
-                    require_arg "$1" "$#" "''${2:-}"
-                    extra_outputs+=("$2")
-                    shift 2
-                    ;;
-                  --eval-workers)
-                    require_arg "$1" "$#" "''${2:-}"
-                    eval_workers="$2"
-                    shift 2
-                    ;;
-                  --max-jobs)
-                    require_arg "$1" "$#" "''${2:-}"
-                    max_jobs="$2"
-                    shift 2
-                    ;;
-                  --attic-cache)
-                    require_arg "$1" "$#" "''${2:-}"
-                    attic_cache="$2"
-                    shift 2
-                    ;;
-                  --skip-cached)
-                    skip_cached="true"
-                    shift
-                    ;;
-                  --fail-fast)
-                    fail_fast="true"
-                    shift
-                    ;;
-                  --summary-file)
-                    require_arg "$1" "$#" "''${2:-}"
-                    summary_file="$2"
-                    shift 2
-                    ;;
-                  --report-file)
-                    require_arg "$1" "$#" "''${2:-}"
-                    report_file="$2"
-                    shift 2
-                    ;;
-                  -h | --help)
-                    usage
-                    exit 0
-                    ;;
-                  *)
-                    die_usage "unknown option: $1"
-                    ;;
-                esac
-              done
-
-              if [[ ! "$eval_workers" =~ ^[1-9][0-9]*$ ]]; then
-                die_usage "--eval-workers must be a positive integer, got: $eval_workers"
-              fi
-              if [[ -n "$max_jobs" && ! "$max_jobs" =~ ^[0-9]+$ ]]; then
-                die_usage "--max-jobs must be a non-negative integer, got: $max_jobs"
-              fi
-
-              if [[ -z "$system" ]]; then
-                system="$(nix eval --raw --impure --expr 'builtins.currentSystem')"
-              fi
-              if [[ -z "$system" ]]; then
-                echo "nix-ci-run: failed to determine Nix system" >&2
-                exit 1
-              fi
-              if [[ -z "$checks_attr" ]]; then
-                checks_attr="checks.''${system}"
-              fi
-
-              work_dir="$(mktemp --directory)"
-              trap 'rm -rf -- "$work_dir"' EXIT
-
-              nfb_common=(
-                --no-nom
-                --eval-workers "$eval_workers"
-                --result-format json
-              )
-              if [[ -n "$max_jobs" ]]; then
-                nfb_common+=(-j "$max_jobs")
-              fi
-              if [[ -n "$attic_cache" ]]; then
-                nfb_common+=(--attic-cache "$attic_cache")
-              fi
-              if [[ "$skip_cached" == "true" ]]; then
-                nfb_common+=(--skip-cached)
-              fi
-              if [[ "$fail_fast" == "true" ]]; then
-                nfb_common+=(--fail-fast)
-              fi
-
-              overall_status=0
-              report_parts=()
-              part_idx=0
-
-              run_target() {
-                local attr="$1"
-                local part_json="$work_dir/part-''${part_idx}.json"
-                part_idx=$((part_idx + 1))
-
-                echo "=== nix-fast-build ''${flake}#''${attr} ==="
-                local status=0
-                nix-fast-build "''${nfb_common[@]}" \
-                  --flake "''${flake}#''${attr}" \
-                  --result-file "$part_json" || status=$?
-
-                if [[ -s "$part_json" ]] && jq -e '(.results | type) == "array"' "$part_json" >/dev/null 2>&1; then
-                  jq --arg scope "$attr" \
-                    '[.results[] | . + {scope: $scope}]' "$part_json" > "$part_json.scoped"
-                else
-                  jq -cn --arg scope "$attr" --arg err "nix-fast-build exited with $status before writing valid JSON report" \
-                    '[{scope: $scope, attr: "", type: "EVAL", success: false, duration: 0, error: $err}]' \
-                    > "$part_json.scoped"
-                fi
-
-                if [[ "$status" -ne 0 ]]; then
-                  overall_status=1
-                  # Guarantee at least one failing record explains a non-zero exit (e.g. Attic upload failure or empty results).
-                  if ! jq -e 'any(.[]; .success == false)' "$part_json.scoped" >/dev/null; then
-                    jq --arg scope "$attr" --arg err "nix-fast-build exited with $status" \
-                      '. + [{scope: $scope, attr: "", type: "RUN", success: false, duration: 0, error: $err}]' \
-                      "$part_json.scoped" > "$part_json.scoped.tmp"
-                    mv "$part_json.scoped.tmp" "$part_json.scoped"
+                if [[ -n "$eval_max_memory_size" ]]; then
+                  if [[ ! "$eval_max_memory_size" =~ ^[1-9][0-9]*$ ]]; then
+                    die_usage "--eval-max-memory-size must be a positive integer (MiB), got: $eval_max_memory_size"
+                  fi
+                  if [[ "''${#eval_max_memory_size}" -gt 10 ]] || ((10#$eval_max_memory_size > 2147483647)); then
+                    die_usage "--eval-max-memory-size must be <= 2147483647 MiB, got: $eval_max_memory_size"
                   fi
                 fi
-
-                report_parts+=("$part_json.scoped")
-              }
-
-              run_target "$checks_attr"
-              for extra in "''${extra_outputs[@]}"; do
-                if [[ "$fail_fast" == "true" && "$overall_status" -ne 0 ]]; then
-                  break
+                if [[ -n "$max_jobs" && ! "$max_jobs" =~ ^[0-9]+$ ]]; then
+                  die_usage "--max-jobs must be a non-negative integer, got: $max_jobs"
                 fi
-                run_target "$extra"
-              done
 
-              merged="$work_dir/merged.json"
-              jq -s 'add // []' "''${report_parts[@]}" > "$merged"
+                if [[ -z "$system" ]]; then
+                  system="$(nix eval --raw --impure --expr 'builtins.currentSystem')"
+                fi
+                if [[ -z "$system" ]]; then
+                  echo "nix-ci-run: failed to determine Nix system" >&2
+                  exit 1
+                fi
+                if [[ -z "$checks_attr" ]]; then
+                  checks_attr="checks.''${system}"
+                fi
 
-              if [[ -n "$report_file" ]]; then
-                cp "$merged" "$report_file"
-              fi
+                work_dir="$(mktemp --directory)"
+                trap 'rm -rf -- "$work_dir"' EXIT
 
-              # Summarize per (scope, attr): prefer BUILD record if present, else EVAL, else last record.
-              summarized="$work_dir/summarized.json"
-              jq '
-                group_by([.scope, .attr])
-                | map(
-                    (map(select(.type == "BUILD")) | last)
-                    // (map(select(.type == "EVAL")) | last)
-                    // last
-                  )
-                | sort_by(.scope, .attr)
-                | map({
-                    target: (if (.attr // "") == "" then .scope else "\(.scope).\(.attr)" end),
-                    success: (.success == true),
-                    duration: ((.duration // 0) | (. * 100 | round / 100)),
-                    error: ((.error // "") | gsub("[\r\n\t]+"; " ") | .[0:160])
-                  })
-              ' "$merged" > "$summarized"
+                nfb_common=(
+                  --no-nom
+                  --eval-workers "$eval_workers"
+                  --result-format json
+                )
+                if [[ -n "$eval_max_memory_size" ]]; then
+                  nfb_common+=(--eval-max-memory-size "$eval_max_memory_size")
+                fi
+                if [[ -n "$max_jobs" ]]; then
+                  nfb_common+=(-j "$max_jobs")
+                fi
+                if [[ -n "$attic_cache" ]]; then
+                  nfb_common+=(--attic-cache "$attic_cache")
+                fi
+                if [[ "$skip_cached" == "true" ]]; then
+                  nfb_common+=(--skip-cached)
+                fi
+                if [[ "$fail_fast" == "true" ]]; then
+                  nfb_common+=(--fail-fast)
+                fi
 
-              # Pair invariant: any failing summarized row must fail the command even if nix-fast-build exited 0.
-              if jq -e 'any(.[]; .success == false)' "$summarized" >/dev/null; then
-                overall_status=1
-              fi
+                overall_status=0
+                report_parts=()
+                part_idx=0
 
-              markdown="$work_dir/summary.md"
-              {
-                printf "### Nix CI Results (\`%s\`)\n\n" "$system"
-                printf '| Target | Status | Duration (s) | Error |\n'
-                printf '|---|---:|---:|---|\n'
-                jq -r '
-                  def md_escape:
-                    gsub("\\\\"; "\\\\")
-                    | gsub("\\|"; "\\|")
-                    | gsub("`"; "\\`");
-                  .[]
-                  | "| `\(.target | gsub("`"; ""))` | \(if .success then "PASS" else "**FAIL**" end) | \(.duration) | \(.error | md_escape) |"
-                ' "$summarized"
-              } > "$markdown"
+                run_target() {
+                  local attr="$1"
+                  local part_json="$work_dir/part-''${part_idx}.json"
+                  part_idx=$((part_idx + 1))
 
-              cat "$markdown"
+                  echo "=== nix-fast-build ''${flake}#''${attr} ==="
+                  local status=0
+                  nix-fast-build "''${nfb_common[@]}" \
+                    --flake "''${flake}#''${attr}" \
+                    --result-file "$part_json" || status=$?
 
-              if [[ -n "$summary_file" ]]; then
-                cat "$markdown" >> "$summary_file"
-              fi
+                  if [[ -s "$part_json" ]] && jq -e '(.results | type) == "array"' "$part_json" >/dev/null 2>&1; then
+                    jq --arg scope "$attr" \
+                      '[.results[] | . + {scope: $scope}]' "$part_json" > "$part_json.scoped"
+                  else
+                    jq -cn --arg scope "$attr" --arg err "nix-fast-build exited with $status before writing valid JSON report" \
+                      '[{scope: $scope, attr: "", type: "EVAL", success: false, duration: 0, error: $err}]' \
+                      > "$part_json.scoped"
+                  fi
 
-              if [[ "''${GITHUB_ACTIONS:-}" == "true" ]]; then
-                jq -r '
-                  def gha_escape:
-                    gsub("%"; "%25")
-                    | gsub("\r"; "%0D")
-                    | gsub("\n"; "%0A");
-                  def gha_prop_escape:
-                    gha_escape
-                    | gsub(":"; "%3A")
-                    | gsub(","; "%2C");
-                  .[]
-                  | select(.success == false)
-                  | "::error title=Nix check failed: \(.target | gha_prop_escape)::\((if .error == "" then "see build log above" else .error end) | gha_escape)"
-                ' "$summarized"
-              fi
+                  if [[ "$status" -ne 0 ]]; then
+                    overall_status=1
+                    # Guarantee at least one failing record explains a non-zero exit (e.g. Attic upload failure or empty results).
+                    if ! jq -e 'any(.[]; .success == false)' "$part_json.scoped" >/dev/null; then
+                      jq --arg scope "$attr" --arg err "nix-fast-build exited with $status" \
+                        '. + [{scope: $scope, attr: "", type: "RUN", success: false, duration: 0, error: $err}]' \
+                        "$part_json.scoped" > "$part_json.scoped.tmp"
+                      mv "$part_json.scoped.tmp" "$part_json.scoped"
+                    fi
+                  fi
 
-              exit "$overall_status"
-            '';
-          };
+                  report_parts+=("$part_json.scoped")
+                }
+
+                run_target "$checks_attr"
+                for extra in "''${extra_outputs[@]}"; do
+                  if [[ "$fail_fast" == "true" && "$overall_status" -ne 0 ]]; then
+                    break
+                  fi
+                  run_target "$extra"
+                done
+
+                merged="$work_dir/merged.json"
+                jq -s 'add // []' "''${report_parts[@]}" > "$merged"
+
+                if [[ -n "$report_file" ]]; then
+                  cp "$merged" "$report_file"
+                fi
+
+                # Summarize per (scope, attr): prefer BUILD record if present, else EVAL, else last record.
+                summarized="$work_dir/summarized.json"
+                jq '
+                  group_by([.scope, .attr])
+                  | map(
+                      (map(select(.type == "BUILD")) | last)
+                      // (map(select(.type == "EVAL")) | last)
+                      // last
+                    )
+                  | sort_by(.scope, .attr)
+                  | map({
+                      target: (if (.attr // "") == "" then .scope else "\(.scope).\(.attr)" end),
+                      success: (.success == true),
+                      duration: ((.duration // 0) | (. * 100 | round / 100)),
+                      error: ((.error // "") | gsub("[\r\n\t]+"; " ") | .[0:160])
+                    })
+                ' "$merged" > "$summarized"
+
+                # Pair invariant: any failing summarized row must fail the command even if nix-fast-build exited 0.
+                if jq -e 'any(.[]; .success == false)' "$summarized" >/dev/null; then
+                  overall_status=1
+                fi
+
+                markdown="$work_dir/summary.md"
+                {
+                  printf "### Nix CI Results (\`%s\`)\n\n" "$system"
+                  printf '| Target | Status | Duration (s) | Error |\n'
+                  printf '|---|---:|---:|---|\n'
+                  jq -r '
+                    def md_escape:
+                      gsub("\\\\"; "\\\\")
+                      | gsub("\\|"; "\\|")
+                      | gsub("`"; "\\`");
+                    .[]
+                    | "| `\(.target | gsub("`"; ""))` | \(if .success then "PASS" else "**FAIL**" end) | \(.duration) | \(.error | md_escape) |"
+                  ' "$summarized"
+                } > "$markdown"
+
+                cat "$markdown"
+
+                if [[ -n "$summary_file" ]]; then
+                  cat "$markdown" >> "$summary_file"
+                fi
+
+                if [[ "''${GITHUB_ACTIONS:-}" == "true" ]]; then
+                  jq -r '
+                    def gha_escape:
+                      gsub("%"; "%25")
+                      | gsub("\r"; "%0D")
+                      | gsub("\n"; "%0A");
+                    def gha_prop_escape:
+                      gha_escape
+                      | gsub(":"; "%3A")
+                      | gsub(","; "%2C");
+                    .[]
+                    | select(.success == false)
+                    | "::error title=Nix check failed: \(.target | gha_prop_escape)::\((if .error == "" then "see build log above" else .error end) | gha_escape)"
+                  ' "$summarized"
+                fi
+
+                exit "$overall_status"
+              '';
+            };
+
+          nixCiRun = mkNixCiRun pkgs.nix-fast-build;
 
           mkNixCiPublish =
             nixPkg:
@@ -776,9 +800,36 @@
             ln -s ${pkgs.lib.escapeShellArg "${validSyntheticImage}"} "$out_link"
           '';
 
+          stubNixFastBuild = pkgs.writeShellScriptBin "nix-fast-build" ''
+            set -euo pipefail
+            if [[ -n "''${STUB_NFB_ARGS_FILE:-}" ]]; then
+              printf '%s\n' "$@" > "$STUB_NFB_ARGS_FILE"
+            fi
+            result_file=""
+            while [[ $# -gt 0 ]]; do
+              case "$1" in
+                --result-file)
+                  result_file="$2"
+                  shift 2
+                  ;;
+                *)
+                  shift
+                  ;;
+              esac
+            done
+            if [[ -z "$result_file" ]]; then
+              echo "stub nix-fast-build: missing --result-file" >&2
+              exit 1
+            fi
+            printf '{"results":[{"attr":"stub","type":"BUILD","success":true,"duration":0.1}]}\n' \
+              > "$result_file"
+          '';
+
+          nixCiRunTest = mkNixCiRun stubNixFastBuild;
+
           nixCiPublishTest = mkNixCiPublish stubNix;
 
-          validVulnixToml = pkgs.writeText "vulnix.toml" ''
+          validVulnixToml = builtins.toFile "vulnix.toml" ''
             [example-pkg]
             cve = ["CVE-2026-0001"]
             until = "2026-12-31"
@@ -796,6 +847,7 @@
             nix-ci-run-cli = pkgs.runCommand "nix-ci-run-cli" { } ''
               set -euo pipefail
               bin=${pkgs.lib.getExe nixCiRun}
+              test_bin=${pkgs.lib.getExe nixCiRunTest}
 
               "$bin" --help > /dev/null
 
@@ -814,8 +866,51 @@
               assert_rejects --eval-workers 0
               assert_rejects --eval-workers -1
               assert_rejects --eval-workers abc
+              assert_rejects --eval-max-memory-size
+              assert_rejects --eval-max-memory-size ""
+              assert_rejects --eval-max-memory-size 0
+              assert_rejects --eval-max-memory-size -1
+              assert_rejects --eval-max-memory-size 010
+              assert_rejects --eval-max-memory-size 2G
+              assert_rejects --eval-max-memory-size 2147483648
+              assert_rejects --eval-max-memory-size 99999999999999999999
               assert_rejects --max-jobs -1
               assert_rejects --extra-output ""
+
+              assert_arg_pair() {
+                local file="$1"
+                local flag="$2"
+                local expected="$3"
+                awk -v flag="$flag" -v expected="$expected" '
+                  expect_val { matched = ($0 == expected); exit (matched ? 0 : 1) }
+                  $0 == flag { expect_val = 1 }
+                  END { exit (matched ? 0 : 1) }
+                ' "$file"
+              }
+
+              args_with_limit="$TMPDIR/args-with-limit.txt"
+              STUB_NFB_ARGS_FILE="$args_with_limit" \
+                "$test_bin" --system x86_64-linux --eval-workers 1 --eval-max-memory-size 2048 > /dev/null
+              assert_arg_pair "$args_with_limit" "--eval-workers" "1"
+              assert_arg_pair "$args_with_limit" "--eval-max-memory-size" "2048"
+
+              args_min_limit="$TMPDIR/args-min-limit.txt"
+              STUB_NFB_ARGS_FILE="$args_min_limit" \
+                "$test_bin" --system x86_64-linux --eval-max-memory-size 1 > /dev/null
+              assert_arg_pair "$args_min_limit" "--eval-max-memory-size" "1"
+
+              args_max_limit="$TMPDIR/args-max-limit.txt"
+              STUB_NFB_ARGS_FILE="$args_max_limit" \
+                "$test_bin" --system x86_64-linux --eval-max-memory-size 2147483647 > /dev/null
+              assert_arg_pair "$args_max_limit" "--eval-max-memory-size" "2147483647"
+
+              args_without_limit="$TMPDIR/args-without-limit.txt"
+              STUB_NFB_ARGS_FILE="$args_without_limit" \
+                "$test_bin" --system x86_64-linux > /dev/null
+              if grep -qxF -- "--eval-max-memory-size" "$args_without_limit"; then
+                echo "unexpected --eval-max-memory-size when unset" >&2
+                exit 1
+              fi
 
               touch "$out"
             '';
@@ -904,11 +999,35 @@
               vulnixToml = validVulnixToml;
             };
 
-            actionlint = pkgs.runCommand "actionlint" { nativeBuildInputs = [ pkgs.actionlint ]; } ''
-              set -euo pipefail
-              actionlint ${./workflows}/*.yml ${./examples}/*.yml
-              touch "$out"
-            '';
+            actionlint =
+              pkgs.runCommand "actionlint"
+                {
+                  nativeBuildInputs = [
+                    pkgs.actionlint
+                    pkgs.findutils
+                  ];
+                }
+                ''
+                  set -euo pipefail
+                  mapfile -d "" workflow_files < <(
+                    find ${./workflows} -type f \( -name '*.yml' -o -name '*.yaml' \) -print0
+                  )
+                  wait "$!"
+                  if [[ "''${#workflow_files[@]}" -eq 0 ]]; then
+                    echo "actionlint: no workflow files found under workflows/" >&2
+                    exit 1
+                  fi
+                  mapfile -d "" example_files < <(
+                    find ${./examples} -type f \( -name '*.yml' -o -name '*.yaml' \) -print0
+                  )
+                  wait "$!"
+                  if [[ "''${#example_files[@]}" -eq 0 ]]; then
+                    echo "actionlint: no workflow files found under examples/" >&2
+                    exit 1
+                  fi
+                  actionlint -- "''${workflow_files[@]}" "''${example_files[@]}"
+                  touch "$out"
+                '';
 
             fmtNix = ciLib.mkFmtNix {
               pname = "nix-ci-prototype";

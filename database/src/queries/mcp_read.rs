@@ -325,13 +325,29 @@ pub async fn get_job_identity_by_id(
         .await
 }
 
+type LogChunkOctetLength =
+    crate::queries::sql_functions::chunk_octet_length<crate::schema::job_log_chunks::data>;
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::job_log_chunks, check_for_backend(diesel::pg::Pg))]
+struct LogChunkTailRow {
+    byte_offset: crate::types::NonNegativeInteger,
+    #[diesel(
+        select_expression = crate::queries::sql_functions::chunk_octet_length(
+            crate::schema::job_log_chunks::data
+        )
+    )]
+    #[diesel(select_expression_type = LogChunkOctetLength)]
+    data_len: i32,
+}
+
 pub async fn get_job_log_total_bytes(
     connection: &mut crate::ReadConnection<'_>,
     job_id: crate::types::JobId,
 ) -> Result<u64, crate::Error> {
-    let last: Option<LogChunkRow> = crate::schema::job_log_chunks::table
+    let last: Option<LogChunkTailRow> = crate::schema::job_log_chunks::table
         .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
-        .select(LogChunkRow::as_select())
+        .select(LogChunkTailRow::as_select())
         .order(crate::schema::job_log_chunks::seq.desc())
         .load_up_to(connection, std::num::NonZeroU16::MIN)
         .await?
@@ -342,8 +358,8 @@ pub async fn get_job_log_total_bytes(
         Some(chunk) => {
             let offset = u64::try_from(*chunk.byte_offset)
                 .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u64"));
-            let len = u64::try_from(chunk.data.as_bytes().len())
-                .unwrap_or_else(|_| unreachable!("chunk length fits in u64"));
+            let len = u64::try_from(chunk.data_len)
+                .unwrap_or_else(|_| unreachable!("octet_length is non-negative"));
             offset.saturating_add(len)
         },
     })
