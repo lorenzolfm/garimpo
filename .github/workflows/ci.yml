@@ -393,7 +393,7 @@ jobs:
                         )
                         for path in "${changed_files[@]}"; do
                           case "$path" in
-                            worker/* | runner/* | artifacts/* | proto/* | \
+                            worker/* | runner/* | artifacts/* | proto_build/* | proto/* | \
                             Cargo.toml | Cargo.lock | rust-toolchain.toml | \
                             flake.nix | flake.lock | nix/worker-image.nix | \
                             .cargo/config.toml)
