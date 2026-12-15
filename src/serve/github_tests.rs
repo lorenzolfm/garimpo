@@ -3246,6 +3246,13 @@ async fn push_and_pull_request_for_same_head_sha_deduplicate_and_manual_rerun_cr
     assert_eq!(push_json["status"], "accepted");
     let first_run_id = push_json["run_id"].as_i64().unwrap();
     let first_job_id = push_json["job_id"].as_i64().unwrap();
+    wait_for_check_event(
+        &harness.mock_state,
+        "POST",
+        "queued",
+        "/repos/lorenzolfm/garimpo/check-runs",
+    )
+    .await;
 
     let pr_body =
         pr_payload(REPO_ID, &head_repo, "lorenzolfm", "lorenzolfm", 118, sha_push_first, base_sha);
