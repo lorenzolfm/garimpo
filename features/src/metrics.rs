@@ -1,4 +1,5 @@
 pub const JOBS: &str = "garimpo.jobs";
+pub const JOBS_LEASES_OVERDUE: &str = "garimpo.jobs.leases.overdue";
 pub const WORKERS: &str = "garimpo.workers";
 pub const JOBS_COMPLETED: &str = "garimpo.jobs.completed";
 pub const JOB_QUEUE_WAIT: &str = "garimpo.job.queue.wait";
@@ -38,6 +39,8 @@ pub const WORKER_PHASE_DURATION_MAX: std::time::Duration = std::time::Duration::
 pub const WORKER_LOG_BYTES_LOST_MAX: u64 = 16 * 1024 * 1024 * 1024;
 
 pub const SHOWN_JOBS_MAX: usize = 2048;
+pub const OVERDUE_LEASE_AFTER: database::queries::metrics::OverdueAfter =
+    database::queries::metrics::OverdueAfter::new(std::time::Duration::from_secs(60));
 
 const fn buckets_are_strictly_increasing_positive(buckets: &[f64]) -> bool {
     if buckets.is_empty() {
@@ -70,6 +73,8 @@ const _: () = assert!(WORKER_LOG_BYTES_LOST_MAX > 0);
 )]
 const _: () =
     assert!(SHOWN_JOBS_MAX >= database::queries::metrics::COUNTED_JOB_GROUPS_MAX.get() as usize);
+const _: () = assert!(OVERDUE_LEASE_AFTER.get().as_secs() == 60);
+const _: () = assert!(OVERDUE_LEASE_AFTER.get().subsec_nanos() == 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebhookResult {
@@ -871,6 +876,7 @@ pub fn worker_gauge_points(
 
 pub struct DomainGauges {
     jobs: opentelemetry::metrics::Gauge<u64>,
+    leases_overdue: opentelemetry::metrics::Gauge<u64>,
     workers: opentelemetry::metrics::Gauge<u64>,
     shown_jobs: std::collections::BTreeSet<JobGaugePoint>,
 }
@@ -893,6 +899,14 @@ impl DomainGauges {
                  from the leader alone",
             )
             .build();
+        let leases_overdue = meter
+            .u64_gauge(JOBS_LEASES_OVERDUE)
+            .with_unit("{job}")
+            .with_description(
+                "Jobs whose active lease is more than a minute past its expiry, \
+                 from the leader alone",
+            )
+            .build();
         let workers = meter
             .u64_gauge(WORKERS)
             .with_unit("{worker}")
@@ -900,13 +914,14 @@ impl DomainGauges {
                 "Workers currently registered in the database, by status, from the leader alone",
             )
             .build();
-        Self { jobs, workers, shown_jobs: std::collections::BTreeSet::new() }
+        Self { jobs, leases_overdue, workers, shown_jobs: std::collections::BTreeSet::new() }
     }
 
     pub fn record(
         &mut self,
         jobs: database::queries::metrics::JobCounts,
         workers: &[database::queries::metrics::WorkerStatusCount],
+        overdue_leases: database::queries::metrics::OverdueJobLeases,
     ) {
         if jobs.more {
             tracing::warn!("more job state groups exist than the gauge counts");
@@ -922,6 +937,21 @@ impl DomainGauges {
         }
         self.shown_jobs = job_gauge_held(&job_points, &self.shown_jobs);
 
+        self.leases_overdue.record(overdue_leases.count(), &[]);
+        match overdue_leases {
+            database::queries::metrics::OverdueJobLeases::None => {},
+            database::queries::metrics::OverdueJobLeases::Some {
+                count,
+                oldest_overdue_seconds,
+            } => {
+                tracing::warn!(
+                    overdue_leases = count.get(),
+                    oldest_overdue_seconds,
+                    "job leases are more than a minute past their expiry"
+                );
+            },
+        }
+
         let worker_points = worker_gauge_points(workers);
         for (status, count) in worker_points {
             let attributes = [opentelemetry::KeyValue::new(ATTR_WORKER_STATUS, status.as_str())];
@@ -934,14 +964,19 @@ pub async fn sample_domain_gauges(
     pool: &database::Pool,
     gauges: &mut DomainGauges,
 ) -> Result<(), database::Error> {
-    let (jobs, workers) = pool
+    let (jobs, workers, overdue_leases) = pool
         .read(async move |connection| {
             let jobs = database::queries::metrics::count_jobs_by_state(connection).await?;
             let workers = database::queries::metrics::count_workers_by_status(connection).await?;
-            Ok((jobs, workers))
+            let overdue_leases = database::queries::metrics::count_overdue_job_leases(
+                connection,
+                OVERDUE_LEASE_AFTER,
+            )
+            .await?;
+            Ok((jobs, workers, overdue_leases))
         })
         .await?;
-    gauges.record(jobs, &workers);
+    gauges.record(jobs, &workers, overdue_leases);
     Ok(())
 }
 

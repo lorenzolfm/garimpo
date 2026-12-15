@@ -2095,6 +2095,7 @@ struct LockedExpiredLeaseRow {
     max_attempts: crate::types::ci::MaxAttempts,
     worker_id: Option<crate::types::WorkerId>,
     lease_id: crate::types::LeaseId,
+    lease_expires_at: Option<time::OffsetDateTime>,
     github_check_run_id: Option<crate::types::PositiveBigint>,
     started_at: Option<time::OffsetDateTime>,
 }
@@ -2591,11 +2592,25 @@ pub async fn expire_lease(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpiredLeaseDetail {
+    pub job_id: crate::types::JobId,
+    pub run_id: crate::types::RunId,
+    pub expired_for: std::time::Duration,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpiredLeases {
-    pub total: usize,
+    pub details: Vec<ExpiredLeaseDetail>,
     pub terminated: Vec<TerminatedJobRef>,
     pub terminated_runs: Vec<TerminatedRunRef>,
+}
+
+impl ExpiredLeases {
+    #[must_use]
+    pub const fn total(&self) -> usize {
+        self.details.len()
+    }
 }
 
 pub async fn expire_stale_leases_detailed(
@@ -2615,7 +2630,11 @@ pub async fn expire_stale_leases_detailed(
         .await?
         .into_rows();
     if expired.is_empty() {
-        return Ok(ExpiredLeases { total: 0, terminated: Vec::new(), terminated_runs: Vec::new() });
+        return Ok(ExpiredLeases {
+            details: Vec::new(),
+            terminated: Vec::new(),
+            terminated_runs: Vec::new(),
+        });
     }
     let mut by_run: std::collections::BTreeMap<
         crate::types::RunId,
@@ -2624,7 +2643,8 @@ pub async fn expire_stale_leases_detailed(
     for row in expired {
         by_run.entry(row.run_id).or_default().insert(row.id, row.lease_id);
     }
-    let mut total = 0;
+    let mut updated_total = 0;
+    let mut details = Vec::new();
     let mut terminated = Vec::new();
     let mut terminated_runs = Vec::new();
     for (run_id, expected_leases) in by_run {
@@ -2656,8 +2676,16 @@ pub async fn expire_stale_leases_detailed(
             if expected_leases.get(&row.id) != Some(&row.lease_id) {
                 continue;
             }
+            let lease_expires_at = row.lease_expires_at.ok_or_else(|| {
+                crate::Error::Query(diesel::result::Error::DeserializationError(
+                    format!("expired job {} has no lease_expires_at", *row.id).into(),
+                ))
+            })?;
+            let expired_for = std::time::Duration::try_from(now.get() - lease_expires_at)
+                .unwrap_or_else(|_| unreachable!("filtered lease_expires_at <= now"));
             if *row.attempt < row.max_attempts.get() {
                 requeue_ids.push(row.id);
+                details.push(ExpiredLeaseDetail { job_id: row.id, run_id, expired_for });
             } else {
                 let worker_id = row.worker_id.ok_or_else(|| {
                     crate::Error::Query(diesel::result::Error::DeserializationError(
@@ -2665,6 +2693,7 @@ pub async fn expire_stale_leases_detailed(
                     ))
                 })?;
                 lost_ids.push(row.id);
+                details.push(ExpiredLeaseDetail { job_id: row.id, run_id, expired_for });
                 lost_terminated.push(TerminatedJobRef {
                     job_id: row.id,
                     run_id,
@@ -2701,7 +2730,7 @@ pub async fn expire_stale_leases_detailed(
             ))
             .execute_exact(connection, requeue_ids.len())
             .await?;
-            total += requeue_ids.len();
+            updated_total += requeue_ids.len();
         }
         if !lost_ids.is_empty() {
             diesel::update(
@@ -2722,7 +2751,7 @@ pub async fn expire_stale_leases_detailed(
             ))
             .execute_exact(connection, lost_ids.len())
             .await?;
-            total += lost_ids.len();
+            updated_total += lost_ids.len();
         }
         if lost_ids.is_empty() {
             bump_run_version_locked(connection, &run_row).await?;
@@ -2740,7 +2769,9 @@ pub async fn expire_stale_leases_detailed(
             }
         }
     }
-    Ok(ExpiredLeases { total, terminated, terminated_runs })
+    assert_eq!(details.len(), updated_total);
+    assert!(details.len() <= usize::from(batch.get()));
+    Ok(ExpiredLeases { details, terminated, terminated_runs })
 }
 
 pub(crate) async fn release_worker_leases(

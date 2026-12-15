@@ -11,8 +11,15 @@ diesel::allow_columns_to_appear_in_same_group_by_clause!(
 );
 
 pub const COUNTED_JOB_GROUPS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1024).unwrap();
+pub const OVERDUE_AFTER_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+pub const OVERDUE_AFTER_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 const WORKER_STATUS_COUNT_MAX: u16 = 4;
 const LOOKUP_IDS_MAX: u16 = 512;
+
+const _: () = assert!(!OVERDUE_AFTER_MIN.is_zero());
+const _: () = assert!(OVERDUE_AFTER_MIN.as_nanos() <= OVERDUE_AFTER_MAX.as_nanos());
+const _: () = assert!(OVERDUE_AFTER_MIN.subsec_nanos() % 1_000 == 0);
+const _: () = assert!(OVERDUE_AFTER_MAX.subsec_nanos() % 1_000 == 0);
 
 #[expect(
     clippy::as_conversions,
@@ -43,6 +50,49 @@ pub struct WorkerStatusCount {
     pub workers: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverdueAfter(std::time::Duration);
+
+impl OverdueAfter {
+    #[must_use]
+    pub const fn new(duration: std::time::Duration) -> Self {
+        assert!(
+            duration.as_nanos() >= OVERDUE_AFTER_MIN.as_nanos(),
+            "overdue_after must be at least 1s",
+        );
+        assert!(
+            duration.as_nanos() <= OVERDUE_AFTER_MAX.as_nanos(),
+            "overdue_after must be at most 24h",
+        );
+        assert!(
+            duration.subsec_nanos() % 1_000 == 0,
+            "overdue_after must have microsecond precision"
+        );
+        Self(duration)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> std::time::Duration {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverdueJobLeases {
+    None,
+    Some { count: std::num::NonZeroU64, oldest_overdue_seconds: u64 },
+}
+
+impl OverdueJobLeases {
+    #[must_use]
+    pub const fn count(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Some { count, .. } => count.get(),
+        }
+    }
+}
+
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
 struct ProjectSlugRow {
@@ -69,6 +119,19 @@ struct WorkerStatusCountRow {
     #[diesel(select_expression = diesel::dsl::count_star())]
     #[diesel(select_expression_type = diesel::dsl::count_star)]
     workers: i64,
+}
+
+type MinLeaseExpiresAt = diesel::helper_types::min<crate::schema::jobs::lease_expires_at>;
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+struct OverdueJobLeasesRow {
+    #[diesel(select_expression = diesel::dsl::count_star())]
+    #[diesel(select_expression_type = diesel::dsl::count_star)]
+    jobs: i64,
+    #[diesel(select_expression = diesel::dsl::min(crate::schema::jobs::lease_expires_at))]
+    #[diesel(select_expression_type = MinLeaseExpiresAt)]
+    oldest_lease_expires_at: Option<time::OffsetDateTime>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -154,6 +217,45 @@ pub async fn count_workers_by_status(
         .collect())
 }
 
+pub async fn count_overdue_job_leases(
+    connection: &mut crate::ReadConnection<'_>,
+    overdue_after: OverdueAfter,
+) -> Result<OverdueJobLeases, crate::Error> {
+    let overdue_after = time::Duration::try_from(overdue_after.get())
+        .unwrap_or_else(|_| unreachable!("OverdueAfter is bounded by OVERDUE_AFTER_MAX"));
+    let now = connection.now().get();
+    let cutoff = now
+        .checked_sub(overdue_after)
+        .unwrap_or_else(|| unreachable!("bounded overdue_after fits before {now}"));
+    let row: OverdueJobLeasesRow = crate::schema::jobs::table
+        .filter(crate::schema::jobs::state.eq_any([
+            crate::types::JobState::Leased,
+            crate::types::JobState::Running,
+            crate::types::JobState::Stopping,
+        ]))
+        .filter(crate::schema::jobs::lease_expires_at.lt(cutoff))
+        .select(OverdueJobLeasesRow::as_select())
+        .load_one(connection)
+        .await?;
+    let count = u64::try_from(row.jobs).unwrap_or_else(|_| unreachable!("{}", row.jobs));
+    match (std::num::NonZeroU64::new(count), row.oldest_lease_expires_at) {
+        (None, None) => Ok(OverdueJobLeases::None),
+        (Some(count), Some(oldest)) => {
+            let overdue = now - oldest;
+            assert!(overdue > overdue_after, "overdue lease {oldest} must predate cutoff {cutoff}");
+            let oldest_overdue_seconds = u64::try_from(overdue.whole_seconds())
+                .unwrap_or_else(|_| unreachable!("{overdue}"));
+            Ok(OverdueJobLeases::Some { count, oldest_overdue_seconds })
+        },
+        (None, Some(oldest)) => {
+            unreachable!("MIN(lease_expires_at)={oldest} with COUNT(*)=0")
+        },
+        (Some(count), None) => {
+            unreachable!("COUNT(*)={count} with NULL MIN(lease_expires_at)")
+        },
+    }
+}
+
 pub async fn get_project_slug(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
@@ -227,4 +329,53 @@ pub async fn get_worker_names_by_ids(
     }
     assert!(out.len() <= worker_ids.len());
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn overdue_after_accepts_bounds_and_microseconds() {
+        let min =
+            crate::queries::metrics::OverdueAfter::new(crate::queries::metrics::OVERDUE_AFTER_MIN);
+        assert_eq!(min.get(), crate::queries::metrics::OVERDUE_AFTER_MIN);
+        let max =
+            crate::queries::metrics::OverdueAfter::new(crate::queries::metrics::OVERDUE_AFTER_MAX);
+        assert_eq!(max.get(), crate::queries::metrics::OVERDUE_AFTER_MAX);
+        let micros = crate::queries::metrics::OverdueAfter::new(
+            std::time::Duration::from_secs(60) + std::time::Duration::from_micros(5),
+        );
+        assert_eq!(micros.get(), std::time::Duration::from_micros(60_000_005));
+    }
+
+    #[test]
+    #[should_panic = "overdue_after must be at least 1s"]
+    fn overdue_after_rejects_under_min() {
+        let _ = crate::queries::metrics::OverdueAfter::new(std::time::Duration::from_millis(999));
+    }
+
+    #[test]
+    #[should_panic = "overdue_after must be at most 24h"]
+    fn overdue_after_rejects_over_max() {
+        let _ = crate::queries::metrics::OverdueAfter::new(
+            crate::queries::metrics::OVERDUE_AFTER_MAX + std::time::Duration::from_micros(1),
+        );
+    }
+
+    #[test]
+    #[should_panic = "overdue_after must have microsecond precision"]
+    fn overdue_after_rejects_sub_microsecond() {
+        let _ = crate::queries::metrics::OverdueAfter::new(
+            std::time::Duration::from_secs(1) + std::time::Duration::from_nanos(1),
+        );
+    }
+
+    #[test]
+    fn overdue_job_leases_count_matches_variant() {
+        assert_eq!(crate::queries::metrics::OverdueJobLeases::None.count(), 0);
+        let some = crate::queries::metrics::OverdueJobLeases::Some {
+            count: std::num::NonZeroU64::new(3).unwrap(),
+            oldest_overdue_seconds: 95,
+        };
+        assert_eq!(some.count(), 3);
+    }
 }

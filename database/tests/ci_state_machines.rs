@@ -1649,7 +1649,16 @@ async fn expire_stale_leases_detailed_batches_mixed_transitions_per_run() {
         })
         .await
         .unwrap();
-    assert_eq!(expired.total, 6);
+    assert_eq!(expired.total(), 6);
+    assert_eq!(expired.details.len(), 6);
+    assert!(
+        expired
+            .details
+            .iter()
+            .all(|detail| detail.expired_for == std::time::Duration::from_secs(1)),
+        "{:?}",
+        expired.details
+    );
     assert_eq!(expired.terminated.len(), 3);
 
     let terminated_by_name: std::collections::BTreeMap<&str, _> =
@@ -4235,4 +4244,124 @@ async fn report_eval_jobs_is_idempotent_on_exact_retry_and_rejects_reserved_all(
         .await
         .unwrap();
     assert_eq!(conflict, database::queries::ci_runs::ReportEvalJobsOutcome::InvalidDag);
+}
+
+#[tokio::test]
+async fn count_overdue_job_leases_handles_empty_boundary_and_stopping_states() {
+    let setup = Setup::new().await;
+    let threshold =
+        database::queries::metrics::OverdueAfter::new(std::time::Duration::from_secs(60));
+    let empty = setup
+        .database
+        .read(async |connection| {
+            database::queries::metrics::count_overdue_job_leases(connection, threshold).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(empty, database::queries::metrics::OverdueJobLeases::None);
+
+    let project = create_sample_project(&setup.database).await.unwrap();
+    let (worker, _) =
+        pair_named_worker(&setup.database, "overdue-boundary-worker", vec![], 4).await.unwrap();
+    let new_run = database::queries::runs::NewRun {
+        project_id: project.id,
+        trigger_event: database::types::RunTriggerEvent::Manual,
+        ref_name: "refs/heads/main".parse().unwrap(),
+        head_sha: "4".repeat(40).parse().unwrap(),
+        base_sha: None,
+        pr_number: None,
+        actor: "lorenzolfm".parse().unwrap(),
+    };
+    let job_id = setup
+        .database
+        .write(async |connection| {
+            let run = database::queries::runs::insert_run(connection, &new_run).await?;
+            let job = database::queries::runs::NewJob {
+                run_id: run.id,
+                target_id: None,
+                name: "fuzz-job".parse().unwrap(),
+                kind: database::types::JobKind::Fuzz,
+                depends_on: Vec::new(),
+                required_arch: database::types::WorkerArch::X86_64,
+                required_labels: Vec::new(),
+                spec_json: serde_json::json!({}),
+                max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
+            };
+            let inserted = database::queries::runs::insert_jobs(connection, &[job]).await?;
+            Ok(inserted[0].id)
+        })
+        .await
+        .unwrap();
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .batch_execute(&format!(
+            "UPDATE jobs
+                SET state = 'leased', worker_id = {}, lease_id = 1, attempt = 1,
+                    lease_expires_at = created_at + INTERVAL '30 seconds', updated_at = created_at
+              WHERE id = {};
+             UPDATE jobs
+                SET state = 'running', started_at = created_at, updated_at = created_at
+              WHERE id = {};",
+            *worker.id, *job_id, *job_id
+        ))
+        .await
+        .unwrap();
+
+    setup.advance(std::time::Duration::from_secs(30));
+    let ticked = setup
+        .database
+        .write(async |connection| {
+            database::queries::runs::tick_expired_batch_jobs(
+                connection,
+                std::time::Duration::from_secs(30),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(ticked.moved_to_stopping, 1);
+
+    setup.advance(std::time::Duration::from_secs(90));
+    let at_boundary = setup
+        .database
+        .read(async |connection| {
+            database::queries::metrics::count_overdue_job_leases(connection, threshold).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(at_boundary, database::queries::metrics::OverdueJobLeases::None);
+
+    setup.advance(std::time::Duration::from_micros(1));
+    let one_micro_past = setup
+        .database
+        .read(async |connection| {
+            database::queries::metrics::count_overdue_job_leases(connection, threshold).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        one_micro_past,
+        database::queries::metrics::OverdueJobLeases::Some {
+            count: std::num::NonZeroU64::new(1).unwrap(),
+            oldest_overdue_seconds: 60,
+        }
+    );
+
+    setup.advance(std::time::Duration::from_secs(1));
+    let past_boundary = setup
+        .database
+        .read(async |connection| {
+            database::queries::metrics::count_overdue_job_leases(connection, threshold).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        past_boundary,
+        database::queries::metrics::OverdueJobLeases::Some {
+            count: std::num::NonZeroU64::new(1).unwrap(),
+            oldest_overdue_seconds: 61,
+        }
+    );
 }

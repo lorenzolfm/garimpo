@@ -410,4 +410,260 @@ async fn the_gauges_come_from_the_leader_alone() {
     let statuses = [("draining", 0), ("offline", 0), ("online", 0), ("revoked", 0)]
         .map(|(status, count)| (vec![status.to_owned()], count));
     assert_eq!(workers, statuses);
+
+    let overdue = last_points("garimpo.jobs.leases.overdue", &[]);
+    assert_eq!(overdue, [(Vec::new(), 0)]);
+}
+
+fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args(["-c", "user.name=garimpo", "-c", "user.email=garimpo@example.invalid"])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn create_bare_repo(root: &std::path::Path, owner: &str, repo: &str) -> String {
+    let author = root.join("author");
+    std::fs::create_dir_all(&author).unwrap();
+    run_git(&author, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(author.join("README.md"), "test repo\n").unwrap();
+    run_git(&author, &["add", "README.md"]);
+    run_git(&author, &["commit", "--quiet", "-m", "initial"]);
+    let sha = run_git(&author, &["rev-parse", "HEAD"]);
+    let owner_dir = root.join(owner);
+    std::fs::create_dir_all(&owner_dir).unwrap();
+    let bare = owner_dir.join(format!("{repo}.git"));
+    run_git(
+        root,
+        &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
+    );
+    sha
+}
+
+fn spawn_worker(
+    grpc_url: &str,
+    state_dir: &std::path::Path,
+    token_file: Option<std::path::PathBuf>,
+    git_root: &std::path::Path,
+    command: Vec<String>,
+) -> (
+    tokio_util::sync::CancellationToken,
+    tokio::task::JoinHandle<Result<(), garimpo_worker::agent::Error>>,
+) {
+    let options = garimpo_worker::options::RunOptions {
+        server: grpc_url.to_owned(),
+        name: "restart-worker".to_owned(),
+        state_dir: state_dir.to_path_buf(),
+        token_file,
+        github_token_file: None,
+        max_concurrency: std::num::NonZeroU16::new(2).unwrap(),
+        labels: Vec::new(),
+        command,
+        git_base_url: format!("file://{}", git_root.display()),
+        lease_ttl: std::time::Duration::from_secs(3),
+        job_timeout: std::time::Duration::from_mins(1),
+        nix_binary: "nix".to_owned(),
+        nix_eval_jobs_binary: "nix-eval-jobs".to_owned(),
+        memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+    };
+    let runtime_env = garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let worker_shutdown = shutdown.clone();
+    let handle = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
+        options,
+        runtime_env,
+        std::time::Duration::from_millis(50),
+        worker_shutdown,
+    ));
+    (shutdown, handle)
+}
+
+async fn job_states(
+    client: &tokio_postgres::Client,
+) -> std::collections::BTreeMap<String, (String, i16)> {
+    let rows = client
+        .query("SELECT name::text, state::text, attempt::smallint FROM jobs ORDER BY id", &[])
+        .await
+        .unwrap();
+    rows.into_iter()
+        .map(|row| (row.get::<_, String>(0), (row.get::<_, String>(1), row.get::<_, i16>(2))))
+        .collect()
+}
+
+async fn until_job_states(
+    client: &tokio_postgres::Client,
+    what: &str,
+    ready: impl Fn(&std::collections::BTreeMap<String, (String, i16)>) -> bool,
+) -> std::collections::BTreeMap<String, (String, i16)> {
+    let waited = tokio::time::timeout(crate::WAIT_MAX, async {
+        loop {
+            let states = job_states(client).await;
+            if ready(&states) {
+                return states;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    match waited {
+        Ok(states) => states,
+        Err(elapsed) => panic!("{what} ({elapsed}): {:?}", job_states(client).await),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() {
+    let test_database = database::testing::test_database().await;
+    let look = look(test_database.url()).await;
+    let mut leader =
+        crate::booted::Booted::start("worker_restart_reap", test_database.url(), &[]).await;
+    leader.line(LEADING).await;
+
+    let crons_before: i64 = look.query_one("SELECT count(*) FROM crons", &[]).await.unwrap().get(0);
+    let cron_runs_before: i64 =
+        look.query_one("SELECT count(*) FROM cron_runs", &[]).await.unwrap().get(0);
+    assert_eq!((crons_before, cron_runs_before), (0, 0));
+
+    let temp = crate::directory("worker_restart_reap_work");
+    let git_root = temp.join("git");
+    let state_dir = temp.join("worker-state");
+    std::fs::create_dir_all(&git_root).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let head_sha = create_bare_repo(&git_root, "lorenzolfm", "reap-restart");
+
+    let channel = leader.channel().await;
+    let mut control = crate::proto::control_service_client::ControlServiceClient::new(channel);
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "reap-restart".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "reap-restart".to_owned(),
+            github_repo_id: 246_001,
+            installation_id: 246_002,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+    let pairing = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: Vec::new(),
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let token_file = state_dir.join("pairing-token");
+    std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
+
+    let arch = match garimpo_worker::HostInfo::detect().unwrap().nix_system() {
+        garimpo_worker::NixSystem::X86_64Linux
+        | garimpo_worker::NixSystem::X86_64Darwin
+        | garimpo_worker::NixSystem::I686Linux => crate::proto::worker_arch_input::Arch::X8664(()),
+        garimpo_worker::NixSystem::Aarch64Linux | garimpo_worker::NixSystem::Aarch64Darwin => {
+            crate::proto::worker_arch_input::Arch::Aarch64(())
+        },
+    };
+    let make_job = |name: &str, max_attempts: u32| crate::proto::NewJobInput {
+        name: name.to_owned(),
+        kind: Some(crate::proto::JobKindInput {
+            kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+        }),
+        depends_on: Vec::new(),
+        required_arch: Some(crate::proto::WorkerArchInput { arch: Some(arch) }),
+        required_labels: Vec::new(),
+        spec_json: "{}".to_owned(),
+        max_attempts: Some(max_attempts),
+    };
+
+    control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: head_sha.clone(),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![make_job("lost-requeue", 2), make_job("lost-terminal", 1)],
+        })
+        .await
+        .unwrap();
+
+    let grpc_url = format!("http://{}", leader.grpc_address);
+    let (worker1_shutdown, worker1_handle) = spawn_worker(
+        &grpc_url,
+        &state_dir,
+        Some(token_file),
+        &git_root,
+        vec!["sleep".to_owned(), "60".to_owned()],
+    );
+
+    until_job_states(&look, "both slots running on worker 1", |states| {
+        states.get("lost-requeue").is_some_and(|(state, _)| state == "running")
+            && states.get("lost-terminal").is_some_and(|(state, _)| state == "running")
+    })
+    .await;
+
+    control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha,
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![make_job("after-restart", 1)],
+        })
+        .await
+        .unwrap();
+
+    worker1_shutdown.cancel();
+    worker1_handle.await.unwrap().unwrap();
+
+    let after_crash = job_states(&look).await;
+    assert_eq!(after_crash.get("lost-requeue"), Some(&("running".to_owned(), 1)));
+    assert_eq!(after_crash.get("lost-terminal"), Some(&("running".to_owned(), 1)));
+    assert_eq!(after_crash.get("after-restart"), Some(&("queued".to_owned(), 0)));
+
+    let (worker2_shutdown, worker2_handle) =
+        spawn_worker(&grpc_url, &state_dir, None, &git_root, vec!["true".to_owned()]);
+
+    let recovered = until_job_states(&look, "reaper frees slots and worker 2 finishes", |states| {
+        states.get("lost-terminal").is_some_and(|(state, _)| state == "worker_lost")
+            && states.get("lost-requeue").is_some_and(|(state, _)| state == "succeeded")
+            && states.get("after-restart").is_some_and(|(state, _)| state == "succeeded")
+    })
+    .await;
+    assert_eq!(recovered.get("lost-terminal"), Some(&("worker_lost".to_owned(), 1)));
+    assert_eq!(recovered.get("lost-requeue"), Some(&("succeeded".to_owned(), 2)));
+    assert_eq!(recovered.get("after-restart"), Some(&("succeeded".to_owned(), 1)));
+
+    let crons_after: i64 = look.query_one("SELECT count(*) FROM crons", &[]).await.unwrap().get(0);
+    let cron_runs_after: i64 =
+        look.query_one("SELECT count(*) FROM cron_runs", &[]).await.unwrap().get(0);
+    assert_eq!((crons_after, cron_runs_after), (0, 0));
+
+    worker2_shutdown.cancel();
+    worker2_handle.await.unwrap().unwrap();
+    leader.terminate().await.well();
 }
