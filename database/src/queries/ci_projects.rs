@@ -454,6 +454,7 @@ struct DisabledProjectRow {
 #[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
 struct ExistingProjectMatchRow {
     id: crate::types::ProjectId,
+    slug: crate::types::ci::CiSlug,
     github_owner: crate::types::ci::GithubLogin,
     github_repo: crate::types::ci::GithubRepoName,
     github_repo_id: Option<crate::types::PositiveBigint>,
@@ -481,39 +482,63 @@ pub async fn reconcile_git_projects(
             return Ok(ReconcileGitProjectsOutcome::Conflict { slug: entry.slug.clone() });
         }
     }
-    let match_cap = std::num::NonZeroU16::new(3).unwrap_or_else(|| unreachable!());
+    let candidates: Vec<ExistingProjectMatchRow> = if entries.is_empty() {
+        Vec::new()
+    } else {
+        let slugs: Vec<&crate::types::ci::CiSlug> =
+            entries.iter().map(|entry| &entry.slug).collect();
+        let repo_ids: Vec<Option<crate::types::PositiveBigint>> =
+            entries.iter().filter_map(|entry| entry.github_repo_id.repo_id()).map(Some).collect();
+        let owners: Vec<&crate::types::ci::GithubLogin> =
+            entries.iter().map(|entry| &entry.github_owner).collect();
+        let repos: Vec<&crate::types::ci::GithubRepoName> =
+            entries.iter().map(|entry| &entry.github_repo).collect();
+        let full_names: Vec<String> = entries
+            .iter()
+            .map(|entry| format!("{}/{}", entry.github_owner.as_str(), entry.github_repo.as_str()))
+            .collect();
+        let match_cap = u16::try_from(entries.len() * 3)
+            .unwrap_or_else(|_| unreachable!("DECLARED_PROJECTS_MAX * 3 fits in u16"));
+        crate::schema::projects::table
+            .filter(
+                crate::schema::projects::slug
+                    .eq_any(&slugs)
+                    .or(crate::schema::projects::github_repo_id.eq_any(&repo_ids))
+                    .or(crate::schema::projects::github_owner
+                        .eq_any(&owners)
+                        .and(crate::schema::projects::github_repo.eq_any(&repos))
+                        .and(
+                            crate::queries::sql_functions::concat_github_repo_full_name(
+                                "/",
+                                crate::schema::projects::github_owner,
+                                crate::schema::projects::github_repo,
+                            )
+                            .eq_any(&full_names),
+                        )),
+            )
+            .select(ExistingProjectMatchRow::as_select())
+            .order(crate::schema::projects::id.asc())
+            .for_update()
+            .load_at_most(connection, match_cap)
+            .await?
+    };
+
     let mut matched = Vec::with_capacity(entries.len());
     let mut seen_existing = std::collections::BTreeSet::new();
     for entry in entries {
-        let existing: Vec<ExistingProjectMatchRow> =
-            if let Some(entry_repo_id) = entry.github_repo_id.repo_id() {
-                crate::schema::projects::table
-                    .filter(
-                        crate::schema::projects::github_repo_id
-                            .eq(Some(entry_repo_id))
-                            .or(crate::schema::projects::slug.eq(&entry.slug))
-                            .or(crate::schema::projects::github_owner
-                                .eq(&entry.github_owner)
-                                .and(crate::schema::projects::github_repo.eq(&entry.github_repo))),
-                    )
-                    .select(ExistingProjectMatchRow::as_select())
-                    .for_update()
-                    .load_up_to(connection, match_cap)
-                    .await?
-            } else {
-                crate::schema::projects::table
-                    .filter(
-                        crate::schema::projects::slug.eq(&entry.slug).or(
-                            crate::schema::projects::github_owner
-                                .eq(&entry.github_owner)
-                                .and(crate::schema::projects::github_repo.eq(&entry.github_repo)),
-                        ),
-                    )
-                    .select(ExistingProjectMatchRow::as_select())
-                    .for_update()
-                    .load_up_to(connection, match_cap)
-                    .await?
-            };
+        let existing: Vec<&ExistingProjectMatchRow> = candidates
+            .iter()
+            .filter(|candidate| {
+                let by_repo_id = entry
+                    .github_repo_id
+                    .repo_id()
+                    .is_some_and(|entry_repo_id| candidate.github_repo_id == Some(entry_repo_id));
+                let by_slug = candidate.slug == entry.slug;
+                let by_repo = candidate.github_owner == entry.github_owner
+                    && candidate.github_repo == entry.github_repo;
+                by_repo_id || by_slug || by_repo
+            })
+            .collect();
         let existing_row = match existing.as_slice() {
             [] => None,
             [single] => {

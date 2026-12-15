@@ -2662,3 +2662,130 @@ async fn reconcile_nullable_github_repo_id_and_list_projects_reports_last_run_fl
         "expected runs_flake_checks_requires_started check violation, got {constraint_violation:?}"
     );
 }
+
+#[tokio::test]
+async fn sum_protected_artifact_bytes_aggregates_in_sql_above_i64_max() {
+    let setup = Setup::new().await;
+    let initial = setup
+        .database
+        .read(async |connection| {
+            database::queries::runs::sum_protected_artifact_bytes(connection).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(initial, 0);
+
+    let project = create_sample_project(&setup.database).await.unwrap();
+    let run_input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+        ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+        head_sha: database::types::ci::GitCommit::parse("a".repeat(40)).unwrap(),
+        actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+        jobs: vec![
+            job_spec("step-check", database::types::ci::JobKind::Step, Vec::new(), 1).unwrap(),
+        ],
+    };
+    let created = match setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await
+        .unwrap()
+    {
+        database::queries::ci_runs::CreateRunOutcome::Created(created) => created,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    let job_id = created.jobs[0].id;
+    let corpus_size = database::types::NonNegativeBigint::try_from(i64::MAX).unwrap();
+    let crash_size = database::types::NonNegativeBigint::try_from(10_000).unwrap();
+    let acked_crash_size = database::types::NonNegativeBigint::try_from(500).unwrap();
+    let report_size = database::types::NonNegativeBigint::try_from(700).unwrap();
+
+    let (unacked_crash_public_id, acked_crash_public_id) = setup
+        .database
+        .write(async move |connection| {
+            database::queries::runs::insert_job_artifact(
+                connection,
+                &database::queries::runs::NewJobArtifact {
+                    job_id,
+                    kind: database::types::ArtifactKind::CorpusSummary,
+                    relative_path: "corpus/summary.json".parse().unwrap(),
+                    size_bytes: corpus_size,
+                    sha256: database::types::Sha256Digest::from([0x11; 32]),
+                    metadata_json: serde_json::json!({}),
+                },
+            )
+            .await?;
+            let unacked = database::queries::runs::insert_job_artifact(
+                connection,
+                &database::queries::runs::NewJobArtifact {
+                    job_id,
+                    kind: database::types::ArtifactKind::Crash,
+                    relative_path: "crashes/unacked".parse().unwrap(),
+                    size_bytes: crash_size,
+                    sha256: database::types::Sha256Digest::from([0x22; 32]),
+                    metadata_json: serde_json::json!({}),
+                },
+            )
+            .await?;
+            let acked = database::queries::runs::insert_job_artifact(
+                connection,
+                &database::queries::runs::NewJobArtifact {
+                    job_id,
+                    kind: database::types::ArtifactKind::Crash,
+                    relative_path: "crashes/acked".parse().unwrap(),
+                    size_bytes: acked_crash_size,
+                    sha256: database::types::Sha256Digest::from([0x33; 32]),
+                    metadata_json: serde_json::json!({}),
+                },
+            )
+            .await?;
+            database::queries::runs::acknowledge_crash(connection, acked.public_id).await?;
+            database::queries::runs::insert_job_artifact(
+                connection,
+                &database::queries::runs::NewJobArtifact {
+                    job_id,
+                    kind: database::types::ArtifactKind::MutationReport,
+                    relative_path: "reports/mutants.json".parse().unwrap(),
+                    size_bytes: report_size,
+                    sha256: database::types::Sha256Digest::from([0x44; 32]),
+                    metadata_json: serde_json::json!({}),
+                },
+            )
+            .await?;
+            Ok((unacked.public_id, acked.public_id))
+        })
+        .await
+        .unwrap();
+    assert_ne!(unacked_crash_public_id, acked_crash_public_id);
+
+    let max_i64 = u64::try_from(i64::MAX).unwrap();
+    let total = setup
+        .database
+        .read(async |connection| {
+            database::queries::runs::sum_protected_artifact_bytes(connection).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(total, max_i64 + 10_000);
+
+    setup
+        .database
+        .write(async move |connection| {
+            database::queries::runs::acknowledge_crash(connection, unacked_crash_public_id).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let after_ack = setup
+        .database
+        .read(async |connection| {
+            database::queries::runs::sum_protected_artifact_bytes(connection).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(after_ack, max_i64);
+}

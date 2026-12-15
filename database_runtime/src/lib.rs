@@ -405,13 +405,21 @@ pub struct Pool {
 }
 
 impl Pool {
-    async fn begin<M: transaction::Mode>(
+    pub(crate) async fn begin<M: transaction::Mode>(
         &self,
     ) -> Result<transaction::Begun<M>, crate::error::Error> {
         let waited = std::time::Instant::now();
         let begun = self.begin_within::<M>(waited).await;
         self.metrics.get().waited(waited.elapsed().as_secs_f64());
         begun
+    }
+
+    pub(crate) fn clock(&self) -> &crate::transaction::Clock {
+        &*self.clock
+    }
+
+    pub(crate) fn metrics(&self) -> &crate::metrics::Metrics {
+        self.metrics.get()
     }
 
     async fn begin_within<M: transaction::Mode>(
@@ -505,15 +513,7 @@ impl Pool {
             #[cfg(feature = "testing")]
             self.budgeting,
         );
-        let begun = self.begin::<transaction::Read>().await?;
-        transaction::run::<transaction::Read, T>(
-            spent,
-            begun,
-            &*self.clock,
-            self.metrics.get(),
-            body,
-        )
-        .await
+        transaction::run::<transaction::Read, T>(spent, self, body).await
     }
 
     pub async fn write<T, Body>(&self, body: Body) -> Result<T, crate::error::Error>
@@ -525,15 +525,7 @@ impl Pool {
             #[cfg(feature = "testing")]
             self.budgeting,
         );
-        let begun = self.begin::<transaction::Write>().await?;
-        transaction::run::<transaction::Write, T>(
-            spent,
-            begun,
-            &*self.clock,
-            self.metrics.get(),
-            body,
-        )
-        .await
+        transaction::run::<transaction::Write, T>(spent, self, body).await
     }
 }
 

@@ -1476,7 +1476,7 @@ async fn each_attempt_is_a_span_and_the_retries_and_the_pool_are_counted() {
     };
     let waits: Vec<_> = waits.data_points().collect();
     assert_eq!(waits.len(), 1);
-    assert_eq!(waits[0].count(), 2);
+    assert_eq!(waits[0].count(), 2 * attempts);
     let pool = waits[0]
         .attributes()
         .find(|key_value| key_value.key.as_str() == "db.client.connection.pool.name");
@@ -2160,4 +2160,49 @@ async fn a_broken_fresh_connection_on_begin_fails_fast_as_pool_error_without_ret
     );
     assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
     close.close();
+}
+
+#[tokio::test]
+async fn a_serialization_retry_releases_its_connection_while_sleeping() {
+    let (test_database, _client) = setup().await.unwrap();
+    let database = database_of(&test_database, ONE);
+    let started_retrying = std::sync::Arc::new(tokio::sync::Notify::new());
+    let other_completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+
+    let notify_other = std::sync::Arc::clone(&started_retrying);
+    let wait_other = std::sync::Arc::clone(&started_retrying);
+    let seen_by_retry = std::sync::Arc::clone(&other_completed);
+    let mark_completed = std::sync::Arc::clone(&other_completed);
+    let retry_attempts = std::sync::Arc::clone(&attempts);
+    let reader_db = database.clone();
+
+    let reader = tokio::spawn(async move {
+        wait_other.notified().await;
+        let pid: i32 = reader_db
+            .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
+            .await
+            .unwrap();
+        mark_completed.store(true, std::sync::atomic::Ordering::SeqCst);
+        pid
+    });
+
+    let written = database
+        .write(async |connection| {
+            let attempt = next(&retry_attempts);
+            if attempt == 1 {
+                notify_other.notify_one();
+            }
+            if !seen_by_retry.load(std::sync::atomic::Ordering::SeqCst) {
+                fail(connection, SERIALIZATION_FAILURE).await?;
+            }
+            Ok(())
+        })
+        .await;
+
+    let reader_pid = reader.await.unwrap();
+    assert!(reader_pid > 0);
+    written.unwrap();
+    assert!(other_completed.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2);
 }
