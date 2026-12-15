@@ -116,12 +116,25 @@ struct RecordedRequest {
     body: serde_json::Value,
 }
 
+#[derive(Debug, Clone)]
+struct MockGithubRepo {
+    id: i64,
+    owner: String,
+    name: String,
+    installation_id: i64,
+    private: bool,
+    default_branch: String,
+    archived: bool,
+}
+
 struct MockGithubState {
     requests: tokio::sync::Mutex<Vec<RecordedRequest>>,
     installations: tokio::sync::Mutex<std::collections::BTreeMap<String, i64>>,
+    repos: tokio::sync::Mutex<std::collections::BTreeMap<String, MockGithubRepo>>,
     stale_installations:
         tokio::sync::Mutex<std::collections::BTreeMap<i64, axum::http::StatusCode>>,
     fail_installation_lookup: std::sync::atomic::AtomicBool,
+    rate_limit_repo_lookup: std::sync::atomic::AtomicBool,
     token_per_installation: std::sync::atomic::AtomicBool,
     fail_first_check_run_create: std::sync::atomic::AtomicBool,
     fail_first_clone_token: std::sync::atomic::AtomicBool,
@@ -141,8 +154,10 @@ impl MockGithubState {
         std::sync::Arc::new(Self {
             requests: tokio::sync::Mutex::new(Vec::new()),
             installations: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
+            repos: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             stale_installations: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             fail_installation_lookup: std::sync::atomic::AtomicBool::new(false),
+            rate_limit_repo_lookup: std::sync::atomic::AtomicBool::new(false),
             token_per_installation: std::sync::atomic::AtomicBool::new(false),
             fail_first_check_run_create: std::sync::atomic::AtomicBool::new(fail_first_create),
             fail_first_clone_token: std::sync::atomic::AtomicBool::new(false),
@@ -199,6 +214,55 @@ async fn mock_github_handler(
         body: parsed.clone(),
     });
 
+    if method == axum::http::Method::GET && path == "/app/installations" {
+        state.verify_jwt(&auth);
+        let mut ids = std::collections::BTreeSet::new();
+        for &id in state.installations.lock().await.values() {
+            ids.insert(id);
+        }
+        for repo in state.repos.lock().await.values() {
+            ids.insert(repo.installation_id);
+        }
+        let body: Vec<serde_json::Value> =
+            ids.into_iter().map(|id| serde_json::json!({ "id": id })).collect();
+        return (axum::http::StatusCode::OK, axum::Json(serde_json::Value::Array(body)));
+    }
+
+    if method == axum::http::Method::GET && path == "/installation/repositories" {
+        let inst_id: Option<i64> =
+            auth.strip_prefix("Bearer ghs_metadata_token_inst_").and_then(|raw| raw.parse().ok());
+        let Some(inst_id) = inst_id else {
+            return (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({ "message": "expected metadata token" })),
+            );
+        };
+        let matching: Vec<serde_json::Value> = state
+            .repos
+            .lock()
+            .await
+            .values()
+            .filter(|repo| repo.installation_id == inst_id)
+            .map(|repo| {
+                serde_json::json!({
+                    "id": repo.id,
+                    "name": repo.name,
+                    "owner": { "login": repo.owner },
+                    "private": repo.private,
+                    "default_branch": repo.default_branch,
+                    "archived": repo.archived,
+                })
+            })
+            .collect();
+        return (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "total_count": matching.len(),
+                "repositories": matching,
+            })),
+        );
+    }
+
     if method == axum::http::Method::GET
         && let Some(repo_path) =
             path.strip_prefix("/repos/").and_then(|rest| rest.strip_suffix("/installation"))
@@ -211,9 +275,57 @@ async fn mock_github_handler(
             );
         }
         let key = repo_path.to_ascii_lowercase();
-        let found = state.installations.lock().await.get(&key).copied();
+        let found = match state.installations.lock().await.get(&key).copied() {
+            Some(id) => Some(id),
+            None => state.repos.lock().await.get(&key).map(|repo| repo.installation_id),
+        };
         return match found {
             Some(id) => (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "id": id }))),
+            None => (
+                axum::http::StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({ "message": "Not Found" })),
+            ),
+        };
+    }
+
+    if method == axum::http::Method::GET
+        && let Some(repo_path) = path.strip_prefix("/repos/")
+        && repo_path.matches('/').count() == 1
+    {
+        let inst_id: Option<i64> =
+            auth.strip_prefix("Bearer ghs_metadata_token_inst_").and_then(|raw| raw.parse().ok());
+        let Some(inst_id) = inst_id else {
+            return (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({ "message": "expected metadata token" })),
+            );
+        };
+        if state.rate_limit_repo_lookup.load(std::sync::atomic::Ordering::SeqCst) {
+            return (
+                axum::http::StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({ "message": "API rate limit exceeded" })),
+            );
+        }
+        let key = repo_path.to_ascii_lowercase();
+        let found = state
+            .repos
+            .lock()
+            .await
+            .get(&key)
+            .filter(|repo| repo.installation_id == inst_id)
+            .cloned();
+        return match found {
+            Some(repo) => (
+                axum::http::StatusCode::OK,
+                axum::Json(serde_json::json!({
+                    "id": repo.id,
+                    "name": repo.name,
+                    "owner": { "login": repo.owner },
+                    "private": repo.private,
+                    "default_branch": repo.default_branch,
+                    "archived": repo.archived,
+                })),
+            ),
             None => (
                 axum::http::StatusCode::NOT_FOUND,
                 axum::Json(serde_json::json!({ "message": "Not Found" })),
@@ -243,7 +355,14 @@ async fn mock_github_handler(
                 axum::Json(serde_json::json!({ "message": "transient clone token 502" })),
             );
         }
-        let token = if state.token_per_installation.load(std::sync::atomic::Ordering::SeqCst) {
+        let is_metadata = parsed
+            .get("permissions")
+            .and_then(|perms| perms.get("metadata"))
+            .and_then(serde_json::Value::as_str)
+            == Some("read");
+        let token = if is_metadata {
+            format!("ghs_metadata_token_inst_{}", installation_id.unwrap_or(0))
+        } else if state.token_per_installation.load(std::sync::atomic::Ordering::SeqCst) {
             let id = installation_id.unwrap_or(0);
             if parsed.get("repositories").is_some() {
                 format!("ghs_clone_token_inst_{id}")
@@ -366,6 +485,8 @@ impl WalkingHarness {
 
         let cloned = std::sync::Arc::clone(&github_client);
         let minter: std::sync::Arc<dyn features::github::CloneTokenMinter> = cloned;
+        let cloned_lister = std::sync::Arc::clone(&github_client);
+        let lister: std::sync::Arc<dyn features::github::AccessibleRepoLister> = cloned_lister;
         let app_state = handlers::state::AppState {
             database: public_db.pool(),
             cipher,
@@ -373,6 +494,7 @@ impl WalkingHarness {
             run_watch,
             job_logs_watch,
             clone_token_minter: Some(minter),
+            accessible_repo_lister: Some(lister),
         };
         let webhook_state = handlers::rest::webhook::WebhookState {
             database: public_db.pool(),
@@ -2169,4 +2291,886 @@ async fn explicit_upsert_installation_id_is_not_overridden_by_stale_cache() {
         .into_inner()
         .projects;
     assert_eq!(projects[0].installation_id, Some(777_200));
+}
+
+#[tokio::test]
+async fn one_line_projects_toml_derives_repo_id_lists_undeclared_and_reports_flake_checks() {
+    use tracing::instrument::WithSubscriber as _;
+
+    let harness = WalkingHarness::start(false).await;
+    harness.mock_state.token_per_installation.store(true, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut repos = harness.mock_state.repos.lock().await;
+        repos.insert(
+            "lorenzolfm/elo".to_owned(),
+            MockGithubRepo {
+                id: 710_001,
+                owner: "lorenzolfm".to_owned(),
+                name: "elo".to_owned(),
+                installation_id: 888_001,
+                private: true,
+                default_branch: "main".to_owned(),
+                archived: false,
+            },
+        );
+        repos.insert(
+            "lorenzolfm/serialmint".to_owned(),
+            MockGithubRepo {
+                id: 710_002,
+                owner: "lorenzolfm".to_owned(),
+                name: "serialmint".to_owned(),
+                installation_id: 888_001,
+                private: false,
+                default_branch: "main".to_owned(),
+                archived: false,
+            },
+        );
+    }
+
+    let path = temp_projects_toml_path("one-line-onboarding");
+    let toml = "\
+[defaults]
+trusted_authors = [\"lorenzolfm\"]
+default_labels = [\"nix\"]
+
+[[projects]]
+slug = \"elo\"
+repo = \"lorenzolfm/elo\"
+
+[[projects]]
+slug = \"unseen\"
+repo = \"lorenzolfm/unseen\"
+";
+    std::fs::write(&path, toml).unwrap();
+
+    let logs = CapturedLogs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(logs.clone())
+        .finish();
+    let initial =
+        crate::projects_file::sync_boot(&harness.public_db, &path, Some(&harness.github_client))
+            .with_subscriber(subscriber)
+            .await
+            .expect("boot must succeed with omitted github_repo_id and an unseen declared repo");
+
+    let boot_logs = logs.text();
+    assert!(
+        boot_logs.contains("710001") && boot_logs.contains("lorenzolfm/elo"),
+        "expected startup log with resolved github_repo_id for lorenzolfm/elo, got: {boot_logs}"
+    );
+    assert!(
+        boot_logs.contains("lorenzolfm/unseen"),
+        "expected error log naming unseen repo lorenzolfm/unseen, got: {boot_logs}"
+    );
+
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker = WorkerClient::new(channel);
+
+    let listed = control
+        .list_projects(crate::proto::ListProjectsRequest { limit: Some(50) })
+        .await
+        .unwrap()
+        .into_inner()
+        .projects;
+    assert_eq!(listed.len(), 2, "garimpo must never auto-enroll undeclared repos");
+    let elo = listed.iter().find(|project| project.slug == "elo").unwrap();
+    assert_eq!(elo.github_repo_id, Some(710_001));
+    assert_eq!(elo.installation_id, Some(888_001));
+    assert_eq!(elo.last_run_has_x86_64_linux_checks, None);
+    let unseen = listed.iter().find(|project| project.slug == "unseen").unwrap();
+    assert_eq!(unseen.github_repo_id, None);
+    assert_eq!(unseen.installation_id, None);
+
+    let undeclared = control
+        .list_undeclared_repos(crate::proto::ListUndeclaredReposRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(crate::proto::list_undeclared_repos_response::Outcome::Listed(undeclared_list)) =
+        undeclared.outcome
+    else {
+        panic!("expected Listed outcome, got {:?}", undeclared.outcome);
+    };
+    assert_eq!(undeclared_list.repos.len(), 1);
+    let serialmint = &undeclared_list.repos[0];
+    assert_eq!(serialmint.github_owner, "lorenzolfm");
+    assert_eq!(serialmint.github_repo, "serialmint");
+    assert_eq!(serialmint.github_repo_id, 710_002);
+    assert_eq!(serialmint.suggested_slug, "serialmint");
+    assert_eq!(
+        serialmint.projects_toml_snippet,
+        "[[projects]]\nslug = \"serialmint\"\nrepo = \"lorenzolfm/serialmint\"\nvisibility = \
+         \"public\""
+    );
+    let pasted = format!(
+        "[defaults]\ntrusted_authors = [\"lorenzolfm\"]\n\n{}\n",
+        serialmint.projects_toml_snippet
+    );
+    let reparsed = features::ci_projects::parse_projects_toml(&pasted).unwrap();
+    assert_eq!(reparsed.len(), 1);
+
+    let push_body =
+        push_payload_for_repo("lorenzolfm", "elo", 710_001, "lorenzolfm", "main", &"8".repeat(40));
+    let (push_status, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-one-line-elo-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &push_body)),
+        ],
+        push_body,
+    )
+    .await;
+    assert_eq!(push_status, http::StatusCode::ACCEPTED);
+
+    let pairing = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["nix".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker
+        .pair(crate::proto::PairRequest {
+            pairing_token: pairing.token,
+            name: "onboarding-worker".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8_192,
+                disk_free_mib: 50_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: false,
+                podman: false,
+                docker: false,
+                attic: false,
+            }),
+            labels: vec!["nix".to_owned()],
+            max_concurrency: 1,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let leased = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &paired.bearer_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("worker must lease job for one-line declared repo");
+    assert_eq!(leased.clone_token.as_deref(), Some("ghs_clone_token_inst_888001"));
+    let job_id = leased.job.unwrap().id;
+    worker
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id,
+                lease_id: leased.lease_id,
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                mark_running: true,
+            },
+            &paired.bearer_token,
+        ))
+        .await
+        .unwrap();
+    let completed = worker
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id: leased.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: Some("ok".to_owned()) },
+                )),
+                stats: Some(crate::proto::JobExecutionStats {
+                    root_flake_has_x86_64_linux_checks: Some(true),
+                    ..Default::default()
+                }),
+            },
+            &paired.bearer_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(completed.run.unwrap().root_flake_has_x86_64_linux_checks, Some(true));
+
+    let after_run = control
+        .list_projects(crate::proto::ListProjectsRequest { limit: Some(50) })
+        .await
+        .unwrap()
+        .into_inner()
+        .projects;
+    let elo_after = after_run.iter().find(|project| project.slug == "elo").unwrap();
+    assert_eq!(elo_after.last_run_has_x86_64_linux_checks, Some(true));
+
+    harness.mock_state.repos.lock().await.insert(
+        "lorenzolfm/unseen".to_owned(),
+        MockGithubRepo {
+            id: 710_003,
+            owner: "lorenzolfm".to_owned(),
+            name: "unseen".to_owned(),
+            installation_id: 888_001,
+            private: true,
+            default_branch: "main".to_owned(),
+            archived: false,
+        },
+    );
+    let mut watch_state = initial.into_watch_state();
+    watch_state.force_unresolved_retry_due();
+    crate::projects_file::watch_tick(
+        &harness.public_db,
+        &path,
+        Some(&harness.github_client),
+        &mut watch_state,
+    )
+    .await;
+
+    let after_retry = control
+        .list_projects(crate::proto::ListProjectsRequest { limit: Some(50) })
+        .await
+        .unwrap()
+        .into_inner()
+        .projects;
+    let unseen_after = after_retry.iter().find(|project| project.slug == "unseen").unwrap();
+    assert_eq!(unseen_after.github_repo_id, Some(710_003));
+    assert_eq!(unseen_after.installation_id, Some(888_001));
+
+    drop(std::fs::remove_file(&path));
+}
+
+#[tokio::test]
+async fn repo_id_lookup_preserves_id_on_403_and_refreshes_stale_installation_on_retry() {
+    let harness = WalkingHarness::start(false).await;
+    harness.mock_state.token_per_installation.store(true, std::sync::atomic::Ordering::SeqCst);
+    harness.mock_state.repos.lock().await.insert(
+        "lorenzolfm/elo".to_owned(),
+        MockGithubRepo {
+            id: 720_001,
+            owner: "lorenzolfm".to_owned(),
+            name: "elo".to_owned(),
+            installation_id: 889_001,
+            private: true,
+            default_branch: "main".to_owned(),
+            archived: false,
+        },
+    );
+    harness
+        .mock_state
+        .installations
+        .lock()
+        .await
+        .insert("lorenzolfm/reinstalled".to_owned(), 889_001);
+
+    let path = temp_projects_toml_path("403-and-stale-inst");
+    let toml_v1 = "\
+[defaults]
+trusted_authors = [\"lorenzolfm\"]
+
+[[projects]]
+slug = \"elo\"
+repo = \"lorenzolfm/elo\"
+
+[[projects]]
+slug = \"reinstalled\"
+repo = \"lorenzolfm/reinstalled\"
+";
+    std::fs::write(&path, toml_v1).unwrap();
+    let initial =
+        crate::projects_file::sync_boot(&harness.public_db, &path, Some(&harness.github_client))
+            .await
+            .unwrap();
+
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel);
+
+    harness
+        .github_client
+        .evict_cached_repo_id(
+            &database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
+            &database::types::GithubRepoName::try_from("elo").unwrap(),
+        )
+        .await;
+    harness.mock_state.rate_limit_repo_lookup.store(true, std::sync::atomic::Ordering::SeqCst);
+    let toml_v2 = format!("{toml_v1}\n# trigger reload\n");
+    std::fs::write(&path, &toml_v2).unwrap();
+    let mut watch_state = initial.into_watch_state();
+    crate::projects_file::watch_tick(
+        &harness.public_db,
+        &path,
+        Some(&harness.github_client),
+        &mut watch_state,
+    )
+    .await;
+    harness.mock_state.rate_limit_repo_lookup.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let after_403 = control
+        .list_projects(crate::proto::ListProjectsRequest { limit: Some(50) })
+        .await
+        .unwrap()
+        .into_inner()
+        .projects;
+    let elo = after_403.iter().find(|project| project.slug == "elo").unwrap();
+    assert_eq!(elo.github_repo_id, Some(720_001), "HTTP 403 must not wipe existing github_repo_id");
+    let reinstalled_before =
+        after_403.iter().find(|project| project.slug == "reinstalled").unwrap();
+    assert_eq!(reinstalled_before.installation_id, Some(889_001));
+    assert_eq!(reinstalled_before.github_repo_id, None);
+
+    harness.mock_state.installations.lock().await.remove("lorenzolfm/reinstalled");
+    harness.mock_state.repos.lock().await.insert(
+        "lorenzolfm/reinstalled".to_owned(),
+        MockGithubRepo {
+            id: 720_002,
+            owner: "lorenzolfm".to_owned(),
+            name: "reinstalled".to_owned(),
+            installation_id: 889_002,
+            private: true,
+            default_branch: "main".to_owned(),
+            archived: false,
+        },
+    );
+    watch_state.force_unresolved_retry_due();
+    crate::projects_file::watch_tick(
+        &harness.public_db,
+        &path,
+        Some(&harness.github_client),
+        &mut watch_state,
+    )
+    .await;
+
+    let after_retry = control
+        .list_projects(crate::proto::ListProjectsRequest { limit: Some(50) })
+        .await
+        .unwrap()
+        .into_inner()
+        .projects;
+    let reinstalled_after =
+        after_retry.iter().find(|project| project.slug == "reinstalled").unwrap();
+    assert_eq!(reinstalled_after.installation_id, Some(889_002));
+    assert_eq!(reinstalled_after.github_repo_id, Some(720_002));
+
+    drop(std::fs::remove_file(&path));
+}
+
+fn pr_payload_for_repo(
+    owner: &str,
+    repo: &str,
+    base_repo_id: i64,
+    sender: &str,
+    number: u64,
+    head_sha: &str,
+    base_sha: &str,
+) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "action": "opened",
+        "number": number,
+        "pull_request": {
+            "number": number,
+            "draft": false,
+            "user": { "login": sender },
+            "head": {
+                "sha": head_sha,
+                "repo": { "id": base_repo_id, "owner": { "login": owner } }
+            },
+            "base": {
+                "ref": "main",
+                "sha": base_sha,
+                "repo": { "id": base_repo_id, "owner": { "login": owner } }
+            }
+        },
+        "repository": {
+            "id": base_repo_id,
+            "html_url": format!("https://github.com/{owner}/{repo}"),
+            "clone_url": format!("https://github.com/{owner}/{repo}.git")
+        },
+        "sender": {
+            "login": sender
+        }
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn shadow_project_posts_neutral_check_immediately_never_fails_and_yields_to_gating_jobs() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let harness = WalkingHarness::start(false).await;
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker = WorkerClient::new(channel);
+
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path =
+        std::env::temp_dir().join(format!("garimpo-shadow-e2e-{}-{seq}.toml", std::process::id()));
+    let projects_toml = "\
+[defaults]
+installation_id = 777888
+trusted_authors = [\"lorenzolfm\"]
+default_labels = [\"homelab-2\"]
+
+[[projects]]
+slug = \"elo\"
+repo = \"lorenzolfm/elo\"
+github_repo_id = 810001
+mode = \"shadow\"
+
+[[projects]]
+slug = \"garimpo\"
+repo = \"lorenzolfm/garimpo\"
+github_repo_id = 810002
+";
+    std::fs::write(&path, projects_toml).unwrap();
+    drop(
+        crate::projects_file::sync_boot(&harness.public_db, &path, Some(&harness.github_client))
+            .await
+            .unwrap(),
+    );
+
+    let listed = control
+        .list_projects(crate::proto::ListProjectsRequest { limit: Some(20) })
+        .await
+        .unwrap()
+        .into_inner()
+        .projects;
+    let elo = listed.iter().find(|p| p.slug == "elo").unwrap();
+    let garimpo_proj = listed.iter().find(|p| p.slug == "garimpo").unwrap();
+    assert_eq!(elo.mode, i32::from(crate::proto::ProjectMode::Shadow));
+    assert_eq!(garimpo_proj.mode, i32::from(crate::proto::ProjectMode::Gate));
+
+    let pairing = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["homelab-2".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker
+        .pair(crate::proto::PairRequest {
+            pairing_token: pairing.token,
+            name: "shadow-e2e-worker".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 8,
+                memory_mib: 16_384,
+                disk_free_mib: 100_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: false,
+                podman: false,
+                docker: false,
+                attic: false,
+            }),
+            labels: vec!["homelab-2".to_owned()],
+            max_concurrency: 1,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let base_sha = "0000000000000000000000000000000000000001";
+    let shadow_fail_sha = "111111111111111111111111111111111111111a";
+    let shadow_pass_sha = "222222222222222222222222222222222222222b";
+    let gate_sha = "333333333333333333333333333333333333333c";
+
+    let shadow_pr_1 = pr_payload_for_repo(
+        "lorenzolfm",
+        "elo",
+        810_001,
+        "lorenzolfm",
+        101,
+        shadow_fail_sha,
+        base_sha,
+    );
+    let (status, shadow_resp_1) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-shadow-pr-1"),
+            ("x-github-event", "pull_request"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &shadow_pr_1)),
+        ],
+        shadow_pr_1,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let shadow_json_1: serde_json::Value = serde_json::from_slice(&shadow_resp_1).unwrap();
+    let shadow_run_1 = shadow_json_1["run_id"].as_i64().unwrap();
+    let shadow_job_1 = shadow_json_1["job_id"].as_i64().unwrap();
+
+    let initial_shadow_check = wait_for_check_event(
+        &harness.mock_state,
+        "POST",
+        "completed",
+        "/repos/lorenzolfm/elo/check-runs",
+    )
+    .await;
+    assert_eq!(initial_shadow_check.body["head_sha"], shadow_fail_sha);
+    assert_eq!(initial_shadow_check.body["conclusion"], "neutral");
+    assert!(initial_shadow_check.body["started_at"].as_str().is_some());
+    assert_eq!(initial_shadow_check.body["started_at"], initial_shadow_check.body["completed_at"]);
+    assert!(
+        initial_shadow_check.body["output"]["summary"].as_str().unwrap().contains("not gating")
+    );
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let run = control
+                .get_run(crate::proto::GetRunRequest { run_id: shadow_run_1 })
+                .await
+                .unwrap()
+                .into_inner();
+            if run.jobs.first().and_then(|job| job.github_check_run_id).is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("shadow check run id persisted while job still queued");
+    let shadow_check_id = control
+        .get_run(crate::proto::GetRunRequest { run_id: shadow_run_1 })
+        .await
+        .unwrap()
+        .into_inner()
+        .jobs[0]
+        .github_check_run_id
+        .unwrap();
+
+    let shadow_pr_2 = pr_payload_for_repo(
+        "lorenzolfm",
+        "elo",
+        810_001,
+        "lorenzolfm",
+        102,
+        shadow_pass_sha,
+        base_sha,
+    );
+    let (status, shadow_resp_2) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-shadow-pr-2"),
+            ("x-github-event", "pull_request"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &shadow_pr_2)),
+        ],
+        shadow_pr_2,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let shadow_json_2: serde_json::Value = serde_json::from_slice(&shadow_resp_2).unwrap();
+    let shadow_run_2 = shadow_json_2["run_id"].as_i64().unwrap();
+    let shadow_job_2 = shadow_json_2["job_id"].as_i64().unwrap();
+
+    let gate_pr = pr_payload_for_repo(
+        "lorenzolfm",
+        "garimpo",
+        810_002,
+        "lorenzolfm",
+        201,
+        gate_sha,
+        base_sha,
+    );
+    let (status, gate_resp) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-gate-pr-1"),
+            ("x-github-event", "pull_request"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &gate_pr)),
+        ],
+        gate_pr,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let gate_json: serde_json::Value = serde_json::from_slice(&gate_resp).unwrap();
+    let gate_job_id = gate_json["job_id"].as_i64().unwrap();
+
+    let gate_queued = wait_for_check_event(
+        &harness.mock_state,
+        "POST",
+        "queued",
+        "/repos/lorenzolfm/garimpo/check-runs",
+    )
+    .await;
+    assert_eq!(gate_queued.body["head_sha"], gate_sha);
+
+    let first_leased = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("gating job must be leased first ahead of older shadow jobs");
+    assert_eq!(first_leased.job.as_ref().unwrap().id, gate_job_id);
+    drop(
+        worker
+            .renew_lease(bearer_request(
+                crate::proto::RenewLeaseRequest {
+                    job_id: gate_job_id,
+                    lease_id: first_leased.lease_id,
+                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                    mark_running: true,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    drop(
+        worker
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: gate_job_id,
+                    lease_id: first_leased.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                        crate::proto::JobSucceededInput { summary_markdown: None },
+                    )),
+                    stats: None,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+
+    let leased_shadow_1 = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("first shadow job leased after gating queue drains");
+    assert_eq!(leased_shadow_1.job.as_ref().unwrap().id, shadow_job_1);
+
+    drop(
+        worker
+            .renew_lease(bearer_request(
+                crate::proto::RenewLeaseRequest {
+                    job_id: shadow_job_1,
+                    lease_id: leased_shadow_1.lease_id,
+                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                    mark_running: true,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    drop(
+        worker
+            .stream_logs(bearer_request(
+                tokio_stream::iter(vec![crate::proto::StreamLogsRequest {
+                    job_id: shadow_job_1,
+                    lease_id: leased_shadow_1.lease_id,
+                    stream: Some(crate::proto::JobLogStreamInput {
+                        stream: Some(crate::proto::job_log_stream_input::Stream::Stderr(())),
+                    }),
+                    data: b"shadow build failure detail\n".to_vec(),
+                }]),
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    drop(
+        worker
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: shadow_job_1,
+                    lease_id: leased_shadow_1.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Failed(
+                        crate::proto::JobFailedInput {
+                            exit_code: Some(1),
+                            summary_markdown: Some(
+                                "`nix flake check -L` exited with 1.".to_owned(),
+                            ),
+                        },
+                    )),
+                    stats: None,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+
+    let shadow_check_path = format!("/repos/lorenzolfm/elo/check-runs/{shadow_check_id}");
+    let shadow_final_fail = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let found = harness.mock_state.recorded().await.into_iter().find(|req| {
+                req.method == "PATCH"
+                    && req.path == shadow_check_path
+                    && req.body["output"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("shadow build failure detail"))
+            });
+            if let Some(req) = found {
+                return req;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("shadow check run updated with final failure text");
+    assert_eq!(shadow_final_fail.body["status"], "completed");
+    assert_eq!(shadow_final_fail.body["conclusion"], "neutral");
+    assert!(
+        shadow_final_fail.body["output"]["title"]
+            .as_str()
+            .unwrap()
+            .contains("shadow failed (exit code 1)")
+    );
+    assert!(shadow_final_fail.body["output"]["summary"].as_str().unwrap().contains("not gating"));
+
+    let leased_shadow_2 = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("second shadow job leased");
+    assert_eq!(leased_shadow_2.job.as_ref().unwrap().id, shadow_job_2);
+    drop(
+        worker
+            .renew_lease(bearer_request(
+                crate::proto::RenewLeaseRequest {
+                    job_id: shadow_job_2,
+                    lease_id: leased_shadow_2.lease_id,
+                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                    mark_running: true,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    drop(
+        worker
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: shadow_job_2,
+                    lease_id: leased_shadow_2.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                        crate::proto::JobSucceededInput {
+                            summary_markdown: Some("passed in 8.4s".to_owned()),
+                        },
+                    )),
+                    stats: None,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+
+    let shadow_final_pass = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let found = harness.mock_state.recorded().await.into_iter().find(|req| {
+                req.path.starts_with("/repos/lorenzolfm/elo/check-runs")
+                    && req.body["output"]["title"]
+                        .as_str()
+                        .is_some_and(|title| title.contains("shadow passed"))
+            });
+            if let Some(req) = found {
+                return req;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("passing shadow check run updated with final summary");
+    assert_eq!(shadow_final_pass.body["status"], "completed");
+    assert_eq!(shadow_final_pass.body["conclusion"], "neutral");
+
+    let recorded = harness.mock_state.recorded().await;
+    let shadow_check_requests: Vec<&RecordedRequest> = recorded
+        .iter()
+        .filter(|req| req.path.starts_with("/repos/lorenzolfm/elo/check-runs"))
+        .collect();
+    assert!(!shadow_check_requests.is_empty());
+    for req in &shadow_check_requests {
+        assert_eq!(
+            req.body["status"], "completed",
+            "shadow check run must never be pending: {req:?}"
+        );
+        assert_eq!(
+            req.body["conclusion"], "neutral",
+            "shadow check run must always be neutral: {req:?}"
+        );
+    }
+
+    let stored_fail = control
+        .get_run(crate::proto::GetRunRequest { run_id: shadow_run_1 })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(stored_fail.run.as_ref().unwrap().state, i32::from(crate::proto::RunState::Failed));
+    assert!(stored_fail.run.as_ref().unwrap().started_at.is_some());
+    assert!(stored_fail.run.as_ref().unwrap().finished_at.is_some());
+    assert_eq!(stored_fail.jobs[0].exit_code, Some(1));
+
+    let stored_pass = control
+        .get_run(crate::proto::GetRunRequest { run_id: shadow_run_2 })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        stored_pass.run.as_ref().unwrap().state,
+        i32::from(crate::proto::RunState::Succeeded)
+    );
+    assert!(stored_pass.run.as_ref().unwrap().started_at.is_some());
+    assert!(stored_pass.run.as_ref().unwrap().finished_at.is_some());
+
+    drop(std::fs::remove_file(&path));
 }

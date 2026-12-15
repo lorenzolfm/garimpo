@@ -222,6 +222,10 @@ pub mod sql_types {
     pub struct PositiveSmallint;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "project_mode"))]
+    pub struct ProjectMode;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "project_visibility"))]
     pub struct ProjectVisibility;
 
@@ -793,6 +797,7 @@ diesel::table! {
     use super::sql_types::ProjectVisibility;
     use super::sql_types::CiConfigToml;
     use super::sql_types::Tautology;
+    use super::sql_types::ProjectMode;
 
     projects (id) {
         id -> Int8,
@@ -800,7 +805,7 @@ diesel::table! {
         slug -> CiSlug,
         github_owner -> GithubLogin,
         github_repo -> GithubRepoName,
-        github_repo_id -> PositiveBigint,
+        github_repo_id -> Nullable<PositiveBigint>,
         installation_id -> Nullable<PositiveBigint>,
         default_branch -> NonEmptyText,
         visibility -> ProjectVisibility,
@@ -814,6 +819,7 @@ diesel::table! {
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
         managed_in_git -> Nullable<Tautology>,
+        mode -> Nullable<ProjectMode>,
     }
 }
 
@@ -846,6 +852,7 @@ diesel::table! {
         started_at -> Nullable<Timestamptz>,
         finished_at -> Nullable<Timestamptz>,
         updated_at -> Timestamptz,
+        root_flake_has_x86_64_linux_checks -> Nullable<Bool>,
     }
 }
 

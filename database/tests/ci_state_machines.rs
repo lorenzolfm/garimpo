@@ -446,6 +446,7 @@ async fn fenced_lease_transitions_block_stale_worker_after_expiry_and_reassignme
                 job_id,
                 lease_a.lease_id,
                 &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+                None,
             )
             .await
         })
@@ -566,6 +567,7 @@ async fn fenced_lease_transitions_block_stale_worker_after_expiry_and_reassignme
                     exit_code: std::num::NonZeroI32::new(1),
                     summary_markdown: None,
                 },
+                None,
             )
             .await
         })
@@ -634,6 +636,7 @@ async fn fenced_lease_transitions_block_stale_worker_after_expiry_and_reassignme
                         database::types::SummaryMarkdown::try_from("eval ok").unwrap(),
                     ),
                 },
+                None,
             )
             .await
         })
@@ -1021,6 +1024,7 @@ async fn rerun_job_refuses_dead_dependency_and_succeeds_after_dependency_is_requ
                     exit_code: std::num::NonZeroI32::new(1),
                     summary_markdown: None,
                 },
+                None,
             )
             .await
         })
@@ -1061,12 +1065,15 @@ fn declared_project(
         slug: database::types::ProjectSlug::try_from(slug)?,
         github_owner: database::types::GithubLogin::try_from(owner)?,
         github_repo: database::types::GithubRepoName::try_from(repo)?,
-        github_repo_id: database::types::PositiveBigint::try_from(github_repo_id)?,
+        github_repo_id: database::queries::ci_projects::DeclaredGithubRepoId::Explicit(
+            database::types::PositiveBigint::try_from(github_repo_id)?,
+        ),
         installation: database::queries::ci_projects::DeclaredInstallation::Explicit(
             database::types::PositiveBigint::try_from(99)?,
         ),
         default_branch: database::types::NonEmptyText::try_from("main".to_owned())?,
         visibility: database::types::ProjectVisibility::Private,
+        mode: database::types::ProjectMode::Gate,
         trust_policy: database::types::ci::TrustPolicy::trusted_only(authors),
         default_labels: database::types::ci::Labels::empty(),
         config_override_toml: None,
@@ -1123,7 +1130,7 @@ async fn reconcile_git_projects_refuses_to_rebind_existing_slug_to_different_git
         })
         .await
         .unwrap();
-    assert_eq!(*unchanged.github_repo_id, 1001);
+    assert_eq!(unchanged.github_repo_id.map(|id| *id), Some(1001));
     assert_eq!(unchanged.github_repo.as_str(), "ci");
 
     let renamed = database::queries::ci_projects::DeclaredProjects::try_new(vec![
@@ -1518,6 +1525,7 @@ async fn append_log_chunks_and_batched_cursors_match_offsets() {
     );
     assert_eq!(cursors[&silent_job_id].latest_seq, None);
 }
+
 #[tokio::test]
 async fn expire_stale_leases_detailed_batches_mixed_transitions_per_run() {
     let setup = Setup::new().await;
@@ -1859,6 +1867,7 @@ async fn succeed_leased_job(
                 job_id,
                 lease_id,
                 &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+                None,
             )
             .await
         })
@@ -1917,8 +1926,8 @@ async fn lease_next_job_batches_run_state_and_dependency_checks_on_blocked_queue
     assert_eq!(blocked, database::queries::ci_runs::LeaseJobOutcome::NoEligibleJob);
     let blocked_summary = recorded.last_write_transaction().unwrap();
     assert!(
-        blocked_summary.select_count <= 4,
-        "expected <= 4 SELECTs for 64 blocked jobs, got {} (total={}, duration={:.6}s)",
+        blocked_summary.select_count <= 5,
+        "expected <= 5 SELECTs for 64 blocked jobs, got {} (total={}, duration={:.6}s)",
         blocked_summary.select_count,
         blocked_summary.total_count,
         blocked_summary.total_duration_seconds,
@@ -2342,4 +2351,597 @@ async fn lease_next_job_chunks_dependency_lookups_across_more_than_64_runs() {
         summary.select_count, 7,
         "67 distinct runs should chunk into 2 dependency SELECTs (7 SELECTs total)",
     );
+}
+
+#[tokio::test]
+async fn reconcile_nullable_github_repo_id_and_list_projects_reports_last_run_flake_checks() {
+    let setup = Setup::new().await;
+    let mut missing = declared_project("unseen", "lorenzolfm", "unseen", 4001).unwrap();
+    missing.github_repo_id = database::queries::ci_projects::DeclaredGithubRepoId::NotVisible;
+    missing.installation = database::queries::ci_projects::DeclaredInstallation::NotInstalled;
+    let declared =
+        database::queries::ci_projects::DeclaredProjects::try_new(vec![missing]).unwrap();
+    let database::queries::ci_projects::ReconcileGitProjectsOutcome::Reconciled {
+        upserted, ..
+    } = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::reconcile_git_projects(connection, &declared).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reconciled");
+    };
+    let project_id = upserted[0].id;
+    assert_eq!(upserted[0].github_repo_id, None);
+    assert_eq!(upserted[0].installation_id, None);
+
+    let needing = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_projects::list_git_projects_needing_github_resolution(connection)
+                .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(needing.len(), 1);
+    assert_eq!(needing[0].id, project_id);
+
+    let run_input = database::queries::ci_runs::CreateRunInput {
+        project_id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+        head_sha: database::types::Commit::try_from("b".repeat(40)).unwrap(),
+        actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+        jobs: vec![database::queries::ci_runs::NewJobSpec {
+            name: database::types::JobName::try_from("flake-check").unwrap(),
+            kind: database::types::JobKind::Step,
+            depends_on: database::types::ci::JobDependencies::empty(),
+            required_arch: database::types::WorkerArch::X86_64,
+            required_labels: database::types::ci::Labels::empty(),
+            spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
+            max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+        }],
+    };
+    let rejected = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(rejected, database::queries::ci_runs::CreateRunOutcome::AppNotInstalled);
+
+    let resolved_repo_id = database::types::PositiveBigint::try_from(4001).unwrap();
+    let resolved_inst_id = database::types::PositiveBigint::try_from(999).unwrap();
+    let updated_repo = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::update_project_github_repo_id(
+                connection,
+                project_id,
+                None,
+                Some(resolved_repo_id),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated_repo, database::queries::ci_projects::UpdateGithubRepoIdOutcome::Updated);
+    let updated_inst = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::update_project_installation_id(
+                connection,
+                project_id,
+                None,
+                Some(resolved_inst_id),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated_inst, database::queries::ci_projects::UpdateInstallationIdOutcome::Updated);
+
+    let mut transient = declared_project("unseen", "lorenzolfm", "unseen", 4001).unwrap();
+    transient.github_repo_id = database::queries::ci_projects::DeclaredGithubRepoId::Unresolved;
+    transient.installation = database::queries::ci_projects::DeclaredInstallation::Unresolved;
+    let transient_declared =
+        database::queries::ci_projects::DeclaredProjects::try_new(vec![transient]).unwrap();
+    let database::queries::ci_projects::ReconcileGitProjectsOutcome::Reconciled {
+        upserted: after_transient,
+        ..
+    } = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::reconcile_git_projects(connection, &transient_declared)
+                .await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reconciled");
+    };
+    assert_eq!(after_transient[0].github_repo_id, Some(resolved_repo_id));
+    assert_eq!(after_transient[0].installation_id, Some(resolved_inst_id));
+
+    let (worker, _) =
+        pair_named_worker(&setup.database, "flake-probe-worker", Vec::new(), 1).await.unwrap();
+    let run_one = match setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await
+        .unwrap()
+    {
+        database::queries::ci_runs::CreateRunOutcome::Created(created) => created,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    let lease_one = match setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(
+                connection,
+                worker.id,
+                database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))
+                    .unwrap(),
+            )
+            .await
+        })
+        .await
+        .unwrap()
+    {
+        database::queries::ci_runs::LeaseJobOutcome::Leased(leased) => leased,
+        other => panic!("expected Leased, got {other:?}"),
+    };
+    let renewed_one = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                worker.id,
+                run_one.jobs[0].id,
+                lease_one.lease_id,
+                database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))
+                    .unwrap(),
+                true,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(renewed_one, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+    let completed_one = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                run_one.jobs[0].id,
+                lease_one.lease_id,
+                &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+                Some(false),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        completed_one,
+        database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+    ));
+
+    let limit = std::num::NonZeroU16::new(20).unwrap();
+    let after_run_one = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_projects::list_projects(connection, limit).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(after_run_one[0].last_run_has_x86_64_linux_checks, Some(false));
+
+    let run_two = match setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await
+        .unwrap()
+    {
+        database::queries::ci_runs::CreateRunOutcome::Created(created) => created,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    let lease_two = match setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(
+                connection,
+                worker.id,
+                database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))
+                    .unwrap(),
+            )
+            .await
+        })
+        .await
+        .unwrap()
+    {
+        database::queries::ci_runs::LeaseJobOutcome::Leased(leased) => leased,
+        other => panic!("expected Leased, got {other:?}"),
+    };
+    let renewed_two = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                worker.id,
+                run_two.jobs[0].id,
+                lease_two.lease_id,
+                database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))
+                    .unwrap(),
+                true,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(renewed_two, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+    let completed_two = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                run_two.jobs[0].id,
+                lease_two.lease_id,
+                &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+                Some(true),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        completed_two,
+        database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+    ));
+
+    let after_run_two = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_projects::list_projects(connection, limit).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(after_run_two[0].last_run_has_x86_64_linux_checks, Some(true));
+
+    let pending_run = match setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await
+        .unwrap()
+    {
+        database::queries::ci_runs::CreateRunOutcome::Created(created) => created,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    let pending_run_id = pending_run.run.id;
+    let constraint_violation = setup
+        .database
+        .write(async move |connection| {
+            use database::Run as _;
+            use diesel::expression_methods::ExpressionMethods as _;
+            use diesel::query_dsl::QueryDsl as _;
+
+            diesel::update(
+                database::schema::runs::table.filter(database::schema::runs::id.eq(pending_run_id)),
+            )
+            .set(database::schema::runs::root_flake_has_x86_64_linux_checks.eq(Some(true)))
+            .execute_one(connection)
+            .await
+        })
+        .await;
+    assert!(
+        matches!(
+            constraint_violation,
+            Err(database::Error::Query(diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::CheckViolation,
+                ref info,
+            ))) if info.constraint_name() == Some("runs_flake_checks_requires_started")
+        ),
+        "expected runs_flake_checks_requires_started check violation, got {constraint_violation:?}"
+    );
+}
+
+#[tokio::test]
+async fn lease_next_job_prioritizes_gating_projects_over_older_shadow_jobs() {
+    let setup = Setup::new().await;
+    let mut shadow_decl = declared_project("elo", "lorenzolfm", "elo", 2001).unwrap();
+    shadow_decl.mode = database::types::ProjectMode::Shadow;
+    let gate_decl = declared_project("garimpo", "lorenzolfm", "garimpo", 2002).unwrap();
+    let declared =
+        database::queries::ci_projects::DeclaredProjects::try_new(vec![shadow_decl, gate_decl])
+            .unwrap();
+    let reconciled = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::reconcile_git_projects(connection, &declared).await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_projects::ReconcileGitProjectsOutcome::Reconciled {
+        upserted, ..
+    } = reconciled
+    else {
+        panic!("expected Reconciled, got {reconciled:?}");
+    };
+    let shadow_project = upserted.iter().find(|p| p.slug.as_str() == "elo").unwrap();
+    let gate_project = upserted.iter().find(|p| p.slug.as_str() == "garimpo").unwrap();
+    assert_eq!(shadow_project.mode, database::types::ProjectMode::Shadow);
+    assert_eq!(gate_project.mode, database::types::ProjectMode::Gate);
+
+    let (worker, _) =
+        pair_named_worker(&setup.database, "prioritizer-worker", vec!["nix".to_owned()], 10)
+            .await
+            .unwrap();
+    let lease_ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60)).unwrap();
+
+    let shadow_run_1 = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(
+                connection,
+                &database::queries::ci_runs::CreateRunInput {
+                    project_id: shadow_project.id,
+                    trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+                    ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+                    head_sha: database::types::Commit::try_from("1".repeat(40)).unwrap(),
+                    actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+                    jobs: vec![
+                        job_spec("shadow-first", database::types::JobKind::Step, vec![], 1)
+                            .unwrap(),
+                    ],
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let shadow_job_1 = match shadow_run_1 {
+        database::queries::ci_runs::CreateRunOutcome::Created(created) => created.jobs[0].id,
+        other => panic!("expected Created, got {other:?}"),
+    };
+
+    setup.advance(std::time::Duration::from_secs(5));
+    let shadow_run_2 = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(
+                connection,
+                &database::queries::ci_runs::CreateRunInput {
+                    project_id: shadow_project.id,
+                    trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+                    ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+                    head_sha: database::types::Commit::try_from("2".repeat(40)).unwrap(),
+                    actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+                    jobs: vec![
+                        job_spec("shadow-second", database::types::JobKind::Step, vec![], 1)
+                            .unwrap(),
+                    ],
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let shadow_job_2 = match shadow_run_2 {
+        database::queries::ci_runs::CreateRunOutcome::Created(created) => created.jobs[0].id,
+        other => panic!("expected Created, got {other:?}"),
+    };
+
+    setup.advance(std::time::Duration::from_secs(5));
+    let mut unmatched_gate_spec =
+        job_spec("gate-unmatched-label", database::types::JobKind::Step, vec![], 1).unwrap();
+    unmatched_gate_spec.required_labels =
+        database::types::ci::Labels::parse(vec!["darwin-only".to_owned()]).unwrap();
+    let gate_run = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(
+                connection,
+                &database::queries::ci_runs::CreateRunInput {
+                    project_id: gate_project.id,
+                    trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+                    ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+                    head_sha: database::types::Commit::try_from("3".repeat(40)).unwrap(),
+                    actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+                    jobs: vec![
+                        job_spec("gate-ready", database::types::JobKind::Step, vec![], 1).unwrap(),
+                        job_spec(
+                            "gate-blocked",
+                            database::types::JobKind::Step,
+                            vec!["gate-ready"],
+                            1,
+                        )
+                        .unwrap(),
+                        unmatched_gate_spec.clone(),
+                    ],
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let gate_ready_id = match gate_run {
+        database::queries::ci_runs::CreateRunOutcome::Created(created) => {
+            created.jobs.iter().find(|job| job.name.as_str() == "gate-ready").unwrap().id
+        },
+        other => panic!("expected Created, got {other:?}"),
+    };
+
+    let mut leased_ids = Vec::new();
+    for _ in 0..3 {
+        let outcome = setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
+            })
+            .await
+            .unwrap();
+        match outcome {
+            database::queries::ci_runs::LeaseJobOutcome::Leased(leased) => {
+                leased_ids.push(leased.job.id);
+            },
+            other => panic!("expected Leased, got {other:?}"),
+        }
+    }
+    assert_eq!(leased_ids, vec![gate_ready_id, shadow_job_1, shadow_job_2]);
+
+    let fourth = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(fourth, database::queries::ci_runs::LeaseJobOutcome::NoEligibleJob);
+}
+
+#[tokio::test]
+async fn null_project_mode_resolves_to_gate_and_prioritizes_ahead_of_shadow() {
+    let setup = Setup::new().await;
+    let mut shadow_decl = declared_project("elo", "lorenzolfm", "elo", 2101).unwrap();
+    shadow_decl.mode = database::types::ProjectMode::Shadow;
+    let legacy_decl = declared_project("garimpo", "lorenzolfm", "garimpo", 2102).unwrap();
+    let declared =
+        database::queries::ci_projects::DeclaredProjects::try_new(vec![shadow_decl, legacy_decl])
+            .unwrap();
+    let reconciled = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::reconcile_git_projects(connection, &declared).await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_projects::ReconcileGitProjectsOutcome::Reconciled {
+        upserted, ..
+    } = reconciled
+    else {
+        panic!("expected Reconciled, got {reconciled:?}");
+    };
+    let shadow_project = upserted.iter().find(|p| p.slug.as_str() == "elo").unwrap();
+    let legacy_project = upserted.iter().find(|p| p.slug.as_str() == "garimpo").unwrap();
+
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let updated = client
+        .execute("UPDATE projects SET mode = NULL WHERE id = $1", &[&*legacy_project.id])
+        .await
+        .unwrap();
+    assert_eq!(updated, 1);
+
+    let reloaded = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_projects::find_project_by_id(connection, legacy_project.id).await
+        })
+        .await
+        .unwrap()
+        .expect("project exists");
+    assert_eq!(reloaded.mode, database::types::ProjectMode::Gate);
+
+    let (worker, _) =
+        pair_named_worker(&setup.database, "legacy-mode-worker", vec!["nix".to_owned()], 4)
+            .await
+            .unwrap();
+    let lease_ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60)).unwrap();
+
+    let shadow_run = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(
+                connection,
+                &database::queries::ci_runs::CreateRunInput {
+                    project_id: shadow_project.id,
+                    trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+                    ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+                    head_sha: database::types::Commit::try_from("4".repeat(40)).unwrap(),
+                    actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+                    jobs: vec![
+                        job_spec("shadow-older", database::types::JobKind::Step, vec![], 1)
+                            .unwrap(),
+                    ],
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let shadow_job_id = match shadow_run {
+        database::queries::ci_runs::CreateRunOutcome::Created(created) => created.jobs[0].id,
+        other => panic!("expected Created, got {other:?}"),
+    };
+
+    setup.advance(std::time::Duration::from_secs(5));
+    let legacy_run = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(
+                connection,
+                &database::queries::ci_runs::CreateRunInput {
+                    project_id: legacy_project.id,
+                    trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+                    ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+                    head_sha: database::types::Commit::try_from("5".repeat(40)).unwrap(),
+                    actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+                    jobs: vec![
+                        job_spec("legacy-gate-newer", database::types::JobKind::Step, vec![], 1)
+                            .unwrap(),
+                    ],
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let legacy_job_id = match legacy_run {
+        database::queries::ci_runs::CreateRunOutcome::Created(created) => created.jobs[0].id,
+        other => panic!("expected Created, got {other:?}"),
+    };
+
+    let first = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
+        })
+        .await
+        .unwrap();
+    match first {
+        database::queries::ci_runs::LeaseJobOutcome::Leased(leased) => {
+            assert_eq!(leased.job.id, legacy_job_id);
+        },
+        other => panic!("expected legacy NULL-mode job leased first, got {other:?}"),
+    }
+
+    let second = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
+        })
+        .await
+        .unwrap();
+    match second {
+        database::queries::ci_runs::LeaseJobOutcome::Leased(leased) => {
+            assert_eq!(leased.job.id, shadow_job_id);
+        },
+        other => panic!("expected shadow job leased second, got {other:?}"),
+    }
+
+    drop(client);
 }

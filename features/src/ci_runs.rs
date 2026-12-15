@@ -340,6 +340,7 @@ pub async fn complete_job(
     lease_id: database::types::LeaseId,
     completion: &database::queries::ci_runs::JobCompletion,
     worker_stats: Option<&crate::metrics::WorkerJobStats>,
+    root_flake_has_x86_64_linux_checks: Option<bool>,
 ) -> Result<database::queries::ci_runs::CompleteJobOutcome, database::Error> {
     let completion = completion.clone();
     let (outcome, completed_metrics) = pool
@@ -350,6 +351,7 @@ pub async fn complete_job(
                 job_id,
                 lease_id,
                 &completion,
+                root_flake_has_x86_64_linux_checks,
             )
             .await?;
             let mut completed_metrics = None;

@@ -55,12 +55,29 @@ impl RawVisibility {
     }
 }
 
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawProjectMode {
+    Gate,
+    Shadow,
+}
+
+impl RawProjectMode {
+    const fn into_db(self) -> database::types::ProjectMode {
+        match self {
+            Self::Gate => database::types::ProjectMode::Gate,
+            Self::Shadow => database::types::ProjectMode::Shadow,
+        }
+    }
+}
+
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawProjectDefaults {
     installation_id: Option<i64>,
     default_branch: Option<String>,
     visibility: Option<RawVisibility>,
+    mode: Option<RawProjectMode>,
     trusted_authors: Option<Vec<String>>,
     allow_forks: Option<bool>,
     default_labels: Option<Vec<String>>,
@@ -71,10 +88,11 @@ struct RawProjectDefaults {
 struct RawDeclaredProject {
     slug: Option<String>,
     repo: String,
-    github_repo_id: i64,
+    github_repo_id: Option<i64>,
     installation_id: Option<i64>,
     default_branch: Option<String>,
     visibility: Option<RawVisibility>,
+    mode: Option<RawProjectMode>,
     enabled: Option<bool>,
     default_labels: Option<Vec<String>>,
     trusted_authors: Option<Vec<String>>,
@@ -145,6 +163,8 @@ pub fn parse_projects_toml(
         .defaults
         .visibility
         .map_or(database::types::ProjectVisibility::Private, RawVisibility::into_db);
+    let default_mode =
+        parsed.defaults.mode.map_or(database::types::ProjectMode::Gate, RawProjectMode::into_db);
     let default_trusted_authors = parsed
         .defaults
         .trusted_authors
@@ -168,8 +188,14 @@ pub fn parse_projects_toml(
         let slug_text = entry.slug.unwrap_or_else(|| github_repo.as_str().to_ascii_lowercase());
         let slug = database::types::ProjectSlug::try_from(slug_text)
             .map_err(|error| invalid_field(format!("{prefix}.slug"), error.to_string()))?;
-        let github_repo_id = database::types::PositiveBigint::try_from(entry.github_repo_id)
-            .map_err(|_| invalid_field(format!("{prefix}.github_repo_id"), "must be positive"))?;
+        let github_repo_id = match entry.github_repo_id {
+            Some(raw_id) => database::queries::ci_projects::DeclaredGithubRepoId::Explicit(
+                database::types::PositiveBigint::try_from(raw_id).map_err(|_| {
+                    invalid_field(format!("{prefix}.github_repo_id"), "must be positive")
+                })?,
+            ),
+            None => database::queries::ci_projects::DeclaredGithubRepoId::Unresolved,
+        };
         let installation = match entry.installation_id {
             Some(raw_id) => database::queries::ci_projects::DeclaredInstallation::Explicit(
                 database::types::PositiveBigint::try_from(raw_id).map_err(|_| {
@@ -190,6 +216,7 @@ pub fn parse_projects_toml(
             None => default_branch.clone(),
         };
         let visibility = entry.visibility.map_or(default_visibility, RawVisibility::into_db);
+        let mode = entry.mode.map_or(default_mode, RawProjectMode::into_db);
         let authors = match entry.trusted_authors {
             Some(raw_authors) => {
                 database::types::ci::TrustedAuthors::parse(raw_authors).map_err(|error| {
@@ -232,6 +259,7 @@ pub fn parse_projects_toml(
             installation,
             default_branch: entry_branch,
             visibility,
+            mode,
             trust_policy,
             default_labels: labels,
             config_override_toml,
@@ -341,22 +369,66 @@ pub async fn update_project_installation_id(
     .await
 }
 
-pub async fn list_git_projects_without_installation(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedGithubIdsChange {
+    Installation {
+        expected: Option<database::types::PositiveBigint>,
+        next: database::types::PositiveBigint,
+    },
+    GithubRepoId(database::types::PositiveBigint),
+    Both {
+        expected_installation: Option<database::types::PositiveBigint>,
+        next_installation: database::types::PositiveBigint,
+        github_repo_id: database::types::PositiveBigint,
+    },
+}
+
+impl ResolvedGithubIdsChange {
+    #[must_use]
+    const fn installation_transition(
+        self,
+    ) -> Option<(Option<database::types::PositiveBigint>, database::types::PositiveBigint)> {
+        match self {
+            Self::Installation { expected, next }
+            | Self::Both { expected_installation: expected, next_installation: next, .. } => {
+                Some((expected, next))
+            },
+            Self::GithubRepoId(_) => None,
+        }
+    }
+
+    #[must_use]
+    const fn github_repo_id(self) -> Option<database::types::PositiveBigint> {
+        match self {
+            Self::GithubRepoId(id) | Self::Both { github_repo_id: id, .. } => Some(id),
+            Self::Installation { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedGithubIdsUpdate {
+    pub project_id: database::types::ProjectId,
+    pub change: ResolvedGithubIdsChange,
+}
+
+pub async fn list_git_projects_needing_github_resolution(
     pool: &database::Pool,
-) -> Result<Vec<database::queries::ci_projects::MissingInstallationProject>, database::Error> {
+) -> Result<Vec<database::queries::ci_projects::UnresolvedGithubProject>, database::Error> {
     pool.read(async move |connection| {
-        database::queries::ci_projects::list_git_projects_without_installation(connection).await
+        database::queries::ci_projects::list_git_projects_needing_github_resolution(connection)
+            .await
     })
     .await
 }
 
-pub async fn persist_resolved_installations(
+pub async fn persist_resolved_github_ids(
     pool: &database::Pool,
-    updates: Vec<(database::types::ProjectId, database::types::PositiveBigint)>,
+    updates: Vec<ResolvedGithubIdsUpdate>,
 ) -> Result<usize, database::Error> {
     assert!(
         updates.len() <= usize::from(DECLARED_PROJECTS_MAX),
-        "persist_resolved_installations exceeded DECLARED_PROJECTS_MAX"
+        "persist_resolved_github_ids exceeded DECLARED_PROJECTS_MAX"
     );
     if updates.is_empty() {
         return Ok(0);
@@ -364,15 +436,45 @@ pub async fn persist_resolved_installations(
     let updates = std::sync::Arc::new(updates);
     pool.write(async move |connection| {
         let mut persisted_count: usize = 0;
-        for &(project_id, installation_id) in updates.as_slice() {
-            let outcome = database::queries::ci_projects::update_project_installation_id(
-                connection,
-                project_id,
-                None,
-                Some(installation_id),
-            )
-            .await?;
-            if outcome == database::queries::ci_projects::UpdateInstallationIdOutcome::Updated {
+        for &update in updates.as_slice() {
+            let mut updated_any = false;
+            if let Some((expected_installation_id, next_installation_id)) =
+                update.change.installation_transition()
+            {
+                let outcome = database::queries::ci_projects::update_project_installation_id(
+                    connection,
+                    update.project_id,
+                    expected_installation_id,
+                    Some(next_installation_id),
+                )
+                .await?;
+                if outcome == database::queries::ci_projects::UpdateInstallationIdOutcome::Updated {
+                    updated_any = true;
+                }
+            }
+            if let Some(github_repo_id) = update.change.github_repo_id() {
+                let outcome = database::queries::ci_projects::update_project_github_repo_id(
+                    connection,
+                    update.project_id,
+                    None,
+                    Some(github_repo_id),
+                )
+                .await?;
+                match outcome {
+                    database::queries::ci_projects::UpdateGithubRepoIdOutcome::Updated => {
+                        updated_any = true;
+                    },
+                    database::queries::ci_projects::UpdateGithubRepoIdOutcome::Unchanged => {},
+                    database::queries::ci_projects::UpdateGithubRepoIdOutcome::Conflict => {
+                        tracing::warn!(
+                            project_id = *update.project_id,
+                            github_repo_id = *github_repo_id,
+                            "resolved GitHub repository ID conflicts with another project"
+                        );
+                    },
+                }
+            }
+            if updated_any {
                 persisted_count += 1;
             }
         }
@@ -380,6 +482,88 @@ pub async fn persist_resolved_installations(
         Ok(persisted_count)
     })
     .await
+}
+
+#[must_use]
+pub fn suggested_slug_for_repo(
+    repo: &database::types::GithubRepoName,
+) -> database::types::ProjectSlug {
+    let max_len = database::types::SLUG_SIZE_MAX;
+    let mut out = String::with_capacity(repo.as_str().len().min(max_len));
+    let mut need_dash = false;
+    for byte in repo.as_str().bytes() {
+        if out.len() >= max_len {
+            break;
+        }
+        if byte.is_ascii_alphanumeric() {
+            if need_dash && !out.is_empty() {
+                if out.len() + 1 >= max_len {
+                    break;
+                }
+                out.push('-');
+            }
+            out.push(char::from(byte.to_ascii_lowercase()));
+            need_dash = false;
+        } else if !out.is_empty() {
+            need_dash = true;
+        }
+    }
+    assert!(out.len() <= max_len);
+    assert!(!out.ends_with('-'));
+    let fallback = if out.is_empty() { "repo".to_owned() } else { out };
+    database::types::ProjectSlug::try_from(fallback)
+        .unwrap_or_else(|_| unreachable!("sanitized repo name is always a valid ProjectSlug"))
+}
+
+fn encode_toml_basic_string(raw: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut encoded = String::with_capacity(raw.len() + 2);
+    encoded.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' => encoded.push_str("\\\""),
+            '\\' => encoded.push_str("\\\\"),
+            '\u{0008}' => encoded.push_str("\\b"),
+            '\t' => encoded.push_str("\\t"),
+            '\n' => encoded.push_str("\\n"),
+            '\u{000C}' => encoded.push_str("\\f"),
+            '\r' => encoded.push_str("\\r"),
+            '\u{0000}'..='\u{001F}' | '\u{007F}' => {
+                let code = u32::from(ch);
+                write!(&mut encoded, "\\u{code:04X}")
+                    .unwrap_or_else(|_| unreachable!("writing to String never fails"));
+            },
+            other => encoded.push(other),
+        }
+    }
+    encoded.push('"');
+    assert!(encoded.starts_with('"'));
+    assert!(encoded.ends_with('"'));
+    encoded
+}
+
+#[must_use]
+pub fn format_projects_toml_entry(
+    repo: &crate::github::AccessibleRepo,
+) -> (database::types::ProjectSlug, String) {
+    let slug = suggested_slug_for_repo(&repo.github_repo);
+    let full_name = format!("{}/{}", repo.github_owner.as_str(), repo.github_repo.as_str());
+    let mut lines = vec![
+        "[[projects]]".to_owned(),
+        format!("slug = \"{}\"", slug.as_str()),
+        format!("repo = \"{full_name}\""),
+    ];
+    if repo.visibility == database::types::ProjectVisibility::Public {
+        lines.push("visibility = \"public\"".to_owned());
+    }
+    if &*repo.default_branch != "main" {
+        let encoded = encode_toml_basic_string(&repo.default_branch);
+        lines.push(format!("default_branch = {encoded}"));
+    }
+    let snippet = lines.join("\n");
+    assert!(snippet.starts_with("[[projects]]\n"));
+    (slug, snippet)
 }
 
 #[derive(Debug)]
@@ -410,9 +594,19 @@ impl From<database::Error> for SecretError {
 pub async fn list_projects(
     pool: &database::Pool,
     limit: std::num::NonZeroU16,
-) -> Result<Vec<database::queries::ci_projects::Project>, database::Error> {
+) -> Result<Vec<database::queries::ci_projects::ListedProject>, database::Error> {
     pool.read(async move |connection| {
         database::queries::ci_projects::list_projects(connection, limit).await
+    })
+    .await
+}
+
+pub async fn list_project_repo_identities(
+    pool: &database::Pool,
+    limit: std::num::NonZeroU16,
+) -> Result<Vec<database::queries::ci_projects::ProjectRepoIdentity>, database::Error> {
+    pool.read(async move |connection| {
+        database::queries::ci_projects::list_project_repo_identities(connection, limit).await
     })
     .await
 }
@@ -540,16 +734,59 @@ enabled = false
         assert_eq!(declared[0].slug.as_str(), "garimpo");
         assert_eq!(declared[0].github_owner.as_str(), "lorenzolfm");
         assert_eq!(declared[0].github_repo.as_str(), "ci");
-        assert_eq!(*declared[0].github_repo_id, 101);
+        assert_eq!(declared[0].github_repo_id.repo_id().map(|id| *id), Some(101));
         assert_eq!(declared[0].installation.installation_id().map(|id| *id), Some(700));
         assert_eq!(declared[0].visibility, database::types::ProjectVisibility::Public);
+        assert_eq!(declared[0].mode, database::types::ProjectMode::Gate);
         assert!(declared[0].enabled);
         assert_eq!(declared[0].default_labels.to_strings(), ["nix", "homelab-2"]);
 
         assert_eq!(declared[1].slug.as_str(), "elo");
         assert_eq!(declared[1].visibility, database::types::ProjectVisibility::Private);
+        assert_eq!(declared[1].mode, database::types::ProjectMode::Gate);
         assert!(!declared[1].enabled);
         assert_eq!(declared[1].default_labels.to_strings(), ["nix"]);
+    }
+
+    #[test]
+    fn parses_project_mode_defaults_and_per_project_overrides() {
+        let raw = "\
+[defaults]
+trusted_authors = [\"lorenzolfm\"]
+mode = \"shadow\"
+
+[[projects]]
+repo = \"lorenzolfm/elo\"
+github_repo_id = 201
+
+[[projects]]
+repo = \"lorenzolfm/garimpo\"
+github_repo_id = 202
+mode = \"gate\"
+";
+        let declared = crate::ci_projects::parse_projects_toml(raw).unwrap();
+        let declared = declared.as_slice();
+        assert_eq!(declared.len(), 2);
+        assert_eq!(declared[0].mode, database::types::ProjectMode::Shadow);
+        assert_eq!(declared[1].mode, database::types::ProjectMode::Gate);
+
+        let per_project = "\
+[defaults]
+trusted_authors = [\"lorenzolfm\"]
+
+[[projects]]
+repo = \"lorenzolfm/garimpo\"
+github_repo_id = 203
+
+[[projects]]
+repo = \"lorenzolfm/lune\"
+github_repo_id = 204
+mode = \"shadow\"
+";
+        let declared = crate::ci_projects::parse_projects_toml(per_project).unwrap();
+        let declared = declared.as_slice();
+        assert_eq!(declared[0].mode, database::types::ProjectMode::Gate);
+        assert_eq!(declared[1].mode, database::types::ProjectMode::Shadow);
     }
 
     #[test]
@@ -580,6 +817,68 @@ installation_id = 900
                 database::types::PositiveBigint::try_from(900).unwrap()
             )
         );
+    }
+
+    #[test]
+    fn allows_omitted_github_repo_id_and_formats_pasteable_toml_entry() {
+        let raw = "\
+[defaults]
+trusted_authors = [\"lorenzolfm\"]
+
+[[projects]]
+slug = \"serialmint\"
+repo = \"lorenzolfm/serialmint\"
+
+[[projects]]
+repo = \"lorenzolfm/elo\"
+github_repo_id = 202
+";
+        let declared = crate::ci_projects::parse_projects_toml(raw).unwrap();
+        let declared = declared.as_slice();
+        assert_eq!(declared.len(), 2);
+        assert_eq!(
+            declared[0].github_repo_id,
+            database::queries::ci_projects::DeclaredGithubRepoId::Unresolved
+        );
+        assert_eq!(
+            declared[1].github_repo_id,
+            database::queries::ci_projects::DeclaredGithubRepoId::Explicit(
+                database::types::PositiveBigint::try_from(202).unwrap()
+            )
+        );
+
+        let repo = crate::github::AccessibleRepo {
+            github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
+            github_repo: database::types::GithubRepoName::try_from("My_Repo.rs").unwrap(),
+            github_repo_id: database::types::PositiveBigint::try_from(999).unwrap(),
+            installation_id: database::types::PositiveBigint::try_from(42).unwrap(),
+            visibility: database::types::ProjectVisibility::Private,
+            default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
+            archived: false,
+        };
+        let (slug, snippet) = crate::ci_projects::format_projects_toml_entry(&repo);
+        assert_eq!(slug.as_str(), "my-repo-rs");
+        assert_eq!(
+            snippet,
+            "[[projects]]\nslug = \"my-repo-rs\"\nrepo = \"lorenzolfm/My_Repo.rs\""
+        );
+        let combined = format!("[defaults]\ntrusted_authors = [\"lorenzolfm\"]\n\n{snippet}\n");
+        let reparsed = crate::ci_projects::parse_projects_toml(&combined).unwrap();
+        assert_eq!(reparsed.len(), 1);
+        assert_eq!(reparsed.as_slice()[0].slug.as_str(), "my-repo-rs");
+
+        let weird_branch = crate::github::AccessibleRepo {
+            default_branch: database::types::NonEmptyText::try_from(
+                "release/\"v1\"\\\x7f".to_owned(),
+            )
+            .unwrap(),
+            ..repo
+        };
+        let (_, weird_snippet) = crate::ci_projects::format_projects_toml_entry(&weird_branch);
+        let weird_combined =
+            format!("[defaults]\ntrusted_authors = [\"lorenzolfm\"]\n\n{weird_snippet}\n");
+        let weird_reparsed = crate::ci_projects::parse_projects_toml(&weird_combined).unwrap();
+        assert_eq!(&*weird_reparsed.as_slice()[0].default_branch, "release/\"v1\"\\\x7f");
     }
 
     #[test]
@@ -629,6 +928,17 @@ installation_id = 900
                 "malformed repo pair",
                 "[defaults]\ninstallation_id = 1\ntrusted_authors = [\"lorenzolfm\"]\n\
                  [[projects]]\nrepo = \"no-slash\"\ngithub_repo_id = 1\n",
+            ),
+            (
+                "invalid project mode",
+                "[defaults]\ntrusted_authors = [\"lorenzolfm\"]\n\
+                 [[projects]]\nrepo = \"lorenzolfm/elo\"\ngithub_repo_id = 1\n\
+                 mode = \"advisory\"\n",
+            ),
+            (
+                "invalid default mode",
+                "[defaults]\ntrusted_authors = [\"lorenzolfm\"]\nmode = \"dry_run\"\n\
+                 [[projects]]\nrepo = \"lorenzolfm/elo\"\ngithub_repo_id = 1\n",
             ),
         ];
         for (name, input) in cases {
