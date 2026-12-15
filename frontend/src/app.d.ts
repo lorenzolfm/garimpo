@@ -1,3 +1,5 @@
+import type { ErrorId } from "$lib/error-id";
+
 declare global {
   namespace App {
     type AdminSession =
@@ -22,6 +24,11 @@ declare global {
 
     interface Locals {
       session: AdminSession | null;
+    }
+
+    interface Error {
+      message: string;
+      errorId?: ErrorId;
     }
 
     interface PageData {

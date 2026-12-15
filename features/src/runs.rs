@@ -99,75 +99,104 @@ pub async fn trigger_run(
         "trigger_run jobs exceed JOBS_PER_RUN_MAX",
     );
     let project_public_id = request.project_public_id;
-    pool.write(async move |connection| {
-        let Some(project) =
-            database::queries::projects::get_by_public_id(connection, project_public_id).await?
-        else {
-            return Ok(TriggerRunOutcome::ProjectNotFound);
-        };
-        if !project.enabled {
-            return Ok(TriggerRunOutcome::ProjectDisabled);
-        }
-        if project.installation_id.is_none() {
-            return Ok(TriggerRunOutcome::AppNotInstalled);
-        }
-        let targets =
-            database::queries::projects::list_targets_for_project(connection, project.id).await?;
+    let (outcome, project_slug) = pool
+        .write(async move |connection| {
+            let Some(project) =
+                database::queries::projects::get_by_public_id(connection, project_public_id)
+                    .await?
+            else {
+                return Ok((TriggerRunOutcome::ProjectNotFound, None));
+            };
+            let project_slug = Some(project.slug.clone());
+            if !project.enabled {
+                return Ok((TriggerRunOutcome::ProjectDisabled, project_slug));
+            }
+            if project.installation_id.is_none() || project.github_repo_id.is_none() {
+                return Ok((TriggerRunOutcome::AppNotInstalled, project_slug));
+            }
+            let targets =
+                database::queries::projects::list_targets_for_project(connection, project.id)
+                    .await?;
 
-        let mut resolved_targets = Vec::with_capacity(request.jobs.len());
-        for job in &request.jobs {
-            let target_id = match job.target_public_id {
-                None => None,
-                Some(target_public_id) => {
-                    let Some(found) =
-                        targets.iter().find(|item| item.public_id == target_public_id)
-                    else {
-                        return Ok(TriggerRunOutcome::TargetNotFound(target_public_id));
-                    };
-                    if !found.enabled {
-                        return Ok(TriggerRunOutcome::TargetDisabled(target_public_id));
-                    }
-                    if found.kind != job.kind {
-                        return Ok(TriggerRunOutcome::TargetKindMismatch(target_public_id));
-                    }
-                    Some(found.id)
+            let mut resolved_targets = Vec::with_capacity(request.jobs.len());
+            for job in &request.jobs {
+                let target_id = match job.target_public_id {
+                    None => None,
+                    Some(target_public_id) => {
+                        let Some(found) =
+                            targets.iter().find(|item| item.public_id == target_public_id)
+                        else {
+                            return Ok((
+                                TriggerRunOutcome::TargetNotFound(target_public_id),
+                                project_slug,
+                            ));
+                        };
+                        if !found.enabled {
+                            return Ok((
+                                TriggerRunOutcome::TargetDisabled(target_public_id),
+                                project_slug,
+                            ));
+                        }
+                        if found.kind != job.kind {
+                            return Ok((
+                                TriggerRunOutcome::TargetKindMismatch(target_public_id),
+                                project_slug,
+                            ));
+                        }
+                        Some(found.id)
+                    },
+                };
+                resolved_targets.push(target_id);
+            }
+
+            let new_run = database::queries::runs::NewRun {
+                project_id: project.id,
+                trigger_event: request.trigger_event,
+                ref_name: request.ref_name.clone(),
+                head_sha: request.head_sha,
+                base_sha: request.base_sha,
+                pr_number: request.pr_number,
+                actor: request.actor.clone(),
+            };
+            let run = database::queries::runs::insert_run(connection, &new_run).await?;
+            let new_jobs: Vec<database::queries::runs::NewJob> = request
+                .jobs
+                .iter()
+                .zip(resolved_targets.iter().copied())
+                .map(|(job, target_id)| database::queries::runs::NewJob {
+                    run_id: run.id,
+                    target_id,
+                    name: job.name.clone(),
+                    kind: job.kind,
+                    depends_on: job.depends_on.clone(),
+                    required_arch: job.required_arch,
+                    required_labels: job.required_labels.clone(),
+                    spec_json: job.spec_json.clone(),
+                    max_attempts: job.max_attempts,
+                })
+                .collect();
+            let jobs = database::queries::runs::insert_jobs(connection, &new_jobs).await?;
+            Ok((
+                TriggerRunOutcome::Created {
+                    project_public_id: project.public_id,
+                    run: Box::new(run),
+                    jobs,
                 },
-            };
-            resolved_targets.push(target_id);
-        }
-
-        let new_run = database::queries::runs::NewRun {
-            project_id: project.id,
-            trigger_event: request.trigger_event,
-            ref_name: request.ref_name.clone(),
-            head_sha: request.head_sha,
-            base_sha: request.base_sha,
-            pr_number: request.pr_number,
-            actor: request.actor.clone(),
-        };
-        let run = database::queries::runs::insert_run(connection, &new_run).await?;
-        let mut jobs = Vec::with_capacity(request.jobs.len());
-        for (job, target_id) in request.jobs.iter().zip(resolved_targets.iter().copied()) {
-            let new_job = database::queries::runs::NewJob {
-                run_id: run.id,
-                target_id,
-                name: job.name.clone(),
-                kind: job.kind,
-                depends_on: job.depends_on.clone(),
-                required_arch: job.required_arch,
-                required_labels: job.required_labels.clone(),
-                spec_json: job.spec_json.clone(),
-                max_attempts: job.max_attempts,
-            };
-            jobs.push(database::queries::runs::insert_job(connection, &new_job).await?);
-        }
-        Ok(TriggerRunOutcome::Created {
-            project_public_id: project.public_id,
-            run: Box::new(run),
-            jobs,
+                project_slug,
+            ))
         })
-    })
-    .await
+        .await?;
+    let span = tracing::Span::current();
+    if let Some(slug) = project_slug {
+        span.record("project", &*slug);
+    }
+    if let TriggerRunOutcome::Created { ref run, ref jobs, .. } = outcome {
+        span.record("run_id", *run.id);
+        if let Some(job) = jobs.first() {
+            span.record("job_id", *job.id);
+        }
+    }
+    Ok(outcome)
 }
 
 pub async fn cancel_run(
@@ -175,7 +204,7 @@ pub async fn cancel_run(
     public_id: database::types::Uuidv7,
     reason: database::types::RunCancelReason,
 ) -> Result<CancelRunOutcome, database::Error> {
-    let (outcome, events) = pool
+    let (outcome, project_slug, events) = pool
         .write(async move |connection| {
             match database::queries::runs::cancel_run(connection, public_id, reason).await? {
                 database::queries::runs::CancelRunResult::Cancelled {
@@ -217,17 +246,41 @@ pub async fn cancel_run(
                         &lookups,
                     )
                     .await?;
-                    Ok((CancelRunOutcome::Cancelled { project_public_id, run, jobs }, events))
+                    let project_slug = if let Some(first) = events.first() {
+                        first.project_slug.clone()
+                    } else {
+                        database::queries::metrics::get_project_slug(connection, run.project_id)
+                            .await?
+                    };
+                    Ok((
+                        CancelRunOutcome::Cancelled { project_public_id, run, jobs },
+                        Some(project_slug),
+                        events,
+                    ))
                 },
                 database::queries::runs::CancelRunResult::AlreadyTerminal(run) => {
-                    Ok((CancelRunOutcome::AlreadyTerminal(run), Vec::new()))
+                    let project_slug =
+                        database::queries::metrics::get_project_slug(connection, run.project_id)
+                            .await?;
+                    Ok((CancelRunOutcome::AlreadyTerminal(run), Some(project_slug), Vec::new()))
                 },
                 database::queries::runs::CancelRunResult::NotFound => {
-                    Ok((CancelRunOutcome::NotFound, Vec::new()))
+                    Ok((CancelRunOutcome::NotFound, None, Vec::new()))
                 },
             }
         })
         .await?;
+    let span = tracing::Span::current();
+    match outcome {
+        CancelRunOutcome::Cancelled { ref run, .. }
+        | CancelRunOutcome::AlreadyTerminal(ref run) => {
+            span.record("run_id", *run.id);
+        },
+        CancelRunOutcome::NotFound => {},
+    }
+    if let Some(slug) = project_slug {
+        span.record("project", &*slug);
+    }
     crate::metrics::record_terminal_events(&events);
     Ok(outcome)
 }
@@ -291,21 +344,36 @@ pub async fn get_run(
     pool: &database::Pool,
     public_id: database::types::Uuidv7,
 ) -> Result<GetRunOutcome, database::Error> {
-    pool.read(async move |connection| {
-        let Some(run) =
-            database::queries::runs::get_run_by_public_id(connection, public_id).await?
-        else {
-            return Ok(GetRunOutcome::NotFound);
-        };
-        let jobs = database::queries::runs::list_jobs_for_run(connection, run.id).await?;
-        let artifacts =
-            database::queries::runs::list_artifacts_for_run(connection, run.id, None, false)
-                .await?;
-        let project_public_id =
-            database::queries::projects::get_public_id_by_id(connection, run.project_id).await?;
-        Ok(GetRunOutcome::Found { project_public_id, run: Box::new(run), jobs, artifacts })
-    })
-    .await
+    let (outcome, project_slug) = pool
+        .read(async move |connection| {
+            let Some(run) =
+                database::queries::runs::get_run_by_public_id(connection, public_id).await?
+            else {
+                return Ok((GetRunOutcome::NotFound, None));
+            };
+            let jobs = database::queries::runs::list_jobs_for_run(connection, run.id).await?;
+            let artifacts =
+                database::queries::runs::list_artifacts_for_run(connection, run.id, None, false)
+                    .await?;
+            let project_public_id =
+                database::queries::projects::get_public_id_by_id(connection, run.project_id)
+                    .await?;
+            let project_slug =
+                database::queries::metrics::get_project_slug(connection, run.project_id).await?;
+            Ok((
+                GetRunOutcome::Found { project_public_id, run: Box::new(run), jobs, artifacts },
+                Some(project_slug),
+            ))
+        })
+        .await?;
+    if let GetRunOutcome::Found { ref run, .. } = outcome {
+        let span = tracing::Span::current();
+        span.record("run_id", *run.id);
+        if let Some(slug) = project_slug {
+            span.record("project", &*slug);
+        }
+    }
+    Ok(outcome)
 }
 
 pub async fn list_artifacts(
@@ -314,40 +382,54 @@ pub async fn list_artifacts(
     kind: Option<database::types::ArtifactKind>,
     unacknowledged_only: bool,
 ) -> Result<ListArtifactsOutcome, database::Error> {
-    pool.read(async move |connection| {
-        let Some(run) =
-            database::queries::runs::get_run_by_public_id(connection, run_public_id).await?
-        else {
-            return Ok(ListArtifactsOutcome::RunNotFound);
-        };
-        let jobs = database::queries::runs::list_jobs_for_run(connection, run.id).await?;
-        let artifacts = database::queries::runs::list_artifacts_for_run(
-            connection,
-            run.id,
-            kind,
-            unacknowledged_only,
-        )
+    let (outcome, span_fields) = pool
+        .read(async move |connection| {
+            let Some(run) =
+                database::queries::runs::get_run_by_public_id(connection, run_public_id).await?
+            else {
+                return Ok((ListArtifactsOutcome::RunNotFound, None));
+            };
+            let project_slug =
+                database::queries::metrics::get_project_slug(connection, run.project_id).await?;
+            let jobs = database::queries::runs::list_jobs_for_run(connection, run.id).await?;
+            let artifacts = database::queries::runs::list_artifacts_for_run(
+                connection,
+                run.id,
+                kind,
+                unacknowledged_only,
+            )
+            .await?;
+            Ok((ListArtifactsOutcome::Listed { jobs, artifacts }, Some((run.id, project_slug))))
+        })
         .await?;
-        Ok(ListArtifactsOutcome::Listed { jobs, artifacts })
-    })
-    .await
+    if let Some((run_id, project_slug)) = span_fields {
+        let span = tracing::Span::current();
+        span.record("run_id", *run_id);
+        span.record("project", &*project_slug);
+    }
+    Ok(outcome)
 }
 
 pub async fn acknowledge_crash(
     pool: &database::Pool,
     artifact_public_id: database::types::Uuidv7,
 ) -> Result<AcknowledgeCrashOutcome, database::Error> {
-    pool.write(async move |connection| {
-        let Some(artifact) =
-            database::queries::runs::acknowledge_crash(connection, artifact_public_id).await?
-        else {
-            return Ok(AcknowledgeCrashOutcome::NotFound);
-        };
-        let job_public_id =
-            database::queries::runs::get_job_public_id(connection, artifact.job_id).await?;
-        Ok(AcknowledgeCrashOutcome::Acknowledged { job_public_id, artifact })
-    })
-    .await
+    let outcome = pool
+        .write(async move |connection| {
+            let Some(artifact) =
+                database::queries::runs::acknowledge_crash(connection, artifact_public_id).await?
+            else {
+                return Ok(AcknowledgeCrashOutcome::NotFound);
+            };
+            let job_public_id =
+                database::queries::runs::get_job_public_id(connection, artifact.job_id).await?;
+            Ok(AcknowledgeCrashOutcome::Acknowledged { job_public_id, artifact })
+        })
+        .await?;
+    if let AcknowledgeCrashOutcome::Acknowledged { ref artifact, .. } = outcome {
+        tracing::Span::current().record("job_id", *artifact.job_id);
+    }
+    Ok(outcome)
 }
 
 pub async fn record_artifact(

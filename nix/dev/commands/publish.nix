@@ -2,7 +2,7 @@
 {
   name = "publish";
   usage = "";
-  help = "push the three images of a clean HEAD to GHCR, tagged sha-<rev>";
+  help = "push the three images of a clean HEAD to GHCR, tagged <rev>";
   tools = [
     pkgs.coreutils
     pkgs.gh
@@ -20,21 +20,25 @@
     fi
     rev="$(git rev-parse HEAD)"
 
-    headers="$(gh api --include --silent user)"
-    classic_token_scopes="$(
-      printf '%s\n' "$headers" | grep --ignore-case '^x-oauth-scopes:' || true
-    )"
-    if [ -n "$classic_token_scopes" ]; then
-      case "$classic_token_scopes" in
-        *write:packages*) ;;
-        *)
-          echo "dev publish: the gh token lacks write:packages" >&2
-          echo "run gh auth refresh --scopes write:packages, then retry" >&2
-          exit 1
-          ;;
-      esac
+    if [ "''${GITHUB_ACTIONS:-}" = true ]; then
+      login="''${GITHUB_ACTOR:?}"
+    else
+      headers="$(gh api --include --silent user)"
+      classic_token_scopes="$(
+        printf '%s\n' "$headers" | grep --ignore-case '^x-oauth-scopes:' || true
+      )"
+      if [ -n "$classic_token_scopes" ]; then
+        case "$classic_token_scopes" in
+          *write:packages*) ;;
+          *)
+            echo "dev publish: the gh token lacks write:packages" >&2
+            echo "run gh auth refresh --scopes write:packages, then retry" >&2
+            exit 1
+            ;;
+        esac
+      fi
+      login="$(gh api user --jq .login)"
     fi
-    login="$(gh api user --jq .login)"
 
     work="$(mktemp --directory)"
     trap 'rm -rf "$work"' EXIT
@@ -63,7 +67,7 @@
         echo "dev publish: $name was built from revision '$label', not $rev" >&2
         exit 1
       fi
-      ref="$registry/$name:sha-$rev"
+      ref="$registry/$name:$rev"
       digestfile="$work/$name.digest"
       skopeo --policy "$local_archives_only_policy" copy --quiet \
         --authfile "$authfile" --digestfile "$digestfile" \

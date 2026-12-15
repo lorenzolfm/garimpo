@@ -722,4 +722,66 @@ command = "true"
                 if step == "publish" && secret == "GHCR_TOKEN"
         ));
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forwards_xdg_cache_home_to_nix_steps_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = crate::nix::TempDirGuard::create("garimpo-step-xdg").unwrap();
+        let fake_nix = temp.path().join("fake-nix");
+        std::fs::write(&fake_nix, "#!/bin/sh\necho XDG=${XDG_CACHE_HOME:-unset}\n").unwrap();
+        std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let toml = r#"
+[[steps]]
+name = "nix-run-step"
+nix_run = ".#dev"
+
+[[steps]]
+name = "plain-cmd-step"
+command = "echo XDG=${XDG_CACHE_HOME:-unset}"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let runtime_env = crate::secrets::WorkerRuntimeEnv {
+            xdg_cache_home: Some("/var/lib/garimpo-worker/cache".to_owned()),
+            ..crate::secrets::WorkerRuntimeEnv::from_host_minimal()
+        };
+        let mut exec_cfg =
+            crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env);
+        exec_cfg.nix_binary = fake_nix.display().to_string();
+        let store = crate::secrets::SecretStore::new();
+
+        let nix_sink = crate::logs::MemoryLogSink::new();
+        let nix_outcome = crate::step::execute_step(
+            temp.path(),
+            &config.steps[0],
+            &crate::config::RunContext::push("refs/heads/main"),
+            &exec_cfg,
+            &store,
+            &nix_sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(nix_outcome.status, crate::step::StepStatus::Succeeded);
+        assert!(
+            nix_sink
+                .stream_text(crate::logs::LogStream::Stdout)
+                .contains("XDG=/var/lib/garimpo-worker/cache")
+        );
+
+        let cmd_sink = crate::logs::MemoryLogSink::new();
+        let cmd_outcome = crate::step::execute_step(
+            temp.path(),
+            &config.steps[1],
+            &crate::config::RunContext::push("refs/heads/main"),
+            &exec_cfg,
+            &store,
+            &cmd_sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cmd_outcome.status, crate::step::StepStatus::Succeeded);
+        assert!(cmd_sink.stream_text(crate::logs::LogStream::Stdout).contains("XDG=unset"));
+    }
 }

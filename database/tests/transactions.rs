@@ -1476,7 +1476,7 @@ async fn each_attempt_is_a_span_and_the_retries_and_the_pool_are_counted() {
     };
     let waits: Vec<_> = waits.data_points().collect();
     assert_eq!(waits.len(), 1);
-    assert_eq!(waits[0].count(), 2);
+    assert_eq!(waits[0].count(), 2 * attempts);
     let pool = waits[0]
         .attributes()
         .find(|key_value| key_value.key.as_str() == "db.client.connection.pool.name");
@@ -1557,4 +1557,706 @@ async fn a_closed_pool_ends_its_connections_and_takes_no_more() {
         matches!(read, Err::<i32, _>(database::Error::Pool(database::PoolError::Closed))),
         "{read:?}"
     );
+}
+
+fn unix_socket_path(url: &str) -> Result<(String, String, std::path::PathBuf), String> {
+    let config: tokio_postgres::Config = url.parse().map_err(|error| format!("{error}"))?;
+    let (Some(user), Some(dbname), [tokio_postgres::config::Host::Unix(directory)], [port]) =
+        (config.get_user(), config.get_dbname(), config.get_hosts(), config.get_ports())
+    else {
+        return Err(format!("not one socket: {url}"));
+    };
+    Ok((user.to_owned(), dbname.to_owned(), directory.join(format!(".s.PGSQL.{port}"))))
+}
+
+fn parse_wire_round_trips(bytes: &[u8]) -> Result<Vec<(u8, String)>, String> {
+    let mut round_trips = Vec::new();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let Some(&tag) = bytes.get(offset) else {
+            return Err("missing tag".to_owned());
+        };
+        let Some(length_bytes) = bytes.get(offset + 1..offset + 5) else {
+            return Err("truncated length".to_owned());
+        };
+        let length = usize::try_from(u32::from_be_bytes([
+            length_bytes[0],
+            length_bytes[1],
+            length_bytes[2],
+            length_bytes[3],
+        ]))
+        .map_err(|error| format!("{error}"))?;
+        if length < 4 {
+            return Err(format!("short length: {length}"));
+        }
+        let Some(end) = offset.checked_add(1).and_then(|start| start.checked_add(length)) else {
+            return Err("length overflow".to_owned());
+        };
+        let Some(body) = bytes.get(offset + 5..end) else {
+            return Err("truncated body".to_owned());
+        };
+        match tag {
+            b'Q' => {
+                let text = body.strip_suffix(&[0]).unwrap_or(body);
+                let sql = String::from_utf8_lossy(text).into_owned();
+                round_trips.push((tag, sql));
+            },
+            b'S' => {
+                round_trips.push((tag, String::new()));
+            },
+            _ => {},
+        }
+        offset = end;
+    }
+    Ok(round_trips)
+}
+
+#[tokio::test]
+async fn a_recycled_transaction_sends_begin_query_and_commit_with_no_ping() {
+    let (test_database, _client) = setup().await.unwrap();
+    let (user, dbname, socket) = unix_socket_path(test_database.url()).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url: database_runtime::Url =
+        format!("postgres://{user}@127.0.0.1:{port}/{dbname}").parse().unwrap();
+    let recording = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let proxy_recording = std::sync::Arc::clone(&recording);
+    let proxy_recorded = std::sync::Arc::clone(&recorded);
+    std::thread::spawn(move || -> std::io::Result<()> {
+        let (client, _) = listener.accept()?;
+        let server = std::os::unix::net::UnixStream::connect(socket)?;
+        let (mut from_server, mut to_client) = (server.try_clone()?, client.try_clone()?);
+        std::thread::spawn(move || std::io::copy(&mut from_server, &mut to_client));
+
+        let (mut from_client, mut to_server) = (client, server);
+        let mut buffer = [0; 8192];
+        loop {
+            let read = from_client.read(&mut buffer)?;
+            if read == 0 {
+                return Ok(());
+            }
+            if proxy_recording.load(std::sync::atomic::Ordering::SeqCst)
+                && let Ok(mut guard) = proxy_recorded.lock()
+            {
+                guard.extend_from_slice(&buffer[..read]);
+            }
+            to_server.write_all(&buffer[..read])?;
+        }
+    });
+
+    let (database, close) = database_runtime::Database::build_with_budgeting(
+        &url,
+        database_runtime::PoolOptions::new("test", ONE, CONNECTION_WAIT_MAX),
+        database::Budgeting::WhenScoped,
+    );
+    let warmup_pid: i32 = database
+        .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
+        .await
+        .unwrap();
+
+    recording.store(true, std::sync::atomic::Ordering::SeqCst);
+    let read_pid: i32 = database
+        .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
+        .await
+        .unwrap();
+    let read_bytes = std::mem::take(&mut *recorded.lock().unwrap());
+
+    let write_pid: i32 = database
+        .write(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
+        .await
+        .unwrap();
+    let write_bytes = std::mem::take(&mut *recorded.lock().unwrap());
+    close.close();
+
+    assert_eq!(read_pid, warmup_pid);
+    assert_eq!(write_pid, warmup_pid);
+
+    let read_trips = parse_wire_round_trips(&read_bytes).unwrap();
+    assert_eq!(
+        read_trips,
+        vec![
+            (
+                b'Q',
+                "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY NOT DEFERRABLE"
+                    .to_owned()
+            ),
+            (b'S', String::new()),
+            (b'Q', "COMMIT".to_owned()),
+        ]
+    );
+    let write_trips = parse_wire_round_trips(&write_bytes).unwrap();
+    assert_eq!(
+        write_trips,
+        vec![
+            (
+                b'Q',
+                "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE NOT DEFERRABLE"
+                    .to_owned()
+            ),
+            (b'S', String::new()),
+            (b'Q', "COMMIT".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_terminated_idle_connection_is_replaced_before_begin_on_a_single_budget() {
+    let (test_database, client) = setup().await.unwrap();
+    let (database, close) = database_runtime::Database::build(
+        test_database.database_url(),
+        database_runtime::PoolOptions::new("test", ONE, CONNECTION_WAIT_MAX),
+    );
+    let one = database::Budget::of(1);
+    let first_pid: i32 = database::within(
+        one,
+        database
+            .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await),
+    )
+    .await
+    .unwrap();
+
+    let killed =
+        client.query_one("SELECT pg_terminate_backend($1, 10000)", &[&first_pid]).await.unwrap();
+    assert!(killed.get::<_, bool>(0), "{first_pid} didn't end");
+
+    let read_bodies = std::sync::atomic::AtomicU8::new(0);
+    let read_pid: i32 = database::within(
+        one,
+        database.read(async |connection| {
+            next(&read_bodies);
+            diesel::select(pg_backend_pid()).load_one(connection).await
+        }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(read_pid, first_pid);
+    assert_eq!(read_bodies.into_inner(), 1);
+
+    let killed =
+        client.query_one("SELECT pg_terminate_backend($1, 10000)", &[&read_pid]).await.unwrap();
+    assert!(killed.get::<_, bool>(0), "{read_pid} didn't end");
+
+    let write_bodies = std::sync::atomic::AtomicU8::new(0);
+    let write_pid: i32 = database::within(
+        one,
+        database.write(async |connection| {
+            next(&write_bodies);
+            diesel::select(pg_backend_pid()).load_one(connection).await
+        }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(write_pid, read_pid);
+    assert_eq!(write_bodies.into_inner(), 1);
+    close.close();
+}
+
+#[tokio::test]
+async fn a_silently_dropped_idle_connection_is_replaced_when_begin_fails() {
+    let (test_database, _client) = setup().await.unwrap();
+    let (user, dbname, socket) = unix_socket_path(test_database.url()).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url: database_runtime::Url =
+        format!("postgres://{user}@127.0.0.1:{port}/{dbname}").parse().unwrap();
+    let drop_next_begin = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let proxy_drop = std::sync::Arc::clone(&drop_next_begin);
+    let proxy_dropped = std::sync::Arc::clone(&dropped);
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((client, _)) = listener.accept() else {
+                break;
+            };
+            let Ok(server) = std::os::unix::net::UnixStream::connect(&socket) else {
+                break;
+            };
+            let (Ok(mut from_server), Ok(mut to_client)) = (server.try_clone(), client.try_clone())
+            else {
+                break;
+            };
+            std::thread::spawn(move || std::io::copy(&mut from_server, &mut to_client));
+            let proxy_drop = std::sync::Arc::clone(&proxy_drop);
+            let proxy_dropped = std::sync::Arc::clone(&proxy_dropped);
+            std::thread::spawn(move || -> std::io::Result<()> {
+                let (mut from_client, mut to_server) = (client, server);
+                let mut buffer = [0; 8192];
+                loop {
+                    let read = from_client.read(&mut buffer)?;
+                    if read == 0 {
+                        return Ok(());
+                    }
+                    if proxy_drop.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        proxy_dropped.store(true, std::sync::atomic::Ordering::SeqCst);
+                        drop(from_client.shutdown(std::net::Shutdown::Both));
+                        drop(to_server.shutdown(std::net::Shutdown::Both));
+                        return Ok(());
+                    }
+                    to_server.write_all(&buffer[..read])?;
+                }
+            });
+        }
+    });
+
+    let (database, close) = database_runtime::Database::build(
+        &url,
+        database_runtime::PoolOptions::new("test", ONE, CONNECTION_WAIT_MAX),
+    );
+    let one = database::Budget::of(1);
+    let first_pid: i32 = database::within(
+        one,
+        database
+            .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await),
+    )
+    .await
+    .unwrap();
+
+    drop_next_begin.store(true, std::sync::atomic::Ordering::SeqCst);
+    let bodies = std::sync::atomic::AtomicU8::new(0);
+    let second_pid: i32 = database::within(
+        one,
+        database.write(async |connection| {
+            next(&bodies);
+            diesel::select(pg_backend_pid()).load_one(connection).await
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    assert_ne!(second_pid, first_pid);
+    assert_eq!(bodies.into_inner(), 1);
+    close.close();
+}
+
+#[tokio::test]
+async fn an_unreachable_server_after_idle_death_fails_within_checkout_timeout() {
+    let (test_database, _client) = setup().await.unwrap();
+    let (user, dbname, socket) = unix_socket_path(test_database.url()).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url: database_runtime::Url =
+        format!("postgres://{user}@127.0.0.1:{port}/{dbname}").parse().unwrap();
+    let drop_next = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dropped = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let proxy_drop = std::sync::Arc::clone(&drop_next);
+    let proxy_dropped = std::sync::Arc::clone(&dropped);
+    let proxy = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((client, _)) = listener.accept() else {
+                break;
+            };
+            let Ok(server) = std::os::unix::net::UnixStream::connect(&socket) else {
+                break;
+            };
+            let (Ok(mut from_server), Ok(mut to_client)) = (server.try_clone(), client.try_clone())
+            else {
+                break;
+            };
+            std::thread::spawn(move || std::io::copy(&mut from_server, &mut to_client));
+            let proxy_drop = std::sync::Arc::clone(&proxy_drop);
+            let proxy_dropped = std::sync::Arc::clone(&proxy_dropped);
+            std::thread::spawn(move || -> std::io::Result<()> {
+                let (mut from_client, mut to_server) = (client, server);
+                let mut buffer = [0; 8192];
+                loop {
+                    let read = from_client.read(&mut buffer)?;
+                    if read == 0 {
+                        return Ok(());
+                    }
+                    if proxy_drop.load(std::sync::atomic::Ordering::SeqCst) {
+                        proxy_dropped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        drop(from_client.shutdown(std::net::Shutdown::Both));
+                        drop(to_server.shutdown(std::net::Shutdown::Both));
+                        return Ok(());
+                    }
+                    to_server.write_all(&buffer[..read])?;
+                }
+            });
+        }
+    });
+
+    let (database, close) = database_runtime::Database::build_with_budgeting(
+        &url,
+        database_runtime::PoolOptions::new("test", TWO, WAIT_SHORT),
+        database::Budgeting::WhenScoped,
+    );
+    let both = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let (first, second) = tokio::join!(
+        database.read(async |connection| {
+            both.wait().await;
+            diesel::select(pg_backend_pid()).load_one::<i32>(connection).await
+        }),
+        database.read(async |connection| {
+            both.wait().await;
+            diesel::select(pg_backend_pid()).load_one::<i32>(connection).await
+        }),
+    );
+    assert_ne!(first.unwrap(), second.unwrap());
+    proxy.join().unwrap();
+
+    drop_next.store(true, std::sync::atomic::Ordering::SeqCst);
+    let bound = WAIT_SHORT.checkout_max() + std::time::Duration::from_secs(1);
+
+    let began = tokio::time::Instant::now();
+    let read = database.read(async |_connection| Ok(())).await;
+    let read_took = began.elapsed();
+
+    let began = tokio::time::Instant::now();
+    let write = database.write(async |_connection| Ok(())).await;
+    let write_took = began.elapsed();
+
+    assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(matches!(read, Err(database::Error::Pool(_))), "{read:?}");
+    assert!(matches!(write, Err(database::Error::Pool(_))), "{write:?}");
+    assert!(read_took < bound, "{read_took:?}");
+    assert!(write_took < bound, "{write_took:?}");
+    close.close();
+}
+
+#[tokio::test]
+async fn a_blackholed_idle_connection_times_out_begin_and_recovers_on_a_fresh_connection() {
+    let (test_database, _client) = setup().await.unwrap();
+    let (user, dbname, socket) = unix_socket_path(test_database.url()).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url: database_runtime::Url =
+        format!("postgres://{user}@127.0.0.1:{port}/{dbname}").parse().unwrap();
+    let blackhole_next = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let blackholed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let proxy_blackhole = std::sync::Arc::clone(&blackhole_next);
+    let proxy_blackholed = std::sync::Arc::clone(&blackholed);
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((client, _)) = listener.accept() else {
+                break;
+            };
+            let Ok(server) = std::os::unix::net::UnixStream::connect(&socket) else {
+                break;
+            };
+            let (Ok(mut from_server), Ok(mut to_client)) = (server.try_clone(), client.try_clone())
+            else {
+                break;
+            };
+            std::thread::spawn(move || std::io::copy(&mut from_server, &mut to_client));
+            let proxy_blackhole = std::sync::Arc::clone(&proxy_blackhole);
+            let proxy_blackholed = std::sync::Arc::clone(&proxy_blackholed);
+            std::thread::spawn(move || -> std::io::Result<()> {
+                let (mut from_client, mut to_server) = (client, server);
+                let mut stalled = false;
+                let mut buffer = [0; 8192];
+                loop {
+                    let read = from_client.read(&mut buffer)?;
+                    if read == 0 {
+                        return Ok(());
+                    }
+                    if proxy_blackhole.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        stalled = true;
+                        proxy_blackholed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if !stalled {
+                        to_server.write_all(&buffer[..read])?;
+                    }
+                }
+            });
+        }
+    });
+
+    let (database, close) = database_runtime::Database::build(
+        &url,
+        database_runtime::PoolOptions::new("test", ONE, WAIT_SHORT),
+    );
+    let one = database::Budget::of(1);
+    let first_pid: i32 = database::within(
+        one,
+        database
+            .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await),
+    )
+    .await
+    .unwrap();
+
+    blackhole_next.store(true, std::sync::atomic::Ordering::SeqCst);
+    let bodies = std::sync::atomic::AtomicU8::new(0);
+    let began = tokio::time::Instant::now();
+    let second_pid: i32 = database::within(
+        one,
+        database.write(async |connection| {
+            next(&bodies);
+            diesel::select(pg_backend_pid()).load_one(connection).await
+        }),
+    )
+    .await
+    .unwrap();
+    let took = began.elapsed();
+
+    assert!(blackholed.load(std::sync::atomic::Ordering::SeqCst));
+    assert_ne!(second_pid, first_pid);
+    assert_eq!(bodies.into_inner(), 1);
+    assert!(took < WAIT_SHORT.checkout_max() + std::time::Duration::from_secs(1), "{took:?}");
+    close.close();
+}
+
+#[tokio::test]
+async fn all_stale_idle_connections_in_a_pool_are_replaced_within_one_transaction() {
+    let (test_database, _client) = setup().await.unwrap();
+    let (user, dbname, socket) = unix_socket_path(test_database.url()).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url: database_runtime::Url =
+        format!("postgres://{user}@127.0.0.1:{port}/{dbname}").parse().unwrap();
+    let drops_left = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let dropped = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let proxy_drops = std::sync::Arc::clone(&drops_left);
+    let proxy_dropped = std::sync::Arc::clone(&dropped);
+    std::thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((client, _)) = listener.accept() else {
+                break;
+            };
+            let Ok(server) = std::os::unix::net::UnixStream::connect(&socket) else {
+                break;
+            };
+            let (Ok(mut from_server), Ok(mut to_client)) = (server.try_clone(), client.try_clone())
+            else {
+                break;
+            };
+            std::thread::spawn(move || std::io::copy(&mut from_server, &mut to_client));
+            let proxy_drops = std::sync::Arc::clone(&proxy_drops);
+            let proxy_dropped = std::sync::Arc::clone(&proxy_dropped);
+            std::thread::spawn(move || -> std::io::Result<()> {
+                let (mut from_client, mut to_server) = (client, server);
+                let mut buffer = [0; 8192];
+                loop {
+                    let read = from_client.read(&mut buffer)?;
+                    if read == 0 {
+                        return Ok(());
+                    }
+                    let should_drop = proxy_drops
+                        .try_update(
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                            |left| left.checked_sub(1),
+                        )
+                        .is_ok();
+                    if should_drop {
+                        proxy_dropped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        drop(from_client.shutdown(std::net::Shutdown::Both));
+                        drop(to_server.shutdown(std::net::Shutdown::Both));
+                        return Ok(());
+                    }
+                    to_server.write_all(&buffer[..read])?;
+                }
+            });
+        }
+    });
+
+    let (database, close) = database_runtime::Database::build(
+        &url,
+        database_runtime::PoolOptions::new("test", TWO, CONNECTION_WAIT_MAX),
+    );
+    let one = database::Budget::of(1);
+    let both = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let (first, second) = tokio::join!(
+        database::within(
+            one,
+            database.read(async |connection| {
+                both.wait().await;
+                diesel::select(pg_backend_pid()).load_one::<i32>(connection).await
+            }),
+        ),
+        database::within(
+            one,
+            database.read(async |connection| {
+                both.wait().await;
+                diesel::select(pg_backend_pid()).load_one::<i32>(connection).await
+            }),
+        ),
+    );
+    let (first_pid, second_pid) = (first.unwrap(), second.unwrap());
+    assert_ne!(first_pid, second_pid);
+
+    drops_left.store(2, std::sync::atomic::Ordering::SeqCst);
+    let bodies = std::sync::atomic::AtomicU8::new(0);
+    let third_pid: i32 = database::within(
+        one,
+        database.write(async |connection| {
+            next(&bodies);
+            diesel::select(pg_backend_pid()).load_one(connection).await
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_ne!(third_pid, first_pid);
+    assert_ne!(third_pid, second_pid);
+    assert_eq!(bodies.into_inner(), 1);
+    close.close();
+}
+
+#[tokio::test]
+async fn a_broken_fresh_connection_on_begin_fails_fast_as_pool_error_without_retrying() {
+    let (test_database, _client) = setup().await.unwrap();
+    let (user, dbname, socket) = unix_socket_path(test_database.url()).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url: database_runtime::Url =
+        format!("postgres://{user}@127.0.0.1:{port}/{dbname}").parse().unwrap();
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let proxy_accepted = std::sync::Arc::clone(&accepted);
+    let marker = b"BEGIN TRANSACTION";
+    std::thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((client, _)) = listener.accept() else {
+                break;
+            };
+            proxy_accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let Ok(server) = std::os::unix::net::UnixStream::connect(&socket) else {
+                break;
+            };
+            let (Ok(mut from_server), Ok(mut to_client)) = (server.try_clone(), client.try_clone())
+            else {
+                break;
+            };
+            std::thread::spawn(move || std::io::copy(&mut from_server, &mut to_client));
+            std::thread::spawn(move || -> std::io::Result<()> {
+                let (mut from_client, mut to_server) = (client, server);
+                let mut sent = Vec::new();
+                let mut buffer = [0; 8192];
+                loop {
+                    let read = from_client.read(&mut buffer)?;
+                    if read == 0 {
+                        return Ok(());
+                    }
+                    sent.extend_from_slice(&buffer[..read]);
+                    if sent.windows(marker.len()).any(|window| window == marker) {
+                        drop(from_client.shutdown(std::net::Shutdown::Both));
+                        drop(to_server.shutdown(std::net::Shutdown::Both));
+                        return Ok(());
+                    }
+                    to_server.write_all(&buffer[..read])?;
+                }
+            });
+        }
+    });
+
+    let (database, close) = database_runtime::Database::build_with_budgeting(
+        &url,
+        database_runtime::PoolOptions::new("test", TWO, CONNECTION_WAIT_MAX),
+        database::Budgeting::WhenScoped,
+    );
+
+    let read = database.read(async |_connection| Ok(())).await;
+
+    assert!(
+        matches!(
+            read,
+            Err(database::Error::Pool(database::PoolError::Backend(
+                diesel_async::pooled_connection::PoolError::QueryError(_)
+            )))
+        ),
+        "{read:?}"
+    );
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    close.close();
+}
+
+#[tokio::test]
+async fn a_serialization_retry_releases_its_connection_while_sleeping() {
+    let (test_database, _client) = setup().await.unwrap();
+    let database = database_of(&test_database, ONE);
+    let started_retrying = std::sync::Arc::new(tokio::sync::Notify::new());
+    let other_completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+
+    let notify_other = std::sync::Arc::clone(&started_retrying);
+    let wait_other = std::sync::Arc::clone(&started_retrying);
+    let seen_by_retry = std::sync::Arc::clone(&other_completed);
+    let mark_completed = std::sync::Arc::clone(&other_completed);
+    let retry_attempts = std::sync::Arc::clone(&attempts);
+    let reader_db = database.clone();
+
+    let reader = tokio::spawn(async move {
+        wait_other.notified().await;
+        let pid: i32 = reader_db
+            .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
+            .await
+            .unwrap();
+        mark_completed.store(true, std::sync::atomic::Ordering::SeqCst);
+        pid
+    });
+
+    let written = database
+        .write(async |connection| {
+            let attempt = next(&retry_attempts);
+            if attempt == 1 {
+                notify_other.notify_one();
+            }
+            if !seen_by_retry.load(std::sync::atomic::Ordering::SeqCst) {
+                fail(connection, SERIALIZATION_FAILURE).await?;
+            }
+            Ok(())
+        })
+        .await;
+
+    let reader_pid = reader.await.unwrap();
+    assert!(reader_pid > 0);
+    written.unwrap();
+    assert!(other_completed.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test]
+async fn a_retrying_transaction_bounds_cumulative_checkout_wait_to_checkout_max() {
+    let (test_database, _client) = setup().await.unwrap();
+    let wait = database::WaitTimeout::new(std::time::Duration::from_millis(300)).unwrap();
+    let (database, _close) = database_runtime::Database::build_with_budgeting(
+        test_database.database_url(),
+        database_runtime::PoolOptions::new("test", ONE, wait),
+        database::Budgeting::WhenScoped,
+    );
+    let trigger = std::sync::Arc::new(tokio::sync::Notify::new());
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+
+    let blocker_trigger = std::sync::Arc::clone(&trigger);
+    let blocker_done = std::sync::Arc::clone(&done);
+    let blocker_db = database.clone();
+    let blocker = tokio::spawn(async move {
+        for _ in 0..database::ATTEMPTS_MAX {
+            blocker_trigger.notified().await;
+            if blocker_done.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            let _ = blocker_db
+                .read(async |_connection| {
+                    tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+                    Ok(())
+                })
+                .await;
+        }
+    });
+
+    let retry_trigger = std::sync::Arc::clone(&trigger);
+    let retry_attempts = std::sync::Arc::clone(&attempts);
+    let written = database
+        .write(async |connection| {
+            let _ = next(&retry_attempts);
+            retry_trigger.notify_one();
+            fail(connection, SERIALIZATION_FAILURE).await?;
+            Ok(())
+        })
+        .await;
+
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    trigger.notify_one();
+    blocker.await.unwrap();
+
+    assert!(
+        matches!(written, Err(database::Error::Pool(database::PoolError::Timeout(_)))),
+        "{written:?}"
+    );
+    let ran = attempts.load(std::sync::atomic::Ordering::SeqCst);
+    assert!((2..database::ATTEMPTS_MAX).contains(&ran), "ran {ran} attempts");
 }
