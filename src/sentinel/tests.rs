@@ -1401,3 +1401,336 @@ async fn comment_and_reopen_actions_receive_ai_triage_without_markers() {
         assert!(sentinel::ledger::parse_marker(body).is_none());
     }
 }
+
+#[tokio::test]
+async fn mcp_gather_context_fetches_tools_and_run_details_concurrently() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let top_level_barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+    let details_barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+    let top_srv = std::sync::Arc::clone(&top_level_barrier);
+    let details_srv = std::sync::Arc::clone(&details_barrier);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let top = std::sync::Arc::clone(&top_srv);
+            let details = std::sync::Arc::clone(&details_srv);
+            tokio::spawn(async move {
+                let req = read_request(&mut stream).await;
+                let parsed: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+                let id = &parsed["id"];
+                let name = parsed["params"]["name"].as_str().unwrap();
+                let body = match name {
+                    "list_runs" => {
+                        tokio::time::timeout(std::time::Duration::from_secs(5), top.wait())
+                            .await
+                            .expect("list_runs must run concurrently with workers and crashes");
+                        mcp_tool_ok(
+                            id,
+                            &serde_json::json!({
+                                "runs": [
+                                    {
+                                        "public_id": "run-succeeded",
+                                        "project_slug": "garimpo",
+                                        "ref_name": "refs/heads/main",
+                                        "state": "succeeded",
+                                        "cancel_reason": null,
+                                        "created_at": "2026-12-13T00:01:00Z",
+                                        "finished_at": "2026-12-13T00:02:00Z"
+                                    },
+                                    {
+                                        "public_id": "run-failed",
+                                        "project_slug": "garimpo",
+                                        "ref_name": "refs/heads/main",
+                                        "state": "failed",
+                                        "cancel_reason": null,
+                                        "created_at": "2026-12-13T00:10:00Z",
+                                        "finished_at": "2026-12-13T00:15:00Z"
+                                    },
+                                    {
+                                        "public_id": "run-running",
+                                        "project_slug": "garimpo",
+                                        "ref_name": "refs/heads/main",
+                                        "state": "running",
+                                        "cancel_reason": null,
+                                        "created_at": "2026-12-13T00:12:00Z",
+                                        "finished_at": null
+                                    },
+                                    {
+                                        "public_id": "run-pending",
+                                        "project_slug": "garimpo",
+                                        "ref_name": "refs/heads/main",
+                                        "state": "pending",
+                                        "cancel_reason": null,
+                                        "created_at": "2026-12-13T00:13:00Z",
+                                        "finished_at": null
+                                    }
+                                ]
+                            }),
+                        )
+                    },
+                    "list_workers" => {
+                        tokio::time::timeout(std::time::Duration::from_secs(5), top.wait())
+                            .await
+                            .expect("list_workers must run concurrently with runs and crashes");
+                        mcp_tool_ok(
+                            id,
+                            &serde_json::json!({
+                                "workers": [{
+                                    "name": "homelab-2",
+                                    "online": true,
+                                    "status": "online",
+                                    "arch": "x86_64",
+                                    "labels": ["nix"],
+                                    "paused": false,
+                                    "accepting_work": true,
+                                    "current_jobs": [],
+                                    "last_heartbeat_at": "2026-12-13T00:39:00Z"
+                                }]
+                            }),
+                        )
+                    },
+                    "list_crashes" => {
+                        tokio::time::timeout(std::time::Duration::from_secs(5), top.wait())
+                            .await
+                            .expect("list_crashes must run concurrently with runs and workers");
+                        mcp_tool_ok(
+                            id,
+                            &serde_json::json!({
+                                "crashes": [{
+                                    "project_slug": "garimpo",
+                                    "run_public_id": "run-failed",
+                                    "job_name": "fuzz-seal",
+                                    "relative_path": "crashes/crash-1",
+                                    "created_at": "2026-12-13T00:12:00Z"
+                                }]
+                            }),
+                        )
+                    },
+                    "get_run" => {
+                        tokio::time::timeout(std::time::Duration::from_secs(5), details.wait())
+                            .await
+                            .expect("get_run detail calls must run concurrently");
+                        let run_id = parsed["params"]["arguments"]["run_id"].as_str().unwrap();
+                        mcp_tool_ok(
+                            id,
+                            &serde_json::json!({
+                                "jobs": [{
+                                    "name": format!("job-{run_id}"),
+                                    "kind": "check",
+                                    "state": "failed",
+                                    "attempt": 1,
+                                    "max_attempts": 2,
+                                    "worker_name": "homelab-2",
+                                    "exit_code": 1
+                                }]
+                            }),
+                        )
+                    },
+                    other => panic!("unexpected MCP tool call: {other}"),
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            });
+        }
+    });
+
+    let mcp =
+        crate::sentinel::mcp::Mcp::new(client(&format!("http://{address}"), "application/json"));
+    let (context, warnings) = mcp.gather_context().await;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(context.runs.len(), 4);
+    assert_eq!(context.workers.len(), 1);
+    assert_eq!(context.crashes.len(), 1);
+    assert_eq!(context.runs[0].jobs, []);
+    assert_eq!(context.runs[1].jobs[0].name, "job-run-failed");
+    assert_eq!(context.runs[2].jobs[0].name, "job-run-running");
+    assert_eq!(context.runs[3].jobs[0].name, "job-run-pending");
+    server.abort();
+}
+
+#[tokio::test]
+async fn sweep_parallelizes_observe_ledger_loki_lines_model_and_writes() {
+    let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let observe_and_ledger_barrier = std::sync::Arc::new(tokio::sync::Barrier::new(6));
+    let loki_lines_barrier = std::sync::Arc::new(tokio::sync::Barrier::new(4));
+    let write_barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let observe_srv = std::sync::Arc::clone(&observe_and_ledger_barrier);
+    let lines_srv = std::sync::Arc::clone(&loki_lines_barrier);
+    let write_srv = std::sync::Arc::clone(&write_barrier);
+
+    let backend_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = backend_listener.accept().await else {
+                return;
+            };
+            let observe_b = std::sync::Arc::clone(&observe_srv);
+            let lines_b = std::sync::Arc::clone(&lines_srv);
+            let write_b = std::sync::Arc::clone(&write_srv);
+            tokio::spawn(async move {
+                let req = read_request(&mut stream).await;
+                let path = req.target.split('?').next().unwrap_or_default();
+                let (status, body) = match (req.method.as_str(), path) {
+                    ("GET", "/api/datasources/proxy/uid/mimir/api/v1/query") => {
+                        tokio::time::timeout(std::time::Duration::from_secs(5), observe_b.wait())
+                            .await
+                            .expect("metric probe must overlap with log, alert, and ledger calls");
+                        (200, vector(&[("container", "garimpo-web", "1")]))
+                    },
+                    ("GET", "/api/datasources/proxy/uid/loki/loki/api/v1/query") => {
+                        tokio::time::timeout(std::time::Duration::from_secs(5), observe_b.wait())
+                            .await
+                            .expect("loki current and baseline must run concurrently");
+                        if req.target.contains("offset") {
+                            (200, vector(&[]))
+                        } else {
+                            (
+                                200,
+                                vector(&[
+                                    ("service_name", "svc-0", "30"),
+                                    ("service_name", "svc-1", "30"),
+                                    ("service_name", "svc-2", "30"),
+                                    ("service_name", "svc-3", "30"),
+                                ]),
+                            )
+                        }
+                    },
+                    ("GET", "/api/alertmanager/grafana/api/v2/alerts") => {
+                        tokio::time::timeout(std::time::Duration::from_secs(5), observe_b.wait())
+                            .await
+                            .expect("alerts must run concurrently with probes and ledgers");
+                        (200, "[]".to_owned())
+                    },
+                    (
+                        "GET",
+                        "/repos/lorenzolfm/homelab/issues" | "/repos/lorenzolfm/garimpo/issues",
+                    ) => {
+                        tokio::time::timeout(std::time::Duration::from_secs(5), observe_b.wait())
+                            .await
+                            .expect("repo ledgers must overlap with observe and each other");
+                        (200, "[]".to_owned())
+                    },
+                    ("GET", "/api/datasources/proxy/uid/loki/loki/api/v1/query_range") => {
+                        tokio::time::timeout(std::time::Duration::from_secs(5), lines_b.wait())
+                            .await
+                            .expect("loki_lines queries must run concurrently");
+                        (
+                            200,
+                            serde_json::json!({
+                                "status": "success",
+                                "data": {
+                                    "resultType": "streams",
+                                    "result": [{
+                                        "stream": {},
+                                        "values": [["1", "ERROR Connection pool timed out"]]
+                                    }]
+                                }
+                            })
+                            .to_string(),
+                        )
+                    },
+                    (
+                        "POST",
+                        "/repos/lorenzolfm/homelab/issues" | "/repos/lorenzolfm/garimpo/issues",
+                    ) => {
+                        tokio::time::timeout(std::time::Duration::from_secs(5), write_b.wait())
+                            .await
+                            .expect("GitHub issue writes must run concurrently");
+                        let repo = path.trim_start_matches("/repos/").trim_end_matches("/issues");
+                        (
+                            201,
+                            format!(
+                                r#"{{"number":7,"html_url":"https://github.com/{repo}/issues/7"}}"#
+                            ),
+                        )
+                    },
+                    _ => (404, "{}".to_owned()),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            });
+        }
+    });
+
+    let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model_addr = model_listener.local_addr().unwrap();
+    let model_barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let model_srv = std::sync::Arc::clone(&model_barrier);
+    let model_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = model_listener.accept().await else {
+                return;
+            };
+            let model_b = std::sync::Arc::clone(&model_srv);
+            tokio::spawn(async move {
+                let req = read_request(&mut stream).await;
+                assert_eq!(req.method, "POST");
+                tokio::time::timeout(std::time::Duration::from_secs(5), model_b.wait())
+                    .await
+                    .expect("model.explain calls must run concurrently");
+                let reply = serde_json::json!({
+                    "what_is_happening": "Parallel explanation.",
+                    "suspected_component": "garimpo-web",
+                    "next_diagnostic_step": "Inspect logs.",
+                })
+                .to_string();
+                let body = anthropic_response(&reply);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            });
+        }
+    });
+
+    let config = sentinel::config::parse(TRIAGE_CONFIG).unwrap();
+    let base_url = format!("http://{backend_addr}");
+    let grafana = crate::sentinel::grafana::Grafana::new(client(&base_url, "application/json"));
+    let github = crate::sentinel::github::GitHub::new(client(&base_url, "application/json"));
+    let model = anthropic_model(&format!("http://{model_addr}"));
+    let clients = crate::sentinel::sweep::Clients {
+        grafana: &grafana,
+        github: &github,
+        login: Some(LOGIN),
+        mcp: None,
+        model: Some(&model),
+    };
+    let mut budget = sentinel::explain::CallBudget::new(5);
+    let mut out = Vec::new();
+    let outcome = crate::sentinel::sweep::sweep(
+        &config,
+        &clients,
+        &mut budget,
+        now(),
+        crate::sentinel::sweep::Options { act: true, bodies: false },
+        &mut out,
+    )
+    .await
+    .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(outcome.clean(), "{out}");
+    assert_eq!(outcome.findings, 5);
+    assert_eq!(outcome.tally.opened, 2);
+    assert_eq!(outcome.tally.held, 3);
+    assert_eq!(outcome.model_calls, 2);
+    assert_eq!(outcome.model_failures, 0);
+
+    backend_server.abort();
+    model_server.abort();
+}

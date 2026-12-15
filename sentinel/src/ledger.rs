@@ -167,16 +167,43 @@ pub fn parse_marker(
     Some((fingerprint, probe))
 }
 
+fn compare_priority(left: &LedgerEntry, right: &LedgerEntry) -> std::cmp::Ordering {
+    let open = |entry: &LedgerEntry| entry.state == IssueState::Open;
+    open(left)
+        .cmp(&open(right))
+        .then_with(|| left.created_at.cmp(&right.created_at))
+        .then_with(|| left.number.cmp(&right.number))
+}
+
 #[must_use]
 pub fn best(
     ledger: &[LedgerEntry],
     fingerprint: crate::fingerprint::Fingerprint,
 ) -> Option<&LedgerEntry> {
-    ledger.iter().filter(|entry| entry.fingerprint == fingerprint).max_by(|left, right| {
-        let open = |entry: &LedgerEntry| entry.state == IssueState::Open;
-        open(left)
-            .cmp(&open(right))
-            .then_with(|| left.created_at.cmp(&right.created_at))
-            .then_with(|| left.number.cmp(&right.number))
-    })
+    ledger
+        .iter()
+        .filter(|entry| entry.fingerprint == fingerprint)
+        .max_by(|left, right| compare_priority(left, right))
+}
+
+#[must_use]
+pub(crate) fn index_best(
+    ledger: &[LedgerEntry],
+) -> std::collections::HashMap<crate::fingerprint::Fingerprint, &LedgerEntry> {
+    let mut best_by_fingerprint: std::collections::HashMap<
+        crate::fingerprint::Fingerprint,
+        &LedgerEntry,
+    > = std::collections::HashMap::with_capacity(ledger.len());
+    for entry in ledger {
+        best_by_fingerprint
+            .entry(entry.fingerprint)
+            .and_modify(|current| {
+                if compare_priority(current, entry) != std::cmp::Ordering::Greater {
+                    *current = entry;
+                }
+            })
+            .or_insert(entry);
+    }
+    assert!(best_by_fingerprint.len() <= ledger.len());
+    best_by_fingerprint
 }

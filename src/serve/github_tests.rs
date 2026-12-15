@@ -1623,7 +1623,7 @@ installation_id = 777001
         "expected clear error log naming lorenzolfm/hohoyou, got: {boot_logs}"
     );
 
-    let lookup_paths: Vec<String> = harness
+    let mut lookup_paths: Vec<String> = harness
         .mock_state
         .recorded()
         .await
@@ -1631,6 +1631,7 @@ installation_id = 777001
         .filter(|req| req.method == "GET" && req.path.ends_with("/installation"))
         .map(|req| req.path)
         .collect();
+    lookup_paths.sort();
     assert_eq!(
         lookup_paths,
         vec!["/repos/lorenzolfm/garimpo/installation", "/repos/lorenzolfm/hohoyou/installation",]
@@ -3173,4 +3174,82 @@ github_repo_id = 810002
     assert!(stored_pass.run.as_ref().unwrap().finished_at.is_some());
 
     drop(std::fs::remove_file(&path));
+}
+
+#[tokio::test]
+async fn projects_file_sync_boot_resolves_installations_concurrently() {
+    let test_database = database::testing::test_database().await;
+    let (database, close_pool) =
+        database_runtime::Database::build(test_database.database_url(), crate::databases::COMMAND);
+
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let barrier_route = std::sync::Arc::clone(&barrier);
+    let router = axum::Router::new().route(
+        "/repos/{owner}/{repo}/installation",
+        axum::routing::get(
+            move |axum::extract::Path((_owner, repo)): axum::extract::Path<(String, String)>| {
+                let barrier = std::sync::Arc::clone(&barrier_route);
+                async move {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), barrier.wait())
+                        .await
+                        .expect("projects_file installation lookups must run concurrently");
+                    let id = if repo == "alpha" { 901_001_i64 } else { 901_002_i64 };
+                    axum::Json(serde_json::json!({ "id": id }))
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, router).await);
+    });
+
+    let github_client = garimpo::github::Client::new(
+        database::types::PositiveBigint::try_from(APP_ID).unwrap(),
+        test_private_key(),
+        format!("http://{address}").parse().unwrap(),
+        DETAILS_BASE.parse().unwrap(),
+        None,
+    )
+    .unwrap();
+
+    let path = temp_projects_toml_path("parallel-boot");
+    let toml_text = "\
+[defaults]
+trusted_authors = [\"lorenzolfm\"]
+
+[[projects]]
+slug = \"alpha\"
+repo = \"lorenzolfm/alpha\"
+github_repo_id = 810001
+
+[[projects]]
+slug = \"beta\"
+repo = \"lorenzolfm/beta\"
+github_repo_id = 810002
+";
+    std::fs::write(&path, toml_text).unwrap();
+
+    crate::projects_file::sync_boot(&database, &path, Some(&github_client)).await.unwrap();
+
+    let pool = database.pool();
+    let limit = std::num::NonZeroU16::new(20).unwrap();
+    let projects = database::within(
+        database::Budget::of(1),
+        features::ci_projects::list_projects(&pool, limit),
+    )
+    .await
+    .unwrap();
+    assert_eq!(projects.len(), 2);
+    let alpha =
+        &projects.iter().find(|entry| entry.project.slug.as_str() == "alpha").unwrap().project;
+    let beta =
+        &projects.iter().find(|entry| entry.project.slug.as_str() == "beta").unwrap().project;
+    assert_eq!(alpha.installation_id.map(|id| *id), Some(901_001));
+    assert_eq!(beta.installation_id.map(|id| *id), Some(901_002));
+
+    drop(std::fs::remove_file(&path));
+    server.abort();
+    close_pool.close();
 }

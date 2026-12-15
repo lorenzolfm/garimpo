@@ -1,10 +1,14 @@
 use std::io::Read as _;
+use tracing::Instrument as _;
+use tracing::instrument::WithSubscriber as _;
 
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 const UNRESOLVED_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+const GITHUB_RESOLUTION_CONCURRENCY_MAX: usize = 8;
 const _: () = assert!(features::ci_projects::PROJECTS_FILE_BYTES_MAX < usize::MAX);
 const _: () = assert!(POLL_INTERVAL.as_secs() > 0);
 const _: () = assert!(UNRESOLVED_RETRY_INTERVAL.as_secs() >= POLL_INTERVAL.as_secs());
+const _: () = assert!(GITHUB_RESOLUTION_CONCURRENCY_MAX > 0);
 
 pub(crate) struct InitialProjects {
     contents: String,
@@ -42,6 +46,284 @@ fn repo_key(
     (owner.as_str().to_ascii_lowercase(), repo.as_str().to_ascii_lowercase())
 }
 
+struct DeclaredProjectInput {
+    index: usize,
+    slug: database::types::ci::CiSlug,
+    owner: database::types::ci::GithubLogin,
+    repo: database::types::ci::GithubRepoName,
+    explicit_installation_id: Option<database::types::PositiveBigint>,
+    explicit_repo_id: Option<database::types::PositiveBigint>,
+}
+
+struct DeclaredProjectResolution {
+    index: usize,
+    key: (String, String),
+    auto_resolve_installation: bool,
+    auto_resolve_repo_id: bool,
+    installation: Option<database::queries::ci_projects::DeclaredInstallation>,
+    github_repo_id: Option<database::queries::ci_projects::DeclaredGithubRepoId>,
+}
+
+async fn run_bounded_indexed<I, T, Fut, R>(
+    items: I,
+    concurrency_max: usize,
+    mut make_future: impl FnMut(T) -> Fut,
+) -> Vec<R>
+where
+    I: IntoIterator<Item = T>,
+    Fut: std::future::Future<Output = R> + Send + 'static,
+    R: Send + 'static,
+{
+    assert!(concurrency_max > 0);
+    let mut pending = items.into_iter().enumerate();
+    let mut running = tokio::task::JoinSet::new();
+    let mut results: Vec<Option<R>> = Vec::new();
+
+    for _ in 0..concurrency_max {
+        let Some((index, item)) = pending.next() else {
+            break;
+        };
+        if results.len() <= index {
+            results.resize_with(index + 1, || None);
+        }
+        let future = make_future(item);
+        running.spawn(
+            async move { (index, future.await) }.in_current_span().with_current_subscriber(),
+        );
+    }
+
+    while let Some(joined) = running.join_next().await {
+        let (index, value) = match joined {
+            Ok(pair) => pair,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => unreachable!("project resolution tasks are never aborted before join"),
+        };
+        assert!(index < results.len());
+        results[index] = Some(value);
+        if let Some((next_index, next_item)) = pending.next() {
+            if results.len() <= next_index {
+                results.resize_with(next_index + 1, || None);
+            }
+            let future = make_future(next_item);
+            running.spawn(
+                async move { (next_index, future.await) }
+                    .in_current_span()
+                    .with_current_subscriber(),
+            );
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(results.len());
+    for slot in results {
+        let Some(value) = slot else {
+            unreachable!("every spawned project resolution task completed");
+        };
+        ordered.push(value);
+    }
+    ordered
+}
+
+async fn resolve_one_declared_project(
+    input: DeclaredProjectInput,
+    github: Option<garimpo::github::Client>,
+) -> DeclaredProjectResolution {
+    let repo_full_name = format!("{}/{}", input.owner.as_str(), input.repo.as_str());
+    let key = repo_key(&input.owner, &input.repo);
+    let mut auto_resolve_installation = false;
+    let mut auto_resolve_repo_id = false;
+    let mut installation_update = None;
+    let mut installation_was_not_installed = false;
+
+    let effective_installation_id = if let Some(explicit_id) = input.explicit_installation_id {
+        if let Some(client) = github.as_ref() {
+            client.evict_cached_installation(&input.owner, &input.repo).await;
+        }
+        Some(explicit_id)
+    } else {
+        auto_resolve_installation = true;
+        match github.as_ref() {
+            None => {
+                installation_update =
+                    Some(database::queries::ci_projects::DeclaredInstallation::NotInstalled);
+                installation_was_not_installed = true;
+                tracing::error!(
+                    slug = input.slug.as_str(),
+                    repo = repo_full_name.as_str(),
+                    "GitHub App is not configured; cannot resolve installation ID for declared \
+                     repository, marking project as App not installed"
+                );
+                None
+            },
+            Some(client) => match client.resolve_repo_installation(&input.owner, &input.repo).await
+            {
+                Ok(garimpo::github::RepoInstallation::Installed(installation_id)) => {
+                    installation_update =
+                        Some(database::queries::ci_projects::DeclaredInstallation::Resolved(
+                            installation_id,
+                        ));
+                    tracing::info!(
+                        slug = input.slug.as_str(),
+                        repo = repo_full_name.as_str(),
+                        installation_id = *installation_id,
+                        "resolved GitHub App installation ID for project"
+                    );
+                    Some(installation_id)
+                },
+                Ok(garimpo::github::RepoInstallation::NotInstalled) => {
+                    installation_update =
+                        Some(database::queries::ci_projects::DeclaredInstallation::NotInstalled);
+                    installation_was_not_installed = true;
+                    tracing::error!(
+                        slug = input.slug.as_str(),
+                        repo = repo_full_name.as_str(),
+                        "GitHub App is not installed on declared repository; marking project as \
+                         App not installed"
+                    );
+                    None
+                },
+                Err(error) => {
+                    installation_update =
+                        Some(database::queries::ci_projects::DeclaredInstallation::Unresolved);
+                    tracing::error!(
+                        slug = input.slug.as_str(),
+                        repo = repo_full_name.as_str(),
+                        %error,
+                        "failed to resolve GitHub App installation ID for declared repository; \
+                         preserving existing installation ID if known and retrying later"
+                    );
+                    None
+                },
+            },
+        }
+    };
+
+    if input.explicit_repo_id.is_some() {
+        if let Some(client) = github.as_ref() {
+            client.evict_cached_repo_id(&input.owner, &input.repo).await;
+        }
+        return DeclaredProjectResolution {
+            index: input.index,
+            key,
+            auto_resolve_installation,
+            auto_resolve_repo_id,
+            installation: installation_update,
+            github_repo_id: None,
+        };
+    }
+
+    auto_resolve_repo_id = true;
+    let Some(client) = github.as_ref() else {
+        tracing::error!(
+            slug = input.slug.as_str(),
+            repo = repo_full_name.as_str(),
+            "GitHub App is not configured; cannot resolve github_repo_id for declared repository"
+        );
+        return DeclaredProjectResolution {
+            index: input.index,
+            key,
+            auto_resolve_installation,
+            auto_resolve_repo_id,
+            installation: installation_update,
+            github_repo_id: Some(database::queries::ci_projects::DeclaredGithubRepoId::NotVisible),
+        };
+    };
+    let Some(mut installation_id) = effective_installation_id else {
+        let github_repo_id = if installation_was_not_installed {
+            database::queries::ci_projects::DeclaredGithubRepoId::NotVisible
+        } else {
+            database::queries::ci_projects::DeclaredGithubRepoId::Unresolved
+        };
+        return DeclaredProjectResolution {
+            index: input.index,
+            key,
+            auto_resolve_installation,
+            auto_resolve_repo_id,
+            installation: installation_update,
+            github_repo_id: Some(github_repo_id),
+        };
+    };
+
+    let mut lookup = client.resolve_repo_id(&input.owner, &input.repo, installation_id).await;
+    if matches!(lookup, Ok(garimpo::github::RepoIdLookup::NotVisible))
+        && input.explicit_installation_id.is_none()
+    {
+        match client.refresh_repo_installation(&input.owner, &input.repo).await {
+            Ok(garimpo::github::RepoInstallation::Installed(fresh_id))
+                if fresh_id != installation_id =>
+            {
+                installation_id = fresh_id;
+                installation_update =
+                    Some(database::queries::ci_projects::DeclaredInstallation::Resolved(fresh_id));
+                tracing::info!(
+                    slug = input.slug.as_str(),
+                    repo = repo_full_name.as_str(),
+                    installation_id = *fresh_id,
+                    "refreshed stale GitHub App installation ID while resolving github_repo_id"
+                );
+                lookup = client.refresh_repo_id(&input.owner, &input.repo, fresh_id).await;
+            },
+            Ok(garimpo::github::RepoInstallation::NotInstalled) => {
+                assert!(matches!(
+                    installation_update,
+                    Some(database::queries::ci_projects::DeclaredInstallation::Resolved(_))
+                ));
+                installation_update =
+                    Some(database::queries::ci_projects::DeclaredInstallation::NotInstalled);
+                tracing::error!(
+                    slug = input.slug.as_str(),
+                    repo = repo_full_name.as_str(),
+                    "GitHub App is no longer installed on declared repository; marking project as \
+                     App not installed"
+                );
+            },
+            Ok(garimpo::github::RepoInstallation::Installed(_)) => {},
+            Err(error) => {
+                lookup = Err(error);
+            },
+        }
+    }
+
+    let github_repo_id = match lookup {
+        Ok(garimpo::github::RepoIdLookup::Found(github_repo_id)) => {
+            tracing::info!(
+                slug = input.slug.as_str(),
+                repo = repo_full_name.as_str(),
+                github_repo_id = *github_repo_id,
+                installation_id = *installation_id,
+                "resolved GitHub repository ID for project"
+            );
+            database::queries::ci_projects::DeclaredGithubRepoId::Resolved(github_repo_id)
+        },
+        Ok(garimpo::github::RepoIdLookup::NotVisible) => {
+            tracing::error!(
+                slug = input.slug.as_str(),
+                repo = repo_full_name.as_str(),
+                installation_id = *installation_id,
+                "GitHub App cannot see declared repository; cannot resolve github_repo_id"
+            );
+            database::queries::ci_projects::DeclaredGithubRepoId::NotVisible
+        },
+        Err(error) => {
+            tracing::error!(
+                slug = input.slug.as_str(),
+                repo = repo_full_name.as_str(),
+                %error,
+                "failed to resolve GitHub repository ID for declared repository; preserving \
+                 existing github_repo_id if known and retrying later"
+            );
+            database::queries::ci_projects::DeclaredGithubRepoId::Unresolved
+        },
+    };
+    DeclaredProjectResolution {
+        index: input.index,
+        key,
+        auto_resolve_installation,
+        auto_resolve_repo_id,
+        installation: installation_update,
+        github_repo_id: Some(github_repo_id),
+    }
+}
+
 async fn resolve_declared_github_metadata(
     declared: &mut database::queries::ci_projects::DeclaredProjects,
     github: Option<&garimpo::github::Client>,
@@ -56,216 +338,73 @@ async fn resolve_declared_github_metadata(
     let mut auto_resolve_repo_ids = std::collections::BTreeSet::new();
     let count = declared.len();
     assert!(count <= usize::from(database::queries::ci_projects::DECLARED_PROJECTS_MAX));
-    for index in 0..count {
-        let (slug, owner, repo, explicit_installation_id, explicit_repo_id) = {
-            let entry = &declared.as_slice()[index];
-            (
-                entry.slug.clone(),
-                entry.github_owner.clone(),
-                entry.github_repo.clone(),
-                entry.installation.explicit_id(),
-                entry.github_repo_id.explicit_id(),
-            )
-        };
-        let repo_full_name = format!("{}/{}", owner.as_str(), repo.as_str());
-        let key = repo_key(&owner, &repo);
-        let mut installation_was_not_installed = false;
-        let effective_installation_id = if let Some(explicit_id) = explicit_installation_id {
-            if let Some(client) = github {
-                client.evict_cached_installation(&owner, &repo).await;
-            }
-            Some(explicit_id)
-        } else {
-            auto_resolve_installations.insert(key.clone());
-            match github {
-                None => {
-                    declared.set_installation(
-                        index,
-                        database::queries::ci_projects::DeclaredInstallation::NotInstalled,
-                    );
-                    installation_was_not_installed = true;
-                    app_not_installed += 1;
-                    tracing::error!(
-                        slug = slug.as_str(),
-                        repo = repo_full_name.as_str(),
-                        "GitHub App is not configured; cannot resolve installation ID for \
-                         declared repository, marking project as App not installed"
-                    );
-                    None
-                },
-                Some(client) => match client.resolve_repo_installation(&owner, &repo).await {
-                    Ok(garimpo::github::RepoInstallation::Installed(installation_id)) => {
-                        declared.set_installation(
-                            index,
-                            database::queries::ci_projects::DeclaredInstallation::Resolved(
-                                installation_id,
-                            ),
-                        );
-                        resolved_installations += 1;
-                        tracing::info!(
-                            slug = slug.as_str(),
-                            repo = repo_full_name.as_str(),
-                            installation_id = *installation_id,
-                            "resolved GitHub App installation ID for project"
-                        );
-                        Some(installation_id)
-                    },
-                    Ok(garimpo::github::RepoInstallation::NotInstalled) => {
-                        declared.set_installation(
-                            index,
-                            database::queries::ci_projects::DeclaredInstallation::NotInstalled,
-                        );
-                        installation_was_not_installed = true;
-                        app_not_installed += 1;
-                        tracing::error!(
-                            slug = slug.as_str(),
-                            repo = repo_full_name.as_str(),
-                            "GitHub App is not installed on declared repository; marking project \
-                             as App not installed"
-                        );
-                        None
-                    },
-                    Err(error) => {
-                        declared.set_installation(
-                            index,
-                            database::queries::ci_projects::DeclaredInstallation::Unresolved,
-                        );
-                        installation_errors += 1;
-                        tracing::error!(
-                            slug = slug.as_str(),
-                            repo = repo_full_name.as_str(),
-                            %error,
-                            "failed to resolve GitHub App installation ID for declared \
-                             repository; preserving existing installation ID if known and \
-                             retrying later"
-                        );
-                        None
-                    },
-                },
-            }
-        };
-
-        if explicit_repo_id.is_some() {
-            if let Some(client) = github {
-                client.evict_cached_repo_id(&owner, &repo).await;
-            }
-            continue;
+    let inputs: Vec<DeclaredProjectInput> = declared
+        .as_slice()
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| DeclaredProjectInput {
+            index,
+            slug: entry.slug.clone(),
+            owner: entry.github_owner.clone(),
+            repo: entry.github_repo.clone(),
+            explicit_installation_id: entry.installation.explicit_id(),
+            explicit_repo_id: entry.github_repo_id.explicit_id(),
+        })
+        .collect();
+    let resolutions = if let Some(client) = github {
+        run_bounded_indexed(inputs, GITHUB_RESOLUTION_CONCURRENCY_MAX, |input| {
+            let client = client.clone();
+            resolve_one_declared_project(input, Some(client))
+        })
+        .await
+    } else {
+        let mut results = Vec::with_capacity(count);
+        for input in inputs {
+            results.push(resolve_one_declared_project(input, None).await);
         }
-        auto_resolve_repo_ids.insert(key);
-        let Some(client) = github else {
-            declared.set_github_repo_id(
-                index,
-                database::queries::ci_projects::DeclaredGithubRepoId::NotVisible,
-            );
-            repo_not_visible += 1;
-            tracing::error!(
-                slug = slug.as_str(),
-                repo = repo_full_name.as_str(),
-                "GitHub App is not configured; cannot resolve github_repo_id for declared \
-                 repository"
-            );
-            continue;
-        };
-        let Some(mut installation_id) = effective_installation_id else {
-            if installation_was_not_installed {
-                declared.set_github_repo_id(
-                    index,
-                    database::queries::ci_projects::DeclaredGithubRepoId::NotVisible,
-                );
-                repo_not_visible += 1;
-            } else {
-                declared.set_github_repo_id(
-                    index,
-                    database::queries::ci_projects::DeclaredGithubRepoId::Unresolved,
-                );
-                repo_id_errors += 1;
-            }
-            continue;
-        };
-        let mut lookup = client.resolve_repo_id(&owner, &repo, installation_id).await;
-        if matches!(lookup, Ok(garimpo::github::RepoIdLookup::NotVisible))
-            && explicit_installation_id.is_none()
-        {
-            match client.refresh_repo_installation(&owner, &repo).await {
-                Ok(garimpo::github::RepoInstallation::Installed(fresh_id))
-                    if fresh_id != installation_id =>
-                {
-                    installation_id = fresh_id;
-                    declared.set_installation(
-                        index,
-                        database::queries::ci_projects::DeclaredInstallation::Resolved(fresh_id),
-                    );
-                    tracing::info!(
-                        slug = slug.as_str(),
-                        repo = repo_full_name.as_str(),
-                        installation_id = *fresh_id,
-                        "refreshed stale GitHub App installation ID while resolving github_repo_id"
-                    );
-                    lookup = client.refresh_repo_id(&owner, &repo, fresh_id).await;
+        results
+    };
+    assert_eq!(resolutions.len(), count);
+    for resolution in resolutions {
+        if resolution.auto_resolve_installation {
+            auto_resolve_installations.insert(resolution.key.clone());
+        }
+        if resolution.auto_resolve_repo_id {
+            auto_resolve_repo_ids.insert(resolution.key);
+        }
+        if let Some(installation) = resolution.installation {
+            declared.set_installation(resolution.index, installation);
+            match installation {
+                database::queries::ci_projects::DeclaredInstallation::Resolved(_) => {
+                    resolved_installations += 1;
                 },
-                Ok(garimpo::github::RepoInstallation::NotInstalled) => {
-                    assert!(resolved_installations > 0);
-                    resolved_installations -= 1;
+                database::queries::ci_projects::DeclaredInstallation::NotInstalled => {
                     app_not_installed += 1;
-                    declared.set_installation(
-                        index,
-                        database::queries::ci_projects::DeclaredInstallation::NotInstalled,
-                    );
-                    tracing::error!(
-                        slug = slug.as_str(),
-                        repo = repo_full_name.as_str(),
-                        "GitHub App is no longer installed on declared repository; marking \
-                         project as App not installed"
-                    );
                 },
-                Ok(garimpo::github::RepoInstallation::Installed(_)) => {},
-                Err(error) => {
-                    lookup = Err(error);
+                database::queries::ci_projects::DeclaredInstallation::Unresolved => {
+                    installation_errors += 1;
+                },
+                database::queries::ci_projects::DeclaredInstallation::Explicit(_) => {
+                    unreachable!("explicit installation is never returned as an update");
                 },
             }
         }
-        match lookup {
-            Ok(garimpo::github::RepoIdLookup::Found(github_repo_id)) => {
-                declared.set_github_repo_id(
-                    index,
-                    database::queries::ci_projects::DeclaredGithubRepoId::Resolved(github_repo_id),
-                );
-                resolved_repo_ids += 1;
-                tracing::info!(
-                    slug = slug.as_str(),
-                    repo = repo_full_name.as_str(),
-                    github_repo_id = *github_repo_id,
-                    installation_id = *installation_id,
-                    "resolved GitHub repository ID for project"
-                );
-            },
-            Ok(garimpo::github::RepoIdLookup::NotVisible) => {
-                declared.set_github_repo_id(
-                    index,
-                    database::queries::ci_projects::DeclaredGithubRepoId::NotVisible,
-                );
-                repo_not_visible += 1;
-                tracing::error!(
-                    slug = slug.as_str(),
-                    repo = repo_full_name.as_str(),
-                    installation_id = *installation_id,
-                    "GitHub App cannot see declared repository; cannot resolve github_repo_id"
-                );
-            },
-            Err(error) => {
-                declared.set_github_repo_id(
-                    index,
-                    database::queries::ci_projects::DeclaredGithubRepoId::Unresolved,
-                );
-                repo_id_errors += 1;
-                tracing::error!(
-                    slug = slug.as_str(),
-                    repo = repo_full_name.as_str(),
-                    %error,
-                    "failed to resolve GitHub repository ID for declared repository; preserving \
-                     existing github_repo_id if known and retrying later"
-                );
-            },
+        if let Some(github_repo_id) = resolution.github_repo_id {
+            declared.set_github_repo_id(resolution.index, github_repo_id);
+            match github_repo_id {
+                database::queries::ci_projects::DeclaredGithubRepoId::Resolved(_) => {
+                    resolved_repo_ids += 1;
+                },
+                database::queries::ci_projects::DeclaredGithubRepoId::NotVisible => {
+                    repo_not_visible += 1;
+                },
+                database::queries::ci_projects::DeclaredGithubRepoId::Unresolved => {
+                    repo_id_errors += 1;
+                },
+                database::queries::ci_projects::DeclaredGithubRepoId::Explicit(_) => {
+                    unreachable!("explicit github_repo_id is never returned as an update");
+                },
+            }
         }
     }
     assert!(resolved_installations + app_not_installed + installation_errors <= count);
@@ -386,6 +525,120 @@ impl WatchState {
     }
 }
 
+async fn retry_one_missing_project(
+    project: database::queries::ci_projects::UnresolvedGithubProject,
+    client: garimpo::github::Client,
+    can_auto_resolve_installation: bool,
+    can_auto_resolve_repo_id: bool,
+) -> Option<features::ci_projects::ResolvedGithubIdsUpdate> {
+    let repo_full_name =
+        format!("{}/{}", project.github_owner.as_str(), project.github_repo.as_str());
+    let mut new_installation_id = None;
+    if project.installation_id.is_none() && can_auto_resolve_installation {
+        match client.refresh_repo_installation(&project.github_owner, &project.github_repo).await {
+            Ok(garimpo::github::RepoInstallation::Installed(installation_id)) => {
+                tracing::info!(
+                    slug = project.slug.as_str(),
+                    repo = repo_full_name.as_str(),
+                    installation_id = *installation_id,
+                    "resolved previously uninstalled GitHub App installation ID"
+                );
+                new_installation_id = Some(installation_id);
+            },
+            Ok(garimpo::github::RepoInstallation::NotInstalled) => {},
+            Err(error) => {
+                tracing::debug!(
+                    slug = project.slug.as_str(),
+                    repo = repo_full_name.as_str(),
+                    %error,
+                    "retry of GitHub App installation lookup failed"
+                );
+            },
+        }
+    }
+    let effective_installation_id = new_installation_id.or(project.installation_id);
+    let mut new_github_repo_id = None;
+    if project.github_repo_id.is_none()
+        && can_auto_resolve_repo_id
+        && let Some(mut installation_id) = effective_installation_id
+    {
+        let mut lookup = client
+            .refresh_repo_id(&project.github_owner, &project.github_repo, installation_id)
+            .await;
+        if matches!(lookup, Ok(garimpo::github::RepoIdLookup::NotVisible))
+            && new_installation_id.is_none()
+            && can_auto_resolve_installation
+        {
+            match client
+                .refresh_repo_installation(&project.github_owner, &project.github_repo)
+                .await
+            {
+                Ok(garimpo::github::RepoInstallation::Installed(fresh_id))
+                    if fresh_id != installation_id =>
+                {
+                    tracing::info!(
+                        slug = project.slug.as_str(),
+                        repo = repo_full_name.as_str(),
+                        installation_id = *fresh_id,
+                        "refreshed stale GitHub App installation ID during retry"
+                    );
+                    installation_id = fresh_id;
+                    new_installation_id = Some(fresh_id);
+                    lookup = client
+                        .refresh_repo_id(&project.github_owner, &project.github_repo, fresh_id)
+                        .await;
+                },
+                Ok(_) => {},
+                Err(error) => {
+                    lookup = Err(error);
+                },
+            }
+        }
+        match lookup {
+            Ok(garimpo::github::RepoIdLookup::Found(github_repo_id)) => {
+                tracing::info!(
+                    slug = project.slug.as_str(),
+                    repo = repo_full_name.as_str(),
+                    github_repo_id = *github_repo_id,
+                    installation_id = *installation_id,
+                    "resolved previously missing GitHub repository ID"
+                );
+                new_github_repo_id = Some(github_repo_id);
+            },
+            Ok(garimpo::github::RepoIdLookup::NotVisible) => {},
+            Err(error) => {
+                tracing::debug!(
+                    slug = project.slug.as_str(),
+                    repo = repo_full_name.as_str(),
+                    %error,
+                    "retry of GitHub repository ID lookup failed"
+                );
+            },
+        }
+    }
+    let change = match (new_installation_id, new_github_repo_id) {
+        (Some(next_installation), Some(github_repo_id)) => {
+            Some(features::ci_projects::ResolvedGithubIdsChange::Both {
+                expected_installation: project.installation_id,
+                next_installation,
+                github_repo_id,
+            })
+        },
+        (Some(next), None) => Some(features::ci_projects::ResolvedGithubIdsChange::Installation {
+            expected: project.installation_id,
+            next,
+        }),
+        (None, Some(github_repo_id)) => {
+            Some(features::ci_projects::ResolvedGithubIdsChange::GithubRepoId(github_repo_id))
+        },
+        (None, None) => None,
+    };
+    change.map(|change| features::ci_projects::ResolvedGithubIdsUpdate {
+        project_id: project.id,
+        change,
+    })
+}
+
 async fn retry_missing_github_metadata(
     database: &database_runtime::Database,
     path: &std::path::Path,
@@ -415,123 +668,23 @@ async fn retry_missing_github_metadata(
         return;
     }
     let missing_count = missing.len();
-    let mut updates = Vec::with_capacity(missing_count);
-    for project in missing {
-        let key = repo_key(&project.github_owner, &project.github_repo);
-        let repo_full_name =
-            format!("{}/{}", project.github_owner.as_str(), project.github_repo.as_str());
-        let mut new_installation_id = None;
-        if project.installation_id.is_none() && auto_resolve_installations.contains(&key) {
-            match client
-                .refresh_repo_installation(&project.github_owner, &project.github_repo)
-                .await
-            {
-                Ok(garimpo::github::RepoInstallation::Installed(installation_id)) => {
-                    tracing::info!(
-                        slug = project.slug.as_str(),
-                        repo = repo_full_name.as_str(),
-                        installation_id = *installation_id,
-                        "resolved previously uninstalled GitHub App installation ID"
-                    );
-                    new_installation_id = Some(installation_id);
-                },
-                Ok(garimpo::github::RepoInstallation::NotInstalled) => {},
-                Err(error) => {
-                    tracing::debug!(
-                        slug = project.slug.as_str(),
-                        repo = repo_full_name.as_str(),
-                        %error,
-                        "retry of GitHub App installation lookup failed"
-                    );
-                },
-            }
-        }
-        let effective_installation_id = new_installation_id.or(project.installation_id);
-        let mut new_github_repo_id = None;
-        if project.github_repo_id.is_none()
-            && auto_resolve_repo_ids.contains(&key)
-            && let Some(mut installation_id) = effective_installation_id
-        {
-            let mut lookup = client
-                .refresh_repo_id(&project.github_owner, &project.github_repo, installation_id)
-                .await;
-            if matches!(lookup, Ok(garimpo::github::RepoIdLookup::NotVisible))
-                && new_installation_id.is_none()
-                && auto_resolve_installations.contains(&key)
-            {
-                match client
-                    .refresh_repo_installation(&project.github_owner, &project.github_repo)
-                    .await
-                {
-                    Ok(garimpo::github::RepoInstallation::Installed(fresh_id))
-                        if fresh_id != installation_id =>
-                    {
-                        tracing::info!(
-                            slug = project.slug.as_str(),
-                            repo = repo_full_name.as_str(),
-                            installation_id = *fresh_id,
-                            "refreshed stale GitHub App installation ID during retry"
-                        );
-                        installation_id = fresh_id;
-                        new_installation_id = Some(fresh_id);
-                        lookup = client
-                            .refresh_repo_id(&project.github_owner, &project.github_repo, fresh_id)
-                            .await;
-                    },
-                    Ok(_) => {},
-                    Err(error) => {
-                        lookup = Err(error);
-                    },
-                }
-            }
-            match lookup {
-                Ok(garimpo::github::RepoIdLookup::Found(github_repo_id)) => {
-                    tracing::info!(
-                        slug = project.slug.as_str(),
-                        repo = repo_full_name.as_str(),
-                        github_repo_id = *github_repo_id,
-                        installation_id = *installation_id,
-                        "resolved previously missing GitHub repository ID"
-                    );
-                    new_github_repo_id = Some(github_repo_id);
-                },
-                Ok(garimpo::github::RepoIdLookup::NotVisible) => {},
-                Err(error) => {
-                    tracing::debug!(
-                        slug = project.slug.as_str(),
-                        repo = repo_full_name.as_str(),
-                        %error,
-                        "retry of GitHub repository ID lookup failed"
-                    );
-                },
-            }
-        }
-        let change = match (new_installation_id, new_github_repo_id) {
-            (Some(next_installation), Some(github_repo_id)) => {
-                Some(features::ci_projects::ResolvedGithubIdsChange::Both {
-                    expected_installation: project.installation_id,
-                    next_installation,
-                    github_repo_id,
-                })
-            },
-            (Some(next), None) => {
-                Some(features::ci_projects::ResolvedGithubIdsChange::Installation {
-                    expected: project.installation_id,
-                    next,
-                })
-            },
-            (None, Some(github_repo_id)) => {
-                Some(features::ci_projects::ResolvedGithubIdsChange::GithubRepoId(github_repo_id))
-            },
-            (None, None) => None,
-        };
-        if let Some(change) = change {
-            updates.push(features::ci_projects::ResolvedGithubIdsUpdate {
-                project_id: project.id,
-                change,
-            });
-        }
-    }
+    let updates: Vec<features::ci_projects::ResolvedGithubIdsUpdate> =
+        run_bounded_indexed(missing, GITHUB_RESOLUTION_CONCURRENCY_MAX, |project| {
+            let key = repo_key(&project.github_owner, &project.github_repo);
+            let can_auto_resolve_installation = auto_resolve_installations.contains(&key);
+            let can_auto_resolve_repo_id = auto_resolve_repo_ids.contains(&key);
+            let client = client.clone();
+            retry_one_missing_project(
+                project,
+                client,
+                can_auto_resolve_installation,
+                can_auto_resolve_repo_id,
+            )
+        })
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
     assert!(updates.len() <= missing_count);
     if updates.is_empty() {
         return;
