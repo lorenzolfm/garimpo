@@ -7,6 +7,7 @@ valid:
       pub use database_runtime::testing;
   - 'fn channel(c: database_runtime::listen::Channel) -> &str { c.name() }'
   - 'fn runs(c: &mut crate::ReadConnection) {}'
+  - 'doctest_macros::doctests! { sample: runs, }'
   - 'macro_rules! id { ($s:ident) => { diesel::sql_types::$s }; }'
   - 'fn addr() -> std::net::IpAddr { std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) }'
   - |

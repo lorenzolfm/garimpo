@@ -92,20 +92,21 @@
 
 {#if overview.kind === "error"}
   <AlertBanner
+    tone="error"
     aria-label="Control plane status notice"
     data-reason={overview.status.reasonCode}
-    class="mt-6 rounded-card px-5 py-3.5"
-    title={overview.status.label}
-    message={overview.status.guidance}
+    class="mt-6 flex flex-col justify-between gap-2 sm:flex-row sm:items-center"
   >
-    {#snippet actions()}
-      <p class="shrink-0 font-mono text-xs text-fg-secondary">
-        Last checked
-        <time datetime={overview.status.checkedAt}>
-          {formatCheckedAt(overview.status.checkedAt)}
-        </time>
-      </p>
-    {/snippet}
+    <div class="space-y-0.5">
+      <p class="text-sm font-medium text-status-error-text">{overview.status.label}</p>
+      <p class="text-xs text-fg-secondary">{overview.status.guidance}</p>
+    </div>
+    <p class="shrink-0 font-mono text-xs text-fg-secondary">
+      Last checked
+      <time datetime={overview.status.checkedAt}>
+        {formatCheckedAt(overview.status.checkedAt)}
+      </time>
+    </p>
   </AlertBanner>
 {/if}
 

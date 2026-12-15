@@ -52,7 +52,7 @@
   </div>
 
   {#if data.problem}
-    <AlertBanner title="Could not load projects" message={data.problem} />
+    <AlertBanner tone="error">Could not list projects: {data.problem}</AlertBanner>
   {/if}
 
   {#if invisibleDeclared.length > 0}
@@ -78,7 +78,7 @@
   {/if}
 
   {#if form?.action === "run" && form.problem && !form.projectId}
-    <AlertBanner message={form.problem} />
+    <AlertBanner tone="error">{form.problem}</AlertBanner>
   {/if}
 
   {#if data.projects.length === 0 && !data.problem}
@@ -162,10 +162,11 @@
                   </span>
                 {/if}
               </div>
-              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-400">
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-secondary">
                 <a
                   href={`https://github.com/${project.repository}`}
-                  class="font-mono text-zinc-400 hover:text-zinc-200"
+                  class="inline-flex min-h-7 items-center py-1 font-mono text-fg-secondary
+                         hover:text-fg-primary"
                   rel="noreferrer"
                   target="_blank">{project.repository}</a
                 >
@@ -199,7 +200,9 @@
               {/if}
               {#if project.managedInGit}
                 <p class="text-[11px] text-fg-muted">
-                  Read-only; edit <code class="font-mono text-zinc-400">projects.toml</code> in git.
+                  Read-only; edit
+                  <code class="font-mono text-fg-secondary">projects.toml</code>
+                  in git.
                 </p>
               {/if}
             </div>
@@ -247,7 +250,7 @@
             </form>
           </div>
           {#if form?.action === "run" && form.projectId === project.id && form.problem}
-            <AlertBanner compact message={form.problem} />
+            <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">{form.problem}</AlertBanner>
           {/if}
         </li>
       {/each}
@@ -412,7 +415,7 @@
       </details>
 
       {#if form?.action === "upsert" && form.problem}
-        <AlertBanner compact message={form.problem} />
+        <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">{form.problem}</AlertBanner>
       {/if}
 
       <div>

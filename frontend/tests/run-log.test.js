@@ -115,3 +115,32 @@ describe("groupByJob", () => {
     assert.deepEqual(grouped.get("2"), { segments: [{ stream: "stdout", text: "x" }], bytes: 1 });
   });
 });
+
+describe("hasJobLogOutput and joinJobLogText", () => {
+  it("reports output presence without concatenating and joins all segments when requested", () => {
+    assert.equal(runLog.hasJobLogOutput(undefined), false);
+    assert.equal(runLog.joinJobLogText(undefined), "");
+
+    const emptyLog = { segments: [], bytes: 0 };
+    assert.equal(runLog.hasJobLogOutput(emptyLog), false);
+    assert.equal(runLog.joinJobLogText(emptyLog), "");
+
+    /** @type {import("../src/lib/run-log").JobLog} */
+    const multiSegmentLog = {
+      segments: [
+        { stream: "stdout", text: "line 1\n" },
+        { stream: "stderr", text: "warn\n" },
+        { stream: "system", text: "done" },
+      ],
+      bytes: 16,
+    };
+    assert.equal(runLog.hasJobLogOutput(multiSegmentLog), true);
+    assert.equal(runLog.joinJobLogText(multiSegmentLog), "line 1\nwarn\ndone");
+  });
+
+  it("rejects negative byte counts", () => {
+    const corrupt = { segments: [], bytes: -1 };
+    assert.throws(() => runLog.hasJobLogOutput(corrupt), /non-negative integer/);
+    assert.throws(() => runLog.joinJobLogText(corrupt), /non-negative integer/);
+  });
+});

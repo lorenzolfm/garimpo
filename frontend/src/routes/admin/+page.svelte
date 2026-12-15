@@ -95,10 +95,11 @@
     <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5">
       <h2 class="font-mono text-xs uppercase tracking-wider text-zinc-400">Account</h2>
       <p class="mt-2 break-all font-mono text-xs text-zinc-200">{data.publicId}</p>
-      <div class="mt-4">
+      <div class="mt-3">
         <a
           href="/admin/password"
-          class="text-xs font-medium text-amber-400 transition-colors hover:text-amber-300"
+          class="inline-flex min-h-9 items-center text-xs font-medium text-amber-400
+                 transition-colors hover:text-amber-300"
         >
           Change password &rarr;
         </a>
@@ -112,10 +113,11 @@
       <p class="mt-2 text-sm text-zinc-300">
         Enroll an authenticator app, generate recovery codes, or remove TOTP.
       </p>
-      <div class="mt-4">
+      <div class="mt-3">
         <a
           href="/admin/totp"
-          class="text-xs font-medium text-amber-400 transition-colors hover:text-amber-300"
+          class="inline-flex min-h-9 items-center text-xs font-medium text-amber-400
+                 transition-colors hover:text-amber-300"
         >
           Manage TOTP &rarr;
         </a>
@@ -132,10 +134,11 @@
       {:else}
         <p class="mt-2 text-xs text-rose-300">{data.passkeys.message}</p>
       {/if}
-      <div class="mt-4">
+      <div class="mt-3">
         <a
           href="/admin/passkeys"
-          class="text-xs font-medium text-amber-400 transition-colors hover:text-amber-300"
+          class="inline-flex min-h-9 items-center text-xs font-medium text-amber-400
+                 transition-colors hover:text-amber-300"
         >
           Manage passkeys &rarr;
         </a>
@@ -154,14 +157,18 @@
     </div>
 
     {#if form?.cronError}
-      <AlertBanner title={form.cronPermissionDenied ? "Permission denied" : undefined}>
+      <AlertBanner tone="error">
         {#if form.cronPermissionDenied}
-          {form.cronError}
-          {#if form.requiredPermission}
-            Missing permission:
-            <span class="font-medium text-rose-100">{permissionLabel(form.requiredPermission)}</span
-            >.
-          {/if}
+          <p class="font-medium text-rose-100">Permission denied</p>
+          <p class="mt-0.5">
+            {form.cronError}
+            {#if form.requiredPermission}
+              Missing permission:
+              <span class="font-medium text-rose-100"
+                >{permissionLabel(form.requiredPermission)}</span
+              >.
+            {/if}
+          </p>
         {:else}
           {form.cronError}
         {/if}
@@ -183,16 +190,19 @@
     {/if}
 
     {#if data.crons.status === "forbidden"}
-      <AlertBanner tone="warning" title="Permission required to view crons">
-        {data.crons.message}
-        {#if data.crons.requiredPermission}
-          Requires <span class="font-medium text-amber-100"
-            >{permissionLabel(data.crons.requiredPermission)}</span
-          >.
-        {/if}
+      <AlertBanner tone="warning">
+        <p class="font-medium text-amber-100">Permission required to view crons</p>
+        <p class="mt-0.5">
+          {data.crons.message}
+          {#if data.crons.requiredPermission}
+            Requires <span class="font-medium text-amber-100"
+              >{permissionLabel(data.crons.requiredPermission)}</span
+            >.
+          {/if}
+        </p>
       </AlertBanner>
     {:else if data.crons.status === "error"}
-      <AlertBanner message={data.crons.message} />
+      <AlertBanner tone="error">{data.crons.message}</AlertBanner>
     {:else if data.crons.items.length === 0}
       <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-zinc-400">
         No background crons are registered.
@@ -205,7 +215,7 @@
           {@const isToggling = togglingKey === cron.key}
           <tr class="hover:bg-zinc-900/50">
             <td class="px-4 py-3.5 font-mono text-xs text-zinc-100">{cron.key}</td>
-            <td class="px-4 py-3.5 font-mono text-xs text-zinc-400">
+            <td class="px-4 py-3.5 font-mono text-xs text-fg-secondary">
               every {formatDuration(cron.intervalSeconds)}
               <span class="text-fg-muted">/</span>
               timeout {formatDuration(cron.timeoutSeconds)}
@@ -213,7 +223,7 @@
             <td class="px-4 py-3.5">
               <StatusBadge tone={badge.tone} label={badge.label} live={false} size="sm" />
             </td>
-            <td class="px-4 py-3.5 text-xs text-zinc-400">
+            <td class="px-4 py-3.5 text-xs text-fg-secondary">
               {#if cron.state.kind === "never_changed"}
                 <span class="text-fg-muted">Never changed</span>
               {:else}
@@ -274,16 +284,19 @@
     </div>
 
     {#if data.permissions.status === "forbidden"}
-      <AlertBanner tone="warning" title="Permission required to list grants">
-        {data.permissions.message}
-        {#if data.permissions.requiredPermission}
-          Requires <span class="font-medium text-amber-100"
-            >{permissionLabel(data.permissions.requiredPermission)}</span
-          >.
-        {/if}
+      <AlertBanner tone="warning">
+        <p class="font-medium text-amber-100">Permission required to list grants</p>
+        <p class="mt-0.5">
+          {data.permissions.message}
+          {#if data.permissions.requiredPermission}
+            Requires <span class="font-medium text-amber-100"
+              >{permissionLabel(data.permissions.requiredPermission)}</span
+            >.
+          {/if}
+        </p>
       </AlertBanner>
     {:else if data.permissions.status === "error"}
-      <AlertBanner message={data.permissions.message} />
+      <AlertBanner tone="error">{data.permissions.message}</AlertBanner>
     {:else if data.permissions.items.length === 0}
       <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-zinc-400">
         No explicit permissions granted.
