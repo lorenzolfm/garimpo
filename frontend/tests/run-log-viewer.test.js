@@ -1,0 +1,184 @@
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import { createServer } from "vite";
+
+/** @type {import("vite").ViteDevServer | undefined} */
+let vite;
+/** @type {typeof import("svelte/server").render} */
+let render;
+/** @type {typeof import("../src/lib/runs")} */
+let runs;
+/** @type {typeof import("../src/lib/run-log")} */
+let runLog;
+/** @type {import("svelte").Component<any>} */
+let runDetailPage;
+
+before(async () => {
+  vite = await createServer({
+    logLevel: "error",
+    server: { middlewareMode: true, hmr: false, ws: false },
+    appType: "custom",
+  });
+  ({ render } = await vite.ssrLoadModule("svelte/server"));
+  runs = /** @type {typeof import("../src/lib/runs")} */ (
+    await vite.ssrLoadModule("/src/lib/runs.ts")
+  );
+  runLog = /** @type {typeof import("../src/lib/run-log")} */ (
+    await vite.ssrLoadModule("/src/lib/run-log.ts")
+  );
+  runDetailPage = (await vite.ssrLoadModule("/src/routes/runs/[id]/+page.svelte")).default;
+});
+
+after(async () => {
+  if (vite !== undefined) {
+    await vite.close();
+  }
+});
+
+const baseRun = {
+  id: "42",
+  projectId: "1",
+  trigger: "push",
+  refName: "refs/heads/main",
+  headSha: "a1b2c3d4e5f67890abcdef1234567890abcdef12",
+  actor: "lorenzo",
+  state: "running",
+  cancelReason: null,
+  createdAt: "2026-12-13T19:05:00.000Z",
+  startedAt: "2026-12-13T19:05:02.000Z",
+  finishedAt: null,
+};
+
+const baseJob = {
+  id: "101",
+  name: "build-and-test",
+  kind: "ci",
+  state: "running",
+  attempt: 1,
+  maxAttempts: 3,
+  workerId: "worker-01",
+  exitCode: null,
+  summary: null,
+  leaseExpiresAt: null,
+  startedAt: "2026-12-13T19:05:04.000Z",
+  finishedAt: null,
+};
+
+describe("stream badges", () => {
+  it("returns typed badges and labels for stderr and system and null for stdout", () => {
+    assert.deepEqual(runs.streamBadge("stderr"), { stream: "stderr", label: "[stderr]" });
+    assert.deepEqual(runs.streamBadge("system"), { stream: "system", label: "[system]" });
+    assert.equal(runs.streamBadge("stdout"), null);
+
+    assert.equal(runs.streamLabel("stderr"), "[stderr]");
+    assert.equal(runs.streamLabel("system"), "[system]");
+    assert.equal(runs.streamLabel("stdout"), null);
+
+    assert.throws(
+      () => runs.streamBadge(/** @type {any} */ ("unknown")),
+      /unexpected LogStreamName/,
+    );
+    assert.throws(
+      () => runs.streamLabel(/** @type {any} */ ("unknown")),
+      /unexpected LogStreamName/,
+    );
+  });
+
+  it("styles badged streams with non-wrapping badges and rejects non-badged streams", () => {
+    const stderrClass = runs.streamBadgeClass("stderr");
+    const systemClass = runs.streamBadgeClass("system");
+
+    assert.match(stderrClass, /\bwhitespace-nowrap\b/);
+    assert.match(stderrClass, /\btext-zinc-300\b/);
+    assert.match(systemClass, /\bwhitespace-nowrap\b/);
+    assert.match(systemClass, /\btext-amber-300\b/);
+
+    assert.throws(
+      () => runs.streamBadgeClass(/** @type {any} */ ("stdout")),
+      /unexpected LogStreamName/,
+    );
+    assert.throws(
+      () => runs.streamBadgeClass(/** @type {any} */ ("toString")),
+      /unexpected LogStreamName/,
+    );
+  });
+
+  it("suppresses repeated badges across bounded same-stream segments", () => {
+    /** @type {import("../src/lib/run-log").LogSegment[]} */
+    const segments = [];
+    runLog.appendSegment(segments, "stderr", "aaaa", 4);
+    runLog.appendSegment(segments, "stderr", "bbbb", 4);
+    runLog.appendSegment(segments, "system", "cccc", 4);
+    runLog.appendSegment(segments, "system", "dddd", 4);
+    runLog.appendSegment(segments, "stdout", "eeee", 4);
+    runLog.appendSegment(segments, "stdout", "ffff", 4);
+    runLog.appendSegment(segments, "stderr", "gggg", 4);
+
+    assert.equal(segments.length, 7);
+    const badges = segments.map((_, index) => runLog.segmentStreamBadge(segments, index));
+    assert.deepEqual(badges, [
+      { stream: "stderr", label: "[stderr]" },
+      null,
+      { stream: "system", label: "[system]" },
+      null,
+      null,
+      null,
+      { stream: "stderr", label: "[stderr]" },
+    ]);
+  });
+
+  it("rejects out-of-bounds, non-integer, and corrupt segment badge lookups", () => {
+    /** @type {import("../src/lib/run-log").LogSegment[]} */
+    const segments = [{ stream: "stderr", text: "boom\n" }];
+    assert.throws(() => runLog.segmentStreamBadge(segments, -1), /out of bounds/);
+    assert.throws(() => runLog.segmentStreamBadge(segments, 1), /out of bounds/);
+    assert.throws(() => runLog.segmentStreamBadge(segments, 0.5), /out of bounds/);
+    assert.throws(() => runLog.segmentStreamBadge([], 0), /out of bounds/);
+
+    const corrupt = [
+      { stream: /** @type {any} */ ("bogus"), text: "a" },
+      { stream: /** @type {any} */ ("bogus"), text: "b" },
+    ];
+    assert.throws(() => runLog.segmentStreamBadge(corrupt, 1), /unexpected LogStreamName/);
+  });
+});
+
+describe("run log viewer", () => {
+  it("renders a keyboard-focusable region with inset focus ring and aria-label", () => {
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #42",
+          run: baseRun,
+          jobs: [baseJob],
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo" },
+        },
+        form: null,
+      },
+    });
+    const pre = body.match(/<pre\b[^>]*>/);
+    assert.ok(pre, "renders a <pre> log container");
+    assert.match(pre[0], /\brole="region"/);
+    assert.match(pre[0], /\btabindex="0"/);
+    assert.match(pre[0], /\baria-label="log of build-and-test"/);
+    assert.match(pre[0], /focus-visible:-outline-offset-2/);
+    assert.match(body, /No output yet\./);
+    assert.doesNotMatch(body, /\[stderr\]|\[system\]/);
+  });
+
+  it("renders queued placeholder text without stream badges", () => {
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #42",
+          run: { ...baseRun, state: "queued", startedAt: null },
+          jobs: [{ ...baseJob, state: "queued", workerId: null, startedAt: null }],
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo" },
+        },
+        form: null,
+      },
+    });
+    assert.match(body, /Waiting for a worker…/);
+    assert.doesNotMatch(body, /\[stderr\]|\[system\]/);
+  });
+});
