@@ -381,25 +381,55 @@
 
           clippyFuzzRun = "-p fuzz --features libfuzzer --lib --bins";
 
-          isolatedCrates = [
-            "artifacts"
-            "blind_index"
-            "garimpo-worker"
-            "database"
-            "features"
-            "fuzz"
-            "handlers"
-            "keytext"
-            "password"
-            "project_config"
-            "runner"
-            "scheduler"
-            "seal"
-            "sentinel"
-            "stop"
-            "totp"
-            "webauthn"
-          ];
+          isolatedCrates =
+            let
+              inherit (pkgs) lib;
+              inherit (lib) assertMsg;
+              members = cargoToml.workspace.members or null;
+              isRelativeMember =
+                member:
+                builtins.isString member
+                && builtins.match ".*[*?[].*" member == null
+                && lib.all (segment: segment != "" && segment != "..") (lib.splitString "/" member);
+              memberDirs = lib.unique (lib.optional (cargoToml ? package) "." ++ members);
+              crateFromMember =
+                member:
+                let
+                  dir = if member == "." then ./. else ./. + "/${member}";
+                  file = "${member}/Cargo.toml";
+                  manifestPath = dir + "/Cargo.toml";
+                  manifest = builtins.fromTOML (builtins.readFile manifestPath);
+                  package = manifest.package or null;
+                  name = package.name or null;
+                  autolib = package.autolib or true;
+                  hasExplicitLib = manifest ? lib;
+                  hasLib = hasExplicitLib || (autolib && builtins.pathExists (dir + "/src/lib.rs"));
+                in
+                assert assertMsg (builtins.pathExists manifestPath)
+                  "Cargo.toml: workspace member '${member}' has no Cargo.toml";
+                assert assertMsg (builtins.isAttrs package) "${file}: missing [package] table";
+                assert assertMsg (builtins.isString name) "${file}: missing package.name";
+                assert assertMsg (
+                  builtins.match "[A-Za-z_][A-Za-z0-9_-]*" name != null
+                ) "${file}: invalid package.name '${name}'";
+                assert assertMsg (builtins.isBool autolib) "${file}: package.autolib isn't a bool";
+                assert assertMsg (
+                  !hasExplicitLib || builtins.isAttrs manifest.lib
+                ) "${file}: [lib] must be a table";
+                lib.optional hasLib name;
+              crates = builtins.concatMap crateFromMember memberDirs;
+            in
+            assert assertMsg (builtins.isList members) "Cargo.toml: workspace.members not a list";
+            assert assertMsg (members != [ ]) "Cargo.toml: workspace.members must not be empty";
+            assert assertMsg (lib.all isRelativeMember members)
+              "Cargo.toml: workspace.members entries must be explicit relative paths without globs";
+            assert assertMsg (
+              crates != [ ]
+            ) "Cargo.toml: no workspace member has a library target for isolated clippy";
+            assert assertMsg (
+              builtins.length (lib.unique crates) == builtins.length crates
+            ) "Cargo.toml: duplicate package names in isolatedCrates";
+            crates;
 
           clippyGated = command: ''
             clippy_log="$(mktemp)"
@@ -421,7 +451,7 @@
                 runHook preBuild
                 ${clippyGated "cargoWithProfile clippy --locked ${clippyRun} -- -D warnings"}
                 ${clippyGated "cargoWithProfile clippy --locked ${clippyFuzzRun} -- -D warnings"}
-                for crate in ${pkgs.lib.concatStringsSep " " isolatedCrates}; do
+                for crate in ${pkgs.lib.escapeShellArgs isolatedCrates}; do
                   ${clippyGated ''
                     cargoWithProfile clippy --locked -p "$crate" --lib -- -D warnings
                   ''}
