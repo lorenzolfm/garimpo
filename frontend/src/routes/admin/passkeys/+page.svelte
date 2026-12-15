@@ -216,7 +216,7 @@
             <div class="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <p class="text-sm font-medium text-zinc-100">{passkey.name}</p>
-                <p class="mt-0.5 font-mono text-xs text-zinc-500">
+                <p class="mt-0.5 font-mono text-xs text-fg-muted">
                   ID: {shortId(passkey.credentialId)} &middot; added
                   {formatTimestamp(passkey.addedAt)}
                 </p>
@@ -379,7 +379,8 @@
             bind:value={passkeyName}
             placeholder="YubiKey 5C / Laptop"
             class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm
-                   text-zinc-100 placeholder-zinc-500 focus:border-amber-400 focus:outline-none"
+                   text-zinc-100 placeholder:text-fg-muted focus:border-amber-400
+                   focus:outline-none"
           />
         </div>
 
@@ -457,7 +458,7 @@
                   bind:value={addSecondFactorCode}
                   placeholder={addSecondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
                   class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono
-                         text-sm text-zinc-100 placeholder-zinc-500 focus:border-amber-400
+                         text-sm text-zinc-100 placeholder:text-fg-muted focus:border-amber-400
                          focus:outline-none"
                 />
               </div>
