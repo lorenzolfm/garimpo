@@ -940,6 +940,32 @@ async fn wait_for_check_event(
     })
 }
 
+async fn wait_for_check_run_id(
+    control: &mut ControlClient,
+    run_id: i64,
+    expected_check_run_id: i64,
+) {
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let run =
+                control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+            if run.jobs.first().and_then(|job| job.github_check_run_id)
+                == Some(expected_check_run_id)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for run {run_id} to store \
+             github_check_run_id={expected_check_run_id}"
+        )
+    });
+}
+
 #[tokio::test]
 async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_ansi_tail() {
     let harness = WalkingHarness::start(true).await;
@@ -1333,6 +1359,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
     .await;
     assert_eq!(status, http::StatusCode::ACCEPTED);
     let json_a: serde_json::Value = serde_json::from_slice(&resp_a).unwrap();
+    let run_a = json_a["run_id"].as_i64().unwrap();
     let job_a = json_a["job_id"].as_i64().unwrap();
 
     harness.mock_state.fail_first_clone_token.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1371,6 +1398,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
     )
     .await;
     assert_eq!(queued_a.body["head_sha"], sha_a);
+    wait_for_check_run_id(&mut control, run_a, 9000).await;
 
     harness.mock_state.fail_first_in_progress.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(
@@ -1462,7 +1490,9 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
     .await;
     assert_eq!(status, http::StatusCode::ACCEPTED);
     let json_b: serde_json::Value = serde_json::from_slice(&resp_b).unwrap();
+    let run_b = json_b["run_id"].as_i64().unwrap();
     let job_b = json_b["job_id"].as_i64().unwrap();
+    wait_for_check_run_id(&mut control, run_b, 9001).await;
 
     let leased_b = worker
         .lease_job(bearer_request(
@@ -3295,6 +3325,16 @@ async fn push_and_pull_request_for_same_head_sha_deduplicate_and_manual_rerun_cr
     assert_eq!(pr_replay_json["delivery_id"], "del-dedup-pr-1");
     assert_eq!(harness.count_runs(&mut control, project_id).await, 1);
 
+    let queued = wait_for_check_event(
+        &harness.mock_state,
+        "POST",
+        "queued",
+        "/repos/lorenzolfm/garimpo/check-runs",
+    )
+    .await;
+    assert_eq!(queued.body["head_sha"], sha_push_first);
+    wait_for_check_run_id(&mut control, first_run_id, 9000).await;
+
     let leased = worker
         .lease_job(bearer_request(
             crate::proto::LeaseJobRequest {
@@ -3579,6 +3619,195 @@ async fn push_and_pull_request_for_same_head_sha_deduplicate_and_manual_rerun_cr
         );
     }
     assert_eq!(harness.count_runs(&mut control, project_id).await, runs_before_concurrent + 5);
+}
+
+async fn deliver_webhook(
+    harness: &WalkingHarness,
+    event: &str,
+    body: Vec<u8>,
+) -> serde_json::Value {
+    static DELIVERIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = DELIVERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let delivery_id = format!("delivery-{sequence}");
+    let signature = sign_webhook(WEBHOOK_SECRET, &body);
+    let (status, response) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", delivery_id.as_str()),
+            ("x-github-event", event),
+            ("x-hub-signature-256", &signature),
+        ],
+        body,
+    )
+    .await;
+    assert!(status.is_success(), "{delivery_id} returned {status}");
+    serde_json::from_slice(&response).unwrap()
+}
+
+async fn push_commit(harness: &WalkingHarness, branch: &str, head_sha: &str) -> serde_json::Value {
+    let body = push_payload(REPO_ID, "lorenzolfm", branch, head_sha);
+    deliver_webhook(harness, "push", body).await
+}
+
+async fn synchronize_pull_request(
+    harness: &WalkingHarness,
+    number: u64,
+    head_branch: &str,
+    head_sha: &str,
+) -> serde_json::Value {
+    let head_repo = serde_json::json!({ "id": REPO_ID, "owner": { "login": "lorenzolfm" } });
+    let body = pr_payload(
+        REPO_ID,
+        &head_repo,
+        "lorenzolfm",
+        "lorenzolfm",
+        number,
+        head_sha,
+        "0000000000000000000000000000000000000001",
+    );
+    let mut payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    payload["action"] = serde_json::json!("synchronize");
+    payload["pull_request"]["head"]["ref"] = serde_json::json!(head_branch);
+    let body = serde_json::to_vec(&payload).unwrap();
+    deliver_webhook(harness, "pull_request", body).await
+}
+
+#[track_caller]
+fn accepted_run_id(response: &serde_json::Value) -> i64 {
+    assert_eq!(response["status"], "accepted", "{response}");
+    response["run_id"].as_i64().unwrap()
+}
+
+#[track_caller]
+fn assert_deduplicated(response: &serde_json::Value, run_id: i64) {
+    assert_eq!(response["status"], "deduplicated", "{response}");
+    assert_eq!(response["run_id"], run_id);
+}
+
+async fn assert_run_queued(control: &mut ControlClient, run_id: i64) {
+    let response =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    let run = response.run.unwrap();
+    assert_eq!(run.state(), crate::proto::RunState::Pending, "run {run_id}");
+    assert_eq!(run.cancel_reason, None);
+    for job in &response.jobs {
+        assert_eq!(job.state(), crate::proto::JobState::Queued, "run {run_id}");
+    }
+}
+
+async fn assert_run_superseded(control: &mut ControlClient, run_id: i64) {
+    let response =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    let run = response.run.unwrap();
+    assert_eq!(run.state(), crate::proto::RunState::Cancelled, "run {run_id}");
+    assert_eq!(run.cancel_reason(), crate::proto::RunCancelReason::Superseded);
+    for job in &response.jobs {
+        assert_eq!(job.state(), crate::proto::JobState::Cancelled, "run {run_id}");
+    }
+}
+
+async fn wait_for_superseded_check(harness: &WalkingHarness, run_id: i64, replacing_run_id: i64) {
+    let details_url = format!("{DETAILS_BASE}/runs/{run_id}");
+    let completed = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let found = harness.mock_state.recorded().await.into_iter().find(|request| {
+                request.body["status"] == "completed" && request.body["details_url"] == details_url
+            });
+            if let Some(request) = found {
+                return request;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("run {run_id} never completed its Check Run"));
+    assert_eq!(completed.body["conclusion"], "cancelled");
+    let summary = completed.body["output"]["summary"].as_str().unwrap();
+    assert!(summary.contains(&format!("Superseded by run #{replacing_run_id}")), "{summary}");
+}
+
+#[tokio::test]
+async fn newer_commit_supersedes_queued_run_recorded_as_push_or_pull_request() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let project_id = harness.register_garimpo_project(&mut control).await;
+    let commits: Vec<String> = (1_u64..=4).map(|index| format!("185{index:037x}")).collect();
+
+    let other_branch = accepted_run_id(&push_commit(&harness, "feat/other", &"a".repeat(40)).await);
+    let other_pull_request = accepted_run_id(
+        &synchronize_pull_request(&harness, 6, "feat/other-pr", &"b".repeat(40)).await,
+    );
+
+    let push_run = accepted_run_id(&push_commit(&harness, "feat/pr-5", &commits[0]).await);
+    let same_commit = synchronize_pull_request(&harness, 5, "feat/pr-5", &commits[0]).await;
+    assert_deduplicated(&same_commit, push_run);
+    assert_run_queued(&mut control, push_run).await;
+
+    let pull_request_run =
+        accepted_run_id(&synchronize_pull_request(&harness, 5, "feat/pr-5", &commits[1]).await);
+    assert_run_superseded(&mut control, push_run).await;
+    wait_for_superseded_check(&harness, push_run, pull_request_run).await;
+    let same_commit = push_commit(&harness, "feat/pr-5", &commits[1]).await;
+    assert_deduplicated(&same_commit, pull_request_run);
+    assert_run_queued(&mut control, pull_request_run).await;
+
+    let second_push_run = accepted_run_id(&push_commit(&harness, "feat/pr-5", &commits[2]).await);
+    let same_commit = synchronize_pull_request(&harness, 5, "feat/pr-5", &commits[2]).await;
+    assert_deduplicated(&same_commit, second_push_run);
+    assert_run_superseded(&mut control, pull_request_run).await;
+    wait_for_superseded_check(&harness, pull_request_run, second_push_run).await;
+
+    let newest_run = accepted_run_id(&push_commit(&harness, "feat/pr-5", &commits[3]).await);
+    assert_run_superseded(&mut control, second_push_run).await;
+    for queued in [newest_run, other_branch, other_pull_request] {
+        assert_run_queued(&mut control, queued).await;
+    }
+    assert_eq!(harness.count_runs(&mut control, project_id).await, 6);
+}
+
+#[tokio::test]
+async fn default_branch_runs_are_never_superseded() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    harness.register_garimpo_project(&mut control).await;
+
+    let first = accepted_run_id(&push_commit(&harness, "main", &"1".repeat(40)).await);
+    let second =
+        accepted_run_id(&synchronize_pull_request(&harness, 9, "main", &"2".repeat(40)).await);
+    let covered_main_push = push_commit(&harness, "main", &"2".repeat(40)).await;
+    assert_deduplicated(&covered_main_push, second);
+    let third =
+        accepted_run_id(&synchronize_pull_request(&harness, 9, "main", &"3".repeat(40)).await);
+    let fourth = accepted_run_id(&push_commit(&harness, "main", &"4".repeat(40)).await);
+
+    for run_id in [first, second, third, fourth] {
+        assert_run_queued(&mut control, run_id).await;
+    }
+}
+
+#[tokio::test]
+async fn returning_to_a_superseded_commit_requeues_its_run() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let project_id = harness.register_garimpo_project(&mut control).await;
+    let original_sha = "5".repeat(40);
+
+    let original = accepted_run_id(&push_commit(&harness, "feat/reset", &original_sha).await);
+    let replacement = accepted_run_id(&push_commit(&harness, "feat/reset", &"6".repeat(40)).await);
+    assert_run_superseded(&mut control, original).await;
+
+    let restored = push_commit(&harness, "feat/reset", &original_sha).await;
+    assert_deduplicated(&restored, original);
+    assert_run_queued(&mut control, original).await;
+    assert_run_queued(&mut control, replacement).await;
+
+    let newest = accepted_run_id(&push_commit(&harness, "feat/reset", &"7".repeat(40)).await);
+    assert_run_superseded(&mut control, original).await;
+    assert_run_superseded(&mut control, replacement).await;
+    assert_run_queued(&mut control, newest).await;
+    assert_eq!(harness.count_runs(&mut control, project_id).await, 3);
 }
 
 #[test]
