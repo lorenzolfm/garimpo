@@ -1914,10 +1914,19 @@ mod tests {
         let definite = b"error: Nix daemon disconnected unexpectedly (maybe it crashed?)\n";
         assert_eq!(crate::job::detect_nix_daemon_failure(None, &shutdown, definite).await, None);
 
-        let dir =
-            std::env::temp_dir().join(format!("garimpo-detect-daemon-{}", uuid::Uuid::new_v4()));
+        let id = uuid::Uuid::new_v4().as_simple().to_string();
+        let dir = std::env::temp_dir().join(format!("nd-j-{}", &id[..10]));
         std::fs::create_dir_all(&dir).unwrap();
-        let missing = crate::nix_daemon::DaemonSocket::from_path(dir.join("missing.sock")).unwrap();
+        let missing = crate::nix_daemon::DaemonSocket::from_path(dir.join("s")).unwrap();
+        let probe_err = missing.probe().await.unwrap_err();
+        assert!(
+            matches!(
+                probe_err,
+                crate::nix_daemon::DaemonProbeError::Connect { ref source, .. }
+                    if source.kind() == std::io::ErrorKind::NotFound
+            ),
+            "{probe_err}"
+        );
 
         assert!(matches!(
             crate::job::detect_nix_daemon_failure(Some(&missing), &shutdown, definite).await,

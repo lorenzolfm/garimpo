@@ -409,18 +409,28 @@ mod tests {
         );
     }
 
+    fn temp_socket_dir(label: &str) -> std::path::PathBuf {
+        let id = uuid::Uuid::new_v4().as_simple().to_string();
+        let suffix = &id[..10];
+        let dir = std::env::temp_dir().join(format!("nd-{label}-{suffix}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[tokio::test]
     async fn probes_missing_refused_bad_magic_and_healthy_nix_daemon_sockets() {
-        let dir =
-            std::env::temp_dir().join(format!("garimpo-nix-daemon-probe-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let sock_path = dir.join("socket");
+        let dir = temp_socket_dir("p");
+        let sock_path = dir.join("s");
         let daemon = crate::nix_daemon::DaemonSocket::from_path(sock_path.clone()).unwrap();
         let short_timeout = std::time::Duration::from_millis(300);
 
         let missing = daemon.probe_with_timeout(short_timeout).await.unwrap_err();
         assert!(
-            matches!(missing, crate::nix_daemon::DaemonProbeError::Connect { .. }),
+            matches!(
+                missing,
+                crate::nix_daemon::DaemonProbeError::Connect { ref source, .. }
+                    if source.kind() == std::io::ErrorKind::NotFound
+            ),
             "{missing}"
         );
 
@@ -593,10 +603,8 @@ mod tests {
 
     #[tokio::test]
     async fn real_nix_client_stderr_on_refused_and_dropped_socket_is_classified() {
-        let dir =
-            std::env::temp_dir().join(format!("garimpo-nix-real-stderr-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let sock_path = dir.join("socket");
+        let dir = temp_socket_dir("r");
+        let sock_path = dir.join("s");
         let nix_remote = format!("unix://{}", sock_path.display());
 
         {

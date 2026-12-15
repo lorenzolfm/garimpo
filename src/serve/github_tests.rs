@@ -3768,7 +3768,7 @@ async fn nix_daemon_socket_refuses_then_recovers_without_failing_waiting_job() {
     let temp = temp_e2e_dir("refused");
     let git_root = temp.join("git");
     let state_dir = temp.join("worker-state");
-    let sock_path = temp.join("nix-daemon.sock");
+    let sock_path = temp.join("s");
     std::fs::create_dir_all(&git_root).unwrap();
     let head_sha = create_local_bare_repo(&git_root, "lorenzolfm", "garimpo");
 
@@ -3863,7 +3863,7 @@ async fn nix_daemon_disconnect_mid_job_requeues_and_passes_on_next_attempt() {
     let temp = temp_e2e_dir("drop");
     let git_root = temp.join("git");
     let state_dir = temp.join("worker-state");
-    let sock_path = temp.join("nix-daemon.sock");
+    let sock_path = temp.join("s");
     let marker = temp.join("dropped-once");
     std::fs::create_dir_all(&git_root).unwrap();
     let head_sha = create_local_bare_repo(&git_root, "lorenzolfm", "garimpo");
@@ -3950,7 +3950,7 @@ async fn nix_daemon_infra_failure_after_attempts_limit_reports_infrastructure_fa
     let temp = temp_e2e_dir("exhaust");
     let git_root = temp.join("git");
     let state_dir = temp.join("worker-state");
-    let sock_path = temp.join("nix-daemon.sock");
+    let sock_path = temp.join("s");
     std::fs::create_dir_all(&git_root).unwrap();
     let head_sha = create_local_bare_repo(&git_root, "lorenzolfm", "garimpo");
 
@@ -4031,7 +4031,7 @@ async fn failing_derivation_still_reports_failure_on_first_attempt() {
     let temp = temp_e2e_dir("drvfail");
     let git_root = temp.join("git");
     let state_dir = temp.join("worker-state");
-    let sock_path = temp.join("nix-daemon.sock");
+    let sock_path = temp.join("s");
     std::fs::create_dir_all(&git_root).unwrap();
     let head_sha = create_local_bare_repo(&git_root, "lorenzolfm", "garimpo");
 
