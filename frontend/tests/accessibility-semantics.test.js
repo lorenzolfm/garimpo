@@ -503,7 +503,9 @@ describe("runs route accessibility", () => {
           problem: null,
           show: 50,
           paging: { state: "complete" },
-          projects: { 1: { slug: "garimpo", mode: "gate" } },
+          projectSummaries: { 1: { slug: "garimpo", mode: "gate" } },
+          projects: [],
+          filters: { projectId: null, state: null },
           runs: [
             {
               id: "42",

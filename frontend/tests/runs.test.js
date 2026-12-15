@@ -1,0 +1,350 @@
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import { createServer } from "vite";
+
+/** @type {import("vite").ViteDevServer} */
+let vite;
+/** @type {typeof import("svelte/server").render} */
+let render;
+/** @type {typeof import("../src/lib/runs")} */
+let runsLib;
+/** @type {typeof import("../src/lib/markdown")} */
+let markdownLib;
+/** @type {typeof import("../src/lib/log-search")} */
+let logSearchLib;
+/** @type {import("svelte").Component<any>} */
+let runsPage;
+/** @type {import("svelte").Component<any>} */
+let runDetailPage;
+
+before(async () => {
+  vite = await createServer({
+    logLevel: "error",
+    server: { middlewareMode: true, hmr: false },
+    appType: "custom",
+  });
+  ({ render } = await vite.ssrLoadModule("svelte/server"));
+  runsLib = /** @type {typeof runsLib} */ (await vite.ssrLoadModule("/src/lib/runs.ts"));
+  markdownLib = /** @type {typeof markdownLib} */ (
+    await vite.ssrLoadModule("/src/lib/markdown.ts")
+  );
+  logSearchLib = /** @type {typeof logSearchLib} */ (
+    await vite.ssrLoadModule("/src/lib/log-search.ts")
+  );
+  runsPage = (await vite.ssrLoadModule("/src/routes/runs/+page.svelte")).default;
+  runDetailPage = (await vite.ssrLoadModule("/src/routes/runs/[id]/+page.svelte")).default;
+});
+
+after(async () => {
+  await vite.close();
+});
+
+describe("runs helpers", () => {
+  it("parses supported run state filters", () => {
+    assert.equal(runsLib.parseRunStateFilter("failed"), "failed");
+    assert.equal(runsLib.parseRunStateFilter("RUNNING"), "running");
+    assert.equal(runsLib.parseRunStateFilter("pending"), "pending");
+    assert.equal(runsLib.parseRunStateFilter("unknown"), null);
+    assert.equal(runsLib.parseRunStateFilter(""), null);
+    assert.equal(runsLib.parseRunStateFilter(null), null);
+  });
+
+  it("identifies rerunnable job states", () => {
+    for (const state of ["failed", "cancelled", "timed_out", "worker_lost"]) {
+      assert.equal(runsLib.isRerunnableJob(state), true, `${state} should be rerunnable`);
+    }
+    for (const state of ["queued", "leased", "running", "succeeded"]) {
+      assert.equal(runsLib.isRerunnableJob(state), false, `${state} should not be rerunnable`);
+    }
+  });
+
+  it("resolves worker names safely without prototype leaks", () => {
+    const names = { 7: "homelab-nix-01", 8: "   " };
+    assert.equal(runsLib.formatWorkerLabel("7", names), "homelab-nix-01");
+    assert.equal(runsLib.formatWorkerLabel("8", names), "worker #8");
+    assert.equal(runsLib.formatWorkerLabel("99", names), "worker #99");
+    assert.equal(runsLib.formatWorkerLabel("constructor", names), "worker #constructor");
+    assert.equal(runsLib.formatWorkerLabel("toString", names), "worker #toString");
+    assert.equal(runsLib.formatWorkerLabel(null, names), null);
+    assert.throws(() => runsLib.formatWorkerLabel("", names), /Invariant violation/);
+  });
+});
+
+describe("markdown parser", () => {
+  it("parses worker check-run summaries with headings, bold lists, inline code, and fences", () => {
+    const input = [
+      "### `flake-check`",
+      "",
+      "- **Status:** failed (exit 1)",
+      "- **System:** `x86_64-linux`",
+      "- **Duration:** 222.40s",
+      "- **Derivation:** `/nix/store/8x2k-flake-check.drv`",
+      "",
+      "#### Failure Logs",
+      "",
+      "````text",
+      "error[E0308]: mismatched types",
+      "```nested```",
+      "````",
+    ].join("\n");
+
+    const blocks = markdownLib.parseMarkdown(input);
+    assert.equal(blocks.length, 4);
+    assert.equal(blocks[0].type, "heading");
+    assert.equal(blocks[0].level, 3);
+    assert.deepEqual(blocks[0].children, [{ type: "code", text: "flake-check" }]);
+
+    assert.equal(blocks[1].type, "list");
+    assert.equal(blocks[1].items.length, 4);
+    assert.deepEqual(blocks[1].items[0], [
+      { type: "strong", children: [{ type: "text", text: "Status:" }] },
+      { type: "text", text: " failed (exit 1)" },
+    ]);
+
+    assert.equal(blocks[2].type, "heading");
+    assert.equal(blocks[2].level, 4);
+
+    assert.equal(blocks[3].type, "code_block");
+    assert.equal(blocks[3].language, "text");
+    assert.equal(blocks[3].code, "error[E0308]: mismatched types\n```nested```");
+  });
+
+  it("treats untrusted HTML and javascript links as inert text", () => {
+    const blocks = markdownLib.parseMarkdown(
+      "<script>alert(1)</script> [click](javascript:alert(1)) <img src=x onerror=alert(1)>",
+    );
+    assert.equal(blocks.length, 1);
+    assert.equal(blocks[0].type, "paragraph");
+    assert.deepEqual(blocks[0].children, [
+      {
+        type: "text",
+        text: "<script>alert(1)</script> [click](javascript:alert(1)) <img src=x onerror=alert(1)>",
+      },
+    ]);
+  });
+
+  it("does not misparse inline triple-backtick code as a code fence", () => {
+    const blocks = markdownLib.parseMarkdown("```inline```\n\n**Bold `code`**");
+    assert.equal(blocks.length, 2);
+    assert.equal(blocks[0].type, "paragraph");
+    assert.deepEqual(blocks[0].children, [{ type: "code", text: "inline" }]);
+    assert.equal(blocks[1].type, "paragraph");
+    assert.deepEqual(blocks[1].children, [
+      {
+        type: "strong",
+        children: [
+          { type: "text", text: "Bold " },
+          { type: "code", text: "code" },
+        ],
+      },
+    ]);
+  });
+});
+
+describe("log search", () => {
+  it("finds case-insensitive matches across segments and caps highlights cleanly", () => {
+    const segments = [
+      { stream: /** @type {const} */ ("stdout"), text: "Error: first\nok\n" },
+      { stream: /** @type {const} */ ("stderr"), text: "ERROR: second error" },
+    ];
+    const result = logSearchLib.searchLogSegments(segments, "error");
+    assert.equal(result.totalMatches, 3);
+    assert.equal(result.highlightedMatches, 3);
+    assert.equal(result.capped, false);
+
+    const capped = logSearchLib.searchLogSegments(segments, "error", 2);
+    assert.equal(capped.totalMatches, 3);
+    assert.equal(capped.highlightedMatches, 2);
+    assert.equal(capped.capped, true);
+  });
+
+  it("preserves text alignment when case folding changes UTF-16 length", () => {
+    const segments = [{ stream: /** @type {const} */ ("stdout"), text: "\u0130 error tail" }];
+    const result = logSearchLib.searchLogSegments(segments, "error");
+    assert.equal(result.totalMatches, 1);
+    assert.deepEqual(result.segments[0].parts, [
+      { text: "\u0130 ", matchIndex: null },
+      { text: "error", matchIndex: 0 },
+      { text: " tail", matchIndex: null },
+    ]);
+  });
+
+  it("rejects invalid highlight bounds", () => {
+    const segments = [{ stream: /** @type {const} */ ("stdout"), text: "error" }];
+    assert.throws(() => logSearchLib.searchLogSegments(segments, "error", -1), /Invariant/);
+    assert.throws(() => logSearchLib.searchLogSegments(segments, "error", 1.5), /Invariant/);
+    assert.throws(() => logSearchLib.searchLogSegments(segments, "error", NaN), /Invariant/);
+  });
+
+  it("sanitizes and bounds log download filenames", () => {
+    assert.equal(
+      logSearchLib.logDownloadFilename("142", "flake-check / x86_64"),
+      "run-142-flake-check-x86_64.log",
+    );
+    const bounded = logSearchLib.logDownloadFilename("142", "a".repeat(200));
+    assert.ok(bounded.length <= 135, `expected bounded filename, got length ${bounded.length}`);
+    assert.throws(() => logSearchLib.logDownloadFilename("///", "check"), /Invariant/);
+  });
+});
+
+describe("runs list page", () => {
+  const sampleRuns = [
+    {
+      id: "142",
+      projectId: "1",
+      trigger: "push",
+      refName: "refs/heads/main",
+      headSha: "a1b2c3d4e5f60000000000000000000000000000",
+      actor: "lorenzolfm",
+      state: "failed",
+      cancelReason: null,
+      createdAt: "2026-12-13T10:00:00.000Z",
+      startedAt: "2026-12-13T10:00:02.000Z",
+      finishedAt: "2026-12-13T10:04:20.000Z",
+    },
+    {
+      id: "141",
+      projectId: "2",
+      trigger: "manual",
+      refName: "refs/heads/main",
+      headSha: "f0e1d2c3b4a50000000000000000000000000000",
+      actor: "lorenzolfm",
+      state: "succeeded",
+      cancelReason: null,
+      createdAt: "2026-12-13T09:00:00.000Z",
+      startedAt: "2026-12-13T09:00:01.000Z",
+      finishedAt: "2026-12-13T09:01:00.000Z",
+    },
+  ];
+
+  it("renders the filter bar, filters rows by state, and says how many runs it looked at", () => {
+    const { body } = render(runsPage, {
+      props: {
+        data: {
+          pageTitle: "Runs",
+          runs: sampleRuns,
+          projectSummaries: {
+            1: { slug: "garimpo", mode: "gate" },
+            2: { slug: "elo", mode: "gate" },
+          },
+          projects: [
+            { id: "2", slug: "elo" },
+            { id: "1", slug: "garimpo" },
+          ],
+          filters: { projectId: null, state: "failed" },
+          show: 100,
+          paging: { state: "more", nextShow: 200 },
+          problem: null,
+        },
+      },
+    });
+    assert.match(body, /Filter by project/);
+    assert.match(body, /Filter by state/);
+    assert.match(body, /Clear filters/);
+    assert.match(body, /1 of the 2 runs loaded/);
+    assert.match(body, /Load older runs/);
+    assert.match(body, /#142/);
+    assert.doesNotMatch(body, /#141/);
+  });
+
+  it("renders a fallback project option when filtering by an unlisted project id", () => {
+    const { body } = render(runsPage, {
+      props: {
+        data: {
+          pageTitle: "Runs",
+          runs: [],
+          projectSummaries: { 1: { slug: "garimpo", mode: "gate" } },
+          projects: [{ id: "1", slug: "garimpo" }],
+          filters: { projectId: "999", state: null },
+          show: 100,
+          paging: { state: "complete" },
+          problem: null,
+        },
+      },
+    });
+    assert.match(body, /<option[^>]*value="999"[^>]*>project #999<\/option>/);
+    assert.match(body, /No runs for this project yet\./);
+  });
+});
+
+describe("run detail page", () => {
+  const baseRun = {
+    id: "142",
+    projectId: "1",
+    trigger: "push",
+    refName: "refs/heads/main",
+    headSha: "a1b2c3d4e5f60000000000000000000000000000",
+    actor: "lorenzolfm",
+    state: "failed",
+    cancelReason: null,
+    createdAt: "2026-12-13T10:00:00.000Z",
+    startedAt: "2026-12-13T10:00:02.000Z",
+    finishedAt: "2026-12-13T10:04:20.000Z",
+  };
+
+  it("renders worker names, rerun action, escaped markdown summary, and log toolbar", () => {
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #142",
+          run: baseRun,
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: { 7: "homelab-nix-01" },
+          jobs: [
+            {
+              id: "501",
+              name: "flake-check",
+              kind: "nix_build",
+              state: "failed",
+              attempt: 1,
+              maxAttempts: 3,
+              workerId: "7",
+              exitCode: 1,
+              summary: [
+                "### `flake-check`",
+                "",
+                "- **Status:** failed (exit 1)",
+                "",
+                "```text",
+                "<script>alert(1)</script>",
+                "```",
+              ].join("\n"),
+              leaseExpiresAt: null,
+              startedAt: "2026-12-13T10:00:05.000Z",
+              finishedAt: "2026-12-13T10:03:47.000Z",
+            },
+            {
+              id: "502",
+              name: "cargo-clippy",
+              kind: "step",
+              state: "succeeded",
+              attempt: 1,
+              maxAttempts: 3,
+              workerId: "99",
+              exitCode: 0,
+              summary: null,
+              leaseExpiresAt: null,
+              startedAt: "2026-12-13T10:00:05.000Z",
+              finishedAt: "2026-12-13T10:00:41.000Z",
+            },
+          ],
+        },
+        form: { problem: "cannot rerun job while a dependency is failed or cancelled" },
+      },
+    });
+
+    assert.match(body, /homelab-nix-01/);
+    assert.match(body, /worker #99/);
+    assert.match(body, /Rerun job/);
+    assert.match(body, /value="501"/);
+    assert.doesNotMatch(body, /value="502"/);
+    assert.match(body, /cannot rerun job while a dependency is failed or cancelled/);
+    assert.match(body, /<strong[^>]*>[\s\S]*Status:[\s\S]*<\/strong>/);
+    assert.match(body, /<code[^>]*>flake-check<\/code>/);
+    assert.match(body, /&lt;script(?:&gt;|>)alert\(1\)&lt;\/script(?:&gt;|>)/);
+    assert.doesNotMatch(body, /<script>alert\(1\)<\/script>/);
+    assert.match(body, /Search logs of flake-check/);
+    assert.match(body, /Copy/);
+    assert.match(body, /Download/);
+  });
+});

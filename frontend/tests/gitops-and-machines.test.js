@@ -248,10 +248,15 @@ describe("shadow mode on runs and projectSummaries", () => {
           problem: null,
           show: 100,
           paging: { state: "complete" },
-          projects: {
+          projectSummaries: {
             1: { slug: "garimpo", mode: "gate" },
             2: { slug: "nix-infra", mode: "shadow" },
           },
+          projects: [
+            { id: "1", slug: "garimpo" },
+            { id: "2", slug: "nix-infra" },
+          ],
+          filters: { projectId: null, state: null },
           runs: [
             {
               id: "101",
@@ -308,6 +313,7 @@ describe("shadow mode on runs and projectSummaries", () => {
           pageTitle: "Run #102",
           run: baseRun,
           jobs: [],
+          workerNames: {},
           project: { slug: "nix-infra", repository: "lorenzolfm/nix-infra", mode: "shadow" },
         },
         form: null,
@@ -325,6 +331,7 @@ describe("shadow mode on runs and projectSummaries", () => {
           pageTitle: "Run #102",
           run: baseRun,
           jobs: [],
+          workerNames: {},
           project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
         },
         form: null,

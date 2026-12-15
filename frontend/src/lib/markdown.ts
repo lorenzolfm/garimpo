@@ -1,0 +1,251 @@
+export type MarkdownStrongChild = { type: "text"; text: string } | { type: "code"; text: string };
+
+export type MarkdownInline =
+  MarkdownStrongChild | { type: "strong"; children: MarkdownStrongChild[] };
+
+export type HeadingLevel = 1 | 2 | 3 | 4 | 5 | 6;
+
+export type MarkdownBlock =
+  | { type: "heading"; level: HeadingLevel; children: MarkdownInline[] }
+  | { type: "paragraph"; children: MarkdownInline[] }
+  | { type: "list"; items: MarkdownInline[][] }
+  | { type: "code_block"; language: string; code: string };
+
+const HEADING_PATTERN = /^(#{1,6})\s+(.*)$/;
+const LIST_ITEM_PATTERN = /^[-*]\s+(.*)$/;
+const BACKTICK_FENCE_OPEN_PATTERN = /^(`{3,})([^`\n]*)$/;
+const TILDE_FENCE_OPEN_PATTERN = /^(~{3,})([^\n]*)$/;
+
+function assertInvariant(condition: boolean, message: string): void {
+  if (!condition) {
+    throw new Error(`Invariant violation: ${message}`);
+  }
+}
+
+function matchFenceOpen(
+  line: string,
+): { char: "`" | "~"; length: number; language: string } | null {
+  const backtick = BACKTICK_FENCE_OPEN_PATTERN.exec(line);
+  if (backtick !== null) {
+    return { char: "`", length: backtick[1].length, language: backtick[2].trim() };
+  }
+  const tilde = TILDE_FENCE_OPEN_PATTERN.exec(line);
+  if (tilde !== null) {
+    return { char: "~", length: tilde[1].length, language: tilde[2].trim() };
+  }
+  return null;
+}
+
+function parseHeadingLevel(hashes: string): HeadingLevel {
+  switch (hashes.length) {
+    case 1:
+      return 1;
+    case 2:
+      return 2;
+    case 3:
+      return 3;
+    case 4:
+      return 4;
+    case 5:
+      return 5;
+    case 6:
+      return 6;
+    default:
+      throw new Error(`Invariant violation: heading level out of range (${hashes.length})`);
+  }
+}
+
+function isFenceClose(line: string, markerChar: "`" | "~", markerLen: number): boolean {
+  assertInvariant(markerLen >= 3, `fence marker length must be >= 3, got ${markerLen}`);
+  const trimmed = line.trimEnd();
+  if (trimmed.length < markerLen) {
+    return false;
+  }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed[i] !== markerChar) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function parseCodeSpan(
+  text: string,
+  start: number,
+):
+  | { matched: true; code: string; nextIndex: number }
+  | { matched: false; literal: string; nextIndex: number } {
+  assertInvariant(start >= 0 && start < text.length, "code span start out of bounds");
+  assertInvariant(text[start] === "`", "code span must start with backtick");
+  let tickCount = 1;
+  while (start + tickCount < text.length && text[start + tickCount] === "`") {
+    tickCount += 1;
+  }
+  const delimiter = "`".repeat(tickCount);
+  const closeIndex = text.indexOf(delimiter, start + tickCount);
+  if (closeIndex !== -1) {
+    let code = text.slice(start + tickCount, closeIndex);
+    if (code.length >= 2 && code.startsWith(" ") && code.endsWith(" ") && code.trim() !== "") {
+      code = code.slice(1, -1);
+    }
+    return { matched: true, code, nextIndex: closeIndex + tickCount };
+  }
+  return { matched: false, literal: delimiter, nextIndex: start + tickCount };
+}
+
+function parseCodeAndText(text: string): MarkdownStrongChild[] {
+  const nodes: MarkdownStrongChild[] = [];
+  let buffer = "";
+  let i = 0;
+
+  const flushText = () => {
+    if (buffer.length > 0) {
+      nodes.push({ type: "text", text: buffer });
+      buffer = "";
+    }
+  };
+
+  while (i < text.length) {
+    const start = i;
+    if (text[i] === "`") {
+      const span = parseCodeSpan(text, i);
+      if (span.matched) {
+        flushText();
+        nodes.push({ type: "code", text: span.code });
+      } else {
+        buffer += span.literal;
+      }
+      i = span.nextIndex;
+    } else {
+      buffer += text[i];
+      i += 1;
+    }
+    assertInvariant(i > start, "parseCodeAndText failed to advance");
+  }
+
+  flushText();
+  return nodes;
+}
+
+export function parseInline(text: string): MarkdownInline[] {
+  const nodes: MarkdownInline[] = [];
+  let buffer = "";
+  let i = 0;
+
+  const flushText = () => {
+    if (buffer.length > 0) {
+      nodes.push({ type: "text", text: buffer });
+      buffer = "";
+    }
+  };
+
+  while (i < text.length) {
+    const start = i;
+    if (text[i] === "`") {
+      const span = parseCodeSpan(text, i);
+      if (span.matched) {
+        flushText();
+        nodes.push({ type: "code", text: span.code });
+      } else {
+        buffer += span.literal;
+      }
+      i = span.nextIndex;
+    } else if (text[i] === "*" && text[i + 1] === "*") {
+      const closeIndex = text.indexOf("**", i + 2);
+      if (closeIndex !== -1 && closeIndex > i + 2) {
+        flushText();
+        const inner = text.slice(i + 2, closeIndex);
+        nodes.push({ type: "strong", children: parseCodeAndText(inner) });
+        i = closeIndex + 2;
+      } else {
+        buffer += text[i];
+        i += 1;
+      }
+    } else {
+      buffer += text[i];
+      i += 1;
+    }
+    assertInvariant(i > start, "parseInline failed to advance");
+  }
+
+  flushText();
+  return nodes;
+}
+
+export function parseMarkdown(source: string): MarkdownBlock[] {
+  const lines = source.replace(/\r\n?/g, "\n").split("\n");
+  const blocks: MarkdownBlock[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const start = i;
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (trimmed === "") {
+      i += 1;
+      continue;
+    }
+
+    const fence = matchFenceOpen(line);
+    if (fence !== null) {
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !isFenceClose(lines[i], fence.char, fence.length)) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) {
+        i += 1;
+      }
+      blocks.push({ type: "code_block", language: fence.language, code: codeLines.join("\n") });
+      assertInvariant(i > start, "parseMarkdown fence loop failed to advance");
+      continue;
+    }
+
+    const headingMatch = HEADING_PATTERN.exec(line);
+    if (headingMatch !== null) {
+      const level = parseHeadingLevel(headingMatch[1]);
+      blocks.push({ type: "heading", level, children: parseInline(headingMatch[2].trim()) });
+      i += 1;
+      continue;
+    }
+
+    if (LIST_ITEM_PATTERN.test(line)) {
+      const items: MarkdownInline[][] = [];
+      while (i < lines.length) {
+        const itemMatch = LIST_ITEM_PATTERN.exec(lines[i]);
+        if (itemMatch === null) {
+          break;
+        }
+        items.push(parseInline(itemMatch[1].trim()));
+        i += 1;
+      }
+      assertInvariant(items.length > 0 && i > start, "parseMarkdown list loop failed to advance");
+      blocks.push({ type: "list", items });
+      continue;
+    }
+
+    const paragraphLines: string[] = [];
+    while (i < lines.length) {
+      const candidate = lines[i];
+      if (
+        candidate.trim() === "" ||
+        matchFenceOpen(candidate) !== null ||
+        HEADING_PATTERN.test(candidate) ||
+        LIST_ITEM_PATTERN.test(candidate)
+      ) {
+        break;
+      }
+      paragraphLines.push(candidate);
+      i += 1;
+    }
+    assertInvariant(
+      paragraphLines.length > 0 && i > start,
+      "parseMarkdown paragraph loop failed to advance",
+    );
+    blocks.push({ type: "paragraph", children: parseInline(paragraphLines.join(" ")) });
+  }
+
+  return blocks;
+}
