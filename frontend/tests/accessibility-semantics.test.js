@@ -313,6 +313,8 @@ describe("runs route accessibility", () => {
         data: {
           pageTitle: "Runs",
           problem: null,
+          show: 50,
+          paging: { state: "complete" },
           slugs: { 1: "garimpo" },
           runs: [
             {

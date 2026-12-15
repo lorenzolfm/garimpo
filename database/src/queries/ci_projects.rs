@@ -7,8 +7,11 @@ use diesel::query_dsl::QueryDsl as _;
 pub const SECRETS_PER_PROJECT_MAX: u16 = 128;
 pub const DECLARED_PROJECTS_MAX: u16 = 256;
 const DISABLE_BATCH_MAX: u16 = 500;
+const PROJECT_MATCH_KEYS_PER_ENTRY: u16 = 3;
+const REPO_FULL_NAME_SEPARATOR: &str = "/";
 
 const _: () = assert!(DISABLE_BATCH_MAX >= DECLARED_PROJECTS_MAX);
+const _: () = assert!(DECLARED_PROJECTS_MAX.checked_mul(PROJECT_MATCH_KEYS_PER_ENTRY).is_some());
 
 #[must_use]
 pub fn sealed_secret_open_error(message: String) -> crate::Error {
@@ -23,10 +26,13 @@ pub struct Project {
     pub github_repo: crate::types::ci::GithubRepoName,
     pub github_repo_id: Option<crate::types::PositiveBigint>,
     pub installation_id: Option<crate::types::PositiveBigint>,
+    pub default_branch: crate::types::NonEmptyText,
     pub visibility: crate::types::ci::ProjectVisibility,
+    pub mode: crate::types::ProjectMode,
     pub trust_policy: crate::types::ci::TrustPolicy,
     pub default_labels: crate::types::ci::Labels,
     pub config_override_toml: Option<crate::types::ci::ConfigToml>,
+    pub cache_name: Option<crate::types::nix_cache::NixCacheName>,
     pub enabled: bool,
     pub managed_in_git: bool,
     pub created_at: time::OffsetDateTime,
@@ -58,12 +64,15 @@ struct ProjectRow {
     github_repo: crate::types::ci::GithubRepoName,
     github_repo_id: Option<crate::types::PositiveBigint>,
     installation_id: Option<crate::types::PositiveBigint>,
+    default_branch: crate::types::NonEmptyText,
     visibility: crate::types::ci::ProjectVisibility,
+    mode: Option<crate::types::ProjectMode>,
     trusted_authors_only: bool,
     trusted_authors: Vec<Option<String>>,
     allow_forks: bool,
     default_labels: crate::types::ci::Labels,
     config_override_toml: Option<crate::types::ci::ConfigToml>,
+    cache_name: Option<crate::types::nix_cache::NixCacheName>,
     enabled: bool,
     managed_in_git: Option<crate::types::Tautology>,
     created_at: time::OffsetDateTime,
@@ -79,12 +88,15 @@ impl Project {
             github_repo,
             github_repo_id,
             installation_id,
+            default_branch,
             visibility,
+            mode,
             trusted_authors_only,
             trusted_authors,
             allow_forks,
             default_labels,
             config_override_toml,
+            cache_name,
             enabled,
             managed_in_git,
             created_at,
@@ -107,10 +119,13 @@ impl Project {
             github_repo,
             github_repo_id,
             installation_id,
+            default_branch,
             visibility,
+            mode: crate::types::ProjectMode::from_stored(mode),
             trust_policy,
             default_labels,
             config_override_toml,
+            cache_name,
             enabled,
             managed_in_git: managed_in_git.is_some(),
             created_at,
@@ -130,6 +145,7 @@ pub struct UpsertProjectInput {
     pub trust_policy: crate::types::ci::TrustPolicy,
     pub default_labels: crate::types::ci::Labels,
     pub config_override_toml: Option<crate::types::ci::ConfigToml>,
+    pub cache_name: Option<crate::types::nix_cache::NixCacheName>,
     pub enabled: bool,
 }
 
@@ -233,8 +249,10 @@ pub async fn upsert_project(
             crate::schema::projects::default_labels.eq(&input.default_labels),
             crate::schema::projects::synced_config_toml.eq(None::<crate::types::ci::ConfigToml>),
             crate::schema::projects::config_override_toml.eq(input.config_override_toml.as_ref()),
+            crate::schema::projects::cache_name.eq(input.cache_name.as_ref()),
             crate::schema::projects::enabled.eq(input.enabled),
             crate::schema::projects::managed_in_git.eq(None::<crate::types::Tautology>),
+            crate::schema::projects::mode.eq(Some(crate::types::ProjectMode::Gate)),
             crate::schema::projects::created_at.eq(now),
             crate::schema::projects::updated_at.eq(now),
         ))
@@ -251,6 +269,7 @@ pub async fn upsert_project(
             crate::schema::projects::allow_forks.eq(allow_forks),
             crate::schema::projects::default_labels.eq(&input.default_labels),
             crate::schema::projects::config_override_toml.eq(input.config_override_toml.as_ref()),
+            crate::schema::projects::cache_name.eq(input.cache_name.as_ref()),
             crate::schema::projects::enabled.eq(input.enabled),
             crate::schema::projects::updated_at.eq(now),
         ));
@@ -329,9 +348,11 @@ pub struct DeclaredProject {
     pub installation: DeclaredInstallation,
     pub default_branch: crate::types::NonEmptyText,
     pub visibility: crate::types::ci::ProjectVisibility,
+    pub mode: crate::types::ProjectMode,
     pub trust_policy: crate::types::ci::TrustPolicy,
     pub default_labels: crate::types::ci::Labels,
     pub config_override_toml: Option<crate::types::ci::ConfigToml>,
+    pub cache_name: Option<crate::types::nix_cache::NixCacheName>,
     pub enabled: bool,
 }
 
@@ -454,6 +475,7 @@ struct DisabledProjectRow {
 #[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
 struct ExistingProjectMatchRow {
     id: crate::types::ProjectId,
+    slug: crate::types::ci::CiSlug,
     github_owner: crate::types::ci::GithubLogin,
     github_repo: crate::types::ci::GithubRepoName,
     github_repo_id: Option<crate::types::PositiveBigint>,
@@ -481,39 +503,75 @@ pub async fn reconcile_git_projects(
             return Ok(ReconcileGitProjectsOutcome::Conflict { slug: entry.slug.clone() });
         }
     }
-    let match_cap = std::num::NonZeroU16::new(3).unwrap_or_else(|| unreachable!());
+    let candidates: Vec<ExistingProjectMatchRow> = if entries.is_empty() {
+        Vec::new()
+    } else {
+        let slugs: Vec<&crate::types::ci::CiSlug> =
+            entries.iter().map(|entry| &entry.slug).collect();
+        let repo_ids: Vec<Option<crate::types::PositiveBigint>> =
+            entries.iter().filter_map(|entry| entry.github_repo_id.repo_id()).map(Some).collect();
+        let owners: Vec<&crate::types::ci::GithubLogin> =
+            entries.iter().map(|entry| &entry.github_owner).collect();
+        let repos: Vec<&crate::types::ci::GithubRepoName> =
+            entries.iter().map(|entry| &entry.github_repo).collect();
+        let full_names: Vec<String> = entries
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{}{REPO_FULL_NAME_SEPARATOR}{}",
+                    entry.github_owner.as_str(),
+                    entry.github_repo.as_str()
+                )
+            })
+            .collect();
+        let entries_count = u16::try_from(entries.len())
+            .unwrap_or_else(|_| unreachable!("bounded by DECLARED_PROJECTS_MAX"));
+        let match_cap = entries_count
+            .checked_mul(PROJECT_MATCH_KEYS_PER_ENTRY)
+            .unwrap_or_else(|| unreachable!("DECLARED_PROJECTS_MAX * 3 fits in u16"));
+        let rows = crate::schema::projects::table
+            .filter(
+                crate::schema::projects::slug
+                    .eq_any(&slugs)
+                    .or(crate::schema::projects::github_repo_id.eq_any(&repo_ids))
+                    .or(crate::schema::projects::github_owner
+                        .eq_any(&owners)
+                        .and(crate::schema::projects::github_repo.eq_any(&repos))
+                        .and(
+                            crate::queries::sql_functions::concat_github_repo_full_name(
+                                REPO_FULL_NAME_SEPARATOR,
+                                crate::schema::projects::github_owner,
+                                crate::schema::projects::github_repo,
+                            )
+                            .eq_any(&full_names),
+                        )),
+            )
+            .select(ExistingProjectMatchRow::as_select())
+            .order(crate::schema::projects::id.asc())
+            .for_update()
+            .load_at_most(connection, match_cap)
+            .await?;
+        assert!(rows.len() <= usize::from(match_cap));
+        rows
+    };
+
     let mut matched = Vec::with_capacity(entries.len());
     let mut seen_existing = std::collections::BTreeSet::new();
     for entry in entries {
-        let existing: Vec<ExistingProjectMatchRow> =
-            if let Some(entry_repo_id) = entry.github_repo_id.repo_id() {
-                crate::schema::projects::table
-                    .filter(
-                        crate::schema::projects::github_repo_id
-                            .eq(Some(entry_repo_id))
-                            .or(crate::schema::projects::slug.eq(&entry.slug))
-                            .or(crate::schema::projects::github_owner
-                                .eq(&entry.github_owner)
-                                .and(crate::schema::projects::github_repo.eq(&entry.github_repo))),
-                    )
-                    .select(ExistingProjectMatchRow::as_select())
-                    .for_update()
-                    .load_up_to(connection, match_cap)
-                    .await?
-            } else {
-                crate::schema::projects::table
-                    .filter(
-                        crate::schema::projects::slug.eq(&entry.slug).or(
-                            crate::schema::projects::github_owner
-                                .eq(&entry.github_owner)
-                                .and(crate::schema::projects::github_repo.eq(&entry.github_repo)),
-                        ),
-                    )
-                    .select(ExistingProjectMatchRow::as_select())
-                    .for_update()
-                    .load_up_to(connection, match_cap)
-                    .await?
-            };
+        let existing: Vec<&ExistingProjectMatchRow> = candidates
+            .iter()
+            .filter(|candidate| {
+                let by_repo_id = entry
+                    .github_repo_id
+                    .repo_id()
+                    .is_some_and(|entry_repo_id| candidate.github_repo_id == Some(entry_repo_id));
+                let by_slug = candidate.slug == entry.slug;
+                let by_repo = candidate.github_owner == entry.github_owner
+                    && candidate.github_repo == entry.github_repo;
+                by_repo_id || by_slug || by_repo
+            })
+            .collect();
+        assert!(existing.len() <= usize::from(PROJECT_MATCH_KEYS_PER_ENTRY));
         let existing_row = match existing.as_slice() {
             [] => None,
             [single] => {
@@ -587,12 +645,14 @@ pub async fn reconcile_git_projects(
                     crate::schema::projects::installation_id.eq(next_installation_id),
                     crate::schema::projects::default_branch.eq(&entry.default_branch),
                     crate::schema::projects::visibility.eq(entry.visibility),
+                    crate::schema::projects::mode.eq(Some(entry.mode)),
                     crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
                     crate::schema::projects::trusted_authors.eq(&trusted_authors),
                     crate::schema::projects::allow_forks.eq(allow_forks),
                     crate::schema::projects::default_labels.eq(&entry.default_labels),
                     crate::schema::projects::config_override_toml
                         .eq(entry.config_override_toml.as_ref()),
+                    crate::schema::projects::cache_name.eq(entry.cache_name.as_ref()),
                     crate::schema::projects::enabled.eq(entry.enabled),
                     crate::schema::projects::managed_in_git.eq(Some(crate::types::Tautology)),
                     crate::schema::projects::updated_at.eq(now),
@@ -614,6 +674,7 @@ pub async fn reconcile_git_projects(
                             .eq(entry.installation.installation_id()),
                         crate::schema::projects::default_branch.eq(&entry.default_branch),
                         crate::schema::projects::visibility.eq(entry.visibility),
+                        crate::schema::projects::mode.eq(Some(entry.mode)),
                         crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
                         crate::schema::projects::trusted_authors.eq(&trusted_authors),
                         crate::schema::projects::allow_forks.eq(allow_forks),
@@ -622,6 +683,7 @@ pub async fn reconcile_git_projects(
                             .eq(None::<crate::types::ci::ConfigToml>),
                         crate::schema::projects::config_override_toml
                             .eq(entry.config_override_toml.as_ref()),
+                        crate::schema::projects::cache_name.eq(entry.cache_name.as_ref()),
                         crate::schema::projects::enabled.eq(entry.enabled),
                         crate::schema::projects::managed_in_git.eq(Some(crate::types::Tautology)),
                         crate::schema::projects::created_at.eq(now),

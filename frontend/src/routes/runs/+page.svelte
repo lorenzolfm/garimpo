@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { invalidate } from "$app/navigation";
+  import { goto, invalidate } from "$app/navigation";
   import { DataTable, type DataTableColumn } from "$lib/components/ui";
   import { formatDuration, formatTime, isTerminalRun, shortSha, stateTone } from "$lib/runs";
   import type { PageData } from "./$types";
@@ -20,12 +20,55 @@
   let { data }: { data: PageData } = $props();
 
   let now = $state(new Date());
+  let loadingOlder = $state(false);
+  let loadOlderError = $state<string | null>(null);
+  let sentinel: HTMLElement | undefined = $state();
+
+  async function loadOlder() {
+    if (loadingOlder || data.paging?.state !== "more") {
+      return;
+    }
+    const nextShow = data.paging.nextShow;
+    loadingOlder = true;
+    loadOlderError = null;
+    try {
+      await goto(`/runs?show=${nextShow}`, {
+        noScroll: true,
+        keepFocus: true,
+        replaceState: true,
+      });
+    } catch (caught) {
+      console.error("Loading older runs failed:", caught);
+      loadOlderError = "Could not load older runs. Try again.";
+    } finally {
+      loadingOlder = false;
+    }
+  }
+
+  $effect(() => {
+    void data.show;
+    if (sentinel === undefined || data.paging?.state !== "more" || loadOlderError !== null) {
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          void loadOlder();
+        }
+      },
+      { rootMargin: "400px" },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  });
 
   $effect(() => {
     const timer = setInterval(() => {
       now = new Date();
-      if (data.runs.some((run) => !isTerminalRun(run.state))) {
-        void invalidate("garimpo:runs");
+      if (!loadingOlder && data.runs.some((run) => !isTerminalRun(run.state))) {
+        invalidate("garimpo:runs").catch((caught) => {
+          console.error("Refreshing runs failed:", caught);
+        });
       }
     }, REFRESH_MS);
     return () => clearInterval(timer);
@@ -36,7 +79,9 @@
   <div class="flex flex-wrap items-end justify-between gap-4">
     <div>
       <h1 class="text-2xl font-semibold tracking-tight">Runs</h1>
-      <p class="mt-1 text-sm text-zinc-400">The latest runs, newest first.</p>
+      <p class="mt-1 text-sm text-zinc-400">
+        Every run, newest first. Older runs load as you scroll.
+      </p>
     </div>
     <a
       href="/projects"
@@ -47,7 +92,7 @@
     </a>
   </div>
 
-  {#if data.problem}
+  {#if data.problem !== null}
     <p class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
       Could not list runs: {data.problem}
     </p>
@@ -79,5 +124,31 @@
         </tr>
       {/each}
     </DataTable>
+    <div bind:this={sentinel} class="flex flex-col items-center gap-2">
+      {#if data.paging.state === "more"}
+        {#if loadOlderError !== null}
+          <p class="text-xs text-rose-300">{loadOlderError}</p>
+        {/if}
+        <button
+          type="button"
+          onclick={loadOlder}
+          disabled={loadingOlder}
+          class="rounded border border-zinc-700 px-3.5 py-1.5 text-xs text-zinc-300
+                 transition-colors hover:bg-zinc-900 disabled:opacity-50"
+        >
+          {loadingOlder ? "Loading older runs…" : "Load older runs"}
+        </button>
+      {:else if data.paging.state === "capped"}
+        <p class="text-xs text-zinc-500">
+          Showing the latest {data.runs.length} runs (display limit reached).
+        </p>
+      {:else}
+        <p class="text-xs text-zinc-500">
+          {data.runs.length === 1
+            ? "1 run: that's all."
+            : `${data.runs.length} runs: that's all of them.`}
+        </p>
+      {/if}
+    </div>
   {/if}
 </section>

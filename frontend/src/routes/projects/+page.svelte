@@ -34,8 +34,9 @@
     <h1 class="text-2xl font-semibold tracking-tight">Projects</h1>
     <p class="mt-1 text-sm text-zinc-400">
       "Run now" queues
-      <code class="font-mono text-zinc-300">nix flake check -L</code>
-      on a branch head (or a commit you paste) for the next free worker.
+      <code class="font-mono text-zinc-300">nix-eval</code>
+      on a branch head (or a commit you paste) to evaluate flake checks and
+      <code class="font-mono text-zinc-300">ci.toml</code> steps across free workers.
     </p>
   </div>
 
@@ -96,6 +97,14 @@
                          text-[10px] uppercase text-sky-300"
                 >
                   managed in git
+                </span>
+              {/if}
+              {#if project.mode === "shadow"}
+                <span
+                  class="rounded border border-violet-500/40 bg-violet-500/10 px-1.5 py-0.5
+                         font-mono text-[10px] uppercase text-violet-300"
+                >
+                  shadow
                 </span>
               {/if}
               {#if !project.appInstalled}
