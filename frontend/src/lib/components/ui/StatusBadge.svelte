@@ -1,50 +1,96 @@
 <script lang="ts">
   export type StatusTone = "ok" | "error" | "warning" | "info" | "neutral";
+  export type StatusSize = "sm" | "md";
+
+  interface StatusToneStyle {
+    readonly container: string;
+    readonly dot: string;
+  }
+
+  interface StatusSizeStyle {
+    readonly container: string;
+    readonly dot: string;
+    readonly label: string;
+  }
 
   interface Props {
     tone: StatusTone;
     label: string;
     pulse?: boolean;
-    size?: "sm" | "md";
     live?: boolean;
+    size?: StatusSize;
   }
 
-  let { tone, label, pulse = false, size = "md", live = true }: Props = $props();
+  let { tone, label, pulse = false, live = true, size = "md" }: Props = $props();
 
-  const containerTones: Record<StatusTone, string> = {
-    ok: "border-status-ok-border bg-status-ok-bg text-status-ok-text",
-    error: "border-status-error-border bg-status-error-bg text-status-error-text",
-    warning: "border-status-warning-border bg-status-warning-bg text-status-warning-text",
-    info: "border-status-info-border bg-status-info-bg text-status-info-text",
-    neutral: "border-status-neutral-border bg-status-neutral-bg text-status-neutral-text",
+  const toneStyles: Record<StatusTone, StatusToneStyle> = {
+    ok: {
+      container: "border-status-ok-border bg-status-ok-bg text-status-ok-text",
+      dot: "bg-status-ok-dot",
+    },
+    error: {
+      container: "border-status-error-border bg-status-error-bg text-status-error-text",
+      dot: "bg-status-error-dot",
+    },
+    warning: {
+      container: "border-status-warning-border bg-status-warning-bg text-status-warning-text",
+      dot: "bg-status-warning-dot",
+    },
+    info: {
+      container: "border-status-info-border bg-status-info-bg text-status-info-text",
+      dot: "bg-status-info-dot",
+    },
+    neutral: {
+      container: "border-status-neutral-border bg-status-neutral-bg text-status-neutral-text",
+      dot: "bg-status-neutral-dot",
+    },
   };
 
-  const dotTones: Record<StatusTone, string> = {
-    ok: "bg-status-ok-dot",
-    error: "bg-status-error-dot",
-    warning: "bg-status-warning-dot",
-    info: "bg-status-info-dot",
-    neutral: "bg-status-neutral-dot",
+  const sizeStyles: Record<StatusSize, StatusSizeStyle> = {
+    sm: {
+      container: "gap-1.5 px-2.5 py-0.5",
+      dot: "h-1.5 w-1.5",
+      label: "font-mono text-xs font-medium tracking-tight",
+    },
+    md: {
+      container: "gap-2.5 px-3.5 py-1.5",
+      dot: "h-2 w-2",
+      label: "font-mono text-xs font-medium tracking-tight",
+    },
   };
 
-  const sizeClasses = {
-    sm: "gap-1.5 px-2.5 py-0.5 text-xs",
-    md: "gap-2.5 px-3.5 py-1.5 text-xs",
-  } as const;
-
-  const dotSizes = {
-    sm: "h-1.5 w-1.5",
-    md: "h-2 w-2",
-  } as const;
+  const resolved = $derived.by(() => {
+    if (label.trim().length === 0) {
+      throw new Error("Invariant violation: StatusBadge label must be non-empty");
+    }
+    const toneStyle = toneStyles[tone];
+    if (toneStyle === undefined) {
+      throw new Error(`Invariant violation: unknown StatusTone ${String(tone)}`);
+    }
+    const sizeStyle = sizeStyles[size];
+    if (sizeStyle === undefined) {
+      throw new Error(`Invariant violation: unknown StatusSize ${String(size)}`);
+    }
+    return { toneStyle, sizeStyle };
+  });
 </script>
 
 <span
   role={live ? "status" : undefined}
-  class={["inline-flex items-center rounded-full border", sizeClasses[size], containerTones[tone]]}
+  class={[
+    "inline-flex items-center rounded-full border",
+    resolved.sizeStyle.container,
+    resolved.toneStyle.container,
+  ]}
 >
   <span
     aria-hidden="true"
-    class={["shrink-0 rounded-full", dotSizes[size], dotTones[tone], pulse && "animate-pulse"]}
+    class={[
+      "shrink-0 rounded-full",
+      resolved.sizeStyle.dot,
+      resolved.toneStyle.dot,
+      pulse && "animate-pulse",
+    ]}
   ></span>
-  <span class="font-mono font-medium tracking-tight">{label}</span>
+  <span class={resolved.sizeStyle.label}>{label}</span>
 </span>

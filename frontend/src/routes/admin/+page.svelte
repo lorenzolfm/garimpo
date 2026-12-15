@@ -4,24 +4,60 @@
     AdminSubNav,
     AlertBanner,
     Button,
+    DataTable,
     PageHeader,
     SectionHeading,
     StatusBadge,
     SurfaceCard,
+    type DataTableColumns,
+    type StatusTone,
   } from "$lib/components/ui";
   import { formatDuration, formatTimestamp, shortId } from "$lib/format";
   import type { ActionData, PageData } from "./$types";
 
+  type CronState = Extract<PageData["crons"], { status: "ok" }>["items"][number]["state"];
+
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let togglingKey = $state<string | null>(null);
+
+  const cronColumns: DataTableColumns = [
+    { label: "Cron Key" },
+    { label: "Schedule" },
+    { label: "Status" },
+    { label: "Last Changed" },
+    { label: "Action", align: "right" },
+  ];
+
+  const permissionColumns: DataTableColumns = [
+    { label: "RPC Method" },
+    { label: "State" },
+    { label: "Granted" },
+    { label: "Origin / Expiry" },
+  ];
+
+  function assertNever(value: never): never {
+    throw new Error(`Unexpected variant: ${String(value)}`);
+  }
+
+  function cronStatusBadge(state: CronState): { tone: StatusTone; label: string } {
+    if (state.kind === "never_changed") {
+      return { tone: "neutral", label: "Disabled (default)" };
+    }
+    if (state.kind === "changed") {
+      return state.enabled
+        ? { tone: "ok", label: "Enabled" }
+        : { tone: "neutral", label: "Disabled" };
+    }
+    return assertNever(state);
+  }
 </script>
 
 <div class="space-y-8">
   <PageHeader title="Admin & Crons">
     Manage account security settings, inspect permissions, and control background crons.
     {#snippet status()}
-      <AdminSubNav />
+      <AdminSubNav current="/admin" />
     {/snippet}
   </PageHeader>
 
@@ -136,89 +172,67 @@
         <p class="text-sm text-fg-secondary">No background crons are registered.</p>
       </SurfaceCard>
     {:else}
-      <SurfaceCard as="div" padding="none" class="overflow-hidden">
-        <div class="overflow-x-auto">
-          <table class="w-full text-left text-sm">
-            <thead
-              class="border-b border-border-subtle bg-surface-elevated/60 font-mono text-xs
-                     uppercase tracking-wider text-fg-muted"
-            >
-              <tr>
-                <th class="px-4 py-3">Cron Key</th>
-                <th class="px-4 py-3">Schedule</th>
-                <th class="px-4 py-3">Status</th>
-                <th class="px-4 py-3">Last Changed</th>
-                <th class="px-4 py-3 text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-border-subtle">
-              {#each data.crons.items as cron (cron.key)}
-                {@const isEnabled = cron.state.kind === "changed" && cron.state.enabled}
-                <tr class="transition-colors hover:bg-surface-subtle">
-                  <td class="px-4 py-3.5 font-mono text-xs text-fg-primary">{cron.key}</td>
-                  <td class="px-4 py-3.5 font-mono text-xs text-fg-secondary">
-                    every {formatDuration(cron.intervalSeconds)}
-                    <span class="text-fg-muted">/</span>
-                    timeout {formatDuration(cron.timeoutSeconds)}
-                  </td>
-                  <td class="px-4 py-3.5">
-                    {#if isEnabled}
-                      <StatusBadge tone="ok" label="Enabled" size="sm" live={false} />
-                    {:else}
-                      <StatusBadge
-                        tone="neutral"
-                        label={cron.state.kind === "never_changed"
-                          ? "Disabled (default)"
-                          : "Disabled"}
-                        size="sm"
-                        live={false}
-                      />
-                    {/if}
-                  </td>
-                  <td class="px-4 py-3.5 text-xs text-fg-secondary">
-                    {#if cron.state.kind === "never_changed"}
-                      <span class="text-fg-muted">Never changed</span>
-                    {:else}
-                      <div>{formatTimestamp(cron.state.at)}</div>
-                      <div class="font-mono text-[11px] text-fg-muted" title={cron.state.by}>
-                        by {shortId(cron.state.by)}
-                      </div>
-                    {/if}
-                  </td>
-                  <td class="px-4 py-3.5 text-right">
-                    <form
-                      method="POST"
-                      action="?/toggleCron"
-                      use:enhance={() => {
-                        togglingKey = cron.key;
-                        return async ({ update }) => {
-                          togglingKey = null;
-                          await update();
-                        };
-                      }}
-                    >
-                      <input type="hidden" name="key" value={cron.key} />
-                      <input type="hidden" name="enabled" value={isEnabled ? "false" : "true"} />
-                      <Button
-                        type="submit"
-                        variant={isEnabled ? "destructive" : "success"}
-                        size="sm"
-                        disabled={togglingKey === cron.key}
-                      >
-                        {#if togglingKey === cron.key}
-                          Saving...
-                        {:else}
-                          {isEnabled ? "Turn Off" : "Turn On"}
-                        {/if}
-                      </Button>
-                    </form>
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-      </SurfaceCard>
+      <DataTable caption="Background Crons" columns={cronColumns}>
+        {#each data.crons.items as cron (cron.key)}
+          {@const isEnabled = cron.state.kind === "changed" && cron.state.enabled}
+          {@const badge = cronStatusBadge(cron.state)}
+          {@const isToggling = togglingKey === cron.key}
+          <tr class="transition-colors hover:bg-surface-subtle">
+            <td class="px-4 py-3.5 font-mono text-xs text-fg-primary">{cron.key}</td>
+            <td class="px-4 py-3.5 font-mono text-xs text-fg-secondary">
+              every {formatDuration(cron.intervalSeconds)}
+              <span class="text-fg-muted">/</span>
+              timeout {formatDuration(cron.timeoutSeconds)}
+            </td>
+            <td class="px-4 py-3.5">
+              <StatusBadge tone={badge.tone} label={badge.label} size="sm" live={false} />
+            </td>
+            <td class="px-4 py-3.5 text-xs text-fg-secondary">
+              {#if cron.state.kind === "never_changed"}
+                <span class="text-fg-muted">Never changed</span>
+              {:else}
+                <div>{formatTimestamp(cron.state.at)}</div>
+                <div class="font-mono text-[11px] text-fg-muted" title={cron.state.by}>
+                  by {shortId(cron.state.by)}
+                </div>
+              {/if}
+            </td>
+            <td class="px-4 py-3.5 text-right">
+              <form
+                method="POST"
+                action="?/toggleCron"
+                use:enhance={() => {
+                  togglingKey = cron.key;
+                  return async ({ update }) => {
+                    togglingKey = null;
+                    await update();
+                  };
+                }}
+              >
+                <input type="hidden" name="key" value={cron.key} />
+                <input type="hidden" name="enabled" value={isEnabled ? "false" : "true"} />
+                <Button
+                  type="submit"
+                  variant={isEnabled ? "destructive" : "success"}
+                  size="sm"
+                  disabled={isToggling}
+                  aria-label={isToggling
+                    ? `Saving... cron ${cron.key}`
+                    : isEnabled
+                      ? `Turn Off cron ${cron.key}`
+                      : `Turn On cron ${cron.key}`}
+                >
+                  {#if isToggling}
+                    Saving...
+                  {:else}
+                    {isEnabled ? "Turn Off" : "Turn On"}
+                  {/if}
+                </Button>
+              </form>
+            </td>
+          </tr>
+        {/each}
+      </DataTable>
     {/if}
   </section>
 
@@ -254,54 +268,37 @@
           Showing the first {data.permissions.items.length} grants; more records exist.
         </AlertBanner>
       {/if}
-      <SurfaceCard as="div" padding="none" class="overflow-hidden">
-        <div class="overflow-x-auto">
-          <table class="w-full text-left text-sm">
-            <thead
-              class="border-b border-border-subtle bg-surface-elevated/60 font-mono text-xs
-                     uppercase tracking-wider text-fg-muted"
-            >
-              <tr>
-                <th class="px-4 py-3">RPC Method</th>
-                <th class="px-4 py-3">State</th>
-                <th class="px-4 py-3">Granted</th>
-                <th class="px-4 py-3">Origin / Expiry</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-border-subtle">
-              {#each data.permissions.items as perm, idx (`${idx}:${perm.method}`)}
-                <tr class="transition-colors hover:bg-surface-subtle">
-                  <td class="px-4 py-3 font-mono text-xs text-fg-primary">{perm.method}</td>
-                  <td class="px-4 py-3">
-                    {#if perm.status.kind === "active"}
-                      <StatusBadge tone="ok" label="Active" size="sm" live={false} />
-                    {:else if perm.status.kind === "revoked"}
-                      <StatusBadge tone="error" label="Revoked" size="sm" live={false} />
-                    {:else}
-                      <StatusBadge tone="neutral" label="Expired" size="sm" live={false} />
-                    {/if}
-                  </td>
-                  <td class="px-4 py-3 text-xs text-fg-secondary">
-                    {formatTimestamp(perm.grantedAt)}
-                  </td>
-                  <td class="px-4 py-3 text-xs text-fg-secondary">
-                    {#if perm.granter.kind === "at_creation"}
-                      Granted at creation (no expiry)
-                    {:else}
-                      <span title={perm.granter.by}>By {shortId(perm.granter.by)}</span>
-                      {#if perm.granter.expiresAt}
-                        &middot; expires {formatTimestamp(perm.granter.expiresAt)}
-                      {:else}
-                        &middot; no expiry
-                      {/if}
-                    {/if}
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-      </SurfaceCard>
+      <DataTable caption="Granted Permissions" columns={permissionColumns}>
+        {#each data.permissions.items as perm, idx (`${idx}:${perm.method}`)}
+          <tr class="transition-colors hover:bg-surface-subtle">
+            <td class="px-4 py-3 font-mono text-xs text-fg-primary">{perm.method}</td>
+            <td class="px-4 py-3">
+              {#if perm.status.kind === "active"}
+                <StatusBadge tone="ok" label="Active" size="sm" live={false} />
+              {:else if perm.status.kind === "revoked"}
+                <StatusBadge tone="error" label="Revoked" size="sm" live={false} />
+              {:else}
+                <StatusBadge tone="neutral" label="Expired" size="sm" live={false} />
+              {/if}
+            </td>
+            <td class="px-4 py-3 text-xs text-fg-secondary">
+              {formatTimestamp(perm.grantedAt)}
+            </td>
+            <td class="px-4 py-3 text-xs text-fg-secondary">
+              {#if perm.granter.kind === "at_creation"}
+                Granted at creation (no expiry)
+              {:else}
+                <span title={perm.granter.by}>By {shortId(perm.granter.by)}</span>
+                {#if perm.granter.expiresAt}
+                  &middot; expires {formatTimestamp(perm.granter.expiresAt)}
+                {:else}
+                  &middot; no expiry
+                {/if}
+              {/if}
+            </td>
+          </tr>
+        {/each}
+      </DataTable>
     {/if}
   </section>
 </div>

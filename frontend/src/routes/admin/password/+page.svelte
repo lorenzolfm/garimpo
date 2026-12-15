@@ -28,7 +28,7 @@
     Choose a new passphrase of at least 15 characters.
     {#snippet status()}
       {#if !data.mustChangePassword}
-        <AdminSubNav />
+        <AdminSubNav current="/admin/password" />
       {/if}
     {/snippet}
   </PageHeader>

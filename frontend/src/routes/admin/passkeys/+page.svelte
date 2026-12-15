@@ -35,7 +35,21 @@
   let addError = $state<string | null>(null);
   let addSuccess = $state<string | null>(null);
 
-  let openRemoveId = $state<string | null>(null);
+  type RemoveDisclosureOverride =
+    | { readonly forForm: ActionData; readonly state: "closed" }
+    | { readonly forForm: ActionData; readonly state: "open"; readonly credentialId: string };
+
+  let removeOverride = $state.raw<RemoveDisclosureOverride | null>(null);
+  const activeRemoveId = $derived.by((): string | null => {
+    if (removeOverride !== null && removeOverride.forForm === form) {
+      return removeOverride.state === "open" ? removeOverride.credentialId : null;
+    }
+    if (form?.removed) {
+      return null;
+    }
+    const serverCredentialId = form?.removeCredentialId;
+    return serverCredentialId ? serverCredentialId : null;
+  });
   let removeSecondFactorKind = $state<"none" | "totp" | "recovery">("none");
   let removing = $state(false);
 
@@ -43,14 +57,11 @@
     if (!data.passkeys.ok || data.passkeys.items.length === 0) {
       stepUpKind = "password";
     }
-    if (form?.removeCredentialId) {
-      openRemoveId = form.removeCredentialId;
-    }
+  });
+
+  $effect(() => {
     if (form?.removeSecondFactorKind) {
       removeSecondFactorKind = form.removeSecondFactorKind;
-    }
-    if (form?.removed) {
-      openRemoveId = null;
     }
   });
 
@@ -142,7 +153,7 @@
   <PageHeader title="Passkeys">
     Register WebAuthn passkeys for passwordless sign-in and step-up verification.
     {#snippet status()}
-      <AdminSubNav />
+      <AdminSubNav current="/admin/passkeys" />
     {/snippet}
   </PageHeader>
 
@@ -167,6 +178,8 @@
       <SurfaceCard as="div" padding="none" class="overflow-hidden">
         <ul class="divide-y divide-border-subtle">
           {#each data.passkeys.items as passkey (passkey.credentialId)}
+            {@const isRemoveOpen = activeRemoveId === passkey.credentialId}
+            {@const removeFormId = `rm-form-${passkey.credentialId}`}
             <li class="space-y-3 p-5">
               <div class="flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -178,25 +191,33 @@
                 </div>
                 <Button
                   type="button"
-                  variant={openRemoveId === passkey.credentialId ? "secondary" : "destructive"}
+                  variant={isRemoveOpen ? "secondary" : "destructive"}
                   size="sm"
+                  aria-expanded={isRemoveOpen}
+                  aria-controls={removeFormId}
+                  aria-label={isRemoveOpen
+                    ? `Cancel removing passkey ${passkey.name}`
+                    : `Remove passkey ${passkey.name}`}
                   onclick={() => {
-                    openRemoveId =
-                      openRemoveId === passkey.credentialId ? null : passkey.credentialId;
+                    removeOverride = isRemoveOpen
+                      ? { forForm: form, state: "closed" }
+                      : { forForm: form, state: "open", credentialId: passkey.credentialId };
                   }}
                 >
-                  {openRemoveId === passkey.credentialId ? "Cancel" : "Remove"}
+                  {isRemoveOpen ? "Cancel" : "Remove"}
                 </Button>
               </div>
 
-              {#if openRemoveId === passkey.credentialId}
+              {#if isRemoveOpen}
                 <form
+                  id={removeFormId}
                   method="POST"
                   action="?/remove"
                   use:enhance={() => {
                     removing = true;
                     return async ({ update }) => {
                       removing = false;
+                      removeOverride = null;
                       await update();
                     };
                   }}

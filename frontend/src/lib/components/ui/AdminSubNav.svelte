@@ -14,7 +14,16 @@
     { href: "/admin/passkeys", label: "Passkeys" },
   ] as const;
 
-  const activeRoute = $derived(current ?? page.route?.id ?? null);
+  const activeRoute = $derived.by((): string | null => {
+    if (current !== undefined) {
+      return current;
+    }
+    try {
+      return page.route?.id ?? null;
+    } catch {
+      return null;
+    }
+  });
 </script>
 
 <nav class="flex flex-wrap items-center gap-2 text-xs" aria-label="Admin sections">

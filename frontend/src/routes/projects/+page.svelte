@@ -180,7 +180,6 @@
             <form
               method="POST"
               action="?/run"
-              class="flex flex-wrap items-end gap-2"
               use:enhance={() => {
                 pending = project.id;
                 return async ({ update }) => {
@@ -190,34 +189,40 @@
               }}
             >
               <input type="hidden" name="projectId" value={project.id} />
-              <TextInput
-                id={`branch-${project.id}`}
-                name="branch"
-                label="branch"
-                value="main"
-                required
-                size="sm"
-                mono
-                class="w-32"
-              />
-              <TextInput
-                id={`sha-${project.id}`}
-                name="sha"
-                label="commit (optional)"
-                placeholder="branch head"
-                pattern={"[0-9a-fA-F]{40}"}
-                size="sm"
-                mono
-                class="w-44"
-              />
-              <Button
-                type="submit"
-                variant="primary"
-                size="sm"
-                disabled={pending !== null || !project.enabled || !project.appVisible}
-              >
-                {pending === project.id ? "Queuing…" : "Run now"}
-              </Button>
+              <fieldset class="flex min-w-0 flex-wrap items-end gap-2 border-0 p-0">
+                <legend class="sr-only">Run {project.slug}</legend>
+                <TextInput
+                  id={`branch-${project.id}`}
+                  name="branch"
+                  label="branch"
+                  value="main"
+                  required
+                  size="sm"
+                  mono
+                  class="w-32"
+                />
+                <TextInput
+                  id={`sha-${project.id}`}
+                  name="sha"
+                  label="commit (optional)"
+                  placeholder="branch head"
+                  pattern={"[0-9a-fA-F]{40}"}
+                  size="sm"
+                  mono
+                  class="w-44"
+                />
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="sm"
+                  disabled={pending !== null || !project.enabled || !project.appVisible}
+                  aria-label={pending === project.id
+                    ? `Queuing… ${project.slug}`
+                    : `Run now for ${project.slug}`}
+                >
+                  {pending === project.id ? "Queuing…" : "Run now"}
+                </Button>
+              </fieldset>
             </form>
           </li>
         {/each}

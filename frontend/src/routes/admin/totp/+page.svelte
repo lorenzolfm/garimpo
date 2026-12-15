@@ -65,7 +65,7 @@
   <PageHeader title="Two-Factor Authentication (TOTP)">
     Protect password sign-ins and sensitive actions with an authenticator app.
     {#snippet status()}
-      <AdminSubNav />
+      <AdminSubNav current="/admin/totp" />
     {/snippet}
   </PageHeader>
 

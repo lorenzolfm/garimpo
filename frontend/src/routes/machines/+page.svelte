@@ -1,11 +1,29 @@
 <script lang="ts">
   import { invalidate } from "$app/navigation";
-  import { AlertBanner, PageHeader, StatusBadge, SurfaceCard } from "$lib/components/ui";
+  import {
+    AlertBanner,
+    DataTable,
+    PageHeader,
+    StatusBadge,
+    SurfaceCard,
+    type DataTableColumns,
+  } from "$lib/components/ui";
   import { formatMib, workerStatusTone } from "$lib/machines";
   import { formatTime } from "$lib/runs";
   import type { PageData } from "./$types";
 
   const REFRESH_MS = 5_000;
+
+  const machineColumns: DataTableColumns = [
+    { label: "machine" },
+    { label: "status" },
+    { label: "platform" },
+    { label: "hardware" },
+    { label: "slots" },
+    { label: "labels" },
+    { label: "capabilities" },
+    { label: "last heartbeat" },
+  ];
 
   let { data }: { data: PageData } = $props();
 
@@ -41,65 +59,42 @@
       </p>
     </SurfaceCard>
   {:else}
-    <SurfaceCard as="section" padding="none" class="overflow-hidden">
-      <div class="overflow-x-auto">
-        <table class="w-full text-left text-sm">
-          <thead
-            class="border-b border-border-subtle bg-surface-elevated/60 font-mono text-[11px]
-                   uppercase tracking-wider text-fg-muted"
-          >
-            <tr>
-              <th class="px-4 py-3">machine</th>
-              <th class="px-4 py-3">status</th>
-              <th class="px-4 py-3">platform</th>
-              <th class="px-4 py-3">hardware</th>
-              <th class="px-4 py-3">slots</th>
-              <th class="px-4 py-3">labels</th>
-              <th class="px-4 py-3">capabilities</th>
-              <th class="px-4 py-3">last heartbeat</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-border-subtle">
-            {#each data.workers as worker (worker.id)}
-              <tr class="transition-colors hover:bg-surface-subtle">
-                <td class="px-4 py-3 font-mono font-semibold text-fg-primary">{worker.name}</td>
-                <td class="px-4 py-3">
-                  <div class="flex flex-wrap items-center gap-1.5">
-                    <StatusBadge
-                      tone={workerStatusTone(worker.status)}
-                      label={worker.status}
-                      size="sm"
-                      live={false}
-                    />
-                    {#if worker.paused}
-                      <StatusBadge tone="neutral" label="paused" size="sm" live={false} />
-                    {/if}
-                  </div>
-                </td>
-                <td class="px-4 py-3 font-mono text-xs text-fg-primary">
-                  {worker.os}/{worker.arch}
-                </td>
-                <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
-                  {worker.cpuCores}c · {formatMib(worker.memoryMib)} · {formatMib(
-                    worker.diskFreeMib,
-                  )}
-                  free
-                </td>
-                <td class="px-4 py-3 font-mono text-xs text-fg-primary">{worker.maxConcurrency}</td>
-                <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
-                  {worker.labels.length > 0 ? worker.labels.join(", ") : "—"}
-                </td>
-                <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
-                  {worker.capabilities.length > 0 ? worker.capabilities.join(", ") : "—"}
-                </td>
-                <td class="px-4 py-3 text-xs text-fg-secondary">
-                  {formatTime(worker.lastHeartbeatAt)}
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-    </SurfaceCard>
+    <DataTable caption="Machines" columns={machineColumns} density="compact">
+      {#each data.workers as worker (worker.id)}
+        <tr class="transition-colors hover:bg-surface-subtle">
+          <td class="px-4 py-2.5 font-mono font-semibold text-fg-primary">{worker.name}</td>
+          <td class="px-4 py-2.5">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <StatusBadge
+                tone={workerStatusTone(worker.status)}
+                label={worker.status}
+                size="sm"
+                live={false}
+              />
+              {#if worker.paused}
+                <StatusBadge tone="neutral" label="paused" size="sm" live={false} />
+              {/if}
+            </div>
+          </td>
+          <td class="px-4 py-2.5 font-mono text-xs text-fg-primary">
+            {worker.os}/{worker.arch}
+          </td>
+          <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+            {worker.cpuCores}c · {formatMib(worker.memoryMib)} · {formatMib(worker.diskFreeMib)}
+            free
+          </td>
+          <td class="px-4 py-2.5 font-mono text-xs text-fg-primary">{worker.maxConcurrency}</td>
+          <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+            {worker.labels.length > 0 ? worker.labels.join(", ") : "—"}
+          </td>
+          <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+            {worker.capabilities.length > 0 ? worker.capabilities.join(", ") : "—"}
+          </td>
+          <td class="px-4 py-2.5 text-xs text-fg-secondary">
+            {formatTime(worker.lastHeartbeatAt)}
+          </td>
+        </tr>
+      {/each}
+    </DataTable>
   {/if}
 </div>
