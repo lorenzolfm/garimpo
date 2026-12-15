@@ -4176,7 +4176,9 @@ fn spawn_fake_nix_daemon(
 fn write_nix_eval_jobs_script(path: &std::path::Path, body: &str) {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let script = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\n{body}");
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  --help) exit 0 ;;\n  --version) exit 1 ;;\nesac\n{body}"
+    );
     std::fs::write(path, script).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }

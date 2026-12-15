@@ -149,7 +149,7 @@
 <section class="space-y-6">
   <div class="flex flex-wrap items-start justify-between gap-4">
     <div class="space-y-1">
-      <a href="/runs" class="text-xs text-zinc-500 hover:text-zinc-300">← Runs</a>
+      <a href="/runs" class="text-xs text-fg-secondary hover:text-zinc-300">← Runs</a>
       <h1 class="flex flex-wrap items-center gap-3 text-2xl font-semibold tracking-tight">
         Run #{run.id}
         <span class={`rounded border px-2 py-0.5 font-mono text-sm ${stateTone(run.state)}`}>
@@ -179,7 +179,7 @@
         {/if}
         · {run.trigger} by {run.actor}
       </p>
-      <p class="text-xs text-zinc-500">
+      <p class="text-xs text-fg-muted">
         created {formatTime(run.createdAt)} · took {formatDuration(
           run.startedAt,
           run.finishedAt,
@@ -199,7 +199,7 @@
     </div>
 
     <div class="flex items-center gap-3">
-      <span class="font-mono text-xs text-zinc-500" aria-live="polite">
+      <span class="font-mono text-xs text-fg-muted" aria-live="polite">
         {#if connection === "live"}
           <span class="text-emerald-400">●</span> live
         {:else if connection === "retrying"}
@@ -250,7 +250,7 @@
             <span class="font-mono text-xs text-zinc-400">exit {job.exitCode}</span>
           {/if}
         </div>
-        <div class="font-mono text-xs text-zinc-500">
+        <div class="font-mono text-xs text-fg-muted">
           attempt {job.attempt}/{job.maxAttempts}
           {#if job.workerId}· worker {job.workerId}{/if}
           · {formatDuration(job.startedAt, job.finishedAt, now)}
@@ -266,7 +266,7 @@
         class={LOG_CLASS}
         aria-label={`log of ${job.name}`}>{#if log}{#each log.segments as part, i (i)}<span
               class={streamClass(part.stream)}>{part.text}</span
-            >{/each}{:else}<span class="text-zinc-600">{placeholder(job.state)}</span>{/if}</pre>
+            >{/each}{:else}<span class="text-fg-muted">{placeholder(job.state)}</span>{/if}</pre>
     </article>
   {/each}
 </section>
