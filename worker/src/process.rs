@@ -2,10 +2,16 @@ use tokio::io::AsyncReadExt as _;
 
 pub const TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 pub const STDERR_TAIL_BYTES_MAX: usize = 64 * 1024;
+const STDERR_TAIL_CAP: std::num::NonZeroUsize =
+    match std::num::NonZeroUsize::new(STDERR_TAIL_BYTES_MAX) {
+        Some(cap) => cap,
+        None => unreachable!(),
+    };
 const READ_BYTES: usize = 16 * 1024;
 const READERS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-const _: () = assert!(STDERR_TAIL_BYTES_MAX > 0);
+const _: () = assert!(STDERR_TAIL_CAP.get() == STDERR_TAIL_BYTES_MAX);
+const _: () = assert!(!READERS_WAIT.is_zero());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopCause {
@@ -97,21 +103,24 @@ pub(crate) fn signal_group(group: rustix::process::Pid, signal: rustix::process:
     }
 }
 
-fn push_bounded_tail(tail: &mut Vec<u8>, bytes: &[u8], cap: usize) {
-    if cap == 0 || bytes.is_empty() {
+fn push_bounded_tail(tail: &mut Vec<u8>, bytes: &[u8], cap: std::num::NonZeroUsize) {
+    let limit = cap.get();
+    assert!(tail.len() <= limit, "tail buffer exceeded its bound before push");
+    if bytes.is_empty() {
         return;
     }
-    if bytes.len() >= cap {
+    if bytes.len() >= limit {
         tail.clear();
-        tail.extend_from_slice(&bytes[bytes.len() - cap..]);
+        tail.extend_from_slice(&bytes[bytes.len() - limit..]);
     } else {
-        tail.extend_from_slice(bytes);
-        if tail.len() > cap {
-            let excess = tail.len() - cap;
+        let keep = limit - bytes.len();
+        if tail.len() > keep {
+            let excess = tail.len() - keep;
             tail.drain(..excess);
         }
+        tail.extend_from_slice(bytes);
     }
-    assert!(tail.len() <= cap);
+    assert!(tail.len() <= limit, "tail buffer exceeded its bound after push");
 }
 
 async fn read_into(
@@ -119,17 +128,20 @@ async fn read_into(
     stream: crate::upload::Stream,
     logs: crate::upload::Sender,
     masker: std::sync::Arc<crate::secrets::SecretMasker>,
-    tail_cap: usize,
+    tail_cap: Option<std::num::NonZeroUsize>,
 ) -> Vec<u8> {
     let mut stream_masker = masker.new_stream();
     let mut buffer = zeroize::Zeroizing::new(vec![0_u8; READ_BYTES]);
-    let mut tail = Vec::with_capacity(tail_cap.min(READ_BYTES));
+    let mut tail =
+        tail_cap.map_or_else(Vec::new, |cap| Vec::with_capacity(cap.get().min(READ_BYTES)));
     loop {
         match reader.read(&mut buffer).await {
             Ok(0) => break,
             Ok(read) => {
                 let redacted = stream_masker.push(&buffer[..read]);
-                push_bounded_tail(&mut tail, &redacted, tail_cap);
+                if let Some(cap) = tail_cap {
+                    push_bounded_tail(&mut tail, &redacted, cap);
+                }
                 logs.send(stream, redacted).await;
             },
             Err(error) => {
@@ -139,9 +151,55 @@ async fn read_into(
         }
     }
     let final_bytes = stream_masker.finish();
-    push_bounded_tail(&mut tail, &final_bytes, tail_cap);
+    if let Some(cap) = tail_cap {
+        push_bounded_tail(&mut tail, &final_bytes, cap);
+    }
     logs.send(stream, final_bytes).await;
+    assert!(tail.len() <= tail_cap.map_or(0, std::num::NonZeroUsize::get));
     tail
+}
+
+async fn drain_readers(
+    mut stdout_reader: Option<tokio::task::JoinHandle<Vec<u8>>>,
+    mut stderr_reader: Option<tokio::task::JoinHandle<Vec<u8>>>,
+    wait: std::time::Duration,
+) -> Vec<u8> {
+    assert!(!wait.is_zero(), "reader drain timeout must be positive");
+    let mut stdout_done = stdout_reader.is_none();
+    let mut stderr_done = stderr_reader.is_none();
+    let mut stderr_tail = Vec::new();
+    let timed_out = tokio::time::timeout(wait, async {
+        let wait_stdout = async {
+            if let Some(handle) = stdout_reader.as_mut() {
+                if let Err(error) = handle.await {
+                    tracing::warn!(%error, "stdout reader task failed");
+                }
+                stdout_done = true;
+            }
+        };
+        let wait_stderr = async {
+            if let Some(handle) = stderr_reader.as_mut() {
+                match handle.await {
+                    Ok(tail) => stderr_tail = tail,
+                    Err(error) => tracing::warn!(%error, "stderr reader task failed"),
+                }
+                stderr_done = true;
+            }
+        };
+        tokio::join!(wait_stdout, wait_stderr);
+    })
+    .await
+    .is_err();
+    if timed_out {
+        tracing::warn!("a job's output stayed open after its process group was killed");
+        if !stdout_done && let Some(handle) = stdout_reader.take() {
+            handle.abort();
+        }
+        if !stderr_done && let Some(handle) = stderr_reader.take() {
+            handle.abort();
+        }
+    }
+    stderr_tail
 }
 
 async fn terminate(group: rustix::process::Pid, child: &mut tokio::process::Child) {
@@ -182,16 +240,16 @@ pub async fn run(step: &Step<'_>, logs: &crate::upload::Sender, stopper: &mut St
     let Some(group) = group else {
         return StepEnd::WaitFailed(std::io::Error::other("the spawned job has no pid"));
     };
-    let mut stdout_reader = child.stdout.take().map(|stdout| {
-        tokio::spawn(read_into(stdout, step.stdout, logs.clone(), step.masker.clone(), 0))
+    let stdout_reader = child.stdout.take().map(|stdout| {
+        tokio::spawn(read_into(stdout, step.stdout, logs.clone(), step.masker.clone(), None))
     });
-    let mut stderr_reader = child.stderr.take().map(|stderr| {
+    let stderr_reader = child.stderr.take().map(|stderr| {
         tokio::spawn(read_into(
             stderr,
             step.stderr,
             logs.clone(),
             step.masker.clone(),
-            STDERR_TAIL_BYTES_MAX,
+            Some(STDERR_TAIL_CAP),
         ))
     });
     let raw_end = tokio::select! {
@@ -205,28 +263,7 @@ pub async fn run(step: &Step<'_>, logs: &crate::upload::Sender, stopper: &mut St
         },
     };
     signal_group(group, rustix::process::Signal::KILL);
-    let stderr_tail = if let Ok(tail) = tokio::time::timeout(READERS_WAIT, async {
-        if let Some(handle) = stdout_reader.take() {
-            drop(handle.await);
-        }
-        match stderr_reader.take() {
-            Some(handle) => handle.await.unwrap_or_default(),
-            None => Vec::new(),
-        }
-    })
-    .await
-    {
-        tail
-    } else {
-        tracing::warn!("a job's output stayed open after its process group was killed");
-        if let Some(handle) = stdout_reader.take() {
-            handle.abort();
-        }
-        if let Some(handle) = stderr_reader.take() {
-            handle.abort();
-        }
-        Vec::new()
-    };
+    let stderr_tail = drain_readers(stdout_reader, stderr_reader, READERS_WAIT).await;
     match raw_end {
         Ok(status) => StepEnd::Exited { status, stderr_tail },
         Err(end) => end,
@@ -269,5 +306,45 @@ mod tests {
             log.extend_from_slice(&bytes);
         }
         assert_eq!(String::from_utf8(log).unwrap(), "token [REDACTED] done\n");
+    }
+
+    #[test]
+    fn push_bounded_tail_keeps_most_recent_bytes_within_cap() {
+        let cap = std::num::NonZeroUsize::new(8).unwrap();
+        let mut tail = Vec::new();
+        crate::process::push_bounded_tail(&mut tail, b"", cap);
+        assert_eq!(tail, b"");
+        crate::process::push_bounded_tail(&mut tail, b"abcd", cap);
+        assert_eq!(tail, b"abcd");
+        crate::process::push_bounded_tail(&mut tail, b"efgh", cap);
+        assert_eq!(tail, b"abcdefgh");
+        crate::process::push_bounded_tail(&mut tail, b"ij", cap);
+        assert_eq!(tail, b"cdefghij");
+        crate::process::push_bounded_tail(&mut tail, b"0123456789", cap);
+        assert_eq!(tail, b"23456789");
+    }
+
+    #[tokio::test]
+    async fn drain_readers_aborts_stuck_stdout_and_preserves_finished_stderr_tail() {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let stdout_handle = tokio::spawn(async move {
+            let _guard = done_tx;
+            std::future::pending::<Vec<u8>>().await
+        });
+        let stderr_handle = tokio::spawn(async { b"error: Nix daemon disconnected".to_vec() });
+        let tail = crate::process::drain_readers(
+            Some(stdout_handle),
+            Some(stderr_handle),
+            std::time::Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(tail, b"error: Nix daemon disconnected");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), done_rx)
+                .await
+                .unwrap()
+                .is_err(),
+            "stuck stdout reader task must be aborted on timeout"
+        );
     }
 }

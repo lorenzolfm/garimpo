@@ -142,7 +142,12 @@ impl Context {
         let Some(daemon) = self.nix_daemon.as_ref() else {
             return true;
         };
-        match daemon.probe().await {
+        let probed = tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => return false,
+            result = daemon.probe() => result,
+        };
+        match probed {
             Ok(()) => {
                 if self.nix_daemon_health.record_available() {
                     tracing::info!(

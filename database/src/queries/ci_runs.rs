@@ -1847,6 +1847,12 @@ async fn complete_infra_failed_job(
         return Ok(CompleteJobOutcome::StaleLease);
     };
     let active = JobRecord::from_row(active_row)?;
+    assert_eq!(
+        run_row.state,
+        crate::types::ci::RunState::Running,
+        "active lease for job {} must belong to a running run",
+        *job_id,
+    );
     assert!(*active.attempt > 0, "active lease must have positive attempt");
     assert!(
         *active.attempt <= active.max_attempts.get(),
@@ -1861,7 +1867,8 @@ async fn complete_infra_failed_job(
         .filter(
             crate::schema::jobs::state
                 .eq_any([crate::types::ci::JobState::Leased, crate::types::ci::JobState::Running]),
-        );
+        )
+        .filter(crate::schema::jobs::lease_expires_at.gt(now));
     if *active.attempt < active.max_attempts.get() {
         let requeued: JobRow = diesel::update(target)
             .set((
@@ -1918,23 +1925,23 @@ pub async fn complete_job(
     else {
         return Ok(CompleteJobOutcome::StaleLease);
     };
-    if let JobCompletion::InfraFailed { summary_markdown } = completion {
-        return complete_infra_failed_job(
-            connection,
-            run_row,
-            worker_id,
-            job_id,
-            lease_id,
-            summary_markdown.as_ref(),
-        )
-        .await;
-    }
     let (target_state, exit_code, summary_markdown, allowed_states): (
         crate::types::ci::JobState,
         Option<i32>,
         Option<&crate::types::ci::SummaryMarkdown>,
         &[crate::types::ci::JobState],
     ) = match completion {
+        JobCompletion::InfraFailed { summary_markdown } => {
+            return complete_infra_failed_job(
+                connection,
+                run_row,
+                worker_id,
+                job_id,
+                lease_id,
+                summary_markdown.as_ref(),
+            )
+            .await;
+        },
         JobCompletion::Succeeded { summary_markdown } => (
             crate::types::ci::JobState::Succeeded,
             Some(0),
@@ -1959,9 +1966,6 @@ pub async fn complete_job(
             summary_markdown.as_ref(),
             &[crate::types::ci::JobState::Leased, crate::types::ci::JobState::Running],
         ),
-        JobCompletion::InfraFailed { .. } => {
-            unreachable!("InfraFailed completion is handled above")
-        },
     };
     assert_ne!(allowed_states, []);
     let updated: Option<JobRow> = diesel::update(

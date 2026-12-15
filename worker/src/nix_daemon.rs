@@ -32,12 +32,23 @@ impl std::fmt::Display for DaemonProbeError {
             Self::HandshakeIo { path, source } => {
                 write!(formatter, "Nix daemon handshake failed at {}: {source}", path.display())
             },
-            Self::TimedOut { path, timeout } => write!(
-                formatter,
-                "Nix daemon at {} did not answer within {}s",
-                path.display(),
-                timeout.as_secs()
-            ),
+            Self::TimedOut { path, timeout } => {
+                if timeout.subsec_millis() == 0 && timeout.as_secs() > 0 {
+                    write!(
+                        formatter,
+                        "Nix daemon at {} did not answer within {}s",
+                        path.display(),
+                        timeout.as_secs()
+                    )
+                } else {
+                    write!(
+                        formatter,
+                        "Nix daemon at {} did not answer within {}ms",
+                        path.display(),
+                        timeout.as_millis()
+                    )
+                }
+            },
             Self::InvalidMagic { path, magic } => write!(
                 formatter,
                 "Nix daemon at {} answered with unexpected magic 0x{magic:016x}",
@@ -91,7 +102,8 @@ impl DaemonSocket {
     #[must_use]
     pub fn resolve(nix_remote: Option<&str>) -> Option<Self> {
         match nix_remote.map(str::trim) {
-            None | Some("" | "daemon") => {
+            None | Some("") => Self::from_path(std::path::PathBuf::from(DEFAULT_SOCKET_PATH)),
+            Some(remote) if remote == "daemon" || remote.starts_with("daemon?") => {
                 Self::from_path(std::path::PathBuf::from(DEFAULT_SOCKET_PATH))
             },
             Some(_) => Self::resolve_explicit_unix(nix_remote),
@@ -119,6 +131,7 @@ impl DaemonSocket {
         &self,
         timeout: std::time::Duration,
     ) -> Result<(), DaemonProbeError> {
+        assert!(self.path.is_absolute(), "Nix daemon socket path must be absolute");
         assert!(!timeout.is_zero(), "Nix daemon probe timeout must be positive");
         let path = &self.path;
         let check =
@@ -173,6 +186,7 @@ pub struct DaemonHealth {
 impl DaemonHealth {
     #[must_use]
     pub fn record_unavailable(&self, reason: &str, now: tokio::time::Instant) -> bool {
+        assert!(!reason.is_empty(), "Nix daemon unavailable reason must not be empty");
         let mut guard = self.unavailable.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match guard.as_mut() {
             Some(state)
@@ -210,7 +224,9 @@ pub enum NixDaemonFailure {
 impl NixDaemonFailure {
     #[must_use]
     pub fn summary(&self, command: &str, elapsed: &str) -> String {
-        match self {
+        assert!(!command.is_empty(), "command must not be empty");
+        assert!(!elapsed.is_empty(), "elapsed must not be empty");
+        let raw = match self {
             Self::Unreachable(detail) => format!(
                 "Infrastructure failure: Nix daemon could not be reached during `{command}` after \
                  {elapsed}: {detail}"
@@ -219,40 +235,87 @@ impl NixDaemonFailure {
                 "Infrastructure failure: Nix daemon disconnected during `{command}` after \
                  {elapsed}: {detail}"
             ),
-        }
+        };
+        let sanitized = if raw.contains('\0') { raw.replace('\0', "") } else { raw };
+        let summary = if sanitized.len() <= crate::secrets::CHECK_RUN_MAX_BYTES {
+            sanitized
+        } else {
+            let end = crate::secrets::floor_char_boundary(
+                &sanitized,
+                crate::secrets::CHECK_RUN_MAX_BYTES,
+            );
+            sanitized[..end].to_owned()
+        };
+        assert_ne!(summary, "");
+        assert!(!summary.contains('\0'));
+        assert!(summary.len() <= crate::secrets::CHECK_RUN_MAX_BYTES);
+        summary
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StderrClassification {
+    Definite(NixDaemonFailure),
+    PossibleIpcIoError(String),
+    None,
 }
 
 fn strip_nix_error_prefix(trimmed: &str) -> Option<&str> {
     trimmed.strip_prefix("error: ").or_else(|| trimmed.strip_prefix("error (ignored): "))
 }
 
-fn truncate_detail(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() <= DETAIL_MAX_BYTES {
-        return trimmed.to_owned();
+fn is_derivation_log_line(trimmed: &str) -> bool {
+    if trimmed.starts_with('>') {
+        return true;
     }
-    let end = crate::secrets::floor_char_boundary(trimmed, DETAIL_MAX_BYTES);
-    assert!(end <= DETAIL_MAX_BYTES);
-    trimmed[..end].to_owned()
+    trimmed
+        .split_once("> ")
+        .is_some_and(|(prefix, _)| !prefix.is_empty() && !prefix.chars().any(char::is_whitespace))
+}
+
+fn sanitize_detail(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(DETAIL_MAX_BYTES));
+    for ch in raw.trim().chars() {
+        let mapped = match ch {
+            '\t' | '\r' => Some(' '),
+            ch if ch.is_control() => None,
+            ch => Some(ch),
+        };
+        let Some(mapped) = mapped else {
+            continue;
+        };
+        if cleaned.len() + mapped.len_utf8() > DETAIL_MAX_BYTES {
+            break;
+        }
+        cleaned.push(mapped);
+    }
+    let trimmed = cleaned.trim().to_owned();
+    assert!(!trimmed.contains('\0'));
+    assert!(trimmed.len() <= DETAIL_MAX_BYTES);
+    trimmed
 }
 
 #[must_use]
-pub fn classify_stderr(stderr_tail: &[u8]) -> Option<NixDaemonFailure> {
+pub fn classify_stderr_outcome(stderr_tail: &[u8]) -> StderrClassification {
     if stderr_tail.is_empty() {
-        return None;
+        return StderrClassification::None;
     }
     let decoded = String::from_utf8_lossy(stderr_tail);
     let cleaned = crate::secrets::strip_ansi(&decoded);
+    let mut possible_ipc_error: Option<String> = None;
     for line in cleaned.lines().rev() {
         let trimmed = line.trim();
         if let Some(body) = strip_nix_error_prefix(trimmed) {
             let lower = body.to_ascii_lowercase();
             if lower.contains("cannot connect to socket at ") {
-                return Some(NixDaemonFailure::Unreachable(truncate_detail(body)));
+                return StderrClassification::Definite(NixDaemonFailure::Unreachable(
+                    sanitize_detail(body),
+                ));
             }
             if lower.contains("nix daemon disconnected unexpectedly") {
-                return Some(NixDaemonFailure::Disconnected(truncate_detail(body)));
+                return StderrClassification::Definite(NixDaemonFailure::Disconnected(
+                    sanitize_detail(body),
+                ));
             }
             if lower.contains("cannot open connection to remote store ")
                 && (lower.contains("'daemon'")
@@ -260,36 +323,45 @@ pub fn classify_stderr(stderr_tail: &[u8]) -> Option<NixDaemonFailure> {
                     || lower.contains("'unix://")
                     || lower.contains("\"unix://"))
             {
-                return Some(NixDaemonFailure::Disconnected(truncate_detail(body)));
+                return StderrClassification::Definite(NixDaemonFailure::Disconnected(
+                    sanitize_detail(body),
+                ));
             }
-        } else if trimmed.to_ascii_lowercase().contains("or the nix daemon may have crashed") {
-            return Some(NixDaemonFailure::Disconnected(truncate_detail(trimmed)));
+            if possible_ipc_error.is_none()
+                && (lower.contains("broken pipe")
+                    || lower.contains("connection reset by peer")
+                    || lower.contains("unexpected end-of-file"))
+            {
+                possible_ipc_error = Some(sanitize_detail(body));
+            }
+        } else if !is_derivation_log_line(trimmed)
+            && trimmed.to_ascii_lowercase().contains("or the nix daemon may have crashed")
+        {
+            return StderrClassification::Definite(NixDaemonFailure::Disconnected(
+                sanitize_detail(trimmed),
+            ));
         }
     }
-    None
+    match possible_ipc_error {
+        Some(detail) => StderrClassification::PossibleIpcIoError(detail),
+        None => StderrClassification::None,
+    }
+}
+
+#[must_use]
+pub fn classify_stderr(stderr_tail: &[u8]) -> Option<NixDaemonFailure> {
+    match classify_stderr_outcome(stderr_tail) {
+        StderrClassification::Definite(failure) => Some(failure),
+        StderrClassification::PossibleIpcIoError(_) | StderrClassification::None => None,
+    }
 }
 
 #[must_use]
 pub fn looks_like_daemon_ipc_io_error(stderr_tail: &[u8]) -> Option<String> {
-    if stderr_tail.is_empty() {
-        return None;
+    match classify_stderr_outcome(stderr_tail) {
+        StderrClassification::PossibleIpcIoError(detail) => Some(detail),
+        StderrClassification::Definite(_) | StderrClassification::None => None,
     }
-    let decoded = String::from_utf8_lossy(stderr_tail);
-    let cleaned = crate::secrets::strip_ansi(&decoded);
-    for line in cleaned.lines().rev() {
-        let trimmed = line.trim();
-        let Some(body) = strip_nix_error_prefix(trimmed) else {
-            continue;
-        };
-        let lower = body.to_ascii_lowercase();
-        if lower.contains("broken pipe")
-            || lower.contains("connection reset by peer")
-            || lower.contains("unexpected end-of-file")
-        {
-            return Some(truncate_detail(body));
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -304,6 +376,10 @@ mod tests {
         assert_eq!(crate::nix_daemon::DaemonSocket::resolve(Some("")).unwrap().path(), default);
         assert_eq!(
             crate::nix_daemon::DaemonSocket::resolve(Some("daemon")).unwrap().path(),
+            default
+        );
+        assert_eq!(
+            crate::nix_daemon::DaemonSocket::resolve(Some("daemon?trusted=1")).unwrap().path(),
             default
         );
         assert_eq!(
@@ -391,6 +467,50 @@ mod tests {
         });
         daemon.probe_with_timeout(short_timeout).await.unwrap();
         good_server.await.unwrap();
+        std::fs::remove_file(&sock_path).unwrap();
+
+        let zero_ver_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let zero_ver_server = tokio::spawn(async move {
+            let (mut conn, _) = zero_ver_listener.accept().await.unwrap();
+            let mut magic1 = [0_u8; 8];
+            conn.read_exact(&mut magic1).await.unwrap();
+            let mut reply = [0_u8; 16];
+            reply[..8].copy_from_slice(&crate::nix_daemon::WORKER_MAGIC_2.to_le_bytes());
+            conn.write_all(&reply).await.unwrap();
+        });
+        let zero_ver = daemon.probe_with_timeout(short_timeout).await.unwrap_err();
+        assert!(
+            matches!(zero_ver, crate::nix_daemon::DaemonProbeError::InvalidProtocolVersion { .. }),
+            "{zero_ver}"
+        );
+        zero_ver_server.await.unwrap();
+        std::fs::remove_file(&sock_path).unwrap();
+
+        let eof_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let eof_server = tokio::spawn(async move {
+            let (conn, _) = eof_listener.accept().await.unwrap();
+            drop(conn);
+        });
+        let eof = daemon.probe_with_timeout(short_timeout).await.unwrap_err();
+        assert!(matches!(eof, crate::nix_daemon::DaemonProbeError::HandshakeIo { .. }), "{eof}");
+        eof_server.await.unwrap();
+        std::fs::remove_file(&sock_path).unwrap();
+
+        let stall_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let stall_server = tokio::spawn(async move {
+            let (_conn, _) = stall_listener.accept().await.unwrap();
+            drop(release_rx.await);
+        });
+        let timed_out =
+            daemon.probe_with_timeout(std::time::Duration::from_millis(50)).await.unwrap_err();
+        assert!(
+            matches!(timed_out, crate::nix_daemon::DaemonProbeError::TimedOut { .. }),
+            "{timed_out}"
+        );
+        assert!(timed_out.to_string().contains("50ms"), "{timed_out}");
+        release_tx.send(()).unwrap();
+        stall_server.await.unwrap();
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -430,13 +550,30 @@ mod tests {
 
         let drv_failure = concat!(
             "garimpo-test> error: Nix daemon disconnected unexpectedly\n",
+            "garimpo-test> unexpected EOF, or the Nix daemon may have crashed\n",
             "error: Cannot build '/nix/store/abc-check.drv'.\n",
             "       Reason: builder failed with exit code 1.\n",
-            "       Last 1 log lines:\n",
+            "       Last 2 log lines:\n",
             "       > error: cannot connect to socket at ",
             "\"/nix/var/nix/daemon-socket/socket\": Connection refused\n",
+            "       > or the Nix daemon may have crashed\n",
         );
         assert_eq!(crate::nix_daemon::classify_stderr(drv_failure.as_bytes()), None);
+
+        let daemon_crashed_note =
+            b"       or the Nix daemon may have crashed while processing request\n";
+        assert!(matches!(
+            crate::nix_daemon::classify_stderr(daemon_crashed_note),
+            Some(crate::nix_daemon::NixDaemonFailure::Disconnected(_))
+        ));
+
+        let nul_and_ctrl = b"error: cannot connect to socket at \"/tmp/s\0\x07\": \rrefused\n";
+        let failure = crate::nix_daemon::classify_stderr(nul_and_ctrl).unwrap();
+        let summary = failure.summary("nix flake check -L", "0.2s");
+        assert!(!summary.contains('\0'), "{summary:?}");
+        assert!(!summary.contains('\x07'), "{summary:?}");
+        assert!(!summary.contains('\r'), "{summary:?}");
+        assert!(summary.contains("cannot connect to socket at"), "{summary}");
     }
 
     #[test]
