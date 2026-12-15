@@ -51,6 +51,11 @@
       owns: (id: string) => id === "/runs" || id.startsWith("/runs/"),
     },
     {
+      href: "/performance",
+      label: "Performance",
+      owns: (id: string) => id === "/performance",
+    },
+    {
       href: "/admin",
       label: "Admin",
       icon: "admin",
