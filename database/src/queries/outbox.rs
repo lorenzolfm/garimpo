@@ -96,51 +96,10 @@ impl Kind {
     }
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::OutboxKind)]
-enum StoredKind {
-    Expiring,
-    Lasting,
-}
-
-impl StoredKind {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Expiring => "expiring",
-            Self::Lasting => "lasting",
-        }
-    }
-}
-
-impl diesel::serialize::ToSql<crate::schema::sql_types::OutboxKind, diesel::pg::Pg> for StoredKind {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        out.write_all(self.label().as_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
-
-impl diesel::deserialize::FromSql<crate::schema::sql_types::OutboxKind, diesel::pg::Pg>
-    for StoredKind
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        [Self::Expiring, Self::Lasting]
-            .into_iter()
-            .find(|kind| kind.label().as_bytes() == bytes.as_bytes())
-            .ok_or_else(|| {
-                let text = String::from_utf8_lossy(bytes.as_bytes());
-                format!("an outbox_kind of {text:?}").into()
-            })
+crate::types::ci::sql_enum! {
+    StoredKind as crate::schema::sql_types::OutboxKind, "an", "outbox_kind" {
+        Expiring => "expiring",
+        Lasting => "lasting",
     }
 }
 
