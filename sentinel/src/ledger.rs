@@ -205,5 +205,6 @@ pub(crate) fn index_best(
             .or_insert(entry);
     }
     assert!(best_by_fingerprint.len() <= ledger.len());
+    assert_eq!(best_by_fingerprint.is_empty(), ledger.is_empty());
     best_by_fingerprint
 }

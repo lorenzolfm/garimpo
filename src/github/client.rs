@@ -286,16 +286,31 @@ impl std::fmt::Debug for HttpTransport {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
+enum SharedTlsState {
+    Unloaded { ca_cert_file: Option<std::path::PathBuf> },
+    Loaded(std::sync::Arc<rustls::ClientConfig>),
+}
+
+#[derive(Debug)]
 pub struct SharedTls {
-    ca_cert_file: Option<std::path::PathBuf>,
-    config: Option<std::sync::Arc<rustls::ClientConfig>>,
+    state: SharedTlsState,
+}
+
+impl Default for SharedTls {
+    fn default() -> Self {
+        Self::new(None)
+    }
 }
 
 impl SharedTls {
     #[must_use]
     pub fn new(ca_cert_file: Option<&std::path::Path>) -> Self {
-        Self { ca_cert_file: ca_cert_file.map(std::path::Path::to_path_buf), config: None }
+        Self {
+            state: SharedTlsState::Unloaded {
+                ca_cert_file: ca_cert_file.map(std::path::Path::to_path_buf),
+            },
+        }
     }
 
     pub fn for_url(
@@ -305,12 +320,14 @@ impl SharedTls {
         if !url.is_https() {
             return Ok(None);
         }
-        if let Some(config) = &self.config {
-            return Ok(Some(std::sync::Arc::clone(config)));
+        match &self.state {
+            SharedTlsState::Loaded(config) => Ok(Some(std::sync::Arc::clone(config))),
+            SharedTlsState::Unloaded { ca_cert_file } => {
+                let loaded = std::sync::Arc::new(load_tls_config(ca_cert_file.as_deref())?);
+                self.state = SharedTlsState::Loaded(std::sync::Arc::clone(&loaded));
+                Ok(Some(loaded))
+            },
         }
-        let loaded = std::sync::Arc::new(load_tls_config(self.ca_cert_file.as_deref())?);
-        self.config = Some(std::sync::Arc::clone(&loaded));
-        Ok(Some(loaded))
     }
 }
 

@@ -84,86 +84,54 @@ async fn acquire_permit(limit: &tokio::sync::Semaphore) -> tokio::sync::Semaphor
     limit.acquire().await.unwrap_or_else(|_| unreachable!("concurrency semaphore is never closed"))
 }
 
-async fn run_bounded<I, T, Fut, R>(
-    items: I,
+async fn run_bounded<T, Fut, R>(
+    items: Vec<T>,
     concurrency_max: usize,
     mut make_future: impl FnMut(T) -> Fut,
 ) -> Vec<R>
 where
-    I: IntoIterator<Item = T>,
     Fut: std::future::Future<Output = R> + Send + 'static,
     R: Send + 'static,
 {
-    assert!(concurrency_max > 0);
-    let mut pending = items.into_iter().enumerate();
-    let mut running = tokio::task::JoinSet::new();
-    let mut results: Vec<Option<R>> = Vec::new();
-
-    for _ in 0..concurrency_max {
-        let Some((index, item)) = pending.next() else {
-            break;
-        };
-        if results.len() <= index {
-            results.resize_with(index + 1, || None);
-        }
+    match try_run_bounded(items, concurrency_max, |item| {
         let future = make_future(item);
-        running.spawn(async move { (index, future.await) });
+        async move { Ok::<R, std::convert::Infallible>(future.await) }
+    })
+    .await
+    {
+        Ok(results) => results,
+        Err(never) => match never {},
     }
-
-    while let Some(joined) = running.join_next().await {
-        let (index, value) = match joined {
-            Ok(pair) => pair,
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(_) => unreachable!("run_bounded tasks are never aborted before join"),
-        };
-        assert!(index < results.len());
-        results[index] = Some(value);
-        if let Some((next_index, next_item)) = pending.next() {
-            if results.len() <= next_index {
-                results.resize_with(next_index + 1, || None);
-            }
-            let future = make_future(next_item);
-            running.spawn(async move { (next_index, future.await) });
-        }
-    }
-
-    let mut ordered = Vec::with_capacity(results.len());
-    for slot in results {
-        let Some(value) = slot else {
-            unreachable!("every spawned task completed and populated its slot");
-        };
-        ordered.push(value);
-    }
-    ordered
 }
 
-async fn try_run_bounded<I, T, Fut, R, E>(
-    items: I,
+async fn try_run_bounded<T, Fut, R, E>(
+    items: Vec<T>,
     concurrency_max: usize,
     mut make_future: impl FnMut(T) -> Fut,
 ) -> Result<Vec<R>, E>
 where
-    I: IntoIterator<Item = T>,
     Fut: std::future::Future<Output = Result<R, E>> + Send + 'static,
     R: Send + 'static,
     E: Send + 'static,
 {
     assert!(concurrency_max > 0);
+    let total = items.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
     let mut pending = items.into_iter().enumerate();
     let mut running = tokio::task::JoinSet::new();
-    let mut results: Vec<Option<R>> = Vec::new();
+    let mut results: Vec<Option<R>> = std::iter::repeat_with(|| None).take(total).collect();
 
-    for _ in 0..concurrency_max {
+    for _ in 0..total.min(concurrency_max) {
         let Some((index, item)) = pending.next() else {
-            break;
+            unreachable!("initial batch is bounded by total");
         };
-        if results.len() <= index {
-            results.resize_with(index + 1, || None);
-        }
         let future = make_future(item);
         running.spawn(async move { (index, future.await) });
     }
 
+    let mut completed: usize = 0;
     while let Some(joined) = running.join_next().await {
         let (index, outcome) = match joined {
             Ok(pair) => pair,
@@ -171,24 +139,25 @@ where
             Err(_) => unreachable!("try_run_bounded tasks are never aborted before join"),
         };
         let value = outcome?;
-        assert!(index < results.len());
+        assert!(index < total);
+        assert!(results[index].is_none());
         results[index] = Some(value);
+        completed += 1;
         if let Some((next_index, next_item)) = pending.next() {
-            if results.len() <= next_index {
-                results.resize_with(next_index + 1, || None);
-            }
             let future = make_future(next_item);
             running.spawn(async move { (next_index, future.await) });
         }
     }
+    assert_eq!(completed, total);
 
-    let mut ordered = Vec::with_capacity(results.len());
+    let mut ordered = Vec::with_capacity(total);
     for slot in results {
         let Some(value) = slot else {
             unreachable!("every spawned task succeeded and populated its slot");
         };
         ordered.push(value);
     }
+    assert_eq!(ordered.len(), total);
     Ok(ordered)
 }
 
@@ -245,6 +214,9 @@ async fn observe(
         Some(result)
     };
     let (metric_results, log_results, alert_result) = tokio::join!(metric_fut, log_fut, alert_fut);
+    assert_eq!(metric_results.len(), config.metric_probes().len());
+    assert_eq!(log_results.len(), config.log_probes().len());
+    assert_eq!(alert_result.is_some(), has_alert_probes);
 
     let mut observed = Observed { findings: Vec::new(), failures: Vec::new() };
     for result in metric_results {
@@ -300,7 +272,7 @@ async fn observe_logs(
     let uid = probe.datasource_uid();
     let current_query = sentinel::detect::log_volume_query(probe, false);
     let baseline_query = sentinel::detect::log_volume_query(probe, true);
-    let (current, baseline) = tokio::join!(
+    let (current, baseline) = tokio::try_join!(
         async {
             let permit = acquire_permit(limit).await;
             let result = grafana.loki_instant(uid, &current_query, now).await;
@@ -313,11 +285,11 @@ async fn observe_logs(
             drop(permit);
             result
         },
-    );
-    let (current, baseline) = (current?, baseline?);
+    )?;
     let flags = sentinel::detect::log_flags(probe, &current, &baseline);
     let start = now - time::Duration::minutes(i64::from(probe.window_minutes()));
     let sample_count = flags.len().min(SAMPLED_SUBJECTS_MAX);
+    assert!(sample_count <= SAMPLED_SUBJECTS_MAX);
     let sample_lines = probe.sample_lines();
     let queries: Vec<String> = flags[..sample_count]
         .iter()
@@ -335,11 +307,13 @@ async fn observe_logs(
         )
     })
     .await?;
+    assert_eq!(sampled.len(), sample_count);
     let mut findings = Vec::with_capacity(flags.len());
     for (index, flag) in flags.iter().enumerate() {
         let lines = sampled.get(index).map_or(&[][..], Vec::as_slice);
         findings.push(sentinel::detect::log_finding(probe, flag, lines));
     }
+    assert_eq!(findings.len(), flags.len());
     Ok(findings)
 }
 
@@ -369,24 +343,43 @@ async fn fetch_ledger(
     };
     let shared_login = std::sync::Arc::new(login);
     let repos: Vec<sentinel::config::Repo> = config.repos().into_iter().cloned().collect();
+    let repo_count = repos.len();
+    assert!(repo_count > 0);
     let repo_ledgers = try_run_bounded(repos, GITHUB_LEDGER_CONCURRENCY_MAX, |repo| {
         fetch_repo_ledger(github.clone(), repo, std::sync::Arc::clone(&shared_login))
     })
     .await?;
+    assert_eq!(repo_ledgers.len(), repo_count);
     let login = std::sync::Arc::try_unwrap(shared_login).unwrap_or_else(|shared| (*shared).clone());
     Ok((login, repo_ledgers))
 }
 
 enum PlanSlot<'p> {
     NonWrite(NonWrite<'p>),
-    Write(usize),
+    Write,
 }
 
-struct WriteSlot<'p> {
+enum TriagePlan {
+    Plain,
+    CapReached,
+    Queued,
+}
+
+struct WritePlan<'p> {
     finding: &'p sentinel::finding::Finding,
     planned: PlannedWrite<'p>,
+    triage: TriagePlan,
+}
+
+enum TriageOutcome {
+    Plain,
+    Note(String),
+    Explained(sentinel::explain::Explanation),
+}
+
+struct PreparedWrite {
+    write: std::sync::Arc<RenderedWrite>,
     note: Option<String>,
-    explanation: Option<sentinel::explain::Explanation>,
 }
 
 pub async fn sweep(
@@ -461,7 +454,7 @@ pub async fn sweep(
     let mut model_cap_skips = 0_usize;
 
     let mut plan_slots = Vec::with_capacity(plan.items().len());
-    let mut write_slots = Vec::new();
+    let mut write_plans = Vec::new();
     let mut model_jobs = Vec::new();
     for item in plan.items() {
         match classify_decision(&item.decision) {
@@ -469,9 +462,7 @@ pub async fn sweep(
                 plan_slots.push(PlanSlot::NonWrite(non_write));
             },
             ClassifiedDecision::Write(planned) => {
-                let write_index = write_slots.len();
-                let mut note = None;
-                if clients.model.is_some() {
+                let triage = if clients.model.is_some() {
                     if budget.try_reserve(now) {
                         model_calls += 1;
                         let packet = sentinel::explain::EvidencePacket::build(
@@ -482,83 +473,114 @@ pub async fn sweep(
                             now,
                             &mcp_context,
                         );
-                        model_jobs.push((write_index, packet));
+                        model_jobs.push(packet);
+                        TriagePlan::Queued
                     } else {
                         model_cap_skips += 1;
-                        note = Some("model daily cap reached; using plain body".to_owned());
+                        TriagePlan::CapReached
                     }
-                }
-                write_slots.push(WriteSlot {
-                    finding: item.finding,
-                    planned,
-                    note,
-                    explanation: None,
-                });
-                plan_slots.push(PlanSlot::Write(write_index));
+                } else {
+                    TriagePlan::Plain
+                };
+                write_plans.push(WritePlan { finding: item.finding, planned, triage });
+                plan_slots.push(PlanSlot::Write);
             },
         }
     }
 
-    if let Some(model) = clients.model
+    let model_outcomes = if let Some(model) = clients.model
         && !model_jobs.is_empty()
     {
         let shared_hosts = std::sync::Arc::new(allowed_hosts);
-        let model_outcomes =
-            run_bounded(model_jobs, MODEL_CONCURRENCY_MAX, |(write_index, packet)| {
-                let model = model.clone();
-                let hosts = std::sync::Arc::clone(&shared_hosts);
-                async move { (write_index, model.explain(&packet, &hosts).await) }
-            })
-            .await;
-        for (write_index, outcome) in model_outcomes {
-            match outcome {
-                Ok(explanation) => write_slots[write_index].explanation = Some(explanation),
-                Err(error) => {
-                    model_failures += 1;
-                    write_slots[write_index].note =
-                        Some(format!("AI triage unavailable ({error}); using plain body"));
-                },
-            }
-        }
-    }
-
-    let rendered_writes: Vec<RenderedWrite<'_>> = write_slots
-        .iter()
-        .map(|slot| {
-            render_write(config, slot.finding, slot.planned, now, slot.explanation.as_ref())
+        run_bounded(model_jobs, MODEL_CONCURRENCY_MAX, |packet| {
+            let model = model.clone();
+            let hosts = std::sync::Arc::clone(&shared_hosts);
+            async move { model.explain(&packet, &hosts).await }
         })
-        .collect();
+        .await
+    } else {
+        assert_eq!(model_jobs.len(), 0);
+        Vec::new()
+    };
+    assert_eq!(model_outcomes.len(), model_calls);
 
-    let write_results: Vec<Option<Result<String, crate::sentinel::github::Error>>> = if options.act
+    let mut model_outcomes_iter = model_outcomes.into_iter();
+    let mut prepared_writes = Vec::with_capacity(write_plans.len());
+    for write_plan in write_plans {
+        let triage_outcome = match write_plan.triage {
+            TriagePlan::Plain => TriageOutcome::Plain,
+            TriagePlan::CapReached => {
+                TriageOutcome::Note("model daily cap reached; using plain body".to_owned())
+            },
+            TriagePlan::Queued => {
+                let Some(outcome) = model_outcomes_iter.next() else {
+                    unreachable!("each queued model job produced an outcome");
+                };
+                match outcome {
+                    Ok(explanation) => TriageOutcome::Explained(explanation),
+                    Err(error) => {
+                        model_failures += 1;
+                        TriageOutcome::Note(format!(
+                            "AI triage unavailable ({error}); using plain body"
+                        ))
+                    },
+                }
+            },
+        };
+        let (explanation, note) = match triage_outcome {
+            TriageOutcome::Plain => (None, None),
+            TriageOutcome::Note(note) => (None, Some(note)),
+            TriageOutcome::Explained(explanation) => (Some(explanation), None),
+        };
+        let write = std::sync::Arc::new(render_write(
+            config,
+            write_plan.finding,
+            write_plan.planned,
+            now,
+            explanation.as_ref(),
+        ));
+        prepared_writes.push(PreparedWrite { write, note });
+    }
+    assert!(model_outcomes_iter.next().is_none());
+
+    let write_results: Option<Vec<Result<String, crate::sentinel::github::Error>>> = if options.act
     {
-        let owned_writes: Vec<OwnedWrite> =
-            rendered_writes.iter().map(RenderedWrite::to_owned_write).collect();
-        run_bounded(owned_writes, GITHUB_WRITE_CONCURRENCY_MAX, |write| {
+        let writes: Vec<std::sync::Arc<RenderedWrite>> =
+            prepared_writes.iter().map(|prepared| std::sync::Arc::clone(&prepared.write)).collect();
+        let results = run_bounded(writes, GITHUB_WRITE_CONCURRENCY_MAX, |write| {
             let github = clients.github.clone();
             async move { carry_out(&github, &write).await }
         })
-        .await
-        .into_iter()
-        .map(Some)
-        .collect()
+        .await;
+        assert_eq!(results.len(), prepared_writes.len());
+        Some(results)
     } else {
-        (0..rendered_writes.len()).map(|_| None).collect()
+        None
     };
 
+    assert_eq!(plan_slots.len(), plan.items().len());
+    let mut prepared_iter = prepared_writes.into_iter();
+    let mut write_results_iter = write_results.map(IntoIterator::into_iter);
     for (item, slot) in plan.items().iter().zip(plan_slots) {
         match slot {
             PlanSlot::NonWrite(non_write) => {
                 describe_non_write(item.finding, non_write, out)?;
             },
-            PlanSlot::Write(write_index) => {
+            PlanSlot::Write => {
+                let Some(prepared) = prepared_iter.next() else {
+                    unreachable!("each PlanSlot::Write has a matching PreparedWrite");
+                };
                 describe_write(
                     item.finding,
-                    &rendered_writes[write_index],
-                    write_slots[write_index].note.as_deref(),
+                    &prepared.write,
+                    prepared.note.as_deref(),
                     show_bodies,
                     out,
                 )?;
-                if let Some(result) = &write_results[write_index] {
+                if let Some(results) = write_results_iter.as_mut() {
+                    let Some(result) = results.next() else {
+                        unreachable!("each active write has a matching GitHub outcome");
+                    };
                     match result {
                         Ok(url) => writeln!(out, "    -> {url}")?,
                         Err(error) => {
@@ -569,6 +591,10 @@ pub async fn sweep(
                 }
             },
         }
+    }
+    assert!(prepared_iter.next().is_none());
+    if let Some(mut results) = write_results_iter {
+        assert!(results.next().is_none());
     }
 
     let tally = plan.tally();
@@ -648,45 +674,19 @@ fn classify_decision<'p>(decision: &'p sentinel::triage::Decision<'p>) -> Classi
     }
 }
 
-enum RenderedWrite<'p> {
-    Open { repo: &'p sentinel::config::Repo, draft: sentinel::render::IssueDraft },
-    Comment { entry: &'p sentinel::ledger::LedgerEntry, body: String },
-    Reopen { entry: &'p sentinel::ledger::LedgerEntry, body: String },
-}
-
-enum OwnedWrite {
+enum RenderedWrite {
     Open { repo: sentinel::config::Repo, draft: sentinel::render::IssueDraft },
     Comment { repo: sentinel::config::Repo, number: u64, body: String },
     Reopen { repo: sentinel::config::Repo, number: u64, body: String },
 }
 
-impl RenderedWrite<'_> {
-    fn to_owned_write(&self) -> OwnedWrite {
-        match self {
-            Self::Open { repo, draft } => {
-                OwnedWrite::Open { repo: (*repo).clone(), draft: draft.clone() }
-            },
-            Self::Comment { entry, body } => OwnedWrite::Comment {
-                repo: entry.repo().clone(),
-                number: entry.number(),
-                body: body.clone(),
-            },
-            Self::Reopen { entry, body } => OwnedWrite::Reopen {
-                repo: entry.repo().clone(),
-                number: entry.number(),
-                body: body.clone(),
-            },
-        }
-    }
-}
-
-fn render_write<'p>(
+fn render_write(
     config: &sentinel::config::Config,
     finding: &sentinel::finding::Finding,
-    action: PlannedWrite<'p>,
+    action: PlannedWrite<'_>,
     now: time::OffsetDateTime,
     explanation: Option<&sentinel::explain::Explanation>,
-) -> RenderedWrite<'p> {
+) -> RenderedWrite {
     match action {
         PlannedWrite::Open { route } => {
             let evidence = config.evidence_for_repo(route.repo);
@@ -696,7 +696,7 @@ fn render_write<'p>(
                 context(config, evidence, now),
                 explanation,
             );
-            RenderedWrite::Open { repo: route.repo, draft }
+            RenderedWrite::Open { repo: route.repo.clone(), draft }
         },
         PlannedWrite::Comment { entry } => {
             let evidence = config.evidence_for_repo(entry.repo());
@@ -705,7 +705,7 @@ fn render_write<'p>(
                 context(config, evidence, now),
                 explanation,
             );
-            RenderedWrite::Comment { entry, body }
+            RenderedWrite::Comment { repo: entry.repo().clone(), number: entry.number(), body }
         },
         PlannedWrite::Reopen { entry } => {
             let evidence = config.evidence_for_repo(entry.repo());
@@ -714,7 +714,7 @@ fn render_write<'p>(
                 context(config, evidence, now),
                 explanation,
             );
-            RenderedWrite::Reopen { entry, body }
+            RenderedWrite::Reopen { repo: entry.repo().clone(), number: entry.number(), body }
         },
     }
 }
@@ -739,7 +739,7 @@ fn describe_non_write(
 
 fn describe_write(
     finding: &sentinel::finding::Finding,
-    rendered: &RenderedWrite<'_>,
+    rendered: &RenderedWrite,
     note: Option<&str>,
     show_bodies: bool,
     out: &mut impl std::io::Write,
@@ -760,8 +760,8 @@ fn describe_write(
                 }
             }
         },
-        RenderedWrite::Comment { entry, body } => {
-            writeln!(out, "  comment  {}#{} [{severity}] {title}", entry.repo(), entry.number())?;
+        RenderedWrite::Comment { repo, number, body } => {
+            writeln!(out, "  comment  {repo}#{number} [{severity}] {title}")?;
             if let Some(note) = note {
                 writeln!(out, "    note: {note}")?;
             }
@@ -771,8 +771,8 @@ fn describe_write(
                 }
             }
         },
-        RenderedWrite::Reopen { entry, body } => {
-            writeln!(out, "  reopen   {}#{} [{severity}] {title}", entry.repo(), entry.number())?;
+        RenderedWrite::Reopen { repo, number, body } => {
+            writeln!(out, "  reopen   {repo}#{number} [{severity}] {title}")?;
             if let Some(note) = note {
                 writeln!(out, "    note: {note}")?;
             }
@@ -788,14 +788,14 @@ fn describe_write(
 
 async fn carry_out(
     github: &crate::sentinel::github::GitHub,
-    write: &OwnedWrite,
+    write: &RenderedWrite,
 ) -> Result<String, crate::sentinel::github::Error> {
     match write {
-        OwnedWrite::Open { repo, draft } => Ok(github.open(repo, draft).await?.url),
-        OwnedWrite::Comment { repo, number, body } => {
+        RenderedWrite::Open { repo, draft } => Ok(github.open(repo, draft).await?.url),
+        RenderedWrite::Comment { repo, number, body } => {
             Ok(github.comment(repo, *number, body).await?.url)
         },
-        OwnedWrite::Reopen { repo, number, body } => {
+        RenderedWrite::Reopen { repo, number, body } => {
             github.reopen(repo, *number).await?;
             Ok(github.comment(repo, *number, body).await?.url)
         },

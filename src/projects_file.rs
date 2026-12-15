@@ -47,7 +47,6 @@ fn repo_key(
 }
 
 struct DeclaredProjectInput {
-    index: usize,
     slug: database::types::ci::CiSlug,
     owner: database::types::ci::GithubLogin,
     repo: database::types::ci::GithubRepoName,
@@ -55,55 +54,68 @@ struct DeclaredProjectInput {
     explicit_repo_id: Option<database::types::PositiveBigint>,
 }
 
-struct DeclaredProjectResolution {
-    index: usize,
-    key: (String, String),
-    auto_resolve_installation: bool,
-    auto_resolve_repo_id: bool,
-    installation: Option<database::queries::ci_projects::DeclaredInstallation>,
-    github_repo_id: Option<database::queries::ci_projects::DeclaredGithubRepoId>,
+#[derive(Clone, Copy)]
+enum InstallationResolution {
+    Explicit(database::types::PositiveBigint),
+    Resolved(database::types::PositiveBigint),
+    NotInstalled,
+    Unresolved,
 }
 
-async fn run_bounded_indexed<I, T, Fut, R>(
-    items: I,
+#[derive(Clone, Copy)]
+enum RepoIdResolution {
+    Explicit,
+    Resolved(database::types::PositiveBigint),
+    NotVisible,
+    Unresolved,
+}
+
+struct DeclaredProjectResolution {
+    key: (String, String),
+    installation: InstallationResolution,
+    github_repo_id: RepoIdResolution,
+}
+
+async fn run_bounded_indexed<T, Fut, R>(
+    items: Vec<T>,
     concurrency_max: usize,
     mut make_future: impl FnMut(T) -> Fut,
 ) -> Vec<R>
 where
-    I: IntoIterator<Item = T>,
     Fut: std::future::Future<Output = R> + Send + 'static,
     R: Send + 'static,
 {
     assert!(concurrency_max > 0);
+    let total = items.len();
+    if total == 0 {
+        return Vec::new();
+    }
     let mut pending = items.into_iter().enumerate();
     let mut running = tokio::task::JoinSet::new();
-    let mut results: Vec<Option<R>> = Vec::new();
+    let mut results: Vec<Option<R>> = std::iter::repeat_with(|| None).take(total).collect();
 
-    for _ in 0..concurrency_max {
+    for _ in 0..total.min(concurrency_max) {
         let Some((index, item)) = pending.next() else {
-            break;
+            unreachable!("initial batch is bounded by total");
         };
-        if results.len() <= index {
-            results.resize_with(index + 1, || None);
-        }
         let future = make_future(item);
         running.spawn(
             async move { (index, future.await) }.in_current_span().with_current_subscriber(),
         );
     }
 
+    let mut completed: usize = 0;
     while let Some(joined) = running.join_next().await {
         let (index, value) = match joined {
             Ok(pair) => pair,
             Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
             Err(_) => unreachable!("project resolution tasks are never aborted before join"),
         };
-        assert!(index < results.len());
+        assert!(index < total);
+        assert!(results[index].is_none());
         results[index] = Some(value);
+        completed += 1;
         if let Some((next_index, next_item)) = pending.next() {
-            if results.len() <= next_index {
-                results.resize_with(next_index + 1, || None);
-            }
             let future = make_future(next_item);
             running.spawn(
                 async move { (next_index, future.await) }
@@ -112,14 +124,16 @@ where
             );
         }
     }
+    assert_eq!(completed, total);
 
-    let mut ordered = Vec::with_capacity(results.len());
+    let mut ordered = Vec::with_capacity(total);
     for slot in results {
         let Some(value) = slot else {
             unreachable!("every spawned project resolution task completed");
         };
         ordered.push(value);
     }
+    assert_eq!(ordered.len(), total);
     ordered
 }
 
@@ -129,61 +143,44 @@ async fn resolve_one_declared_project(
 ) -> DeclaredProjectResolution {
     let repo_full_name = format!("{}/{}", input.owner.as_str(), input.repo.as_str());
     let key = repo_key(&input.owner, &input.repo);
-    let mut auto_resolve_installation = false;
-    let mut auto_resolve_repo_id = false;
-    let mut installation_update = None;
-    let mut installation_was_not_installed = false;
 
-    let effective_installation_id = if let Some(explicit_id) = input.explicit_installation_id {
+    let mut installation = if let Some(explicit_id) = input.explicit_installation_id {
         if let Some(client) = github.as_ref() {
             client.evict_cached_installation(&input.owner, &input.repo).await;
         }
-        Some(explicit_id)
+        InstallationResolution::Explicit(explicit_id)
     } else {
-        auto_resolve_installation = true;
         match github.as_ref() {
             None => {
-                installation_update =
-                    Some(database::queries::ci_projects::DeclaredInstallation::NotInstalled);
-                installation_was_not_installed = true;
                 tracing::error!(
                     slug = input.slug.as_str(),
                     repo = repo_full_name.as_str(),
                     "GitHub App is not configured; cannot resolve installation ID for declared \
                      repository, marking project as App not installed"
                 );
-                None
+                InstallationResolution::NotInstalled
             },
             Some(client) => match client.resolve_repo_installation(&input.owner, &input.repo).await
             {
                 Ok(garimpo::github::RepoInstallation::Installed(installation_id)) => {
-                    installation_update =
-                        Some(database::queries::ci_projects::DeclaredInstallation::Resolved(
-                            installation_id,
-                        ));
                     tracing::info!(
                         slug = input.slug.as_str(),
                         repo = repo_full_name.as_str(),
                         installation_id = *installation_id,
                         "resolved GitHub App installation ID for project"
                     );
-                    Some(installation_id)
+                    InstallationResolution::Resolved(installation_id)
                 },
                 Ok(garimpo::github::RepoInstallation::NotInstalled) => {
-                    installation_update =
-                        Some(database::queries::ci_projects::DeclaredInstallation::NotInstalled);
-                    installation_was_not_installed = true;
                     tracing::error!(
                         slug = input.slug.as_str(),
                         repo = repo_full_name.as_str(),
                         "GitHub App is not installed on declared repository; marking project as \
                          App not installed"
                     );
-                    None
+                    InstallationResolution::NotInstalled
                 },
                 Err(error) => {
-                    installation_update =
-                        Some(database::queries::ci_projects::DeclaredInstallation::Unresolved);
                     tracing::error!(
                         slug = input.slug.as_str(),
                         repo = repo_full_name.as_str(),
@@ -191,7 +188,7 @@ async fn resolve_one_declared_project(
                         "failed to resolve GitHub App installation ID for declared repository; \
                          preserving existing installation ID if known and retrying later"
                     );
-                    None
+                    InstallationResolution::Unresolved
                 },
             },
         }
@@ -202,16 +199,12 @@ async fn resolve_one_declared_project(
             client.evict_cached_repo_id(&input.owner, &input.repo).await;
         }
         return DeclaredProjectResolution {
-            index: input.index,
             key,
-            auto_resolve_installation,
-            auto_resolve_repo_id,
-            installation: installation_update,
-            github_repo_id: None,
+            installation,
+            github_repo_id: RepoIdResolution::Explicit,
         };
     }
 
-    auto_resolve_repo_id = true;
     let Some(client) = github.as_ref() else {
         tracing::error!(
             slug = input.slug.as_str(),
@@ -219,41 +212,39 @@ async fn resolve_one_declared_project(
             "GitHub App is not configured; cannot resolve github_repo_id for declared repository"
         );
         return DeclaredProjectResolution {
-            index: input.index,
             key,
-            auto_resolve_installation,
-            auto_resolve_repo_id,
-            installation: installation_update,
-            github_repo_id: Some(database::queries::ci_projects::DeclaredGithubRepoId::NotVisible),
+            installation,
+            github_repo_id: RepoIdResolution::NotVisible,
         };
     };
-    let Some(mut installation_id) = effective_installation_id else {
-        let github_repo_id = if installation_was_not_installed {
-            database::queries::ci_projects::DeclaredGithubRepoId::NotVisible
-        } else {
-            database::queries::ci_projects::DeclaredGithubRepoId::Unresolved
-        };
-        return DeclaredProjectResolution {
-            index: input.index,
-            key,
-            auto_resolve_installation,
-            auto_resolve_repo_id,
-            installation: installation_update,
-            github_repo_id: Some(github_repo_id),
-        };
+    let mut installation_id = match installation {
+        InstallationResolution::Explicit(id) | InstallationResolution::Resolved(id) => id,
+        InstallationResolution::NotInstalled => {
+            return DeclaredProjectResolution {
+                key,
+                installation,
+                github_repo_id: RepoIdResolution::NotVisible,
+            };
+        },
+        InstallationResolution::Unresolved => {
+            return DeclaredProjectResolution {
+                key,
+                installation,
+                github_repo_id: RepoIdResolution::Unresolved,
+            };
+        },
     };
 
     let mut lookup = client.resolve_repo_id(&input.owner, &input.repo, installation_id).await;
     if matches!(lookup, Ok(garimpo::github::RepoIdLookup::NotVisible))
-        && input.explicit_installation_id.is_none()
+        && matches!(installation, InstallationResolution::Resolved(_))
     {
         match client.refresh_repo_installation(&input.owner, &input.repo).await {
             Ok(garimpo::github::RepoInstallation::Installed(fresh_id))
                 if fresh_id != installation_id =>
             {
                 installation_id = fresh_id;
-                installation_update =
-                    Some(database::queries::ci_projects::DeclaredInstallation::Resolved(fresh_id));
+                installation = InstallationResolution::Resolved(fresh_id);
                 tracing::info!(
                     slug = input.slug.as_str(),
                     repo = repo_full_name.as_str(),
@@ -263,12 +254,7 @@ async fn resolve_one_declared_project(
                 lookup = client.refresh_repo_id(&input.owner, &input.repo, fresh_id).await;
             },
             Ok(garimpo::github::RepoInstallation::NotInstalled) => {
-                assert!(matches!(
-                    installation_update,
-                    Some(database::queries::ci_projects::DeclaredInstallation::Resolved(_))
-                ));
-                installation_update =
-                    Some(database::queries::ci_projects::DeclaredInstallation::NotInstalled);
+                installation = InstallationResolution::NotInstalled;
                 tracing::error!(
                     slug = input.slug.as_str(),
                     repo = repo_full_name.as_str(),
@@ -292,7 +278,7 @@ async fn resolve_one_declared_project(
                 installation_id = *installation_id,
                 "resolved GitHub repository ID for project"
             );
-            database::queries::ci_projects::DeclaredGithubRepoId::Resolved(github_repo_id)
+            RepoIdResolution::Resolved(github_repo_id)
         },
         Ok(garimpo::github::RepoIdLookup::NotVisible) => {
             tracing::error!(
@@ -301,7 +287,7 @@ async fn resolve_one_declared_project(
                 installation_id = *installation_id,
                 "GitHub App cannot see declared repository; cannot resolve github_repo_id"
             );
-            database::queries::ci_projects::DeclaredGithubRepoId::NotVisible
+            RepoIdResolution::NotVisible
         },
         Err(error) => {
             tracing::error!(
@@ -311,17 +297,10 @@ async fn resolve_one_declared_project(
                 "failed to resolve GitHub repository ID for declared repository; preserving \
                  existing github_repo_id if known and retrying later"
             );
-            database::queries::ci_projects::DeclaredGithubRepoId::Unresolved
+            RepoIdResolution::Unresolved
         },
     };
-    DeclaredProjectResolution {
-        index: input.index,
-        key,
-        auto_resolve_installation,
-        auto_resolve_repo_id,
-        installation: installation_update,
-        github_repo_id: Some(github_repo_id),
-    }
+    DeclaredProjectResolution { key, installation, github_repo_id }
 }
 
 async fn resolve_declared_github_metadata(
@@ -341,9 +320,7 @@ async fn resolve_declared_github_metadata(
     let inputs: Vec<DeclaredProjectInput> = declared
         .as_slice()
         .iter()
-        .enumerate()
-        .map(|(index, entry)| DeclaredProjectInput {
-            index,
+        .map(|entry| DeclaredProjectInput {
             slug: entry.slug.clone(),
             owner: entry.github_owner.clone(),
             repo: entry.github_repo.clone(),
@@ -365,50 +342,69 @@ async fn resolve_declared_github_metadata(
         results
     };
     assert_eq!(resolutions.len(), count);
-    for resolution in resolutions {
-        if resolution.auto_resolve_installation {
-            auto_resolve_installations.insert(resolution.key.clone());
+    for (index, resolution) in resolutions.into_iter().enumerate() {
+        match resolution.installation {
+            InstallationResolution::Explicit(_) => {},
+            InstallationResolution::Resolved(id) => {
+                auto_resolve_installations.insert(resolution.key.clone());
+                declared.set_installation(
+                    index,
+                    database::queries::ci_projects::DeclaredInstallation::Resolved(id),
+                );
+                resolved_installations += 1;
+            },
+            InstallationResolution::NotInstalled => {
+                auto_resolve_installations.insert(resolution.key.clone());
+                declared.set_installation(
+                    index,
+                    database::queries::ci_projects::DeclaredInstallation::NotInstalled,
+                );
+                app_not_installed += 1;
+            },
+            InstallationResolution::Unresolved => {
+                auto_resolve_installations.insert(resolution.key.clone());
+                declared.set_installation(
+                    index,
+                    database::queries::ci_projects::DeclaredInstallation::Unresolved,
+                );
+                installation_errors += 1;
+            },
         }
-        if resolution.auto_resolve_repo_id {
-            auto_resolve_repo_ids.insert(resolution.key);
-        }
-        if let Some(installation) = resolution.installation {
-            declared.set_installation(resolution.index, installation);
-            match installation {
-                database::queries::ci_projects::DeclaredInstallation::Resolved(_) => {
-                    resolved_installations += 1;
-                },
-                database::queries::ci_projects::DeclaredInstallation::NotInstalled => {
-                    app_not_installed += 1;
-                },
-                database::queries::ci_projects::DeclaredInstallation::Unresolved => {
-                    installation_errors += 1;
-                },
-                database::queries::ci_projects::DeclaredInstallation::Explicit(_) => {
-                    unreachable!("explicit installation is never returned as an update");
-                },
-            }
-        }
-        if let Some(github_repo_id) = resolution.github_repo_id {
-            declared.set_github_repo_id(resolution.index, github_repo_id);
-            match github_repo_id {
-                database::queries::ci_projects::DeclaredGithubRepoId::Resolved(_) => {
-                    resolved_repo_ids += 1;
-                },
-                database::queries::ci_projects::DeclaredGithubRepoId::NotVisible => {
-                    repo_not_visible += 1;
-                },
-                database::queries::ci_projects::DeclaredGithubRepoId::Unresolved => {
-                    repo_id_errors += 1;
-                },
-                database::queries::ci_projects::DeclaredGithubRepoId::Explicit(_) => {
-                    unreachable!("explicit github_repo_id is never returned as an update");
-                },
-            }
+        match resolution.github_repo_id {
+            RepoIdResolution::Explicit => {},
+            RepoIdResolution::Resolved(id) => {
+                auto_resolve_repo_ids.insert(resolution.key);
+                declared.set_github_repo_id(
+                    index,
+                    database::queries::ci_projects::DeclaredGithubRepoId::Resolved(id),
+                );
+                resolved_repo_ids += 1;
+            },
+            RepoIdResolution::NotVisible => {
+                auto_resolve_repo_ids.insert(resolution.key);
+                declared.set_github_repo_id(
+                    index,
+                    database::queries::ci_projects::DeclaredGithubRepoId::NotVisible,
+                );
+                repo_not_visible += 1;
+            },
+            RepoIdResolution::Unresolved => {
+                auto_resolve_repo_ids.insert(resolution.key);
+                declared.set_github_repo_id(
+                    index,
+                    database::queries::ci_projects::DeclaredGithubRepoId::Unresolved,
+                );
+                repo_id_errors += 1;
+            },
         }
     }
-    assert!(resolved_installations + app_not_installed + installation_errors <= count);
-    assert!(resolved_repo_ids + repo_not_visible + repo_id_errors <= count);
+    assert_eq!(
+        resolved_installations + app_not_installed + installation_errors,
+        auto_resolve_installations.len(),
+    );
+    assert_eq!(resolved_repo_ids + repo_not_visible + repo_id_errors, auto_resolve_repo_ids.len(),);
+    assert!(auto_resolve_installations.len() <= count);
+    assert!(auto_resolve_repo_ids.len() <= count);
     ResolutionSummary {
         resolved_installations,
         resolved_repo_ids,
@@ -531,6 +527,7 @@ async fn retry_one_missing_project(
     can_auto_resolve_installation: bool,
     can_auto_resolve_repo_id: bool,
 ) -> Option<features::ci_projects::ResolvedGithubIdsUpdate> {
+    assert!(project.installation_id.is_none() || project.github_repo_id.is_none());
     let repo_full_name =
         format!("{}/{}", project.github_owner.as_str(), project.github_repo.as_str());
     let mut new_installation_id = None;

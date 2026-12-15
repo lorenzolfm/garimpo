@@ -1734,3 +1734,99 @@ async fn sweep_parallelizes_observe_ledger_loki_lines_model_and_writes() {
     backend_server.abort();
     model_server.abort();
 }
+
+#[tokio::test]
+async fn log_probe_cancels_sibling_loki_query_when_other_fails() {
+    const LOG_ONLY_CONFIG: &str = r#"
+[sentinel]
+default_repo = "lorenzolfm/homelab"
+grafana_url = "https://grafana.example"
+
+[[log_probe]]
+name = "error-burst"
+datasource_uid = "loki"
+selector = '{level="error"}'
+"#;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let baseline_arrived = std::sync::Arc::new(tokio::sync::Notify::new());
+    let baseline_closed = std::sync::Arc::new(tokio::sync::Notify::new());
+    let arrived_srv = std::sync::Arc::clone(&baseline_arrived);
+    let closed_srv = std::sync::Arc::clone(&baseline_closed);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let arrived = std::sync::Arc::clone(&arrived_srv);
+            let closed = std::sync::Arc::clone(&closed_srv);
+            tokio::spawn(async move {
+                let req = read_request(&mut stream).await;
+                let path = req.target.split('?').next().unwrap_or_default();
+                if path == "/api/datasources/proxy/uid/loki/loki/api/v1/query"
+                    && req.target.contains("offset")
+                {
+                    arrived.notify_one();
+                    let mut buf = [0_u8; 64];
+                    while stream.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+                    closed.notify_one();
+                    return;
+                }
+                let (status, body) = match (req.method.as_str(), path) {
+                    ("GET", "/api/datasources/proxy/uid/loki/loki/api/v1/query") => {
+                        tokio::time::timeout(std::time::Duration::from_secs(5), arrived.notified())
+                            .await
+                            .expect("baseline query must arrive concurrently with current query");
+                        (500, r#"{"status":"error","error":"boom"}"#.to_owned())
+                    },
+                    ("GET", "/repos/lorenzolfm/homelab/issues") => (200, "[]".to_owned()),
+                    _ => (404, "{}".to_owned()),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            });
+        }
+    });
+
+    let config = sentinel::config::parse(LOG_ONLY_CONFIG).unwrap();
+    let base_url = format!("http://{address}");
+    let grafana = crate::sentinel::grafana::Grafana::new(
+        client(&base_url, "application/json").with_timeout(std::time::Duration::from_secs(10)),
+    );
+    let github = crate::sentinel::github::GitHub::new(client(&base_url, "application/json"));
+    let clients = crate::sentinel::sweep::Clients {
+        grafana: &grafana,
+        github: &github,
+        login: Some(LOGIN),
+        mcp: None,
+        model: None,
+    };
+    let mut budget = sentinel::explain::CallBudget::new(0);
+    let mut out = Vec::new();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        crate::sentinel::sweep::sweep(
+            &config,
+            &clients,
+            &mut budget,
+            now(),
+            crate::sentinel::sweep::Options::default(),
+            &mut out,
+        ),
+    )
+    .await
+    .expect("failing current Loki query must cancel stalled baseline query promptly")
+    .unwrap();
+    assert_eq!(outcome.probe_failures, 1);
+    assert!(!outcome.clean());
+    tokio::time::timeout(std::time::Duration::from_secs(2), baseline_closed.notified())
+        .await
+        .expect("cancelled baseline query must close its connection");
+    server.abort();
+}

@@ -213,22 +213,28 @@ impl Mcp {
             tasks.spawn(async move { (slot, run_index, mcp.get_run_jobs(&run_id).await) });
         }
 
-        let mut outcomes: Vec<Option<RunJobsOutcome>> = (0..detail_count).map(|_| None).collect();
+        let mut outcomes: Vec<Option<RunJobsOutcome>> =
+            std::iter::repeat_with(|| None).take(detail_count).collect();
+        let mut completed: usize = 0;
         while let Some(joined) = tasks.join_next().await {
-            match joined {
-                Ok((slot, run_index, result)) => {
-                    assert!(slot < outcomes.len());
-                    outcomes[slot] = Some(RunJobsOutcome { run_index, result });
-                },
+            let (slot, run_index, result) = match joined {
+                Ok(triple) => triple,
                 Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-                Err(error) => {
-                    return (runs, vec![format!("mcp: get_run task failed: {error}")]);
-                },
-            }
+                Err(_) => unreachable!("mcp get_run tasks are never aborted before join"),
+            };
+            assert!(slot < outcomes.len());
+            assert!(outcomes[slot].is_none());
+            assert!(run_index < runs.len());
+            outcomes[slot] = Some(RunJobsOutcome { run_index, result });
+            completed += 1;
         }
+        assert_eq!(completed, detail_count);
 
         let mut warnings = Vec::new();
-        for outcome in outcomes.into_iter().flatten() {
+        for slot in outcomes {
+            let Some(outcome) = slot else {
+                unreachable!("every spawned mcp get_run task completed and populated its slot");
+            };
             match outcome.result {
                 Ok(jobs) => runs[outcome.run_index].jobs = jobs,
                 Err(error) => warnings.push(error.to_string()),
