@@ -16,8 +16,12 @@ on:
 permissions: {}
 
 concurrency:
-  group: site-${{ github.event_name == 'pull_request' && github.ref || 'deploy' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: >-
+    site-${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    && github.ref == 'refs/heads/main' && 'deploy' || format('validate-{0}', github.ref) }}
+  cancel-in-progress: >-
+    ${{ !((github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    && github.ref == 'refs/heads/main') }}
 
 jobs:
   validate:
@@ -44,7 +48,6 @@ jobs:
           push: false
           load: true
           tags: garimpo-site:validate
-          cache-from: type=gha,scope=site
 
       - name: Validate Nginx configuration
         run: docker run --rm garimpo-site:validate nginx -t
@@ -56,11 +59,14 @@ jobs:
           file: site/Dockerfile
           platforms: linux/arm64
           push: false
-          cache-from: type=gha,scope=site
+          outputs: type=cacheonly
+          cache-from: type=gha,scope=site-arm64
 
   build:
     needs: validate
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      ${{ github.ref == 'refs/heads/main'
+      && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -149,8 +155,8 @@ jobs:
           file: site/Dockerfile
           platforms: linux/arm64
           push: true
-          cache-from: type=gha,scope=site
-          cache-to: type=gha,mode=max,scope=site
+          cache-from: type=gha,scope=site-arm64
+          cache-to: type=gha,mode=max,scope=site-arm64
           tags: ${{ steps.tags.outputs.tags }}
 
       - name: Validate image digest
@@ -166,7 +172,9 @@ jobs:
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
   deploy:
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      ${{ github.ref == 'refs/heads/main'
+      && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
