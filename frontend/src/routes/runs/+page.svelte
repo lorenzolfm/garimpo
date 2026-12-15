@@ -10,7 +10,17 @@
     SurfaceCard,
     type DataTableColumns,
   } from "$lib/components/ui";
-  import { formatDuration, formatTime, isTerminalRun, shortSha, stateTone } from "$lib/runs";
+  import {
+    RUNS_SHOW_STEP,
+    RUN_STATES,
+    formatDuration,
+    formatTime,
+    isTerminalRun,
+    parseRunStateFilter,
+    shortSha,
+    stateTone,
+    type RunStateFilter,
+  } from "$lib/runs";
   import type { PageData } from "./$types";
 
   const REFRESH_MS = 5_000;
@@ -33,7 +43,63 @@
   let refreshing = false;
   let loadingOlder = $state(false);
   let loadOlderError = $state<string | null>(null);
+  let filterError = $state<string | null>(null);
+  let projectSelect = $state<HTMLSelectElement | undefined>(undefined);
+  let stateSelect = $state<HTMLSelectElement | undefined>(undefined);
   let sentinel: HTMLElement | undefined = $state();
+
+  const visibleRuns = $derived(
+    data.filters.state === null
+      ? data.runs
+      : data.runs.filter((run) => run.state === data.filters.state),
+  );
+  const hasActiveFilters = $derived(data.filters.projectId !== null || data.filters.state !== null);
+  const hasUnknownProjectFilter = $derived(
+    data.filters.projectId !== null &&
+      !data.projects.some((project) => project.id === data.filters.projectId),
+  );
+
+  function runsUrl(next: {
+    projectId?: string | null;
+    state?: RunStateFilter | null;
+    show?: number;
+  }): string {
+    const params = new URLSearchParams();
+    const projectId = "projectId" in next ? (next.projectId ?? null) : data.filters.projectId;
+    const state = "state" in next ? (next.state ?? null) : data.filters.state;
+    if (projectId !== null) {
+      params.set("project", projectId);
+    }
+    if (state !== null) {
+      params.set("state", state);
+    }
+    if (next.show !== undefined) {
+      params.set("show", String(next.show));
+    }
+    const query = params.toString();
+    return query === "" ? "/runs" : `/runs?${query}`;
+  }
+
+  async function applyFilters(next: { projectId?: string | null; state?: RunStateFilter | null }) {
+    loadOlderError = null;
+    filterError = null;
+    const keepShow = !("projectId" in next) && data.show !== RUNS_SHOW_STEP;
+    try {
+      await goto(runsUrl({ ...next, show: keepShow ? data.show : undefined }), {
+        keepFocus: true,
+        noScroll: true,
+      });
+    } catch (caught) {
+      console.error("Filtering runs failed:", caught);
+      filterError = "Could not apply filters. Try again.";
+      if (projectSelect !== undefined) {
+        projectSelect.value = data.filters.projectId ?? "";
+      }
+      if (stateSelect !== undefined) {
+        stateSelect.value = data.filters.state ?? "";
+      }
+    }
+  }
 
   async function loadOlder() {
     if (loadingOlder || data.paging?.state !== "more") {
@@ -42,8 +108,9 @@
     const nextShow = data.paging.nextShow;
     loadingOlder = true;
     loadOlderError = null;
+    filterError = null;
     try {
-      await goto(`/runs?show=${nextShow}`, {
+      await goto(runsUrl({ show: nextShow }), {
         noScroll: true,
         keepFocus: true,
         replaceState: true,
@@ -58,7 +125,12 @@
 
   $effect(() => {
     void data.show;
-    if (sentinel === undefined || data.paging?.state !== "more" || loadOlderError !== null) {
+    if (
+      sentinel === undefined ||
+      data.paging?.state !== "more" ||
+      data.filters.state !== null ||
+      loadOlderError !== null
+    ) {
       return;
     }
     const observer = new IntersectionObserver(
@@ -121,45 +193,123 @@
     {/snippet}
   </PageHeader>
 
+  <div
+    class="flex flex-wrap items-end justify-between gap-3 rounded-card border border-border-subtle
+           bg-surface px-4 py-3"
+  >
+    <div class="flex flex-wrap items-end gap-3">
+      <label class="flex flex-col gap-1">
+        <span class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">Project</span>
+        <select
+          bind:this={projectSelect}
+          aria-label="Filter by project"
+          value={data.filters.projectId ?? ""}
+          onchange={(event) => {
+            const raw = event.currentTarget.value;
+            void applyFilters({ projectId: raw === "" ? null : raw });
+          }}
+          class="min-h-9 rounded-control border border-border-default bg-canvas px-2.5 py-1.5
+                 font-mono text-xs text-fg-primary"
+        >
+          <option value="">All projects</option>
+          {#if hasUnknownProjectFilter && data.filters.projectId !== null}
+            <option value={data.filters.projectId}>project #{data.filters.projectId}</option>
+          {/if}
+          {#each data.projects as project (project.id)}
+            <option value={project.id}>{project.slug}</option>
+          {/each}
+        </select>
+      </label>
+      <label class="flex flex-col gap-1">
+        <span class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">State</span>
+        <select
+          bind:this={stateSelect}
+          aria-label="Filter by state"
+          value={data.filters.state ?? ""}
+          onchange={(event) =>
+            void applyFilters({ state: parseRunStateFilter(event.currentTarget.value) })}
+          class="min-h-9 rounded-control border border-border-default bg-canvas px-2.5 py-1.5
+                 font-mono text-xs text-fg-primary"
+        >
+          <option value="">All states</option>
+          {#each RUN_STATES as state (state)}
+            <option value={state}>{state}</option>
+          {/each}
+        </select>
+      </label>
+    </div>
+    <div class="flex items-center gap-3">
+      {#if data.filters.state !== null}
+        <span class="font-mono text-xs text-fg-muted" role="status">
+          {visibleRuns.length} of the {data.runs.length} runs loaded
+        </span>
+      {/if}
+      <Button
+        type="button"
+        variant="secondary"
+        size="sm"
+        class="min-h-9"
+        onclick={() => void applyFilters({ projectId: null, state: null })}
+        disabled={!hasActiveFilters}
+      >
+        Clear filters
+      </Button>
+    </div>
+  </div>
+
+  {#if filterError !== null}
+    <AlertBanner tone="error">{filterError}</AlertBanner>
+  {/if}
+
   {#if data.problem !== null}
     <AlertBanner tone="error">Could not list runs: {data.problem}</AlertBanner>
   {:else if data.runs.length === 0}
     <SurfaceCard>
-      <p class="text-sm text-fg-secondary">No runs yet.</p>
+      <p class="text-sm text-fg-secondary">
+        {data.filters.projectId === null ? "No runs yet." : "No runs for this project yet."}
+      </p>
     </SurfaceCard>
   {:else}
-    <DataTable caption="Runs" columns={runColumns} density="compact">
-      {#each data.runs as run (run.id)}
-        <tr class="transition-colors hover:bg-surface-subtle">
-          <td class="px-4 py-2.5 font-mono">
-            <a
-              href={`/runs/${run.id}`}
-              class="inline-flex min-h-7 min-w-7 items-center py-1 text-accent transition-colors
-                     hover:text-accent-hover"
-            >
-              #{run.id}
-            </a>
-          </td>
-          <td class="px-4 py-2.5">
-            <StatusBadge tone={stateTone(run.state)} label={run.state} size="sm" live={false} />
-          </td>
-          <td class="px-4 py-2.5 font-mono text-xs text-fg-primary">
-            {data.slugs[run.projectId] ?? run.projectId}
-          </td>
-          <td class="px-4 py-2.5 font-mono text-xs text-fg-primary">
-            {run.refName.replace(/^refs\/heads\//, "")}
-          </td>
-          <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
-            {shortSha(run.headSha)}
-          </td>
-          <td class="px-4 py-2.5 text-xs text-fg-secondary">{run.trigger} · {run.actor}</td>
-          <td class="px-4 py-2.5 text-xs text-fg-secondary">{formatTime(run.createdAt)}</td>
-          <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
-            {formatDuration(run.startedAt, run.finishedAt, now)}
-          </td>
-        </tr>
-      {/each}
-    </DataTable>
+    {#if visibleRuns.length === 0}
+      <SurfaceCard>
+        <p class="text-sm text-fg-secondary">
+          No {data.filters.state} runs among the latest {data.runs.length}.
+        </p>
+      </SurfaceCard>
+    {:else}
+      <DataTable caption="Runs" columns={runColumns} density="compact">
+        {#each visibleRuns as run (run.id)}
+          <tr class="transition-colors hover:bg-surface-subtle">
+            <td class="px-4 py-2.5 font-mono">
+              <a
+                href={`/runs/${run.id}`}
+                class="inline-flex min-h-7 min-w-7 items-center py-1 text-accent transition-colors
+                       hover:text-accent-hover"
+              >
+                #{run.id}
+              </a>
+            </td>
+            <td class="px-4 py-2.5">
+              <StatusBadge tone={stateTone(run.state)} label={run.state} size="sm" live={false} />
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs text-fg-primary">
+              {data.slugs[run.projectId] ?? run.projectId}
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs text-fg-primary">
+              {run.refName.replace(/^refs\/heads\//, "")}
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+              {shortSha(run.headSha)}
+            </td>
+            <td class="px-4 py-2.5 text-xs text-fg-secondary">{run.trigger} · {run.actor}</td>
+            <td class="px-4 py-2.5 text-xs text-fg-secondary">{formatTime(run.createdAt)}</td>
+            <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+              {formatDuration(run.startedAt, run.finishedAt, now)}
+            </td>
+          </tr>
+        {/each}
+      </DataTable>
+    {/if}
     <div bind:this={sentinel} class="flex flex-col items-center gap-2">
       {#if data.paging.state === "more"}
         {#if loadOlderError !== null}

@@ -85,6 +85,10 @@ export type RunSnapshot = {
 };
 
 const TERMINAL_RUN_STATES = new Set(["succeeded", "failed", "cancelled"]);
+const RERUNNABLE_JOB_STATES = new Set(["failed", "cancelled", "timed_out", "worker_lost"]);
+
+export const RUN_STATES = ["pending", "running", "succeeded", "failed", "cancelled"] as const;
+export type RunStateFilter = (typeof RUN_STATES)[number];
 
 export type RunsPaging =
   { state: "more"; nextShow: number } | { state: "capped" } | { state: "complete" };
@@ -122,6 +126,37 @@ export function runsPaging(show: number, hasOlder: boolean): RunsPaging {
 
 export function isTerminalRun(state: string): boolean {
   return TERMINAL_RUN_STATES.has(state);
+}
+
+export function isRerunnableJob(state: string): boolean {
+  return RERUNNABLE_JOB_STATES.has(state);
+}
+
+export function parseRunStateFilter(raw: string | null | undefined): RunStateFilter | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const normalized = raw.trim().toLowerCase();
+  return RUN_STATES.find((state) => state === normalized) ?? null;
+}
+
+export function formatWorkerLabel(
+  workerId: string | null,
+  workerNames: Record<string, string>,
+): string | null {
+  if (workerId === null) {
+    return null;
+  }
+  if (workerId.trim().length === 0) {
+    throw new Error("Invariant violation: workerId must be non-empty");
+  }
+  if (Object.hasOwn(workerNames, workerId)) {
+    const name = workerNames[workerId].trim();
+    if (name.length > 0) {
+      return name;
+    }
+  }
+  return `worker #${workerId}`;
 }
 
 export function stateTone(state: string): StatusTone {
