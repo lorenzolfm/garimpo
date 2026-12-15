@@ -61,6 +61,33 @@ export function appendSegment(
   }
 }
 
+export function hasJobLogOutput(log: JobLog | undefined): boolean {
+  if (log === undefined) {
+    return false;
+  }
+  if (!Number.isInteger(log.bytes) || log.bytes < 0) {
+    throw new Error(
+      `Invariant violation: log.bytes must be a non-negative integer, got ${log.bytes}`,
+    );
+  }
+  return log.segments.some((segment) => segment.text.length > 0);
+}
+
+export function joinJobLogText(log: JobLog | undefined): string {
+  if (log === undefined) {
+    return "";
+  }
+  if (!Number.isInteger(log.bytes) || log.bytes < 0) {
+    throw new Error(
+      `Invariant violation: log.bytes must be a non-negative integer, got ${log.bytes}`,
+    );
+  }
+  if (log.segments.length === 0) {
+    return "";
+  }
+  return log.segments.map((segment) => segment.text).join("");
+}
+
 export function groupByJob(chunks: DecodedChunk[]): Map<string, JobLog> {
   const grouped = new Map<string, JobLog>();
   for (const chunk of chunks) {
