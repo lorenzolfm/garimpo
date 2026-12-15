@@ -81,6 +81,7 @@ struct RawProjectDefaults {
     trusted_authors: Option<Vec<String>>,
     allow_forks: Option<bool>,
     default_labels: Option<Vec<String>>,
+    cache: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -98,6 +99,7 @@ struct RawDeclaredProject {
     trusted_authors: Option<Vec<String>>,
     allow_forks: Option<bool>,
     config_override_toml: Option<String>,
+    cache: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -179,6 +181,14 @@ pub fn parse_projects_toml(
             .map_err(|error| invalid_field("defaults.default_labels", error.to_string()))?,
         None => database::types::ci::Labels::empty(),
     };
+    let default_cache_name = parsed
+        .defaults
+        .cache
+        .map(|raw_cache| {
+            database::types::nix_cache::NixCacheName::parse(raw_cache)
+                .map_err(|error| invalid_field("defaults.cache", error.to_string()))
+        })
+        .transpose()?;
 
     let mut declared = Vec::with_capacity(parsed.projects.len());
 
@@ -249,6 +259,14 @@ pub fn parse_projects_toml(
                 })
             })
             .transpose()?;
+        let cache_name = match entry.cache {
+            Some(raw_cache) if raw_cache.is_empty() => None,
+            Some(raw_cache) => Some(
+                database::types::nix_cache::NixCacheName::parse(raw_cache)
+                    .map_err(|error| invalid_field(format!("{prefix}.cache"), error.to_string()))?,
+            ),
+            None => default_cache_name.clone(),
+        };
         let enabled = entry.enabled.unwrap_or(true);
 
         declared.push(database::queries::ci_projects::DeclaredProject {
@@ -263,6 +281,7 @@ pub fn parse_projects_toml(
             trust_policy,
             default_labels: labels,
             config_override_toml,
+            cache_name,
             enabled,
         });
     }
@@ -940,6 +959,22 @@ github_repo_id = 202
                 "[defaults]\ntrusted_authors = [\"lorenzolfm\"]\nmode = \"dry_run\"\n\
                  [[projects]]\nrepo = \"lorenzolfm/elo\"\ngithub_repo_id = 1\n",
             ),
+            (
+                "invalid default cache name",
+                "[defaults]\ntrusted_authors = [\"lorenzolfm\"]\ncache = \"BadCache\"\n\
+                 [[projects]]\nrepo = \"lorenzolfm/elo\"\ngithub_repo_id = 1\n",
+            ),
+            (
+                "empty default cache name",
+                "[defaults]\ntrusted_authors = [\"lorenzolfm\"]\ncache = \"\"\n\
+                 [[projects]]\nrepo = \"lorenzolfm/elo\"\ngithub_repo_id = 1\n",
+            ),
+            (
+                "invalid project cache name",
+                "[defaults]\ntrusted_authors = [\"lorenzolfm\"]\n\
+                 [[projects]]\nrepo = \"lorenzolfm/elo\"\ngithub_repo_id = 1\n\
+                 cache = \"Upper\"\n",
+            ),
         ];
         for (name, input) in cases {
             assert!(
@@ -947,5 +982,40 @@ github_repo_id = 202
                 "expected error for {name}"
             );
         }
+    }
+
+    #[test]
+    fn parses_project_cache_defaults_overrides_and_opt_out() {
+        let raw = "\
+[defaults]
+trusted_authors = [\"lorenzolfm\"]
+cache = \"main\"
+
+[[projects]]
+repo = \"lorenzolfm/garimpo\"
+github_repo_id = 301
+
+[[projects]]
+repo = \"lorenzolfm/lune\"
+github_repo_id = 302
+cache = \"staging\"
+
+[[projects]]
+repo = \"lorenzolfm/elo\"
+github_repo_id = 303
+cache = \"\"
+";
+        let declared = crate::ci_projects::parse_projects_toml(raw).unwrap();
+        let declared = declared.as_slice();
+        assert_eq!(declared.len(), 3);
+        assert_eq!(
+            declared[0].cache_name.as_ref().map(database::types::nix_cache::NixCacheName::as_str),
+            Some("main")
+        );
+        assert_eq!(
+            declared[1].cache_name.as_ref().map(database::types::nix_cache::NixCacheName::as_str),
+            Some("staging")
+        );
+        assert_eq!(declared[2].cache_name, None);
     }
 }

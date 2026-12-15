@@ -884,6 +884,7 @@ diesel::table! {
     use super::sql_types::CiConfigToml;
     use super::sql_types::Tautology;
     use super::sql_types::ProjectMode;
+    use super::sql_types::NixCacheName;
 
     projects (id) {
         id -> Int8,
@@ -906,6 +907,7 @@ diesel::table! {
         updated_at -> Timestamptz,
         managed_in_git -> Nullable<Tautology>,
         mode -> Nullable<ProjectMode>,
+        cache_name -> Nullable<NixCacheName>,
     }
 }
 

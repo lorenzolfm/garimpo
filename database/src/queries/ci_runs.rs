@@ -12,6 +12,7 @@ pub const RUN_JOBS_MAX: u16 = 512;
 pub const LIST_RUNS_LIMIT_MAX: u16 = 250;
 pub const LOG_CHUNKS_PAGE_MAX: u16 = 256;
 pub const LOG_CHUNKS_APPEND_MAX: u16 = 64;
+const SUPERSEDED_RUNS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unwrap();
 
 const _: () = assert!(LIST_RUNS_LIMIT_MAX > 0);
 
@@ -1274,6 +1275,15 @@ pub async fn cancel_run_detailed(
     run_id: crate::types::RunId,
     reason: crate::types::RunCancelReason,
 ) -> Result<CancelRunDetailedOutcome, crate::Error> {
+    cancel_run_with_summary(connection, run_id, reason, None).await
+}
+
+async fn cancel_run_with_summary(
+    connection: &mut crate::WriteConnection<'_>,
+    run_id: crate::types::RunId,
+    reason: crate::types::RunCancelReason,
+    summary: Option<&crate::types::SummaryMarkdown>,
+) -> Result<CancelRunDetailedOutcome, crate::Error> {
     let now = connection.now();
     let run_row: Option<RunRow> = crate::schema::runs::table
         .filter(crate::schema::runs::id.eq(run_id))
@@ -1320,6 +1330,7 @@ pub async fn cancel_run_detailed(
         crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
         crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
         crate::schema::jobs::finished_at.eq(Some(now.get())),
+        summary.map(|summary| crate::schema::jobs::summary_markdown.eq(Some(summary))),
         crate::schema::jobs::updated_at.eq(now),
     ))
     .returning(JobRow::as_select())
@@ -1342,6 +1353,80 @@ pub async fn cancel_run_detailed(
         run: Box::new(RunWithJobs { run: RunRecord::from_row(updated_run_row)?, jobs }),
         newly_cancelled,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupersededRun {
+    pub run: Box<RunWithJobs>,
+    pub newly_cancelled: Vec<JobRecord>,
+}
+
+pub async fn supersede_queued_webhook_runs(
+    connection: &mut crate::WriteConnection<'_>,
+    replacing_run_id: crate::types::RunId,
+    ref_names: &[crate::types::GitRefName],
+) -> Result<Vec<SupersededRun>, crate::Error> {
+    if ref_names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let replacing: RunRow = crate::schema::runs::table
+        .filter(crate::schema::runs::id.eq(replacing_run_id))
+        .select(RunRow::as_select())
+        .load_one(connection)
+        .await?;
+    let queued_run_ids: Vec<crate::types::RunId> = crate::schema::runs::table
+        .filter(crate::schema::runs::project_id.eq(replacing.project_id))
+        .filter(crate::schema::runs::ref_name.eq_any(ref_names))
+        .filter(crate::schema::runs::id.lt(replacing_run_id))
+        .filter(
+            crate::schema::runs::trigger_event
+                .eq_any(crate::types::RunTriggerEvent::GITHUB_WEBHOOK),
+        )
+        .filter(
+            crate::schema::runs::state
+                .eq_any([crate::types::RunState::Pending, crate::types::RunState::Running]),
+        )
+        .filter(diesel::dsl::not(diesel::dsl::exists(
+            crate::schema::jobs::table
+                .filter(crate::schema::jobs::run_id.eq(crate::schema::runs::id))
+                .filter(crate::schema::jobs::state.eq_any([
+                    crate::types::JobState::Leased,
+                    crate::types::JobState::Running,
+                    crate::types::JobState::Stopping,
+                ])),
+        )))
+        .select(crate::schema::runs::id)
+        .order(crate::schema::runs::id.asc())
+        .load_up_to(connection, SUPERSEDED_RUNS_MAX)
+        .await?;
+    let summary = crate::types::SummaryMarkdown::try_from(format!(
+        "Superseded by run #{} for newer commit `{}`.",
+        *replacing_run_id,
+        replacing.head_sha.as_str(),
+    ))
+    .unwrap_or_else(|error| unreachable!("superseded summary is short text: {error}"));
+    let mut superseded = Vec::with_capacity(queued_run_ids.len());
+    for run_id in queued_run_ids {
+        let outcome = cancel_run_with_summary(
+            connection,
+            run_id,
+            crate::types::RunCancelReason::Superseded,
+            Some(&summary),
+        )
+        .await?;
+        let CancelRunDetailedOutcome::Cancelled { run, newly_cancelled } = outcome else {
+            unreachable!("run {} was active earlier in this serializable transaction", *run_id);
+        };
+        for job in &newly_cancelled {
+            assert!(
+                matches!(job.lifecycle, JobLifecycle::Cancelled { leased_by: None, .. }),
+                "superseded job {} must not have been leased",
+                *job.id,
+            );
+        }
+        superseded.push(SupersededRun { run, newly_cancelled });
+    }
+    Ok(superseded)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
