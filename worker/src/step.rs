@@ -143,11 +143,7 @@ pub fn build_step_invocation(
         },
         crate::config::StepAction::NixRun(nix_run) => {
             let mut args = vec!["run".to_owned()];
-            if offline {
-                args.push("--option".to_owned());
-                args.push("substitute".to_owned());
-                args.push("false".to_owned());
-            }
+            push_offline_substitute_flags(&mut args, offline);
             args.push(nix_run.installable.as_str().to_owned());
             if !nix_run.args.is_empty() {
                 args.push("--".to_owned());
@@ -162,29 +158,17 @@ pub fn build_step_invocation(
             match &nix_shell.environment {
                 crate::config::NixShellEnvironment::DefaultDevShell => {
                     args.push("develop".to_owned());
-                    if offline {
-                        args.push("--option".to_owned());
-                        args.push("substitute".to_owned());
-                        args.push("false".to_owned());
-                    }
+                    push_offline_substitute_flags(&mut args, offline);
                     args.push(".".to_owned());
                 },
                 crate::config::NixShellEnvironment::DevShell(shell) => {
                     args.push("develop".to_owned());
-                    if offline {
-                        args.push("--option".to_owned());
-                        args.push("substitute".to_owned());
-                        args.push("false".to_owned());
-                    }
+                    push_offline_substitute_flags(&mut args, offline);
                     args.push(shell.as_str().to_owned());
                 },
                 crate::config::NixShellEnvironment::Packages { first, rest } => {
                     args.push("shell".to_owned());
-                    if offline {
-                        args.push("--option".to_owned());
-                        args.push("substitute".to_owned());
-                        args.push("false".to_owned());
-                    }
+                    push_offline_substitute_flags(&mut args, offline);
                     args.push(first.as_str().to_owned());
                     for package in rest {
                         args.push(package.as_str().to_owned());
@@ -243,6 +227,14 @@ pub fn build_step_invocation(
                 include_nix_vars: false,
             }
         },
+    }
+}
+
+fn push_offline_substitute_flags(args: &mut Vec<String>, offline: bool) {
+    if offline {
+        args.push("--option".to_owned());
+        args.push("substitute".to_owned());
+        args.push("false".to_owned());
     }
 }
 
@@ -364,27 +356,16 @@ pub(crate) async fn execute_step_with_masker(
     let recorder = crate::logs::BoundedLogRecorder::new(log_sink, config.log_budget);
     recorder.push_system_line(masker, &format!("running step {}", step.name));
 
-    let mut command = tokio::process::Command::new(&invocation.program);
-    command
-        .args(&invocation.args)
-        .current_dir(repo_dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    scrubbed.apply_to_tokio_command(&mut command);
-
     let started = std::time::Instant::now();
-    let mut child = command.spawn().map_err(|error| {
-        StepError::Io(format!("failed to spawn {}: {error}", invocation.program))
-    })?;
-
-    let Some(stdout) = child.stdout.take() else {
-        return Err(StepError::Io("step stdout was not piped".to_owned()));
-    };
-    let Some(stderr) = child.stderr.take() else {
-        return Err(StepError::Io("step stderr was not piped".to_owned()));
-    };
+    let crate::process::PipedChild { mut child, stdout, stderr } =
+        crate::process::spawn_scrubbed_piped(
+            &invocation.program,
+            &invocation.args,
+            Some(repo_dir),
+            &scrubbed,
+            crate::process::ProcessGroup::Inherit,
+        )
+        .map_err(StepError::Io)?;
 
     let exit = crate::logs::record_child_output(
         &mut child,
@@ -467,23 +448,13 @@ fn format_step_check_run_summary(
         StepStatus::TimedOut => "timed out".to_owned(),
         StepStatus::Skipped(reason) => format!("skipped ({reason})"),
     };
-    let mut raw = format!(
+    let raw = format!(
         "### `{step_name}`\n\n- **Status:** {status_text}\n- **Duration:** {:.2}s\n",
         duration.as_secs_f64(),
     );
-    if !status.is_success() && !status.is_skipped() && !logs.tail_text.trim().is_empty() {
-        let fence = crate::secrets::markdown_fence_for(&logs.tail_text);
-        raw.push_str("\n#### Failure Logs\n\n");
-        raw.push_str(&fence);
-        raw.push_str("text\n");
-        raw.push_str(&logs.tail_text);
-        if !raw.ends_with('\n') {
-            raw.push('\n');
-        }
-        raw.push_str(&fence);
-        raw.push('\n');
-    }
-    crate::secrets::sanitize_check_run_summary(&raw, masker, crate::secrets::CHECK_RUN_MAX_BYTES)
+    let failure_logs =
+        (!status.is_success() && !status.is_skipped()).then_some(logs.tail_text.as_str());
+    crate::secrets::finalize_check_run_summary(raw, failure_logs, masker)
 }
 
 #[cfg(test)]
@@ -721,5 +692,176 @@ command = "true"
             crate::step::StepError::SecretNotAllowedForPullRequest { ref step, ref secret }
                 if step == "publish" && secret == "GHCR_TOKEN"
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forwards_xdg_cache_home_to_nix_steps_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = crate::nix::TempDirGuard::create("garimpo-step-xdg").unwrap();
+        let fake_nix = temp.path().join("fake-nix");
+        std::fs::write(&fake_nix, "#!/bin/sh\necho XDG=${XDG_CACHE_HOME:-unset}\n").unwrap();
+        std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let toml = r#"
+[[steps]]
+name = "nix-run-step"
+nix_run = ".#dev"
+
+[[steps]]
+name = "plain-cmd-step"
+command = "echo XDG=${XDG_CACHE_HOME:-unset}"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let runtime_env = crate::secrets::WorkerRuntimeEnv {
+            xdg_cache_home: Some("/var/lib/garimpo-worker/cache".to_owned()),
+            ..crate::secrets::WorkerRuntimeEnv::from_host_minimal()
+        };
+        let mut exec_cfg =
+            crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env);
+        exec_cfg.nix_binary = fake_nix.display().to_string();
+        let store = crate::secrets::SecretStore::new();
+
+        let nix_sink = crate::logs::MemoryLogSink::new();
+        let nix_outcome = crate::step::execute_step(
+            temp.path(),
+            &config.steps[0],
+            &crate::config::RunContext::push("refs/heads/main"),
+            &exec_cfg,
+            &store,
+            &nix_sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(nix_outcome.status, crate::step::StepStatus::Succeeded);
+        assert!(
+            nix_sink
+                .stream_text(crate::logs::LogStream::Stdout)
+                .contains("XDG=/var/lib/garimpo-worker/cache")
+        );
+
+        let cmd_sink = crate::logs::MemoryLogSink::new();
+        let cmd_outcome = crate::step::execute_step(
+            temp.path(),
+            &config.steps[1],
+            &crate::config::RunContext::push("refs/heads/main"),
+            &exec_cfg,
+            &store,
+            &cmd_sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cmd_outcome.status, crate::step::StepStatus::Succeeded);
+        assert!(cmd_sink.stream_text(crate::logs::LogStream::Stdout).contains("XDG=unset"));
+    }
+
+    #[test]
+    fn network_none_sandbox_disables_nix_substituters_for_nix_steps() {
+        let toml = r#"
+[[steps]]
+name = "offline-run"
+sandbox = "network_none"
+nix_run = ".#dev -- lint"
+
+[[steps]]
+name = "offline-default-shell"
+sandbox = "network_none"
+[steps.nix_shell]
+command = "true"
+
+[[steps]]
+name = "offline-named-shell"
+sandbox = "network_none"
+[steps.nix_shell]
+dev_shell = ".#ci"
+command = "true"
+
+[[steps]]
+name = "offline-packages"
+sandbox = "network_none"
+[steps.nix_shell]
+packages = ["nixpkgs#jq"]
+command = "jq --version"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let exec_cfg = crate::step::StepExecutorConfig::new(
+            crate::NixSystem::X86_64Linux,
+            crate::secrets::WorkerRuntimeEnv::default(),
+        );
+        let repo = std::path::Path::new("/work/repo");
+
+        let run = crate::step::build_step_invocation(&config.steps[0], repo, &exec_cfg, &[]);
+        assert_eq!(run.program, "unshare");
+        assert_eq!(
+            run.args,
+            vec![
+                "--user",
+                "--net",
+                "--map-root-user",
+                "--",
+                "nix",
+                "run",
+                "--option",
+                "substitute",
+                "false",
+                ".#dev",
+                "--",
+                "lint",
+            ]
+        );
+
+        let default_shell =
+            crate::step::build_step_invocation(&config.steps[1], repo, &exec_cfg, &[]);
+        assert_eq!(
+            default_shell.args[..10],
+            [
+                "--user",
+                "--net",
+                "--map-root-user",
+                "--",
+                "nix",
+                "develop",
+                "--option",
+                "substitute",
+                "false",
+                ".",
+            ]
+        );
+
+        let named_shell =
+            crate::step::build_step_invocation(&config.steps[2], repo, &exec_cfg, &[]);
+        assert_eq!(
+            named_shell.args[..10],
+            [
+                "--user",
+                "--net",
+                "--map-root-user",
+                "--",
+                "nix",
+                "develop",
+                "--option",
+                "substitute",
+                "false",
+                ".#ci",
+            ]
+        );
+
+        let packages = crate::step::build_step_invocation(&config.steps[3], repo, &exec_cfg, &[]);
+        assert_eq!(
+            packages.args[..10],
+            [
+                "--user",
+                "--net",
+                "--map-root-user",
+                "--",
+                "nix",
+                "shell",
+                "--option",
+                "substitute",
+                "false",
+                "nixpkgs#jq",
+            ]
+        );
     }
 }

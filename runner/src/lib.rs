@@ -3,6 +3,7 @@ pub mod error;
 pub mod k8s_client;
 pub mod k8s_manifest;
 pub mod local;
+pub(crate) mod log_cache;
 pub mod podman;
 pub mod spec;
 

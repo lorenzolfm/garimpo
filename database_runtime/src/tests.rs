@@ -167,3 +167,32 @@ async fn rows_back_read_to_their_end_settle_the_write_and_rows_left_unread_misco
         "{written:?}"
     );
 }
+
+#[test]
+fn pool_config_sets_default_tcp_keepalives_when_omitted_and_preserves_explicit_settings() {
+    let default_url: crate::Url = "postgres://postgres@127.0.0.1:5432/garimpo".parse().unwrap();
+    let config = crate::pool_config(&default_url, crate::PoolName::new("public"));
+    assert_eq!(config.get_application_name(), Some("public"));
+    assert!(config.get_keepalives());
+    assert_eq!(config.get_keepalives_idle(), crate::KEEPALIVES_IDLE);
+    assert_eq!(config.get_keepalives_interval(), Some(crate::KEEPALIVES_INTERVAL));
+    assert_eq!(config.get_keepalives_retries(), Some(crate::KEEPALIVES_RETRIES));
+
+    let disabled_url: crate::Url =
+        "postgres://postgres@127.0.0.1:5432/garimpo?keepalives=0".parse().unwrap();
+    let disabled = crate::pool_config(&disabled_url, crate::PoolName::new("public"));
+    assert!(!disabled.get_keepalives());
+    assert_eq!(disabled.get_keepalives_interval(), None);
+    assert_eq!(disabled.get_keepalives_retries(), None);
+
+    let custom_url: crate::Url =
+        "postgres://postgres@127.0.0.1:5432/garimpo?keepalives_idle=90&keepalives_interval=15&\
+         keepalives_retries=5"
+            .parse()
+            .unwrap();
+    let custom = crate::pool_config(&custom_url, crate::PoolName::new("public"));
+    assert!(custom.get_keepalives());
+    assert_eq!(custom.get_keepalives_idle(), std::time::Duration::from_secs(90));
+    assert_eq!(custom.get_keepalives_interval(), Some(std::time::Duration::from_secs(15)));
+    assert_eq!(custom.get_keepalives_retries(), Some(5));
+}

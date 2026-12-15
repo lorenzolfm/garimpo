@@ -1,5 +1,6 @@
 use axum::extract::FromRequest as _;
 
+pub mod cache;
 pub mod webhook;
 
 const BODY_MAX: usize = 64 * 1024;
@@ -380,6 +381,9 @@ mod tests {
             run_watch: features::watch::Hub::stopped(),
             job_logs_watch: features::watch::Hub::stopped(),
             clone_token_minter: None,
+            accessible_repo_lister: None,
+            nar_writer: None,
+            cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
         };
         let router = crate::rest::router(state, draining);
         let readyz =

@@ -12,6 +12,7 @@ artifacts = { workspace = true }
 base64 = { workspace = true }
 blind_index = { workspace = true }
 database = { workspace = true }
+ed25519-dalek = { workspace = true }
 getrandom = { workspace = true }
 indexmap = { workspace = true }
 opentelemetry = { workspace = true, features = ["metrics"] }
@@ -27,7 +28,6 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 toml = { workspace = true }
 totp = { workspace = true }
 tracing = { workspace = true }
-uuid = { workspace = true, features = ["serde"] }
 webauthn = { workspace = true }
 zeroize = { workspace = true }
 
@@ -43,7 +43,7 @@ sha2 = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
 tokio-postgres = { workspace = true }
 totp = { workspace = true, features = ["testing"] }
-tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
 webauthn = { workspace = true, features = ["testing"] }
 
 [build-dependencies]
