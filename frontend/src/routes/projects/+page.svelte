@@ -139,7 +139,7 @@
               {:else}
                 <span
                   class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
-                         text-zinc-500"
+                         text-fg-muted"
                 >
                   checks.x86_64-linux: not checked
                 </span>
@@ -256,11 +256,11 @@
         Could not list repositories visible to the GitHub App: {data.undeclaredState.problem}
       </p>
     {:else if data.undeclaredState.kind === "not_configured"}
-      <p class="text-xs text-zinc-500">
+      <p class="text-xs text-fg-muted">
         GitHub App is not configured; undeclared repository discovery is inactive.
       </p>
     {:else if data.undeclaredState.repos.length === 0}
-      <p class="text-xs text-zinc-500">
+      <p class="text-xs text-fg-muted">
         Every repository visible to the GitHub App is already declared.
       </p>
     {:else}
@@ -284,7 +284,7 @@
                 {#if repo.archived}
                   <span
                     class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
-                           uppercase text-zinc-500"
+                           uppercase text-fg-muted"
                   >
                     archived
                   </span>
