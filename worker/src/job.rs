@@ -52,6 +52,27 @@ fn failed(exit_code: Option<i32>, summary: String) -> Ending {
     ))
 }
 
+fn infra_failed(summary: String) -> Ending {
+    Ending::Complete(crate::proto::complete_job_request::Outcome::InfraFailed(
+        crate::proto::JobInfraFailedInput { summary_markdown: Some(summary) },
+    ))
+}
+
+async fn detect_nix_daemon_failure(
+    context: &crate::agent::Context,
+    stderr_tail: &[u8],
+) -> Option<crate::nix_daemon::NixDaemonFailure> {
+    if let Some(failure) = crate::nix_daemon::classify_stderr(stderr_tail) {
+        return Some(failure);
+    }
+    let detail = crate::nix_daemon::looks_like_daemon_ipc_io_error(stderr_tail)?;
+    let daemon = context.nix_daemon.as_ref()?;
+    if daemon.probe().await.is_err() {
+        return Some(crate::nix_daemon::NixDaemonFailure::Disconnected(detail));
+    }
+    None
+}
+
 #[must_use]
 pub fn exited(status: std::process::ExitStatus, command: &str, elapsed: &str) -> Ending {
     match (status.code(), status.signal()) {
@@ -203,8 +224,12 @@ fn is_valid_mirror_commit_ref(ref_name: &str) -> bool {
         .is_some_and(is_commit)
 }
 
-fn job_env(state_dir: &std::path::Path, scratch: &std::path::Path) -> Vec<(String, String)> {
-    let mut runtime = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+fn job_env(
+    runtime_env: &crate::secrets::WorkerRuntimeEnv,
+    state_dir: &std::path::Path,
+    scratch: &std::path::Path,
+) -> Vec<(String, String)> {
+    let mut runtime = runtime_env.clone();
     let cache = state_dir.join(crate::agent::CACHE_DIR);
     runtime.xdg_cache_home = Some(cache.to_string_lossy().into_owned());
     let scrubbed = crate::secrets::ScrubbedEnv::build(
@@ -267,8 +292,8 @@ async fn run_git_step(
     };
     let text = git_step_label(argv);
     match crate::process::run(&step, logs, stopper).await {
-        crate::process::StepEnd::Exited(status) if status.success() => None,
-        crate::process::StepEnd::Exited(status) => {
+        crate::process::StepEnd::Exited { status, .. } if status.success() => None,
+        crate::process::StepEnd::Exited { status, .. } => {
             Some(failed(None, format!("`{text}` failed ({status}), see the log.")))
         },
         crate::process::StepEnd::SpawnFailed(error) => {
@@ -848,7 +873,7 @@ async fn execute(
             );
         },
     };
-    let env = job_env(&context.options.state_dir, scratch);
+    let env = job_env(&context.runtime_env, &context.options.state_dir, scratch);
     let source = scratch.join("src");
     let url = clone_url(&context.options.git_base_url, &project.github_owner, &project.github_repo);
     let key = mirror_key(&url);
@@ -895,7 +920,15 @@ async fn execute(
     };
     let elapsed = elapsed_text(build_elapsed);
     let ending = match end {
-        crate::process::StepEnd::Exited(status) => exited(status, &command, &elapsed),
+        crate::process::StepEnd::Exited { status, .. } if status.success() => {
+            exited(status, &command, &elapsed)
+        },
+        crate::process::StepEnd::Exited { status, stderr_tail } => {
+            match detect_nix_daemon_failure(context, &stderr_tail).await {
+                Some(failure) => infra_failed(failure.summary(&command, &elapsed)),
+                None => exited(status, &command, &elapsed),
+            }
+        },
         crate::process::StepEnd::SpawnFailed(error) => {
             failed(None, format!("Could not start `{command}`: {error}."))
         },
@@ -931,6 +964,12 @@ fn ending_line(ending: &Ending) -> String {
         },
         Ending::Complete(crate::proto::complete_job_request::Outcome::TimedOut(input)) => {
             format!("timed out: {}", input.summary_markdown.as_deref().unwrap_or_default())
+        },
+        Ending::Complete(crate::proto::complete_job_request::Outcome::InfraFailed(input)) => {
+            format!(
+                "infrastructure failure: {}",
+                input.summary_markdown.as_deref().unwrap_or_default()
+            )
         },
         Ending::Abandon(cause) => format!("stopped ({cause:?}); not reporting an outcome"),
     }
@@ -1475,7 +1514,11 @@ mod tests {
         auth: Option<&crate::secrets::GitCloneAuth>,
     ) -> (Option<crate::job::Ending>, String) {
         let dir = scratch.join("src");
-        let env = crate::job::job_env(scratch, scratch);
+        let env = crate::job::job_env(
+            &crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+            scratch,
+            scratch,
+        );
         let checkout = crate::job::Checkout {
             url: crate::job::clone_url(base, "lorenzolfm", "private"),
             sha,
@@ -1509,7 +1552,11 @@ mod tests {
 
     async fn job_step(scratch: &std::path::Path, argv: &[&str]) -> String {
         let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
-        let env = crate::job::job_env(scratch, scratch);
+        let env = crate::job::job_env(
+            &crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+            scratch,
+            scratch,
+        );
         let masker = std::sync::Arc::new(crate::secrets::SecretMasker::empty());
         let step = crate::process::Step {
             argv: &argv,
@@ -1521,7 +1568,9 @@ mod tests {
         };
         let (ending, log) = logged(async |logs, stopper| {
             let end = crate::process::run(&step, logs, stopper).await;
-            assert!(matches!(end, crate::process::StepEnd::Exited(status) if status.success()));
+            assert!(
+                matches!(end, crate::process::StepEnd::Exited { status, .. } if status.success())
+            );
             None
         })
         .await;
@@ -1790,7 +1839,11 @@ mod tests {
         let scratch = std::env::temp_dir().join(format!("garimpo-lock-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&scratch).unwrap();
         let dir = scratch.join("src");
-        let env = crate::job::job_env(&scratch, &scratch);
+        let env = crate::job::job_env(
+            &crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+            &scratch,
+            &scratch,
+        );
         let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
         let held = lock.lock().await;
         let checkout = crate::job::Checkout {

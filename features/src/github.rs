@@ -579,21 +579,45 @@ pub fn check_run_output_header(
             (title, summary)
         },
         database::queries::ci_runs::JobLifecycle::WorkerLost { summary_markdown, .. } => {
-            let title = match mode {
-                database::types::ProjectMode::Gate => format!("{name}: worker lost"),
-                database::types::ProjectMode::Shadow => format!("{name}: shadow worker lost"),
-            };
-            let summary = format_terminal_summary(
-                mode,
-                summary_markdown.as_ref(),
-                || format!("Run #{run_id} lost its worker lease on `{ref_name}`."),
-                || {
-                    format!(
-                        "Shadow run #{run_id} lost its worker lease on `{ref_name}` (not gating)."
-                    )
-                },
-            );
-            (title, summary)
+            if summary_markdown.is_some() {
+                let title = match mode {
+                    database::types::ProjectMode::Gate => {
+                        format!("{name}: infrastructure failure")
+                    },
+                    database::types::ProjectMode::Shadow => {
+                        format!("{name}: shadow infrastructure failure")
+                    },
+                };
+                let summary = format_terminal_summary(
+                    mode,
+                    summary_markdown.as_ref(),
+                    || format!("Run #{run_id} hit an infrastructure failure on `{ref_name}`."),
+                    || {
+                        format!(
+                            "Shadow run #{run_id} hit an infrastructure failure on `{ref_name}` \
+                             (not gating)."
+                        )
+                    },
+                );
+                (title, summary)
+            } else {
+                let title = match mode {
+                    database::types::ProjectMode::Gate => format!("{name}: worker lost"),
+                    database::types::ProjectMode::Shadow => format!("{name}: shadow worker lost"),
+                };
+                let summary = format_terminal_summary(
+                    mode,
+                    None,
+                    || format!("Run #{run_id} lost its worker lease on `{ref_name}`."),
+                    || {
+                        format!(
+                            "Shadow run #{run_id} lost its worker lease on `{ref_name}` (not \
+                             gating)."
+                        )
+                    },
+                );
+                (title, summary)
+            }
         },
     };
     let bounded_summary = sanitize_check_run_summary(&fallback_summary);
@@ -1276,8 +1300,7 @@ fn build_create_run_input(
     let spec_json =
         database::types::ci::JobSpecJson::parse_str(r#"{"command":["nix","flake","check","-L"]}"#)
             .unwrap_or_else(|_| unreachable!("static job spec JSON is a valid object"));
-    let max_attempts = database::types::ci::MaxAttempts::try_new(1)
-        .unwrap_or_else(|_| unreachable!("1 is within MaxAttempts bounds"));
+    let max_attempts = database::types::ci::MaxAttempts::DEFAULT;
 
     Ok(database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
@@ -1631,6 +1654,18 @@ mod tests {
                 ": worker lost",
                 ": shadow worker lost",
                 "not gating",
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::WorkerLost {
+                    worker_id,
+                    lease_id,
+                    started_at: Some(now),
+                    finished_at: now + time::Duration::seconds(5),
+                    summary_markdown: Some(custom_summary),
+                },
+                ": infrastructure failure",
+                ": shadow infrastructure failure",
+                "Shadow run (not gating): custom detail",
             ),
         ];
 
