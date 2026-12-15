@@ -363,7 +363,7 @@ pub(crate) async fn execute_step_with_masker(
             &invocation.args,
             Some(repo_dir),
             &scrubbed,
-            "step",
+            crate::process::ProcessGroup::Inherit,
         )
         .map_err(StepError::Io)?;
 
@@ -452,12 +452,9 @@ fn format_step_check_run_summary(
         "### `{step_name}`\n\n- **Status:** {status_text}\n- **Duration:** {:.2}s\n",
         duration.as_secs_f64(),
     );
-    crate::secrets::finalize_check_run_summary(
-        raw,
-        !status.is_success() && !status.is_skipped(),
-        &logs.tail_text,
-        masker,
-    )
+    let failure_logs =
+        (!status.is_success() && !status.is_skipped()).then_some(logs.tail_text.as_str());
+    crate::secrets::finalize_check_run_summary(raw, failure_logs, masker)
 }
 
 #[cfg(test)]
@@ -757,5 +754,114 @@ command = "echo XDG=${XDG_CACHE_HOME:-unset}"
         .unwrap();
         assert_eq!(cmd_outcome.status, crate::step::StepStatus::Succeeded);
         assert!(cmd_sink.stream_text(crate::logs::LogStream::Stdout).contains("XDG=unset"));
+    }
+
+    #[test]
+    fn network_none_sandbox_disables_nix_substituters_for_nix_steps() {
+        let toml = r#"
+[[steps]]
+name = "offline-run"
+sandbox = "network_none"
+nix_run = ".#dev -- lint"
+
+[[steps]]
+name = "offline-default-shell"
+sandbox = "network_none"
+[steps.nix_shell]
+command = "true"
+
+[[steps]]
+name = "offline-named-shell"
+sandbox = "network_none"
+[steps.nix_shell]
+dev_shell = ".#ci"
+command = "true"
+
+[[steps]]
+name = "offline-packages"
+sandbox = "network_none"
+[steps.nix_shell]
+packages = ["nixpkgs#jq"]
+command = "jq --version"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let exec_cfg = crate::step::StepExecutorConfig::new(
+            crate::NixSystem::X86_64Linux,
+            crate::secrets::WorkerRuntimeEnv::default(),
+        );
+        let repo = std::path::Path::new("/work/repo");
+
+        let run = crate::step::build_step_invocation(&config.steps[0], repo, &exec_cfg, &[]);
+        assert_eq!(run.program, "unshare");
+        assert_eq!(
+            run.args,
+            vec![
+                "--user",
+                "--net",
+                "--map-root-user",
+                "--",
+                "nix",
+                "run",
+                "--option",
+                "substitute",
+                "false",
+                ".#dev",
+                "--",
+                "lint",
+            ]
+        );
+
+        let default_shell =
+            crate::step::build_step_invocation(&config.steps[1], repo, &exec_cfg, &[]);
+        assert_eq!(
+            default_shell.args[..10],
+            [
+                "--user",
+                "--net",
+                "--map-root-user",
+                "--",
+                "nix",
+                "develop",
+                "--option",
+                "substitute",
+                "false",
+                ".",
+            ]
+        );
+
+        let named_shell =
+            crate::step::build_step_invocation(&config.steps[2], repo, &exec_cfg, &[]);
+        assert_eq!(
+            named_shell.args[..10],
+            [
+                "--user",
+                "--net",
+                "--map-root-user",
+                "--",
+                "nix",
+                "develop",
+                "--option",
+                "substitute",
+                "false",
+                ".#ci",
+            ]
+        );
+
+        let packages = crate::step::build_step_invocation(&config.steps[3], repo, &exec_cfg, &[]);
+        assert_eq!(
+            packages.args[..10],
+            [
+                "--user",
+                "--net",
+                "--map-root-user",
+                "--",
+                "nix",
+                "shell",
+                "--option",
+                "substitute",
+                "false",
+                "nixpkgs#jq",
+            ]
+        );
     }
 }

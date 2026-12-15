@@ -18,6 +18,11 @@ pub const MAX_EVAL_JOBS: usize = 4_096;
 
 const STDERR_READ_CHUNK_BYTES: usize = 8 * 1024;
 const STDERR_TAIL_MAX_BYTES: usize = 8 * 1024;
+const STDERR_TAIL_CAP: std::num::NonZeroUsize =
+    match std::num::NonZeroUsize::new(STDERR_TAIL_MAX_BYTES) {
+        Some(cap) => cap,
+        None => unreachable!(),
+    };
 const TEMP_DIR_CREATE_ATTEMPTS_MAX: usize = 64;
 
 const _: () = assert!(HOMELAB_2_NIX_DAEMON_CEILING.get() == HOMELAB_2_NIX_DAEMON_CEILING_MIB);
@@ -28,7 +33,7 @@ const _: () = assert!(MAX_EVAL_WORKERS > 0);
 const _: () = assert!(MAX_EVAL_LINE_BYTES > 0);
 const _: () = assert!(MAX_EVAL_JOBS > 0);
 const _: () = assert!(STDERR_READ_CHUNK_BYTES > 0);
-const _: () = assert!(STDERR_TAIL_MAX_BYTES > 0);
+const _: () = assert!(STDERR_TAIL_CAP.get() == STDERR_TAIL_MAX_BYTES);
 const _: () = assert!(TEMP_DIR_CREATE_ATTEMPTS_MAX > 0);
 
 static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -936,12 +941,12 @@ async fn evaluate_single_target(task: EvalTargetTask) -> Result<TargetEvalOutcom
     );
 
     let crate::process::PipedChild { mut child, stdout, stderr } =
-        crate::process::spawn_scrubbed_piped_in_process_group(
+        crate::process::spawn_scrubbed_piped(
             &task.nix_eval_jobs_binary,
             &args,
             Some(&task.repo_dir),
             &task.scrubbed,
-            "nix-eval-jobs",
+            crate::process::ProcessGroup::New,
         )
         .map_err(NixError::Io)?;
     #[cfg(unix)]
@@ -956,7 +961,7 @@ async fn evaluate_single_target(task: EvalTargetTask) -> Result<TargetEvalOutcom
             if read == 0 {
                 break;
             }
-            crate::logs::append_tail(&mut tail, &buf[..read], STDERR_TAIL_MAX_BYTES);
+            crate::logs::append_tail(&mut tail, &buf[..read], STDERR_TAIL_CAP);
         }
         let bytes: Vec<u8> = tail.into_iter().collect();
         Ok::<String, std::io::Error>(String::from_utf8_lossy(&bytes).into_owned())
@@ -1247,6 +1252,7 @@ where
 fn is_local_nix_store(nix_remote: Option<&str>) -> bool {
     matches!(nix_remote, None | Some("daemon" | "local"))
 }
+
 pub async fn build_derivation(
     repo_dir: &std::path::Path,
     job: &DiscoveredNixJob,
@@ -1307,7 +1313,7 @@ pub async fn build_derivation(
             &args,
             Some(repo_dir),
             &scrubbed,
-            "nix build",
+            crate::process::ProcessGroup::Inherit,
         )
         .map_err(NixError::Io)?;
 
@@ -1440,8 +1446,14 @@ pub async fn push_to_attic(
         ["push", target_cache.as_str()].into_iter().chain(store_paths.iter().map(String::as_str));
     let started = std::time::Instant::now();
     let crate::process::PipedChild { mut child, stdout, stderr } =
-        crate::process::spawn_scrubbed_piped(&attic.binary, args, None, &scrubbed, "attic")
-            .map_err(NixError::Io)?;
+        crate::process::spawn_scrubbed_piped(
+            &attic.binary,
+            args,
+            None,
+            &scrubbed,
+            crate::process::ProcessGroup::Inherit,
+        )
+        .map_err(NixError::Io)?;
 
     let exit = crate::logs::record_child_output(
         &mut child,
@@ -1570,7 +1582,8 @@ fn format_nix_check_run_summary(
         duration.as_secs_f64(),
         job.drv_path,
     );
-    crate::secrets::finalize_check_run_summary(raw, !status.is_success(), &logs.tail_text, masker)
+    let failure_logs = (!status.is_success()).then_some(logs.tail_text.as_str());
+    crate::secrets::finalize_check_run_summary(raw, failure_logs, masker)
 }
 
 #[cfg(test)]
