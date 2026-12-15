@@ -699,9 +699,8 @@ impl crate::spec::Runner for K8sClient {
         max_bytes: usize,
     ) -> Result<crate::spec::LogChunk, crate::error::RunnerError> {
         if let Some(cached) = self.log_cache.get(handle) {
-            return Ok(crate::log_cache::slice_log_chunk(&cached, offset, max_bytes, true));
+            return Ok(crate::spec::slice_log_buffer(&cached, offset, max_bytes, true));
         }
-
         let pods = self.list_job_pods(handle).await?;
         let Some(pod) = pods.first() else {
             return Ok(crate::spec::LogChunk {
@@ -749,7 +748,7 @@ impl crate::spec::Runner for K8sClient {
         if pod_terminal {
             self.log_cache.insert(handle.clone(), body.clone());
         }
-        Ok(crate::log_cache::slice_log_chunk(&body, offset, max_bytes, pod_terminal))
+        Ok(crate::spec::slice_log_buffer(&body, offset, max_bytes, pod_terminal))
     }
 }
 
