@@ -1036,7 +1036,9 @@ impl JobBackend for crate::agent::Client {
         lease_id: i64,
         ttl: std::time::Duration,
     ) -> tokio::task::JoinHandle<crate::process::StopCause> {
-        tokio::spawn(keep_lease(self.clone(), job_id, lease_id, ttl))
+        tokio::spawn(
+            keep_lease(self.clone(), job_id, lease_id, ttl).instrument(tracing::Span::current()),
+        )
     }
 
     async fn send_complete_job(
@@ -1200,7 +1202,8 @@ async fn run_with_backend<B: JobBackend>(
         tracing::error!(lease_id, "garimpo leased a job without the job; leaving it to expire");
         return;
     };
-    let span = tracing::info_span!("job", job_id = job.id, lease_id, run_id = job.run_id);
+    let project = assignment.project.as_ref().map(|project| project.slug.as_str());
+    let span = tracing::info_span!("job", job_id = job.id, lease_id, run_id = job.run_id, project,);
     async {
         tracing::info!(name = job.name, "leased a job");
         let scratch = context.jobs_dir.join(format!("job-{}-lease-{lease_id}", job.id));
