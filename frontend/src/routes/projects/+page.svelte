@@ -207,7 +207,9 @@
 
   <div class="space-y-3">
     <div>
-      <h2 class="text-lg font-semibold tracking-tight text-zinc-100">Undeclared repositories</h2>
+      <h2 id="undeclared-repositories" class="text-lg font-semibold tracking-tight text-zinc-100">
+        Undeclared repositories
+      </h2>
       <p class="mt-1 text-xs text-zinc-400">
         Repositories the GitHub App can see that are not yet in
         <code class="font-mono text-zinc-300">projects.toml</code>. Config stays in git. Paste an
@@ -219,6 +221,11 @@
 
     {#await data.undeclaredState}
       <p role="status" class="text-xs text-fg-muted">Loading undeclared repositories…</p>
+      <noscript>
+        <a href="?discovery=wait#undeclared-repositories" class="text-sm text-fg-primary underline">
+          View undeclared repositories
+        </a>
+      </noscript>
     {:then undeclaredState}
       {#if undeclaredState.kind === "error"}
         <p

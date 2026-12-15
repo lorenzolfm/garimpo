@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { performance } from "node:perf_hooks";
 import { after, before, describe, it } from "node:test";
 import { Server, ServerCredentials, status as grpcStatus } from "@grpc/grpc-js";
 import { createServer } from "vite";
@@ -543,10 +542,12 @@ describe("projects loader", () => {
   let previousGrpcUrl;
   /** @type {any} */
   let loadProjectsPage;
-  /** @type {boolean} */
-  let failUndeclared = false;
-  /** @type {number} */
-  let undeclaredDelayMs = 250;
+  /** @typedef {import("@grpc/grpc-js").sendUnaryData<Buffer>} DiscoveryCallback */
+  /** @type {(callback: DiscoveryCallback) => void} */
+  let respondToDiscovery;
+  /** @type {Buffer} */
+  let listedRepos;
+  const projectsUrl = new URL("http://localhost/projects");
 
   before(async () => {
     const { ListProjectsResponse, ListUndeclaredReposResponse } = await vite.ssrLoadModule(
@@ -554,6 +555,30 @@ describe("projects loader", () => {
     );
     const { ProjectMode, ProjectVisibility } = await vite.ssrLoadModule(
       "/src/lib/proto/garimpo/v1/types.ts",
+    );
+
+    listedRepos = Buffer.from(
+      ListUndeclaredReposResponse.toBinary({
+        outcome: {
+          oneofKind: "listed",
+          listed: {
+            repos: [
+              {
+                githubOwner: "lorenzolfm",
+                githubRepo: "serialmint",
+                githubRepoId: 9001n,
+                installationId: 42n,
+                visibility: ProjectVisibility.PRIVATE,
+                defaultBranch: "main",
+                archived: false,
+                suggestedSlug: "serialmint",
+                projectsTomlSnippet:
+                  '[[projects]]\nslug = "serialmint"\nrepo = "lorenzolfm/serialmint"',
+              },
+            ],
+          },
+        },
+      }),
     );
 
     controlService = new Server();
@@ -606,34 +631,7 @@ describe("projects loader", () => {
           /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
           /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
         ) => {
-          setTimeout(() => {
-            if (failUndeclared) {
-              callback({ code: grpcStatus.DEADLINE_EXCEEDED, details: "github timeout" });
-              return;
-            }
-            const payload = ListUndeclaredReposResponse.toBinary({
-              outcome: {
-                oneofKind: "listed",
-                listed: {
-                  repos: [
-                    {
-                      githubOwner: "lorenzolfm",
-                      githubRepo: "serialmint",
-                      githubRepoId: 9001n,
-                      installationId: 42n,
-                      visibility: ProjectVisibility.PRIVATE,
-                      defaultBranch: "main",
-                      archived: false,
-                      suggestedSlug: "serialmint",
-                      projectsTomlSnippet:
-                        '[[projects]]\nslug = "serialmint"\nrepo = "lorenzolfm/serialmint"',
-                    },
-                  ],
-                },
-              },
-            });
-            callback(null, Buffer.from(payload));
-          }, undeclaredDelayMs);
+          respondToDiscovery(callback);
         },
       },
     );
@@ -666,34 +664,44 @@ describe("projects loader", () => {
     controlService.forceShutdown();
   });
 
-  it("resolves without waiting on a delayed listUndeclaredRepos call", async () => {
-    failUndeclared = false;
-    undeclaredDelayMs = 250;
+  it("returns projects while repository discovery is pending", { timeout: 15_000 }, async () => {
+    /** @type {PromiseWithResolvers<DiscoveryCallback>} */
+    const request = Promise.withResolvers();
+    respondToDiscovery = request.resolve;
 
-    const startedAt = performance.now();
-    const data = await loadProjectsPage({});
-    const loadElapsedMs = performance.now() - startedAt;
-
+    const data = await loadProjectsPage({ url: projectsUrl });
     assert.equal(data.projects.length, 1);
     assert.equal(data.projects[0].slug, "garimpo");
     assert.ok(data.undeclaredState instanceof Promise);
-    assert.ok(
-      loadElapsedMs < undeclaredDelayMs / 2,
-      `expected load to resolve before ${undeclaredDelayMs}ms delay, ` +
-        `took ${loadElapsedMs.toFixed(1)}ms`,
-    );
 
+    const reply = await request.promise;
+    reply(null, listedRepos);
     const undeclared = await data.undeclaredState;
     assert.equal(undeclared.kind, "listed");
     assert.equal(undeclared.repos.length, 1);
     assert.equal(undeclared.repos[0].repository, "lorenzolfm/serialmint");
   });
 
-  it("resolves undeclaredState to error instead of rejecting on gRPC failure", async () => {
-    failUndeclared = true;
-    undeclaredDelayMs = 20;
+  it("serves the repository snippet as HTML when following the no-script link", async () => {
+    respondToDiscovery = (reply) => reply(null, listedRepos);
+    const data = await loadProjectsPage({ url: projectsUrl });
+    const pending = render(projectsPage, { props: { data, form: null } });
+    const link = pending.body.match(/<noscript>\s*<a[^>]*href="([^"]+)"/);
+    assert.ok(link, "the loading section must offer a no-script link");
+    await data.undeclaredState;
 
-    const data = await loadProjectsPage({});
+    const url = new URL(link[1], projectsUrl);
+    const loaded = await loadProjectsPage({ url });
+    const { body } = render(projectsPage, { props: { data: loaded, form: null } });
+    assert.match(body, /<code>\[\[projects\]\][\s\S]*lorenzolfm\/serialmint/);
+    assert.doesNotMatch(body, /Loading undeclared repositories/);
+  });
+
+  it("resolves undeclaredState to error instead of rejecting on gRPC failure", async () => {
+    respondToDiscovery = (reply) =>
+      reply({ code: grpcStatus.DEADLINE_EXCEEDED, details: "github timeout" });
+
+    const data = await loadProjectsPage({ url: projectsUrl });
     const undeclared = await data.undeclaredState;
     assert.equal(undeclared.kind, "error");
     assert.equal(undeclared.problem, "github timeout");

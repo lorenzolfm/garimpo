@@ -79,7 +79,7 @@ async function loadUndeclaredState(): Promise<UndeclaredState> {
   }
 }
 
-export const load: PageServerLoad = async () => {
+export const load: PageServerLoad = async ({ url }) => {
   const undeclaredState = loadUndeclaredState();
 
   let projects: {
@@ -131,7 +131,8 @@ export const load: PageServerLoad = async () => {
     pageTitle: "Projects",
     projects,
     problem,
-    undeclaredState,
+    undeclaredState:
+      url.searchParams.get("discovery") === "wait" ? await undeclaredState : undeclaredState,
   };
 };
 
