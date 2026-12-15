@@ -84,7 +84,7 @@ pub struct Step<'a> {
     pub masker: &'a std::sync::Arc<crate::secrets::SecretMasker>,
 }
 
-fn signal_group(group: rustix::process::Pid, signal: rustix::process::Signal) {
+pub(crate) fn signal_group(group: rustix::process::Pid, signal: rustix::process::Signal) {
     match rustix::process::kill_process_group(group, signal) {
         Ok(()) | Err(rustix::io::Errno::SRCH) => {},
         Err(error) => {
