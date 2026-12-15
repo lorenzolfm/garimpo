@@ -30,6 +30,7 @@ pub mod outbox;
 pub mod performance;
 pub mod projects;
 pub mod runs;
+pub mod sentinel;
 
 pub(crate) mod sql_functions {
     diesel::define_sql_function! {

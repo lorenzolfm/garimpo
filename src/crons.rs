@@ -99,10 +99,38 @@ pub const REFLECT_INSIGHTS: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
+pub const SENTINEL_SWEEP: crate::cron::Cron = crate::cron::Cron::new(
+    "sentinel-sweep",
+    std::time::Duration::from_mins(15),
+    std::time::Duration::from_mins(2),
+    database::Budget::of(2),
+    |context, _stop| {
+        Box::pin(async move {
+            let Some(runtime) = context.sentinel else {
+                return Ok(crate::cron::JobEnd::Finished);
+            };
+            let summary = runtime.run_sweep(&context.database.pool()).await?;
+            tracing::info!(
+                findings_observed = summary.findings_observed,
+                probe_failures = summary.probe_failures,
+                opened = summary.tally.opened,
+                commented = summary.tally.commented,
+                reopened = summary.tally.reopened,
+                quieted = summary.tally.quieted,
+                kept = summary.tally.kept,
+                held = summary.tally.held,
+                "completed sentinel sweep"
+            );
+            Ok(crate::cron::JobEnd::Finished)
+        })
+    },
+);
+
 pub static CRONS: &[crate::cron::Cron] = &[
     EXPIRE_ENROLMENTS,
     EXPIRE_CHALLENGES,
     BATCH_SCHEDULER_TICK,
     ARTIFACT_RETENTION,
     REFLECT_INSIGHTS,
+    SENTINEL_SWEEP,
 ];

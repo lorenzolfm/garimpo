@@ -27,6 +27,7 @@ pub mod performance;
 pub mod ping;
 pub mod projects;
 pub mod runs;
+pub mod sentinel;
 pub mod watch;
 
 #[cfg(doctest)]

@@ -2,6 +2,7 @@
 #[serde(tag = "hold", rename_all = "snake_case")]
 pub enum Hold {
     Muted { reason: String },
+    MutedInLedger { reason: String },
     MutedByHuman { repo: String, number: u64 },
     BelowSeverity,
     SweepBudget,
@@ -13,6 +14,7 @@ impl std::fmt::Display for Hold {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Muted { reason } => write!(formatter, "muted in sentinel.toml: {reason}"),
+            Self::MutedInLedger { reason } => write!(formatter, "muted: {reason}"),
             Self::MutedByHuman { repo, number } => {
                 write!(formatter, "muted: {repo}#{number} was closed as not planned")
             },
@@ -51,6 +53,46 @@ impl Decision<'_> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackedFinding {
+    pub fingerprint: crate::fingerprint::Fingerprint,
+    pub probe: crate::config::ProbeName,
+    pub subject: crate::finding::Subject,
+    pub severity: crate::finding::Severity,
+    pub title: String,
+    pub last_seen: time::OffsetDateTime,
+    pub absent_sweeps: u32,
+    pub quiet_notified_at: Option<time::OffsetDateTime>,
+    pub mute_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuietDecision<'p> {
+    Quiet { entry: &'p crate::ledger::LedgerEntry, close: bool },
+    Held(Hold),
+}
+
+impl QuietDecision<'_> {
+    #[must_use]
+    pub const fn verb(&self) -> &'static str {
+        match self {
+            Self::Quiet { .. } => "quiet",
+            Self::Held(_) => "hold",
+        }
+    }
+
+    #[must_use]
+    pub const fn writes(&self) -> bool {
+        matches!(self, Self::Quiet { .. })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuietItem<'p> {
+    pub tracked: &'p TrackedFinding,
+    pub decision: QuietDecision<'p>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlanItem<'p> {
     pub finding: &'p crate::finding::Finding,
@@ -62,6 +104,7 @@ pub struct Tally {
     pub opened: u32,
     pub commented: u32,
     pub reopened: u32,
+    pub quieted: u32,
     pub kept: u32,
     pub held: u32,
 }
@@ -69,6 +112,7 @@ pub struct Tally {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan<'p> {
     items: Vec<PlanItem<'p>>,
+    quiet: Vec<QuietItem<'p>>,
     opened_last_day: u32,
 }
 
@@ -76,6 +120,11 @@ impl<'p> Plan<'p> {
     #[must_use]
     pub fn items(&self) -> &[PlanItem<'p>] {
         &self.items
+    }
+
+    #[must_use]
+    pub fn quiet_items(&self) -> &[QuietItem<'p>] {
+        &self.quiet
     }
 
     #[must_use]
@@ -96,6 +145,13 @@ impl<'p> Plan<'p> {
             };
             *counter = counter.saturating_add(1);
         }
+        for item in &self.quiet {
+            let counter = match item.decision {
+                QuietDecision::Quiet { .. } => &mut tally.quieted,
+                QuietDecision::Held(_) => &mut tally.held,
+            };
+            *counter = counter.saturating_add(1);
+        }
         tally
     }
 }
@@ -103,6 +159,18 @@ impl<'p> Plan<'p> {
 #[must_use]
 pub fn plan<'p>(
     findings: &'p [crate::finding::Finding],
+    ledger: &'p [crate::ledger::LedgerEntry],
+    config: &'p crate::config::Config,
+    now: time::OffsetDateTime,
+) -> Plan<'p> {
+    plan_with_history(findings, &[], &[], ledger, config, now)
+}
+
+#[must_use]
+pub fn plan_with_history<'p>(
+    findings: &'p [crate::finding::Finding],
+    tracked: &'p [TrackedFinding],
+    failed_probes: &[crate::config::ProbeName],
     ledger: &'p [crate::ledger::LedgerEntry],
     config: &'p crate::config::Config,
     now: time::OffsetDateTime,
@@ -120,17 +188,28 @@ pub fn plan<'p>(
     let mut seen: std::collections::BTreeSet<crate::fingerprint::Fingerprint> =
         std::collections::BTreeSet::new();
     order.retain(|finding| seen.insert(finding.fingerprint));
-    let ledger_index = if order.is_empty() {
+    let ledger_index = if order.is_empty() && tracked.is_empty() {
         std::collections::HashMap::new()
     } else {
         crate::ledger::index_best(ledger)
     };
+    let mut tracked_by_fingerprint: std::collections::HashMap<
+        crate::fingerprint::Fingerprint,
+        &'p TrackedFinding,
+    > = std::collections::HashMap::with_capacity(tracked.len());
+    for item in tracked {
+        tracked_by_fingerprint.entry(item.fingerprint).or_insert(item);
+    }
     let mut opened_this_sweep = 0_u32;
     let mut comments_this_sweep = 0_u32;
     let mut items = Vec::with_capacity(order.len());
     for finding in order {
+        let ledger_mute = tracked_by_fingerprint
+            .get(&finding.fingerprint)
+            .and_then(|item| item.mute_reason.as_deref());
         let decision = decide(
             finding,
+            ledger_mute,
             &ledger_index,
             config,
             now,
@@ -140,17 +219,63 @@ pub fn plan<'p>(
         );
         items.push(PlanItem { finding, decision });
     }
+
+    let failed: std::collections::BTreeSet<&crate::config::ProbeName> =
+        failed_probes.iter().collect();
+    let mut quiet_candidates: Vec<&'p TrackedFinding> = tracked_by_fingerprint
+        .values()
+        .copied()
+        .filter(|item| !seen.contains(&item.fingerprint))
+        .collect();
+    quiet_candidates.sort_by_key(|item| item.fingerprint);
+
+    let mut quiet = Vec::new();
+    let quiet_after = policy.quiet_after();
+    for item in quiet_candidates {
+        if failed.contains(&item.probe) {
+            continue;
+        }
+        if item.quiet_notified_at.is_some() {
+            continue;
+        }
+        if item.mute_reason.is_some()
+            || config
+                .mutes()
+                .iter()
+                .any(|mute| mute.matches_parts(item.fingerprint, &item.probe, &item.subject))
+        {
+            continue;
+        }
+        let Some(entry) = ledger_index.get(&item.fingerprint).copied() else {
+            continue;
+        };
+        if entry.state != crate::ledger::IssueState::Open {
+            continue;
+        }
+        if now - item.last_seen < quiet_after {
+            continue;
+        }
+        let decision = if comments_this_sweep >= policy.max_comments_per_sweep() {
+            QuietDecision::Held(Hold::CommentBudget)
+        } else {
+            comments_this_sweep += 1;
+            QuietDecision::Quiet { entry, close: policy.close_on_quiet() }
+        };
+        quiet.push(QuietItem { tracked: item, decision });
+    }
+
     assert!(opened_this_sweep <= policy.max_opened_per_sweep);
     assert!(comments_this_sweep <= policy.max_comments_per_sweep);
     if opened_this_sweep > 0 {
         assert!(opened_last_day.saturating_add(opened_this_sweep) <= policy.max_opened_per_day);
     }
     assert_eq!(items.len(), seen.len());
-    Plan { items, opened_last_day }
+    Plan { items, quiet, opened_last_day }
 }
 
 fn decide<'p>(
     finding: &'p crate::finding::Finding,
+    ledger_mute: Option<&str>,
     ledger_index: &std::collections::HashMap<
         crate::fingerprint::Fingerprint,
         &'p crate::ledger::LedgerEntry,
@@ -164,6 +289,9 @@ fn decide<'p>(
     let policy = config.policy();
     if let Some(mute) = config.mutes().iter().find(|mute| mute.matches(finding)) {
         return Decision::Held(Hold::Muted { reason: mute.reason().to_owned() });
+    }
+    if let Some(reason) = ledger_mute {
+        return Decision::Held(Hold::MutedInLedger { reason: reason.to_owned() });
     }
     if finding.severity < policy.min_severity() {
         return Decision::Held(Hold::BelowSeverity);

@@ -825,6 +825,75 @@ pub(crate) fn write_version(out: &mut impl std::io::Write) -> std::io::Result<()
     out.flush()
 }
 
+pub(crate) fn build_sentinel_runtime(
+    settings: &crate::environment::SentinelSettings,
+) -> Result<garimpo::sentinel::service::SentinelRuntime, String> {
+    let text = read_bounded(&settings.config, sentinel::config::CONFIG_BYTES_MAX)
+        .map_err(|error| format!("SENTINEL_CONFIG={}: {error}", settings.config.display()))?;
+    let config = sentinel::config::parse(&text)
+        .map_err(|error| format!("SENTINEL_CONFIG={}: {error}", settings.config.display()))?;
+    let mut tls = garimpo::github::client::SharedTls::new(settings.ca_cert_file.as_deref());
+    let grafana = garimpo::sentinel::http::Client::new_with_tls(
+        settings.grafana_url.clone(),
+        &mut tls,
+        garimpo::sentinel::http::Token::read(&settings.grafana_token_file)
+            .map_err(|error| format!("GRAFANA_TOKEN_FILE: {error}"))?,
+        garimpo::sentinel::grafana::ACCEPT,
+    )
+    .map_err(|error| error.to_string())?;
+    let github = garimpo::sentinel::http::Client::new_with_tls(
+        settings.github_api.clone(),
+        &mut tls,
+        garimpo::sentinel::http::Token::read(&settings.github_token_file)
+            .map_err(|error| format!("GITHUB_TOKEN_FILE: {error}"))?,
+        garimpo::sentinel::github::ACCEPT,
+    )
+    .map_err(|error| error.to_string())?
+    .with_header("x-github-api-version", garimpo::sentinel::github::API_VERSION);
+    let (grafana, github) = (
+        garimpo::sentinel::grafana::Grafana::new(grafana),
+        garimpo::sentinel::github::GitHub::new(github),
+    );
+    let mcp = match &settings.mcp {
+        Some(mcp_settings) => {
+            let client = garimpo::sentinel::http::Client::new_with_tls(
+                mcp_settings.url.clone(),
+                &mut tls,
+                garimpo::sentinel::http::Token::read(&mcp_settings.token_file)
+                    .map_err(|error| format!("GARIMPO_MCP_TOKEN_FILE: {error}"))?,
+                garimpo::sentinel::mcp::ACCEPT,
+            )
+            .map_err(|error| error.to_string())?;
+            Some(garimpo::sentinel::mcp::Mcp::new(client))
+        },
+        None => None,
+    };
+    let model = match &settings.model {
+        Some(model_settings) => {
+            let token = garimpo::sentinel::http::Token::read(&model_settings.api_key_file)
+                .map_err(|error| format!("MODEL_API_KEY_FILE: {error}"))?;
+            let built = garimpo::sentinel::model::Model::build_with_tls(
+                model_settings.api_url.clone(),
+                &mut tls,
+                token,
+                model_settings.provider,
+                model_settings.model.clone(),
+            )
+            .map_err(|error| error.to_string())?;
+            Some(built)
+        },
+        None => None,
+    };
+    Ok(garimpo::sentinel::service::SentinelRuntime::new(
+        std::sync::Arc::new(config),
+        grafana,
+        github,
+        settings.github_login.clone(),
+        mcp,
+        model,
+    ))
+}
+
 pub(crate) async fn sentinel_sweep(
     settings: crate::environment::SentinelSettings,
     options: garimpo::sentinel::sweep::Options,

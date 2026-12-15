@@ -38,6 +38,7 @@ pub(crate) struct Settings {
     pub(crate) webhook: Option<WebhookSettings>,
     pub(crate) github_app: Option<GithubAppSettings>,
     pub(crate) projects_file: Option<std::path::PathBuf>,
+    pub(crate) sentinel: Option<Box<SentinelSettings>>,
     pub(crate) admin_hasher_slots: std::num::NonZeroU8,
     pub(crate) admin_error_floor: handlers::grpc::admin::floor::ErrorFloor,
     pub(crate) trusted_proxies: features::forwarded::TrustedProxies,
@@ -74,6 +75,7 @@ impl Settings {
         let cache = sources.cache()?;
         let github_app = sources.github_app(relying_party.origin())?;
         let projects_file = sources.projects_file()?;
+        let sentinel = sources.sentinel()?;
         let settings = Self {
             grpc_socket,
             rest_socket,
@@ -83,6 +85,7 @@ impl Settings {
             webhook,
             github_app,
             projects_file,
+            sentinel,
             admin_hasher_slots,
             admin_error_floor,
             trusted_proxies,
@@ -354,6 +357,7 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
             webhook: _,
             github_app: _,
             projects_file: _,
+            sentinel: _,
             admin_hasher_slots: _,
             admin_error_floor: _,
             trusted_proxies: _,
@@ -620,6 +624,48 @@ impl<P: Process> Sources<P> {
             return Err("PROJECTS_FILE: must not contain NUL".to_owned());
         }
         Ok(Some(std::path::PathBuf::from(raw.as_str())))
+    }
+
+    fn sentinel(&mut self) -> Result<Option<Box<SentinelSettings>>, String> {
+        let keys = [
+            "SENTINEL_CONFIG",
+            "GRAFANA_URL",
+            "GRAFANA_TOKEN_FILE",
+            "GITHUB_TOKEN_FILE",
+            "SENTINEL_GITHUB_LOGIN",
+            "SENTINEL_GITHUB_API",
+            "GARIMPO_MCP_URL",
+            "GARIMPO_MCP_TOKEN_FILE",
+            "MODEL_API_KEY_FILE",
+            "MODEL_NAME",
+            "MODEL_PROVIDER",
+            "MODEL_API_URL",
+            "SENTINEL_MODEL_STATE_FILE",
+        ];
+        let mut values: std::collections::BTreeMap<&'static str, String> =
+            std::collections::BTreeMap::new();
+        for key in keys {
+            if let Some(value) = self.maybe_take(key)? {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    values.insert(key, trimmed.to_owned());
+                }
+            }
+        }
+        if values.is_empty() {
+            return Ok(None);
+        }
+        if let Some((cert, _)) = self.lookup("SSL_CERT_FILE")? {
+            let trimmed = cert.trim();
+            if !trimmed.is_empty() {
+                values.insert("SSL_CERT_FILE", trimmed.to_owned());
+            }
+        }
+        let lookup = |key: &str| match values.get(key) {
+            Some(value) => Ok(value.clone()),
+            None => Err(std::env::VarError::NotPresent),
+        };
+        SentinelSettings::from_process(lookup).map(|settings| Some(Box::new(settings)))
     }
 
     fn relying_party(&mut self) -> Result<webauthn::RelyingParty, String> {
@@ -1582,5 +1628,43 @@ D=postgres://host/db?options=-c%20x=y
         let cache = both.cache.unwrap();
         assert_eq!(cache.socket, Some("127.0.0.1:8082".parse().unwrap()));
         assert_eq!(cache.dir, std::path::PathBuf::from("/var/lib/garimpo/cache"));
+    }
+
+    #[test]
+    fn server_sentinel_settings_stay_absent_by_default_and_fail_closed_when_partial() {
+        let base_files = || files(include_str!("../.env"));
+
+        let default_settings =
+            crate::environment::Settings::from_sources(crate::environment::Sources {
+                files: base_files(),
+                process: process(&[
+                    ("DATABASE_URL", "postgres://localhost/garimpo"),
+                    ("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt"),
+                ]),
+            })
+            .unwrap();
+        assert!(default_settings.sentinel.is_none());
+
+        let partial = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: base_files(),
+            process: process(&[
+                ("DATABASE_URL", "postgres://localhost/garimpo"),
+                ("GRAFANA_URL", "https://grafana.example"),
+            ]),
+        });
+        assert_eq!(partial.err().as_deref(), Some("SENTINEL_CONFIG: not set"));
+
+        let complete = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: base_files(),
+            process: process(&[
+                ("DATABASE_URL", "postgres://localhost/garimpo"),
+                ("SENTINEL_CONFIG", "/etc/garimpo/sentinel.toml"),
+                ("GRAFANA_URL", "https://grafana.example"),
+                ("GRAFANA_TOKEN_FILE", "/run/secrets/grafana"),
+                ("GITHUB_TOKEN_FILE", "/run/secrets/github"),
+            ]),
+        })
+        .unwrap();
+        assert!(complete.sentinel.is_some());
     }
 }

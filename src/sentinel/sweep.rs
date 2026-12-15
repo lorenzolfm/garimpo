@@ -75,16 +75,16 @@ pub struct Clients<'c> {
     pub model: Option<&'c crate::sentinel::model::Model>,
 }
 
-struct Observed {
-    findings: Vec<sentinel::finding::Finding>,
-    failures: Vec<(String, String)>,
+pub(crate) struct Observed {
+    pub(crate) findings: Vec<sentinel::finding::Finding>,
+    pub(crate) failures: Vec<(String, String)>,
 }
 
 async fn acquire_permit(limit: &tokio::sync::Semaphore) -> tokio::sync::SemaphorePermit<'_> {
     limit.acquire().await.unwrap_or_else(|_| unreachable!("concurrency semaphore is never closed"))
 }
 
-async fn run_bounded<T, Fut, R>(
+pub(crate) async fn run_bounded<T, Fut, R>(
     items: Vec<T>,
     concurrency_max: usize,
     mut make_future: impl FnMut(T) -> Fut,
@@ -189,7 +189,7 @@ async fn observe_log_probe(
     }
 }
 
-async fn observe(
+pub(crate) async fn observe(
     config: &sentinel::config::Config,
     grafana: &crate::sentinel::grafana::Grafana,
     now: time::OffsetDateTime,
@@ -317,10 +317,10 @@ async fn observe_logs(
     Ok(findings)
 }
 
-struct RepoLedger {
-    repo: sentinel::config::Repo,
-    entries: Vec<sentinel::ledger::LedgerEntry>,
-    skips: crate::sentinel::github::Skips,
+pub(crate) struct RepoLedger {
+    pub(crate) repo: sentinel::config::Repo,
+    pub(crate) entries: Vec<sentinel::ledger::LedgerEntry>,
+    pub(crate) skips: crate::sentinel::github::Skips,
 }
 
 async fn fetch_repo_ledger(
@@ -332,7 +332,7 @@ async fn fetch_repo_ledger(
     Ok(RepoLedger { repo, entries, skips })
 }
 
-async fn fetch_ledger(
+pub(crate) async fn fetch_ledger(
     config: &sentinel::config::Config,
     github: &crate::sentinel::github::GitHub,
     configured_login: Option<&str>,

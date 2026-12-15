@@ -18,7 +18,7 @@ const OUTBOX: database_runtime::PoolOptions = database_runtime::PoolOptions::new
 
 const CRONS: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
     "crons",
-    std::num::NonZeroU16::new(8).unwrap(),
+    std::num::NonZeroU16::new(9).unwrap(),
     database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
 );
 
@@ -236,10 +236,10 @@ mod tests {
             ]),
             Some(12)
         );
-        assert_eq!(crate::databases::connections_total(&crate::databases::SERVED), Some(30));
+        assert_eq!(crate::databases::connections_total(&crate::databases::SERVED), Some(31));
         let overflow = [pool("a", database_runtime::CONNECTIONS_MAX, 1); 65];
         assert_eq!(crate::databases::connections_total(&overflow), None);
-        assert_eq!(crate::databases::CONNECTIONS_REQUIRED, 67);
+        assert_eq!(crate::databases::CONNECTIONS_REQUIRED, 69);
     }
 
     #[test]

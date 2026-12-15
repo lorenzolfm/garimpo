@@ -1,0 +1,13 @@
+DROP TABLE sentinel_actions;
+DROP TABLE sentinel_sightings;
+DROP TABLE sentinel_findings;
+DROP DOMAIN sentinel_repo;
+DROP DOMAIN sentinel_title;
+DROP DOMAIN sentinel_subject;
+DROP DOMAIN sentinel_probe_name;
+DROP DOMAIN sentinel_fingerprint;
+DROP TYPE sentinel_action_status;
+DROP TYPE sentinel_action_kind;
+DROP TYPE sentinel_finding_state;
+DROP TYPE sentinel_severity;
+DROP TYPE sentinel_probe_kind;

@@ -7,7 +7,9 @@ pub const UNKNOWN_SUBJECT: &str = "unknown";
 const _: () = assert!(TITLE_MAX_CHARS < 256);
 const _: () = assert!(SUBJECT_MAX_CHARS > UNKNOWN_SUBJECT.len());
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Info,
@@ -42,7 +44,9 @@ impl std::fmt::Display for Severity {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum ProbeKind {
     Metric,
@@ -107,6 +111,21 @@ pub struct Finding {
 
 impl Finding {
     #[must_use]
+    pub fn from_parts(
+        fingerprint: crate::fingerprint::Fingerprint,
+        probe: crate::config::ProbeName,
+        kind: ProbeKind,
+        subject: Subject,
+        severity: Severity,
+        title: &str,
+        runbook: Option<String>,
+        evidence: Evidence,
+    ) -> Self {
+        let title = one_line(title, TITLE_MAX_CHARS);
+        Self { fingerprint, probe, kind, subject, severity, title, runbook, evidence }
+    }
+
+    #[must_use]
     pub const fn fingerprint(&self) -> crate::fingerprint::Fingerprint {
         self.fingerprint
     }
@@ -147,7 +166,7 @@ impl Finding {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Evidence {
     Metric(MetricEvidence),
@@ -155,7 +174,7 @@ pub enum Evidence {
     Alert(AlertEvidence),
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MetricEvidence {
     pub(crate) datasource_uid: String,
     pub(crate) query: String,
@@ -197,14 +216,14 @@ impl MetricEvidence {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogVerdict {
     New,
     Spike,
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LogEvidence {
     pub(crate) datasource_uid: String,
     pub(crate) volume_query: String,
@@ -270,7 +289,7 @@ impl LogEvidence {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AlertEvidence {
     pub(crate) alertname: String,
     pub(crate) labels: Vec<(String, String)>,

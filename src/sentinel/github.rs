@@ -210,4 +210,12 @@ impl GitHub {
         drop(response);
         Ok(())
     }
+
+    pub async fn close(&self, repo: &sentinel::config::Repo, number: u64) -> Result<(), Error> {
+        let path = format!("{}/{number}", issues_path(repo));
+        let body = serde_json::json!({ "state": "closed", "state_reason": "completed" });
+        let response = self.client.json(http::Method::PATCH, &path, &body).await?;
+        drop(response);
+        Ok(())
+    }
 }
