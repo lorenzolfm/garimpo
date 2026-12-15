@@ -191,7 +191,7 @@ fn now_unix_seconds() -> Result<i64, JwtError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use base64::Engine as _;
 
     const TEST_PKCS1_BODY: &str = concat!(
@@ -259,6 +259,11 @@ mod tests {
         "9iihactCn4I0wgSDWCSZpYMpbXO/6CwqubPwIBoHZneKbqdwgm/z4KvSnjN3fXUi",
         "p0aR2hncJ6Sq2Miz+eY/EkjqQG7InzYNBwIDAQAB",
     );
+
+    pub(crate) fn test_private_key() -> crate::github::jwt::AppPrivateKey {
+        let raw = pem("RSA PRIVATE KEY", TEST_PKCS1_BODY);
+        crate::github::jwt::AppPrivateKey::from_pem(&raw).unwrap()
+    }
 
     fn pem(label: &str, body: &str) -> String {
         format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")

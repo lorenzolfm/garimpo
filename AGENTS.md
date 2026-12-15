@@ -92,6 +92,13 @@ system, for example `x86_64-linux` or `aarch64-darwin`):
 - `test`: `dev test` (`cargo nextest` on ephemeral Postgres, then doctests)
 - `testPostgres`: `nix build .#checks.<sys>.testPostgres` (`nix/test-postgres.nix`
   harness self-test)
+- `devShell`: `nix build .#checks.<sys>.devShell` (`devShells.default` input derivation)
+- `formatter`: `nix build .#checks.<sys>.formatter` (`garimpo-fmt` wrapper and
+  `shellcheck`)
+- `installGitHooks`: `nix build .#checks.<sys>.installGitHooks` (git hook installer and
+  `shellcheck`)
+- `preCommitHook`: `nix build .#checks.<sys>.preCommitHook` (`pre-commit` hook and
+  `shellcheck`)
 - `darwinModule`: `nix build .#checks.<sys>.darwinModule` (`darwinModules.garimpo-worker`
   assertions and gate tests)
 - `nixosModule` (Linux): `nix build .#checks.<sys>.nixosModule`
@@ -100,7 +107,9 @@ system, for example `x86_64-linux` or `aarch64-darwin`):
   invariants)
 - CI `dev deny`: `dev deny` (RustSec advisories, banned crates, allowed sources)
 - CI `dev lint`: `dev lint` (`statix`, `deadnix`, `shellcheck`, `actionlint`, `buf`,
-  `ast-grep`, comments, layers; CI runs `dev lint --against HEAD^1`)
+  `ast-grep`, comments, layers; CI runs `dev lint --against <base>`, using
+  the previous tip (`github.event.before`) on pushes to an existing branch and
+  `HEAD^1` on branch creation, pull requests, and manual runs)
 - Scheduled `dev vulnix`: `dev vulnix` (runtime closure NVD vulnerability scan)
 
 GitHub Actions skips the checks when Stitch pushes to a pull request. To check such a

@@ -1,0 +1,2 @@
+DROP INDEX jobs_active_by_worker_started;
+DROP INDEX jobs_completed_by_worker_finished;
