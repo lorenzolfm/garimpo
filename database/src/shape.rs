@@ -7,8 +7,12 @@ macro_rules! shapes_of_one_value {
 shapes_of_one_value!(
     crate::schema::sql_types::AdminEmailLowerBlindIndex,
     crate::schema::sql_types::AdminRecoveryCodeBlindIndex,
+    crate::schema::sql_types::InsightMetric,
+    crate::schema::sql_types::InsightScopeKind,
+    crate::schema::sql_types::InsightState,
     crate::schema::sql_types::JobState,
     crate::schema::sql_types::KeyCheckBlindIndex,
+    crate::schema::sql_types::NixStoreHash,
     crate::schema::sql_types::NonNegativeBigint,
     crate::schema::sql_types::NonNegativeInteger,
     crate::schema::sql_types::NonNegativeSmallint,

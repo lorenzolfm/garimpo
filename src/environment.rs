@@ -10,10 +10,34 @@ const TRACKED: &str = include_str!("../.env");
 
 const FILE_BYTES_MAX: u16 = u16::MAX;
 
+pub(crate) struct WebhookSettings {
+    pub(crate) socket: std::net::SocketAddr,
+    pub(crate) secret: Secret<features::github::WebhookSecret>,
+    pub(crate) trusted_senders: features::github::TrustedSenders,
+}
+
+pub(crate) struct GithubAppSettings {
+    pub(crate) app_id: database::types::PositiveBigint,
+    pub(crate) private_key: Secret<garimpo::github::AppPrivateKey>,
+    pub(crate) api_base_url: garimpo::github::ApiBaseUrl,
+    pub(crate) details_base_url: garimpo::github::DetailsBaseUrl,
+    pub(crate) ca_cert_file: Option<std::path::PathBuf>,
+}
+
+pub(crate) struct CacheSettings {
+    pub(crate) socket: Option<std::net::SocketAddr>,
+    pub(crate) dir: std::path::PathBuf,
+}
+
 pub(crate) struct Settings {
     pub(crate) grpc_socket: std::net::SocketAddr,
     pub(crate) rest_socket: std::net::SocketAddr,
+    pub(crate) mcp_socket: std::net::SocketAddr,
     pub(crate) admin_grpc_socket: std::net::SocketAddr,
+    pub(crate) cache: Option<CacheSettings>,
+    pub(crate) webhook: Option<WebhookSettings>,
+    pub(crate) github_app: Option<GithubAppSettings>,
+    pub(crate) projects_file: Option<std::path::PathBuf>,
     pub(crate) admin_hasher_slots: std::num::NonZeroU8,
     pub(crate) admin_error_floor: handlers::grpc::admin::floor::ErrorFloor,
     pub(crate) trusted_proxies: features::forwarded::TrustedProxies,
@@ -38,14 +62,31 @@ impl Settings {
     }
 
     fn from_sources<P: Process>(mut sources: Sources<P>) -> Result<Self, String> {
+        let grpc_socket = sources.parse("GRPC_SOCKET")?;
+        let rest_socket = sources.parse("REST_SOCKET")?;
+        let mcp_socket = sources.parse("MCP_SOCKET")?;
+        let admin_grpc_socket = sources.parse("ADMIN_GRPC_SOCKET")?;
+        let admin_hasher_slots = sources.parse("ADMIN_HASHER_SLOTS")?;
+        let admin_error_floor = sources.parse("ADMIN_ERROR_FLOOR_MILLIS")?;
+        let trusted_proxies = sources.parse("TRUSTED_PROXIES")?;
+        let relying_party = sources.relying_party()?;
+        let webhook = sources.webhook()?;
+        let cache = sources.cache()?;
+        let github_app = sources.github_app(relying_party.origin())?;
+        let projects_file = sources.projects_file()?;
         let settings = Self {
-            grpc_socket: sources.parse("GRPC_SOCKET")?,
-            rest_socket: sources.parse("REST_SOCKET")?,
-            admin_grpc_socket: sources.parse("ADMIN_GRPC_SOCKET")?,
-            admin_hasher_slots: sources.parse("ADMIN_HASHER_SLOTS")?,
-            admin_error_floor: sources.parse("ADMIN_ERROR_FLOOR_MILLIS")?,
-            trusted_proxies: sources.parse("TRUSTED_PROXIES")?,
-            relying_party: sources.relying_party()?,
+            grpc_socket,
+            rest_socket,
+            mcp_socket,
+            admin_grpc_socket,
+            cache,
+            webhook,
+            github_app,
+            projects_file,
+            admin_hasher_slots,
+            admin_error_floor,
+            trusted_proxies,
+            relying_party,
             database_url: sources.secret("DATABASE_URL")?,
             cipher: seal::Cipher::new(seal::Keys {
                 sensitive: sources.key(key_setting(seal::KeyId::Sensitive))?.into_exposed(),
@@ -63,6 +104,7 @@ impl Settings {
                 service_name: env!("CARGO_PKG_NAME").to_owned(),
                 service_version: sources.take("SERVICE_VERSION")?.as_str().to_owned(),
                 stdout: sources.parse("RUST_LOG")?,
+                log_format: sources.maybe_parse("LOG_FORMAT")?.unwrap_or_default(),
                 protocol: sources.optional("OTEL_EXPORTER_OTLP_PROTOCOL")?.unwrap_or_default(),
                 endpoints: telemetry::Endpoints::new(
                     sources.optional_endpoint("OTEL_EXPORTER_OTLP_ENDPOINT")?.as_ref(),
@@ -85,6 +127,156 @@ impl Settings {
         }
         sources.finish()?;
         Ok(settings)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SentinelMcpSettings {
+    pub(crate) url: garimpo::github::ApiBaseUrl,
+    pub(crate) token_file: std::path::PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SentinelModelSettings {
+    pub(crate) provider: garimpo::sentinel::model::Provider,
+    pub(crate) api_url: garimpo::github::ApiBaseUrl,
+    pub(crate) api_key_file: std::path::PathBuf,
+    pub(crate) model: garimpo::sentinel::model::ModelName,
+    pub(crate) state_file: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SentinelSettings {
+    pub(crate) config: std::path::PathBuf,
+    pub(crate) grafana_url: garimpo::github::ApiBaseUrl,
+    pub(crate) grafana_token_file: std::path::PathBuf,
+    pub(crate) github_token_file: std::path::PathBuf,
+    pub(crate) github_login: Option<String>,
+    pub(crate) github_api: garimpo::github::ApiBaseUrl,
+    pub(crate) mcp: Option<SentinelMcpSettings>,
+    pub(crate) model: Option<SentinelModelSettings>,
+    pub(crate) ca_cert_file: Option<std::path::PathBuf>,
+}
+
+impl SentinelSettings {
+    pub(crate) fn read() -> Result<Self, String> {
+        #[expect(clippy::disallowed_methods, reason = "this is the one reader of the environment")]
+        let process = |key: &str| std::env::var(key);
+        Self::from_process(process)
+    }
+
+    fn from_process<P: Process>(process: P) -> Result<Self, String> {
+        let read = |key: &str| -> Result<Option<String>, String> {
+            match process(key) {
+                Ok(value) if value.trim().is_empty() => Ok(None),
+                Ok(value) => Ok(Some(value.trim().to_owned())),
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(std::env::VarError::NotUnicode(_)) => Err(format!("{key}: not UTF-8")),
+            }
+        };
+        let required = |key: &str| read(key)?.ok_or_else(|| format!("{key}: not set"));
+        let config = std::path::PathBuf::from(required("SENTINEL_CONFIG")?);
+        let grafana_url_raw = required("GRAFANA_URL")?;
+        let grafana_url = garimpo::sentinel::http::parse_endpoint(&grafana_url_raw)
+            .map_err(|error| format!("GRAFANA_URL: {error}"))?;
+        let grafana_token_file = std::path::PathBuf::from(required("GRAFANA_TOKEN_FILE")?);
+        let github_token_file = std::path::PathBuf::from(required("GITHUB_TOKEN_FILE")?);
+        let github_login = match read("SENTINEL_GITHUB_LOGIN")? {
+            Some(login) => {
+                if login.len() > 64
+                    || login
+                        .chars()
+                        .any(|character| character.is_whitespace() || character.is_control())
+                {
+                    return Err(
+                        "SENTINEL_GITHUB_LOGIN: must be 1..=64 visible characters".to_owned()
+                    );
+                }
+                Some(login)
+            },
+            None => None,
+        };
+        let github_api = match read("SENTINEL_GITHUB_API")? {
+            Some(raw) => garimpo::sentinel::http::parse_endpoint(&raw)
+                .map_err(|error| format!("SENTINEL_GITHUB_API: {error}"))?,
+            None => garimpo::github::ApiBaseUrl::default_github(),
+        };
+        let mcp_url = read("GARIMPO_MCP_URL")?;
+        let mcp_token_file = read("GARIMPO_MCP_TOKEN_FILE")?;
+        let mcp = match (mcp_url, mcp_token_file) {
+            (None, None) => None,
+            (Some(_), None) => {
+                return Err(
+                    "GARIMPO_MCP_TOKEN_FILE: required when GARIMPO_MCP_URL is set".to_owned()
+                );
+            },
+            (None, Some(_)) => {
+                return Err(
+                    "GARIMPO_MCP_URL: required when GARIMPO_MCP_TOKEN_FILE is set".to_owned()
+                );
+            },
+            (Some(raw_url), Some(token_file)) => {
+                let normalized = raw_url.trim_end_matches('/');
+                let base = normalized.strip_suffix("/mcp").unwrap_or(normalized);
+                let url = garimpo::sentinel::http::parse_endpoint(base)
+                    .map_err(|error| format!("GARIMPO_MCP_URL: {error}"))?;
+                Some(SentinelMcpSettings { url, token_file: std::path::PathBuf::from(token_file) })
+            },
+        };
+        let model_api_key_file = read("MODEL_API_KEY_FILE")?;
+        let model_name_raw = read("MODEL_NAME")?;
+        let model_provider_raw = read("MODEL_PROVIDER")?;
+        let model_api_url_raw = read("MODEL_API_URL")?;
+        let model_state_file = read("SENTINEL_MODEL_STATE_FILE")?.map(std::path::PathBuf::from);
+        let model = match model_api_key_file {
+            None => {
+                if model_name_raw.is_some() {
+                    return Err("MODEL_NAME: set, and MODEL_API_KEY_FILE is not set".to_owned());
+                }
+                if model_provider_raw.is_some() {
+                    return Err("MODEL_PROVIDER: set, and MODEL_API_KEY_FILE is not set".to_owned());
+                }
+                if model_api_url_raw.is_some() {
+                    return Err("MODEL_API_URL: set, and MODEL_API_KEY_FILE is not set".to_owned());
+                }
+                None
+            },
+            Some(api_key_file) => {
+                let raw_name = model_name_raw.ok_or_else(|| {
+                    "MODEL_NAME: required when MODEL_API_KEY_FILE is set".to_owned()
+                })?;
+                let model = garimpo::sentinel::model::ModelName::parse(&raw_name)
+                    .map_err(|error| format!("MODEL_NAME: {error}"))?;
+                let provider = match model_provider_raw {
+                    Some(raw) => garimpo::sentinel::model::Provider::parse(&raw)
+                        .map_err(|error| format!("MODEL_PROVIDER: {error}"))?,
+                    None => garimpo::sentinel::model::Provider::Anthropic,
+                };
+                let api_url = match model_api_url_raw {
+                    Some(raw) => garimpo::sentinel::http::parse_endpoint(&raw)
+                        .map_err(|error| format!("MODEL_API_URL: {error}"))?,
+                    None => provider.default_api_url(),
+                };
+                Some(SentinelModelSettings {
+                    provider,
+                    api_url,
+                    api_key_file: std::path::PathBuf::from(api_key_file),
+                    model,
+                    state_file: model_state_file,
+                })
+            },
+        };
+        Ok(Self {
+            config,
+            grafana_url,
+            grafana_token_file,
+            github_token_file,
+            github_login,
+            github_api,
+            mcp,
+            model,
+            ca_cert_file: read("SSL_CERT_FILE")?.map(std::path::PathBuf::from),
+        })
     }
 }
 
@@ -136,48 +328,68 @@ impl Public for std::net::SocketAddr {}
 impl Public for std::num::NonZeroU8 {}
 impl Public for features::forwarded::TrustedProxies {}
 impl Public for telemetry::Filter {}
+impl Public for telemetry::LogFormat {}
 impl Public for telemetry::Protocol {}
 impl Public for telemetry::ResourceAttributes {}
 impl Public for telemetry::LogsExporter {}
 impl Public for crate::shutdown::DrainWindow {}
 impl Public for crate::migrate::MigrateWait {}
 impl Public for handlers::grpc::admin::floor::ErrorFloor {}
+impl Public for features::github::TrustedSenders {}
+impl Public for garimpo::github::ApiBaseUrl {}
+impl Public for garimpo::github::DetailsBaseUrl {}
 
 pub(crate) struct Secret<T>(T);
 
 impl<T: zeroize::ZeroizeOnDrop> zeroize::ZeroizeOnDrop for Secret<T> {}
 
-const _: fn(&Settings, &Entry) = |settings, entry| {
-    let Settings {
-        grpc_socket: _,
-        rest_socket: _,
-        admin_grpc_socket: _,
-        admin_hasher_slots: _,
-        admin_error_floor: _,
-        trusted_proxies: _,
-        relying_party: _,
-        database_url,
-        cipher,
-        indexes,
-        drain_window: _,
-        migrate_wait: _,
-        telemetry:
-            telemetry::Settings {
-                service_name: _,
-                service_version: _,
-                stdout: _,
-                protocol: _,
-                endpoints: _,
-                headers: _,
-                resource: _,
-            },
-    } = settings;
-    let Entry { value, file: _ } = entry;
-    wipes(database_url);
-    wipes(cipher);
-    wipes(indexes);
-    wipes(value);
-};
+const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
+    |settings, entry, webhook, github_app| {
+        let Settings {
+            grpc_socket: _,
+            rest_socket: _,
+            mcp_socket: _,
+            admin_grpc_socket: _,
+            cache: _,
+            webhook: _,
+            github_app: _,
+            projects_file: _,
+            admin_hasher_slots: _,
+            admin_error_floor: _,
+            trusted_proxies: _,
+            relying_party: _,
+            database_url,
+            cipher,
+            indexes,
+            drain_window: _,
+            migrate_wait: _,
+            telemetry:
+                telemetry::Settings {
+                    service_name: _,
+                    service_version: _,
+                    stdout: _,
+                    log_format: _,
+                    protocol: _,
+                    endpoints: _,
+                    headers: _,
+                    resource: _,
+                },
+        } = settings;
+        let WebhookSettings { socket: _, secret: webhook_secret, trusted_senders: _ } = webhook;
+        let GithubAppSettings {
+            app_id: _,
+            private_key: _,
+            api_base_url: _,
+            details_base_url: _,
+            ca_cert_file: _,
+        } = github_app;
+        let Entry { value, file: _ } = entry;
+        wipes(database_url);
+        wipes(cipher);
+        wipes(indexes);
+        wipes(value);
+        wipes(webhook_secret);
+    };
 
 const fn wipes<T: zeroize::ZeroizeOnDrop>(_: &T) {}
 
@@ -268,6 +480,146 @@ impl<P: Process> Sources<P> {
                     .to_owned(),
             ),
         }
+    }
+
+    fn maybe_parse<T: Public>(&mut self, key: &str) -> Result<Option<T>, String> {
+        let Some(value) = self.maybe_take(key)? else {
+            return Ok(None);
+        };
+        value.parse().map(Some).map_err(|error| format!("{key}={}: {error}", value.as_str()))
+    }
+
+    fn maybe_secret<T: std::str::FromStr<Err: std::fmt::Display>>(
+        &mut self,
+        key: &str,
+    ) -> Result<Option<Secret<T>>, String> {
+        let Some(value) = self.maybe_take(key)? else {
+            return Ok(None);
+        };
+        value.parse().map(|value| Some(Secret(value))).map_err(|error| format!("{key}: {error}"))
+    }
+
+    fn maybe_take(&mut self, key: &str) -> Result<Option<zeroize::Zeroizing<String>>, String> {
+        match self.lookup(key)? {
+            None => Ok(None),
+            Some((value, _)) if value.is_empty() => Err(format!("{key}: empty")),
+            Some((value, _)) => Ok(Some(value)),
+        }
+    }
+
+    fn webhook(&mut self) -> Result<Option<WebhookSettings>, String> {
+        let socket = self.maybe_parse::<std::net::SocketAddr>("WEBHOOK_SOCKET")?;
+        let secret =
+            self.maybe_secret::<features::github::WebhookSecret>("GITHUB_WEBHOOK_SECRET")?;
+        let trusted_senders =
+            self.maybe_parse::<features::github::TrustedSenders>("GITHUB_TRUSTED_SENDERS")?;
+        match (socket, secret) {
+            (None, None) => {
+                if trusted_senders.is_some() {
+                    return Err(
+                        "GITHUB_TRUSTED_SENDERS: set, and WEBHOOK_SOCKET is not set".to_owned()
+                    );
+                }
+                Ok(None)
+            },
+            (Some(_), None) => {
+                Err("GITHUB_WEBHOOK_SECRET: required when WEBHOOK_SOCKET is set".to_owned())
+            },
+            (None, Some(_)) => {
+                Err("WEBHOOK_SOCKET: required when GITHUB_WEBHOOK_SECRET is set".to_owned())
+            },
+            (Some(socket), Some(secret)) => Ok(Some(WebhookSettings {
+                socket,
+                secret,
+                trusted_senders: trusted_senders
+                    .unwrap_or_else(features::github::TrustedSenders::default_owner),
+            })),
+        }
+    }
+
+    fn github_app(&mut self, default_origin: &str) -> Result<Option<GithubAppSettings>, String> {
+        let raw_app_id = self.maybe_take("GITHUB_APP_ID")?;
+        let private_key =
+            self.maybe_secret::<garimpo::github::AppPrivateKey>("GITHUB_APP_PRIVATE_KEY")?;
+        let api_base_url =
+            self.maybe_parse::<garimpo::github::ApiBaseUrl>("GITHUB_API_BASE_URL")?;
+        let details_base_url =
+            self.maybe_parse::<garimpo::github::DetailsBaseUrl>("GITHUB_DETAILS_BASE_URL")?;
+        let ca_cert_file = self
+            .lookup("SSL_CERT_FILE")?
+            .map(|(value, _)| value)
+            .filter(|value| !value.is_empty())
+            .map(|value| std::path::PathBuf::from(value.as_str()));
+        match (raw_app_id, private_key) {
+            (None, None) => {
+                if api_base_url.is_some() {
+                    return Err("GITHUB_API_BASE_URL: set, and GITHUB_APP_ID is not set".to_owned());
+                }
+                if details_base_url.is_some() {
+                    return Err(
+                        "GITHUB_DETAILS_BASE_URL: set, and GITHUB_APP_ID is not set".to_owned()
+                    );
+                }
+                Ok(None)
+            },
+            (Some(_), None) => {
+                Err("GITHUB_APP_PRIVATE_KEY: required when GITHUB_APP_ID is set".to_owned())
+            },
+            (None, Some(_)) => {
+                Err("GITHUB_APP_ID: required when GITHUB_APP_PRIVATE_KEY is set".to_owned())
+            },
+            (Some(raw_app_id), Some(private_key)) => {
+                let parsed_id: i64 = raw_app_id.as_str().parse().map_err(|_| {
+                    format!("GITHUB_APP_ID={}: must be a positive integer", raw_app_id.as_str())
+                })?;
+                let app_id =
+                    database::types::PositiveBigint::try_from(parsed_id).map_err(|_| {
+                        format!("GITHUB_APP_ID={}: must be positive", raw_app_id.as_str())
+                    })?;
+                let details_base_url = match details_base_url {
+                    Some(url) => url,
+                    None => default_origin
+                        .parse()
+                        .map_err(|error| format!("WEBAUTHN_ORIGIN={default_origin}: {error}"))?,
+                };
+                Ok(Some(GithubAppSettings {
+                    app_id,
+                    private_key,
+                    api_base_url: api_base_url
+                        .unwrap_or_else(garimpo::github::ApiBaseUrl::default_github),
+                    details_base_url,
+                    ca_cert_file,
+                }))
+            },
+        }
+    }
+
+    fn cache(&mut self) -> Result<Option<CacheSettings>, String> {
+        let socket = self.maybe_parse::<std::net::SocketAddr>("CACHE_SOCKET")?;
+        let dir = match self.maybe_take("CACHE_DIR")? {
+            Some(raw) => {
+                if raw.contains('\0') {
+                    return Err("CACHE_DIR: must not contain NUL".to_owned());
+                }
+                Some(std::path::PathBuf::from(raw.as_str()))
+            },
+            None => None,
+        };
+        match (socket, dir) {
+            (None, None) => Ok(None),
+            (Some(_), None) => Err("CACHE_DIR: required when CACHE_SOCKET is set".to_owned()),
+            (socket, Some(dir)) => Ok(Some(CacheSettings { socket, dir })),
+        }
+    }
+
+    fn projects_file(&mut self) -> Result<Option<std::path::PathBuf>, String> {
+        let Some(raw) = self.maybe_take("PROJECTS_FILE")? else {
+            return Ok(None);
+        };
+        if raw.contains('\0') {
+            return Err("PROJECTS_FILE: must not contain NUL".to_owned());
+        }
+        Ok(Some(std::path::PathBuf::from(raw.as_str())))
     }
 
     fn relying_party(&mut self) -> Result<webauthn::RelyingParty, String> {
@@ -470,6 +822,7 @@ mod tests {
         .unwrap();
         assert_eq!(format!("{:?}", settings.database_url), "Secret(..)");
         assert_eq!(settings.telemetry.service_name, "garimpo");
+        assert_eq!(settings.telemetry.log_format, telemetry::LogFormat::Text);
         assert_eq!(settings.telemetry.endpoints, telemetry::Endpoints::default());
         assert_eq!(settings.trusted_proxies, features::forwarded::TrustedProxies::none());
         assert_eq!(settings.relying_party.id(), "localhost");
@@ -892,5 +1245,342 @@ D=postgres://host/db?options=-c%20x=y
             crate::environment::Sources { files: files("READ=1"), process: process(&[]) };
         secret(&mut sources, "READ").unwrap();
         sources.finish().unwrap();
+    }
+
+    #[test]
+    fn webhook_and_github_app_settings_fail_closed_when_half_configured() {
+        let base = include_str!("../.env");
+        let db = ("DATABASE_URL", "postgres://localhost/garimpo");
+
+        let only_socket = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(base),
+            process: process(&[db, ("WEBHOOK_SOCKET", "127.0.0.1:8081")]),
+        })
+        .err()
+        .unwrap();
+        assert!(only_socket.contains("GITHUB_WEBHOOK_SECRET"), "{only_socket}");
+
+        let only_secret = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(base),
+            process: process(&[db, ("GITHUB_WEBHOOK_SECRET", "super-secret")]),
+        })
+        .err()
+        .unwrap();
+        assert!(only_secret.contains("WEBHOOK_SOCKET"), "{only_secret}");
+
+        let empty_secret =
+            crate::environment::Settings::from_sources(crate::environment::Sources {
+                files: files(base),
+                process: process(&[
+                    db,
+                    ("WEBHOOK_SOCKET", "127.0.0.1:8081"),
+                    ("GITHUB_WEBHOOK_SECRET", ""),
+                ]),
+            })
+            .err()
+            .unwrap();
+        assert_eq!(empty_secret, "GITHUB_WEBHOOK_SECRET: empty");
+
+        let configured = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(base),
+            process: process(&[
+                db,
+                ("WEBHOOK_SOCKET", "127.0.0.1:8081"),
+                ("GITHUB_WEBHOOK_SECRET", "top-secret-webhook"),
+            ]),
+        })
+        .unwrap();
+        let webhook = configured.webhook.unwrap();
+        assert_eq!(webhook.socket, "127.0.0.1:8081".parse().unwrap());
+        assert_eq!(format!("{:?}", webhook.secret), "Secret(..)");
+        assert_eq!(webhook.trusted_senders, features::github::TrustedSenders::default_owner());
+
+        let only_app_id = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(base),
+            process: process(&[db, ("GITHUB_APP_ID", "12345")]),
+        })
+        .err()
+        .unwrap();
+        assert!(only_app_id.contains("GITHUB_APP_PRIVATE_KEY"), "{only_app_id}");
+
+        let bad_key = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(base),
+            process: process(&[
+                db,
+                ("GITHUB_APP_ID", "12345"),
+                ("GITHUB_APP_PRIVATE_KEY", "not-a-valid-pem-secret-material"),
+            ]),
+        })
+        .err()
+        .unwrap();
+        assert!(bad_key.starts_with("GITHUB_APP_PRIVATE_KEY: "), "{bad_key}");
+        assert!(!bad_key.contains("not-a-valid-pem-secret-material"), "{bad_key}");
+
+        let empty_ssl_cert =
+            crate::environment::Settings::from_sources(crate::environment::Sources {
+                files: files(base),
+                process: process(&[db, ("SSL_CERT_FILE", "")]),
+            })
+            .unwrap();
+        assert!(empty_ssl_cert.github_app.is_none());
+        assert!(empty_ssl_cert.projects_file.is_none());
+
+        let with_projects =
+            crate::environment::Settings::from_sources(crate::environment::Sources {
+                files: files(base),
+                process: process(&[db, ("PROJECTS_FILE", "/etc/garimpo/projects.toml")]),
+            })
+            .unwrap();
+        assert_eq!(
+            with_projects.projects_file,
+            Some(std::path::PathBuf::from("/etc/garimpo/projects.toml"))
+        );
+
+        let empty_projects =
+            crate::environment::Settings::from_sources(crate::environment::Sources {
+                files: files(base),
+                process: process(&[db, ("PROJECTS_FILE", "")]),
+            })
+            .err()
+            .unwrap();
+        assert_eq!(empty_projects, "PROJECTS_FILE: empty");
+    }
+
+    #[test]
+    fn log_format_defaults_to_text_and_accepts_json_or_refuses_unknown() {
+        let base = include_str!("../.env");
+        let db = ("DATABASE_URL", "postgres://localhost/garimpo");
+
+        let without_log_format = base.replace("LOG_FORMAT=text\n", "");
+        let defaulted = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(&without_log_format),
+            process: process(&[db]),
+        })
+        .unwrap();
+        assert_eq!(defaulted.telemetry.log_format, telemetry::LogFormat::Text);
+
+        let json_from_process =
+            crate::environment::Settings::from_sources(crate::environment::Sources {
+                files: files(&without_log_format),
+                process: process(&[db, ("LOG_FORMAT", "json")]),
+            })
+            .unwrap();
+        assert_eq!(json_from_process.telemetry.log_format, telemetry::LogFormat::Json);
+
+        let json_from_override = crate::environment::layer(
+            crate::environment::parse(crate::environment::SettingsFile::Base, base).unwrap(),
+            crate::environment::parse(
+                crate::environment::SettingsFile::Override,
+                "LOG_FORMAT=json\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let overridden = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: json_from_override,
+            process: process(&[db]),
+        })
+        .unwrap();
+        assert_eq!(overridden.telemetry.log_format, telemetry::LogFormat::Json);
+
+        let invalid = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(&without_log_format),
+            process: process(&[db, ("LOG_FORMAT", "pretty")]),
+        })
+        .err()
+        .unwrap();
+        assert_eq!(invalid, "LOG_FORMAT=pretty: text or json");
+
+        let empty = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(&without_log_format),
+            process: process(&[db, ("LOG_FORMAT", "")]),
+        })
+        .err()
+        .unwrap();
+        assert_eq!(empty, "LOG_FORMAT: empty");
+    }
+
+    #[test]
+    fn sentinel_settings_need_their_four_keys_and_default_the_rest() {
+        const SENTINEL_KEYS: [&str; 6] = [
+            "SENTINEL_CONFIG",
+            "GRAFANA_URL",
+            "GRAFANA_TOKEN_FILE",
+            "GITHUB_TOKEN_FILE",
+            "SENTINEL_GITHUB_LOGIN",
+            "SENTINEL_GITHUB_API",
+        ];
+        let all = [
+            ("SENTINEL_CONFIG", "/etc/sentinel/sentinel.toml"),
+            ("GRAFANA_URL", "http://grafana.monitoring:3000"),
+            ("GRAFANA_TOKEN_FILE", "/run/secrets/grafana"),
+            ("GITHUB_TOKEN_FILE", "/run/secrets/github"),
+        ];
+        let settings = crate::environment::SentinelSettings::from_process(process(&all)).unwrap();
+        assert_eq!(settings.github_api.to_string(), "https://api.github.com");
+        assert_eq!(settings.grafana_url.to_string(), "http://grafana.monitoring:3000");
+        assert_eq!(settings.github_login, None);
+        assert_eq!(settings.ca_cert_file, None);
+        for missing in 0..all.len() {
+            let fewer: Vec<(&str, &str)> = all
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != missing)
+                .map(|(_, pair)| *pair)
+                .collect();
+            let error =
+                crate::environment::SentinelSettings::from_process(process(&fewer)).unwrap_err();
+            assert_eq!(error, format!("{}: not set", all[missing].0));
+        }
+        let mut with_extras = all.to_vec();
+        with_extras.push(("SENTINEL_GITHUB_LOGIN", " garimpo-sentinel[bot] "));
+        with_extras.push(("SSL_CERT_FILE", "/etc/ssl/certs/ca-bundle.crt"));
+        let settings =
+            crate::environment::SentinelSettings::from_process(process(&with_extras)).unwrap();
+        assert_eq!(settings.github_login.as_deref(), Some("garimpo-sentinel[bot]"));
+        assert_eq!(
+            settings.ca_cert_file,
+            Some(std::path::PathBuf::from("/etc/ssl/certs/ca-bundle.crt"))
+        );
+        let mut blank = all.to_vec();
+        blank.push(("SENTINEL_GITHUB_LOGIN", "   "));
+        blank.push(("SSL_CERT_FILE", "   "));
+        let settings = crate::environment::SentinelSettings::from_process(process(&blank)).unwrap();
+        assert_eq!(settings.github_login, None);
+        assert_eq!(settings.ca_cert_file, None);
+        let mut bad_url = all.to_vec();
+        bad_url[1] = ("GRAFANA_URL", "ftp://grafana.local");
+        assert!(
+            crate::environment::SentinelSettings::from_process(process(&bad_url))
+                .unwrap_err()
+                .starts_with("GRAFANA_URL:")
+        );
+        let mut bad_api = all.to_vec();
+        bad_api.push(("SENTINEL_GITHUB_API", "https://user:pass@api.github.com"));
+        assert!(
+            crate::environment::SentinelSettings::from_process(process(&bad_api))
+                .unwrap_err()
+                .starts_with("SENTINEL_GITHUB_API:")
+        );
+        let mut bad_login = all.to_vec();
+        bad_login.push(("SENTINEL_GITHUB_LOGIN", "a b"));
+        assert!(
+            crate::environment::SentinelSettings::from_process(process(&bad_login))
+                .unwrap_err()
+                .starts_with("SENTINEL_GITHUB_LOGIN:")
+        );
+        let not_unicode = |_: &str| Err(std::env::VarError::NotUnicode("\u{FFFD}".into()));
+        assert_eq!(
+            crate::environment::SentinelSettings::from_process(not_unicode).unwrap_err(),
+            "SENTINEL_CONFIG: not UTF-8"
+        );
+        assert!(SENTINEL_KEYS.iter().all(|key| {
+            !include_str!("../.env").lines().any(|line| line.starts_with(&format!("{key}=")))
+        }));
+    }
+
+    #[test]
+    fn sentinel_settings_validate_optional_mcp_and_model_groups() {
+        let base = [
+            ("SENTINEL_CONFIG", "/etc/sentinel/sentinel.toml"),
+            ("GRAFANA_URL", "http://grafana.monitoring:3000"),
+            ("GRAFANA_TOKEN_FILE", "/run/secrets/grafana"),
+            ("GITHUB_TOKEN_FILE", "/run/secrets/github"),
+        ];
+        let defaults = crate::environment::SentinelSettings::from_process(process(&base)).unwrap();
+        assert_eq!(defaults.mcp, None);
+        assert_eq!(defaults.model, None);
+
+        let mut with_mcp_and_model = base.to_vec();
+        with_mcp_and_model.extend([
+            ("GARIMPO_MCP_URL", "http://garimpo:8082/mcp/"),
+            ("GARIMPO_MCP_TOKEN_FILE", "/run/secrets/mcp"),
+            ("MODEL_API_KEY_FILE", "/run/secrets/model"),
+            ("MODEL_NAME", "claude-sonnet-4-20250514"),
+            ("SENTINEL_MODEL_STATE_FILE", "/var/lib/sentinel/model-calls.json"),
+        ]);
+        let parsed =
+            crate::environment::SentinelSettings::from_process(process(&with_mcp_and_model))
+                .unwrap();
+        let mcp = parsed.mcp.unwrap();
+        assert_eq!(mcp.url.to_string(), "http://garimpo:8082");
+        assert_eq!(mcp.token_file, std::path::PathBuf::from("/run/secrets/mcp"));
+        let model = parsed.model.unwrap();
+        assert_eq!(model.provider, garimpo::sentinel::model::Provider::Anthropic);
+        assert_eq!(model.api_url.to_string(), "https://api.anthropic.com");
+        assert_eq!(model.model.as_str(), "claude-sonnet-4-20250514");
+        assert_eq!(
+            model.state_file,
+            Some(std::path::PathBuf::from("/var/lib/sentinel/model-calls.json"))
+        );
+
+        let mut openai = base.to_vec();
+        openai.extend([
+            ("MODEL_API_KEY_FILE", "/run/secrets/model"),
+            ("MODEL_NAME", "gpt-4o-mini"),
+            ("MODEL_PROVIDER", "openai"),
+        ]);
+        let parsed_openai =
+            crate::environment::SentinelSettings::from_process(process(&openai)).unwrap();
+        let model = parsed_openai.model.unwrap();
+        assert_eq!(model.provider, garimpo::sentinel::model::Provider::OpenAi);
+        assert_eq!(model.api_url.to_string(), "https://api.openai.com");
+
+        for (bad_extra, expected_prefix) in [
+            (&[("GARIMPO_MCP_URL", "http://garimpo:8082")][..], "GARIMPO_MCP_TOKEN_FILE:"),
+            (&[("GARIMPO_MCP_TOKEN_FILE", "/run/secrets/mcp")][..], "GARIMPO_MCP_URL:"),
+            (&[("MODEL_API_KEY_FILE", "/run/secrets/model")][..], "MODEL_NAME:"),
+            (&[("MODEL_NAME", "claude-sonnet-4-20250514")][..], "MODEL_NAME:"),
+            (&[("MODEL_PROVIDER", "openai")][..], "MODEL_PROVIDER:"),
+            (&[("MODEL_API_URL", "https://api.openai.com")][..], "MODEL_API_URL:"),
+        ] {
+            let mut env = base.to_vec();
+            env.extend_from_slice(bad_extra);
+            let error =
+                crate::environment::SentinelSettings::from_process(process(&env)).unwrap_err();
+            assert!(error.starts_with(expected_prefix), "{error}");
+        }
+    }
+
+    #[test]
+    fn cache_settings_require_dir_when_socket_is_set_and_accept_dir_alone() {
+        let base_files = || files(include_str!("../.env"));
+
+        let missing_dir = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: base_files(),
+            process: process(&[
+                ("DATABASE_URL", "postgres://localhost/garimpo"),
+                ("CACHE_SOCKET", "127.0.0.1:8082"),
+            ]),
+        });
+        assert_eq!(
+            missing_dir.err().as_deref(),
+            Some("CACHE_DIR: required when CACHE_SOCKET is set")
+        );
+
+        let dir_only = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: base_files(),
+            process: process(&[
+                ("DATABASE_URL", "postgres://localhost/garimpo"),
+                ("CACHE_DIR", "/var/lib/garimpo/cache"),
+            ]),
+        })
+        .unwrap();
+        let cache = dir_only.cache.unwrap();
+        assert_eq!(cache.socket, None);
+        assert_eq!(cache.dir, std::path::PathBuf::from("/var/lib/garimpo/cache"));
+
+        let both = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: base_files(),
+            process: process(&[
+                ("DATABASE_URL", "postgres://localhost/garimpo"),
+                ("CACHE_SOCKET", "127.0.0.1:8082"),
+                ("CACHE_DIR", "/var/lib/garimpo/cache"),
+            ]),
+        })
+        .unwrap();
+        let cache = both.cache.unwrap();
+        assert_eq!(cache.socket, Some("127.0.0.1:8082".parse().unwrap()));
+        assert_eq!(cache.dir, std::path::PathBuf::from("/var/lib/garimpo/cache"));
     }
 }

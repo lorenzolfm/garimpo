@@ -34,8 +34,8 @@ pub(crate) async fn lead(
     tracing::info!("leading");
 
     let mut tasks = stop::Tasks::new();
-    tasks.spawn("outbox gauge", |stop| async move {
-        garimpo::outbox::gauge(outbox_database, outbox_addresses, stop).await;
+    tasks.spawn("leader gauges", |stop| async move {
+        garimpo::metrics::gauges(outbox_database, outbox_addresses, stop).await;
         Ok(())
     });
     let cut_short = tokio::select! {

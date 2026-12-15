@@ -1,3 +1,5 @@
+use tracing::Instrument as _;
+
 pub(crate) struct Projects {
     pub(crate) state: crate::state::AppState,
 }
@@ -26,6 +28,13 @@ fn proto_visibility(value: database::types::ProjectVisibility) -> i32 {
         database::types::ProjectVisibility::Private => {
             crate::proto::ProjectVisibility::Private.into()
         },
+    }
+}
+
+fn proto_mode(value: database::types::ProjectMode) -> i32 {
+    match value {
+        database::types::ProjectMode::Gate => crate::proto::ProjectMode::Gate.into(),
+        database::types::ProjectMode::Shadow => crate::proto::ProjectMode::Shadow.into(),
     }
 }
 
@@ -122,8 +131,8 @@ fn proto_project(row: &database::queries::projects::ProjectRow) -> crate::proto:
         slug: row.slug.clone().into_string(),
         github_owner: row.github_owner.clone().into_string(),
         github_repo: row.github_repo.clone().into_string(),
-        github_repo_id: *row.github_repo_id,
-        installation_id: *row.installation_id,
+        github_repo_id: row.github_repo_id.map(|id| *id),
+        installation_id: row.installation_id.map(|id| *id),
         default_branch: row.default_branch.clone().into_string(),
         visibility: proto_visibility(row.visibility),
         trusted_authors_only: row.trusted_authors_only,
@@ -135,6 +144,8 @@ fn proto_project(row: &database::queries::projects::ProjectRow) -> crate::proto:
         enabled: row.enabled,
         created_at: Some(proto_timestamp(row.created_at)),
         updated_at: Some(proto_timestamp(row.updated_at)),
+        managed_in_git: row.managed_in_git.is_some(),
+        mode: proto_mode(row.effective_mode()),
     }
 }
 
@@ -394,12 +405,21 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
             config_override_toml,
             enabled: req.enabled,
         };
-        let row = features::projects::upsert(&self.state.database, input)
+        match features::projects::upsert(&self.state.database, input)
             .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-        Ok(tonic::Response::new(crate::proto::UpsertDomainProjectResponse {
-            project: Some(proto_project(&row)),
-        }))
+            .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            features::projects::UpsertProjectOutcome::Upserted(row) => {
+                Ok(tonic::Response::new(crate::proto::UpsertDomainProjectResponse {
+                    project: Some(proto_project(&row)),
+                }))
+            },
+            features::projects::UpsertProjectOutcome::ManagedInGit => {
+                Err(tonic::Status::failed_precondition(
+                    "project is managed in git; edit projects.toml instead",
+                ))
+            },
+        }
     }
 
     async fn sync_project_config(
@@ -525,6 +545,11 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
             },
             features::projects::SetProjectEnabledOutcome::NotFound => {
                 Err(tonic::Status::not_found("project not found"))
+            },
+            features::projects::SetProjectEnabledOutcome::ManagedInGit => {
+                Err(tonic::Status::failed_precondition(
+                    "project is managed in git; edit projects.toml instead",
+                ))
             },
         }
     }
@@ -745,7 +770,14 @@ impl crate::grpc::whole::public::RunsService for Runs {
             actor,
             jobs,
         };
+        let span = tracing::info_span!(
+            "trigger_run",
+            run_id = tracing::field::Empty,
+            job_id = tracing::field::Empty,
+            project = tracing::field::Empty,
+        );
         let outcome = features::runs::trigger_run(&self.state.database, trigger_request)
+            .instrument(span)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {
@@ -760,6 +792,9 @@ impl crate::grpc::whole::public::RunsService for Runs {
             },
             features::runs::TriggerRunOutcome::ProjectDisabled => {
                 Err(tonic::Status::failed_precondition("project is disabled"))
+            },
+            features::runs::TriggerRunOutcome::AppNotInstalled => {
+                Err(tonic::Status::failed_precondition("GitHub App is not installed on project"))
             },
             features::runs::TriggerRunOutcome::TargetNotFound(target_id) => {
                 Err(tonic::Status::not_found(format!("target {} not found", *target_id)))
@@ -796,7 +831,13 @@ impl crate::grpc::whole::public::RunsService for Runs {
                 database::types::RunCancelReason::Untrusted
             },
         };
+        let span = tracing::info_span!(
+            "cancel_run",
+            run_id = tracing::field::Empty,
+            project = tracing::field::Empty,
+        );
         let outcome = features::runs::cancel_run(&self.state.database, public_id, reason)
+            .instrument(span)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {
@@ -871,7 +912,13 @@ impl crate::grpc::whole::public::RunsService for Runs {
     ) -> Result<tonic::Response<crate::proto::RunsServiceGetRunResponse>, tonic::Status> {
         let req = request.into_inner();
         let public_id = parse_uuid("public_id", &req.public_id)?;
+        let span = tracing::info_span!(
+            "get_run",
+            run_id = tracing::field::Empty,
+            project = tracing::field::Empty,
+        );
         let outcome = features::runs::get_run(&self.state.database, public_id)
+            .instrument(span)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {
@@ -914,12 +961,18 @@ impl crate::grpc::whole::public::RunsService for Runs {
                 database::types::ArtifactKind::MutationReport
             },
         });
+        let span = tracing::info_span!(
+            "list_artifacts",
+            run_id = tracing::field::Empty,
+            project = tracing::field::Empty,
+        );
         let outcome = features::runs::list_artifacts(
             &self.state.database,
             run_public_id,
             kind,
             req.unacknowledged_only,
         )
+        .instrument(span)
         .await
         .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {
@@ -949,7 +1002,9 @@ impl crate::grpc::whole::public::RunsService for Runs {
     ) -> Result<tonic::Response<crate::proto::AcknowledgeCrashResponse>, tonic::Status> {
         let req = request.into_inner();
         let artifact_public_id = parse_uuid("artifact_public_id", &req.artifact_public_id)?;
+        let span = tracing::info_span!("acknowledge_crash", job_id = tracing::field::Empty);
         let outcome = features::runs::acknowledge_crash(&self.state.database, artifact_public_id)
+            .instrument(span)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {

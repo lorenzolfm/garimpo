@@ -76,6 +76,10 @@ impl Served {
             indexes,
             run_watch,
             job_logs_watch,
+            clone_token_minter: None,
+            accessible_repo_lister: None,
+            nar_writer: None,
+            cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

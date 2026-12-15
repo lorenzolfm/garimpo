@@ -1,0 +1,189 @@
+import { ERROR_ID_BYTES, parseErrorId, type ErrorId } from "$lib/error-id";
+import {
+  clearSessionCookie,
+  readSessionCookie,
+  safeRedirectTarget,
+  whoAmI,
+} from "$lib/server/auth";
+import { describeGrpcError } from "$lib/server/grpc";
+import { error, json, redirect, type Handle, type HandleServerError } from "@sveltejs/kit";
+import { randomBytes } from "node:crypto";
+
+// Every check below reads the route that SvelteKit's router matched, not the raw pathname.
+// The router decodes the pathname before it matches, so "/admin/passkeys/%62egin" runs the
+// "/admin/passkeys/begin" handler while its pathname matches no string here. A route id is
+// null when no route matched.
+type RouteId = string | null;
+
+function isPublicRoute(routeId: RouteId): boolean {
+  return (
+    routeId === "/healthz" ||
+    routeId === "/login" ||
+    routeId === "/login/passkey/begin" ||
+    routeId === "/login/passkey/finish" ||
+    routeId === "/logout"
+  );
+}
+
+function isAllowedDuringPasswordChange(routeId: RouteId): boolean {
+  return routeId === "/healthz" || routeId === "/admin/password" || routeId === "/logout";
+}
+
+function isAdminApiRoute(routeId: RouteId): boolean {
+  return (
+    routeId === "/admin/passkeys/begin" ||
+    routeId === "/admin/passkeys/finish" ||
+    routeId === "/admin/passkeys/step-up"
+  );
+}
+
+function isPasskeyApiRoute(routeId: RouteId): boolean {
+  return (
+    isAdminApiRoute(routeId) ||
+    routeId === "/login/passkey/begin" ||
+    routeId === "/login/passkey/finish"
+  );
+}
+
+function withNoStore(response: Response): Response {
+  response.headers.set("cache-control", "no-store");
+  return response;
+}
+
+function isCrossSiteRequest(request: Request, url: URL): boolean {
+  const origin = request.headers.get("origin");
+  if (origin !== null && origin !== url.origin) {
+    return true;
+  }
+  const fetchSite = request.headers.get("sec-fetch-site");
+  if (fetchSite !== null && fetchSite !== "same-origin" && fetchSite !== "none") {
+    return true;
+  }
+  return false;
+}
+
+export const handle: Handle = async ({ event, resolve }) => {
+  const routeId = event.route.id;
+  event.locals.session = null;
+
+  if (routeId === "/healthz") {
+    return resolve(event);
+  }
+
+  if (
+    event.request.method === "POST" &&
+    isPasskeyApiRoute(routeId) &&
+    isCrossSiteRequest(event.request, event.url)
+  ) {
+    return withNoStore(json({ error: "Cross-site requests are forbidden." }, { status: 403 }));
+  }
+
+  if (routeId === "/logout" && event.request.method === "POST") {
+    return withNoStore(await resolve(event));
+  }
+
+  const cookie = readSessionCookie(event.cookies);
+  if (cookie.state === "malformed") {
+    clearSessionCookie(event.cookies, event.url, event.request);
+  } else if (cookie.state === "valid") {
+    try {
+      const identity = await whoAmI(cookie.token);
+      if (identity.status === "authenticated") {
+        event.locals.session = {
+          status: "authenticated",
+          publicId: identity.publicId,
+          token: cookie.token,
+        };
+      } else if (identity.status === "must_change_password") {
+        event.locals.session = {
+          status: "must_change_password",
+          token: cookie.token,
+        };
+      } else {
+        clearSessionCookie(event.cookies, event.url, event.request);
+      }
+    } catch (caught) {
+      const info = describeGrpcError(caught);
+      const status = info.isUnavailable ? 503 : 500;
+      const message = info.isUnavailable
+        ? "Admin service is currently unreachable."
+        : "Failed to verify admin session.";
+      if (isAdminApiRoute(routeId)) {
+        return withNoStore(json({ error: message }, { status }));
+      }
+      if (!isPublicRoute(routeId)) {
+        error(status, message);
+      }
+    }
+  }
+
+  if (!event.locals.session) {
+    if (isAdminApiRoute(routeId)) {
+      return withNoStore(json({ error: "Authentication required." }, { status: 401 }));
+    }
+    if (!isPublicRoute(routeId)) {
+      const target = event.url.pathname + event.url.search;
+      const loginUrl =
+        target && target !== "/" ? `/login?next=${encodeURIComponent(target)}` : "/login";
+      redirect(303, loginUrl);
+    }
+    return withNoStore(await resolve(event));
+  }
+
+  if (event.locals.session.status === "must_change_password") {
+    if (isAdminApiRoute(routeId)) {
+      return withNoStore(json({ error: "Password change required." }, { status: 403 }));
+    }
+    if (!isAllowedDuringPasswordChange(routeId)) {
+      redirect(303, "/admin/password");
+    }
+    return withNoStore(await resolve(event));
+  }
+
+  if (routeId === "/login") {
+    const next = safeRedirectTarget(event.url.searchParams.get("next"), "/admin");
+    redirect(303, next);
+  }
+
+  return withNoStore(await resolve(event));
+};
+
+function generateErrorId(): ErrorId {
+  const raw = randomBytes(ERROR_ID_BYTES).toString("hex");
+  const errorId = parseErrorId(raw);
+  if (errorId === null) {
+    throw new Error(`Generated errorId failed format invariant: ${raw}`);
+  }
+  return errorId;
+}
+
+function safeClientMessage(message: string): string {
+  const trimmed = message.trim();
+  return trimmed.length > 0 ? trimmed : "Request failed";
+}
+
+export const handleError: HandleServerError = ({ error, event, status, message }) => {
+  if (status === 404) {
+    return {
+      message: "Page not found",
+    };
+  }
+  if (status >= 400 && status < 500) {
+    return {
+      message: safeClientMessage(message),
+    };
+  }
+
+  const errorId = generateErrorId();
+  const { method } = event.request;
+  const { pathname } = event.url;
+  console.error(
+    `[error:${errorId}] Unhandled server error (${status}) on ${method} ${pathname}:`,
+    error,
+  );
+
+  return {
+    message: "An unexpected error occurred.",
+    errorId,
+  };
+};

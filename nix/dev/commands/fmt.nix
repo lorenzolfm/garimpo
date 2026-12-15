@@ -2,6 +2,7 @@
   pkgs,
   toolchain,
   lineWidth,
+  webPrettier,
   ...
 }:
 let
@@ -12,24 +13,27 @@ in
 {
   name = "fmt";
   usage = "[--check]";
-  help = "format the rust, nix and proto, and check each line's width; --check changes nothing";
+  help = "format rust, nix, proto and frontend, and check line width; --check changes nothing";
   tools = [
     toolchain
-    pkgs.diffutils
     pkgs.buf
+    pkgs.diffutils
     pkgs.git
     pkgs.nixfmt
     lineWidth
+    webPrettier
   ];
   text = ''
     case "$#:$*" in
       0:)
         check=()
         proto=(--write)
+        prettier=(--write)
         ;;
       1:--check)
         check=(--check)
         proto=(--diff --exit-code)
+        prettier=(--check)
         ;;
       *)
         echo "usage: dev fmt [--check]" >&2
@@ -61,6 +65,11 @@ in
     nixfmt "''${check[@]}" "''${nix_files[@]}"
 
     buf format "''${proto[@]}"
+
+    (
+      cd frontend
+      garimpo-prettier "''${prettier[@]}" .
+    )
 
     declare -a tracked_files
     existing_files tracked_files \
