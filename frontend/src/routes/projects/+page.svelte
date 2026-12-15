@@ -94,6 +94,9 @@
                 {#if project.managedInGit}
                   <StatusBadge tone="info" label="managed in git" size="sm" live={false} />
                 {/if}
+                {#if project.mode === "shadow"}
+                  <StatusBadge tone="info" label="shadow" size="sm" live={false} />
+                {/if}
                 {#if !project.appInstalled}
                   <StatusBadge tone="error" label="App not installed" size="sm" live={false} />
                 {/if}

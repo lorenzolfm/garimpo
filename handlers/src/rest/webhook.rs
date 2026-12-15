@@ -54,6 +54,7 @@ fn single_header_str<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Head
 #[serde(tag = "status", rename_all = "snake_case")]
 enum WebhookStatusBody {
     Duplicate { delivery_id: String },
+    Deduplicated { delivery_id: String, run_id: i64 },
     Ignored { delivery_id: String, reason: String },
     Rejected { delivery_id: String, reason: String },
     Accepted { delivery_id: String, run_id: i64, job_id: i64 },
@@ -148,6 +149,11 @@ async fn handle_github_webhook(
         features::github::IngestWebhookOutcome::Duplicate { delivery_id } => Ok((
             axum::http::StatusCode::OK,
             axum::Json(WebhookStatusBody::Duplicate { delivery_id }),
+        )
+            .into_response()),
+        features::github::IngestWebhookOutcome::Deduplicated { delivery_id, run_id } => Ok((
+            axum::http::StatusCode::OK,
+            axum::Json(WebhookStatusBody::Deduplicated { delivery_id, run_id: *run_id }),
         )
             .into_response()),
         features::github::IngestWebhookOutcome::Ignored { delivery_id, reason } => Ok((
