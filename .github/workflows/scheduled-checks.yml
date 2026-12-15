@@ -76,7 +76,7 @@ jobs:
         id: deny
         run: nix run --no-update-lock-file .#dev -- deny
 
-      - name: Build default closure
+      - name: Build service closures
         id: build
         if: >-
           ${{ !cancelled()
@@ -84,7 +84,7 @@ jobs:
           && steps.checkout.outcome == 'success'
           && (steps.nix-check.outputs.installed == 'true'
               || steps.nix-install.outcome == 'success') }}
-        run: nix build --no-update-lock-file --no-link .#default
+        run: nix build --no-update-lock-file --no-link .#serviceClosures
 
       - name: Vulnix closure scan
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
