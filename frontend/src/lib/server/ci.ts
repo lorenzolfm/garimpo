@@ -26,6 +26,7 @@ import {
   JobLogStream,
   JobState,
   RunCancelReason,
+  RunPriority,
   RunState,
   RunTriggerEvent,
   WorkerArch,
@@ -70,6 +71,7 @@ export function runView(run: Run): RunView {
     refName: run.refName,
     headSha: run.headSha,
     actor: run.actor,
+    priority: enumName(RunPriority, run.priority),
     state: enumName(RunState, run.state),
     cancelReason:
       run.cancelReason === undefined ? null : enumName(RunCancelReason, run.cancelReason),

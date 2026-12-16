@@ -574,6 +574,12 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
             u32::try_from(*number).unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32"))
         }),
         actor: run.actor.as_str().to_owned(),
+        priority: match run.priority {
+            database::types::ci::RunPriority::High => crate::proto::RunPriority::High,
+            database::types::ci::RunPriority::Normal => crate::proto::RunPriority::Normal,
+            database::types::ci::RunPriority::Low => crate::proto::RunPriority::Low,
+        }
+        .into(),
         state: state.into(),
         cancel_reason,
         version: *run.version,

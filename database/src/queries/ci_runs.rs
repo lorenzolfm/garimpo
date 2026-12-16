@@ -1,5 +1,6 @@
 use crate::Run as _;
 use diesel::PgExpressionMethods as _;
+use diesel::expression::IntoSql as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
@@ -134,6 +135,7 @@ pub struct RunRecord {
     pub ref_name: crate::types::ci::GitRefName,
     pub head_sha: crate::types::ci::GitCommit,
     pub actor: crate::types::ci::GithubActor,
+    pub priority: crate::types::ci::RunPriority,
     pub lifecycle: RunLifecycle,
     pub version: crate::types::PositiveBigint,
     pub root_flake_has_x86_64_linux_checks: Option<bool>,
@@ -153,6 +155,7 @@ struct RunRow {
     base_sha: Option<crate::types::ci::GitCommit>,
     pr_number: Option<crate::types::PositiveInteger>,
     actor: crate::types::ci::GithubActor,
+    priority: crate::types::ci::RunPriority,
     state: crate::types::ci::RunState,
     cancel_reason: Option<crate::types::ci::RunCancelReason>,
     version: crate::types::PositiveBigint,
@@ -175,6 +178,7 @@ impl RunRecord {
             base_sha,
             pr_number,
             actor,
+            priority,
             state,
             cancel_reason,
             version,
@@ -234,6 +238,7 @@ impl RunRecord {
             ref_name,
             head_sha,
             actor,
+            priority,
             lifecycle,
             version,
             root_flake_has_x86_64_linux_checks,
@@ -2070,6 +2075,11 @@ async fn load_queued_candidates(
 ) -> Result<Vec<JobRow>, crate::Error> {
     assert!(limit.get() <= RUN_JOBS_MAX);
     assert!(!kinds.is_empty(), "load_queued_candidates requires at least one job kind");
+    let priority = diesel::dsl::case_when(
+        crate::schema::jobs::created_at.lt(connection.now().get() - time::Duration::HOUR),
+        crate::types::ci::RunPriority::High.into_sql::<crate::schema::sql_types::RunPriority>(),
+    )
+    .otherwise(crate::schema::runs::priority);
     let base = crate::schema::jobs::table
         .inner_join(
             crate::schema::runs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
@@ -2084,7 +2094,12 @@ async fn load_queued_candidates(
         .filter(
             crate::schema::runs::state
                 .eq_any([crate::types::ci::RunState::Pending, crate::types::ci::RunState::Running]),
-        );
+        )
+        .order((
+            priority.asc(),
+            crate::schema::jobs::created_at.asc(),
+            crate::schema::jobs::id.asc(),
+        ));
     let rows = match mode {
         crate::types::ProjectMode::Gate => {
             base.filter(
@@ -2093,14 +2108,12 @@ async fn load_queued_candidates(
                     .or(crate::schema::projects::mode.eq(crate::types::ProjectMode::Gate)),
             )
             .select(JobRow::as_select())
-            .order((crate::schema::jobs::created_at.asc(), crate::schema::jobs::id.asc()))
             .load_up_to(connection, limit)
             .await?
         },
         crate::types::ProjectMode::Shadow => {
             base.filter(crate::schema::projects::mode.eq(crate::types::ProjectMode::Shadow))
                 .select(JobRow::as_select())
-                .order((crate::schema::jobs::created_at.asc(), crate::schema::jobs::id.asc()))
                 .load_up_to(connection, limit)
                 .await?
         },

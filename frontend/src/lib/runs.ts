@@ -2,6 +2,7 @@ export type RunView = {
   id: string;
   projectId: string;
   trigger: string;
+  priority: string;
   refName: string;
   headSha: string;
   actor: string;

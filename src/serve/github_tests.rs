@@ -3744,12 +3744,12 @@ async fn domain_project_accepts_bot_authors_but_requires_a_login_for_the_owner()
 #[tokio::test]
 async fn trusted_bot_queues_push_and_same_repo_pr_but_cannot_trigger_fork_runs() {
     let bot = "google-labs-stitch[bot]";
-    let senders = "google-labs-stitch[bot],github-actions".parse().unwrap();
+    let senders = "google-labs-stitch[bot],github-actions,lorenzolfm".parse().unwrap();
     let harness = WalkingHarness::start_with_senders(false, senders).await;
     let projects = format!(
         r#"
 [defaults]
-trusted_authors = ["{bot}", "github-actions[bot]"]
+trusted_authors = ["{bot}", "github-actions[bot]", "lorenzolfm"]
 
 [[projects]]
 repo = "lorenzolfm/garimpo"
@@ -3787,11 +3787,25 @@ default_labels = ["homelab-2"]
     }
 
     let push = push_payload(REPO_ID, bot, "main", &"1".repeat(40));
-    for (event, body) in [("push", push), ("pull_request", pr(REPO_ID))] {
+    for (event, body, priority) in [
+        ("push", push, crate::proto::RunPriority::High),
+        ("pull_request", pr(REPO_ID), crate::proto::RunPriority::Low),
+    ] {
         let run_id = accepted_run_id(&deliver_webhook(&harness, event, body).await);
         let run = assert_run_queued(&mut control, run_id).await;
         assert_eq!(run.actor, bot);
+        assert_eq!(run.priority(), priority);
     }
+
+    let mut sync: serde_json::Value = serde_json::from_slice(&pr(REPO_ID)).unwrap();
+    sync["action"] = serde_json::json!("synchronize");
+    sync["sender"]["login"] = serde_json::json!("lorenzolfm");
+    sync["pull_request"]["head"]["sha"] = serde_json::json!("4".repeat(40));
+    let body = serde_json::to_vec(&sync).unwrap();
+    let run_id = accepted_run_id(&deliver_webhook(&harness, "pull_request", body).await);
+    let run = assert_run_queued(&mut control, run_id).await;
+    assert_eq!(run.actor, "lorenzolfm");
+    assert_eq!(run.priority(), crate::proto::RunPriority::High);
 }
 
 async fn deliver_webhook(

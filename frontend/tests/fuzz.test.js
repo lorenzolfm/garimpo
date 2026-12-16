@@ -179,6 +179,7 @@ before(async () => {
           id: 42n,
           projectId: 7n,
           triggerEvent: 4,
+          priority: 2,
           refName: "refs/heads/main",
           headSha: commitSha,
           actor: "garimpo",
@@ -542,6 +543,7 @@ describe("fuzzing results UI", () => {
     const response = await visit("/runs/42");
     const html = await response.text();
     assert.equal(response.status, 200);
+    assert.match(html, /normal priority/);
     assert.match(html, /Fuzzing target: cbor_reader/);
     assert.match(html, /last run #41/);
     assert.match(html, /2,500/);

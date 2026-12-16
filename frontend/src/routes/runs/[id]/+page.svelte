@@ -410,7 +410,7 @@
         {:else}
           {shortSha(run.headSha)}
         {/if}
-        · {run.trigger} by {run.actor}
+        · {run.trigger} by {run.actor} · {run.priority} priority
       </p>
       <p class="text-xs text-fg-muted">
         created {formatTime(run.createdAt)} · took {formatDuration(
