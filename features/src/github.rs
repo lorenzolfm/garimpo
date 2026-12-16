@@ -976,8 +976,8 @@ pub fn check_run_output_header(
             let summary = format_terminal_summary(
                 mode,
                 summary_markdown.as_ref(),
-                || format!("Run #{run_id} crashed on `{ref_name}`."),
-                || format!("Shadow run #{run_id} crashed on `{ref_name}` (not gating)."),
+                || format!("Run #{run_id} found a crash on `{ref_name}`."),
+                || format!("Shadow run #{run_id} found a crash on `{ref_name}` (not gating)."),
             );
             (title, summary)
         },
@@ -1950,6 +1950,7 @@ mod tests {
     fn check_run_name_and_details_url_match_walking_skeleton() {
         let pr = database::types::RunTriggerEvent::PullRequest;
         let push = database::types::RunTriggerEvent::Push;
+        let idle = database::types::RunTriggerEvent::Idle;
         let job = |name: &str| database::types::JobName::try_from(name).unwrap();
         assert_eq!(crate::github::check_run_name(pr, &job("nix-eval")), "garimpo / nix-eval");
         assert_eq!(
@@ -1957,6 +1958,7 @@ mod tests {
             "garimpo / nix flake check"
         );
         assert_eq!(crate::github::check_run_name(push, &job("clippy")), "garimpo (push) / clippy");
+        assert_eq!(crate::github::check_run_name(idle, &job("fuzz")), "garimpo / fuzz");
         let run_id = database::types::RunId::try_from(42).unwrap();
         assert_eq!(
             crate::github::details_url("https://garimpo.tail174781.ts.net/", run_id),
@@ -2108,6 +2110,7 @@ mod tests {
                 };
                 let job = database::queries::ci_runs::JobRecord {
                     id: database::types::JobId::try_from(9).unwrap(),
+                    public_id: "01950000-0000-7000-8000-000000000009".parse().unwrap(),
                     run_id: run.id,
                     name: database::types::JobName::try_from("flake-check".to_owned()).unwrap(),
                     kind: database::types::JobKind::Step,
@@ -2305,6 +2308,7 @@ mod tests {
         let run_id = run.id;
         let make_job = |id: i64, name: &str, lifecycle| database::queries::ci_runs::JobRecord {
             id: database::types::JobId::try_from(id).unwrap(),
+            public_id: "01950000-0000-7000-8000-000000000009".parse().unwrap(),
             run_id,
             name: database::types::JobName::try_from(name).unwrap(),
             kind: database::types::JobKind::Step,

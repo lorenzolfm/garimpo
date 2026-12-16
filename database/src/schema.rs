@@ -686,6 +686,13 @@ diesel::table! {
 }
 
 diesel::table! {
+    job_artifact_payloads (artifact_id) {
+        artifact_id -> Int8,
+        content -> Bytea,
+    }
+}
+
+diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::ArtifactKind;
@@ -1145,6 +1152,7 @@ diesel::table! {
         created_at -> Timestamptz,
         last_heartbeat_at -> Timestamptz,
         revoked_at -> Nullable<Timestamptz>,
+        cap_fuzz -> Nullable<Bool>,
     }
 }
 
@@ -1164,6 +1172,7 @@ diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
 diesel::joinable!(github_ref_heads -> projects (project_id));
 diesel::joinable!(github_run_refs -> runs (run_id));
 diesel::joinable!(insights -> projects (project_id));
+diesel::joinable!(job_artifact_payloads -> job_artifacts (artifact_id));
 diesel::joinable!(job_artifacts -> jobs (job_id));
 diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(jobs -> runs (run_id));

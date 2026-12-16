@@ -87,6 +87,7 @@ macro_rules! sql_enum {
 }
 
 pub(crate) use sql_enum;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkerTarget {
     X86_64Linux,
@@ -161,12 +162,17 @@ pub enum NixCapability {
     Available { eval_jobs: bool },
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "worker capabilities represent independent runtime features"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerCapabilities {
     nix: NixCapability,
     podman: bool,
     docker: bool,
     attic: bool,
+    fuzz: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,7 +198,13 @@ impl NixCapability {
 impl WorkerCapabilities {
     #[must_use]
     pub const fn new(nix: NixCapability, podman: bool, docker: bool, attic: bool) -> Self {
-        Self { nix, podman, docker, attic }
+        Self { nix, podman, docker, attic, fuzz: false }
+    }
+
+    #[must_use]
+    pub const fn with_fuzz(mut self, fuzz: bool) -> Self {
+        self.fuzz = fuzz;
+        self
     }
 
     #[must_use]
@@ -218,6 +230,11 @@ impl WorkerCapabilities {
     #[must_use]
     pub const fn attic(self) -> bool {
         self.attic
+    }
+
+    #[must_use]
+    pub const fn fuzz(self) -> bool {
+        self.fuzz
     }
 }
 

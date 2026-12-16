@@ -498,6 +498,7 @@ impl CacheGrpcHarness {
                     podman: false,
                     docker: false,
                     attic: false,
+                    fuzz: false,
                 }),
                 labels: vec!["nix".to_owned()],
                 max_concurrency: 2,
@@ -618,6 +619,7 @@ impl CacheGrpcHarness {
                     lease_id,
                     outcome: Some(outcome),
                     stats: None,
+                    summary_json: None,
                 },
                 bearer,
             ))

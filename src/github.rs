@@ -55,8 +55,8 @@ fn terminal_timestamps(
             started_at, finished_at, ..
         }
         | database::queries::ci_runs::JobLifecycle::Cancelled { started_at, finished_at, .. }
-        | database::queries::ci_runs::JobLifecycle::Preempted { started_at, finished_at, .. }
-        | database::queries::ci_runs::JobLifecycle::TimedOut { started_at, finished_at, .. } => {
+        | database::queries::ci_runs::JobLifecycle::TimedOut { started_at, finished_at, .. }
+        | database::queries::ci_runs::JobLifecycle::Preempted { started_at, finished_at, .. } => {
             (*started_at, *finished_at)
         },
     };

@@ -57,6 +57,7 @@ pub enum Error {
     Unauthenticated(tonic::Status),
     Hardware(std::io::Error),
     Signal(std::io::Error),
+    Batch(crate::batch::BatchError),
     Task(tokio::task::JoinError),
 }
 
@@ -95,6 +96,7 @@ impl std::fmt::Display for Error {
             ),
             Self::Hardware(error) => write!(f, "failed to read the host's memory or disk: {error}"),
             Self::Signal(error) => write!(f, "failed to watch for SIGTERM: {error}"),
+            Self::Batch(error) => write!(f, "failed to initialize batch backend: {error}"),
             Self::Task(error) => write!(f, "a worker task failed: {error}"),
         }
     }
@@ -291,12 +293,19 @@ impl FlakeProbeTasks {
     }
 }
 
+pub struct BatchRuntime {
+    pub runner: crate::batch::BatchRunner,
+    pub data_dir: std::path::PathBuf,
+    pub schedule: crate::batch::PollSchedule,
+}
+
 pub struct Context {
     pub client: Client,
     pub options: crate::options::RunOptions,
     pub runtime_env: crate::secrets::WorkerRuntimeEnv,
     pub nix_daemon: Option<crate::nix_daemon::DaemonSocket>,
     pub nix_daemon_health: crate::nix_daemon::DaemonHealth,
+    pub batch: Option<BatchRuntime>,
     pub poll_every: std::time::Duration,
     pub host: crate::HostInfo,
     pub jobs_dir: std::path::PathBuf,
@@ -355,11 +364,17 @@ impl Context {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "worker capability probe holds independent runtime flags"
+)]
 #[derive(Debug, Clone, Copy)]
 struct Probe {
     host: crate::HostInfo,
     nix: bool,
     nix_eval_jobs: bool,
+    podman: bool,
+    fuzz: bool,
 }
 
 impl Probe {
@@ -386,9 +401,10 @@ impl Probe {
         crate::proto::WorkerCapabilities {
             nix: self.nix,
             nix_eval_jobs: self.nix_eval_jobs,
-            podman: false,
+            podman: self.podman,
             docker: false,
             attic: false,
+            fuzz: self.fuzz,
         }
     }
 }
@@ -784,7 +800,37 @@ pub async fn serve_with_runtime(
             &jobs_dir,
         )
         .await;
-    let probe = Probe { host, nix, nix_eval_jobs };
+    let batch = if let Some(batch_cfg) = &options.batch {
+        private_dir(&batch_cfg.data_dir)?;
+        let podman_available = match &batch_cfg.backend {
+            crate::batch::BatchBackend::Podman { binary } => {
+                let binary_str = binary.to_string_lossy();
+                has_tool(&binary_str, "--version", "podman", &jobs_dir).await
+            },
+            crate::batch::BatchBackend::Kubernetes { .. } | crate::batch::BatchBackend::Local => {
+                true
+            },
+        };
+        if podman_available {
+            let local_jobs_dir = jobs_dir.join("local-batch");
+            let runner = crate::batch::BatchRunner::from_backend(
+                &batch_cfg.backend,
+                &batch_cfg.data_dir,
+                &local_jobs_dir,
+            )
+            .map_err(Error::Batch)?;
+            let schedule = crate::batch::PollSchedule::for_backend(&batch_cfg.backend);
+            Some(BatchRuntime { runner, data_dir: batch_cfg.data_dir.clone(), schedule })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let podman =
+        batch.as_ref().is_some_and(|rt| matches!(rt.runner, crate::batch::BatchRunner::Podman(_)));
+    let fuzz = batch.is_some();
+    let probe = Probe { host, nix, nix_eval_jobs, podman, fuzz };
     let nix_daemon =
         crate::nix_daemon::DaemonSocket::for_worker(probe.nix, runtime_env.nix_remote.as_deref());
     let channel = tonic::transport::Endpoint::from_shared(options.server.clone())
@@ -804,6 +850,7 @@ pub async fn serve_with_runtime(
         runtime_env,
         nix_daemon,
         nix_daemon_health: crate::nix_daemon::DaemonHealth::default(),
+        batch,
         poll_every,
         host,
         jobs_dir,
@@ -836,18 +883,25 @@ pub async fn serve_with_runtime(
             },
         }
     }
+    let total_slots = if context.batch.is_some() {
+        context.options.max_concurrency.get().saturating_add(1)
+    } else {
+        context.options.max_concurrency.get()
+    };
     tracing::info!(
         name = context.options.name,
         server = context.options.server,
-        slots = context.options.max_concurrency.get(),
+        slots = total_slots,
         command = context.options.command.join(" "),
         nix = probe.nix,
         nix_eval_jobs = probe.nix_eval_jobs,
+        podman = probe.podman,
+        fuzz = probe.fuzz,
         nix_daemon_socket = ?context.nix_daemon.as_ref().map(crate::nix_daemon::DaemonSocket::path),
         "garimpo-worker is online and leasing jobs"
     );
     let mut slots = tokio::task::JoinSet::new();
-    for index in 0..context.options.max_concurrency.get() {
+    for index in 0..total_slots {
         slots.spawn(slot(std::sync::Arc::clone(&context), index));
     }
     let mut beating = tokio::task::JoinSet::new();

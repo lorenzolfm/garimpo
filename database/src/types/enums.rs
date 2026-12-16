@@ -407,7 +407,10 @@ pub enum JobKind {
 }
 
 impl JobKind {
-    const ALL: &[Self] = &[Self::NixEval, Self::NixBuild, Self::Step, Self::Fuzz, Self::Mutation];
+    pub const ALL: &[Self] =
+        &[Self::NixEval, Self::NixBuild, Self::Step, Self::Fuzz, Self::Mutation];
+    pub const CI: [Self; 3] = [Self::NixEval, Self::NixBuild, Self::Step];
+    pub const BATCH: [Self; 2] = [Self::Fuzz, Self::Mutation];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
