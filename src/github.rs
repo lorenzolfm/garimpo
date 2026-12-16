@@ -308,123 +308,358 @@ pub async fn apply_fetched_project_repo_config(
     Ok(outcome)
 }
 
-impl crate::outbox::Outside for features::github::SyncProjectConfig {
-    const TRANSACTIONS: database::Budget = database::Budget::of(2);
+#[derive(Clone, Copy)]
+struct InstallationIdUpdate {
+    expected: Option<database::types::PositiveBigint>,
+    next: database::types::PositiveBigint,
+}
 
-    async fn handle(
+impl InstallationIdUpdate {
+    fn new(
+        expected: Option<database::types::PositiveBigint>,
+        next: database::types::PositiveBigint,
+    ) -> Option<Self> {
+        if expected == Some(next) {
+            return None;
+        }
+        Some(Self { expected, next })
+    }
+}
+
+pub struct SyncProjectConfigPlan(SyncProjectConfigAction);
+
+enum SyncProjectConfigAction {
+    NoOp,
+    ClearInstallationId {
+        project_id: database::types::ProjectId,
+        github_owner: database::types::GithubLogin,
+        github_repo: database::types::GithubRepoName,
+        expected_installation_id: database::types::PositiveBigint,
+    },
+    UpdateInstallationId {
+        project_id: database::types::ProjectId,
+        github_owner: database::types::GithubLogin,
+        github_repo: database::types::GithubRepoName,
+        update: InstallationIdUpdate,
+    },
+    Apply {
+        project_id: database::types::ProjectId,
+        slug: database::types::ProjectSlug,
+        github_owner: database::types::GithubLogin,
+        github_repo: database::types::GithubRepoName,
+        default_branch: database::types::NonEmptyText,
+        expected_previous_config: Option<database::types::ConfigToml>,
+        prepared: features::projects::PreparedProjectConfig,
+        installation_update: Option<InstallationIdUpdate>,
+    },
+}
+
+async fn persist_refreshed_installation_id(
+    connection: &mut database::WriteConnection<'_>,
+    project_id: database::types::ProjectId,
+    update: InstallationIdUpdate,
+) -> Result<(), database::Error> {
+    assert_ne!(update.expected, Some(update.next));
+    let outcome = database::queries::ci_projects::update_project_installation_id(
+        connection,
+        project_id,
+        update.expected,
+        Some(update.next),
+    )
+    .await?;
+    tracing::info!(
+        project_id = *project_id,
+        installation_id = *update.next,
+        ?outcome,
+        "persisted refreshed GitHub App installation ID during config sync"
+    );
+    Ok(())
+}
+
+fn repo_matches_current(
+    current: &database::queries::projects::ProjectRow,
+    github_owner: &database::types::GithubLogin,
+    github_repo: &database::types::GithubRepoName,
+) -> bool {
+    current.github_owner == *github_owner && current.github_repo == *github_repo
+}
+
+impl crate::outbox::Prepared for features::github::SyncProjectConfig {
+    const TRANSACTIONS: database::Budget = database::Budget::of(1);
+    type Plan = SyncProjectConfigPlan;
+
+    async fn prepare(
         context: crate::outbox::Context,
-        id: database::queries::outbox::MessageId,
         message: Self,
-    ) -> Result<(), crate::outbox::Error> {
+    ) -> Result<Self::Plan, crate::outbox::Error> {
         let project_id = message.project_id();
         let Some(github) = context.github else {
             tracing::warn!(
-                outbox_id = *id,
                 project_id = *project_id,
-                "skipping garimpo.toml sync because GitHub App is not configured"
+                "skipping project config sync because GitHub App is not configured"
             );
-            return Ok(());
+            return Ok(SyncProjectConfigPlan(SyncProjectConfigAction::NoOp));
         };
+
         let pool = context.database.pool();
-        let Some(project) = pool
+        let project = pool
             .read(async move |connection| {
-                database::queries::ci_projects::find_project_by_id(connection, project_id).await
+                database::queries::projects::get_by_id(connection, project_id).await
             })
-            .await?
-        else {
-            tracing::debug!(
-                outbox_id = *id,
-                project_id = *project_id,
-                "skipping garimpo.toml sync for deleted project"
-            );
-            return Ok(());
+            .await?;
+        let Some(project) = project else {
+            tracing::warn!(project_id = *project_id, "project vanished before config sync");
+            return Ok(SyncProjectConfigPlan(SyncProjectConfigAction::NoOp));
         };
         assert_eq!(project.id, project_id);
+        tracing::Span::current().record("project", &*project.slug);
         if !project.enabled {
             tracing::debug!(
-                outbox_id = *id,
-                project_id = *project.id,
-                slug = project.slug.as_str(),
-                "skipping garimpo.toml sync for disabled project"
+                project_id = *project_id,
+                slug = &*project.slug,
+                "skipping config sync for disabled project"
             );
-            return Ok(());
+            return Ok(SyncProjectConfigPlan(SyncProjectConfigAction::NoOp));
         }
-        let fetched = match fetch_project_repo_config(&github, &project).await {
+
+        let owner = &project.github_owner;
+        let repo = &project.github_repo;
+        let repo_full_name = format!("{}/{}", owner.as_str(), repo.as_str());
+        let expected_installation_id = project.installation_id;
+
+        let fetched = match github
+            .fetch_repo_file(
+                owner,
+                repo,
+                expected_installation_id,
+                features::github::REPO_CONFIG_PATH,
+                &project.default_branch,
+                features::github::REPO_CONFIG_BYTES_MAX,
+            )
+            .await
+        {
             Ok(fetched) => fetched,
             Err(crate::github::client::GithubError::AppNotInstalled { owner, repo }) => {
-                tracing::warn!(
-                    outbox_id = *id,
-                    project_id = *project.id,
-                    slug = project.slug.as_str(),
-                    owner = owner.as_str(),
-                    repo = repo.as_str(),
-                    "skipping garimpo.toml sync because GitHub App is not installed"
+                tracing::error!(
+                    project_id = *project_id,
+                    slug = &*project.slug,
+                    repo = format!("{owner}/{repo}"),
+                    "GitHub App is not installed on repository; skipping project config sync"
                 );
-                if let Some(expected_id) = project.installation_id {
-                    clear_uninstalled_installation_id(&pool, project.id, expected_id).await;
-                }
-                return Ok(());
+                return Ok(SyncProjectConfigPlan(match expected_installation_id {
+                    Some(expected_installation_id) => {
+                        SyncProjectConfigAction::ClearInstallationId {
+                            project_id,
+                            github_owner: project.github_owner,
+                            github_repo: project.github_repo,
+                            expected_installation_id,
+                        }
+                    },
+                    None => SyncProjectConfigAction::NoOp,
+                }));
             },
             Err(crate::github::client::GithubError::InvalidResponse(reason)) => {
                 tracing::warn!(
-                    outbox_id = *id,
-                    project_id = *project.id,
-                    slug = project.slug.as_str(),
+                    project_id = *project_id,
+                    slug = &*project.slug,
+                    repo = repo_full_name.as_str(),
+                    branch = &*project.default_branch,
                     %reason,
                     "ignoring unreadable garimpo.toml response from GitHub"
                 );
-                return Ok(());
+                return Ok(SyncProjectConfigPlan(SyncProjectConfigAction::NoOp));
             },
             Err(error) => return Err(error.into()),
         };
-        match apply_fetched_project_repo_config(&pool, &project, fetched).await? {
-            RepoConfigSyncOutcome::Synced { targets } => {
+
+        let installation_update = fetched
+            .refreshed_installation_id
+            .and_then(|fresh| InstallationIdUpdate::new(expected_installation_id, fresh));
+        let fallback_action =
+            |github_owner: database::types::GithubLogin,
+             github_repo: database::types::GithubRepoName| match installation_update {
+                Some(update) => SyncProjectConfigAction::UpdateInstallationId {
+                    project_id,
+                    github_owner,
+                    github_repo,
+                    update,
+                },
+                None => SyncProjectConfigAction::NoOp,
+            };
+
+        let action = match fetched.file {
+            crate::github::client::RepoFileLookup::NotFound => {
                 tracing::info!(
-                    outbox_id = *id,
-                    project_id = *project.id,
-                    slug = project.slug.as_str(),
+                    project_id = *project_id,
+                    slug = &*project.slug,
+                    repo = repo_full_name.as_str(),
                     branch = &*project.default_branch,
-                    targets,
+                    "garimpo.toml not found on default branch; skipping config sync"
+                );
+                fallback_action(project.github_owner, project.github_repo)
+            },
+            crate::github::client::RepoFileLookup::Found(contents) => {
+                if project.synced_config_toml.as_deref() == Some(contents.as_str()) {
+                    tracing::debug!(
+                        project_id = *project_id,
+                        slug = &*project.slug,
+                        repo = repo_full_name.as_str(),
+                        branch = &*project.default_branch,
+                        "garimpo.toml unchanged; skipping config write"
+                    );
+                    fallback_action(project.github_owner, project.github_repo)
+                } else {
+                    match features::projects::prepare_config_for_slug(&project.slug, &contents) {
+                        Ok(prepared) => SyncProjectConfigAction::Apply {
+                            project_id,
+                            slug: project.slug,
+                            github_owner: project.github_owner,
+                            github_repo: project.github_repo,
+                            default_branch: project.default_branch,
+                            expected_previous_config: project.synced_config_toml,
+                            prepared,
+                            installation_update,
+                        },
+                        Err(reason) => {
+                            tracing::warn!(
+                                project_id = *project_id,
+                                slug = &*project.slug,
+                                repo = repo_full_name.as_str(),
+                                branch = &*project.default_branch,
+                                %reason,
+                                "ignored invalid garimpo.toml from GitHub"
+                            );
+                            fallback_action(project.github_owner, project.github_repo)
+                        },
+                    }
+                }
+            },
+        };
+        Ok(SyncProjectConfigPlan(action))
+    }
+
+    async fn commit(
+        connection: &mut database::WriteConnection<'_>,
+        plan: &Self::Plan,
+    ) -> Result<(), database::Error> {
+        match &plan.0 {
+            SyncProjectConfigAction::NoOp => Ok(()),
+            SyncProjectConfigAction::ClearInstallationId {
+                project_id,
+                github_owner,
+                github_repo,
+                expected_installation_id,
+            } => {
+                let Some(current) =
+                    database::queries::projects::get_by_id(connection, *project_id).await?
+                else {
+                    return Ok(());
+                };
+                assert_eq!(current.id, *project_id);
+                if !repo_matches_current(&current, github_owner, github_repo) {
+                    tracing::info!(
+                        project_id = **project_id,
+                        slug = &*current.slug,
+                        "project repository changed during config sync; skipping stale \
+                         installation ID clear"
+                    );
+                    return Ok(());
+                }
+                let outcome = database::queries::ci_projects::update_project_installation_id(
+                    connection,
+                    *project_id,
+                    Some(*expected_installation_id),
+                    None,
+                )
+                .await?;
+                tracing::info!(
+                    project_id = **project_id,
+                    ?outcome,
+                    "cleared installation ID for uninstalled GitHub App during config sync"
+                );
+                Ok(())
+            },
+            SyncProjectConfigAction::UpdateInstallationId {
+                project_id,
+                github_owner,
+                github_repo,
+                update,
+            } => {
+                let Some(current) =
+                    database::queries::projects::get_by_id(connection, *project_id).await?
+                else {
+                    return Ok(());
+                };
+                assert_eq!(current.id, *project_id);
+                if !repo_matches_current(&current, github_owner, github_repo) {
+                    tracing::info!(
+                        project_id = **project_id,
+                        slug = &*current.slug,
+                        "project repository changed during config sync; skipping stale \
+                         installation ID update"
+                    );
+                    return Ok(());
+                }
+                persist_refreshed_installation_id(connection, *project_id, *update).await
+            },
+            SyncProjectConfigAction::Apply {
+                project_id,
+                slug,
+                github_owner,
+                github_repo,
+                default_branch,
+                expected_previous_config,
+                prepared,
+                installation_update,
+            } => {
+                let Some(current) =
+                    database::queries::projects::get_by_id(connection, *project_id).await?
+                else {
+                    return Ok(());
+                };
+                assert_eq!(current.id, *project_id);
+                if !current.enabled
+                    || current.slug != *slug
+                    || !repo_matches_current(&current, github_owner, github_repo)
+                    || current.default_branch != *default_branch
+                {
+                    tracing::info!(
+                        project_id = **project_id,
+                        slug = &*current.slug,
+                        "project metadata changed during config sync; skipping stale config write"
+                    );
+                    return Ok(());
+                }
+                if let Some(update) = *installation_update {
+                    persist_refreshed_installation_id(connection, *project_id, update).await?;
+                }
+                if current.synced_config_toml.as_ref() == Some(prepared.config_toml()) {
+                    return Ok(());
+                }
+                if current.synced_config_toml != *expected_previous_config {
+                    tracing::info!(
+                        project_id = **project_id,
+                        slug = &*current.slug,
+                        "project config changed concurrently during sync; keeping newer config"
+                    );
+                    return Ok(());
+                }
+                let (project, targets) = features::projects::apply_prepared_config_in_tx(
+                    connection,
+                    *project_id,
+                    prepared,
+                )
+                .await?;
+                assert_ne!(targets.len(), 0);
+                tracing::info!(
+                    project_id = *project.id,
+                    slug = &*project.slug,
+                    target_count = targets.len(),
                     "synced garimpo.toml from GitHub"
                 );
-            },
-            RepoConfigSyncOutcome::NotFound => {
-                tracing::debug!(
-                    outbox_id = *id,
-                    project_id = *project.id,
-                    slug = project.slug.as_str(),
-                    branch = &*project.default_branch,
-                    "no garimpo.toml found on default branch"
-                );
-            },
-            RepoConfigSyncOutcome::ProjectNotFound => {
-                tracing::debug!(
-                    outbox_id = *id,
-                    project_id = *project.id,
-                    slug = project.slug.as_str(),
-                    "project disappeared before garimpo.toml sync completed"
-                );
-            },
-            RepoConfigSyncOutcome::ProjectDisabled => {
-                tracing::debug!(
-                    outbox_id = *id,
-                    project_id = *project.id,
-                    slug = project.slug.as_str(),
-                    "project was disabled before garimpo.toml sync completed"
-                );
-            },
-            RepoConfigSyncOutcome::InvalidConfig(reason) => {
-                tracing::warn!(
-                    outbox_id = *id,
-                    project_id = *project.id,
-                    slug = project.slug.as_str(),
-                    branch = &*project.default_branch,
-                    %reason,
-                    "ignored invalid garimpo.toml from GitHub"
-                );
+                Ok(())
             },
         }
-        Ok(())
     }
 }
 
@@ -1200,5 +1435,18 @@ mod tests {
             ),
             crate::github::client::CheckRunState::InProgress { started_at: Some(expected_started) }
         );
+    }
+
+    #[test]
+    fn installation_id_update_rejects_noop_transitions() {
+        let old = database::types::PositiveBigint::try_from(100).unwrap();
+        let fresh = database::types::PositiveBigint::try_from(200).unwrap();
+        assert!(crate::github::InstallationIdUpdate::new(Some(old), old).is_none());
+        let from_none = crate::github::InstallationIdUpdate::new(None, fresh).unwrap();
+        assert_eq!(from_none.expected, None);
+        assert_eq!(from_none.next, fresh);
+        let replaced = crate::github::InstallationIdUpdate::new(Some(old), fresh).unwrap();
+        assert_eq!(replaced.expected, Some(old));
+        assert_eq!(replaced.next, fresh);
     }
 }

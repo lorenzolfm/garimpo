@@ -323,6 +323,27 @@ async fn serve(
             },
             None => None,
         };
+        if github_client.is_some() {
+            let pool = databases.public.pool();
+            let queued = tokio::select! {
+                biased;
+                signal = signals.next() => {
+                    break 'ran failed(&format!("{} during the boot", signal.name()))
+                },
+                queued = database::within(
+                    database::Budget::of(1),
+                    features::projects::enqueue_unsynced_config_syncs(&pool),
+                ) => queued,
+            };
+            match queued {
+                Ok(enqueued) => {
+                    if enqueued > 0 {
+                        tracing::info!(enqueued, "queued initial project config syncs");
+                    }
+                },
+                Err(error) => break 'ran failed(&format!("initial project config sync: {error}")),
+            }
+        }
         let bind_all = async {
             let grpc = bind("gRPC", "GRPC_SOCKET", grpc_socket).await?;
             let rest = bind("REST", "REST_SOCKET", rest_socket).await?;

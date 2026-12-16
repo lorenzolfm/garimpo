@@ -1920,13 +1920,22 @@ pub async fn has_live_matching(
     Ok(!found.is_empty())
 }
 
-pub async fn has_live_with_field(
+#[derive(Clone, Copy)]
+enum FieldMatchScope {
+    Live,
+    Waiting,
+}
+
+async fn has_with_field(
     connection: &mut crate::ReadConnection<'_>,
     address: Address,
     field: &str,
     value: &str,
+    scope: FieldMatchScope,
 ) -> Result<bool, crate::Error> {
-    let found: Vec<MessageId> = crate::schema::outbox::table
+    assert_ne!(field, "");
+    assert_ne!(value, "");
+    let mut query = crate::schema::outbox::table
         .select(crate::schema::outbox::id)
         .filter(live())
         .filter(crate::schema::outbox::address.eq(address))
@@ -1937,9 +1946,30 @@ pub async fn has_live_with_field(
             )
             .eq(value),
         )
-        .load_up_to(connection, std::num::NonZeroU16::MIN)
-        .await?;
+        .into_boxed();
+    if matches!(scope, FieldMatchScope::Waiting) {
+        query = query.filter(crate::schema::outbox::claim.is_null());
+    }
+    let found: Vec<MessageId> = query.load_up_to(connection, std::num::NonZeroU16::MIN).await?;
     Ok(!found.is_empty())
+}
+
+pub async fn has_live_with_field(
+    connection: &mut crate::ReadConnection<'_>,
+    address: Address,
+    field: &str,
+    value: &str,
+) -> Result<bool, crate::Error> {
+    has_with_field(connection, address, field, value, FieldMatchScope::Live).await
+}
+
+pub async fn has_waiting_with_field(
+    connection: &mut crate::ReadConnection<'_>,
+    address: Address,
+    field: &str,
+    value: &str,
+) -> Result<bool, crate::Error> {
+    has_with_field(connection, address, field, value, FieldMatchScope::Waiting).await
 }
 
 #[cfg(test)]

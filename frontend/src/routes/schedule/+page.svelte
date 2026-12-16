@@ -339,14 +339,12 @@
       await goto(
         buildScheduleUrl({ week: targetWeek, slot: info.slotPublicId, machine: nextMachine }),
         {
-          noScroll: true,
-          keepFocus: true,
+          reset: false,
         },
       );
     } else if (nextMachine !== data.machineFilter) {
       await goto(buildScheduleUrl({ machine: nextMachine }), {
-        noScroll: true,
-        keepFocus: true,
+        reset: false,
       });
     } else {
       await invalidate("app:schedule");
@@ -426,7 +424,7 @@
           {@const diffTz = isDifferentTimeZone(activeSlot.scheduleTimeZone, browserTimeZone)}
           <a
             href={jumpToSlotHref(activeSlot)}
-            data-sveltekit-noscroll
+            data-sveltekit-reset="false"
             class="flex min-h-11 flex-col justify-between gap-2 rounded-lg border
                    border-sky-400/50 bg-sky-500/12 p-3.5 transition-colors
                    hover:border-sky-300/75 hover:bg-sky-500/18"
@@ -469,7 +467,7 @@
           {@const diffTz = isDifferentTimeZone(upcoming.scheduleTimeZone, browserTimeZone)}
           <a
             href={jumpToSlotHref(upcoming)}
-            data-sveltekit-noscroll
+            data-sveltekit-reset="false"
             class="flex min-h-11 flex-col justify-between gap-2 rounded-lg border
                    border-amber-400/40 bg-amber-500/10 p-3.5 transition-colors
                    hover:border-amber-300/70 hover:bg-amber-500/15"
@@ -559,8 +557,7 @@
               onchange={(event) => {
                 const value = event.currentTarget.value;
                 void goto(buildScheduleUrl({ machine: value || null }), {
-                  noScroll: true,
-                  keepFocus: true,
+                  reset: false,
                 });
               }}
               class="min-h-9 rounded-control border border-border-default bg-surface-elevated
@@ -577,7 +574,7 @@
         <nav aria-label="Week navigation" class="inline-flex items-center gap-1.5">
           <a
             href={buildScheduleUrl({ week: addDaysToDateKey(data.weekStart, -7) })}
-            data-sveltekit-noscroll
+            data-sveltekit-reset="false"
             aria-label="Previous week"
             class="inline-flex min-h-9 items-center rounded-control border border-border-default
                    bg-surface-elevated px-3 text-xs font-medium text-fg-primary transition-colors
@@ -587,7 +584,7 @@
           </a>
           <a
             href={buildScheduleUrl({ week: todayWeekStart })}
-            data-sveltekit-noscroll
+            data-sveltekit-reset="false"
             class="inline-flex min-h-9 items-center rounded-control border border-border-default
                    bg-surface-elevated px-3 text-xs font-medium text-fg-primary transition-colors
                    hover:border-border-strong"
@@ -596,7 +593,7 @@
           </a>
           <a
             href={buildScheduleUrl({ week: addDaysToDateKey(data.weekStart, 7) })}
-            data-sveltekit-noscroll
+            data-sveltekit-reset="false"
             aria-label="Next week"
             class="inline-flex min-h-9 items-center rounded-control border border-border-default
                    bg-surface-elevated px-3 text-xs font-medium text-fg-primary transition-colors

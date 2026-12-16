@@ -93,11 +93,14 @@ export interface TargetView {
   enabled: boolean;
 }
 
+export type ProjectConfigState =
+  { status: "not_synced" } | { status: "synced"; targets: TargetView[] };
+
 export interface ProjectScheduleOption {
   publicId: string;
   slug: string;
   enabled: boolean;
-  targets: TargetView[];
+  config: ProjectConfigState;
 }
 
 export interface WorkerOption {
@@ -393,13 +396,50 @@ export function enabledTargetsForKind(
   project: ProjectScheduleOption | undefined,
   kind: BatchKindName,
 ): TargetView[] {
-  if (!project) {
+  if (!project || project.config.status !== "synced") {
     return [];
   }
-  return project.targets
+  return project.config.targets
     .filter((target) => target.enabled && target.kind === kind)
     .slice()
     .sort((a, b) => a.publicId.localeCompare(b.publicId) || a.name.localeCompare(b.name));
+}
+
+export type MissingTargetsNoticeContext =
+  { kind: "booking" } | { kind: "slot"; fallbackSlug: string };
+
+export function missingTargetsNotice(
+  project: ProjectScheduleOption | undefined,
+  kind: BatchKindName,
+  context: MissingTargetsNoticeContext,
+): string {
+  if (!project) {
+    if (context.kind === "booking") {
+      return "Choose a project to preview its targets.";
+    }
+    return (
+      `No enabled ${kind} targets are configured for ${context.fallbackSlug}. ` +
+      `Enable at least one ${kind} target before starting this slot.`
+    );
+  }
+  switch (project.config.status) {
+    case "not_synced": {
+      const noun = context.kind === "booking" ? "schedule" : "slot";
+      return (
+        `${project.slug}'s garimpo.toml has never been synced. ` +
+        `Push to its default branch or run SyncProjectConfig to import targets ` +
+        `before starting this ${noun}.`
+      );
+    }
+    case "synced":
+      return context.kind === "booking"
+        ? `${project.slug} has no enabled ${kind} targets. ` +
+            `You can save the schedule, but starting it requires at least one enabled target.`
+        : `No enabled ${kind} targets are configured for ${project.slug}. ` +
+            `Enable at least one ${kind} target before starting this slot.`;
+    default:
+      return assertNever(project.config);
+  }
 }
 
 export function allocateTargetSlices(

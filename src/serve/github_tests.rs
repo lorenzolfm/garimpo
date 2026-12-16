@@ -3,6 +3,8 @@ use http_body_util::BodyExt as _;
 
 type ControlClient =
     crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>;
+type ProjectsClient =
+    crate::proto::projects_service_client::ProjectsServiceClient<tonic::transport::Channel>;
 type WorkerClient =
     crate::proto::worker_service_client::WorkerServiceClient<tonic::transport::Channel>;
 
@@ -130,6 +132,7 @@ struct MockGithubState {
     token_per_installation: std::sync::atomic::AtomicBool,
     fail_first_check_run_create: std::sync::atomic::AtomicBool,
     fail_first_clone_token: std::sync::atomic::AtomicBool,
+    fail_first_contents_fetch: std::sync::atomic::AtomicBool,
     fail_first_in_progress: std::sync::atomic::AtomicBool,
     next_check_run_id: std::sync::atomic::AtomicI64,
     verifier: ring::signature::UnparsedPublicKey<Vec<u8>>,
@@ -156,6 +159,7 @@ impl MockGithubState {
             token_per_installation: std::sync::atomic::AtomicBool::new(false),
             fail_first_check_run_create: std::sync::atomic::AtomicBool::new(fail_first_create),
             fail_first_clone_token: std::sync::atomic::AtomicBool::new(false),
+            fail_first_contents_fetch: std::sync::atomic::AtomicBool::new(false),
             fail_first_in_progress: std::sync::atomic::AtomicBool::new(false),
             next_check_run_id: std::sync::atomic::AtomicI64::new(9000),
             verifier,
@@ -215,6 +219,13 @@ async fn mock_github_handler(
         && let Some(rest) = path.strip_prefix("/repos/")
         && let Some((repo_part, file_path)) = rest.split_once("/contents/")
     {
+        if state.fail_first_contents_fetch.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return (
+                axum::http::StatusCode::BAD_GATEWAY,
+                axum::Json(serde_json::json!({ "message": "transient contents 502" })),
+            )
+                .into_response();
+        }
         let git_ref =
             uri.query().and_then(|query| query.strip_prefix("ref=")).unwrap_or("main").to_owned();
         let key = (repo_part.to_ascii_lowercase(), file_path.to_owned(), git_ref);
@@ -1067,22 +1078,24 @@ async fn setup_push_worker(harness: &WalkingHarness) -> (ControlClient, WorkerCl
     (control, worker, paired.bearer_token)
 }
 
-async fn lease_push_job(
+async fn wait_for_lease(
     worker: &mut WorkerClient,
     bearer: &str,
-) -> crate::proto::LeasedJobAssignment {
-    worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
+) -> Result<crate::proto::LeasedJobAssignment, tonic::Status> {
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let request = crate::proto::LeaseJobRequest {
                 lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("leased job assignment")
+            };
+            let response = worker.lease_job(bearer_request(request, bearer)).await?;
+            if let Some(assignment) = response.into_inner().assignment {
+                break Ok(assignment);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for a lease")
 }
 
 async fn start_push_job(worker: &mut WorkerClient, bearer: &str, job_id: i64, lease_id: i64) {
@@ -1169,7 +1182,7 @@ async fn late_check_ids_reuse_pending_job_and_run_completions() {
     .await
     .expect("both queued check creates started");
 
-    let leased = lease_push_job(&mut worker, &bearer).await;
+    let leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
     start_push_job(&mut worker, &bearer, *job, leased.lease_id).await;
     deliver_from_another_reporter(&harness, features::github::ReportCheckRun::queued(job))
         .await
@@ -1227,7 +1240,7 @@ async fn fast_job_completion_waits_for_an_in_progress_patch_from_another_reporte
     let job_id = accepted["job_id"].as_i64().unwrap();
     let check_id = wait_for_job_check_run_id(&mut control, run_id).await;
     let path = format!("/repos/lorenzolfm/garimpo/check-runs/{check_id}");
-    let leased = lease_push_job(&mut worker, &bearer).await;
+    let leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
     let blocked = harness.mock_state.in_progress_response.lock().await;
     start_push_job(&mut worker, &bearer, job_id, leased.lease_id).await;
 
@@ -1320,7 +1333,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
         assert_eq!(req.body["details_url"], expected_details_url);
     }
 
-    let leased = lease_push_job(&mut worker, &bearer).await;
+    let leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
     assert_eq!(leased.job.as_ref().unwrap().id, job_id);
     assert_eq!(leased.run.as_ref().unwrap().head_sha, head_sha);
     assert_eq!(leased.project.as_ref().unwrap().github_owner, "lorenzolfm");
@@ -1427,18 +1440,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
     let fail_run_id = fail_json["run_id"].as_i64().unwrap();
     let fail_job_id = fail_json["job_id"].as_i64().unwrap();
 
-    let leased_fail = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("leased failing job");
+    let leased_fail = wait_for_lease(&mut worker, &bearer).await.unwrap();
     assert_eq!(leased_fail.job.as_ref().unwrap().id, fail_job_id);
     drop(
         worker
@@ -1610,30 +1612,13 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     harness.mock_state.fail_first_clone_token.store(true, std::sync::atomic::Ordering::SeqCst);
-    let err = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
+    let err = wait_for_lease(&mut worker, &bearer)
         .await
         .err()
         .expect("lease_job must fail when clone token minting fails");
     assert_eq!(err.code(), tonic::Code::Unavailable);
 
-    let leased_a = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("requeued job must be immediately leasable after clone token failure");
+    let leased_a = wait_for_lease(&mut worker, &bearer).await.unwrap();
     assert_eq!(leased_a.job.as_ref().unwrap().id, job_a);
     assert_eq!(leased_a.clone_token.as_deref(), Some("ghs_short_lived_clone_token_ci_read_only"));
 
@@ -1861,18 +1846,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
                 .into_inner();
             (extra_paired.worker.unwrap().id, extra_paired.bearer_token)
         };
-        let leased_b = worker
-            .lease_job(bearer_request(
-                crate::proto::LeaseJobRequest {
-                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-                },
-                &bearer,
-            ))
-            .await
-            .unwrap()
-            .into_inner()
-            .assignment
-            .expect("leased job before worker revocation");
+        let leased_b = wait_for_lease(&mut worker, &bearer).await.unwrap();
         assert_eq!(leased_b.job.as_ref().unwrap().id, job_b);
         assert_eq!(leased_b.job.as_ref().unwrap().attempt, attempt);
         drop(
@@ -2193,18 +2167,7 @@ installation_id = 777001
         .await
         .unwrap()
         .into_inner();
-    let leased = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &paired.bearer_token,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("worker must lease job for auto-resolved repo");
+    let leased = wait_for_lease(&mut worker, &paired.bearer_token).await.unwrap();
     assert_eq!(leased.clone_token.as_deref(), Some("ghs_clone_token_inst_555001"));
 
     let explicit_body = push_payload_for_repo(
@@ -2421,18 +2384,7 @@ github_repo_id = 620001
         .await
         .unwrap()
         .into_inner();
-    let leased = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &paired.bearer_token,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("worker must lease job after 401 installation refresh");
+    let leased = wait_for_lease(&mut worker, &paired.bearer_token).await.unwrap();
     assert_eq!(leased.clone_token.as_deref(), Some("ghs_clone_token_inst_555003"));
     assert_eq!(leased.project.unwrap().installation_id, Some(555_003));
 
@@ -2873,18 +2825,7 @@ repo = \"lorenzolfm/unseen\"
         .await
         .unwrap()
         .into_inner();
-    let leased = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &paired.bearer_token,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("worker must lease job for one-line declared repo");
+    let leased = wait_for_lease(&mut worker, &paired.bearer_token).await.unwrap();
     assert_eq!(leased.clone_token.as_deref(), Some("ghs_clone_token_inst_888001"));
     let job_id = leased.job.unwrap().id;
     worker
@@ -3338,18 +3279,8 @@ github_repo_id = 810002
     .await;
     assert_eq!(gate_queued.body["head_sha"], gate_sha);
 
-    let first_leased = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("gating job must be leased first ahead of older shadow jobs");
+    wait_for_job_check_run_id(&mut control, gate_json["run_id"].as_i64().unwrap()).await;
+    let first_leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
     assert_eq!(first_leased.job.as_ref().unwrap().id, gate_job_id);
     drop(
         worker
@@ -3383,18 +3314,7 @@ github_repo_id = 810002
             .unwrap(),
     );
 
-    let leased_shadow_1 = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("first shadow job leased after gating queue drains");
+    let leased_shadow_1 = wait_for_lease(&mut worker, &bearer).await.unwrap();
     assert_eq!(leased_shadow_1.job.as_ref().unwrap().id, shadow_job_1);
 
     drop(
@@ -3478,18 +3398,7 @@ github_repo_id = 810002
     );
     assert!(shadow_final_fail.body["output"]["summary"].as_str().unwrap().contains("not gating"));
 
-    let leased_shadow_2 = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("second shadow job leased");
+    let leased_shadow_2 = wait_for_lease(&mut worker, &bearer).await.unwrap();
     assert_eq!(leased_shadow_2.job.as_ref().unwrap().id, shadow_job_2);
     drop(
         worker
@@ -3701,18 +3610,7 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
     assert_eq!(queued.body["head_sha"], head_sha);
     wait_for_job_check_run_id(&mut control, first_run_id).await;
 
-    let leased = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("single queued job must be leased");
+    let leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
     assert_eq!(leased.job.as_ref().unwrap().id, first_job_id);
     drop(
         worker
@@ -5449,18 +5347,7 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
     let accepted: serde_json::Value = serde_json::from_slice(&accepted_bytes).unwrap();
     let eval_job_id = accepted["job_id"].as_i64().unwrap();
 
-    let leased_eval = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("leased nix-eval job");
+    let leased_eval = wait_for_lease(&mut worker, &bearer).await.unwrap();
     assert_eq!(leased_eval.job.as_ref().unwrap().id, eval_job_id);
     assert_eq!(leased_eval.job.as_ref().unwrap().kind, i32::from(crate::proto::JobKind::NixEval));
     assert_eq!(leased_eval.run.as_ref().unwrap().base_sha.as_deref(), Some(base_sha));
@@ -5571,18 +5458,7 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
 
     let mut children = Vec::new();
     for _ in 0..4 {
-        let child = worker
-            .lease_job(bearer_request(
-                crate::proto::LeaseJobRequest {
-                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-                },
-                &bearer,
-            ))
-            .await
-            .unwrap()
-            .into_inner()
-            .assignment
-            .expect("all 4 fanned-out jobs must be leasable in parallel");
+        let child = wait_for_lease(&mut worker, &bearer).await.unwrap();
         assert_eq!(child.run.as_ref().unwrap().base_sha.as_deref(), Some(base_sha));
         children.push(child);
     }
@@ -5773,18 +5649,7 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
     )
     .await;
     assert_eq!(push_status, http::StatusCode::ACCEPTED);
-    let leased_push = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("leased push eval job");
+    let leased_push = wait_for_lease(&mut worker, &bearer).await.unwrap();
     assert_eq!(leased_push.run.as_ref().unwrap().base_sha.as_deref(), Some(before_sha));
 }
 
@@ -5891,6 +5756,21 @@ async fn default_branch_push_webhook_syncs_garimpo_toml_via_outbox_and_ignores_f
     let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
     let project_id = harness.register_garimpo_project(&mut control).await;
     assert!(project_id > 0);
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let recorded = harness.mock_state.recorded().await;
+            if recorded
+                .iter()
+                .any(|req| req.path == "/repos/lorenzolfm/garimpo/contents/garimpo.toml")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("initial registration config sync completed");
 
     let first_toml = r#"
 [project]
@@ -6175,4 +6055,462 @@ memory_mib = 1024
         panic!("expected garimpo project");
     };
     assert!(!after_targets.iter().any(|t| &*t.name == "seal_open"));
+}
+
+fn sample_project_garimpo_toml(slug: &str, targets: &[&str]) -> String {
+    use std::fmt::Write as _;
+
+    let mut toml = format!(
+        "[project]\n\
+         slug = \"{slug}\"\n\
+         repo_url = \"https://github.com/lorenzolfm/{slug}\"\n\
+         default_branch = \"main\"\n\n\
+         [triggers]\n\
+         on_push = false\n\
+         on_pull_request = false\n\n"
+    );
+    for name in targets {
+        write!(
+            toml,
+            "[[fuzz_targets]]\n\
+             name = \"{name}\"\n\
+             image = \"ghcr.io/lorenzolfm/{slug}-fuzz:main\"\n\
+             binary = \"/targets/{name}\"\n\
+             default_duration_seconds = 1800\n\
+             cpu_millicores = 1000\n\
+             memory_mib = 1024\n\
+             idle_eligible = true\n\n"
+        )
+        .unwrap();
+    }
+    toml
+}
+
+#[tokio::test]
+async fn default_branch_push_syncs_garimpo_toml_retries_and_keeps_valid_config() {
+    let harness = WalkingHarness::start(false).await;
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut projects = ProjectsClient::new(channel);
+    let project_id = harness.register_garimpo_project(&mut control).await;
+    assert!(project_id > 0);
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let recorded = harness.mock_state.recorded().await;
+            if recorded
+                .iter()
+                .any(|req| req.path == "/repos/lorenzolfm/garimpo/contents/garimpo.toml")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("initial sync attempts garimpo.toml fetch on registration");
+    let before_push = projects
+        .get_project(crate::proto::GetProjectRequest {
+            lookup: Some(crate::proto::get_project_request::Lookup::Slug("garimpo".to_owned())),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(before_push.project.as_ref().unwrap().synced_config_toml.is_none());
+    assert_eq!(before_push.targets.len(), 0);
+
+    let config_v1 = sample_project_garimpo_toml("garimpo", &["frame", "compact_size"]);
+    harness.mock_state.files.lock().await.insert(
+        ("lorenzolfm/garimpo".to_owned(), "garimpo.toml".to_owned(), "main".to_owned()),
+        config_v1.clone(),
+    );
+
+    let feature_push = push_payload(REPO_ID, "lorenzolfm", "feat/no-config-sync", &"1".repeat(40));
+    let (feat_status, feat_response) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-config-feat-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &feature_push)),
+        ],
+        feature_push,
+    )
+    .await;
+    assert_eq!(feat_status, http::StatusCode::OK);
+    let feat_response: serde_json::Value = serde_json::from_slice(&feat_response).unwrap();
+    assert_ignored(&feat_response);
+    assert_eq!(feat_response["reason"], "push to a branch other than the default branch");
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let after_feature = projects
+        .get_project(crate::proto::GetProjectRequest {
+            lookup: Some(crate::proto::get_project_request::Lookup::Slug("garimpo".to_owned())),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(after_feature.project.as_ref().unwrap().synced_config_toml.is_none());
+
+    harness.mock_state.fail_first_contents_fetch.store(true, std::sync::atomic::Ordering::SeqCst);
+    let main_push_1 = push_payload(REPO_ID, "lorenzolfm", "main", &"2".repeat(40));
+    let (status_1, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-config-main-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &main_push_1)),
+        ],
+        main_push_1,
+    )
+    .await;
+    assert_eq!(status_1, http::StatusCode::ACCEPTED);
+
+    let synced_v1 = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let resp = projects
+                .get_project(crate::proto::GetProjectRequest {
+                    lookup: Some(crate::proto::get_project_request::Lookup::Slug(
+                        "garimpo".to_owned(),
+                    )),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            if resp.project.as_ref().and_then(|p| p.synced_config_toml.as_deref())
+                == Some(config_v1.as_str())
+            {
+                break resp;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("outbox retries 502 and syncs garimpo.toml on default-branch push");
+    let enabled_v1: Vec<&str> = synced_v1
+        .targets
+        .iter()
+        .filter(|target| target.enabled)
+        .map(|target| target.name.as_str())
+        .collect();
+    assert_eq!(enabled_v1, ["compact_size", "frame"]);
+
+    let config_v2 = sample_project_garimpo_toml("garimpo", &["frame", "headers"]);
+    harness.mock_state.files.lock().await.insert(
+        ("lorenzolfm/garimpo".to_owned(), "garimpo.toml".to_owned(), "main".to_owned()),
+        config_v2.clone(),
+    );
+    let main_push_2 = push_payload(REPO_ID, "lorenzolfm", "main", &"3".repeat(40));
+    let (status_2, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-config-main-2"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &main_push_2)),
+        ],
+        main_push_2,
+    )
+    .await;
+    assert_eq!(status_2, http::StatusCode::ACCEPTED);
+
+    let synced_v2 = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let resp = projects
+                .get_project(crate::proto::GetProjectRequest {
+                    lookup: Some(crate::proto::get_project_request::Lookup::Slug(
+                        "garimpo".to_owned(),
+                    )),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            if resp.project.as_ref().and_then(|p| p.synced_config_toml.as_deref())
+                == Some(config_v2.as_str())
+            {
+                break resp;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("second default-branch push updates targets and disables removed target");
+    let states_v2: Vec<(&str, bool)> =
+        synced_v2.targets.iter().map(|target| (target.name.as_str(), target.enabled)).collect();
+    assert_eq!(states_v2, [("compact_size", false), ("frame", true), ("headers", true)]);
+
+    let wrong_slug_config = sample_project_garimpo_toml("other-project", &["frame"]);
+    harness.mock_state.files.lock().await.insert(
+        ("lorenzolfm/garimpo".to_owned(), "garimpo.toml".to_owned(), "main".to_owned()),
+        wrong_slug_config,
+    );
+    let fetches_before_invalid = harness
+        .mock_state
+        .recorded()
+        .await
+        .iter()
+        .filter(|req| req.path == "/repos/lorenzolfm/garimpo/contents/garimpo.toml")
+        .count();
+    let main_push_3 = push_payload(REPO_ID, "lorenzolfm", "main", &"4".repeat(40));
+    let (status_3, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-config-main-3"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &main_push_3)),
+        ],
+        main_push_3,
+    )
+    .await;
+    assert_eq!(status_3, http::StatusCode::ACCEPTED);
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let count = harness
+                .mock_state
+                .recorded()
+                .await
+                .iter()
+                .filter(|req| req.path == "/repos/lorenzolfm/garimpo/contents/garimpo.toml")
+                .count();
+            if count > fetches_before_invalid {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("invalid garimpo.toml fetch ran");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let after_invalid = projects
+        .get_project(crate::proto::GetProjectRequest {
+            lookup: Some(crate::proto::get_project_request::Lookup::Slug("garimpo".to_owned())),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        after_invalid.project.as_ref().and_then(|p| p.synced_config_toml.as_deref()),
+        Some(config_v2.as_str())
+    );
+}
+
+#[tokio::test]
+async fn out_of_order_default_branch_push_webhooks_keep_current_branch_config() {
+    let harness = WalkingHarness::start(false).await;
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut projects = ProjectsClient::new(channel);
+    let project_id = harness.register_garimpo_project(&mut control).await;
+    assert!(project_id > 0);
+
+    let older_sha = "1111111111111111111111111111111111111111";
+    let newer_sha = "2222222222222222222222222222222222222222";
+    let config_v1 = sample_project_garimpo_toml("garimpo", &["old_target"]);
+    let config_v2 = sample_project_garimpo_toml("garimpo", &["new_target"]);
+    {
+        let mut files = harness.mock_state.files.lock().await;
+        files.insert(
+            ("lorenzolfm/garimpo".to_owned(), "garimpo.toml".to_owned(), older_sha.to_owned()),
+            config_v1,
+        );
+        files.insert(
+            ("lorenzolfm/garimpo".to_owned(), "garimpo.toml".to_owned(), "main".to_owned()),
+            config_v2.clone(),
+        );
+    }
+
+    let newer_push = push_payload(REPO_ID, "lorenzolfm", "main", newer_sha);
+    let (status_newer, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-ooo-newer"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &newer_push)),
+        ],
+        newer_push,
+    )
+    .await;
+    assert_eq!(status_newer, http::StatusCode::ACCEPTED);
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let resp = projects
+                .get_project(crate::proto::GetProjectRequest {
+                    lookup: Some(crate::proto::get_project_request::Lookup::Slug(
+                        "garimpo".to_owned(),
+                    )),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            if resp.project.as_ref().and_then(|p| p.synced_config_toml.as_deref())
+                == Some(config_v2.as_str())
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("newer push synced v2");
+
+    let fetches_before_older = harness
+        .mock_state
+        .recorded()
+        .await
+        .iter()
+        .filter(|req| req.path == "/repos/lorenzolfm/garimpo/contents/garimpo.toml")
+        .count();
+    let older_push = push_payload(REPO_ID, "lorenzolfm", "main", older_sha);
+    let (status_older, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-ooo-older"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &older_push)),
+        ],
+        older_push,
+    )
+    .await;
+    assert_eq!(status_older, http::StatusCode::ACCEPTED);
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let count = harness
+                .mock_state
+                .recorded()
+                .await
+                .iter()
+                .filter(|req| req.path == "/repos/lorenzolfm/garimpo/contents/garimpo.toml")
+                .count();
+            if count > fetches_before_older {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("delayed older push processed");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let final_project = projects
+        .get_project(crate::proto::GetProjectRequest {
+            lookup: Some(crate::proto::get_project_request::Lookup::Slug("garimpo".to_owned())),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        final_project.project.as_ref().and_then(|p| p.synced_config_toml.as_deref()),
+        Some(config_v2.as_str())
+    );
+    let enabled_names: Vec<&str> = final_project
+        .targets
+        .iter()
+        .filter(|target| target.enabled)
+        .map(|target| target.name.as_str())
+        .collect();
+    assert_eq!(enabled_names, ["new_target"]);
+}
+
+#[tokio::test]
+async fn initial_config_sync_imports_existing_unsynced_projects_once() {
+    let harness = WalkingHarness::start(false).await;
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut projects = ProjectsClient::new(channel);
+
+    let elo_toml = sample_project_garimpo_toml("elo", &["frame", "utxo"]);
+    harness.mock_state.files.lock().await.insert(
+        ("lorenzolfm/elo".to_owned(), "garimpo.toml".to_owned(), "main".to_owned()),
+        elo_toml.clone(),
+    );
+
+    let raw_projects = "\
+[defaults]
+trusted_authors = [\"lorenzolfm\"]
+
+[[projects]]
+slug = \"elo\"
+repo = \"lorenzolfm/elo\"
+github_repo_id = 515151
+installation_id = 777888
+visibility = \"private\"
+
+[[projects]]
+slug = \"uninstalled-repo\"
+repo = \"lorenzolfm/uninstalled-repo\"
+github_repo_id = 515152
+visibility = \"private\"
+";
+    let pool = harness.public_db.pool();
+    let mut declared = features::ci_projects::parse_projects_toml(raw_projects).unwrap();
+    declared
+        .set_installation(1, database::queries::ci_projects::DeclaredInstallation::NotInstalled);
+    let reconciled = database::within(
+        database::Budget::of(1),
+        features::ci_projects::reconcile_declared_projects(&pool, declared),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(reconciled, features::ci_projects::ReconcileDeclaredOutcome::Reconciled(_)));
+
+    let enqueued = database::within(
+        database::Budget::of(1),
+        features::projects::enqueue_unsynced_config_syncs(&pool),
+    )
+    .await
+    .unwrap();
+    assert_eq!(enqueued, 1);
+
+    let synced = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let resp = projects
+                .get_project(crate::proto::GetProjectRequest {
+                    lookup: Some(crate::proto::get_project_request::Lookup::Slug("elo".to_owned())),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            if resp.project.as_ref().and_then(|p| p.synced_config_toml.as_deref())
+                == Some(elo_toml.as_str())
+            {
+                break resp;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("initial sync imports existing unsynced project");
+    let names: Vec<&str> = synced.targets.iter().map(|target| target.name.as_str()).collect();
+    assert_eq!(names, ["frame", "utxo"]);
+
+    let enqueued_again = database::within(
+        database::Budget::of(1),
+        features::projects::enqueue_unsynced_config_syncs(&pool),
+    )
+    .await
+    .unwrap();
+    assert_eq!(enqueued_again, 0);
 }

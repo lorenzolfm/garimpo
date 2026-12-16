@@ -664,6 +664,47 @@ async fn fenced_lease_transitions_block_stale_worker_after_expiry_and_reassignme
     assert_eq!(build_lease.job.name.as_str(), "build");
 }
 
+#[tokio::test]
+async fn leasing_skips_locked_jobs_and_runs_without_locking_the_project()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "skip", vec!["nix".to_owned()], 3).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+    let mut ids = Vec::new();
+    for seed in 1..=3 {
+        let job = job_spec("build", database::types::JobKind::Step, vec![], 1)?;
+        let run = create_run_with_jobs(pool, project.id, seed, vec![job]).await?;
+        ids.push(run.jobs[0].id);
+        setup.advance(std::time::Duration::from_secs(1));
+    }
+    let (mut client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    let locks = client.transaction().await?;
+    locks.query_one("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", &[&*ids[0]]).await?;
+    locks
+        .query_one(
+            "SELECT id FROM runs WHERE id = (SELECT run_id FROM jobs WHERE id = $1) FOR UPDATE",
+            &[&*ids[1]],
+        )
+        .await?;
+    locks
+        .query_one("SELECT id FROM projects WHERE id = $1 FOR NO KEY UPDATE", &[&*project.id])
+        .await?;
+    let leased = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        lease_ready_job(pool, worker.id, ttl),
+    )
+    .await??;
+    assert_eq!(leased.job.id, ids[2]);
+    locks.rollback().await?;
+    assert_eq!(lease_ready_job(pool, worker.id, ttl).await?.job.id, ids[0]);
+    assert_eq!(lease_ready_job(pool, worker.id, ttl).await?.job.id, ids[1]);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_serializable_lease_attempts_grant_only_one_active_lease() {
     let setup = Setup::new().await;
@@ -2111,8 +2152,8 @@ async fn lease_next_job_selects_first_unblocked_without_extra_dependency_queries
     assert_eq!(first_leased.job.name.as_str(), "first-free");
     let fast_summary = recorded.last_write_transaction().unwrap();
     assert_eq!(
-        fast_summary.select_count, 5,
-        "fast path should issue 5 SELECTs (worker, active leases, candidates, run lock, pg_notify)",
+        fast_summary.select_count, 4,
+        "fast path should issue 4 SELECTs (worker, active leases, locked candidate, pg_notify)",
     );
 
     setup.advance(std::time::Duration::from_secs(1));
@@ -2159,7 +2200,7 @@ async fn lease_next_job_selects_first_unblocked_without_extra_dependency_queries
     };
     assert_eq!(middle_leased.job.name.as_str(), "middle-free");
     let middle_summary = recorded.last_write_transaction().unwrap();
-    assert_eq!(middle_summary.select_count, 5, "dependency checks belong in the candidate query");
+    assert_eq!(middle_summary.select_count, 4, "dependency checks belong in the candidate query");
 }
 
 #[tokio::test]
@@ -2436,7 +2477,7 @@ async fn lease_next_job_finds_ready_work_beyond_a_full_batch_of_blocked_jobs() {
     };
     assert_eq!(leased.job.name.as_str(), "tail-ready");
     let summary = recorded.last_write_transaction().unwrap();
-    assert_eq!(summary.select_count, 5, "no extra SELECTs for blocked jobs");
+    assert_eq!(summary.select_count, 4, "no extra SELECTs for blocked jobs");
 }
 
 #[tokio::test]

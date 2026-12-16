@@ -560,6 +560,28 @@ async fn sync_declared_repo_configs(
     }
 }
 
+async fn enqueue_remaining_unsynced_configs(
+    pool: &database::Pool,
+    path: &std::path::Path,
+    queued_message: &'static str,
+    error_message: &'static str,
+) {
+    match database::within(
+        database::Budget::of(1),
+        features::projects::enqueue_unsynced_config_syncs(pool),
+    )
+    .await
+    {
+        Ok(enqueued) if enqueued > 0 => {
+            tracing::info!(path = %path.display(), enqueued, "{queued_message}");
+        },
+        Ok(_) => {},
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "{error_message}");
+        },
+    }
+}
+
 fn read_bounded(path: &std::path::Path) -> Result<String, String> {
     let handle =
         std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -847,6 +869,13 @@ async fn retry_missing_github_metadata(
                     "persisted newly resolved GitHub metadata"
                 );
                 sync_declared_repo_configs(&pool, client, Some(persisted_ids)).await;
+                enqueue_remaining_unsynced_configs(
+                    &pool,
+                    path,
+                    "queued project config syncs for newly resolved repositories",
+                    "failed to enqueue project config syncs after metadata resolution",
+                )
+                .await;
             }
         },
         Err(error) => {
@@ -938,6 +967,13 @@ pub(crate) async fn watch_tick(
             );
             if let Some(client) = github {
                 sync_declared_repo_configs(&pool, client, None).await;
+                enqueue_remaining_unsynced_configs(
+                    &pool,
+                    path,
+                    "queued initial config syncs after projects.toml reload",
+                    "failed to enqueue initial config syncs after projects.toml reload",
+                )
+                .await;
             }
         },
         Ok(features::ci_projects::ReconcileDeclaredOutcome::Conflict { slug }) => {
