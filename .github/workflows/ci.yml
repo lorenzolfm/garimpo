@@ -14,24 +14,12 @@ concurrency:
 
 jobs:
   nix:
-    runs-on: >-
-      ${{
-        (vars.SELF_HOSTED_RUNNER != ''
-         && (github.event_name == 'push'
-             || github.event_name == 'workflow_dispatch'))
-        && fromJSON(vars.SELF_HOSTED_RUNNER)
-        || 'ubuntu-latest'
-      }}
+    runs-on: ${{ vars.SELF_HOSTED_RUNNER && fromJSON(vars.SELF_HOSTED_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 90
     permissions:
       contents: read
     env:
-      TRUSTED_SELF_HOSTED: >-
-        ${{
-          vars.SELF_HOSTED_RUNNER != ''
-          && (github.event_name == 'push'
-              || github.event_name == 'workflow_dispatch')
-        }}
+      TRUSTED_SELF_HOSTED: ${{ vars.SELF_HOSTED_RUNNER != '' }}
     steps:
       - name: Validate workflow variables
         id: validate
