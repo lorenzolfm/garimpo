@@ -655,6 +655,19 @@ export async function confirmTotp(
   return response.recoveryCodes;
 }
 
+export async function verifyStepUp(token: string, proof: StepUpProof): Promise<void> {
+  const client = admin();
+  await unary(
+    client,
+    client.verifyStepUp,
+    { proof },
+    {
+      metadata: authMetadata(token),
+      timeoutMs: ADMIN_TIMEOUT_MS,
+    },
+  );
+}
+
 export async function removeTotp(token: string, proof: StepUpProof): Promise<void> {
   const client = admin();
   await unary(

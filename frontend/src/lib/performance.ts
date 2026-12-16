@@ -13,7 +13,15 @@ export type InsightMetricName =
   | "code_failure_rate"
   | "flaky_rate";
 
-export type InsightStateName = "open" | "tracking" | "improved" | "no_change" | "worse";
+export const INSIGHT_STATES = Object.freeze([
+  "open",
+  "tracking",
+  "improved",
+  "no_change",
+  "worse",
+] as const);
+
+export type InsightStateName = (typeof INSIGHT_STATES)[number];
 
 export type InsightScopeView =
   { kind: "project" } | { kind: "check"; name: string } | { kind: "machine"; name: string };
@@ -185,6 +193,13 @@ export type ChartAnnotation = {
       evaluation: { after: string; delta: string };
     }
 );
+
+export type AnnotationEncoding = {
+  readonly stroke: string;
+  readonly dashArray: string;
+  readonly prefix: string;
+  readonly label: string;
+};
 
 export type SeriesMarkerShape = "circle" | "diamond" | "square" | "triangle";
 
@@ -420,19 +435,60 @@ export function insightStateTone(state: InsightStateName): string {
   }
 }
 
-export function annotationStroke(state: InsightStateName): string {
+const ANNOTATION_ENCODINGS: Readonly<Record<InsightStateName, AnnotationEncoding>> = Object.freeze({
+  improved: Object.freeze({
+    stroke: "#34d399",
+    dashArray: "6 2",
+    prefix: "IMP",
+    label: insightStateLabel("improved"),
+  }),
+  worse: Object.freeze({
+    stroke: "#fb7185",
+    dashArray: "2 2",
+    prefix: "WRS",
+    label: insightStateLabel("worse"),
+  }),
+  tracking: Object.freeze({
+    stroke: "#38bdf8",
+    dashArray: "6 2 2 2",
+    prefix: "TRK",
+    label: insightStateLabel("tracking"),
+  }),
+  no_change: Object.freeze({
+    stroke: "#a1a1aa",
+    dashArray: "4 4",
+    prefix: "EQ",
+    label: insightStateLabel("no_change"),
+  }),
+  open: Object.freeze({
+    stroke: "#fbbf24",
+    dashArray: "1 3",
+    prefix: "OPN",
+    label: insightStateLabel("open"),
+  }),
+});
+
+export function annotationEncoding(state: InsightStateName): AnnotationEncoding {
   switch (state) {
     case "improved":
-      return "#34d399";
+      return ANNOTATION_ENCODINGS.improved;
     case "worse":
-      return "#fb7185";
+      return ANNOTATION_ENCODINGS.worse;
     case "tracking":
-      return "#38bdf8";
+      return ANNOTATION_ENCODINGS.tracking;
     case "no_change":
-      return "#a1a1aa";
+      return ANNOTATION_ENCODINGS.no_change;
     case "open":
-      return "#fbbf24";
+      return ANNOTATION_ENCODINGS.open;
+    default: {
+      const unexpected: never = state;
+      throw new Error(`unexpected insight state: ${String(unexpected)}`);
+    }
   }
+}
+
+export function annotationStroke(state: InsightStateName): string {
+  return annotationEncoding(state).stroke;
 }
 
 export function buildAnnotations(

@@ -402,7 +402,8 @@ pub fn is_trusted_for_cache_push(
             | database::types::ci::TrustPolicy::AnyAuthor => false,
         },
         database::queries::ci_runs::RunTrigger::Manual { .. }
-        | database::queries::ci_runs::RunTrigger::Schedule { .. } => false,
+        | database::queries::ci_runs::RunTrigger::Schedule { .. }
+        | database::queries::ci_runs::RunTrigger::Idle { .. } => false,
     }
 }
 
@@ -1278,6 +1279,7 @@ mod tests {
             trigger,
             ref_name: database::types::ci::GitRefName::parse(ref_name).unwrap(),
             head_sha: database::types::ci::GitCommit::parse("a".repeat(40)).unwrap(),
+            priority: database::types::ci::RunPriority::High,
             actor: database::types::ci::GithubActor::parse(actor).unwrap(),
             lifecycle: database::queries::ci_runs::RunLifecycle::Running { started_at: now },
             version: database::types::PositiveBigint::try_from(1).unwrap(),

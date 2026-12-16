@@ -1,16 +1,22 @@
-pub const EXPIRE_ENROLMENTS: crate::cron::Cron = crate::cron::Cron::new(
-    "expire-totp-enrolments",
-    std::time::Duration::from_mins(1),
-    std::time::Duration::from_secs(30),
-    database::Budget::of(1),
-    |context, _stop| {
-        Box::pin(async move {
-            let expired = features::admin_totp::expire_enrolments(&context.database.pool()).await?;
-            tracing::info!(expired, "ended the TOTP enrolments past their life");
-            Ok(crate::cron::JobEnd::Finished)
-        })
-    },
-);
+pub const EXPIRE_ENROLMENTS: crate::cron::Cron =
+    expire_enrolments(std::time::Duration::from_mins(1));
+
+const fn expire_enrolments(interval: std::time::Duration) -> crate::cron::Cron {
+    crate::cron::Cron::new(
+        "expire-totp-enrolments",
+        interval,
+        std::time::Duration::from_secs(30),
+        database::Budget::of(1),
+        |context, _stop| {
+            Box::pin(async move {
+                let expired =
+                    features::admin_totp::expire_enrolments(&context.database.pool()).await?;
+                tracing::info!(expired, "ended the TOTP enrolments past their life");
+                Ok(crate::cron::JobEnd::Finished)
+            })
+        },
+    )
+}
 
 pub const EXPIRE_CHALLENGES: crate::cron::Cron = crate::cron::Cron::new(
     "expire-passkey-challenges",
@@ -36,9 +42,13 @@ pub const BATCH_SCHEDULER_TICK: crate::cron::Cron = crate::cron::Cron::new(
         Box::pin(async move {
             let summary = features::batch::tick_batch_scheduler(&context.database.pool()).await?;
             tracing::info!(
+                materialized = summary.materialized,
+                slots_started = summary.slots_started,
+                slots_completed = summary.slots_completed,
+                slots_missed = summary.slots_missed,
                 moved_to_stopping = summary.moved_to_stopping,
                 preempted = summary.preempted,
-                "ticked expired batch jobs"
+                "ticked batch scheduler"
             );
             Ok(crate::cron::JobEnd::Finished)
         })
@@ -99,10 +109,69 @@ pub const REFLECT_INSIGHTS: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
-pub static CRONS: &[crate::cron::Cron] = &[
-    EXPIRE_ENROLMENTS,
-    EXPIRE_CHALLENGES,
-    BATCH_SCHEDULER_TICK,
-    ARTIFACT_RETENTION,
-    REFLECT_INSIGHTS,
-];
+pub const SENTINEL_SWEEP: crate::cron::Cron = crate::cron::Cron::new(
+    "sentinel-sweep",
+    std::time::Duration::from_mins(15),
+    std::time::Duration::from_mins(2),
+    database::Budget::of(2),
+    |context, _stop| {
+        Box::pin(async move {
+            let Some(runtime) = context.sentinel else {
+                return Ok(crate::cron::JobEnd::Finished);
+            };
+            let summary = match runtime.run_sweep(&context.database.pool()).await {
+                Ok(summary) => summary,
+                Err(features::sentinel::SweepError::AlreadyRunning) => {
+                    tracing::info!("skipping scheduled sentinel sweep because one is running");
+                    return Ok(crate::cron::JobEnd::Finished);
+                },
+                Err(error) => return Err(error.into()),
+            };
+            tracing::info!(
+                findings_observed = summary.findings_observed,
+                probe_failures = summary.probe_failures,
+                opened = summary.tally.opened,
+                commented = summary.tally.commented,
+                reopened = summary.tally.reopened,
+                quieted = summary.tally.quieted,
+                kept = summary.tally.kept,
+                held = summary.tally.held,
+                "completed sentinel sweep"
+            );
+            Ok(crate::cron::JobEnd::Finished)
+        })
+    },
+);
+
+const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 6] {
+    [
+        enrolments,
+        EXPIRE_CHALLENGES,
+        BATCH_SCHEDULER_TICK,
+        ARTIFACT_RETENTION,
+        REFLECT_INSIGHTS,
+        SENTINEL_SWEEP,
+    ]
+}
+
+pub static CRONS: &[crate::cron::Cron] = &crons(EXPIRE_ENROLMENTS);
+
+#[cfg(feature = "testing")]
+pub static FAST_ENROLMENTS: &[crate::cron::Cron] =
+    &crons(expire_enrolments(std::time::Duration::from_secs(2)));
+
+#[cfg(feature = "testing")]
+#[test]
+fn only_the_enrolment_period_changes_in_the_fast_schedule() {
+    assert_eq!(CRONS.len(), FAST_ENROLMENTS.len());
+    for (normal, fast) in CRONS.iter().zip(FAST_ENROLMENTS) {
+        assert_eq!(normal.key(), fast.key());
+        assert_eq!(normal.timeout(), fast.timeout());
+        if normal.key().get() == "expire-totp-enrolments" {
+            assert_eq!(normal.interval().get(), std::time::Duration::from_mins(1));
+            assert_eq!(fast.interval().get(), std::time::Duration::from_secs(2));
+        } else {
+            assert_eq!(normal.interval(), fast.interval());
+        }
+    }
+}

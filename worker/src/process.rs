@@ -50,6 +50,17 @@ impl Stopper {
         self.shutdown.is_cancelled() || self.cause == Some(StopCause::Shutdown)
     }
 
+    pub async fn check_stopped(&mut self) -> Option<StopCause> {
+        if let Some(cause) = self.cause {
+            return Some(cause);
+        }
+        tokio::select! {
+            biased;
+            cause = self.wait() => Some(cause),
+            () = std::future::ready(()) => None,
+        }
+    }
+
     pub async fn wait(&mut self) -> StopCause {
         if let Some(cause) = self.cause {
             return cause;
@@ -95,6 +106,19 @@ pub enum StepEnd {
     SpawnFailed(std::io::Error),
     WaitFailed(std::io::Error),
     Stopped(StopCause),
+}
+
+#[derive(Debug)]
+pub enum TimedStepEnd {
+    Step(StepEnd),
+    AttemptTimedOut { stderr_tail: Vec<u8> },
+}
+
+enum RawEnd {
+    Exited(std::process::ExitStatus),
+    WaitFailed(std::io::Error),
+    Stopped(StopCause),
+    AttemptTimedOut,
 }
 
 pub struct Step<'a> {
@@ -229,7 +253,15 @@ async fn terminate(group: rustix::process::Pid, child: &mut tokio::process::Chil
     }
 }
 
-pub async fn run(step: &Step<'_>, logs: &crate::upload::Sender, stopper: &mut Stopper) -> StepEnd {
+async fn run_inner(
+    step: &Step<'_>,
+    logs: &crate::upload::Sender,
+    stopper: &mut Stopper,
+    timeout: Option<std::time::Duration>,
+) -> TimedStepEnd {
+    if let Some(limit) = timeout {
+        assert!(!limit.is_zero(), "step attempt timeout must be positive");
+    }
     let Some((program, arguments)) = step.argv.split_first() else {
         unreachable!("a step has a program to run");
     };
@@ -246,12 +278,14 @@ pub async fn run(step: &Step<'_>, logs: &crate::upload::Sender, stopper: &mut St
         .spawn();
     let mut child = match spawned {
         Ok(child) => child,
-        Err(error) => return StepEnd::SpawnFailed(error),
+        Err(error) => return TimedStepEnd::Step(StepEnd::SpawnFailed(error)),
     };
     let group =
         child.id().and_then(|id| i32::try_from(id).ok()).and_then(rustix::process::Pid::from_raw);
     let Some(group) = group else {
-        return StepEnd::WaitFailed(std::io::Error::other("the spawned job has no pid"));
+        return TimedStepEnd::Step(StepEnd::WaitFailed(std::io::Error::other(
+            "the spawned job has no pid",
+        )));
     };
     let stdout_reader = child.stdout.take().map(|stdout| {
         tokio::spawn(read_into(stdout, step.stdout, logs.clone(), step.masker.clone(), None))
@@ -265,26 +299,60 @@ pub async fn run(step: &Step<'_>, logs: &crate::upload::Sender, stopper: &mut St
             Some(STDERR_TAIL_CAP),
         ))
     });
+    let attempt_deadline = timeout.map(|limit| tokio::time::Instant::now() + limit);
     let raw_end = tokio::select! {
         biased;
         cause = stopper.wait() => {
             terminate(group, &mut child).await;
-            Err(StepEnd::Stopped(cause))
+            RawEnd::Stopped(cause)
+        },
+        () = async {
+            match attempt_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        } => {
+            terminate(group, &mut child).await;
+            RawEnd::AttemptTimedOut
         },
         waited = child.wait() => match waited {
             Ok(status) if !status.success() && stopper.is_shutdown() => {
-                Err(StepEnd::Stopped(StopCause::Shutdown))
+                RawEnd::Stopped(StopCause::Shutdown)
             },
-            Ok(status) => Ok(status),
-            Err(error) => Err(StepEnd::WaitFailed(error)),
+            Ok(status) => RawEnd::Exited(status),
+            Err(error) => RawEnd::WaitFailed(error),
         },
     };
     signal_group(group, rustix::process::Signal::KILL);
     let stderr_tail = drain_readers(stdout_reader, stderr_reader, READERS_WAIT).await;
     match raw_end {
-        Ok(status) => StepEnd::Exited { status, stderr_tail },
-        Err(end) => end,
+        RawEnd::Exited(status) => TimedStepEnd::Step(StepEnd::Exited { status, stderr_tail }),
+        RawEnd::WaitFailed(error) => TimedStepEnd::Step(StepEnd::WaitFailed(error)),
+        RawEnd::Stopped(cause) => TimedStepEnd::Step(StepEnd::Stopped(cause)),
+        RawEnd::AttemptTimedOut => match stopper.check_stopped().await {
+            Some(cause) => TimedStepEnd::Step(StepEnd::Stopped(cause)),
+            None => TimedStepEnd::AttemptTimedOut { stderr_tail },
+        },
     }
+}
+
+pub async fn run(step: &Step<'_>, logs: &crate::upload::Sender, stopper: &mut Stopper) -> StepEnd {
+    match run_inner(step, logs, stopper, None).await {
+        TimedStepEnd::Step(end) => end,
+        TimedStepEnd::AttemptTimedOut { .. } => {
+            unreachable!("run without timeout cannot produce AttemptTimedOut")
+        },
+    }
+}
+
+pub async fn run_with_timeout(
+    step: &Step<'_>,
+    logs: &crate::upload::Sender,
+    stopper: &mut Stopper,
+    timeout: std::time::Duration,
+) -> TimedStepEnd {
+    assert!(!timeout.is_zero(), "run_with_timeout requires a positive timeout");
+    run_inner(step, logs, stopper, Some(timeout)).await
 }
 
 #[derive(Debug)]
@@ -521,6 +589,103 @@ mod tests {
         assert!(matches!(
             end,
             crate::process::StepEnd::Stopped(crate::process::StopCause::Shutdown)
+        ));
+    }
+
+    #[tokio::test]
+    async fn run_with_timeout_aborts_hung_child_and_honors_stopper_first() {
+        let masker = std::sync::Arc::new(crate::secrets::SecretMasker::empty());
+        let argv = ["sh".to_owned(), "-c".to_owned(), "sleep 30".to_owned()];
+        let env = [("PATH".to_owned(), crate::secrets::WorkerRuntimeEnv::from_host_minimal().path)];
+        let step = crate::process::Step {
+            argv: &argv,
+            cwd: std::path::Path::new("/"),
+            env: &env,
+            stdout: crate::upload::Stream::Stdout,
+            stderr: crate::upload::Stream::Stderr,
+            masker: &masker,
+        };
+        let (logs, _receiver) = crate::upload::channel();
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let started = tokio::time::Instant::now();
+        let end = crate::process::run_with_timeout(
+            &step,
+            &logs,
+            &mut stopper,
+            std::time::Duration::from_millis(100),
+        )
+        .await;
+        assert!(matches!(end, crate::process::TimedStepEnd::AttemptTimedOut { .. }));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
+        let mut cancelled_stopper = crate::process::Stopper::new(
+            shutdown,
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let cancelled_end = crate::process::run_with_timeout(
+            &step,
+            &logs,
+            &mut cancelled_stopper,
+            std::time::Duration::from_secs(30),
+        )
+        .await;
+        assert!(matches!(
+            cancelled_end,
+            crate::process::TimedStepEnd::Step(crate::process::StepEnd::Stopped(
+                crate::process::StopCause::Shutdown
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn run_with_timeout_reports_stopper_if_job_stops_while_terminating_attempt() {
+        let masker = std::sync::Arc::new(crate::secrets::SecretMasker::empty());
+        let argv = [
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "trap 'sleep 0.3; exit 0' TERM; sleep 30 & wait".to_owned(),
+        ];
+        let env = [("PATH".to_owned(), crate::secrets::WorkerRuntimeEnv::from_host_minimal().path)];
+        let step = crate::process::Step {
+            argv: &argv,
+            cwd: std::path::Path::new("/"),
+            env: &env,
+            stdout: crate::upload::Stream::Stdout,
+            stderr: crate::upload::Stream::Stderr,
+            masker: &masker,
+        };
+        let (logs, _receiver) = crate::upload::channel();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let shutdown_trigger = shutdown.clone();
+        let mut stopper = crate::process::Stopper::new(
+            shutdown,
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            shutdown_trigger.cancel();
+        });
+        let end = crate::process::run_with_timeout(
+            &step,
+            &logs,
+            &mut stopper,
+            std::time::Duration::from_millis(80),
+        )
+        .await;
+        trigger.await.unwrap();
+        assert!(matches!(
+            end,
+            crate::process::TimedStepEnd::Step(crate::process::StepEnd::Stopped(
+                crate::process::StopCause::Shutdown
+            ))
         ));
     }
 }

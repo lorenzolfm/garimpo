@@ -285,6 +285,36 @@ pub(crate) async fn prove(
     prove_inner::<OptionalTotp>(database, keys, token, proof).await
 }
 
+pub async fn verify(
+    database: &database::Pool,
+    keys: &Keys<'_, impl seal::Open>,
+    token: &crate::admin_sessions::Token,
+    proof: Proof,
+) -> Result<std::ops::ControlFlow<Refused>, crate::admin_sessions::Error> {
+    let fresh = match prove(database, keys, token, proof).await? {
+        std::ops::ControlFlow::Break(refused) => return Ok(std::ops::ControlFlow::Break(refused)),
+        std::ops::ControlFlow::Continue(fresh) => fresh,
+    };
+    let digest = token.digest();
+    let verified = database.write(async move |connection| {
+        let admin = match fresh_admin(connection, &digest, &fresh).await? {
+            std::ops::ControlFlow::Break(refused) => {
+                return Ok(std::ops::ControlFlow::Break(refused));
+            },
+            std::ops::ControlFlow::Continue(admin) => admin,
+        };
+        let kind = database::queries::admin_user_auth_attempts::StepUp::VerifyStepUp;
+        match judge(connection, &admin, kind).await? {
+            std::ops::ControlFlow::Break(refused) => Ok(std::ops::ControlFlow::Break(refused)),
+            std::ops::ControlFlow::Continue(passed) => {
+                record_passed(connection, passed).await?;
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        }
+    });
+    Ok(verified.await?)
+}
+
 pub(crate) async fn prove_with_totp(
     database: &database::Pool,
     keys: &Keys<'_, impl seal::Open>,

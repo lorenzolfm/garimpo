@@ -1,13 +1,21 @@
 <script lang="ts">
   import { afterNavigate } from "$app/navigation";
   import { page } from "$app/state";
-  import { formatErrorPageTitle, formatPageTitle } from "$lib/page-title";
+  import { formatErrorPageTitle, resolvePageTitle } from "$lib/page-title";
   import "../app.css";
   import type { LayoutProps } from "./$types";
 
   let { data, children }: LayoutProps = $props();
 
-  type SectionIcon = "overview" | "projects" | "machines" | "runs" | "performance" | "admin";
+  type SectionIcon =
+    | "overview"
+    | "projects"
+    | "machines"
+    | "runs"
+    | "schedule"
+    | "performance"
+    | "sentinel"
+    | "admin";
   type SignOutVariant = "desktop" | "top-bar" | "mobile-drawer";
 
   interface Section {
@@ -46,7 +54,7 @@
       href: "/projects",
       label: "Projects",
       icon: "projects",
-      owns: (id: string) => id === "/projects",
+      owns: (id: string) => id === "/projects" || id.startsWith("/projects/"),
     },
     {
       href: "/machines",
@@ -61,10 +69,22 @@
       owns: (id: string) => id === "/runs" || id.startsWith("/runs/"),
     },
     {
+      href: "/schedule",
+      label: "Schedule",
+      icon: "schedule",
+      owns: (id: string) => id === "/schedule" || id.startsWith("/schedule/"),
+    },
+    {
       href: "/performance",
       label: "Performance",
       icon: "performance",
       owns: (id: string) => id === "/performance",
+    },
+    {
+      href: "/sentinel",
+      label: "Sentinel",
+      icon: "sentinel",
+      owns: (id: string) => id === "/sentinel" || id.startsWith("/sentinel/"),
     },
     {
       href: "/admin",
@@ -75,7 +95,7 @@
   ];
   const routeId = $derived(page.route.id);
   const resolvedTitle = $derived(
-    page.error ? formatErrorPageTitle(page.status) : formatPageTitle(page.data.pageTitle),
+    page.error ? formatErrorPageTitle(page.status) : resolvePageTitle(routeId, page.data.pageTitle),
   );
   const isAuthenticated = $derived(data.admin?.status === "authenticated");
 
@@ -173,8 +193,16 @@
     {:else if icon === "runs"}
       <circle cx="12" cy="12" r="10" />
       <polygon points="10 8 16 12 10 16 10 8" />
+    {:else if icon === "schedule"}
+      <rect width="18" height="18" x="3" y="4" rx="2" />
+      <line x1="16" x2="16" y1="2" y2="6" />
+      <line x1="8" x2="8" y1="2" y2="6" />
+      <line x1="3" x2="21" y1="10" y2="10" />
     {:else if icon === "performance"}
       <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+    {:else if icon === "sentinel"}
+      <path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z" />
+      <circle cx="12" cy="12" r="3" />
     {:else if icon === "admin"}
       <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
     {:else}
@@ -213,15 +241,16 @@
         </a>
         <span
           class="hidden rounded-control border border-border-default bg-surface-subtle px-2.5 py-0.5
-                 font-mono text-xs font-medium whitespace-nowrap text-fg-secondary sm:inline-flex"
+                 font-mono text-xs font-medium whitespace-nowrap text-fg-secondary sm:inline-flex
+                 md:hidden lg:inline-flex"
         >
           control plane
         </span>
       </div>
 
       {#if data.admin?.status === "authenticated"}
-        <div class="hidden items-center gap-6 md:flex">
-          <nav aria-label="Primary" class="flex items-center gap-6 text-sm font-medium">
+        <div class="hidden items-center gap-4 md:flex lg:gap-6">
+          <nav aria-label="Primary" class="flex items-center gap-4 text-sm font-medium lg:gap-6">
             {#each sections as section (section.href)}
               <a
                 href={section.href}

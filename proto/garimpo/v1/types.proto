@@ -46,6 +46,13 @@ enum RunTriggerEvent {
   RUN_TRIGGER_EVENT_IDLE = 5;
 }
 
+enum RunPriority {
+  RUN_PRIORITY_UNSPECIFIED = 0;
+  RUN_PRIORITY_HIGH = 1;
+  RUN_PRIORITY_NORMAL = 2;
+  RUN_PRIORITY_LOW = 3;
+}
+
 enum RunState {
   RUN_STATE_UNSPECIFIED = 0;
   RUN_STATE_PENDING = 1;
@@ -123,6 +130,7 @@ message WorkerCapabilities {
   bool podman = 3;
   bool docker = 4;
   bool attic = 5;
+  bool fuzz = 6;
 }
 
 message WorkerHardware {
@@ -245,6 +253,7 @@ message Run {
   optional google.protobuf.Timestamp finished_at = 14;
   google.protobuf.Timestamp updated_at = 15;
   optional bool root_flake_has_x86_64_linux_checks = 16;
+  RunPriority priority = 17;
 }
 
 message Job {
@@ -269,6 +278,7 @@ message Job {
   optional google.protobuf.Timestamp started_at = 19;
   optional google.protobuf.Timestamp finished_at = 20;
   google.protobuf.Timestamp updated_at = 21;
+  optional string public_id = 22;
 }
 
 message JobLogChunk {

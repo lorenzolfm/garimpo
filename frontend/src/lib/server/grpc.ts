@@ -9,6 +9,10 @@ import {
 } from "$lib/backend-status";
 import { AdminServiceClient } from "$lib/proto/garimpo/admin/v1/admin.grpc-client";
 import { ControlServiceClient } from "$lib/proto/garimpo/v1/control.grpc-client";
+import { ProjectsServiceClient } from "$lib/proto/garimpo/v1/projects.grpc-client";
+import { RunsServiceClient } from "$lib/proto/garimpo/v1/runs.grpc-client";
+import { SchedulesServiceClient } from "$lib/proto/garimpo/v1/schedules.grpc-client";
+import { SentinelServiceClient } from "$lib/proto/garimpo/v1/sentinel.grpc-client";
 import { GarimpoServiceClient } from "$lib/proto/garimpo/v1/garimpo.grpc-client";
 import {
   type CallOptions,
@@ -28,7 +32,8 @@ const CHANNEL_OPTIONS = {
 };
 
 const TIMEOUT_MS_DEFAULT = 5_000;
-const TIMEOUT_MS_MAX = 30_000;
+export const SWEEP_TIMEOUT_MS = 125_000;
+const TIMEOUT_MS_MAX = SWEEP_TIMEOUT_MS;
 const STATUS_CHECK_TIMEOUT_MS = 2_000;
 const DEV_GARIMPO_GRPC_TARGET = "127.0.0.1:50051";
 const DEV_GARIMPO_ADMIN_GRPC_TARGET = "127.0.0.1:50052";
@@ -68,7 +73,11 @@ const CLIENT_SAFE_STATUS_CODES = new Set<grpcStatus>([
 ]);
 
 let ciClient: GarimpoServiceClient | undefined;
+let sentinelClient: SentinelServiceClient | undefined;
 let controlClient: ControlServiceClient | undefined;
+let projectsClient: ProjectsServiceClient | undefined;
+let runsClient: RunsServiceClient | undefined;
+let schedulesClient: SchedulesServiceClient | undefined;
 let adminClient: AdminServiceClient | undefined;
 
 export function invariant(condition: unknown, message: string): asserts condition {
@@ -124,6 +133,38 @@ export function control(): ControlServiceClient {
     );
   }
   return controlClient;
+}
+
+export function sentinel(): SentinelServiceClient {
+  return (sentinelClient ??= new SentinelServiceClient(
+    parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
+    credentials.createInsecure(),
+    CHANNEL_OPTIONS,
+  ));
+}
+
+export function projects(): ProjectsServiceClient {
+  return (projectsClient ??= new ProjectsServiceClient(
+    parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
+    credentials.createInsecure(),
+    CHANNEL_OPTIONS,
+  ));
+}
+
+export function runs(): RunsServiceClient {
+  return (runsClient ??= new RunsServiceClient(
+    parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
+    credentials.createInsecure(),
+    CHANNEL_OPTIONS,
+  ));
+}
+
+export function schedules(): SchedulesServiceClient {
+  return (schedulesClient ??= new SchedulesServiceClient(
+    parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
+    credentials.createInsecure(),
+    CHANNEL_OPTIONS,
+  ));
 }
 
 export function admin(): AdminServiceClient {

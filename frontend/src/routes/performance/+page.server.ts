@@ -30,7 +30,6 @@ export const load: PageServerLoad = async ({ url, depends }) => {
       problem: nonEmptyProblem(caught),
     };
     return {
-      pageTitle: "Performance",
       windowDays,
       state,
     };
@@ -46,7 +45,6 @@ export const load: PageServerLoad = async ({ url, depends }) => {
   if (firstRaw === undefined || firstProject === undefined) {
     const state: PerformancePageState = { kind: "empty" };
     return {
-      pageTitle: "Performance",
       windowDays,
       state,
     };
@@ -70,7 +68,6 @@ export const load: PageServerLoad = async ({ url, depends }) => {
       performance,
     };
     return {
-      pageTitle: "Performance",
       windowDays,
       state,
     };
@@ -84,7 +81,6 @@ export const load: PageServerLoad = async ({ url, depends }) => {
       problem: nonEmptyProblem(caught),
     };
     return {
-      pageTitle: "Performance",
       windowDays,
       state,
     };

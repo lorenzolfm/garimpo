@@ -15,7 +15,7 @@ const UUID_LEN: usize = 36;
 const _: () = assert!(TEMPLATE_MAX_CHARS <= LINE_MAX_CHARS);
 const _: () = assert!(DISTINCT_MAX > 0);
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TemplateCount {
     pub(crate) template: String,
     pub(crate) count: usize,

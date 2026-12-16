@@ -4,6 +4,7 @@ use rustls_pki_types::pem::PemObject as _;
 pub const DEFAULT_API_BASE_URL: &str = "https://api.github.com";
 pub const GITHUB_API_VERSION: &str = "2022-11-28";
 pub const GITHUB_ACCEPT: &str = "application/vnd.github+json";
+pub const GITHUB_RAW_ACCEPT: &str = "application/vnd.github.raw+json";
 
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2_500);
 const OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(8_000);
@@ -19,6 +20,8 @@ const INSTALLATION_REPOS_PER_PAGE: usize = 100;
 const INSTALLATION_REPOS_PAGES_MAX: usize = 10;
 const ACCESSIBLE_REPOS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 const ACCESS_TOKEN_BYTES_MAX: usize = 4_096;
+const REPO_FILE_PATH_MAX_LEN: usize = 256;
+const REPO_FILE_REF_MAX_LEN: usize = 255;
 const RESPONSE_BODY_MAX_BYTES: usize = 1024 * 1024;
 const RESPONSE_FRAMES_MAX: usize = 4_096;
 const URL_MAX_LEN: usize = 2_048;
@@ -45,6 +48,19 @@ const _: () = assert!(INSTALLATION_REPOS_PER_PAGE > 0 && INSTALLATION_REPOS_PER_
 const _: () = assert!(INSTALLATION_REPOS_PAGES_MAX > 0);
 const _: () = assert!(ACCESSIBLE_REPOS_CACHE_TTL.as_secs() > 0);
 const _: () = assert!(ACCESS_TOKEN_BYTES_MAX > 0);
+const _: () = assert!(REPO_FILE_PATH_MAX_LEN > 0);
+const _: () = assert!(REPO_FILE_REF_MAX_LEN > 0);
+const _: () = assert!(
+    "/repos/".len()
+        + database::types::GITHUB_LOGIN_MAX_LEN
+        + 1
+        + database::types::GITHUB_REPO_NAME_MAX_LEN
+        + "/contents/".len()
+        + REPO_FILE_PATH_MAX_LEN * 3
+        + "?ref=".len()
+        + REPO_FILE_REF_MAX_LEN * 3
+        <= URL_MAX_LEN
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scheme {
@@ -626,6 +642,18 @@ impl From<TransportError> for GithubError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoFileLookup {
+    Found(String),
+    NotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoFileFetch {
+    pub file: RepoFileLookup,
+    pub refreshed_installation_id: Option<database::types::PositiveBigint>,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CheckRunOutput {
     pub title: String,
@@ -663,6 +691,7 @@ pub struct CreateCheckRunRequest {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct UpdateCheckRunRequest {
+    pub name: String,
     pub details_url: String,
     #[serde(flatten)]
     pub state: CheckRunState,
@@ -851,16 +880,16 @@ impl<K: Ord + Clone, T, const MAX_ENTRIES: usize> BoundedRepoCache<K, T, MAX_ENT
 type RepoLookupCache =
     BoundedRepoCache<RepoCacheKey, database::types::PositiveBigint, INSTALLATION_CACHE_ENTRIES_MAX>;
 
-type IssueTokenSlot =
+type RepoTokenSlot =
     std::sync::Arc<tokio::sync::OnceCell<std::sync::Arc<zeroize::Zeroizing<String>>>>;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct IssueTokenKey {
+struct RepoTokenKey {
     installation_id: database::types::PositiveBigint,
     repository_lower: String,
 }
 
-impl IssueTokenKey {
+impl RepoTokenKey {
     fn new(
         installation_id: database::types::PositiveBigint,
         repository: &database::types::ci::GithubRepoName,
@@ -869,15 +898,15 @@ impl IssueTokenKey {
     }
 }
 
-struct IssueToken {
-    key: IssueTokenKey,
+struct RepoToken {
+    key: RepoTokenKey,
     bearer: std::sync::Arc<zeroize::Zeroizing<String>>,
 }
 
-type IssueTokenCache = BoundedRepoCache<IssueTokenKey, IssueTokenSlot, TOKEN_CACHE_ENTRIES_MAX>;
+type RepoTokenCache = BoundedRepoCache<RepoTokenKey, RepoTokenSlot, TOKEN_CACHE_ENTRIES_MAX>;
 
-impl IssueTokenCache {
-    fn slot(&mut self, key: IssueTokenKey, now: tokio::time::Instant) -> IssueTokenSlot {
+impl RepoTokenCache {
+    fn slot(&mut self, key: RepoTokenKey, now: tokio::time::Instant) -> RepoTokenSlot {
         assert!(self.entries.len() <= TOKEN_CACHE_ENTRIES_MAX);
         if let Some(entry) = self.entries.get(&key)
             && now - entry.cached_at < TOKEN_CACHE_TTL
@@ -885,12 +914,12 @@ impl IssueTokenCache {
             return std::sync::Arc::clone(&entry.value);
         }
         self.entries.retain(|_, entry| now - entry.cached_at < TOKEN_CACHE_TTL);
-        let slot = IssueTokenSlot::default();
+        let slot = RepoTokenSlot::default();
         self.insert(key, std::sync::Arc::clone(&slot), now);
         slot
     }
 
-    fn remove_rejected(&mut self, rejected: &IssueToken) {
+    fn remove_rejected(&mut self, rejected: &RepoToken) {
         if let Some(entry) = self.entries.get(&rejected.key)
             && entry
                 .value
@@ -990,7 +1019,8 @@ pub struct Client {
     check_tokens: std::sync::Arc<tokio::sync::Mutex<std::collections::BTreeMap<i64, CachedToken>>>,
     metadata_tokens:
         std::sync::Arc<tokio::sync::Mutex<std::collections::BTreeMap<i64, CachedToken>>>,
-    issue_tokens: std::sync::Arc<tokio::sync::Mutex<IssueTokenCache>>,
+    issue_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
+    contents_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     installation_ids: std::sync::Arc<tokio::sync::Mutex<RepoLookupCache>>,
     check_run_locks: std::sync::Arc<
         std::sync::Mutex<
@@ -1034,7 +1064,8 @@ impl Client {
             metadata_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
             )),
-            issue_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(IssueTokenCache::new())),
+            issue_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
+            contents_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
             installation_ids: std::sync::Arc::new(tokio::sync::Mutex::new(BoundedRepoCache::new())),
             check_run_locks: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
@@ -1500,20 +1531,58 @@ impl Client {
         parse_issue_status_response(response)
     }
 
+    fn repo_token_cache(&self, scope: RepoTokenScope) -> &tokio::sync::Mutex<RepoTokenCache> {
+        match scope {
+            RepoTokenScope::ContentsRead => &self.contents_tokens,
+            RepoTokenScope::IssuesRead => &self.issue_tokens,
+        }
+    }
+
+    async fn get_or_mint_repo_scoped_token(
+        &self,
+        installation_id: database::types::PositiveBigint,
+        repository: &database::types::ci::GithubRepoName,
+        scope: RepoTokenScope,
+    ) -> Result<(RepoToken, TokenOrigin), GithubError> {
+        let key = RepoTokenKey::new(installation_id, repository);
+        let slot = self
+            .repo_token_cache(scope)
+            .lock()
+            .await
+            .slot(key.clone(), tokio::time::Instant::now());
+        let mut origin = TokenOrigin::Cached;
+        let token = slot
+            .get_or_try_init(|| async {
+                origin = TokenOrigin::Minted;
+                self.mint_repo_scoped_token(installation_id, repository, scope)
+                    .await
+                    .map(std::sync::Arc::new)
+            })
+            .await?;
+        Ok((RepoToken { key, bearer: std::sync::Arc::clone(token) }, origin))
+    }
+
     async fn get_issue_with_token(
         &self,
         installation_id: database::types::PositiveBigint,
         repository: &database::types::ci::GithubRepoName,
         path: &str,
     ) -> Result<IssueStatusResponse, GithubError> {
-        let (mut token, origin) =
-            self.get_or_mint_issues_read_token(installation_id, repository).await?;
+        let (mut token, origin) = self
+            .get_or_mint_repo_scoped_token(installation_id, repository, RepoTokenScope::IssuesRead)
+            .await?;
         let mut response = self.send_get(path, token.bearer.as_str()).await;
         if origin == TokenOrigin::Cached
             && matches!(response, Err(GithubError::HttpStatus { status: 401, .. }))
         {
             self.issue_tokens.lock().await.remove_rejected(&token);
-            (token, _) = self.get_or_mint_issues_read_token(installation_id, repository).await?;
+            (token, _) = self
+                .get_or_mint_repo_scoped_token(
+                    installation_id,
+                    repository,
+                    RepoTokenScope::IssuesRead,
+                )
+                .await?;
             response = self.send_get(path, token.bearer.as_str()).await;
         }
         if matches!(response, Err(GithubError::HttpStatus { status: 401 | 404, .. })) {
@@ -1522,31 +1591,103 @@ impl Client {
         response
     }
 
-    async fn get_or_mint_issues_read_token(
+    pub async fn fetch_repo_file(
         &self,
-        installation_id: database::types::PositiveBigint,
-        repository: &database::types::ci::GithubRepoName,
-    ) -> Result<(IssueToken, TokenOrigin), GithubError> {
-        let key = IssueTokenKey::new(installation_id, repository);
-        let slot = self.issue_tokens.lock().await.slot(key.clone(), tokio::time::Instant::now());
-        let mut origin = TokenOrigin::Cached;
-        let token = slot
-            .get_or_try_init(|| async {
-                origin = TokenOrigin::Minted;
-                self.mint_issues_read_token(installation_id, repository)
-                    .await
-                    .map(std::sync::Arc::new)
-            })
-            .await?;
-        Ok((IssueToken { key, bearer: std::sync::Arc::clone(token) }, origin))
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        file_path: &str,
+        git_ref: &str,
+        max_bytes: usize,
+    ) -> Result<RepoFileFetch, GithubError> {
+        assert!(max_bytes > 0);
+        assert!(max_bytes <= RESPONSE_BODY_MAX_BYTES);
+        tokio::time::timeout(
+            OPERATION_TIMEOUT,
+            self.fetch_repo_file_inner(
+                owner,
+                repo,
+                hint_installation_id,
+                file_path,
+                git_ref,
+                max_bytes,
+            ),
+        )
+        .await
+        .map_err(|_| GithubError::Timeout)?
     }
 
-    async fn mint_issues_read_token(
+    async fn fetch_repo_file_inner(
+        &self,
+        owner: &database::types::ci::GithubLogin,
+        repo: &database::types::ci::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        file_path: &str,
+        git_ref: &str,
+        max_bytes: usize,
+    ) -> Result<RepoFileFetch, GithubError> {
+        let path = build_repo_file_path(owner, repo, file_path, git_ref)?;
+        let (file, refreshed_installation_id) = self
+            .with_installation_refresh(
+                owner,
+                repo,
+                hint_installation_id,
+                TokenInvalidation::OnInstallationChange,
+                |installation_id| {
+                    self.get_repo_file_with_token(installation_id, repo, &path, max_bytes)
+                },
+            )
+            .await?;
+        Ok(RepoFileFetch { file, refreshed_installation_id })
+    }
+
+    async fn get_repo_file_with_token(
         &self,
         installation_id: database::types::PositiveBigint,
         repository: &database::types::ci::GithubRepoName,
-    ) -> Result<zeroize::Zeroizing<String>, GithubError> {
-        self.mint_repo_scoped_token(installation_id, repository, RepoTokenScope::IssuesRead).await
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<RepoFileLookup, GithubError> {
+        assert!(path.starts_with('/'));
+        assert!(max_bytes > 0);
+        let (mut token, origin) = self
+            .get_or_mint_repo_scoped_token(
+                installation_id,
+                repository,
+                RepoTokenScope::ContentsRead,
+            )
+            .await?;
+        let mut response =
+            self.send_get_raw(path, token.bearer.as_str(), GITHUB_RAW_ACCEPT, max_bytes).await;
+        if origin == TokenOrigin::Cached
+            && matches!(response, Err(GithubError::HttpStatus { status: 401, .. }))
+        {
+            self.contents_tokens.lock().await.remove_rejected(&token);
+            (token, _) = self
+                .get_or_mint_repo_scoped_token(
+                    installation_id,
+                    repository,
+                    RepoTokenScope::ContentsRead,
+                )
+                .await?;
+            response =
+                self.send_get_raw(path, token.bearer.as_str(), GITHUB_RAW_ACCEPT, max_bytes).await;
+        }
+        match response {
+            Ok(bytes) => {
+                assert!(bytes.len() <= max_bytes);
+                let text = String::from_utf8(bytes.to_vec()).map_err(|_| {
+                    GithubError::InvalidResponse("repository file is not valid UTF-8".to_owned())
+                })?;
+                Ok(RepoFileLookup::Found(text))
+            },
+            Err(GithubError::HttpStatus { status: 404, .. }) => Ok(RepoFileLookup::NotFound),
+            Err(error @ GithubError::HttpStatus { status: 401, .. }) => {
+                self.contents_tokens.lock().await.remove_rejected(&token);
+                Err(error)
+            },
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn create_check_run(
@@ -1701,6 +1842,11 @@ impl Client {
             .await
             .entries
             .retain(|key, _| key.installation_id != installation_id);
+        self.contents_tokens
+            .lock()
+            .await
+            .entries
+            .retain(|key, _| key.installation_id != installation_id);
     }
 
     async fn send_with_scoped_token<Resp>(
@@ -1775,6 +1921,55 @@ impl Client {
         Ok((token, TokenOrigin::Minted))
     }
 
+    async fn send_get_raw(
+        &self,
+        path: &str,
+        bearer: &str,
+        accept: &'static str,
+        max_bytes: usize,
+    ) -> Result<bytes::Bytes, GithubError> {
+        assert!(path.starts_with('/'));
+        assert!(max_bytes > 0);
+        assert!(max_bytes <= RESPONSE_BODY_MAX_BYTES);
+        let auth_header = zeroize::Zeroizing::new(format!("Bearer {bearer}"));
+        let mut authorization = http::HeaderValue::from_str(auth_header.as_str())
+            .map_err(|error| GithubError::Transport(format!("invalid bearer token: {error}")))?;
+        authorization.set_sensitive(true);
+        drop(auth_header);
+        let extra_headers = [(
+            http::HeaderName::from_static("x-github-api-version"),
+            http::HeaderValue::from_static(GITHUB_API_VERSION),
+        )];
+
+        let (status, body) = self
+            .transport
+            .send(TransportRequest {
+                method: http::Method::GET,
+                path_and_query: path,
+                auth_header: (http::header::AUTHORIZATION, authorization),
+                accept,
+                user_agent: USER_AGENT,
+                extra_headers: &extra_headers,
+                json_body: None,
+            })
+            .await?;
+
+        if status != http::StatusCode::OK {
+            let snippet = truncate_snippet(&body, ERROR_BODY_SNIPPET_MAX_BYTES);
+            return Err(GithubError::HttpStatus { status: status.as_u16(), body: snippet });
+        }
+
+        if body.len() > max_bytes {
+            return Err(GithubError::InvalidResponse(format!(
+                "repository file is {} bytes, exceeding maximum {max_bytes}",
+                body.len()
+            )));
+        }
+
+        assert!(body.len() <= max_bytes);
+        Ok(body)
+    }
+
     async fn send_get<Resp>(&self, path: &str, bearer: &str) -> Result<Resp, GithubError>
     where
         Resp: serde::de::DeserializeOwned,
@@ -1838,6 +2033,66 @@ impl Client {
         serde_json::from_slice(&body)
             .map_err(|error| GithubError::InvalidResponse(format!("JSON decode failed: {error}")))
     }
+}
+
+fn encode_uri_component(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    assert!(encoded.len() >= raw.len());
+    assert!(encoded.len() <= raw.len() * 3);
+    encoded
+}
+
+fn build_repo_file_path(
+    owner: &database::types::ci::GithubLogin,
+    repo: &database::types::ci::GithubRepoName,
+    file_path: &str,
+    git_ref: &str,
+) -> Result<String, GithubError> {
+    if file_path.is_empty()
+        || file_path.len() > REPO_FILE_PATH_MAX_LEN
+        || file_path.starts_with('/')
+        || file_path.ends_with('/')
+        || file_path.chars().any(char::is_control)
+    {
+        return Err(GithubError::InvalidResponse(format!(
+            "invalid repository file path '{file_path}'"
+        )));
+    }
+    let mut encoded_segments = Vec::new();
+    for segment in file_path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(GithubError::InvalidResponse(format!(
+                "invalid repository file path '{file_path}'"
+            )));
+        }
+        encoded_segments.push(encode_uri_component(segment));
+    }
+    if git_ref.is_empty()
+        || git_ref.len() > REPO_FILE_REF_MAX_LEN
+        || git_ref.chars().any(char::is_control)
+    {
+        return Err(GithubError::InvalidResponse(format!("invalid git ref '{git_ref}'")));
+    }
+    let encoded_path = encoded_segments.join("/");
+    let encoded_ref = encode_uri_component(git_ref);
+    let full = format!(
+        "/repos/{}/{}/contents/{encoded_path}?ref={encoded_ref}",
+        owner.as_str(),
+        repo.as_str()
+    );
+    assert!(full.starts_with('/'));
+    assert!(full.len() <= URL_MAX_LEN);
+    Ok(full)
 }
 
 fn parse_accessible_repo(
@@ -2515,13 +2770,13 @@ mod tests {
 
     #[test]
     fn issue_token_slots_expire_at_ttl_and_late_rejections_preserve_the_replacement() {
-        let mut cache = super::IssueTokenCache::new();
+        let mut cache = super::RepoTokenCache::new();
         let now = tokio::time::Instant::now();
         let repo = database::types::ci::GithubRepoName::parse("repo".to_owned()).unwrap();
         let key =
-            super::IssueTokenKey::new(database::types::PositiveBigint::try_from(1).unwrap(), &repo);
+            super::RepoTokenKey::new(database::types::PositiveBigint::try_from(1).unwrap(), &repo);
         let old = cache.slot(key.clone(), now);
-        let rejected = super::IssueToken {
+        let rejected = super::RepoToken {
             key: key.clone(),
             bearer: std::sync::Arc::new(zeroize::Zeroizing::new("same credential".to_owned())),
         };
@@ -2703,7 +2958,10 @@ mod tests {
         let repo = database::types::ci::GithubRepoName::parse("garimpo".to_owned()).unwrap();
 
         let clone_token = client.mint_clone_token(installation_id, &repo).await.unwrap();
-        let issues_token = client.mint_issues_read_token(installation_id, &repo).await.unwrap();
+        let issues_token = client
+            .mint_repo_scoped_token(installation_id, &repo, super::RepoTokenScope::IssuesRead)
+            .await
+            .unwrap();
         assert_eq!(clone_token.as_str(), "ghs_scoped_0");
         assert_eq!(issues_token.as_str(), "ghs_scoped_1");
 
@@ -2781,5 +3039,162 @@ fkNCo6xzgu++DC8bJw==
         let first_cfg = first.tls_config().unwrap();
         let second_cfg = second.tls_config().unwrap();
         assert!(std::sync::Arc::ptr_eq(first_cfg, second_cfg));
+    }
+
+    #[tokio::test]
+    async fn fetch_repo_file_caches_contents_token_handles_404_and_enforces_bounds() {
+        const TEST_PKCS1_BODY: &str = concat!(
+            "MIIEowIBAAKCAQEAsLlVmiqtgAiSOIzJwUXwnNgXTW7g9ylwlWY9cif/Iws20EJ5",
+            "6uYBxto4b1eq6VjHeb/OHVyk3Aq/LkOqC3zVJ0IvRTIK2xAU4o6OhAoSY1nb0wdd",
+            "kIox2uPp3Zji9WnfuZ6Qr7zsCEKAEvLOE2KMcvp+865SCk/UBC1KjFbgnRDOM5yF",
+            "DAFIIh3Qlg3MwajY5iq+VDFHblDcZXCocbmQFk1Q138tpPYYDN5srXYpzBp+r4TH",
+            "qDyL9iihactCn4I0wgSDWCSZpYMpbXO/6CwqubPwIBoHZneKbqdwgm/z4KvSnjN3",
+            "fXUip0aR2hncJ6Sq2Miz+eY/EkjqQG7InzYNBwIDAQABAoIBABf0x7niVyqn/spT",
+            "q3XbuUZJtL72bOCUaYKXHXVAHsHtXzzUBhrlmxANvOC7DZwcQM4sRhCM4nxBqLDo",
+            "00BDZ9GukyHaKsaPY4VitccIZn25TKdKtFBHq4J0qtszQnDqLT3IVOy9u3FTMnFf",
+            "ILhX/5oGgvcdhlmHgMIgMZ7cmA4yYwz7oa0ogXjtbFYp/edh5kEqcai7pNt8h/M4",
+            "ZmOu0bnwf5ucHxtK5WvkywZzh63bru3M0+XNuJ2tkLb96zvTkqcAqylX3cQu6g3O",
+            "ztClFMcZJoxOD5S4qIpzJ72P4ahwMklS3xKnUQngC2LQksP/ubznaEI+dYTBlyLh",
+            "2sQ7KsECgYEA6wz35Qo9S4nbezstJT+GR7MVWRccF4MPPQElwbSAnP/dJnx7XuCX",
+            "gQ+62ark0ZPnFINkc9MtXxZD1xO+BgFbZBHnFhCPQFPVioAhWOqp64OA/H3ZRsOn",
+            "7yIgPLqzUq2bzvarq9ygtQc4LbDxUcajtzbv3BaqAtIpeRY22YLc7w8CgYEAwHmO",
+            "L/K37Gqlie1Pa6WkTn0thPWyedPu4TbeZF+1gjkRfVeQlM50eCITH2wwzska9Mqe",
+            "1ncSrcGhwN5VGNX5Nve2jLBFRDl0CjdpUl+3V6RzViReJd9RPdiU+IOghyQGXnAr",
+            "sERR1/qfPbIXqqLc0v6Z4EEYvbbBKOGS8dEkAokCgYAh7qRWz0yb/BHQT3Gr/+it",
+            "rx+01c47YrMvdlvyA9HRWGqfpLbWsouMmS27QJ151+UzI+i7g8/3+yneAb6b9VQx",
+            "NRhsKgXUHoYkUWz+/hl7o2dai/xy58n1jrKisb0zgVaN4TRVQit9Fsa4aePcj1WR",
+            "HIAyAJ+Yeqh8D4XpjqfAZwKBgQCR55NxpXznKrDyLYLXB2nWVe37rITu9UlQUFel",
+            "nyfo33nymj5vj1Ga/7mfSFR3bNuSVUazLPBr5yzHF8NKYGna0U0AuV7IqQTd+cNN",
+            "PmGtfmwwEMGN1Aux5kyHVsCJsTViwYVcyW2BW+r6ydZG886R446iALbQmYkzhEvw",
+            "I6o4gQKBgH6mGwLYH0ri8WNrOwlGp1yZKR1Yh49nDcWbgB3vWeqHgpnqm0d2Tme9",
+            "gHMD4cnG+pdSSXpZHVLyuy2tIzPbtzotLfnB739WS+IH/kJvw/3sMSYtsA40q05t",
+            "0XeOVQY63S8dsNCZuRLu5H6f1AquwhM+Ht62I2QyPsaLvSQVFPK4",
+        );
+
+        let token_mints = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let token_mints_handler = std::sync::Arc::clone(&token_mints);
+        let app = axum::Router::new().fallback(
+            move |method: http::Method,
+                  uri: http::Uri,
+                  headers: http::HeaderMap,
+                  body: bytes::Bytes| {
+                let mints = std::sync::Arc::clone(&token_mints_handler);
+                async move {
+                    use axum::response::IntoResponse as _;
+
+                    if method == http::Method::POST
+                        && uri.path() == "/app/installations/777/access_tokens"
+                    {
+                        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(
+                            payload,
+                            serde_json::json!({
+                                "repositories": ["elo"],
+                                "permissions": { "contents": "read" }
+                            })
+                        );
+                        let n = mints.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        return (
+                            http::StatusCode::CREATED,
+                            axum::Json(serde_json::json!({ "token": format!("ghs_contents_{n}") })),
+                        )
+                            .into_response();
+                    }
+                    if method == http::Method::GET
+                        && uri.path() == "/repos/lorenzolfm/elo/contents/garimpo.toml"
+                    {
+                        let accept =
+                            headers.get(http::header::ACCEPT).and_then(|value| value.to_str().ok());
+                        assert_eq!(accept, Some(crate::github::client::GITHUB_RAW_ACCEPT));
+                        match uri.query() {
+                            Some("ref=main") => {
+                                return (http::StatusCode::OK, "slug = \"elo\"\n").into_response();
+                            },
+                            Some("ref=missing") => {
+                                return (
+                                    http::StatusCode::NOT_FOUND,
+                                    axum::Json(serde_json::json!({ "message": "Not Found" })),
+                                )
+                                    .into_response();
+                            },
+                            Some("ref=oversized") => {
+                                return (http::StatusCode::OK, "x".repeat(64)).into_response();
+                            },
+                            Some("ref=partial") => {
+                                return (http::StatusCode::PARTIAL_CONTENT, "slug = \"elo\"\n")
+                                    .into_response();
+                            },
+                            _ => {},
+                        }
+                    }
+                    (http::StatusCode::NOT_FOUND, "not found").into_response()
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let pem = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{TEST_PKCS1_BODY}\n-----END RSA PRIVATE KEY-----\n"
+        );
+        let client = crate::github::client::Client::new(
+            database::types::PositiveBigint::try_from(123_456).unwrap(),
+            crate::github::jwt::AppPrivateKey::from_pem(&pem).unwrap(),
+            format!("http://127.0.0.1:{}", addr.port()).parse().unwrap(),
+            "https://garimpo.example.test".parse().unwrap(),
+            None,
+        )
+        .unwrap();
+        let owner = database::types::ci::GithubLogin::parse("lorenzolfm".to_owned()).unwrap();
+        let repo = database::types::ci::GithubRepoName::parse("elo".to_owned()).unwrap();
+        let inst = database::types::PositiveBigint::try_from(777).unwrap();
+
+        let found = client
+            .fetch_repo_file(&owner, &repo, Some(inst), "garimpo.toml", "main", 32)
+            .await
+            .unwrap();
+        assert_eq!(
+            found.file,
+            crate::github::client::RepoFileLookup::Found("slug = \"elo\"\n".to_owned())
+        );
+        assert_eq!(found.refreshed_installation_id, None);
+
+        let missing = client
+            .fetch_repo_file(&owner, &repo, Some(inst), "garimpo.toml", "missing", 32)
+            .await
+            .unwrap();
+        assert_eq!(missing.file, crate::github::client::RepoFileLookup::NotFound);
+        assert_eq!(token_mints.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let oversized = client
+            .fetch_repo_file(&owner, &repo, Some(inst), "garimpo.toml", "oversized", 32)
+            .await;
+        assert!(matches!(oversized, Err(crate::github::client::GithubError::InvalidResponse(_))));
+
+        let partial =
+            client.fetch_repo_file(&owner, &repo, Some(inst), "garimpo.toml", "partial", 32).await;
+        assert!(matches!(
+            partial,
+            Err(crate::github::client::GithubError::HttpStatus { status: 206, .. })
+        ));
+
+        let bad_path =
+            client.fetch_repo_file(&owner, &repo, Some(inst), "../secret", "main", 32).await;
+        assert!(matches!(bad_path, Err(crate::github::client::GithubError::InvalidResponse(_))));
+
+        client.evict_all_cached_tokens(inst).await;
+        let refetched = client
+            .fetch_repo_file(&owner, &repo, Some(inst), "garimpo.toml", "main", 32)
+            .await
+            .unwrap();
+        assert_eq!(
+            refetched.file,
+            crate::github::client::RepoFileLookup::Found("slug = \"elo\"\n".to_owned())
+        );
+        assert_eq!(token_mints.load(std::sync::atomic::Ordering::SeqCst), 2);
+        server.abort();
     }
 }

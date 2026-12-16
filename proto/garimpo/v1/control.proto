@@ -21,6 +21,7 @@ service ControlService {
   rpc CancelRun(CancelRunRequest) returns (CancelRunResponse);
   rpc RerunJob(RerunJobRequest) returns (RerunJobResponse);
   rpc WatchRun(WatchRunRequest) returns (stream WatchRunResponse);
+  rpc GetJobTestTimings(GetJobTestTimingsRequest) returns (GetJobTestTimingsResponse);
   rpc StreamJobLogs(StreamJobLogsRequest) returns (stream StreamJobLogsResponse);
   rpc GetProjectPerformance(GetProjectPerformanceRequest) returns (GetProjectPerformanceResponse);
   rpc ListInsights(ListInsightsRequest) returns (ListInsightsResponse);
@@ -243,6 +244,38 @@ message StreamJobLogsRequest {
 
 message StreamJobLogsResponse {
   JobLogChunk chunk = 1;
+}
+
+message GetJobTestTimingsRequest {
+  int64 job_id = 1;
+  uint32 attempt = 2;
+}
+
+message GetJobTestTimingsResponse {
+  JobTestTimings report = 1;
+}
+
+message JobTestTimings {
+  uint32 attempt = 1;
+  repeated NextestSuite suites = 2;
+}
+
+message NextestSuite {
+  uint32 test_count = 1;
+  optional uint32 total_ms = 2;
+  repeated SlowTest slowest = 3;
+  FinalTest last = 4;
+}
+
+message SlowTest {
+  string name = 1;
+  uint32 ms = 2;
+  optional uint32 main_ms = 3;
+}
+
+message FinalTest {
+  string name = 1;
+  optional uint32 alone_ms = 2;
 }
 
 message GetProjectPerformanceRequest {

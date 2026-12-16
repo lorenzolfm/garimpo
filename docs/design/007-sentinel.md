@@ -194,11 +194,33 @@ the full homelab and routes each service to its repository (`garimpo`, `elo`, `s
   sweeps) and actions in Postgres; the sweep becomes a `garimpo::cron::Cron` and each GitHub write
   an outbox `Outside` message, so a crash mid-sweep never half-files an issue. With `last_seen`
   Sentinel can comment "quiet for 24 h" and offer to close.
-- **Sentinel UI.** A findings inbox in the SvelteKit app: every held finding with a ▶ button that
-  files it now (spending budget on purpose), mute, and "sweep now".
-- **Grafana webhook push.** A Grafana contact point posting to `garimpo` (HMAC-verified, like
-  GitHub webhooks in `project_config`) so alerts become findings within seconds, not at the next
-  sweep.
+- **Sentinel UI (#210, implemented).** The `/sentinel` inbox filters findings by state and minimum
+  severity. Expand a finding’s evidence to see its observations and Grafana links. **▶ File issue**
+  asks the signed-in admin to verify with a passkey or their password and configured second factor.
+  The finding shows the queued write, then links to the GitHub issue when the outbox delivers it.
+  **Mute** records a reason. **Sweep now** runs a sweep and displays its tally and actions.
+  When rolling back the application after step-up verification has been used, keep the expanded
+  `admin_auth_kind` enum. Earlier binaries can run with it, and the append-only audit log retains
+  the verification attempts and any recovery-code references to them.
+- **Grafana webhook push (#211).** Set `GRAFANA_WEBHOOK_SECRET` on the Sentinel-enabled server.
+  Configure a Grafana Webhook contact point to POST the default JSON payload to
+  `/webhooks/grafana` on `REST_SOCKET`. Set the same HMAC secret, keep the default
+  `X-Grafana-Alerting-Signature` header, leave the timestamp header empty, and enable resolved
+  notifications. The receiver accepts up to 64 KiB and 100 distinct matched findings per request.
+  Configure the contact point's Max Alerts and notification grouping to fit these bounds.
+  Each alert uses the configured alert probes, minimum active duration and sweep fingerprint.
+  A 202 acknowledges the database commit. The outbox applies the triage policy and delivers the
+  GitHub writes. Live opening and reopening jobs reserve daily slots across notifications and
+  sweeps. A delivered reopen counts for 24 hours. A delivered open counts once across the local
+  actions and GitHub ledger. Manual filing can still bypass admission.
+  When multiple Grafana label sets share a finding, the triage worker checks Grafana for active
+  instances of that fingerprint before filing or quieting it. It also checks a repeated firing
+  for an episode a sweep has already observed as absent.
+  A resolution advances only its finding's last-seen time and starts the
+  `quiet_after_hours` wait from the last observation or resolution, whichever is later. A later
+  sweep can deliver the Quiet comment when that wait expires. The server reserves a serial outbox
+  slot for webhook triage and checks for 73 usable Postgres connections across two pods and a
+  command.
 - **Test signals.** Fuzz crashes (deduplicated by crash signature, rendered by
   `artifacts::report`), surviving mutants per function, and repeatedly failing runs become
   findings through the same planner, ledger and budgets.

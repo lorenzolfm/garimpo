@@ -59,7 +59,6 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     const projectSummaries = mapProjectSummaries(listed);
     const paging: RunsPaging = runsPaging(show, hasOlder);
     return {
-      pageTitle: "Runs",
       runs: runs.map(runView),
       projectSummaries,
       projects,
@@ -73,7 +72,6 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     const projectSummaries: Record<string, ProjectSummary> = {};
     const projects: ProjectOption[] = [];
     return {
-      pageTitle: "Runs",
       runs: [],
       projectSummaries,
       projects,

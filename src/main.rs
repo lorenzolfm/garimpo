@@ -130,8 +130,10 @@ async fn serve(
         admin_grpc_socket,
         cache,
         webhook,
+        grafana_webhook_secret,
         github_app,
         projects_file,
+        sentinel,
         admin_hasher_slots,
         admin_error_floor,
         trusted_proxies,
@@ -139,6 +141,8 @@ async fn serve(
         database_url,
         cipher,
         indexes,
+        #[cfg(feature = "testing")]
+        fast_enrolments,
         drain_window,
         migrate_wait,
         telemetry,
@@ -156,9 +160,19 @@ async fn serve(
         )),
         None => None,
     };
+    let sentinel_runtime = match sentinel {
+        Some(sentinel_settings) => Some(std::sync::Arc::new(
+            crate::commands::build_sentinel_runtime(&sentinel_settings)
+                .map_err(|error| format!("sentinel: {error}"))?,
+        )),
+        None => None,
+    };
     let (cipher, indexes) = (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes));
-    let schedule = garimpo::cron::Schedule::new(garimpo::crons::CRONS)
-        .map_err(|error| format!("crons: {error}"))?;
+    let crons = garimpo::crons::CRONS;
+    #[cfg(feature = "testing")]
+    let crons = if fast_enrolments { garimpo::crons::FAST_ENROLMENTS } else { crons };
+    let schedule =
+        garimpo::cron::Schedule::new(crons).map_err(|error| format!("crons: {error}"))?;
     let schedule = std::sync::Arc::new(schedule);
     let outbox = garimpo::outbox::Outbox::new(garimpo::messages::HANDLERS)
         .map_err(|error| format!("outbox: {error}"))?;
@@ -209,6 +223,13 @@ async fn serve(
             let writer: std::sync::Arc<dyn features::nix_cache::NarWriter> = cloned;
             writer
         });
+    let sentinel_config = sentinel_runtime.as_ref().map(|runtime| runtime.config());
+    let sentinel_sweeper: Option<std::sync::Arc<dyn features::sentinel::SweepRunner>> =
+        sentinel_runtime.as_ref().map(|runtime| {
+            let cloned = std::sync::Arc::clone(runtime);
+            let sweeper: std::sync::Arc<dyn features::sentinel::SweepRunner> = cloned;
+            sweeper
+        });
     let state = handlers::state::AppState {
         database: databases.public.pool(),
         cipher,
@@ -219,6 +240,10 @@ async fn serve(
         accessible_repo_lister,
         nar_writer,
         cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
+        grafana_webhook_secret: grafana_webhook_secret
+            .map(|secret| std::sync::Arc::new(secret.into_exposed())),
+        sentinel_config,
+        sentinel_sweeper,
     };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
@@ -374,6 +399,7 @@ async fn serve(
             garimpo::cron::Context {
                 database: databases.crons.clone(),
                 github: github_client.clone(),
+                sentinel: sentinel_runtime.clone(),
             },
             draining.clone(),
         );
@@ -383,6 +409,7 @@ async fn serve(
         let outbox_context = garimpo::outbox::Context {
             database: databases.outbox.clone(),
             github: github_client.clone(),
+            sentinel: sentinel_runtime,
         };
         let outbox_sessions = databases.sessions.clone();
         let outbox_addresses = outbox.addresses();

@@ -461,7 +461,7 @@ const _: () =
 const _: () =
     assert!(database::queries::cron_runs::TIMEOUT_MAX.as_secs() <= i64::MAX.unsigned_abs());
 
-fn log_error(error: features::admin_logs::Error) -> tonic::Status {
+pub(super) fn log_error(error: features::admin_logs::Error) -> tonic::Status {
     match error {
         features::admin_logs::Error::Database(error) => crate::grpc::database_status(&error),
         features::admin_logs::Error::Seal(_) => {
@@ -517,7 +517,7 @@ impl<S: features::cron::Schedule> Admin<S> {
     }
 }
 
-const fn logged_code(code: tonic::Code) -> database::queries::admin_logs::Code {
+pub(super) const fn logged_code(code: tonic::Code) -> database::queries::admin_logs::Code {
     match code {
         tonic::Code::Ok => database::queries::admin_logs::Code::Ok,
         tonic::Code::Cancelled => database::queries::admin_logs::Code::Cancelled,
@@ -1021,6 +1021,31 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 Err(tonic::Status::failed_precondition(TOTP_OFF))
             },
             features::admin_totp::RemoveOutcome::Refused(refused) => Err(refused_status(refused)),
+        }
+    }
+
+    type VerifyStepUpMode = StepUp;
+
+    async fn verify_step_up(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        request: tonic::Request<crate::grpc::whole::admin::VerifyStepUpRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::VerifyStepUpResponse>, tonic::Status> {
+        let AdminState {
+            database, cipher, indexes, hasher, trusted_proxies, relying_party, ..
+        } = &admin.0;
+        let client_address = client_address(&request, trusted_proxies)?;
+        let proof = proof_of(request.into_inner().proof, client_address)?;
+        let keys =
+            features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes, relying_party };
+        match features::admin_step_up::verify(database, &keys, &token, proof)
+            .await
+            .map_err(|error| session_status(&error))?
+        {
+            std::ops::ControlFlow::Continue(()) => {
+                Ok(tonic::Response::new(crate::proto::admin::VerifyStepUpResponse {}))
+            },
+            std::ops::ControlFlow::Break(refused) => Err(refused_status(refused)),
         }
     }
 

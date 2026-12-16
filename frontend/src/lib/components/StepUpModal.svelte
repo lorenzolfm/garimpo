@@ -38,12 +38,7 @@
 </script>
 
 <script lang="ts">
-  import {
-    getPasskeyAssertion,
-    isWebAuthnSupported,
-    readJsonResponse,
-    type PasskeyAssertOptions,
-  } from "$lib/webauthn";
+  import { getStepUpAssertion, isWebAuthnSupported } from "$lib/webauthn";
   import { onMount } from "svelte";
 
   interface Props {
@@ -184,15 +179,7 @@
     try {
       let stepUp: StepUpPayload;
       if (method === "passkey") {
-        const stepRes = await fetch("/admin/passkeys/step-up", {
-          method: "POST",
-          headers: { accept: "application/json" },
-        });
-        const stepData = await readJsonResponse<PasskeyAssertOptions>(
-          stepRes,
-          "Could not start passkey verification.",
-        );
-        const assertion = await getPasskeyAssertion(stepData);
+        const assertion = await getStepUpAssertion();
         stepUp = { kind: "passkey", assertion };
       } else if (secondFactorKind === "none") {
         stepUp = {
@@ -246,8 +233,7 @@
       aria-modal="true"
       aria-labelledby={titleId}
       aria-describedby={description ? descriptionId : undefined}
-      class="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-950 p-6 shadow-2xl
-             focus:outline-none"
+      class="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-950 p-6 shadow-2xl"
     >
       <div class="flex items-start justify-between gap-4 border-b border-zinc-800 pb-4">
         <div>
@@ -386,7 +372,7 @@
                 bind:value={password}
                 class="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm
                        text-zinc-100 placeholder:text-fg-muted focus:border-amber-400/60
-                       focus:outline-none disabled:opacity-50"
+                       disabled:opacity-50"
               />
             </div>
 
@@ -407,7 +393,7 @@
                   }
                 }}
                 class="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm
-                       text-zinc-100 focus:border-amber-400/60 focus:outline-none
+                       text-zinc-100 focus:border-amber-400/60
                        disabled:opacity-50"
               >
                 <option value="none">None</option>
@@ -435,7 +421,7 @@
                   placeholder={secondFactorKind === "totp" ? "123456" : "Enter recovery code"}
                   class="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 font-mono
                          text-sm text-zinc-100 placeholder:text-fg-muted focus:border-amber-400/60
-                         focus:outline-none disabled:opacity-50"
+                         disabled:opacity-50"
                 />
               </div>
             {/if}

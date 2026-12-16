@@ -80,6 +80,9 @@ impl Served {
             accessible_repo_lister: None,
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
+            grafana_webhook_secret: None,
+            sentinel_config: None,
+            sentinel_sweeper: None,
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -124,4 +127,18 @@ impl Served {
         client.batch_execute("SET default_transaction_isolation = 'read committed'").await?;
         Ok(client)
     }
+}
+
+pub(crate) fn hmac_sha256_hex(secret: &str, body: &[u8]) -> String {
+    use hmac::Mac as _;
+    let mut mac =
+        <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(body);
+    let digest = mac.finalize().into_bytes();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        write!(&mut hex, "{byte:02x}").unwrap();
+    }
+    hex
 }

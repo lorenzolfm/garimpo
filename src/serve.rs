@@ -246,8 +246,14 @@ mod cache_tests;
 #[cfg(test)]
 mod ci_tests;
 #[cfg(test)]
+mod fuzz_tests;
+#[cfg(test)]
 mod github_tests;
 #[cfg(test)]
 mod mcp_tests;
 #[cfg(test)]
 mod rest_tests;
+#[cfg(test)]
+mod schedules_tests;
+#[cfg(test)]
+mod sentinel_tests;

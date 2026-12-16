@@ -1,10 +1,6 @@
 name: Deploy Site
 
 on:
-  pull_request:
-    paths:
-      - site/**
-      - .github/workflows/site.yml
   push:
     branches:
       - main
@@ -17,11 +13,8 @@ permissions: {}
 
 concurrency:
   group: >-
-    site-${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    && github.ref == 'refs/heads/main' && 'deploy' || format('validate-{0}', github.ref) }}
-  cancel-in-progress: >-
-    ${{ !((github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    && github.ref == 'refs/heads/main') }}
+    site-${{ github.ref == 'refs/heads/main' && 'deploy' || format('validate-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   validate:

@@ -330,27 +330,14 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
     .await
     .unwrap();
     assert!(matches!(duplicate, features::github::IngestWebhookOutcome::Duplicate { .. }));
-    let push_same_sha = serde_json::to_vec(&serde_json::json!({
-        "ref": "refs/heads/feat/metrics",
-        "after": HEAD_SHA,
-        "deleted": false,
-        "repository": {
-            "id": REPO_ID,
-            "html_url": "https://github.com/lorenzolfm/garimpo",
-            "clone_url": "https://github.com/lorenzolfm/garimpo.git"
-        },
-        "sender": { "login": "lorenzolfm" }
-    }))
-    .unwrap();
-    let push_same_sig = sign_webhook(WEBHOOK_SECRET, &push_same_sha);
     let deduplicated = features::github::ingest_github_webhook(
         &pool,
         &secret,
         &trusted,
         Some("delivery-metrics-dedup"),
-        Some("push"),
-        Some(&push_same_sig),
-        &push_same_sha,
+        Some("pull_request"),
+        Some(&pr_sig),
+        &pr_bytes,
     )
     .await
     .unwrap();
@@ -401,8 +388,11 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         )
         .unwrap(),
     );
-    let outbox_ctx =
-        garimpo::outbox::Context { database: runtime_db.clone(), github: Some(github_client) };
+    let outbox_ctx = garimpo::outbox::Context {
+        database: runtime_db.clone(),
+        github: Some(github_client),
+        sentinel: None,
+    };
     let msg_id = database::queries::outbox::MessageId::try_from(1).unwrap();
     let check_run_err = Box::pin(database::within(
         database::Budget::of(2),

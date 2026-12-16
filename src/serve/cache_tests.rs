@@ -437,6 +437,9 @@ impl CacheGrpcHarness {
             accessible_repo_lister: None,
             nar_writer,
             cache_upload_limiter: std::sync::Arc::new(limiter),
+            grafana_webhook_secret: None,
+            sentinel_config: None,
+            sentinel_sweeper: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -495,6 +498,7 @@ impl CacheGrpcHarness {
                     podman: false,
                     docker: false,
                     attic: false,
+                    fuzz: false,
                 }),
                 labels: vec!["nix".to_owned()],
                 max_concurrency: 2,
@@ -617,6 +621,7 @@ impl CacheGrpcHarness {
                     lease_id,
                     outcome: Some(outcome),
                     stats: None,
+                    summary_json: None,
                 },
                 bearer,
             ))

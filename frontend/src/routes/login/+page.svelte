@@ -1,6 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { goto } from "$app/navigation";
+  import { FormField, SelectField, TextInput } from "$lib/components/ui";
   import {
     getPasskeyAssertion,
     isWebAuthnSupported,
@@ -111,81 +112,54 @@
   >
     <input type="hidden" name="next" value={data.next} />
 
-    <div class="space-y-1.5">
-      <label for="email" class="block text-xs font-medium uppercase tracking-wider text-zinc-400">
-        Email
-      </label>
-      <input
+    <FormField for="email" label="Email">
+      <TextInput
         id="email"
         name="email"
         type="email"
         required
         autocomplete="username"
         value={form?.email ?? ""}
-        class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100
-               placeholder:text-fg-muted focus:border-amber-400 focus:outline-none"
         placeholder="admin@example.com"
       />
-    </div>
+    </FormField>
 
-    <div class="space-y-1.5">
-      <label
-        for="password"
-        class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-      >
-        Password
-      </label>
-      <input
+    <FormField for="password" label="Password">
+      <TextInput
         id="password"
         name="password"
         type="password"
         required
         autocomplete="current-password"
-        class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100
-               placeholder:text-fg-muted focus:border-amber-400 focus:outline-none"
       />
-    </div>
+    </FormField>
 
     <div class="space-y-2 border-t border-zinc-800 pt-4">
-      <label
-        for="secondFactorKind"
-        class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-      >
-        Second Factor (if TOTP is enabled)
-      </label>
-      <select
-        id="secondFactorKind"
-        name="secondFactorKind"
-        bind:value={secondFactorKind}
-        class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100
-               focus:border-amber-400 focus:outline-none"
-      >
-        <option value="none">None</option>
-        <option value="totp">Authenticator code (TOTP)</option>
-        <option value="recovery">One-time recovery code</option>
-      </select>
+      <FormField for="secondFactorKind" label="Second Factor (if TOTP is enabled)">
+        <SelectField id="secondFactorKind" name="secondFactorKind" bind:value={secondFactorKind}>
+          <option value="none">None</option>
+          <option value="totp">Authenticator code (TOTP)</option>
+          <option value="recovery">One-time recovery code</option>
+        </SelectField>
+      </FormField>
 
       {#if secondFactorKind !== "none"}
-        <div class="space-y-1.5 pt-1">
-          <label
-            for="secondFactorCode"
-            class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-          >
-            {secondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
-          </label>
-          <input
+        <FormField
+          for="secondFactorCode"
+          label={secondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
+          class="pt-1"
+        >
+          <TextInput
             id="secondFactorCode"
             name="secondFactorCode"
             type="text"
             required
+            mono
             autocomplete={secondFactorKind === "totp" ? "one-time-code" : "off"}
             inputmode={secondFactorKind === "totp" ? "numeric" : "text"}
             placeholder={secondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
-            class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-sm
-                   text-zinc-100 placeholder:text-fg-muted focus:border-amber-400
-                   focus:outline-none"
           />
-        </div>
+        </FormField>
       {/if}
     </div>
 
