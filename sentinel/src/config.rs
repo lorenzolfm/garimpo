@@ -24,6 +24,8 @@ pub const COMMENTS_PER_SWEEP_MAX: u32 = 100;
 pub const MODEL_CALLS_PER_DAY_MAX: u32 = 200;
 pub const RECURRENCE_HOURS_MIN: u32 = 1;
 pub const RECURRENCE_HOURS_MAX: u32 = 24 * 30;
+pub const QUIET_HOURS_MIN: u32 = 1;
+pub const QUIET_HOURS_MAX: u32 = 24 * 30;
 pub const WINDOW_MINUTES_MIN: u32 = 1;
 pub const WINDOW_MINUTES_MAX: u32 = 24 * 60;
 pub const BASELINE_OFFSET_HOURS_MIN: u32 = 1;
@@ -40,6 +42,7 @@ const DEFAULT_OPENED_PER_DAY: u32 = 10;
 const DEFAULT_COMMENTS_PER_SWEEP: u32 = 5;
 const DEFAULT_MODEL_CALLS_PER_DAY: u32 = 20;
 const DEFAULT_RECURRENCE_HOURS: u32 = 24;
+const DEFAULT_QUIET_HOURS: u32 = 24;
 const DEFAULT_WINDOW_MINUTES: u32 = 60;
 const DEFAULT_BASELINE_OFFSET_HOURS: u32 = 24;
 const DEFAULT_MIN_COUNT: u32 = 20;
@@ -257,6 +260,8 @@ pub struct Policy {
     pub(crate) max_comments_per_sweep: u32,
     pub(crate) max_model_calls_per_day: u32,
     pub(crate) recurrence_after_hours: u32,
+    pub(crate) quiet_after_hours: u32,
+    pub(crate) close_on_quiet: bool,
 }
 
 impl Policy {
@@ -308,6 +313,21 @@ impl Policy {
     #[must_use]
     pub fn recurrence_after(&self) -> time::Duration {
         time::Duration::hours(i64::from(self.recurrence_after_hours))
+    }
+
+    #[must_use]
+    pub const fn quiet_after_hours(&self) -> u32 {
+        self.quiet_after_hours
+    }
+
+    #[must_use]
+    pub fn quiet_after(&self) -> time::Duration {
+        time::Duration::hours(i64::from(self.quiet_after_hours))
+    }
+
+    #[must_use]
+    pub const fn close_on_quiet(&self) -> bool {
+        self.close_on_quiet
     }
 }
 
@@ -601,19 +621,33 @@ pub struct Mute {
 impl Mute {
     #[must_use]
     pub fn matches(&self, finding: &crate::finding::Finding) -> bool {
+        self.matches_parts(finding.fingerprint(), finding.probe(), finding.subject())
+    }
+
+    #[must_use]
+    pub fn matches_parts(
+        &self,
+        fingerprint: crate::fingerprint::Fingerprint,
+        probe: &ProbeName,
+        subject: &crate::finding::Subject,
+    ) -> bool {
         match &self.target {
-            MuteTarget::Fingerprint { fingerprint, probe, subject } => {
-                *fingerprint == finding.fingerprint()
-                    && probe.as_ref().is_none_or(|name| name == finding.probe())
-                    && subject
+            MuteTarget::Fingerprint {
+                fingerprint: muted_fingerprint,
+                probe: muted_probe,
+                subject: muted_subject,
+            } => {
+                *muted_fingerprint == fingerprint
+                    && muted_probe.as_ref().is_none_or(|name| name == probe)
+                    && muted_subject
                         .as_ref()
-                        .is_none_or(|pattern| pattern.matches(finding.subject().as_str()))
+                        .is_none_or(|pattern| pattern.matches(subject.as_str()))
             },
-            MuteTarget::Probe { probe, subject } => {
-                probe == finding.probe()
-                    && subject
+            MuteTarget::Probe { probe: muted_probe, subject: muted_subject } => {
+                muted_probe == probe
+                    && muted_subject
                         .as_ref()
-                        .is_none_or(|pattern| pattern.matches(finding.subject().as_str()))
+                        .is_none_or(|pattern| pattern.matches(subject.as_str()))
             },
         }
     }
@@ -1137,6 +1171,8 @@ struct RawPolicy {
     max_comments_per_sweep: Option<u32>,
     max_model_calls_per_day: Option<u32>,
     recurrence_after_hours: Option<u32>,
+    quiet_after_hours: Option<u32>,
+    close_on_quiet: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1431,6 +1467,14 @@ impl Errors {
             RECURRENCE_HOURS_MIN,
             RECURRENCE_HOURS_MAX,
         );
+        let quiet_after_hours = self.bounded(
+            "sentinel.quiet_after_hours",
+            raw.quiet_after_hours,
+            DEFAULT_QUIET_HOURS,
+            QUIET_HOURS_MIN,
+            QUIET_HOURS_MAX,
+        );
+        let close_on_quiet = raw.close_on_quiet.unwrap_or(false);
         Some(Policy {
             default_repo: default_repo?,
             default_evidence: raw.default_evidence.unwrap_or(EvidencePolicy::Templates),
@@ -1442,6 +1486,8 @@ impl Errors {
             max_comments_per_sweep,
             max_model_calls_per_day,
             recurrence_after_hours,
+            quiet_after_hours,
+            close_on_quiet,
         })
     }
 

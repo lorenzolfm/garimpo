@@ -30,6 +30,7 @@ pub mod outbox;
 pub mod performance;
 pub mod projects;
 pub mod runs;
+pub mod sentinel;
 
 pub(crate) mod sql_functions {
     diesel::define_sql_function! {
@@ -70,6 +71,14 @@ pub(crate) mod sql_functions {
             target: diesel::sql_types::Jsonb,
             path: diesel::sql_types::Text,
         ) -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "greatest"]
+        fn greatest_timestamptz(
+            left: diesel::sql_types::Timestamptz,
+            right: diesel::sql_types::Timestamptz,
+        ) -> diesel::sql_types::Timestamptz;
     }
 }
 

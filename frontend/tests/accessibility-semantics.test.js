@@ -482,14 +482,13 @@ describe("machines route accessibility", () => {
     const tables = extractElements(body, "table");
     assert.equal(tables.length, 1);
     assertAccessibleTable(tables[0], "Machines", [
-      "machine",
-      "status",
-      "platform",
-      "hardware",
-      "slots",
-      "labels",
-      "capabilities",
-      "last heartbeat",
+      "Machine",
+      "Status",
+      "Hardware",
+      "Slots",
+      "Labels",
+      "Heartbeat",
+      { label: "Actions", align: "right" },
     ]);
   });
 });

@@ -1,0 +1,184 @@
+syntax = "proto3";
+package garimpo.v1;
+
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+service SentinelService {
+  rpc ListFindings(ListFindingsRequest) returns (ListFindingsResponse);
+  rpc GetFinding(GetFindingRequest) returns (GetFindingResponse);
+  rpc SweepNow(SweepNowRequest) returns (SweepNowResponse);
+  rpc FileIssue(FileIssueRequest) returns (FileIssueResponse);
+  rpc Mute(MuteRequest) returns (MuteResponse);
+}
+
+enum SentinelProbeKind {
+  SENTINEL_PROBE_KIND_UNSPECIFIED = 0;
+  SENTINEL_PROBE_KIND_METRIC = 1;
+  SENTINEL_PROBE_KIND_LOGS = 2;
+  SENTINEL_PROBE_KIND_ALERT = 3;
+}
+
+enum SentinelSeverity {
+  SENTINEL_SEVERITY_UNSPECIFIED = 0;
+  SENTINEL_SEVERITY_INFO = 1;
+  SENTINEL_SEVERITY_WARNING = 2;
+  SENTINEL_SEVERITY_CRITICAL = 3;
+}
+
+enum SentinelFindingState {
+  SENTINEL_FINDING_STATE_UNSPECIFIED = 0;
+  SENTINEL_FINDING_STATE_HELD = 1;
+  SENTINEL_FINDING_STATE_OPEN = 2;
+  SENTINEL_FINDING_STATE_QUIET = 3;
+  SENTINEL_FINDING_STATE_CLOSED_COMPLETED = 4;
+  SENTINEL_FINDING_STATE_CLOSED_NOT_PLANNED = 5;
+  SENTINEL_FINDING_STATE_MUTED = 6;
+}
+
+enum SentinelActionKind {
+  SENTINEL_ACTION_KIND_UNSPECIFIED = 0;
+  SENTINEL_ACTION_KIND_OPEN = 1;
+  SENTINEL_ACTION_KIND_COMMENT = 2;
+  SENTINEL_ACTION_KIND_REOPEN = 3;
+  SENTINEL_ACTION_KIND_QUIET = 4;
+  SENTINEL_ACTION_KIND_KEEP = 5;
+  SENTINEL_ACTION_KIND_HOLD = 6;
+  SENTINEL_ACTION_KIND_FILE_ISSUE = 7;
+  SENTINEL_ACTION_KIND_MUTE = 8;
+}
+
+enum SentinelActionStatus {
+  SENTINEL_ACTION_STATUS_UNSPECIFIED = 0;
+  SENTINEL_ACTION_STATUS_RECORDED = 1;
+  SENTINEL_ACTION_STATUS_ENQUEUED = 2;
+  SENTINEL_ACTION_STATUS_SUCCEEDED = 3;
+  SENTINEL_ACTION_STATUS_FAILED = 4;
+}
+
+message SentinelFindingStateChoice {
+  oneof state {
+    google.protobuf.Empty held = 1;
+    google.protobuf.Empty open = 2;
+    google.protobuf.Empty quiet = 3;
+    google.protobuf.Empty closed_completed = 4;
+    google.protobuf.Empty closed_not_planned = 5;
+    google.protobuf.Empty muted = 6;
+  }
+}
+
+message SentinelSeverityChoice {
+  oneof severity {
+    google.protobuf.Empty info = 1;
+    google.protobuf.Empty warning = 2;
+    google.protobuf.Empty critical = 3;
+  }
+}
+
+message ListFindingsRequest {
+  optional SentinelFindingStateChoice state = 1;
+  optional SentinelSeverityChoice min_severity = 2;
+  optional uint32 limit = 3;
+}
+
+message ListFindingsResponse {
+  repeated SentinelFinding findings = 1;
+}
+
+message GetFindingRequest {
+  string fingerprint = 1;
+}
+
+message GetFindingResponse {
+  SentinelFinding finding = 1;
+  repeated SentinelSighting sightings = 2;
+  repeated SentinelAction actions = 3;
+}
+
+message SweepNowRequest {}
+
+message SentinelTally {
+  uint32 opened = 1;
+  uint32 commented = 2;
+  uint32 reopened = 3;
+  uint32 quieted = 4;
+  uint32 kept = 5;
+  uint32 held = 6;
+}
+
+message SweepNowResponse {
+  uint32 findings_observed = 1;
+  uint32 probe_failures = 2;
+  SentinelTally tally = 3;
+  repeated SentinelAction actions = 4;
+}
+
+message FileIssueRequest {
+  string fingerprint = 1;
+}
+
+message FileIssueResponse {
+  SentinelFinding finding = 1;
+  SentinelAction action = 2;
+}
+
+message MuteRequest {
+  string fingerprint = 1;
+  string reason = 2;
+}
+
+message MuteResponse {
+  SentinelFinding finding = 1;
+  SentinelAction action = 2;
+}
+
+message SentinelLink {
+  string label = 1;
+  string url = 2;
+}
+
+message SentinelFinding {
+  string fingerprint = 1;
+  string probe = 2;
+  SentinelProbeKind kind = 3;
+  string subject = 4;
+  SentinelSeverity severity = 5;
+  string title = 6;
+  SentinelFindingState state = 7;
+  optional string issue_repo = 8;
+  optional uint64 issue_number = 9;
+  optional string issue_url = 10;
+  optional string hold_reason = 11;
+  optional string mute_reason = 12;
+  optional string runbook = 13;
+  string evidence_json = 14;
+  repeated SentinelLink links = 15;
+  google.protobuf.Timestamp first_seen = 16;
+  google.protobuf.Timestamp last_seen = 17;
+  uint32 absent_sweeps = 18;
+  optional google.protobuf.Timestamp quiet_notified_at = 19;
+  google.protobuf.Timestamp updated_at = 20;
+}
+
+message SentinelSighting {
+  int64 id = 1;
+  string fingerprint = 2;
+  google.protobuf.Timestamp seen_at = 3;
+  SentinelSeverity severity = 4;
+  string title = 5;
+  string evidence_json = 6;
+}
+
+message SentinelAction {
+  int64 id = 1;
+  string fingerprint = 2;
+  SentinelActionKind kind = 3;
+  SentinelActionStatus status = 4;
+  optional string reason = 5;
+  optional string issue_repo = 6;
+  optional uint64 issue_number = 7;
+  optional string issue_url = 8;
+  optional string error_message = 9;
+  google.protobuf.Timestamp created_at = 10;
+  optional google.protobuf.Timestamp completed_at = 11;
+}

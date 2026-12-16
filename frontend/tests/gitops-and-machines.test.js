@@ -11,6 +11,10 @@ let render;
 let formatMib;
 /** @type {typeof import("../src/lib/machines").workerStatusTone} */
 let workerStatusTone;
+/** @type {typeof import("../src/lib/machines")} */
+let machinesLib;
+/** @type {Record<string, (event: any) => Promise<any>>} */
+let machinesActions;
 /** @type {typeof import("../src/lib/projects").projectStatus} */
 let projectStatus;
 /** @type {typeof import("../src/lib/projects").createCopyController} */
@@ -35,7 +39,11 @@ before(async () => {
     appType: "custom",
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
-  ({ formatMib, workerStatusTone } = await vite.ssrLoadModule("/src/lib/machines.ts"));
+  machinesLib = /** @type {typeof import("../src/lib/machines")} */ (
+    await vite.ssrLoadModule("/src/lib/machines.ts")
+  );
+  ({ formatMib, workerStatusTone } = machinesLib);
+  ({ actions: machinesActions } = await vite.ssrLoadModule("/src/routes/machines/+page.server.ts"));
   ({
     projectStatus,
     createCopyController,
@@ -764,5 +772,279 @@ describe("machines page", () => {
     assert.match(workerStatusTone("online"), /emerald/);
     assert.match(workerStatusTone("revoked"), /rose/);
     assert.match(workerStatusTone("offline"), /zinc/);
+  });
+
+  it("renders inline worker controls and hides mutations for revoked workers", () => {
+    const { body } = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          workers: [
+            {
+              id: "1",
+              name: "homelab-2",
+              status: "online",
+              os: "linux",
+              arch: "x86_64",
+              cpuCores: 16,
+              memoryMib: 65536,
+              diskFreeMib: "422400",
+              capabilities: ["nix"],
+              labels: ["homelab", "nix"],
+              maxConcurrency: 4,
+              paused: false,
+              acceptingWork: true,
+              lastHeartbeatAt: "2026-12-13T15:00:00.000Z",
+              revokedAt: null,
+            },
+            {
+              id: "2",
+              name: "nixos",
+              status: "online",
+              os: "linux",
+              arch: "x86_64",
+              cpuCores: 12,
+              memoryMib: 32768,
+              diskFreeMib: "184525",
+              capabilities: ["nix"],
+              labels: ["workstation", "nix"],
+              maxConcurrency: 2,
+              paused: true,
+              acceptingWork: false,
+              lastHeartbeatAt: "2026-12-13T15:00:00.000Z",
+              revokedAt: null,
+            },
+            {
+              id: "3",
+              name: "macbook-m3",
+              status: "draining",
+              os: "darwin",
+              arch: "aarch64",
+              cpuCores: 10,
+              memoryMib: 24576,
+              diskFreeMib: "97280",
+              capabilities: ["nix"],
+              labels: ["darwin", "arm64"],
+              maxConcurrency: 2,
+              paused: false,
+              acceptingWork: false,
+              lastHeartbeatAt: "2026-12-13T15:00:00.000Z",
+              revokedAt: null,
+            },
+            {
+              id: "4",
+              name: "old-mini",
+              status: "revoked",
+              os: "linux",
+              arch: "x86_64",
+              cpuCores: 4,
+              memoryMib: 8192,
+              diskFreeMib: "22528",
+              capabilities: [],
+              labels: ["homelab"],
+              maxConcurrency: 1,
+              paused: false,
+              acceptingWork: false,
+              lastHeartbeatAt: "2026-12-10T15:00:00.000Z",
+              revokedAt: "2026-12-10T16:00:00.000Z",
+            },
+          ],
+        },
+        form: null,
+      },
+    });
+    assert.match(body, /Pair machine/);
+    assert.match(body, /action="\?\/togglePause"/);
+    assert.match(body, /action="\?\/drain"/);
+    assert.match(body, />Pause</);
+    assert.match(body, />Resume</);
+    assert.match(body, />Drain</);
+    assert.match(body, />Edit</);
+    assert.match(body, />Revoke</);
+    const oldMiniRow = body.slice(body.indexOf("old-mini"));
+    assert.match(oldMiniRow, />Revoked</);
+    assert.doesNotMatch(oldMiniRow, /action="\?\/togglePause"/);
+    assert.doesNotMatch(oldMiniRow, /action="\?\/drain"/);
+  });
+
+  it("displays the one-time pairing token reveal banner when pair action succeeds", () => {
+    const { body } = render(machinesPage, {
+      props: {
+        data: { pageTitle: "Machines", problem: null, workers: [] },
+        form: {
+          action: "pair",
+          ok: true,
+          pairing: {
+            tokenId: "42",
+            token: "grp_pair_test_token_12345",
+            expiresAt: new Date(Date.now() + 14 * 60 * 1000).toISOString(),
+            machineName: "homelab-3",
+          },
+        },
+      },
+    });
+    assert.match(body, /Create pairing token/);
+    assert.match(body, /grp_pair_test_token_12345/);
+    assert.match(body, /garimpo-worker run --name homelab-3/);
+    assert.match(body, /--token-file/);
+    assert.match(body, /Copy token/);
+    assert.match(body, /Dismiss/);
+  });
+
+  it("patches only edited worker settings and distinguishes clearing from omission", async (t) => {
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { Worker } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    /** @import * as Control from "../src/lib/proto/garimpo/v1/control" */
+    /**
+     * @param {Control.UpdateWorkerRequest} request
+     * @param {unknown} _metadata
+     * @param {unknown} _options
+     * @param {import("@grpc/grpc-js").requestCallback<Control.UpdateWorkerResponse>} reply
+     */
+    function update(request, _metadata, _options, reply) {
+      reply(null, { worker: Worker.create({ id: request.workerId }) });
+    }
+    const rpc = t.mock.method(control(), "updateWorker", update);
+
+    const fields = new URLSearchParams({
+      workerId: "7",
+      originalSlots: "2",
+      originalLabels: "nix, gpu",
+      maxConcurrency: "3",
+      labels: "nix,gpu",
+    });
+    const save = async () => {
+      const result = await machinesActions.update({
+        request: new Request("http://localhost/machines", { method: "POST", body: fields }),
+      });
+      assert.equal(result.ok, true);
+      return rpc.mock.calls.at(-1)?.arguments[0];
+    };
+    const slotsOnly = await save();
+    assert.equal(slotsOnly.workerId, 7n);
+    assert.equal(slotsOnly.maxConcurrency, 3);
+    assert.equal(slotsOnly.labels, undefined);
+
+    fields.set("maxConcurrency", "2");
+    fields.set("labels", "");
+    const clearLabels = await save();
+    assert.equal(clearLabels.maxConcurrency, undefined);
+    assert.deepEqual(clearLabels.labels, { labels: [] });
+  });
+
+  it("restores the submitted edit and its baseline on a server-rendered validation failure", () => {
+    const worker = {
+      id: "7",
+      name: "box",
+      status: "online",
+      maxConcurrency: 2,
+      labels: ["new"],
+      os: "linux",
+      arch: "x86_64",
+      capabilities: [],
+      lastHeartbeatAt: null,
+    };
+    const form = {
+      action: "update",
+      ok: false,
+      workerId: "7",
+      problem: "Invalid slots.",
+      fieldErrors: { maxConcurrency: "Invalid slots." },
+      values: { maxConcurrency: "257", labels: "old", originalSlots: "2", originalLabels: "old" },
+    };
+    const view = (status = "online") =>
+      render(machinesPage, {
+        props: { data: { workers: [{ ...worker, status }], problem: null }, form },
+      }).body;
+    assert.match(view(), /name="maxConcurrency"[^>]*value="257"/);
+    assert.match(view(), /name="originalLabels"[^>]*value="old"/);
+    assert.match(view(), /Invalid slots/);
+    for (const status of ["unknown", "revoked"]) {
+      assert.doesNotMatch(view(status), /action="\?\/(?:revoke|update|togglePause|drain)"/);
+    }
+  });
+
+  it("keeps a token valid through its last fractional second", () => {
+    const expires = "2026-12-13T15:00:00.500Z";
+    const before = new Date("2026-12-13T15:00:00.100Z");
+    assert.equal(machinesLib.formatExpiryCountdown(expires, before), "Expires in 1s");
+    assert.equal(machinesLib.formatExpiryCountdown(expires, new Date(expires)), "Expired");
+  });
+
+  it("validates machine names, labels, slots, and TTLs matching backend rules", () => {
+    assert.deepEqual(machinesLib.parseMachineName("homelab-3"), { ok: true, value: "homelab-3" });
+    assert.equal(machinesLib.parseMachineName("").ok, false);
+    assert.equal(machinesLib.parseMachineName("BAD_NAME").ok, false);
+
+    assert.deepEqual(machinesLib.parseLabelsInput(""), { ok: true, value: [] });
+    assert.deepEqual(machinesLib.parseLabelsInput("homelab, nix, gpu_0.1"), {
+      ok: true,
+      value: ["homelab", "nix", "gpu_0.1"],
+    });
+    assert.equal(machinesLib.parseLabelsInput("nix, nix").ok, false);
+    assert.equal(machinesLib.parseLabelsInput("BAD LABEL").ok, false);
+    for (const raw of [null, ",", "nix,,gpu", "x,".repeat(32) + "y", " ".repeat(2_113)]) {
+      assert.equal(machinesLib.parseLabelsInput(raw).ok, false);
+    }
+    const full = Array.from({ length: 32 }, (_, i) => String(i).padStart(64, "x"));
+    assert.deepEqual(machinesLib.parseLabelsInput(full.join(", ")), { ok: true, value: full });
+
+    assert.deepEqual(machinesLib.parseMaxConcurrency("1"), { ok: true, value: 1 });
+    assert.deepEqual(machinesLib.parseMaxConcurrency("256"), { ok: true, value: 256 });
+    assert.equal(machinesLib.parseMaxConcurrency("0").ok, false);
+    assert.equal(machinesLib.parseMaxConcurrency("257").ok, false);
+    assert.equal(machinesLib.parseMaxConcurrency("abc").ok, false);
+
+    assert.deepEqual(machinesLib.parsePairingTtlSeconds("15m"), { ok: true, value: 900 });
+    assert.deepEqual(machinesLib.parsePairingTtlSeconds("1h"), { ok: true, value: 3600 });
+    assert.deepEqual(machinesLib.parsePairingTtlSeconds("24h"), { ok: true, value: 86400 });
+    assert.equal(machinesLib.parsePairingTtlSeconds("0s").ok, false);
+    assert.equal(machinesLib.parsePairingTtlSeconds("25h").ok, false);
+  });
+
+  it("rejects invalid inputs in machines form actions with 400 and field errors", async () => {
+    /** @param {Record<string, string>} entries */
+    const makeEvent = (entries) => {
+      const formData = new FormData();
+      for (const [k, v] of Object.entries(entries)) {
+        formData.set(k, v);
+      }
+      return {
+        request: new Request("http://localhost/machines", { method: "POST", body: formData }),
+      };
+    };
+
+    const badPair = await machinesActions.pair(
+      makeEvent({ machineName: "BAD_NAME", labels: "nix", ttl: "15m" }),
+    );
+    assert.equal(badPair.status, 400);
+    assert.equal(badPair.data.action, "pair");
+    assert.equal(badPair.data.ok, false);
+
+    const badUpdate = await machinesActions.update(
+      makeEvent({ workerId: "7", maxConcurrency: "300", labels: "BAD LABEL" }),
+    );
+    assert.equal(badUpdate.status, 400);
+    assert.equal(badUpdate.data.action, "update");
+    assert.equal(badUpdate.data.ok, false);
+    assert.match(badUpdate.data.fieldErrors.maxConcurrency, /1 and 256/);
+    assert.match(badUpdate.data.fieldErrors.labels, /Invalid label/);
+
+    for (const labels of [undefined, new File(["nix"], "labels.txt")]) {
+      const payload = new FormData();
+      payload.set("workerId", "7");
+      payload.set("maxConcurrency", "4");
+      if (labels !== undefined) payload.set("labels", labels);
+      const rejected = await machinesActions.update({
+        request: new Request("http://localhost/machines", { method: "POST", body: payload }),
+      });
+      assert.equal(rejected.status, 400);
+      assert.match(rejected.data.fieldErrors.labels, /Expected a labels field/);
+    }
+
+    const badRevoke = await machinesActions.revoke(makeEvent({ workerId: "not-an-id" }));
+    assert.equal(badRevoke.status, 400);
+    assert.equal(badRevoke.data.action, "revoke");
   });
 });
