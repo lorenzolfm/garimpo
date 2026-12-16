@@ -1352,11 +1352,25 @@ async fn ingest_github_webhook_inner(
         },
     };
 
-    let shared = std::sync::Arc::new((delivery_id, event_name, parsed, trusted_senders.clone()));
+    let state_change = match &parsed {
+        project_config::ParsedWebhookEvent::Ignored(_) => {
+            project_config::parse_github_webhook_state_change(event_name.as_str(), payload)
+        },
+        project_config::ParsedWebhookEvent::Event(_) => None,
+    };
+
+    let shared = std::sync::Arc::new((
+        delivery_id,
+        event_name,
+        parsed,
+        state_change,
+        trusted_senders.clone(),
+    ));
     let (outcome, project_slug, superseded_events) = pool
         .write(async move |connection| {
             let shared = std::sync::Arc::clone(&shared);
-            let (delivery_id_ref, event_name_ref, parsed_ref, trusted_senders) = &*shared;
+            let (delivery_id_ref, event_name_ref, parsed_ref, state_change_ref, trusted_senders) =
+                &*shared;
             let recorded = database::queries::github_webhook_deliveries::record_delivery(
                 connection,
                 delivery_id_ref,
@@ -1382,6 +1396,11 @@ async fn ingest_github_webhook_inner(
 
             let event = match parsed_ref {
                 project_config::ParsedWebhookEvent::Ignored(reason) => {
+                    let project_slug = if let Some(change) = state_change_ref {
+                        apply_pr_state_change(connection, trusted_senders, change).await?
+                    } else {
+                        None
+                    };
                     tracing::info!(
                         delivery_id = delivery_id_ref.as_str(),
                         event = event_name_ref.as_str(),
@@ -1393,7 +1412,7 @@ async fn ingest_github_webhook_inner(
                             delivery_id: delivery_id_ref.as_str().to_owned(),
                             reason: reason.to_string(),
                         },
-                        None,
+                        project_slug,
                         Vec::new(),
                     ));
                 },
@@ -1603,6 +1622,34 @@ async fn ingest_github_webhook_inner(
             assert_eq!(create_input.project_id, project.id);
             assert!(is_github_triggered(create_input.trigger.event()));
 
+            if let project_config::WebhookEvent::Push(push) = event
+                && push.branch() != &*project.default_branch
+                && database::queries::ci_runs::branch_has_open_pull_request(
+                    connection,
+                    project.id,
+                    create_input.ref_name.as_str(),
+                )
+                .await?
+            {
+                tracing::info!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    project = project.slug.as_str(),
+                    project_id = *project.id,
+                    ref_name = create_input.ref_name.as_str(),
+                    head_sha = create_input.head_sha.as_str(),
+                    "ignored push webhook because branch has an open pull request"
+                );
+                return Ok((
+                    IngestWebhookOutcome::Ignored {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason: "branch has an open pull request".to_owned(),
+                    },
+                    project_slug,
+                    Vec::new(),
+                ));
+            }
+
             if let Some(existing_run_id) =
                 database::queries::ci_runs::find_matching_webhook_run(connection, &create_input)
                     .await?
@@ -1704,6 +1751,124 @@ async fn ingest_github_webhook_inner(
         | IngestWebhookOutcome::Rejected { .. } => {},
     }
     Ok((outcome, project_slug, superseded_events))
+}
+
+async fn find_matching_enabled_project(
+    connection: &mut database::ReadConnection<'_>,
+    raw_repo_id: std::num::NonZeroU64,
+    repo_url: &str,
+) -> Result<Option<database::queries::ci_projects::Project>, database::Error> {
+    let Ok(repo_id_i64) = i64::try_from(raw_repo_id.get()) else {
+        return Ok(None);
+    };
+    let Ok(repo_id) = database::types::PositiveBigint::try_from(repo_id_i64) else {
+        return Ok(None);
+    };
+    let Some(project) =
+        database::queries::ci_projects::find_project_by_github_repo_id(connection, repo_id).await?
+    else {
+        return Ok(None);
+    };
+    if !project.enabled {
+        return Ok(None);
+    }
+    let expected_repo_url = format!(
+        "https://github.com/{}/{}",
+        project.github_owner.as_str(),
+        project.github_repo.as_str()
+    );
+    if !repo_url.eq_ignore_ascii_case(&expected_repo_url) {
+        return Ok(None);
+    }
+    Ok(Some(project))
+}
+
+async fn apply_pr_state_change(
+    connection: &mut database::WriteConnection<'_>,
+    trusted_senders: &TrustedSenders,
+    change: &project_config::PullRequestStateChange,
+) -> Result<Option<database::types::ci::CiSlug>, database::Error> {
+    match change {
+        project_config::PullRequestStateChange::Closed { repository_id, repo_url, pr_number } => {
+            let Some(project) =
+                find_matching_enabled_project(connection, *repository_id, repo_url).await?
+            else {
+                return Ok(None);
+            };
+            if let Some(pr_num) = i32::try_from(pr_number.get())
+                .ok()
+                .and_then(|raw| database::types::PositiveInteger::try_from(raw).ok())
+            {
+                database::queries::ci_runs::close_open_pull_request(connection, project.id, pr_num)
+                    .await?;
+            }
+            Ok(Some(project.slug))
+        },
+        project_config::PullRequestStateChange::BranchDeleted {
+            repository_id,
+            repo_url,
+            branch,
+        } => {
+            let Some(project) =
+                find_matching_enabled_project(connection, *repository_id, repo_url).await?
+            else {
+                return Ok(None);
+            };
+            let branch_ref = format!("refs/heads/{branch}");
+            database::queries::ci_runs::close_open_pull_requests_for_branch(
+                connection,
+                project.id,
+                &branch_ref,
+            )
+            .await?;
+            Ok(Some(project.slug))
+        },
+        project_config::PullRequestStateChange::ReadyForReview(pr) => {
+            let Some(repository_id) = pr.repository_id() else {
+                return Ok(None);
+            };
+            let Some(project) =
+                find_matching_enabled_project(connection, repository_id, pr.repo_url()).await?
+            else {
+                return Ok(None);
+            };
+            if project.installation_id.is_none() || !pr.is_same_repository() {
+                return Ok(Some(project.slug));
+            }
+            let effective_trusted: Vec<&str> = match &project.trust_policy {
+                database::types::ci::TrustPolicy::TrustedAuthorsOnly { authors, .. } => authors
+                    .as_slice()
+                    .iter()
+                    .map(database::types::ci::GithubActor::as_str)
+                    .filter(|login| trusted_senders.contains_login(login))
+                    .collect(),
+                database::types::ci::TrustPolicy::AnyAuthor => Vec::new(),
+            };
+            if effective_trusted.is_empty() {
+                return Ok(Some(project.slug));
+            }
+            let webhook_event = project_config::WebhookEvent::PullRequest(pr.clone());
+            if project_config::evaluate_webhook_trust(&webhook_event, &effective_trusted, false)
+                != project_config::TrustCheck::Trusted
+            {
+                return Ok(Some(project.slug));
+            }
+            if let Some(pr_num) = i32::try_from(pr.number().get())
+                .ok()
+                .and_then(|raw| database::types::PositiveInteger::try_from(raw).ok())
+            {
+                let head_ref = pr.head_branch().map(|branch| format!("refs/heads/{branch}"));
+                database::queries::ci_runs::record_open_pull_request(
+                    connection,
+                    project.id,
+                    pr_num,
+                    head_ref.as_deref(),
+                )
+                .await?;
+            }
+            Ok(Some(project.slug))
+        },
+    }
 }
 
 async fn observe_webhook_ref(
@@ -2128,7 +2293,12 @@ mod tests {
                     created_at: now,
                     updated_at: now,
                 };
-                database::queries::ci_runs::JobCheckContext { project, run, job }
+                database::queries::ci_runs::JobCheckContext {
+                    project,
+                    run,
+                    job,
+                    covered_by_pull_request: false,
+                }
             };
 
         let cases = [
@@ -2362,6 +2532,7 @@ mod tests {
                     },
                 ),
             ],
+            covered_by_pull_request: false,
         };
         let (title, summary, text) = crate::github::run_check_run_output(&context);
         assert_eq!(title, "garimpo (push) / all: failed (1 timed out, 1/2 passed)");

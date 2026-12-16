@@ -92,6 +92,24 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
     ),
     (
+        "open pull request with a non-branch head ref",
+        "INSERT INTO github_open_pull_requests (project_id, pr_number, head_ref)
+         SELECT id, 1, 'refs/pull/1/head' FROM projects",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "open pull request with an empty branch name",
+        "INSERT INTO github_open_pull_requests (project_id, pr_number, head_ref)
+         SELECT id, 1, 'refs/heads/' FROM projects",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "open pull request with a zero PR number",
+        "INSERT INTO github_open_pull_requests (project_id, pr_number, head_ref)
+         SELECT id, 0, 'refs/heads/feat' FROM projects",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
         "pairing token expiring at creation",
         "INSERT INTO pairing_tokens (token_sha256, labels, created_at, expires_at, consumed_at)
          VALUES (decode(repeat('44', 32), 'hex'), ARRAY[]::text[], '2026-12-12 12:00:00+00',

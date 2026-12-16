@@ -415,6 +415,7 @@ pub enum PullRequestAction {
     Opened,
     Synchronize,
     Reopened,
+    ReadyForReview,
 }
 
 impl std::fmt::Display for PullRequestAction {
@@ -423,8 +424,24 @@ impl std::fmt::Display for PullRequestAction {
             Self::Opened => formatter.write_str("opened"),
             Self::Synchronize => formatter.write_str("synchronize"),
             Self::Reopened => formatter.write_str("reopened"),
+            Self::ReadyForReview => formatter.write_str("ready_for_review"),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullRequestStateChange {
+    Closed {
+        repository_id: std::num::NonZeroU64,
+        repo_url: String,
+        pr_number: std::num::NonZeroU64,
+    },
+    ReadyForReview(Box<PullRequestEvent>),
+    BranchDeleted {
+        repository_id: std::num::NonZeroU64,
+        repo_url: String,
+        branch: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -648,6 +665,21 @@ pub fn parse_github_webhook(
         "push" => parse_push_payload(payload),
         "pull_request" => parse_pull_request_payload(payload),
         _ => Ok(ParsedWebhookEvent::Ignored(IgnoreReason::UnsupportedEvent)),
+    }
+}
+
+#[must_use]
+pub fn parse_github_webhook_state_change(
+    event_name: &str,
+    payload: &[u8],
+) -> Option<PullRequestStateChange> {
+    if payload.len() > WEBHOOK_PAYLOAD_BYTES_MAX {
+        return None;
+    }
+    match event_name {
+        "push" => parse_push_branch_deleted(payload),
+        "pull_request" => parse_pull_request_state_change(payload),
+        _ => None,
     }
 }
 
@@ -885,34 +917,83 @@ fn parse_push_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParse
     })))
 }
 
-fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParseError> {
+fn parse_push_branch_deleted(payload: &[u8]) -> Option<PullRequestStateChange> {
     assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
-    let raw: RawPullRequestPayload = serde_json::from_slice(payload)
-        .map_err(|error| WebhookParseError::InvalidJson { message: error.to_string() })?;
-    let action = match raw.action.as_str() {
-        "opened" => PullRequestAction::Opened,
-        "synchronize" => PullRequestAction::Synchronize,
-        "reopened" => PullRequestAction::Reopened,
-        _ => return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::PullRequestActionIgnored)),
-    };
-    let pull_request = raw.pull_request.ok_or(WebhookParseError::MissingPullRequest)?;
-    if pull_request.draft {
-        return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::PullRequestDraft));
+    let raw: RawPushPayload = serde_json::from_slice(payload).ok()?;
+    let branch = raw.git_ref.strip_prefix(HEADS_REF_PREFIX)?;
+    if !(raw.deleted || raw.after.as_deref() == Some(ZERO_COMMIT_SHA)) {
+        return None;
     }
-    let number = match (raw.number, pull_request.number) {
-        (Some(top_level), Some(nested)) if top_level != nested => {
-            return Err(WebhookParseError::MismatchedPullRequestNumber { top_level, nested });
-        },
-        (Some(value), _) | (_, Some(value)) => std::num::NonZeroU64::new(value)
-            .ok_or(WebhookParseError::InvalidPullRequestNumber { value })?,
-        (None, None) => return Err(WebhookParseError::MissingPullRequestNumber),
-    };
-    let repo_url = extract_repo_url(raw.repository.as_ref())?;
+    if !crate::validate::is_valid_branch(branch) {
+        return None;
+    }
+    let repo_url = extract_repo_url(raw.repository.as_ref()).ok()?;
     let repository_id = extract_optional_repo_id(
         raw.repository.as_ref().and_then(|repo| repo.id),
         WebhookParseError::InvalidRepositoryId,
-    )?;
-    let sender_login = extract_optional_sender_login(raw.sender.as_ref())?;
+    )
+    .ok()??;
+    Some(PullRequestStateChange::BranchDeleted {
+        repository_id,
+        repo_url,
+        branch: branch.to_owned(),
+    })
+}
+
+fn parse_pull_request_state_change(payload: &[u8]) -> Option<PullRequestStateChange> {
+    assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
+    let raw: RawPullRequestPayload = serde_json::from_slice(payload).ok()?;
+    let pull_request = raw.pull_request?;
+    let pr_number = extract_pull_request_number(raw.number, pull_request.number).ok()?;
+    let repo_url = extract_repo_url(raw.repository.as_ref()).ok()?;
+    let repository_id = extract_optional_repo_id(
+        raw.repository.as_ref().and_then(|repo| repo.id),
+        WebhookParseError::InvalidRepositoryId,
+    )
+    .ok()??;
+    match (raw.action.as_str(), pull_request.draft) {
+        ("closed" | "converted_to_draft", _) | ("opened" | "synchronize" | "reopened", true) => {
+            Some(PullRequestStateChange::Closed { repository_id, repo_url, pr_number })
+        },
+        ("ready_for_review", false) => {
+            let pr = build_pull_request_event(
+                PullRequestAction::ReadyForReview,
+                pr_number,
+                repo_url,
+                Some(repository_id),
+                raw.sender.as_ref(),
+                pull_request,
+            )
+            .ok()?;
+            Some(PullRequestStateChange::ReadyForReview(Box::new(pr)))
+        },
+        _ => None,
+    }
+}
+
+fn extract_pull_request_number(
+    top_level: Option<u64>,
+    nested: Option<u64>,
+) -> Result<std::num::NonZeroU64, WebhookParseError> {
+    match (top_level, nested) {
+        (Some(top), Some(inner)) if top != inner => {
+            Err(WebhookParseError::MismatchedPullRequestNumber { top_level: top, nested: inner })
+        },
+        (Some(value), _) | (_, Some(value)) => std::num::NonZeroU64::new(value)
+            .ok_or(WebhookParseError::InvalidPullRequestNumber { value }),
+        (None, None) => Err(WebhookParseError::MissingPullRequestNumber),
+    }
+}
+
+fn build_pull_request_event(
+    action: PullRequestAction,
+    number: std::num::NonZeroU64,
+    repo_url: String,
+    repository_id: Option<std::num::NonZeroU64>,
+    sender: Option<&RawSender>,
+    pull_request: RawPullRequest,
+) -> Result<PullRequestEvent, WebhookParseError> {
+    let sender_login = extract_optional_sender_login(sender)?;
     let author_login = extract_optional_sender_login(pull_request.user.as_ref())?;
     let head = pull_request.head.ok_or(WebhookParseError::MissingPullRequestHead)?;
     let head_repo_id = extract_optional_repo_id(
@@ -951,7 +1032,7 @@ fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, Webh
     assert!(base.git_ref.len() <= crate::validate::BRANCH_MAX_LEN);
     assert_eq!(head.sha.len(), COMMIT_SHA_HEX_LEN);
     assert_ne!(head.sha, ZERO_COMMIT_SHA);
-    Ok(ParsedWebhookEvent::Event(WebhookEvent::PullRequest(Box::new(PullRequestEvent {
+    Ok(PullRequestEvent {
         repo_url,
         repository_id,
         head_repo_id,
@@ -964,7 +1045,38 @@ fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, Webh
         action,
         sender_login,
         author_login,
-    }))))
+    })
+}
+
+fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParseError> {
+    assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
+    let raw: RawPullRequestPayload = serde_json::from_slice(payload)
+        .map_err(|error| WebhookParseError::InvalidJson { message: error.to_string() })?;
+    let action = match raw.action.as_str() {
+        "opened" => PullRequestAction::Opened,
+        "synchronize" => PullRequestAction::Synchronize,
+        "reopened" => PullRequestAction::Reopened,
+        _ => return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::PullRequestActionIgnored)),
+    };
+    let pull_request = raw.pull_request.ok_or(WebhookParseError::MissingPullRequest)?;
+    if pull_request.draft {
+        return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::PullRequestDraft));
+    }
+    let number = extract_pull_request_number(raw.number, pull_request.number)?;
+    let repo_url = extract_repo_url(raw.repository.as_ref())?;
+    let repository_id = extract_optional_repo_id(
+        raw.repository.as_ref().and_then(|repo| repo.id),
+        WebhookParseError::InvalidRepositoryId,
+    )?;
+    let event = build_pull_request_event(
+        action,
+        number,
+        repo_url,
+        repository_id,
+        raw.sender.as_ref(),
+        pull_request,
+    )?;
+    Ok(ParsedWebhookEvent::Event(WebhookEvent::PullRequest(Box::new(event))))
 }
 
 fn extract_repo_url(repository: Option<&RawRepository>) -> Result<String, WebhookParseError> {

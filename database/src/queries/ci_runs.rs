@@ -10,6 +10,15 @@ use diesel::query_dsl::QueryDsl as _;
 pair_not_equal!(crate::schema::github_run_refs::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::github_ref_heads::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::github_ref_heads::table, crate::schema::github_run_refs::table);
+pair_not_equal!(crate::schema::github_open_pull_requests::table, crate::schema::runs::table);
+pair_not_equal!(
+    crate::schema::github_open_pull_requests::table,
+    crate::schema::github_ref_heads::table
+);
+pair_not_equal!(
+    crate::schema::github_open_pull_requests::table,
+    crate::schema::github_run_refs::table
+);
 
 pub const LEASE_TTL_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub const LEASE_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(1);
@@ -1402,10 +1411,287 @@ pub struct SupersededRun {
 struct WebhookRunRef {
     id: crate::types::RunId,
     project_id: crate::types::ProjectId,
+    trigger_event: crate::types::ci::RunTriggerEvent,
     ref_name: crate::types::ci::GitRefName,
     head_sha: crate::types::ci::GitCommit,
+    pr_number: Option<crate::types::PositiveInteger>,
     #[diesel(select_expression = crate::schema::projects::default_branch)]
     default_branch: crate::types::NonEmptyText,
+}
+
+const OPEN_PRS_PER_BRANCH_MAX: usize = 256;
+
+pub async fn branch_has_open_pull_request(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    branch_ref: &str,
+) -> Result<bool, crate::Error> {
+    assert!(branch_ref.starts_with("refs/heads/"));
+    let found: Vec<crate::types::PositiveInteger> = crate::schema::github_open_pull_requests::table
+        .filter(crate::schema::github_open_pull_requests::project_id.eq(project_id))
+        .filter(crate::schema::github_open_pull_requests::head_ref.eq(branch_ref))
+        .select(crate::schema::github_open_pull_requests::pr_number)
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
+        .await?;
+    Ok(!found.is_empty())
+}
+
+pub async fn record_open_pull_request(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    pr_number: crate::types::PositiveInteger,
+    head_ref: Option<&str>,
+) -> Result<(), crate::Error> {
+    let remembered: Option<String> = if head_ref.is_none() {
+        let pr_ref = format!("refs/pull/{}/head", *pr_number);
+        let found: Option<String> = crate::schema::github_ref_heads::table
+            .find((project_id, pr_ref.as_str()))
+            .select(crate::schema::github_ref_heads::source_ref)
+            .load_at_most_one(connection)
+            .await?;
+        found.filter(|source| source.starts_with("refs/heads/"))
+    } else {
+        None
+    };
+    let Some(resolved_ref) = head_ref.or(remembered.as_deref()) else {
+        return Ok(());
+    };
+    assert!(resolved_ref.starts_with("refs/heads/"));
+    upsert_open_pull_request(connection, project_id, pr_number, resolved_ref).await
+}
+
+async fn upsert_open_pull_request(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    pr_number: crate::types::PositiveInteger,
+    head_ref: &str,
+) -> Result<(), crate::Error> {
+    assert!(head_ref.starts_with("refs/heads/"));
+    diesel::insert_into(crate::schema::github_open_pull_requests::table)
+        .values((
+            crate::schema::github_open_pull_requests::project_id.eq(project_id),
+            crate::schema::github_open_pull_requests::pr_number.eq(pr_number),
+            crate::schema::github_open_pull_requests::head_ref.eq(head_ref),
+        ))
+        .on_conflict((
+            crate::schema::github_open_pull_requests::project_id,
+            crate::schema::github_open_pull_requests::pr_number,
+        ))
+        .do_update()
+        .set(
+            crate::schema::github_open_pull_requests::head_ref
+                .eq(diesel::upsert::excluded(crate::schema::github_open_pull_requests::head_ref)),
+        )
+        .execute_one(connection)
+        .await?;
+    Ok(())
+}
+
+pub async fn close_open_pull_request(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    pr_number: crate::types::PositiveInteger,
+) -> Result<(), crate::Error> {
+    diesel::delete(
+        crate::schema::github_open_pull_requests::table
+            .filter(crate::schema::github_open_pull_requests::project_id.eq(project_id))
+            .filter(crate::schema::github_open_pull_requests::pr_number.eq(pr_number)),
+    )
+    .execute_at_most(connection, 1)
+    .await?;
+    Ok(())
+}
+
+pub async fn close_open_pull_requests_for_branch(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    branch_ref: &str,
+) -> Result<(), crate::Error> {
+    assert!(branch_ref.starts_with("refs/heads/"));
+    diesel::delete(
+        crate::schema::github_open_pull_requests::table
+            .filter(crate::schema::github_open_pull_requests::project_id.eq(project_id))
+            .filter(crate::schema::github_open_pull_requests::head_ref.eq(branch_ref)),
+    )
+    .execute_at_most(connection, OPEN_PRS_PER_BRANCH_MAX)
+    .await?;
+    Ok(())
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+struct ProjectDefaultBranchRow {
+    default_branch: crate::types::NonEmptyText,
+}
+
+async fn project_default_branch(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+) -> Result<crate::types::NonEmptyText, crate::Error> {
+    let row: ProjectDefaultBranchRow = crate::schema::projects::table
+        .filter(crate::schema::projects::id.eq(project_id))
+        .select(ProjectDefaultBranchRow::as_select())
+        .load_one(connection)
+        .await?;
+    Ok(row.default_branch)
+}
+
+async fn is_push_run_covered_by_pr(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    ref_name: &crate::types::ci::GitRefName,
+    head_sha: &crate::types::ci::GitCommit,
+    default_branch: &str,
+) -> Result<bool, crate::Error> {
+    let default_ref = format!("refs/heads/{default_branch}");
+    if ref_name.as_str() == default_ref || !ref_name.as_str().starts_with("refs/heads/") {
+        return Ok(false);
+    }
+    let found: Vec<crate::types::RunId> = crate::schema::github_open_pull_requests::table
+        .inner_join(
+            crate::schema::runs::table.on(crate::schema::runs::project_id
+                .eq(crate::schema::github_open_pull_requests::project_id)
+                .and(
+                    crate::schema::runs::pr_number
+                        .eq(crate::schema::github_open_pull_requests::pr_number.nullable()),
+                )),
+        )
+        .filter(crate::schema::github_open_pull_requests::project_id.eq(project_id))
+        .filter(crate::schema::github_open_pull_requests::head_ref.eq(ref_name.as_str()))
+        .filter(
+            crate::schema::runs::trigger_event.eq(crate::types::ci::RunTriggerEvent::PullRequest),
+        )
+        .filter(crate::schema::runs::head_sha.eq(head_sha))
+        .select(crate::schema::runs::id)
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
+        .await?;
+    Ok(!found.is_empty())
+}
+
+async fn cancel_same_commit_push_runs_for_pr(
+    connection: &mut crate::WriteConnection<'_>,
+    replacing: &WebhookRunRef,
+    source_ref: &str,
+    pr_number: crate::types::PositiveInteger,
+) -> Result<Vec<SupersededRun>, crate::Error> {
+    assert_eq!(replacing.trigger_event, crate::types::ci::RunTriggerEvent::PullRequest);
+    assert!(source_ref.starts_with("refs/heads/"));
+    let Ok(push_ref_name) = crate::types::ci::GitRefName::parse(source_ref) else {
+        return Ok(Vec::new());
+    };
+    let now = connection.now();
+    let push_run_ids: Vec<crate::types::RunId> = crate::schema::runs::table
+        .filter(crate::schema::runs::project_id.eq(replacing.project_id))
+        .filter(crate::schema::runs::trigger_event.eq(crate::types::ci::RunTriggerEvent::Push))
+        .filter(crate::schema::runs::ref_name.eq(&push_ref_name))
+        .filter(crate::schema::runs::head_sha.eq(&replacing.head_sha))
+        .filter(
+            crate::schema::runs::state
+                .eq_any([crate::types::ci::RunState::Pending, crate::types::ci::RunState::Running]),
+        )
+        .select(crate::schema::runs::id)
+        .order(crate::schema::runs::id.asc())
+        .load_up_to(connection, SUPERSEDED_RUNS_MAX)
+        .await?;
+    if push_run_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let summary = crate::types::ci::SummaryMarkdown::parse(format!(
+        "Superseded by run #{} for pull request #{}.",
+        *replacing.id, *pr_number,
+    ))
+    .unwrap_or_else(|error| unreachable!("PR superseded summary is short text: {error}"));
+    let mut superseded = Vec::with_capacity(push_run_ids.len());
+    for push_run_id in push_run_ids {
+        let Some(run_row) = crate::schema::runs::table
+            .filter(crate::schema::runs::id.eq(push_run_id))
+            .select(RunRow::as_select())
+            .for_update()
+            .load_at_most_one(connection)
+            .await?
+        else {
+            continue;
+        };
+        if !matches!(
+            run_row.state,
+            crate::types::ci::RunState::Pending | crate::types::ci::RunState::Running
+        ) {
+            continue;
+        }
+        let cancelled_rows: Vec<JobRow> = diesel::update(
+            crate::schema::jobs::table
+                .filter(crate::schema::jobs::run_id.eq(push_run_id))
+                .filter(crate::schema::jobs::state.eq(crate::types::ci::JobState::Queued)),
+        )
+        .set((
+            crate::schema::jobs::state.eq(crate::types::ci::JobState::Cancelled),
+            crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
+            crate::schema::jobs::finished_at.eq(Some(now.get())),
+            crate::schema::jobs::summary_markdown.eq(Some(&summary)),
+            crate::schema::jobs::updated_at.eq(now),
+        ))
+        .returning(JobRow::as_select())
+        .get_at_most(connection, RUN_JOBS_MAX)
+        .await?;
+        let newly_cancelled: Vec<JobRecord> =
+            cancelled_rows.into_iter().map(JobRecord::from_row).collect::<Result<_, _>>()?;
+        for job in &newly_cancelled {
+            assert!(
+                matches!(job.lifecycle, JobLifecycle::Cancelled { leased_by: None, .. }),
+                "superseded queued push job {} must not have been leased",
+                *job.id,
+            );
+        }
+        let job_rows: Vec<JobRow> = crate::schema::jobs::table
+            .filter(crate::schema::jobs::run_id.eq(push_run_id))
+            .select(JobRow::as_select())
+            .order(crate::schema::jobs::id.asc())
+            .load_at_most(connection, RUN_JOBS_MAX)
+            .await?;
+        let jobs: Vec<JobRecord> =
+            job_rows.into_iter().map(JobRecord::from_row).collect::<Result<_, _>>()?;
+        let any_active = jobs.iter().any(|job| {
+            matches!(
+                job.lifecycle.state(),
+                crate::types::ci::JobState::Queued
+                    | crate::types::ci::JobState::Leased
+                    | crate::types::ci::JobState::Running
+                    | crate::types::ci::JobState::Stopping
+            )
+        });
+        if !any_active {
+            let next_version = next_run_version(run_row.version)?;
+            let updated_run_row: RunRow = diesel::update(
+                crate::schema::runs::table
+                    .filter(crate::schema::runs::id.eq(push_run_id))
+                    .filter(crate::schema::runs::version.eq(run_row.version)),
+            )
+            .set((
+                crate::schema::runs::state.eq(crate::types::ci::RunState::Cancelled),
+                crate::schema::runs::cancel_reason
+                    .eq(Some(crate::types::ci::RunCancelReason::Superseded)),
+                crate::schema::runs::finished_at.eq(Some(now.get())),
+                crate::schema::runs::version.eq(next_version),
+                crate::schema::runs::updated_at.eq(now),
+            ))
+            .returning(RunRow::as_select())
+            .get_one(connection)
+            .await?;
+            notify_run_changed(connection, push_run_id).await?;
+            superseded.push(SupersededRun {
+                run: Box::new(RunWithJobs { run: RunRecord::from_row(updated_run_row)?, jobs }),
+                newly_cancelled,
+            });
+        } else if !newly_cancelled.is_empty() {
+            let updated_run_row = update_run_version_locked(connection, &run_row).await?;
+            notify_run_changed(connection, push_run_id).await?;
+            superseded.push(SupersededRun {
+                run: Box::new(RunWithJobs { run: RunRecord::from_row(updated_run_row)?, jobs }),
+                newly_cancelled,
+            });
+        }
+    }
+    Ok(superseded)
 }
 
 async fn record_webhook_ref(
@@ -1494,6 +1780,12 @@ pub async fn observe_webhook_ref(
         };
     let source = source_ref.or(remembered_source.as_deref()).unwrap_or(event_ref);
     record_webhook_ref(connection, &replacing, event_ref, source).await?;
+    if replacing.trigger_event == crate::types::ci::RunTriggerEvent::PullRequest
+        && let Some(pr_number) = replacing.pr_number
+        && source.starts_with("refs/heads/")
+    {
+        upsert_open_pull_request(connection, replacing.project_id, pr_number, source).await?;
+    }
     let default_ref = format!("refs/heads/{}", &*replacing.default_branch);
     if source == default_ref {
         return Ok(Vec::new());
@@ -1587,6 +1879,14 @@ pub async fn observe_webhook_ref(
             );
         }
         superseded.push(SupersededRun { run, newly_cancelled });
+    }
+    if replacing.trigger_event == crate::types::ci::RunTriggerEvent::PullRequest
+        && let Some(pr_number) = replacing.pr_number
+        && source.starts_with("refs/heads/")
+    {
+        superseded.extend(
+            cancel_same_commit_push_runs_for_pr(connection, &replacing, source, pr_number).await?,
+        );
     }
     Ok(superseded)
 }
@@ -2109,6 +2409,7 @@ pub async fn renew_lease(
 pub enum ReportEvalJobsOutcome {
     Inserted { jobs: Vec<JobRecord>, run: Box<RunRecord> },
     AlreadyReported { jobs: Vec<JobRecord>, run: Box<RunRecord> },
+    Superseded { run: Box<RunRecord> },
     StaleLease,
     NotEvalJob,
     InvalidDag,
@@ -2161,6 +2462,7 @@ fn match_idempotent_eval_jobs(
 struct JobReconcileRow {
     id: crate::types::JobId,
     name: crate::types::ci::JobName,
+    kind: crate::types::ci::JobKind,
     depends_on: crate::types::ci::JobDependencies,
     state: crate::types::ci::JobState,
     github_check_run_id: Option<crate::types::PositiveBigint>,
@@ -2244,6 +2546,21 @@ pub async fn report_eval_jobs(
     };
     if eval_row.kind != crate::types::ci::JobKind::NixEval {
         return Ok(ReportEvalJobsOutcome::NotEvalJob);
+    }
+    if run_row.trigger_event == crate::types::ci::RunTriggerEvent::Push {
+        let default_branch = project_default_branch(connection, run_row.project_id).await?;
+        if is_push_run_covered_by_pr(
+            connection,
+            run_row.project_id,
+            &run_row.ref_name,
+            &run_row.head_sha,
+            &default_branch,
+        )
+        .await?
+        {
+            let run = RunRecord::from_row(run_row)?;
+            return Ok(ReportEvalJobsOutcome::Superseded { run: Box::new(run) });
+        }
     }
     let existing_rows: Vec<JobRow> = crate::schema::jobs::table
         .filter(crate::schema::jobs::run_id.eq(eval_row.run_id))
@@ -3464,10 +3781,45 @@ async fn reconcile_run_state_locked(
         notify_run_changed(connection, run_id).await?;
         return Ok((RunRecord::from_row(updated)?, cascade_cancelled));
     }
-    let final_state = if jobs.iter().all(|job| job.state == crate::types::ci::JobState::Succeeded) {
-        crate::types::ci::RunState::Succeeded
+    let any_failed = jobs.iter().any(|job| {
+        matches!(
+            job.state,
+            crate::types::ci::JobState::Failed
+                | crate::types::ci::JobState::TimedOut
+                | crate::types::ci::JobState::WorkerLost
+                | crate::types::ci::JobState::Crashed
+                | crate::types::ci::JobState::Incomplete
+                | crate::types::ci::JobState::Preempted
+        )
+    });
+    let all_succeeded = jobs.iter().all(|job| job.state == crate::types::ci::JobState::Succeeded);
+    let (final_state, cancel_reason) = if all_succeeded {
+        let eval_only_superseded = run_row.trigger_event == crate::types::ci::RunTriggerEvent::Push
+            && jobs.len() == 1
+            && jobs[0].kind == crate::types::ci::JobKind::NixEval
+            && {
+                let default_branch = project_default_branch(connection, run_row.project_id).await?;
+                is_push_run_covered_by_pr(
+                    connection,
+                    run_row.project_id,
+                    &run_row.ref_name,
+                    &run_row.head_sha,
+                    &default_branch,
+                )
+                .await?
+            };
+        if eval_only_superseded {
+            (
+                crate::types::ci::RunState::Cancelled,
+                Some(crate::types::ci::RunCancelReason::Superseded),
+            )
+        } else {
+            (crate::types::ci::RunState::Succeeded, None)
+        }
+    } else if !any_failed && run_row.trigger_event == crate::types::ci::RunTriggerEvent::Push {
+        (crate::types::ci::RunState::Cancelled, Some(crate::types::ci::RunCancelReason::Superseded))
     } else {
-        crate::types::ci::RunState::Failed
+        (crate::types::ci::RunState::Failed, None)
     };
     let updated: RunRow = diesel::update(
         crate::schema::runs::table
@@ -3477,6 +3829,7 @@ async fn reconcile_run_state_locked(
     )
     .set((
         crate::schema::runs::state.eq(final_state),
+        crate::schema::runs::cancel_reason.eq(cancel_reason),
         crate::schema::runs::finished_at.eq(Some(now.get())),
         crate::schema::runs::version.eq(next_version),
         crate::schema::runs::root_flake_has_x86_64_linux_checks.eq(next_flake_checks),
@@ -3871,6 +4224,7 @@ pub struct RunCheckContext {
     pub project: crate::queries::ci_projects::Project,
     pub run: RunRecord,
     pub jobs: Vec<JobRecord>,
+    pub covered_by_pull_request: bool,
 }
 
 pub async fn get_run_check_context(
@@ -3883,7 +4237,22 @@ pub async fn get_run_check_context(
     let project =
         crate::queries::ci_projects::get_project(connection, run_with_jobs.run.project_id).await?;
     assert_eq!(project.id, run_with_jobs.run.project_id);
-    Ok(Some(RunCheckContext { project, run: run_with_jobs.run, jobs: run_with_jobs.jobs }))
+    let covered_by_pull_request = run_with_jobs.run.trigger.event()
+        == crate::types::ci::RunTriggerEvent::Push
+        && is_push_run_covered_by_pr(
+            connection,
+            run_with_jobs.run.project_id,
+            &run_with_jobs.run.ref_name,
+            &run_with_jobs.run.head_sha,
+            &project.default_branch,
+        )
+        .await?;
+    Ok(Some(RunCheckContext {
+        project,
+        run: run_with_jobs.run,
+        jobs: run_with_jobs.jobs,
+        covered_by_pull_request,
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3891,6 +4260,7 @@ pub struct JobCheckContext {
     pub project: crate::queries::ci_projects::Project,
     pub run: RunRecord,
     pub job: JobRecord,
+    pub covered_by_pull_request: bool,
 }
 
 pub async fn get_job_check_context(
@@ -3913,7 +4283,16 @@ pub async fn get_job_check_context(
         .await?;
     let run = RunRecord::from_row(run_row)?;
     let project = crate::queries::ci_projects::get_project(connection, run.project_id).await?;
-    Ok(Some(JobCheckContext { project, run, job }))
+    let covered_by_pull_request = run.trigger.event() == crate::types::ci::RunTriggerEvent::Push
+        && is_push_run_covered_by_pr(
+            connection,
+            run.project_id,
+            &run.ref_name,
+            &run.head_sha,
+            &project.default_branch,
+        )
+        .await?;
+    Ok(Some(JobCheckContext { project, run, job, covered_by_pull_request }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

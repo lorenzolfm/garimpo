@@ -643,6 +643,17 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::PositiveInteger;
+
+    github_open_pull_requests (project_id, pr_number) {
+        project_id -> Int8,
+        pr_number -> PositiveInteger,
+        head_ref -> Text,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::GitCommit;
 
     github_ref_heads (project_id, ref_name) {
@@ -1247,6 +1258,7 @@ diesel::joinable!(admin_user_totps -> admin_user_totp_enrolments (enrolment_id))
 diesel::joinable!(admin_user_totps -> admin_users (admin_user_id));
 diesel::joinable!(cron_runs -> crons (key));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
+diesel::joinable!(github_open_pull_requests -> projects (project_id));
 diesel::joinable!(github_ref_heads -> projects (project_id));
 diesel::joinable!(github_run_refs -> runs (run_id));
 diesel::joinable!(insights -> projects (project_id));
