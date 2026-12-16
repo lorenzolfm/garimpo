@@ -1003,6 +1003,34 @@ pub async fn list_git_projects_needing_github_resolution(
         .collect())
 }
 
+pub async fn list_enabled_git_projects_for_config_sync(
+    connection: &mut crate::ReadConnection<'_>,
+    filter_ids: Option<&[crate::types::ProjectId]>,
+) -> Result<Vec<Project>, crate::Error> {
+    if let Some(ids) = filter_ids {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        assert!(
+            ids.len() <= usize::from(DECLARED_PROJECTS_MAX),
+            "list_enabled_git_projects_for_config_sync exceeded DECLARED_PROJECTS_MAX"
+        );
+    }
+    let mut query = crate::schema::projects::table
+        .filter(crate::schema::projects::managed_in_git.is_not_null())
+        .filter(crate::schema::projects::enabled.eq(true))
+        .filter(crate::schema::projects::installation_id.is_not_null())
+        .select(ProjectRow::as_select())
+        .order(crate::schema::projects::id.asc())
+        .into_boxed();
+    if let Some(ids) = filter_ids {
+        query = query.filter(crate::schema::projects::id.eq_any(ids));
+    }
+    let rows: Vec<ProjectRow> = query.load_at_most(connection, DECLARED_PROJECTS_MAX).await?;
+    assert!(rows.len() <= usize::from(DECLARED_PROJECTS_MAX));
+    rows.into_iter().map(Project::from_row).collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectSecretMeta {
     pub id: crate::types::ProjectSecretId,
