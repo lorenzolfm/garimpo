@@ -1,17 +1,4 @@
-import type { WorkerStatusName } from "$lib/machines";
-
-export type InsightMetricName =
-  | "run_duration_p50"
-  | "run_duration_p95"
-  | "job_duration_p50"
-  | "job_duration_p95"
-  | "queue_wait_p50"
-  | "queue_wait_p95"
-  | "worker_utilisation"
-  | "failure_rate"
-  | "infra_failure_rate"
-  | "code_failure_rate"
-  | "flaky_rate";
+import { parseMachineName, type WorkerStatusName } from "./machines.ts";
 
 export const INSIGHT_STATES = Object.freeze([
   "open",
@@ -23,8 +10,111 @@ export const INSIGHT_STATES = Object.freeze([
 
 export type InsightStateName = (typeof INSIGHT_STATES)[number];
 
+export type InsightScopeKind = "project" | "check" | "machine";
+
 export type InsightScopeView =
   { kind: "project" } | { kind: "check"; name: string } | { kind: "machine"; name: string };
+
+const ALL_SCOPE_KINDS = ["project", "check", "machine"] as const;
+const METRIC_SCOPES = {
+  job_duration_p95: ALL_SCOPE_KINDS,
+  job_duration_p50: ALL_SCOPE_KINDS,
+  run_duration_p95: ["project"],
+  run_duration_p50: ["project"],
+  queue_wait_p95: ALL_SCOPE_KINDS,
+  queue_wait_p50: ALL_SCOPE_KINDS,
+  worker_utilisation: ["machine"],
+  failure_rate: ALL_SCOPE_KINDS,
+  infra_failure_rate: ALL_SCOPE_KINDS,
+  code_failure_rate: ALL_SCOPE_KINDS,
+  flaky_rate: ALL_SCOPE_KINDS,
+} as const satisfies Record<string, readonly InsightScopeKind[]>;
+
+export type InsightMetricName = keyof typeof METRIC_SCOPES;
+
+export type InsightTarget = {
+  [M in InsightMetricName]: {
+    metric: M;
+    scope: Extract<InsightScopeView, { kind: (typeof METRIC_SCOPES)[M][number] }>;
+  };
+}[InsightMetricName];
+
+export const ALL_INSIGHT_METRICS = Object.freeze(
+  Object.keys(METRIC_SCOPES).filter(isInsightMetricName),
+);
+
+export type ScopeOption = {
+  value: string;
+  label: string;
+  kind: InsightScopeKind;
+};
+
+export function isInsightMetricName(raw: string): raw is InsightMetricName {
+  return Object.hasOwn(METRIC_SCOPES, raw);
+}
+
+export function allowedScopeKindsForMetric(metric: InsightMetricName): readonly InsightScopeKind[] {
+  return METRIC_SCOPES[metric];
+}
+
+export function isInsightTarget(target: {
+  metric: InsightMetricName;
+  scope: InsightScopeView;
+}): target is InsightTarget {
+  return metricAllowsScopeKind(target.metric, target.scope.kind);
+}
+
+export function metricAllowsScopeKind(metric: InsightMetricName, kind: InsightScopeKind): boolean {
+  return allowedScopeKindsForMetric(metric).includes(kind);
+}
+
+export function parseInsightScope(raw: string): InsightScopeView | null {
+  const trimmed = raw.trim();
+  if (trimmed === "project") {
+    return { kind: "project" };
+  }
+  if (trimmed.startsWith("check:")) {
+    const name = parseCheckName(trimmed.slice("check:".length));
+    return name === null ? null : { kind: "check", name };
+  }
+  if (trimmed.startsWith("machine:")) {
+    const name = parseMachineName(trimmed.slice("machine:".length));
+    return name.ok ? { kind: "machine", name: name.value } : null;
+  }
+  return null;
+}
+
+export function buildScopeOptions(
+  metric: InsightMetricName,
+  projectSlug: string,
+  checkNames: readonly string[],
+  machineNames: readonly string[],
+): ScopeOption[] {
+  const allowed = allowedScopeKindsForMetric(metric);
+  const options: ScopeOption[] = [];
+  if (allowed.includes("check")) {
+    const seenChecks = new Set<string>();
+    for (const name of checkNames) {
+      if (name.length > 0 && !seenChecks.has(name)) {
+        seenChecks.add(name);
+        options.push({ value: `check:${name}`, label: `check:${name}`, kind: "check" });
+      }
+    }
+  }
+  if (allowed.includes("machine")) {
+    const seenMachines = new Set<string>();
+    for (const name of machineNames) {
+      if (name.length > 0 && !seenMachines.has(name)) {
+        seenMachines.add(name);
+        options.push({ value: `machine:${name}`, label: `machine:${name}`, kind: "machine" });
+      }
+    }
+  }
+  if (allowed.includes("project")) {
+    options.push({ value: "project", label: `project:${projectSlug}`, kind: "project" });
+  }
+  return options;
+}
 
 export type InsightEvaluationView = {
   resultValue: number;
@@ -153,6 +243,7 @@ export type PerformancePageState =
       kind: "performance_error";
       projects: NonEmptyPerformanceProjects;
       selectedSlug: string;
+      unknownRequestedSlug?: string | null;
       selectedCheck: string | null;
       problem: string;
     }
@@ -160,6 +251,7 @@ export type PerformancePageState =
       kind: "ready";
       projects: NonEmptyPerformanceProjects;
       selectedSlug: string;
+      unknownRequestedSlug?: string | null;
       selectedCheck: string | null;
       performance: ProjectPerformanceView;
     };
