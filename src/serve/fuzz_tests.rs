@@ -1322,7 +1322,7 @@ async fn fuzz_results_group_recurring_crashes_compare_previous_run_and_acknowled
 
     let grouped = &project_fuzzing.unacknowledged_crashes[0];
     assert_eq!(grouped.target_name, "cbor_reader");
-    assert_eq!(grouped.kind, "panic");
+    assert_eq!(grouped.kind, i32::from(crate::proto::CrashKind::Panic));
     assert_eq!(grouped.occurrence_count, 2);
     assert_eq!(grouped.latest_run_id, run_two.id);
     assert!(grouped.acknowledged_at.is_none());
@@ -1335,9 +1335,10 @@ async fn fuzz_results_group_recurring_crashes_compare_previous_run_and_acknowled
         .unwrap()
         .into_inner();
     assert_eq!(report.target_name, "cbor_reader");
+    assert_eq!(report.kind, i32::from(crate::proto::CrashKind::Panic));
     assert_eq!(report.commit_sha, TEST_HEAD_SHA);
-    assert!(report.has_payload);
-    assert!(!report.group_acknowledged);
+    assert!(report.payload_preview.is_some());
+    assert!(report.group_acknowledged_at.is_none());
     assert_eq!(report.occurrences.len(), 2);
     assert!(report.stack_lines.iter().any(|line| line.contains("decode_header")));
     assert!(report.reproducer_command.starts_with("cargo fuzz run 'cbor_reader' "));
@@ -1377,7 +1378,6 @@ async fn fuzz_results_group_recurring_crashes_compare_previous_run_and_acknowled
         .await
         .unwrap()
         .into_inner();
-    assert!(report_after_ack.group_acknowledged);
     assert!(report_after_ack.group_acknowledged_at.is_some());
     assert!(report_after_ack.occurrences.iter().all(|occ| occ.acknowledged_at.is_some()));
 

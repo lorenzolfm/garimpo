@@ -589,8 +589,10 @@ pub async fn acknowledge_crash_with_group(
                     })
                     .map(|item| item.id)
                     .collect();
-                database::queries::fuzz::acknowledge_crashes_by_ids(connection, &matching_ids)
-                    .await?;
+                let updated =
+                    database::queries::fuzz::acknowledge_crashes_by_ids(connection, &matching_ids)
+                        .await?;
+                assert!(updated <= matching_ids.len());
             }
             let Some(artifact) =
                 database::queries::runs::acknowledge_crash(connection, artifact_public_id).await?

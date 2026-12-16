@@ -1,6 +1,8 @@
 import type {
   CrashGroupView,
+  CrashKindName,
   CrashOccurrenceView,
+  CrashPayloadPreviewView,
   CrashReportView,
   FuzzJobCrashRefView,
   FuzzJobSummaryView,
@@ -11,10 +13,11 @@ import type {
   ProjectHeaderView,
   TargetLastRunView,
 } from "$lib/fuzz";
-import type { DomainProject, Target } from "$lib/proto/garimpo/v1/projects";
+import type { DomainProject } from "$lib/proto/garimpo/v1/projects";
 import type {
   CrashGroup,
   CrashOccurrence,
+  CrashPayloadPreview,
   FuzzJobCrashRef,
   FuzzJobSummary,
   FuzzMetrics,
@@ -25,12 +28,15 @@ import type {
   PreviousFuzzRun,
   TargetLastRun,
 } from "$lib/proto/garimpo/v1/runs";
+import { CrashKind } from "$lib/proto/garimpo/v1/runs";
 import { JobState, ProjectMode, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
 import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
-import { InvalidResponseError, projects, runs, unary } from "$lib/server/grpc";
+import { InvalidResponseError, runs, unary } from "$lib/server/grpc";
 
 const ARTIFACT_PAYLOAD_BYTES_MAX = 16_777_216;
+const ARTIFACT_CHUNKS_MAX = 4_096;
 const ARTIFACT_DOWNLOAD_TIMEOUT_MS = 30_000;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 function iso(timestamp: Timestamp | undefined): string | null {
   return timestamp === undefined ? null : Timestamp.toDate(timestamp).toISOString();
@@ -41,15 +47,61 @@ function enumName(names: object, value: number): string {
   return typeof name === "string" ? name.toLowerCase() : `unknown(${value})`;
 }
 
-function bigintToNumber(value: bigint | undefined): number | null {
-  if (value === undefined) {
-    return null;
+function nonNegativeBigintToNumber(value: bigint, field: string): number {
+  if (value < 0n || value > MAX_SAFE_BIGINT) {
+    throw new InvalidResponseError(`${field} out of safe range: ${value.toString()}`);
   }
   return Number(value);
 }
 
+function optionalNonNegativeBigint(value: bigint | undefined, field: string): number | null {
+  if (value === undefined) {
+    return null;
+  }
+  return nonNegativeBigintToNumber(value, field);
+}
+
+function crashKindName(kind: CrashKind): CrashKindName {
+  switch (kind) {
+    case CrashKind.PANIC:
+      return "panic";
+    case CrashKind.ASAN:
+      return "asan";
+    case CrashKind.OOM:
+      return "oom";
+    case CrashKind.TIMEOUT:
+      return "timeout";
+    case CrashKind.LEAK:
+      return "leak";
+    case CrashKind.SLOW_UNIT:
+      return "slow_unit";
+    case CrashKind.CRASH:
+      return "crash";
+    default:
+      throw new InvalidResponseError(`Unexpected CrashKind value: ${String(kind)}`);
+  }
+}
+
+function projectVisibility(visibility: ProjectVisibility): "public" | "private" {
+  switch (visibility) {
+    case ProjectVisibility.PUBLIC:
+      return "public";
+    case ProjectVisibility.PRIVATE:
+      return "private";
+    default:
+      throw new InvalidResponseError(`Unexpected ProjectVisibility value: ${String(visibility)}`);
+  }
+}
+
 function projectMode(mode: ProjectMode): "gate" | "shadow" {
-  return mode === ProjectMode.SHADOW ? "shadow" : "gate";
+  switch (mode) {
+    case ProjectMode.GATE:
+      return "gate";
+    case ProjectMode.SHADOW:
+      return "shadow";
+    default:
+      throw new InvalidResponseError(`Unexpected ProjectMode value: ${String(mode)}`);
+  }
 }
 
 export function domainProjectHeaderView(project: DomainProject): ProjectHeaderView {
@@ -59,7 +111,7 @@ export function domainProjectHeaderView(project: DomainProject): ProjectHeaderVi
     slug: project.slug,
     repository: `${project.githubOwner}/${project.githubRepo}`,
     defaultBranch: project.defaultBranch,
-    visibility: project.visibility === ProjectVisibility.PRIVATE ? "private" : "public",
+    visibility: projectVisibility(project.visibility),
     mode: projectMode(project.mode),
     enabled: project.enabled,
     managedInGit: project.managedInGit,
@@ -69,13 +121,13 @@ export function domainProjectHeaderView(project: DomainProject): ProjectHeaderVi
 function fuzzMetricsView(metrics: FuzzMetrics | undefined): FuzzMetricsView {
   return {
     crashesFound: metrics?.crashesFound ?? 0,
-    executions: bigintToNumber(metrics?.executions),
-    execsPerSec: bigintToNumber(metrics?.execsPerSec),
-    coverageEdges: bigintToNumber(metrics?.coverageEdges),
-    features: bigintToNumber(metrics?.features),
-    corpusFiles: bigintToNumber(metrics?.corpusFiles),
-    corpusTotalBytes: bigintToNumber(metrics?.corpusTotalBytes),
-    peakRssMb: bigintToNumber(metrics?.peakRssMb),
+    executions: optionalNonNegativeBigint(metrics?.executions, "executions"),
+    execsPerSec: optionalNonNegativeBigint(metrics?.execsPerSec, "execs_per_sec"),
+    coverageEdges: optionalNonNegativeBigint(metrics?.coverageEdges, "coverage_edges"),
+    features: optionalNonNegativeBigint(metrics?.features, "features"),
+    corpusFiles: optionalNonNegativeBigint(metrics?.corpusFiles, "corpus_files"),
+    corpusTotalBytes: optionalNonNegativeBigint(metrics?.corpusTotalBytes, "corpus_total_bytes"),
+    peakRssMb: optionalNonNegativeBigint(metrics?.peakRssMb, "peak_rss_mb"),
   };
 }
 
@@ -96,9 +148,9 @@ function fuzzJobCrashRefView(crash: FuzzJobCrashRef): FuzzJobCrashRefView {
   return {
     artifactPublicId: crash.artifactPublicId,
     signature: crash.signature,
-    kind: crash.kind,
+    kind: crashKindName(crash.kind),
     filename: crash.filename,
-    sizeBytes: Number(crash.sizeBytes),
+    sizeBytes: nonNegativeBigintToNumber(crash.sizeBytes, "size_bytes"),
     sha256Hex: crash.sha256Hex,
     errorSummary: crash.errorSummary ?? null,
     acknowledgedAt: iso(crash.acknowledgedAt),
@@ -158,13 +210,13 @@ function crashGroupView(group: CrashGroup): CrashGroupView {
   return {
     signature: group.signature,
     targetName: group.targetName,
-    kind: group.kind,
+    kind: crashKindName(group.kind),
     latestArtifactPublicId: group.latestArtifactPublicId,
     latestRunId: group.latestRunId.toString(),
     latestJobId: group.latestJobId.toString(),
     latestCommitSha: group.latestCommitSha,
     filename: group.filename,
-    sizeBytes: Number(group.sizeBytes),
+    sizeBytes: nonNegativeBigintToNumber(group.sizeBytes, "size_bytes"),
     sha256Hex: group.sha256Hex,
     errorSummary: group.errorSummary ?? null,
     occurrenceCount: group.occurrenceCount,
@@ -197,6 +249,19 @@ export function projectFuzzingView(response: GetProjectFuzzingResponse): Project
   };
 }
 
+function crashPayloadPreviewView(
+  preview: CrashPayloadPreview | undefined,
+): CrashPayloadPreviewView | null {
+  if (preview === undefined) {
+    return null;
+  }
+  return {
+    hexDump: preview.hexDump,
+    base64: preview.base64,
+    shownBytes: nonNegativeBigintToNumber(preview.shownBytes, "payload_preview.shown_bytes"),
+  };
+}
+
 export function crashReportView(response: GetCrashReportResponse): CrashReportView {
   if (response.project === undefined) {
     throw new InvalidResponseError("GetCrashReport returned no project");
@@ -208,7 +273,7 @@ export function crashReportView(response: GetCrashReportResponse): CrashReportVi
     project: domainProjectHeaderView(response.project),
     artifactPublicId: response.artifact.publicId,
     relativePath: response.artifact.relativePath,
-    sizeBytes: Number(response.artifact.sizeBytes),
+    sizeBytes: nonNegativeBigintToNumber(response.artifact.sizeBytes, "artifact.size_bytes"),
     acknowledgedAt: iso(response.artifact.acknowledgedAt),
     createdAt: iso(response.artifact.createdAt),
     runId: response.runId.toString(),
@@ -218,38 +283,18 @@ export function crashReportView(response: GetCrashReportResponse): CrashReportVi
     targetName: response.targetName,
     commitSha: response.commitSha,
     commitUrl: response.commitUrl,
-    kind: response.kind,
+    kind: crashKindName(response.kind),
     filename: response.filename,
     sha256Hex: response.sha256Hex,
     signature: response.signature,
     errorSummary: response.errorSummary ?? null,
     stackLines: response.stackLines,
-    hasPayload: response.hasPayload,
     reproducerCommand: response.reproducerCommand,
     inlineReproducerScript: response.inlineReproducerScript ?? null,
     regressionTest: response.regressionTest,
-    payloadHexDump: response.payloadHexDump ?? null,
-    payloadBase64: response.payloadBase64 ?? null,
-    payloadShownBytes: bigintToNumber(response.payloadShownBytes),
-    groupAcknowledged: response.groupAcknowledged,
+    payloadPreview: crashPayloadPreviewView(response.payloadPreview),
     groupAcknowledgedAt: iso(response.groupAcknowledgedAt),
     occurrences: response.occurrences.map(crashOccurrenceView),
-  };
-}
-
-export async function getProjectBySlug(
-  slug: string,
-): Promise<{ project: ProjectHeaderView; targets: Target[] }> {
-  const client = projects();
-  const response = await unary(client, client.getProject, {
-    lookup: { oneofKind: "slug", slug },
-  });
-  if (response.project === undefined) {
-    throw new InvalidResponseError("GetProject returned no project");
-  }
-  return {
-    project: domainProjectHeaderView(response.project),
-    targets: response.targets,
   };
 }
 
@@ -283,7 +328,7 @@ export async function acknowledgeCrashGroup(artifactPublicId: string): Promise<v
 
 export type ArtifactPayloadDownload = {
   filename: string;
-  content: Uint8Array;
+  content: Uint8Array<ArrayBuffer>;
 };
 
 export function fetchArtifactPayload(artifactPublicId: string): Promise<ArtifactPayloadDownload> {
@@ -296,6 +341,7 @@ export function fetchArtifactPayload(artifactPublicId: string): Promise<Artifact
     let settled = false;
     let filename: string | null = null;
     const chunks: Uint8Array[] = [];
+    let chunkCount = 0;
     let totalBytes = 0;
 
     const failWith = (error: unknown) => {
@@ -313,11 +359,21 @@ export function fetchArtifactPayload(artifactPublicId: string): Promise<Artifact
       }
       const payload = response.payload;
       if (payload.oneofKind === "artifact") {
+        if (filename !== null) {
+          failWith(new InvalidResponseError("GetArtifactPayload sent duplicate metadata frame"));
+          return;
+        }
         const meta = payload.artifact;
         let parsedFilename: string | null = null;
         try {
-          const parsed = JSON.parse(meta.metadataJson) as Record<string, unknown>;
-          if (typeof parsed.filename === "string" && parsed.filename.trim().length > 0) {
+          const parsed: unknown = JSON.parse(meta.metadataJson);
+          if (
+            parsed !== null &&
+            typeof parsed === "object" &&
+            "filename" in parsed &&
+            typeof parsed.filename === "string" &&
+            parsed.filename.trim().length > 0
+          ) {
             parsedFilename = parsed.filename.trim();
           }
         } catch {
@@ -325,7 +381,20 @@ export function fetchArtifactPayload(artifactPublicId: string): Promise<Artifact
         }
         filename = parsedFilename ?? meta.relativePath.split("/").pop() ?? "crash-input.bin";
       } else if (payload.oneofKind === "chunk") {
+        if (filename === null) {
+          failWith(new InvalidResponseError("GetArtifactPayload sent chunk before metadata"));
+          return;
+        }
         const bytes = payload.chunk;
+        if (bytes.byteLength === 0) {
+          failWith(new InvalidResponseError("GetArtifactPayload sent empty chunk"));
+          return;
+        }
+        chunkCount += 1;
+        if (chunkCount > ARTIFACT_CHUNKS_MAX) {
+          failWith(new InvalidResponseError("Artifact payload exceeded maximum chunk count"));
+          return;
+        }
         totalBytes += bytes.byteLength;
         if (totalBytes > ARTIFACT_PAYLOAD_BYTES_MAX) {
           failWith(new InvalidResponseError("Artifact payload exceeded maximum byte limit"));

@@ -15,15 +15,17 @@ export const GET: RequestHandler = async ({ params }) => {
     if (report.project.slug !== slug) {
       error(404, "No such crash artifact.");
     }
+    if (report.payloadPreview === null) {
+      error(404, "Crash artifact payload not found.");
+    }
     const { filename, content } = await fetchArtifactPayload(artifactId);
     const safeName = sanitizeDownloadFilename(report.filename || filename);
-    const body = new Uint8Array(content);
-    return new Response(body, {
+    return new Response(content, {
       status: 200,
       headers: {
         "content-type": "application/octet-stream",
         "content-disposition": `attachment; filename="${safeName}"`,
-        "content-length": String(body.byteLength),
+        "content-length": String(content.byteLength),
         "x-content-type-options": "nosniff",
         "cache-control": "no-store",
       },

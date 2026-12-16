@@ -196,6 +196,17 @@ message JobArtifact {
   google.protobuf.Timestamp created_at = 9;
 }
 
+enum CrashKind {
+  CRASH_KIND_UNSPECIFIED = 0;
+  CRASH_KIND_PANIC = 1;
+  CRASH_KIND_ASAN = 2;
+  CRASH_KIND_OOM = 3;
+  CRASH_KIND_TIMEOUT = 4;
+  CRASH_KIND_LEAK = 5;
+  CRASH_KIND_SLOW_UNIT = 6;
+  CRASH_KIND_CRASH = 7;
+}
+
 message FuzzMetrics {
   uint32 crashes_found = 1;
   optional uint64 executions = 2;
@@ -218,7 +229,7 @@ message PreviousFuzzRun {
 message FuzzJobCrashRef {
   string artifact_public_id = 1;
   string signature = 2;
-  string kind = 3;
+  CrashKind kind = 3;
   string filename = 4;
   int64 size_bytes = 5;
   string sha256_hex = 6;
@@ -268,7 +279,7 @@ message FuzzTargetSummary {
 message CrashGroup {
   string signature = 1;
   string target_name = 2;
-  string kind = 3;
+  CrashKind kind = 3;
   string latest_artifact_public_id = 4;
   int64 latest_run_id = 5;
   int64 latest_job_id = 6;
@@ -310,6 +321,12 @@ message GetCrashReportRequest {
   string artifact_public_id = 1;
 }
 
+message CrashPayloadPreview {
+  string hex_dump = 1;
+  string base64 = 2;
+  uint64 shown_bytes = 3;
+}
+
 message GetCrashReportResponse {
   DomainProject project = 1;
   JobArtifact artifact = 2;
@@ -320,20 +337,16 @@ message GetCrashReportResponse {
   string target_name = 7;
   string commit_sha = 8;
   string commit_url = 9;
-  string kind = 10;
+  CrashKind kind = 10;
   string filename = 11;
   string sha256_hex = 12;
   string signature = 13;
   optional string error_summary = 14;
   repeated string stack_lines = 15;
-  bool has_payload = 16;
-  string reproducer_command = 17;
-  optional string inline_reproducer_script = 18;
-  string regression_test = 19;
-  optional string payload_hex_dump = 20;
-  optional string payload_base64 = 21;
-  optional uint64 payload_shown_bytes = 22;
-  bool group_acknowledged = 23;
-  optional google.protobuf.Timestamp group_acknowledged_at = 24;
-  repeated CrashOccurrence occurrences = 25;
+  string reproducer_command = 16;
+  optional string inline_reproducer_script = 17;
+  string regression_test = 18;
+  optional CrashPayloadPreview payload_preview = 19;
+  optional google.protobuf.Timestamp group_acknowledged_at = 20;
+  repeated CrashOccurrence occurrences = 21;
 }

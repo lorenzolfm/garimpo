@@ -1,6 +1,6 @@
-import { isValidUuid, parseCrashFilterTab } from "$lib/fuzz";
+import { isValidProjectSlug, isValidUuid, parseCrashFilterTab } from "$lib/fuzz";
 import { grpcCode, grpcProblem } from "$lib/server/ci";
-import { acknowledgeCrashGroup } from "$lib/server/fuzz";
+import { acknowledgeCrashGroup, getCrashReport } from "$lib/server/fuzz";
 import { status as GrpcStatus } from "@grpc/grpc-js";
 import { fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
@@ -16,7 +16,11 @@ export const load: PageServerLoad = async ({ parent, url }) => {
 };
 
 export const actions: Actions = {
-  acknowledge: async ({ request }) => {
+  acknowledge: async ({ params, request }) => {
+    const slug = params.slug;
+    if (!isValidProjectSlug(slug)) {
+      return fail(404, { problem: "Project not found." });
+    }
     const form = await request.formData();
     const rawId = form.get("artifactPublicId");
     const artifactPublicId = typeof rawId === "string" ? rawId.trim() : "";
@@ -24,6 +28,10 @@ export const actions: Actions = {
       return fail(400, { problem: "Invalid crash artifact ID." });
     }
     try {
+      const report = await getCrashReport(artifactPublicId);
+      if (report.project.slug !== slug) {
+        return fail(404, { problem: "Crash not found in this project." });
+      }
       await acknowledgeCrashGroup(artifactPublicId);
       return { acknowledged: true, artifactPublicId };
     } catch (caught) {

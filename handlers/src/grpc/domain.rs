@@ -629,13 +629,25 @@ fn proto_previous_fuzz_run(
     }
 }
 
+fn proto_crash_kind(kind: features::fuzz::CrashKind) -> i32 {
+    match kind {
+        features::fuzz::CrashKind::Panic => i32::from(crate::proto::CrashKind::Panic),
+        features::fuzz::CrashKind::Asan => i32::from(crate::proto::CrashKind::Asan),
+        features::fuzz::CrashKind::Oom => i32::from(crate::proto::CrashKind::Oom),
+        features::fuzz::CrashKind::Timeout => i32::from(crate::proto::CrashKind::Timeout),
+        features::fuzz::CrashKind::Leak => i32::from(crate::proto::CrashKind::Leak),
+        features::fuzz::CrashKind::SlowUnit => i32::from(crate::proto::CrashKind::SlowUnit),
+        features::fuzz::CrashKind::Crash => i32::from(crate::proto::CrashKind::Crash),
+    }
+}
+
 fn proto_fuzz_job_crash_ref(
     item: &features::fuzz::FuzzJobCrashRef,
 ) -> crate::proto::FuzzJobCrashRef {
     crate::proto::FuzzJobCrashRef {
         artifact_public_id: item.artifact_public_id.to_string(),
         signature: item.signature.clone(),
-        kind: item.kind.as_str().to_owned(),
+        kind: proto_crash_kind(item.kind),
         filename: item.filename.clone(),
         size_bytes: item.size_bytes,
         sha256_hex: item.sha256_hex.clone(),
@@ -649,7 +661,7 @@ fn proto_crash_group(group: &features::fuzz::CrashGroup) -> crate::proto::CrashG
     crate::proto::CrashGroup {
         signature: group.signature.clone(),
         target_name: group.target_name.clone(),
-        kind: group.kind.as_str().to_owned(),
+        kind: proto_crash_kind(group.kind),
         latest_artifact_public_id: group.latest_artifact_public_id.to_string(),
         latest_run_id: *group.latest_run_id,
         latest_job_id: *group.latest_job_id,
@@ -1267,15 +1279,13 @@ impl crate::grpc::whole::public::RunsService for Runs {
         match outcome {
             features::fuzz::GetCrashReportOutcome::Found(report) => {
                 let job_public_id = report.job_public_id.to_string();
-                let (payload_hex_dump, payload_base64, payload_shown_bytes) =
-                    match report.payload_preview.as_ref() {
-                        Some(preview) => (
-                            Some(preview.hex_dump().to_owned()),
-                            Some(preview.base64().to_owned()),
-                            Some(preview.shown_bytes()),
-                        ),
-                        None => (None, None, None),
-                    };
+                let payload_preview = report.payload_preview.as_ref().map(|preview| {
+                    crate::proto::CrashPayloadPreview {
+                        hex_dump: preview.hex_dump().to_owned(),
+                        base64: preview.base64().to_owned(),
+                        shown_bytes: preview.shown_bytes(),
+                    }
+                });
                 Ok(tonic::Response::new(crate::proto::GetCrashReportResponse {
                     project: Some(proto_project(&report.project)),
                     artifact: Some(proto_artifact(&job_public_id, &report.artifact)),
@@ -1286,20 +1296,16 @@ impl crate::grpc::whole::public::RunsService for Runs {
                     target_name: report.target_name,
                     commit_sha: report.commit_sha,
                     commit_url: report.commit_url,
-                    kind: report.kind.as_str().to_owned(),
+                    kind: proto_crash_kind(report.kind),
                     filename: report.filename,
                     sha256_hex: report.sha256_hex,
                     signature: report.signature,
                     error_summary: report.error_summary,
                     stack_lines: report.stack_lines,
-                    has_payload: report.has_payload,
                     reproducer_command: report.reproducer_command,
                     inline_reproducer_script: report.inline_reproducer_script,
                     regression_test: report.regression_test,
-                    payload_hex_dump,
-                    payload_base64,
-                    payload_shown_bytes,
-                    group_acknowledged: report.group_acknowledged,
+                    payload_preview,
                     group_acknowledged_at: report.group_acknowledged_at.map(proto_timestamp),
                     occurrences: report.occurrences.iter().map(proto_crash_occurrence).collect(),
                 }))

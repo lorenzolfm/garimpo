@@ -1,4 +1,11 @@
 export type CrashFilterTab = "unacknowledged" | "acknowledged";
+export type CrashKindName = "panic" | "asan" | "oom" | "timeout" | "leak" | "slow_unit" | "crash";
+
+export type CrashPayloadPreviewView = {
+  hexDump: string;
+  base64: string;
+  shownBytes: number;
+};
 
 export type FuzzMetricsView = {
   crashesFound: number;
@@ -22,7 +29,7 @@ export type PreviousFuzzRunView = {
 export type FuzzJobCrashRefView = {
   artifactPublicId: string;
   signature: string;
-  kind: string;
+  kind: CrashKindName;
   filename: string;
   sizeBytes: number;
   sha256Hex: string;
@@ -69,7 +76,7 @@ export type FuzzTargetSummaryView = {
 export type CrashGroupView = {
   signature: string;
   targetName: string;
-  kind: string;
+  kind: CrashKindName;
   latestArtifactPublicId: string;
   latestRunId: string;
   latestJobId: string;
@@ -90,7 +97,7 @@ export type ProjectHeaderView = {
   slug: string;
   repository: string;
   defaultBranch: string;
-  visibility: string;
+  visibility: "public" | "private";
   mode: "gate" | "shadow";
   enabled: boolean;
   managedInGit: boolean;
@@ -126,25 +133,21 @@ export type CrashReportView = {
   targetName: string;
   commitSha: string;
   commitUrl: string;
-  kind: string;
+  kind: CrashKindName;
   filename: string;
   sha256Hex: string;
   signature: string;
   errorSummary: string | null;
   stackLines: string[];
-  hasPayload: boolean;
   reproducerCommand: string;
   inlineReproducerScript: string | null;
   regressionTest: string;
-  payloadHexDump: string | null;
-  payloadBase64: string | null;
-  payloadShownBytes: number | null;
-  groupAcknowledged: boolean;
+  payloadPreview: CrashPayloadPreviewView | null;
   groupAcknowledgedAt: string | null;
   occurrences: CrashOccurrenceView[];
 };
 
-export type MetricDeltaKind = "count" | "bytes" | "crashes";
+export type MetricDeltaKind = "count" | "bytes" | "crashes" | "files";
 export type MetricDeltaTone = "positive" | "negative" | "neutral";
 
 export type MetricDelta = {
@@ -251,7 +254,15 @@ export function formatMetricDelta(
   }
   const sign = diff > 0 ? "+" : "−";
   const abs = Math.abs(diff);
-  const formatted = kind === "bytes" ? formatBytes(abs) : formatCompactCount(abs);
+  let formatted: string;
+  if (kind === "bytes") {
+    formatted = formatBytes(abs);
+  } else if (kind === "files") {
+    const unit = abs === 1 ? "file" : "files";
+    formatted = `${formatCompactCount(abs)} ${unit}`;
+  } else {
+    formatted = formatCompactCount(abs);
+  }
   let tone: MetricDeltaTone;
   if (kind === "crashes") {
     tone = diff > 0 ? "negative" : "positive";
@@ -272,7 +283,7 @@ export function deltaToneClass(tone: MetricDeltaTone): string {
   }
 }
 
-export function crashKindTone(kind: string): string {
+export function crashKindTone(kind: CrashKindName): string {
   switch (kind) {
     case "panic":
     case "asan":
@@ -284,8 +295,6 @@ export function crashKindTone(kind: string): string {
       return "border-amber-500/40 bg-amber-500/10 text-amber-300";
     case "slow_unit":
       return "border-sky-500/40 bg-sky-500/10 text-sky-300";
-    default:
-      return "border-zinc-700 bg-zinc-900 text-zinc-300";
   }
 }
 

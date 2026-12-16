@@ -2,7 +2,7 @@
   import { enhance } from "$app/forms";
   import { AlertBanner, CopyButton, DataTable, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import type { DataTableColumns } from "$lib/components/ui";
-  import { crashKindTone, formatBytes, shortCommit } from "$lib/fuzz";
+  import { crashKindTone, formatBytes, sanitizeDownloadFilename, shortCommit } from "$lib/fuzz";
   import { formatTime } from "$lib/runs";
   import type { ActionData, PageData } from "./$types";
 
@@ -14,6 +14,9 @@
   const slug = $derived(data.project.slug);
   const stackText = $derived(report.stackLines.join("\n"));
   const downloadHref = $derived(`/projects/${slug}/crashes/${report.artifactPublicId}/download`);
+  const downloadFilename = $derived(sanitizeDownloadFilename(report.filename));
+  const groupAcknowledged = $derived(report.groupAcknowledgedAt !== null);
+  const hasPayload = $derived(report.payloadPreview !== null);
 
   const copyBtnClass =
     "inline-flex min-h-8 items-center rounded border border-zinc-700 bg-zinc-900 px-3 " +
@@ -31,7 +34,7 @@
 <div class="space-y-6">
   <div class="flex flex-wrap items-center justify-between gap-3">
     <a
-      href={report.groupAcknowledged
+      href={groupAcknowledged
         ? `/projects/${slug}/fuzzing?crashes=acknowledged`
         : `/projects/${slug}/fuzzing`}
       class="-ml-2 inline-flex min-h-9 items-center gap-1.5 rounded px-2 text-xs font-medium
@@ -70,7 +73,7 @@
           <h2 id="crash-title" class="font-mono text-xl font-semibold text-zinc-100">
             {report.targetName}
           </h2>
-          {#if report.groupAcknowledged}
+          {#if groupAcknowledged}
             <StatusBadge tone="ok" size="sm" label="Acknowledged" live={false} />
           {:else}
             <StatusBadge tone="error" size="sm" label="Unacknowledged" live={false} />
@@ -82,10 +85,10 @@
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
-        {#if report.hasPayload}
+        {#if hasPayload}
           <a
             href={downloadHref}
-            download={report.filename}
+            download={downloadFilename}
             class="inline-flex min-h-9 items-center rounded border border-amber-400/60
                    bg-amber-400 px-3.5 text-xs font-semibold text-zinc-950 transition-colors
                    hover:bg-amber-300"
@@ -94,7 +97,7 @@
           </a>
         {/if}
 
-        {#if !report.groupAcknowledged}
+        {#if !groupAcknowledged}
           <form
             method="POST"
             action="?/acknowledge"
@@ -196,10 +199,10 @@
           and run the command below from the repository root.
         </p>
       </div>
-      {#if report.hasPayload}
+      {#if hasPayload}
         <a
           href={downloadHref}
-          download={report.filename}
+          download={downloadFilename}
           class="inline-flex min-h-8 items-center rounded border border-amber-400/50
                  bg-amber-400/10 px-3 font-mono text-xs font-medium text-amber-200
                  transition-colors hover:bg-amber-400/20"
@@ -302,23 +305,23 @@
              text-xs leading-relaxed text-zinc-100"><code>{report.regressionTest}</code></pre>
   </SurfaceCard>
 
-  {#if report.payloadHexDump}
+  {#if report.payloadPreview && report.payloadPreview.hexDump}
     <details class="rounded-lg border border-zinc-800 bg-zinc-900/40 px-5 py-4">
       <summary class="cursor-pointer font-mono text-xs font-semibold text-zinc-200">
-        Payload preview ({report.payloadShownBytes ?? report.sizeBytes} of {report.sizeBytes} bytes)
+        Payload preview ({report.payloadPreview.shownBytes} of {report.sizeBytes} bytes)
       </summary>
       <div class="mt-3 space-y-3">
         <pre
           class="overflow-x-auto rounded border border-zinc-800 bg-zinc-950 px-3.5 py-3 font-mono
-                 text-xs text-zinc-200"><code>{report.payloadHexDump}</code></pre>
-        {#if report.payloadBase64}
+                 text-xs text-zinc-200"><code>{report.payloadPreview.hexDump}</code></pre>
+        {#if report.payloadPreview.base64}
           <div class="space-y-1.5">
             <div class="flex items-center justify-between gap-2">
               <span class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">
                 Base64
               </span>
               <CopyButton
-                value={report.payloadBase64}
+                value={report.payloadPreview.base64}
                 label="Copy base64"
                 statusMessage="Copied base64 payload"
                 class={copyBtnClass}
@@ -327,7 +330,7 @@
             <pre
               class="overflow-x-auto rounded border border-zinc-800 bg-zinc-950 px-3.5 py-2.5
                      font-mono text-xs text-fg-secondary break-all"><code
-                >{report.payloadBase64}</code
+                >{report.payloadPreview.base64}</code
               ></pre>
           </div>
         {/if}

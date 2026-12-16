@@ -85,7 +85,7 @@
             ? formatMetricDelta(
                 last.metrics.corpusFiles,
                 last.previous?.metrics.corpusFiles ?? null,
-                "count",
+                "files",
               )
             : null}
           <tr class="hover:bg-zinc-900/60">
@@ -188,7 +188,7 @@
                 </div>
                 {#if corpusFilesDelta}
                   <div class={`text-[11px] ${deltaToneClass(corpusFilesDelta.tone)}`}>
-                    {corpusFilesDelta.text} files
+                    {corpusFilesDelta.text}
                   </div>
                 {/if}
               {:else}

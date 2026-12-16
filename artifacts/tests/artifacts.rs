@@ -1631,4 +1631,12 @@ Test unit written to /work/crashes/crash-bbb22222
     );
     assert_ne!(display, Vec::<String>::new());
     assert!(display[0].contains("panicked at src/cbor.rs:42:9"));
+
+    let short_exec_clean_log = "\
+#42 NEW cov: 12 ft: 20 corp: 2/10b lim: 4096 exec/s: 42 rss: 30Mb
+#1234 DONE cov: 50 ft: 90 corp: 5/20b lim: 4096 exec/s: 600 rss: 40Mb
+";
+    let clean_report = artifacts::libfuzzer::parse_log(short_exec_clean_log);
+    assert!(clean_report.completed);
+    assert_eq!(clean_report.stack_frames, Vec::<String>::new());
 }

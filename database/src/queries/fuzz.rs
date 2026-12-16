@@ -6,12 +6,23 @@ use diesel::query_dsl::QueryDsl as _;
 
 pub const PROJECT_CRASHES_MAX: u16 = 500;
 pub const PROJECT_FUZZ_JOBS_MAX: u16 = 500;
-pub const JOB_ARTIFACTS_BATCH_MAX: u16 = 500;
+pub const JOB_IDS_BATCH_MAX: u16 = 512;
+pub const RUN_IDS_BATCH_MAX: u16 = 1024;
 pub const JOB_LOG_CHUNKS_FALLBACK_MAX: u16 = 64;
+
+const ARTIFACTS_CHUNK_JOBS: usize = 32;
+const ARTIFACTS_PER_CHUNK_MAX: u16 = 2048;
 
 const _: () = assert!(PROJECT_CRASHES_MAX > 0);
 const _: () = assert!(PROJECT_FUZZ_JOBS_MAX > 0);
-const _: () = assert!(JOB_ARTIFACTS_BATCH_MAX > 0);
+const _: () = assert!(JOB_IDS_BATCH_MAX >= PROJECT_CRASHES_MAX);
+const _: () = assert!(JOB_IDS_BATCH_MAX >= PROJECT_FUZZ_JOBS_MAX);
+const _: () = assert!(JOB_IDS_BATCH_MAX >= crate::queries::runs::JOBS_PER_RUN_MAX * 2);
+const _: () = assert!(RUN_IDS_BATCH_MAX >= PROJECT_FUZZ_JOBS_MAX + PROJECT_CRASHES_MAX);
+const _: () = assert!(ARTIFACTS_CHUNK_JOBS > 0);
+const _: () = assert!(crate::queries::runs::ARTIFACTS_PER_JOB_MAX == 64);
+const _: () = assert!(ARTIFACTS_CHUNK_JOBS * 64 <= 2048);
+const _: () = assert!(ARTIFACTS_PER_CHUNK_MAX == 2048);
 const _: () = assert!(JOB_LOG_CHUNKS_FALLBACK_MAX > 0);
 
 const fn nonzero_u16(value: u16) -> std::num::NonZeroU16 {
@@ -23,7 +34,7 @@ const fn nonzero_u16(value: u16) -> std::num::NonZeroU16 {
 
 const PROJECT_CRASHES_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(PROJECT_CRASHES_MAX);
 const PROJECT_FUZZ_JOBS_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(PROJECT_FUZZ_JOBS_MAX);
-const JOB_ARTIFACTS_BATCH_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(JOB_ARTIFACTS_BATCH_MAX);
+const ARTIFACTS_PER_CHUNK_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(ARTIFACTS_PER_CHUNK_MAX);
 const JOB_LOG_CHUNKS_FALLBACK_MAX_NZ: std::num::NonZeroU16 =
     nonzero_u16(JOB_LOG_CHUNKS_FALLBACK_MAX);
 
@@ -83,9 +94,9 @@ pub async fn list_jobs_by_ids(
     if job_ids.is_empty() {
         return Ok(Vec::new());
     }
-    assert!(job_ids.len() <= usize::from(PROJECT_FUZZ_JOBS_MAX));
+    assert!(job_ids.len() <= usize::from(JOB_IDS_BATCH_MAX));
     let count = u16::try_from(job_ids.len())
-        .unwrap_or_else(|_| unreachable!("bounded by PROJECT_FUZZ_JOBS_MAX"));
+        .unwrap_or_else(|_| unreachable!("bounded by JOB_IDS_BATCH_MAX"));
     crate::schema::jobs::table
         .filter(crate::schema::jobs::id.eq_any(job_ids))
         .select(crate::queries::runs::JobRow::as_select())
@@ -100,9 +111,9 @@ pub async fn list_runs_by_ids(
     if run_ids.is_empty() {
         return Ok(Vec::new());
     }
-    assert!(run_ids.len() <= usize::from(PROJECT_FUZZ_JOBS_MAX));
+    assert!(run_ids.len() <= usize::from(RUN_IDS_BATCH_MAX));
     let count = u16::try_from(run_ids.len())
-        .unwrap_or_else(|_| unreachable!("bounded by PROJECT_FUZZ_JOBS_MAX"));
+        .unwrap_or_else(|_| unreachable!("bounded by RUN_IDS_BATCH_MAX"));
     crate::schema::runs::table
         .filter(crate::schema::runs::id.eq_any(run_ids))
         .select(crate::queries::runs::RunRow::as_select())
@@ -117,13 +128,18 @@ pub async fn list_artifacts_for_jobs(
     if job_ids.is_empty() {
         return Ok(Vec::new());
     }
-    assert!(job_ids.len() <= usize::from(PROJECT_FUZZ_JOBS_MAX));
-    crate::schema::job_artifacts::table
-        .filter(crate::schema::job_artifacts::job_id.eq_any(job_ids))
-        .order(crate::schema::job_artifacts::id.desc())
-        .select(crate::queries::runs::JobArtifactRow::as_select())
-        .load_up_to(connection, JOB_ARTIFACTS_BATCH_MAX_NZ)
-        .await
+    assert!(job_ids.len() <= usize::from(JOB_IDS_BATCH_MAX));
+    let mut rows = Vec::new();
+    for chunk in job_ids.chunks(ARTIFACTS_CHUNK_JOBS) {
+        let mut batch = crate::schema::job_artifacts::table
+            .filter(crate::schema::job_artifacts::job_id.eq_any(chunk))
+            .order(crate::schema::job_artifacts::id.desc())
+            .select(crate::queries::runs::JobArtifactRow::as_select())
+            .load_up_to(connection, ARTIFACTS_PER_CHUNK_MAX_NZ)
+            .await?;
+        rows.append(&mut batch);
+    }
+    Ok(rows)
 }
 
 pub async fn list_fuzz_jobs_for_project(
@@ -267,10 +283,12 @@ pub async fn list_job_log_chunks_for_fallback(
     connection: &mut crate::ReadConnection<'_>,
     job_id: crate::types::JobId,
 ) -> Result<Vec<JobLogChunkDataRow>, crate::Error> {
-    crate::schema::job_log_chunks::table
+    let mut chunks = crate::schema::job_log_chunks::table
         .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
-        .order(crate::schema::job_log_chunks::seq.asc())
+        .order(crate::schema::job_log_chunks::seq.desc())
         .select(JobLogChunkDataRow::as_select())
         .load_up_to(connection, JOB_LOG_CHUNKS_FALLBACK_MAX_NZ)
-        .await
+        .await?;
+    chunks.reverse();
+    Ok(chunks)
 }

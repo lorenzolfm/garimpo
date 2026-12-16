@@ -501,6 +501,7 @@ pub fn parse_log(log: &str) -> LibFuzzerReport {
             if is_done {
                 completed = true;
             }
+            continue;
         }
 
         if let Some((_, path)) = trimmed.split_once("Test unit written to ") {
@@ -514,6 +515,7 @@ pub fn parse_log(log: &str) -> LibFuzzerReport {
                     artifact_paths.push(candidate.to_owned());
                 }
             }
+            continue;
         }
 
         if trimmed == "stack backtrace:" {
@@ -542,13 +544,7 @@ pub fn parse_log(log: &str) -> LibFuzzerReport {
                 push_bounded(&mut stack_frames, frame, STACK_FRAMES_MAX);
                 continue;
             }
-            if trimmed.is_empty()
-                || trimmed.starts_with("note:")
-                || trimmed.starts_with("==")
-                || classify_error_line(trimmed).is_some()
-            {
-                in_rust_backtrace = false;
-            }
+            in_rust_backtrace = false;
         }
 
         if is_sanitizer_frame(trimmed) {
@@ -643,7 +639,7 @@ pub fn format_stack_lines(
         );
     }
     let mut added_error_lines = 0_usize;
-    for line in error_lines {
+    for line in error_lines.iter().take(ERROR_LINES_MAX) {
         if added_error_lines >= ERROR_DISPLAY_LINES_MAX || out.len() >= STACK_FRAMES_MAX {
             break;
         }
@@ -658,7 +654,7 @@ pub fn format_stack_lines(
         out.push(bounded.to_owned());
         added_error_lines = added_error_lines.saturating_add(1);
     }
-    for frame in stack_frames {
+    for frame in stack_frames.iter().take(STACK_FRAMES_MAX) {
         if out.len() >= STACK_FRAMES_MAX {
             break;
         }
@@ -682,6 +678,7 @@ pub fn crash_signature(
 ) -> String {
     let normalized_frames: Vec<String> = stack_frames
         .iter()
+        .take(STACK_FRAMES_MAX)
         .filter(|frame| !is_boilerplate_frame(frame))
         .map(|frame| normalize_signature_line(frame))
         .filter(|frame| !frame.is_empty())
@@ -714,8 +711,9 @@ pub fn crash_signature(
 
     let digest = crate::layout::Sha256Hex::digest(material.as_bytes());
     let prefix = &digest.as_str()[..CRASH_SIGNATURE_HASH_LEN];
+    assert_eq!(prefix.len(), CRASH_SIGNATURE_HASH_LEN);
     let sig = format!("{target}-{}-{prefix}", kind.as_str());
-    assert_ne!(sig, "");
+    assert!(sig.ends_with(prefix));
     sig
 }
 
@@ -728,7 +726,20 @@ fn is_sanitizer_frame(line: &str) -> bool {
         return false;
     }
     let after_digits = &rest[digits..];
-    after_digits.starts_with(' ') && !after_digits.trim().is_empty()
+    if !after_digits.starts_with(' ') {
+        return false;
+    }
+    let after_space = after_digits.trim_start_matches(' ');
+    let Some(hex_rest) = after_space.strip_prefix("0x").or_else(|| after_space.strip_prefix("0X"))
+    else {
+        return false;
+    };
+    let hex_digits = hex_rest.bytes().take_while(u8::is_ascii_hexdigit).count();
+    if hex_digits == 0 {
+        return false;
+    }
+    let after_addr = &hex_rest[hex_digits..];
+    after_addr.is_empty() || after_addr.starts_with(' ')
 }
 
 fn is_rust_backtrace_frame(line: &str) -> bool {
@@ -796,7 +807,8 @@ fn strip_pid_marker(line: &str) -> &str {
 }
 
 fn normalize_signature_line(raw: &str) -> String {
-    let without_pid = strip_pid_marker(raw.trim());
+    let bounded = truncate_utf8(raw.trim(), ERROR_LINE_BYTES_MAX);
+    let without_pid = strip_pid_marker(bounded);
     let without_index = strip_frame_index_prefix(without_pid);
     let mut tokens = Vec::new();
     for token in without_index.split_whitespace() {

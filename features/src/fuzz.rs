@@ -1,3 +1,5 @@
+pub use artifacts::libfuzzer::CrashKind;
+
 pub const CRASH_OCCURRENCES_MAX: usize = 64;
 
 const _: () = assert!(CRASH_OCCURRENCES_MAX > 0);
@@ -141,12 +143,10 @@ pub struct CrashReportView {
     pub signature: String,
     pub error_summary: Option<String>,
     pub stack_lines: Vec<String>,
-    pub has_payload: bool,
     pub reproducer_command: String,
     pub inline_reproducer_script: Option<String>,
     pub regression_test: String,
     pub payload_preview: Option<artifacts::report::PayloadPreview>,
-    pub group_acknowledged: bool,
     pub group_acknowledged_at: Option<time::OffsetDateTime>,
     pub occurrences: Vec<CrashOccurrence>,
 }
@@ -247,10 +247,10 @@ fn resolve_crash_meta(
     let kind = json_str(&artifact.metadata_json, "kind")
         .and_then(|raw| artifacts::libfuzzer::CrashKind::parse(raw).ok())
         .or_else(|| parsed_name.as_ref().map(artifacts::libfuzzer::CrashArtifactName::kind))
-        .or_else(|| log_fallback.and_then(|parsed| parsed.crash_kind))
         .unwrap_or(artifacts::libfuzzer::CrashKind::Crash);
 
-    let error_summary = json_str(&artifact.metadata_json, "error_summary")
+    let persisted_error_summary = json_str(&artifact.metadata_json, "error_summary");
+    let error_summary = persisted_error_summary
         .map(str::to_owned)
         .or_else(|| log_fallback.and_then(|parsed| parsed.error_summary.clone()));
 
@@ -272,12 +272,11 @@ fn resolve_crash_meta(
 
     let signature = json_str(&artifact.metadata_json, "signature").map_or_else(
         || {
-            let frames = log_fallback.map_or(&[][..], |parsed| parsed.stack_frames.as_slice());
             artifacts::libfuzzer::crash_signature(
                 &target_name,
                 kind,
-                error_summary.as_deref(),
-                frames,
+                persisted_error_summary,
+                &[],
                 &sha256_hex,
             )
         },
@@ -361,6 +360,18 @@ fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &value[..end]
+}
+
+fn resolve_safe_crash_path(relative_path: &str, filename: &str) -> artifacts::layout::RelativePath {
+    for candidate in [relative_path, filename] {
+        if let Ok(parsed) = artifacts::layout::RelativePath::parse(candidate)
+            && artifacts::report::format_run_command_for_path("fuzz_target", &parsed).is_ok()
+        {
+            return parsed;
+        }
+    }
+    artifacts::layout::RelativePath::parse("crash-input")
+        .unwrap_or_else(|_| unreachable!("literal crash-input is a valid report path"))
 }
 
 fn job_matches_target(
@@ -897,12 +908,7 @@ pub async fn get_crash_report(
             format!("https://github.com/{}/{}", &*project.github_owner, &*project.github_repo);
         let commit_sha = run.head_sha.to_string();
         let commit_url = format!("{repo_url}/commit/{commit_sha}");
-        let crash_path = artifacts::layout::RelativePath::parse(&found.artifact.relative_path)
-            .or_else(|_| artifacts::layout::RelativePath::parse(&resolved.filename))
-            .unwrap_or_else(|_| {
-                artifacts::layout::RelativePath::parse("crash-input")
-                    .unwrap_or_else(|_| unreachable!("literal crash-input is valid"))
-            });
+        let crash_path = resolve_safe_crash_path(&found.artifact.relative_path, &resolved.filename);
         let sha256_parsed = artifacts::layout::Sha256Hex::parse(&resolved.sha256_hex)
             .unwrap_or_else(|_| unreachable!("32-byte digest formats to 64 hex chars"));
         let report_target =
@@ -918,7 +924,7 @@ pub async fn get_crash_report(
             truncate_utf8_bytes(summary, artifacts::report::ERROR_SUMMARY_BYTES_MAX)
         });
 
-        let (has_payload, reproducer_command, inline_reproducer_script, regression_test, preview) =
+        let (reproducer_command, inline_reproducer_script, regression_test, payload_preview) =
             if let Some(bytes) = found.payload.as_deref() {
                 match artifacts::report::CrashReportInput::new(
                     artifacts::report::CrashReportParams {
@@ -941,7 +947,6 @@ pub async fn get_crash_report(
                             artifacts::report::PreviewByteLimit::DEFAULT_PREVIEW,
                         );
                         (
-                            true,
                             cmd.run_command().to_owned(),
                             cmd.inline_script().map(str::to_owned),
                             test,
@@ -955,11 +960,7 @@ pub async fn get_crash_report(
                             &crash_path,
                         )
                         .unwrap_or_else(|_| {
-                            format!(
-                                "cargo fuzz run {} {}",
-                                artifacts::report::posix_single_quote(report_target),
-                                artifacts::report::posix_single_quote(&resolved.filename),
-                            )
+                            unreachable!("report_target and crash_path are pre-validated")
                         });
                         let test = artifacts::report::render_regression_test_for_path(
                             report_target,
@@ -967,23 +968,21 @@ pub async fn get_crash_report(
                             &sha256_parsed,
                             &crash_path,
                         )
-                        .unwrap_or_default();
+                        .unwrap_or_else(|_| {
+                            unreachable!("report_target and crash_path are pre-validated")
+                        });
                         let preview = artifacts::report::format_payload_preview(
                             bytes,
                             artifacts::report::PreviewByteLimit::DEFAULT_PREVIEW,
                         );
-                        (true, cmd, None, test, Some(preview))
+                        (cmd, None, test, Some(preview))
                     },
                 }
             } else {
                 let cmd =
                     artifacts::report::format_run_command_for_path(report_target, &crash_path)
                         .unwrap_or_else(|_| {
-                            format!(
-                                "cargo fuzz run {} {}",
-                                artifacts::report::posix_single_quote(report_target),
-                                artifacts::report::posix_single_quote(&resolved.filename),
-                            )
+                            unreachable!("report_target and crash_path are pre-validated")
                         });
                 let test = artifacts::report::render_regression_test_for_path(
                     report_target,
@@ -991,9 +990,16 @@ pub async fn get_crash_report(
                     &sha256_parsed,
                     &crash_path,
                 )
-                .unwrap_or_default();
-                (false, cmd, None, test, None)
+                .unwrap_or_else(|_| unreachable!("report_target and crash_path are pre-validated"));
+                (cmd, None, test, None)
             };
+
+        let group_acknowledged_at = if all_matching_acked {
+            assert!(latest_ack.is_some());
+            latest_ack
+        } else {
+            None
+        };
 
         Ok(GetCrashReportOutcome::Found(Box::new(CrashReportView {
             project: Box::new(project),
@@ -1011,13 +1017,11 @@ pub async fn get_crash_report(
             signature: resolved.signature,
             error_summary: resolved.error_summary,
             stack_lines: resolved.stack_lines,
-            has_payload,
             reproducer_command,
             inline_reproducer_script,
             regression_test,
-            payload_preview: preview,
-            group_acknowledged: all_matching_acked,
-            group_acknowledged_at: if all_matching_acked { latest_ack } else { None },
+            payload_preview,
+            group_acknowledged_at,
             occurrences,
         })))
     })

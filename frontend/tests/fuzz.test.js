@@ -107,7 +107,7 @@ function sampleCrashGroup() {
   return {
     signature: crashSignature,
     targetName: "cbor_reader",
-    kind: "panic",
+    kind: 1,
     latestArtifactPublicId: artifactId,
     latestRunId: 42n,
     latestJobId: 102n,
@@ -258,7 +258,7 @@ before(async () => {
               {
                 artifactPublicId: artifactId,
                 signature: crashSignature,
-                kind: "panic",
+                kind: 1,
                 filename: crashFilename,
                 sizeBytes: BigInt(crashBytes.byteLength),
                 sha256Hex: "deadbeef".repeat(8),
@@ -361,7 +361,7 @@ before(async () => {
         targetName: "cbor_reader",
         commitSha,
         commitUrl: `https://github.com/lorenzolfm/fuzzdemo/commit/${commitSha}`,
-        kind: "panic",
+        kind: 1,
         filename: crashFilename,
         sha256Hex: "deadbeef".repeat(8),
         signature: crashSignature,
@@ -370,7 +370,6 @@ before(async () => {
           "thread '<unnamed>' panicked at src/cbor.rs:42:9: index out of bounds",
           "0: fuzzdemo::cbor::decode_header (at ./src/cbor.rs:42:9)",
         ],
-        hasPayload: true,
         reproducerCommand: `cargo fuzz run 'cbor_reader' '${crashFilename}'`,
         inlineReproducerScript:
           `printf '%s' '3q2+7wBC' | base64 -d > '${crashFilename}' && ` +
@@ -379,10 +378,11 @@ before(async () => {
           "#[test]\nfn regression_cbor_reader_panic_deadbeefdead() {\n" +
           '    let input: &[u8] = b"\\xde\\xad\\xbe\\xef\\x00B";\n' +
           "    cbor_reader(input);\n}\n",
-        payloadHexDump: "00000000: de ad be ef 00 42  |.....B|",
-        payloadBase64: "3q2+7wBC",
-        payloadShownBytes: 6n,
-        groupAcknowledged: acknowledged,
+        payloadPreview: {
+          hexDump: "00000000: de ad be ef 00 42  |.....B|",
+          base64: "3q2+7wBC",
+          shownBytes: 6n,
+        },
         groupAcknowledgedAt: acknowledged ? { seconds: 1_700_090_000n, nanos: 0 } : undefined,
         occurrences: [
           {
@@ -518,6 +518,18 @@ describe("fuzzing pure helpers", () => {
       text: "no change",
       tone: "neutral",
     });
+    assert.deepEqual(fuzzLib.formatMetricDelta(10, 10, "files"), {
+      text: "no change",
+      tone: "neutral",
+    });
+    assert.deepEqual(fuzzLib.formatMetricDelta(11, 10, "files"), {
+      text: "+1 file",
+      tone: "positive",
+    });
+    assert.deepEqual(fuzzLib.formatMetricDelta(12, 10, "files"), {
+      text: "+2 files",
+      tone: "positive",
+    });
 
     assert.equal(fuzzLib.sanitizeDownloadFilename(crashFilename), crashFilename);
     assert.equal(fuzzLib.sanitizeDownloadFilename('../bad";name\r\n.bin'), "bad__name__.bin");
@@ -550,6 +562,12 @@ describe("fuzzing results UI", () => {
     assert.match(initialHtml, /Run #42/);
     assert.match(initialHtml, /Seen 2×/);
     assert.match(initialHtml, new RegExp(crashSignature));
+
+    const wrongProjectAck = await visit("/projects/other-project/fuzzing?/acknowledge", {
+      artifactPublicId: artifactId,
+    });
+    assert.equal(wrongProjectAck.status, 404);
+    assert.deepEqual(acknowledgeCalls, []);
 
     const ackResponse = await visit(`/projects/${slug}/fuzzing?/acknowledge`, {
       artifactPublicId: artifactId,
