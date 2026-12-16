@@ -7,7 +7,8 @@
 
   let { data, children }: LayoutProps = $props();
 
-  type SectionIcon = "overview" | "projects" | "machines" | "runs" | "performance" | "admin";
+  type SectionIcon =
+    "overview" | "projects" | "machines" | "runs" | "performance" | "sentinel" | "admin";
   type SignOutVariant = "desktop" | "top-bar" | "mobile-drawer";
 
   interface Section {
@@ -65,6 +66,12 @@
       label: "Performance",
       icon: "performance",
       owns: (id: string) => id === "/performance",
+    },
+    {
+      href: "/sentinel",
+      label: "Sentinel",
+      icon: "sentinel",
+      owns: (id: string) => id === "/sentinel" || id.startsWith("/sentinel/"),
     },
     {
       href: "/admin",
@@ -175,6 +182,9 @@
       <polygon points="10 8 16 12 10 16 10 8" />
     {:else if icon === "performance"}
       <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+    {:else if icon === "sentinel"}
+      <path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z" />
+      <circle cx="12" cy="12" r="3" />
     {:else if icon === "admin"}
       <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
     {:else}
@@ -213,7 +223,8 @@
         </a>
         <span
           class="hidden rounded-control border border-border-default bg-surface-subtle px-2.5 py-0.5
-                 font-mono text-xs font-medium whitespace-nowrap text-fg-secondary sm:inline-flex"
+                 font-mono text-xs font-medium whitespace-nowrap text-fg-secondary sm:inline-flex
+                 md:hidden lg:inline-flex"
         >
           control plane
         </span>

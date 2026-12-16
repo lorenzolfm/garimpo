@@ -969,7 +969,7 @@ impl Rooms {
     }
 }
 
-fn live() -> diesel::dsl::And<
+pub(super) fn live() -> diesel::dsl::And<
     diesel::dsl::IsNull<crate::schema::outbox::dead_at>,
     diesel::dsl::IsNull<crate::schema::outbox::expired_at>,
 > {
@@ -1904,6 +1904,28 @@ pub async fn has_live_matching(
                 tag_field,
             )
             .eq(tag_value),
+        )
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
+        .await?;
+    Ok(!found.is_empty())
+}
+
+pub async fn has_live_with_field(
+    connection: &mut crate::ReadConnection<'_>,
+    address: Address,
+    field: &str,
+    value: &str,
+) -> Result<bool, crate::Error> {
+    let found: Vec<MessageId> = crate::schema::outbox::table
+        .select(crate::schema::outbox::id)
+        .filter(live())
+        .filter(crate::schema::outbox::address.eq(address))
+        .filter(
+            crate::queries::sql_functions::jsonb_extract_path_text(
+                crate::schema::outbox::payload,
+                field,
+            )
+            .eq(value),
         )
         .load_up_to(connection, std::num::NonZeroU16::MIN)
         .await?;

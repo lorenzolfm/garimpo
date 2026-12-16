@@ -399,8 +399,11 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         )
         .unwrap(),
     );
-    let outbox_ctx =
-        garimpo::outbox::Context { database: runtime_db.clone(), github: Some(github_client) };
+    let outbox_ctx = garimpo::outbox::Context {
+        database: runtime_db.clone(),
+        github: Some(github_client),
+        sentinel: None,
+    };
     let msg_id = database::queries::outbox::MessageId::try_from(1).unwrap();
     let check_run_err = Box::pin(database::within(
         database::Budget::of(2),

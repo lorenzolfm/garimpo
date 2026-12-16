@@ -1,0 +1,486 @@
+pub(crate) struct Sentinel {
+    pub(crate) state: crate::state::AppState,
+}
+
+fn proto_timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
+    let nanos = i32::try_from(at.nanosecond())
+        .unwrap_or_else(|_| unreachable!("nanosecond is strictly below 1_000_000_000"));
+    prost_types::Timestamp { seconds: at.unix_timestamp(), nanos }
+}
+
+fn proto_probe_kind(kind: database::types::sentinel::SentinelProbeKind) -> i32 {
+    match kind {
+        database::types::sentinel::SentinelProbeKind::Metric => {
+            crate::proto::SentinelProbeKind::Metric.into()
+        },
+        database::types::sentinel::SentinelProbeKind::Logs => {
+            crate::proto::SentinelProbeKind::Logs.into()
+        },
+        database::types::sentinel::SentinelProbeKind::Alert => {
+            crate::proto::SentinelProbeKind::Alert.into()
+        },
+    }
+}
+
+fn proto_severity(severity: database::types::sentinel::SentinelSeverity) -> i32 {
+    match severity {
+        database::types::sentinel::SentinelSeverity::Info => {
+            crate::proto::SentinelSeverity::Info.into()
+        },
+        database::types::sentinel::SentinelSeverity::Warning => {
+            crate::proto::SentinelSeverity::Warning.into()
+        },
+        database::types::sentinel::SentinelSeverity::Critical => {
+            crate::proto::SentinelSeverity::Critical.into()
+        },
+    }
+}
+
+fn proto_finding_state(state: database::types::sentinel::SentinelFindingState) -> i32 {
+    match state {
+        database::types::sentinel::SentinelFindingState::Held => {
+            crate::proto::SentinelFindingState::Held.into()
+        },
+        database::types::sentinel::SentinelFindingState::Open => {
+            crate::proto::SentinelFindingState::Open.into()
+        },
+        database::types::sentinel::SentinelFindingState::Quiet => {
+            crate::proto::SentinelFindingState::Quiet.into()
+        },
+        database::types::sentinel::SentinelFindingState::ClosedCompleted => {
+            crate::proto::SentinelFindingState::ClosedCompleted.into()
+        },
+        database::types::sentinel::SentinelFindingState::ClosedNotPlanned => {
+            crate::proto::SentinelFindingState::ClosedNotPlanned.into()
+        },
+        database::types::sentinel::SentinelFindingState::Muted => {
+            crate::proto::SentinelFindingState::Muted.into()
+        },
+    }
+}
+
+fn proto_action_kind(kind: database::types::sentinel::SentinelActionKind) -> i32 {
+    match kind {
+        database::types::sentinel::SentinelActionKind::Open => {
+            crate::proto::SentinelActionKind::Open.into()
+        },
+        database::types::sentinel::SentinelActionKind::Comment => {
+            crate::proto::SentinelActionKind::Comment.into()
+        },
+        database::types::sentinel::SentinelActionKind::Reopen => {
+            crate::proto::SentinelActionKind::Reopen.into()
+        },
+        database::types::sentinel::SentinelActionKind::Quiet => {
+            crate::proto::SentinelActionKind::Quiet.into()
+        },
+        database::types::sentinel::SentinelActionKind::Keep => {
+            crate::proto::SentinelActionKind::Keep.into()
+        },
+        database::types::sentinel::SentinelActionKind::Hold => {
+            crate::proto::SentinelActionKind::Hold.into()
+        },
+        database::types::sentinel::SentinelActionKind::FileIssue => {
+            crate::proto::SentinelActionKind::FileIssue.into()
+        },
+        database::types::sentinel::SentinelActionKind::Mute => {
+            crate::proto::SentinelActionKind::Mute.into()
+        },
+    }
+}
+
+fn proto_action_status(status: database::types::sentinel::SentinelActionStatus) -> i32 {
+    match status {
+        database::types::sentinel::SentinelActionStatus::Recorded => {
+            crate::proto::SentinelActionStatus::Recorded.into()
+        },
+        database::types::sentinel::SentinelActionStatus::Enqueued => {
+            crate::proto::SentinelActionStatus::Enqueued.into()
+        },
+        database::types::sentinel::SentinelActionStatus::Succeeded => {
+            crate::proto::SentinelActionStatus::Succeeded.into()
+        },
+        database::types::sentinel::SentinelActionStatus::Failed => {
+            crate::proto::SentinelActionStatus::Failed.into()
+        },
+    }
+}
+
+fn parse_state_choice(
+    choice: &crate::grpc::whole::public::SentinelFindingStateChoice,
+) -> database::types::sentinel::SentinelFindingState {
+    match choice.state {
+        crate::grpc::whole::public::sentinel_finding_state_choice::State::Held(()) => {
+            database::types::sentinel::SentinelFindingState::Held
+        },
+        crate::grpc::whole::public::sentinel_finding_state_choice::State::Open(()) => {
+            database::types::sentinel::SentinelFindingState::Open
+        },
+        crate::grpc::whole::public::sentinel_finding_state_choice::State::Quiet(()) => {
+            database::types::sentinel::SentinelFindingState::Quiet
+        },
+        crate::grpc::whole::public::sentinel_finding_state_choice::State::ClosedCompleted(()) => {
+            database::types::sentinel::SentinelFindingState::ClosedCompleted
+        },
+        crate::grpc::whole::public::sentinel_finding_state_choice::State::ClosedNotPlanned(()) => {
+            database::types::sentinel::SentinelFindingState::ClosedNotPlanned
+        },
+        crate::grpc::whole::public::sentinel_finding_state_choice::State::Muted(()) => {
+            database::types::sentinel::SentinelFindingState::Muted
+        },
+    }
+}
+
+fn parse_severity_choice(
+    choice: &crate::grpc::whole::public::SentinelSeverityChoice,
+) -> database::types::sentinel::SentinelSeverity {
+    match choice.severity {
+        crate::grpc::whole::public::sentinel_severity_choice::Severity::Info(()) => {
+            database::types::sentinel::SentinelSeverity::Info
+        },
+        crate::grpc::whole::public::sentinel_severity_choice::Severity::Warning(()) => {
+            database::types::sentinel::SentinelSeverity::Warning
+        },
+        crate::grpc::whole::public::sentinel_severity_choice::Severity::Critical(()) => {
+            database::types::sentinel::SentinelSeverity::Critical
+        },
+    }
+}
+
+fn proto_finding(
+    finding: &database::queries::sentinel::SentinelFinding,
+    grafana_url: Option<&sentinel::config::GrafanaUrl>,
+) -> crate::proto::SentinelFinding {
+    let links = features::sentinel::explore_links_for_finding(finding, grafana_url)
+        .into_iter()
+        .map(|link| crate::proto::SentinelLink { label: link.label, url: link.url })
+        .collect();
+    let issue_number = finding
+        .issue_number
+        .map(|number| u64::try_from(*number).unwrap_or_else(|_| unreachable!("positive i64")));
+    let absent_sweeps =
+        u32::try_from(*finding.absent_sweeps).unwrap_or_else(|_| unreachable!("non-negative i32"));
+    crate::proto::SentinelFinding {
+        fingerprint: finding.fingerprint.as_str().to_owned(),
+        probe: finding.probe.as_str().to_owned(),
+        kind: proto_probe_kind(finding.kind),
+        subject: finding.subject.as_str().to_owned(),
+        severity: proto_severity(finding.severity),
+        title: finding.title.as_str().to_owned(),
+        state: proto_finding_state(finding.state),
+        issue_repo: finding.issue_repo.as_ref().map(|repo| repo.as_str().to_owned()),
+        issue_number,
+        issue_url: finding.issue_url.as_ref().map(|url| (**url).to_owned()),
+        hold_reason: finding.hold_reason.as_ref().map(|text| (**text).to_owned()),
+        mute_reason: finding.mute_reason.as_ref().map(|text| (**text).to_owned()),
+        runbook: finding.runbook.as_ref().map(|text| (**text).to_owned()),
+        evidence_json: finding.evidence_json.to_string(),
+        links,
+        first_seen: Some(proto_timestamp(finding.first_seen)),
+        last_seen: Some(proto_timestamp(finding.last_seen)),
+        absent_sweeps,
+        quiet_notified_at: finding.quiet_notified_at.map(proto_timestamp),
+        updated_at: Some(proto_timestamp(finding.updated_at)),
+    }
+}
+
+fn proto_sighting(
+    sighting: &database::queries::sentinel::SentinelSighting,
+) -> crate::proto::SentinelSighting {
+    crate::proto::SentinelSighting {
+        id: *sighting.id,
+        fingerprint: sighting.fingerprint.as_str().to_owned(),
+        seen_at: Some(proto_timestamp(sighting.seen_at)),
+        severity: proto_severity(sighting.severity),
+        title: sighting.title.as_str().to_owned(),
+        evidence_json: sighting.evidence_json.to_string(),
+    }
+}
+
+fn proto_action(
+    action: &database::queries::sentinel::SentinelAction,
+) -> crate::proto::SentinelAction {
+    let issue_number = action
+        .issue_number
+        .map(|number| u64::try_from(*number).unwrap_or_else(|_| unreachable!("positive i64")));
+    crate::proto::SentinelAction {
+        id: *action.id,
+        fingerprint: action.fingerprint.as_str().to_owned(),
+        kind: proto_action_kind(action.kind),
+        status: proto_action_status(action.status),
+        reason: action.reason.as_ref().map(|text| (**text).to_owned()),
+        issue_repo: action.issue_repo.as_ref().map(|repo| repo.as_str().to_owned()),
+        issue_number,
+        issue_url: action.issue_url.as_ref().map(|url| (**url).to_owned()),
+        error_message: action.error_message.as_ref().map(|text| (**text).to_owned()),
+        created_at: Some(proto_timestamp(action.created_at)),
+        completed_at: action.completed_at.map(proto_timestamp),
+    }
+}
+
+fn parse_fingerprint(
+    raw: String,
+) -> Result<database::types::sentinel::SentinelFingerprint, tonic::Status> {
+    database::types::sentinel::SentinelFingerprint::parse(raw)
+        .map_err(|error| tonic::Status::invalid_argument(format!("fingerprint: {error}")))
+}
+
+fn parse_page_token(
+    token: &str,
+) -> Result<database::queries::sentinel::FindingsCursor, tonic::Status> {
+    let invalid = || tonic::Status::invalid_argument("invalid findings page token");
+    if token.len() > 20 + 1 + database::types::sentinel::FINGERPRINT_HEX_LEN {
+        return Err(invalid());
+    }
+    let (micros, fingerprint) = token.split_once(':').ok_or_else(invalid)?;
+    let micros = micros.parse::<i64>().map_err(|_| invalid())?;
+    let last_seen = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(micros) * 1000)
+        .map_err(|_| invalid())?;
+    Ok(database::queries::sentinel::FindingsCursor {
+        last_seen,
+        fingerprint: parse_fingerprint(fingerprint.to_owned())?,
+    })
+}
+
+fn parse_limit(raw: Option<u32>) -> Result<std::num::NonZeroU16, tonic::Status> {
+    let value = match raw {
+        None => features::sentinel::LIST_LIMIT_DEFAULT,
+        Some(0) => {
+            return Err(tonic::Status::invalid_argument("limit: must be at least 1"));
+        },
+        Some(limit) => {
+            let max = u32::from(features::sentinel::LIST_LIMIT_MAX);
+            if limit > max {
+                return Err(tonic::Status::invalid_argument(format!(
+                    "limit: must be at most {max}"
+                )));
+            }
+            u16::try_from(limit).unwrap_or_else(|_| unreachable!("limit <= LIST_LIMIT_MAX"))
+        },
+    };
+    Ok(std::num::NonZeroU16::new(value)
+        .unwrap_or_else(|| unreachable!("limit is verified positive")))
+}
+
+fn parse_mute_reason(raw: &str) -> Result<database::types::NonEmptyText, tonic::Status> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > sentinel::config::REASON_MAX_CHARS {
+        return Err(tonic::Status::invalid_argument(format!(
+            "reason: must be 1..={} characters",
+            sentinel::config::REASON_MAX_CHARS
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(tonic::Status::invalid_argument("reason: must not contain control characters"));
+    }
+    database::types::NonEmptyText::try_from(trimmed.to_owned())
+        .map_err(|error| tonic::Status::invalid_argument(format!("reason: {error}")))
+}
+
+#[tonic::async_trait]
+impl crate::grpc::whole::public::SentinelService for Sentinel {
+    const LIST_FINDINGS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const GET_FINDING_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const GET_FILING_STATUS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const SWEEP_NOW_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const FILE_ISSUE_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const MUTE_TRANSACTIONS: database::Budget = database::Budget::of(1);
+
+    async fn list_findings(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListFindingsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListFindingsResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let filter = database::queries::sentinel::ListFindingsFilter {
+            state: request.state.as_ref().map(parse_state_choice),
+            min_severity: request.min_severity.as_ref().map(parse_severity_choice),
+            after: request.page_token.as_deref().map(parse_page_token).transpose()?,
+        };
+        let limit = parse_limit(request.limit)?;
+        let features::sentinel::ListFindingsOutcome::Listed(page) =
+            features::sentinel::list_findings(&self.state.database, filter, limit)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+        let grafana_url =
+            self.state.sentinel_config.as_deref().and_then(|config| config.policy().grafana_url());
+        Ok(tonic::Response::new(crate::proto::ListFindingsResponse {
+            findings: page.findings.iter().map(|row| proto_finding(row, grafana_url)).collect(),
+            next_page_token: page.next.map(|cursor| {
+                format!("{}:{}", cursor.last_seen.unix_timestamp_nanos() / 1000, cursor.fingerprint)
+            }),
+        }))
+    }
+
+    async fn get_finding(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetFindingRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetFindingResponse>, tonic::Status> {
+        let fingerprint = parse_fingerprint(request.into_inner().fingerprint)?;
+        let outcome = features::sentinel::get_finding(&self.state.database, fingerprint)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let detail = match outcome {
+            features::sentinel::GetFindingOutcome::Found(detail) => detail,
+            features::sentinel::GetFindingOutcome::NotFound => {
+                return Err(tonic::Status::not_found("finding not found"));
+            },
+        };
+        let grafana_url =
+            self.state.sentinel_config.as_deref().and_then(|config| config.policy().grafana_url());
+        Ok(tonic::Response::new(crate::proto::GetFindingResponse {
+            finding: Some(proto_finding(&detail.finding, grafana_url)),
+            sightings: detail.sightings.iter().map(proto_sighting).collect(),
+            actions: detail.actions.iter().map(proto_action).collect(),
+        }))
+    }
+
+    async fn get_filing_status(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetFilingStatusRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetFilingStatusResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let fingerprint = parse_fingerprint(request.fingerprint)?;
+        let requested = request
+            .action_id
+            .map(database::types::SentinelActionId::try_from)
+            .transpose()
+            .map_err(|_| tonic::Status::invalid_argument("invalid filing action ID"))?;
+        let outcome =
+            features::sentinel::filing_status(&self.state.database, fingerprint, requested)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+        let status = match outcome {
+            features::sentinel::GetFindingOutcome::Found(status) => status,
+            features::sentinel::GetFindingOutcome::NotFound => {
+                return Err(tonic::Status::not_found("finding not found"));
+            },
+        };
+        let grafana_url =
+            self.state.sentinel_config.as_deref().and_then(|config| config.policy().grafana_url());
+        let filing = match status.filing {
+            features::sentinel::Filing::Idle => {
+                crate::proto::get_filing_status_response::Filing::Idle(())
+            },
+            features::sentinel::Filing::Queued(id) => {
+                crate::proto::get_filing_status_response::Filing::QueuedActionId(*id)
+            },
+            features::sentinel::Filing::Filed(issue) => {
+                crate::proto::get_filing_status_response::Filing::FiledIssue(
+                    crate::proto::SentinelLink {
+                        label: format!("{}#{}", issue.repo, *issue.number),
+                        url: (*issue.url).to_owned(),
+                    },
+                )
+            },
+            features::sentinel::Filing::Failed => {
+                crate::proto::get_filing_status_response::Filing::Failed(())
+            },
+        };
+        Ok(tonic::Response::new(crate::proto::GetFilingStatusResponse {
+            finding: Some(proto_finding(&status.finding, grafana_url)),
+            filing: Some(filing),
+        }))
+    }
+
+    async fn sweep_now(
+        &self,
+        _request: tonic::Request<crate::grpc::whole::public::SweepNowRequest>,
+    ) -> Result<tonic::Response<crate::proto::SweepNowResponse>, tonic::Status> {
+        let Some(sweeper) = self.state.sentinel_sweeper.as_ref() else {
+            return Err(tonic::Status::failed_precondition("sentinel is not configured"));
+        };
+        let summary =
+            sweeper.sweep_now(&self.state.database).await.map_err(|error| match error {
+                features::sentinel::SweepError::AlreadyRunning => {
+                    tonic::Status::aborted("a sentinel sweep is already running")
+                },
+                features::sentinel::SweepError::TimedOut => {
+                    tonic::Status::deadline_exceeded("sentinel sweep timed out")
+                },
+                features::sentinel::SweepError::Database(error) => {
+                    crate::grpc::database_status(&error)
+                },
+                features::sentinel::SweepError::Ledger(error) => {
+                    tracing::error!(%error, "sentinel sweep failed to read GitHub ledger");
+                    tonic::Status::unavailable("sentinel sweep failed to read GitHub ledger")
+                },
+            })?;
+        Ok(tonic::Response::new(crate::proto::SweepNowResponse {
+            findings_observed: summary.findings_observed,
+            probe_failures: summary.probe_failures,
+            tally: Some(crate::proto::SentinelTally {
+                opened: summary.tally.opened,
+                commented: summary.tally.commented,
+                reopened: summary.tally.reopened,
+                quieted: summary.tally.quieted,
+                kept: summary.tally.kept,
+                held: summary.tally.held,
+            }),
+            actions: summary.actions.iter().map(proto_action).collect(),
+        }))
+    }
+
+    async fn file_issue(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::FileIssueRequest>,
+    ) -> Result<tonic::Response<crate::proto::FileIssueResponse>, tonic::Status> {
+        let Some(config) = self.state.sentinel_config.as_ref() else {
+            return Err(tonic::Status::failed_precondition("sentinel is not configured"));
+        };
+        let fingerprint = parse_fingerprint(request.into_inner().fingerprint)?;
+        let outcome = features::sentinel::file_issue(
+            &self.state.database,
+            std::sync::Arc::clone(config),
+            fingerprint,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        let grafana_url = config.policy().grafana_url();
+        match outcome {
+            features::sentinel::FileIssueOutcome::Queued { finding, action }
+            | features::sentinel::FileIssueOutcome::AlreadyQueued { finding, action } => {
+                Ok(tonic::Response::new(crate::proto::FileIssueResponse {
+                    finding: Some(proto_finding(&finding, grafana_url)),
+                    action: Some(proto_action(&action)),
+                }))
+            },
+            features::sentinel::FileIssueOutcome::AlreadyOpen(_) => {
+                Err(tonic::Status::already_exists("finding already has an open issue"))
+            },
+            features::sentinel::FileIssueOutcome::Muted(_) => {
+                Err(tonic::Status::failed_precondition("finding is muted"))
+            },
+            features::sentinel::FileIssueOutcome::CorruptEvidence(error) => {
+                tracing::error!(%error, "stored sentinel evidence could not be decoded");
+                Err(tonic::Status::internal("stored finding evidence is invalid"))
+            },
+            features::sentinel::FileIssueOutcome::NotFound => {
+                Err(tonic::Status::not_found("finding not found"))
+            },
+        }
+    }
+
+    async fn mute(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::MuteRequest>,
+    ) -> Result<tonic::Response<crate::proto::MuteResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let fingerprint = parse_fingerprint(request.fingerprint)?;
+        let reason = parse_mute_reason(&request.reason)?;
+        let outcome = features::sentinel::mute_finding(&self.state.database, fingerprint, reason)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let grafana_url =
+            self.state.sentinel_config.as_deref().and_then(|config| config.policy().grafana_url());
+        match outcome {
+            features::sentinel::MuteOutcome::Muted { finding, action } => {
+                Ok(tonic::Response::new(crate::proto::MuteResponse {
+                    finding: Some(proto_finding(&finding, grafana_url)),
+                    action: Some(proto_action(&action)),
+                }))
+            },
+            features::sentinel::MuteOutcome::NotFound => {
+                Err(tonic::Status::not_found("finding not found"))
+            },
+        }
+    }
+}

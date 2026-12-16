@@ -20,6 +20,7 @@ password = { workspace = true }
 project_config = { workspace = true }
 scheduler = { workspace = true }
 seal = { workspace = true }
+sentinel = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 stop = { workspace = true }
