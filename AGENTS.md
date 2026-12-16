@@ -65,9 +65,8 @@ Run all flake checks together:
 nix flake check
 ```
 
-Every attribute in `checks` (`flake.nix`) and the extra steps in
-`.github/workflows/ci.yml` maps to a local command (replace `<sys>` with your Nix
-system, for example `x86_64-linux` or `aarch64-darwin`):
+Each flake check and each extra step in `ci.toml` maps to a local command (replace `<sys>`
+with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
 
 - `actionlint`: `dev lint` (`actionlint` on `.github/workflows/*.{yml,yaml}`)
 - `clippy`: `dev clippy` (workspace, fuzz, and isolated-crate clippy with `-D warnings`)
@@ -110,17 +109,18 @@ system, for example `x86_64-linux` or `aarch64-darwin`):
 - CI `dev deny`: `dev deny` (RustSec advisories, banned crates, allowed sources)
 - CI `dev lint`: `dev lint` (`statix`, `deadnix`, `shellcheck`, `actionlint`, `buf`,
   `ast-grep`, comments, layers; CI runs `dev lint --against <base>`, using
-  the previous tip (`github.event.before`) on pushes to an existing branch and
-  `HEAD^1` on branch creation, pull requests, and manual runs)
+  `GARIMPO_BASE_SHA` for the PR target or the previous tip on a push. When no base is
+  available, `dev lint --without-base` runs the rules that need only the checkout)
 - Scheduled `dev vulnix`: `dev vulnix` (runtime closure NVD vulnerability scan)
 - The weekly `properties` sweep uses 2048 base cases. To replay a failure in the dev shell,
   copy the logged `PROPTEST_RNG_SEED=… PROPTEST_CASES=… dev test --profile sweep` command.
   Manual sweeps start at the normal 256-case budget because tests check generated coverage.
   Some tests double the base count, so twice that count must fit in a `u32`.
 
-GitHub Actions skips the checks when Stitch pushes to a pull request. To check such a
-branch, run `gh workflow run ci.yml --ref <branch>`. On `main`, a newer push replaces a
-run that is still queued, and a run that has started finishes.
+Garimpo checks pull requests. The required `garimpo / all` includes the flake checks,
+the default package, the three OCI image packages, and the deny and lint steps.
+On `main`, GitHub Actions publishes and deploys the images. A newer push replaces a
+queued workflow run and allows an active run to finish.
 
 Additional `dev` commands (`dev help` lists all):
 

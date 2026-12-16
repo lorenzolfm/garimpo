@@ -1,0 +1,22 @@
+[nix]
+systems = ["x86_64-linux"]
+extra_outputs = [
+  "packages.{system}.default",
+  "packages.{system}.image",
+  "packages.{system}.workerImage",
+  "packages.{system}.webImage",
+]
+
+[[steps]]
+name = "deny"
+nix_run = ".#dev -- deny"
+
+[[steps]]
+name = "lint"
+[steps.nix_shell]
+command = ["bash", "-euc", '''
+if [ -z "${GARIMPO_BASE_SHA:-}" ]; then
+  exec dev lint --without-base
+fi
+exec dev lint --against "$GARIMPO_BASE_SHA"
+''']
