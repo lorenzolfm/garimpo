@@ -1008,6 +1008,27 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         }
     }
 
+    type VerifyStepUpMode = StepUp;
+
+    async fn verify_step_up(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        request: tonic::Request<crate::grpc::whole::admin::VerifyStepUpRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::VerifyStepUpResponse>, tonic::Status> {
+        let AdminState { database, trusted_proxies, .. } = &admin.0;
+        let client_address = client_address(&request, trusted_proxies)?;
+        let (keys, proof) = admin.step_up(request.into_inner().proof, client_address)?;
+        match features::admin_step_up::verify(database, &keys, &token, proof)
+            .await
+            .map_err(|error| session_status(&error))?
+        {
+            std::ops::ControlFlow::Continue(()) => {
+                Ok(tonic::Response::new(crate::proto::admin::VerifyStepUpResponse {}))
+            },
+            std::ops::ControlFlow::Break(refused) => Err(refused_status(refused)),
+        }
+    }
+
     type GrantPermissionMode = StepUp;
 
     async fn grant_permission(

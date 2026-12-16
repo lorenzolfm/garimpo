@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
 import { createServer } from "vite";
 
@@ -145,6 +144,34 @@ describe("stream badges", () => {
 });
 
 describe("run log viewer", () => {
+  it("renders the final test and the slowdown from main", async () => {
+    assert.ok(vite);
+    const component = (await vite.ssrLoadModule("/src/lib/components/TestTimings.svelte")).default;
+    const { body } = render(component, {
+      props: {
+        suites: [
+          {
+            testCount: 2,
+            totalMs: 12_100,
+            slowest: [
+              { name: "suite <slow>", ms: 12_000, mainMs: 8300 },
+              { name: "suite last", ms: 500 },
+            ],
+            last: { name: "suite last", aloneMs: 400 },
+          },
+        ],
+      },
+    });
+    assert.match(body, /12\.1s/);
+    assert.match(body, /ran alone for about/);
+    assert.match(body, /0\.4s/);
+    assert.match(body, /\+3\.7s/);
+    assert.match(body, /suite &lt;slow/);
+    assert.doesNotMatch(body, /<slow>/);
+    assert.match(body, /No main baseline/);
+    assert.doesNotMatch(render(component, { props: { suites: [] } }).body, /Slowest tests/);
+  });
+
   it("renders a keyboard-focusable region with inset focus ring and aria-label", () => {
     const { body } = render(runDetailPage, {
       props: {
@@ -153,6 +180,7 @@ describe("run log viewer", () => {
           run: baseRun,
           jobs: [baseJob],
           project: { slug: "garimpo", repository: "lorenzolfm/garimpo" },
+          workerNames: {},
         },
         form: null,
       },
@@ -175,23 +203,12 @@ describe("run log viewer", () => {
           run: { ...baseRun, state: "queued", startedAt: null },
           jobs: [{ ...baseJob, state: "queued", workerId: null, startedAt: null }],
           project: { slug: "garimpo", repository: "lorenzolfm/garimpo" },
+          workerNames: {},
         },
         form: null,
       },
     });
     assert.match(body, /Waiting for a worker…/);
     assert.doesNotMatch(body, /\[stderr\]|\[system\]/);
-  });
-
-  it("hides decorative live and reconnecting status dots from screen readers", () => {
-    const source = readFileSync(
-      new URL("../src/routes/runs/[id]/+page.svelte", import.meta.url),
-      "utf8",
-    );
-    const dotSpans = source.match(/<span\b[^>]*>\s*●\s*<\/span>/g) ?? [];
-    assert.equal(dotSpans.length, 2, "expected live and reconnecting status dot spans");
-    for (const span of dotSpans) {
-      assert.match(span, /\baria-hidden="true"/);
-    }
   });
 });

@@ -49,13 +49,6 @@ pub enum WorkerVisibility {
     All,
 }
 
-macro_rules! pair_not_equal {
-    ($a:path, $b:path) => {
-        impl diesel::query_source::TableNotEqual<$b> for $a {}
-        impl diesel::query_source::TableNotEqual<$a> for $b {}
-    };
-}
-
 pair_not_equal!(crate::schema::job_artifacts::table, crate::schema::jobs::table);
 pair_not_equal!(crate::schema::job_artifacts::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::job_artifacts::table, crate::schema::projects::table);

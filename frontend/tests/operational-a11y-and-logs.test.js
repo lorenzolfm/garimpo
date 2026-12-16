@@ -185,6 +185,7 @@ describe("operational contrast and target sizes", () => {
           run: sampleRun,
           jobs: [sampleJob],
           project: { slug: "garimpo", repository: "lorenzolfm/garimpo" },
+          workerNames: {},
         },
         form: null,
       },
@@ -220,6 +221,8 @@ describe("operational contrast and target sizes", () => {
           problem: null,
           runs: [sampleRun],
           slugs: { 1: "garimpo" },
+          projects: [],
+          filters: { projectId: null, state: null },
           show: 50,
           paging: { state: "complete" },
         },
@@ -446,6 +449,19 @@ describe("run detail live log and cancel controls state machine", () => {
     assert.equal(
       isAutoScrollPaused("ended", { scrollHeight: 1000, scrollTop: 0, clientHeight: 400 }),
       false,
+    );
+    assert.equal(
+      isAutoScrollPaused("paused", { scrollHeight: 1000, scrollTop: 0, clientHeight: 400 }),
+      false,
+    );
+    assert.throws(
+      () =>
+        isAutoScrollPaused(/** @type {any} */ ("unknown"), {
+          scrollHeight: 1000,
+          scrollTop: 0,
+          clientHeight: 400,
+        }),
+      /unexpected variant/,
     );
     assert.throws(
       () => isAutoScrollPaused("live", { scrollHeight: 1000, scrollTop: 0, clientHeight: 400 }, -1),

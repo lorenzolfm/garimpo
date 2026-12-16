@@ -1,17 +1,22 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { invalidateAll } from "$app/navigation";
   import { onDestroy, tick } from "svelte";
-  import { AlertBanner } from "$lib/components/ui";
+  import TestTimings from "$lib/components/TestTimings.svelte";
+  import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";
+  import JobLogViewer from "$lib/components/JobLogViewer.svelte";
+  import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
+  import { AlertBanner, LiveRefreshControl } from "$lib/components/ui";
   import {
     formatDuration,
     formatTime,
+    formatWorkerLabel,
+    isRerunnableJob,
     isTerminalRun,
     shortSha,
     stateTone,
-    streamBadgeClass,
     type JobView,
     type LogChunkView,
-    type LogStreamName,
     type RunSnapshot,
     type RunView,
   } from "$lib/runs";
@@ -21,18 +26,15 @@
     hasJobLogOutput,
     joinJobLogText,
     LogChunkDecoder,
-    segmentStreamBadge,
     type JobLog,
   } from "$lib/run-log";
   import {
     COPY_FEEDBACK_DURATION_MS,
-    SCROLL_SLACK_PX,
     clearCopyFeedbackIfMatching,
     copyButtonAriaLabel,
     copyButtonText,
     copyFeedbackCopied,
     copyFeedbackFailed,
-    isAutoScrollPaused,
     transitionCancelFlow,
     type CancelFlowState,
     type CopyFeedback,
@@ -41,31 +43,29 @@
   import type { ActionData, PageData } from "./$types";
 
   const PENDING_CHUNKS_MAX = 256;
-  const LOG_CLASS =
-    "max-h-[65vh] overflow-auto bg-zinc-950 px-4 py-3 font-mono text-xs leading-relaxed " +
-    "whitespace-pre-wrap break-all focus-visible:-outline-offset-2";
-
-  function placeholder(state: string): string {
-    return state === "queued" ? "Waiting for a worker…" : "No output yet.";
-  }
-
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
+  const runId = $derived(data.run.id);
   let live = $state<RunSnapshot | null>(null);
+  let liveVersion = 0;
   const run = $derived<RunView>(live?.run ?? data.run);
   const jobs = $derived<JobView[]>(live?.jobs ?? data.jobs);
+  let timings = $state<Record<string, JobTestTimings>>({});
   let logs = $state<Record<string, JobLog>>({});
   let connection = $state<StreamConnection>("connecting");
   let problems = $state<string[]>([]);
   let now = $state(new Date());
+  let paused = $state(false);
+  let refreshing = false;
   let flushed = $state(0);
-  let panes = $state<Record<string, HTMLElement | undefined>>({});
   let unfollowed = $state<Record<string, boolean>>({});
   let copyFeedback = $state<CopyFeedback>({ kind: "idle" });
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let copyRequestId = 0;
   let destroyed = false;
   let statusAnnouncement = $state("");
+  let streamGeneration = $state(0);
+  let rerunningJobId = $state<string | null>(null);
   let cancelState = $state<CancelFlowState>("idle");
   let cancelTriggerButton = $state<HTMLButtonElement | undefined>(undefined);
   let keepRunningButton = $state<HTMLButtonElement | undefined>(undefined);
@@ -137,45 +137,19 @@
   }
 
   $effect(() => {
-    const source = new EventSource(`/runs/${data.run.id}/events`);
-    source.addEventListener("open", () => {
-      connection = "live";
-    });
-    source.addEventListener("reset", () => {
-      discardPending();
-      logs = {};
-      unfollowed = {};
-      decoder.clear();
-      problems = [];
-    });
-    source.addEventListener("run", (event) => {
-      const snapshot = JSON.parse((event as MessageEvent<string>).data) as RunSnapshot;
-      live = snapshot;
-    });
-    source.addEventListener("log", (event) => {
-      enqueue(JSON.parse((event as MessageEvent<string>).data) as LogChunkView);
-    });
-    source.addEventListener("problem", (event) => {
-      const { message } = JSON.parse((event as MessageEvent<string>).data) as { message: string };
-      problems = [...problems, message];
-    });
-    source.addEventListener("end", () => {
-      connection = "ended";
-      unfollowed = {};
-      source.close();
-    });
-    source.addEventListener("error", () => {
-      if (connection !== "ended") {
-        connection = "retrying";
-      }
-    });
-    const timer = setInterval(() => {
-      now = new Date();
-    }, 1_000);
+    void runId;
     return () => {
-      source.close();
-      clearInterval(timer);
+      live = null;
+      liveVersion += 1;
+      logs = {};
+      timings = {};
+      unfollowed = {};
+      problems = [];
+      decoder.clear();
       discardPending();
+      paused = false;
+      connection = "connecting";
+      rerunningJobId = null;
       cancelState = transitionCancelFlow(cancelState, { kind: "run_changed" });
       resetCopyFeedback();
       statusAnnouncement = "";
@@ -183,32 +157,141 @@
   });
 
   $effect(() => {
-    void flushed;
-    for (const [jobId, pane] of Object.entries(panes)) {
-      if (pane !== undefined && unfollowed[jobId] !== true) {
-        pane.scrollTop = pane.scrollHeight;
-      }
+    const currentRunId = runId;
+    void streamGeneration;
+    if (paused) {
+      connection = "paused";
+      unfollowed = {};
+      return;
     }
+    connection = "connecting";
+    now = new Date();
+    let active = true;
+    const source = new EventSource(`/runs/${currentRunId}/events`);
+    const timer = setInterval(() => {
+      now = new Date();
+    }, 1_000);
+    source.addEventListener("open", () => {
+      if (!active) {
+        return;
+      }
+      connection = "live";
+    });
+    source.addEventListener("reset", () => {
+      if (!active) {
+        return;
+      }
+      discardPending();
+      logs = {};
+      timings = {};
+      unfollowed = {};
+      decoder.clear();
+      problems = [];
+    });
+    source.addEventListener("run", (event) => {
+      if (!active) {
+        return;
+      }
+      const snapshot = JSON.parse((event as MessageEvent<string>).data) as RunSnapshot;
+      live = snapshot;
+      liveVersion += 1;
+    });
+    source.addEventListener("log", (event) => {
+      if (!active) {
+        return;
+      }
+      enqueue(JSON.parse((event as MessageEvent<string>).data) as LogChunkView);
+    });
+    source.addEventListener("test-timings", (event) => {
+      if (active) {
+        const { jobId, report } = JSON.parse((event as MessageEvent<string>).data) as {
+          jobId: string;
+          report: JobTestTimings;
+        };
+        timings[jobId] = report;
+      }
+    });
+    source.addEventListener("problem", (event) => {
+      if (!active) {
+        return;
+      }
+      const { message } = JSON.parse((event as MessageEvent<string>).data) as { message: string };
+      problems = [...problems, message];
+    });
+    source.addEventListener("end", () => {
+      if (!active) {
+        return;
+      }
+      if (pending.length > 0) {
+        flush();
+      }
+      active = false;
+      connection = "ended";
+      unfollowed = {};
+      statusAnnouncement = "Stream ended.";
+      source.close();
+      clearInterval(timer);
+    });
+    source.addEventListener("error", () => {
+      if (!active) {
+        return;
+      }
+      connection = "retrying";
+    });
+    return () => {
+      active = false;
+      source.close();
+      clearInterval(timer);
+      discardPending();
+    };
   });
 
-  function onScroll(job: JobView, pane: HTMLElement) {
-    const paused = isAutoScrollPaused(connection, pane, SCROLL_SLACK_PX);
-    if (Boolean(unfollowed[job.id]) !== paused) {
-      unfollowed[job.id] = paused;
-      statusAnnouncement = paused
-        ? `Auto-scroll paused for ${job.name}.`
-        : `Following live logs for ${job.name}.`;
+  function togglePause() {
+    if (connection === "ended") {
+      return;
+    }
+    paused = !paused;
+    if (paused) {
+      connection = "paused";
+      unfollowed = {};
+    } else {
+      connection = "connecting";
     }
   }
 
-  function followLogs(job: JobView) {
-    unfollowed[job.id] = false;
-    const pane = panes[job.id];
-    if (pane !== undefined) {
-      pane.scrollTop = pane.scrollHeight;
-      pane.focus();
+  async function refresh() {
+    if (refreshing) {
+      return;
     }
-    statusAnnouncement = `Following live logs for ${job.name}.`;
+    const startedRunId = runId;
+    const versionBeforeRefresh = liveVersion;
+    now = new Date();
+    refreshing = true;
+    try {
+      await invalidateAll();
+      if (!destroyed && runId === startedRunId && liveVersion === versionBeforeRefresh) {
+        live = null;
+      }
+    } catch (caught) {
+      console.error("Refreshing run failed:", caught);
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function setUnfollowed(job: JobView, value: boolean) {
+    unfollowed[job.id] = value;
+    statusAnnouncement = value
+      ? `Auto-scroll paused for ${job.name}.`
+      : `Following live logs for ${job.name}.`;
+  }
+
+  function onRerunSucceeded(jobName: string, versionBeforeRerun: number) {
+    if (liveVersion === versionBeforeRerun) {
+      live = null;
+    }
+    streamGeneration += 1;
+    statusAnnouncement = `Rerunning ${jobName}.`;
   }
 
   function scheduleCopyFeedbackReset(jobId: string, announcement: string) {
@@ -278,17 +361,6 @@
       void dismissCancelConfirmation();
     }
   }
-
-  function streamClass(stream: LogStreamName): string {
-    switch (stream) {
-      case "stderr":
-        return "text-zinc-300";
-      case "system":
-        return "text-amber-300/80";
-      default:
-        return "text-zinc-100";
-    }
-  }
 </script>
 
 <svelte:window onkeydown={handleWindowKeydown} />
@@ -339,17 +411,16 @@
     </div>
 
     <div class="flex flex-wrap items-center gap-3">
-      <span class="font-mono text-xs text-fg-secondary" aria-live="polite">
-        {#if connection === "live"}
-          <span class="text-emerald-400" aria-hidden="true">●</span> live
-        {:else if connection === "retrying"}
-          <span class="text-amber-400" aria-hidden="true">●</span> reconnecting
-        {:else if connection === "ended"}
-          stream ended
-        {:else}
-          connecting
-        {/if}
-      </span>
+      {#if connection === "ended"}
+        <span class="font-mono text-xs text-fg-muted">stream ended</span>
+      {:else}
+        <LiveRefreshControl
+          paused={connection === "paused"}
+          status={connection === "paused" ? "live" : connection}
+          onToggle={togglePause}
+          onRefresh={() => void refresh()}
+        />
+      {/if}
       {#if !isTerminalRun(run.state)}
         {#if cancelState !== "idle"}
           {@const submittingCancel = cancelState === "submitting"}
@@ -423,7 +494,9 @@
 
   {#each jobs as job (job.id)}
     {@const log = logs[job.id]}
+    {@const report = timings[job.id]}
     {@const hasOutput = hasJobLogOutput(log)}
+    {@const workerLabel = formatWorkerLabel(job.workerId, data.workerNames)}
     <article class="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900/40">
       <header
         class="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 px-4 py-3"
@@ -448,7 +521,7 @@
         <div class="flex flex-wrap items-center gap-3">
           <div class="font-mono text-xs text-fg-muted">
             attempt {job.attempt}/{job.maxAttempts}
-            {#if job.workerId}· worker {job.workerId}{/if}
+            {#if workerLabel !== null}· {workerLabel}{/if}
             · {formatDuration(job.startedAt, job.finishedAt, now)}
             {#if log}· {(log.bytes / 1024).toFixed(1)} KiB{/if}
           </div>
@@ -478,38 +551,61 @@
             </svg>
             <span>{copyButtonText(copyFeedback, job.id)}</span>
           </button>
+          {#if isRerunnableJob(job.state)}
+            <form
+              method="POST"
+              action="?/rerun"
+              use:enhance={() => {
+                const submittedRunId = data.run.id;
+                const submittedJobId = job.id;
+                const submittedJobName = job.name;
+                const versionBeforeRerun = liveVersion;
+                rerunningJobId = submittedJobId;
+                return async ({ result, update }) => {
+                  try {
+                    await update({ reset: false });
+                    if (!destroyed && result.type === "success" && data.run.id === submittedRunId) {
+                      onRerunSucceeded(submittedJobName, versionBeforeRerun);
+                    }
+                  } finally {
+                    if (data.run.id === submittedRunId && rerunningJobId === submittedJobId) {
+                      rerunningJobId = null;
+                    }
+                  }
+                };
+              }}
+            >
+              <input type="hidden" name="jobId" value={job.id} />
+              <button
+                type="submit"
+                disabled={rerunningJobId !== null}
+                aria-label={`Rerun job ${job.name}`}
+                class="inline-flex min-h-9 items-center rounded border border-amber-400/50
+                       bg-amber-400/5 px-3 text-xs font-medium text-amber-300 transition-colors
+                       hover:border-amber-400 hover:bg-amber-400/15 disabled:cursor-not-allowed
+                       disabled:opacity-50"
+              >
+                {rerunningJobId === job.id ? "Rerunning…" : "Rerun job"}
+              </button>
+            </form>
+          {/if}
         </div>
       </header>
       {#if job.summary}
-        <p class="border-b border-zinc-800 px-4 py-2 text-xs text-zinc-300">{job.summary}</p>
+        <MarkdownSummary content={job.summary} />
       {/if}
-      <div class="relative">
-        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-        <pre
-          bind:this={panes[job.id]}
-          onscroll={(event) => onScroll(job, event.currentTarget)}
-          class={LOG_CLASS}
-          role="region"
-          aria-label={`log of ${job.name}`}
-          tabindex="0">{#if log}{#each log.segments as part, i (i)}{@const badge =
-                segmentStreamBadge(log.segments, i)}<span class={streamClass(part.stream)}
-                >{#if badge}<span class={streamBadgeClass(badge.stream)}>{badge.label}</span
-                  >{" "}{/if}{part.text}</span
-              >{/each}{:else}<span class="text-fg-muted">{placeholder(job.state)}</span>{/if}</pre>
-        {#if unfollowed[job.id]}
-          <button
-            type="button"
-            aria-label={`Follow live logs for ${job.name}`}
-            onclick={() => followLogs(job)}
-            class="absolute right-4 bottom-4 inline-flex min-h-9 items-center gap-1.5 rounded-full
-                   bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 shadow-lg
-                   shadow-zinc-950/80 transition-colors hover:bg-amber-300"
-          >
-            <span aria-hidden="true">&darr;</span>
-            <span>Follow live logs</span>
-          </button>
-        {/if}
-      </div>
+      {#if job.finishedAt && report?.attempt === job.attempt}
+        <TestTimings suites={report.suites} />
+      {/if}
+      <JobLogViewer
+        runId={run.id}
+        {job}
+        {log}
+        {flushed}
+        {connection}
+        unfollowed={unfollowed[job.id] === true}
+        onUnfollowedChange={(value) => setUnfollowed(job, value)}
+      />
     </article>
   {/each}
 </section>

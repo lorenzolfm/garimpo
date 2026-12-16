@@ -123,6 +123,7 @@ printf '#4096\\tDONE   cov: 128 ft: 256 corp: 2/16b lim: 4096 exec/s: 2048 rss: 
         memory_mib: std::num::NonZeroU32::new(512).unwrap(),
         deadline_seconds: std::num::NonZeroU32::new(30).unwrap(),
         data_mount_path: "/data".to_owned(),
+        seed_corpus_dir: None,
     };
     let spec_path = dir.join("spec.json");
     std::fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();

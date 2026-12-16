@@ -98,6 +98,13 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 .await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
+            crate::commands::WorkerCommand::Update(args),
+        )) => {
+            crate::commands::admin_worker_update(crate::environment::Settings::read()?, args)
+                .await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
         crate::commands::Command::Admin(crate::commands::AdminCommand::Insight(command)) => {
             crate::commands::admin_insight(crate::environment::Settings::read()?, command).await?;
             Ok(std::process::ExitCode::SUCCESS)
@@ -123,8 +130,10 @@ async fn serve(
         admin_grpc_socket,
         cache,
         webhook,
+        grafana_webhook_secret,
         github_app,
         projects_file,
+        sentinel,
         admin_hasher_slots,
         admin_error_floor,
         trusted_proxies,
@@ -146,6 +155,13 @@ async fn serve(
                 app.ca_cert_file.as_deref(),
             )
             .map_err(|error| format!("github: {error}"))?,
+        )),
+        None => None,
+    };
+    let sentinel_runtime = match sentinel {
+        Some(sentinel_settings) => Some(std::sync::Arc::new(
+            crate::commands::build_sentinel_runtime(&sentinel_settings)
+                .map_err(|error| format!("sentinel: {error}"))?,
         )),
         None => None,
     };
@@ -202,6 +218,13 @@ async fn serve(
             let writer: std::sync::Arc<dyn features::nix_cache::NarWriter> = cloned;
             writer
         });
+    let sentinel_config = sentinel_runtime.as_ref().map(|runtime| runtime.config());
+    let sentinel_sweeper: Option<std::sync::Arc<dyn features::sentinel::SweepRunner>> =
+        sentinel_runtime.as_ref().map(|runtime| {
+            let cloned = std::sync::Arc::clone(runtime);
+            let sweeper: std::sync::Arc<dyn features::sentinel::SweepRunner> = cloned;
+            sweeper
+        });
     let state = handlers::state::AppState {
         database: databases.public.pool(),
         cipher,
@@ -212,6 +235,10 @@ async fn serve(
         accessible_repo_lister,
         nar_writer,
         cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
+        grafana_webhook_secret: grafana_webhook_secret
+            .map(|secret| std::sync::Arc::new(secret.into_exposed())),
+        sentinel_config,
+        sentinel_sweeper,
     };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
@@ -357,12 +384,17 @@ async fn serve(
         tasks.spawn("admin gRPC", |stop| {
             serve::admin_grpc(admin_grpc, admin, admin_draining, stop.closed())
         });
-        let (leader_outbox, leader_sessions, leader_draining) =
-            (databases.outbox.clone(), databases.sessions.clone(), draining.clone());
+        let (leader_outbox, leader_reaper, leader_sessions, leader_draining) = (
+            databases.outbox.clone(),
+            databases.crons.clone(),
+            databases.sessions.clone(),
+            draining.clone(),
+        );
         let (cron_context, crons_draining) = (
             garimpo::cron::Context {
                 database: databases.crons.clone(),
                 github: github_client.clone(),
+                sentinel: sentinel_runtime.clone(),
             },
             draining.clone(),
         );
@@ -372,6 +404,7 @@ async fn serve(
         let outbox_context = garimpo::outbox::Context {
             database: databases.outbox.clone(),
             github: github_client.clone(),
+            sentinel: sentinel_runtime,
         };
         let outbox_sessions = databases.sessions.clone();
         let outbox_addresses = outbox.addresses();
@@ -399,7 +432,14 @@ async fn serve(
             });
         }
         tasks.spawn("leader", |stop| {
-            leader::lead(leader_outbox, leader_sessions, outbox_addresses, leader_draining, stop)
+            leader::lead(
+                leader_outbox,
+                leader_reaper,
+                leader_sessions,
+                outbox_addresses,
+                leader_draining,
+                stop,
+            )
         });
 
         let signal = tokio::select! {

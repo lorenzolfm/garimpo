@@ -290,6 +290,46 @@ pub mod sql_types {
     pub struct SecretName;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "sentinel_action_kind"))]
+    pub struct SentinelActionKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "sentinel_action_status"))]
+    pub struct SentinelActionStatus;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "sentinel_finding_state"))]
+    pub struct SentinelFindingState;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "sentinel_fingerprint"))]
+    pub struct SentinelFingerprint;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "sentinel_probe_kind"))]
+    pub struct SentinelProbeKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "sentinel_probe_name"))]
+    pub struct SentinelProbeName;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "sentinel_repo"))]
+    pub struct SentinelRepo;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "sentinel_severity"))]
+    pub struct SentinelSeverity;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "sentinel_subject"))]
+    pub struct SentinelSubject;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "sentinel_title"))]
+    pub struct SentinelTitle;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "sha256"))]
     pub struct Sha256;
 
@@ -575,6 +615,25 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::GitCommit;
+
+    github_ref_heads (project_id, ref_name) {
+        project_id -> Int8,
+        ref_name -> Text,
+        source_ref -> Text,
+        head_sha -> Nullable<GitCommit>,
+    }
+}
+
+diesel::table! {
+    github_run_refs (run_id, ref_name) {
+        run_id -> Int8,
+        ref_name -> Text,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::NonEmptyText;
 
     github_webhook_deliveries (delivery_id) {
@@ -623,6 +682,13 @@ diesel::table! {
         evaluated_at -> Nullable<Timestamptz>,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    job_artifact_payloads (artifact_id) {
+        artifact_id -> Int8,
+        content -> Bytea,
     }
 }
 
@@ -704,6 +770,7 @@ diesel::table! {
         stopping_at -> Nullable<Timestamptz>,
         finished_at -> Nullable<Timestamptz>,
         updated_at -> Timestamptz,
+        first_log_seq -> Nullable<NonNegativeBigint>,
     }
 }
 
@@ -947,6 +1014,86 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::SentinelFingerprint;
+    use super::sql_types::SentinelActionKind;
+    use super::sql_types::SentinelActionStatus;
+    use super::sql_types::NonEmptyText;
+    use super::sql_types::SentinelRepo;
+    use super::sql_types::PositiveBigint;
+
+    sentinel_actions (id) {
+        id -> Int8,
+        fingerprint -> SentinelFingerprint,
+        kind -> SentinelActionKind,
+        status -> SentinelActionStatus,
+        reason -> Nullable<NonEmptyText>,
+        issue_repo -> Nullable<SentinelRepo>,
+        issue_number -> Nullable<PositiveBigint>,
+        issue_url -> Nullable<NonEmptyText>,
+        payload_json -> Nullable<Jsonb>,
+        error_message -> Nullable<NonEmptyText>,
+        created_at -> Timestamptz,
+        completed_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::SentinelFingerprint;
+    use super::sql_types::SentinelProbeName;
+    use super::sql_types::SentinelProbeKind;
+    use super::sql_types::SentinelSubject;
+    use super::sql_types::SentinelSeverity;
+    use super::sql_types::SentinelTitle;
+    use super::sql_types::SentinelFindingState;
+    use super::sql_types::SentinelRepo;
+    use super::sql_types::PositiveBigint;
+    use super::sql_types::NonEmptyText;
+    use super::sql_types::NonNegativeInteger;
+
+    sentinel_findings (fingerprint) {
+        fingerprint -> SentinelFingerprint,
+        probe -> SentinelProbeName,
+        kind -> SentinelProbeKind,
+        subject -> SentinelSubject,
+        severity -> SentinelSeverity,
+        title -> SentinelTitle,
+        state -> SentinelFindingState,
+        issue_repo -> Nullable<SentinelRepo>,
+        issue_number -> Nullable<PositiveBigint>,
+        issue_url -> Nullable<NonEmptyText>,
+        issue_created_at -> Nullable<Timestamptz>,
+        issue_updated_at -> Nullable<Timestamptz>,
+        hold_reason -> Nullable<NonEmptyText>,
+        mute_reason -> Nullable<NonEmptyText>,
+        runbook -> Nullable<NonEmptyText>,
+        evidence_json -> Jsonb,
+        first_seen -> Timestamptz,
+        last_seen -> Timestamptz,
+        absent_sweeps -> NonNegativeInteger,
+        quiet_notified_at -> Nullable<Timestamptz>,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::SentinelFingerprint;
+    use super::sql_types::SentinelSeverity;
+    use super::sql_types::SentinelTitle;
+
+    sentinel_sightings (id) {
+        id -> Int8,
+        fingerprint -> SentinelFingerprint,
+        seen_at -> Timestamptz,
+        severity -> SentinelSeverity,
+        title -> SentinelTitle,
+        evidence_json -> Jsonb,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::TargetName;
     use super::sql_types::JobKind;
@@ -1005,6 +1152,7 @@ diesel::table! {
         created_at -> Timestamptz,
         last_heartbeat_at -> Timestamptz,
         revoked_at -> Nullable<Timestamptz>,
+        cap_fuzz -> Nullable<Bool>,
     }
 }
 
@@ -1021,7 +1169,10 @@ diesel::joinable!(admin_user_totps -> admin_user_totp_enrolments (enrolment_id))
 diesel::joinable!(admin_user_totps -> admin_users (admin_user_id));
 diesel::joinable!(cron_runs -> crons (key));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
+diesel::joinable!(github_ref_heads -> projects (project_id));
+diesel::joinable!(github_run_refs -> runs (run_id));
 diesel::joinable!(insights -> projects (project_id));
+diesel::joinable!(job_artifact_payloads -> job_artifacts (artifact_id));
 diesel::joinable!(job_artifacts -> jobs (job_id));
 diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(jobs -> runs (run_id));
@@ -1031,4 +1182,6 @@ diesel::joinable!(nix_cache_narinfos -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_narinfos -> nix_caches (cache_id));
 diesel::joinable!(project_secrets -> projects (project_id));
 diesel::joinable!(runs -> projects (project_id));
+diesel::joinable!(sentinel_actions -> sentinel_findings (fingerprint));
+diesel::joinable!(sentinel_sightings -> sentinel_findings (fingerprint));
 diesel::joinable!(targets -> projects (project_id));

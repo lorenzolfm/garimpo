@@ -60,6 +60,7 @@ fn sh_spec(script: &str, deadline_seconds: u32) -> runner::RunSpec {
         memory_mib: nonzero(512),
         deadline_seconds: nonzero(deadline_seconds),
         data_mount_path: "/data".to_owned(),
+        seed_corpus_dir: None,
     }
 }
 

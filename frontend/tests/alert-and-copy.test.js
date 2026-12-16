@@ -565,6 +565,8 @@ describe("route status message live regions", () => {
           problem: "timeout",
           runs: [],
           slugs: {},
+          projects: [],
+          filters: { projectId: null, state: null },
           show: 50,
           paging: null,
         },

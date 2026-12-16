@@ -43,16 +43,20 @@ fn terminal_timestamps(
     let (started_at, finished_at) = match lifecycle {
         database::queries::ci_runs::JobLifecycle::Queued { .. }
         | database::queries::ci_runs::JobLifecycle::Leased { .. }
-        | database::queries::ci_runs::JobLifecycle::Running { .. } => return None,
-        database::queries::ci_runs::JobLifecycle::Succeeded { started_at, finished_at, .. } => {
-            (Some(*started_at), *finished_at)
-        },
+        | database::queries::ci_runs::JobLifecycle::Running { .. }
+        | database::queries::ci_runs::JobLifecycle::Stopping { .. } => return None,
+        database::queries::ci_runs::JobLifecycle::Succeeded { started_at, finished_at, .. }
+        | database::queries::ci_runs::JobLifecycle::Crashed { started_at, finished_at, .. }
+        | database::queries::ci_runs::JobLifecycle::Incomplete {
+            started_at, finished_at, ..
+        } => (Some(*started_at), *finished_at),
         database::queries::ci_runs::JobLifecycle::Failed { started_at, finished_at, .. }
         | database::queries::ci_runs::JobLifecycle::WorkerLost {
             started_at, finished_at, ..
         }
         | database::queries::ci_runs::JobLifecycle::Cancelled { started_at, finished_at, .. }
-        | database::queries::ci_runs::JobLifecycle::TimedOut { started_at, finished_at, .. } => {
+        | database::queries::ci_runs::JobLifecycle::TimedOut { started_at, finished_at, .. }
+        | database::queries::ci_runs::JobLifecycle::Preempted { started_at, finished_at, .. } => {
             (*started_at, *finished_at)
         },
     };
@@ -104,19 +108,12 @@ fn check_run_state_for_mode(
             },
         },
         database::types::ProjectMode::Shadow => match raw {
-            RawCheckRunState::Queued { created_at } => {
-                let at = format_rfc3339(created_at);
+            RawCheckRunState::Queued { created_at: at }
+            | RawCheckRunState::InProgress { started_at: at } => {
+                let formatted = format_rfc3339(at);
                 crate::github::client::CheckRunState::Completed {
-                    started_at: Some(at.clone()),
-                    completed_at: at,
-                    conclusion: features::github::CheckRunConclusion::Neutral,
-                }
-            },
-            RawCheckRunState::InProgress { started_at } => {
-                let at = format_rfc3339(started_at);
-                crate::github::client::CheckRunState::Completed {
-                    started_at: Some(at.clone()),
-                    completed_at: at,
+                    started_at: Some(formatted.clone()),
+                    completed_at: formatted,
                     conclusion: features::github::CheckRunConclusion::Neutral,
                 }
             },
@@ -316,15 +313,13 @@ async fn handle_run_check_run(
 
     tracing::Span::current().record("project", check_context.project.slug.as_str());
 
-    let metric_name = features::github::aggregate_metric_job_name();
     let reported =
-        report_run_check_run_inner(pool, github, id, run_id, stage, &check_context, &metric_name)
-            .await;
+        report_run_check_run_inner(pool, github, id, run_id, stage, &check_context).await;
     if let Err(error) = reported {
         features::metrics::record_check_run_failure(
             Some(features::metrics::CheckRunTarget {
                 project_slug: &check_context.project.slug,
-                check_name: &metric_name,
+                check_name: &features::github::AGGREGATE_JOB_NAME,
             }),
             stage,
         );
@@ -404,13 +399,16 @@ async fn report_job_check_run_inner(
     let owner = &check_context.project.github_owner;
     let repo = &check_context.project.github_repo;
     let installation_id = check_context.project.installation_id;
-    let check_name = features::github::check_run_name(&check_context.job.name);
+    let check_name = features::github::check_run_name(
+        check_context.run.trigger.event(),
+        &check_context.job.name,
+    );
     let details_url =
         features::github::details_url(github.details_base_url().as_str(), check_context.run.id);
     let external_id = (*check_context.job.id).to_string();
 
     let mode = check_context.project.mode;
-    let outcome = match stage {
+    let (check_state, output) = match stage {
         features::github::CheckRunStage::Queued => {
             if check_context.job.github_check_run_id.is_some()
                 || check_context.job.lifecycle.is_terminal()
@@ -420,26 +418,13 @@ async fn report_job_check_run_inner(
             let (title, summary) = features::github::queued_check_run_output_header(
                 mode,
                 &check_context.job.name,
-                check_context.run.id,
-                &check_context.run.ref_name,
+                &check_context.run,
             );
             let check_state = check_run_state_for_mode(
                 mode,
                 RawCheckRunState::Queued { created_at: check_context.job.created_at },
             );
-            assert_shadow_check_state(mode, &check_state);
-            let request = crate::github::client::CreateCheckRunRequest {
-                name: check_name,
-                head_sha: check_context.run.head_sha.as_str().to_owned(),
-                external_id,
-                details_url,
-                state: check_state,
-                output: crate::github::client::CheckRunOutput { title, summary, text: None },
-            };
-            github
-                .create_check_run(installation_id, owner, repo, &request)
-                .await
-                .map(|created| (Some(created.check_run_id), created.refreshed_installation_id))
+            (check_state, crate::github::client::CheckRunOutput { title, summary, text: None })
         },
         features::github::CheckRunStage::InProgress => {
             let database::queries::ci_runs::JobLifecycle::Running { started_at, .. } =
@@ -457,31 +442,7 @@ async fn report_job_check_run_inner(
                 mode,
                 RawCheckRunState::InProgress { started_at: *started_at },
             );
-            assert_shadow_check_state(mode, &check_state);
-            if let Some(check_run_id) = check_context.job.github_check_run_id {
-                let request = crate::github::client::UpdateCheckRunRequest {
-                    details_url,
-                    state: check_state,
-                    output: crate::github::client::CheckRunOutput { title, summary, text: None },
-                };
-                github
-                    .update_check_run(installation_id, owner, repo, check_run_id, &request)
-                    .await
-                    .map(|refreshed| (None, refreshed))
-            } else {
-                let request = crate::github::client::CreateCheckRunRequest {
-                    name: check_name,
-                    head_sha: check_context.run.head_sha.as_str().to_owned(),
-                    external_id,
-                    details_url,
-                    state: check_state,
-                    output: crate::github::client::CheckRunOutput { title, summary, text: None },
-                };
-                github
-                    .create_check_run(installation_id, owner, repo, &request)
-                    .await
-                    .map(|created| (Some(created.check_run_id), created.refreshed_installation_id))
-            }
+            (check_state, crate::github::client::CheckRunOutput { title, summary, text: None })
         },
         features::github::CheckRunStage::Completed => {
             let Some((started_at, finished_at)) = terminal_timestamps(&check_context.job.lifecycle)
@@ -507,40 +468,41 @@ async fn report_job_check_run_inner(
                 features::github::CHECK_RUN_OUTPUT_BYTES_MAX,
             );
             let check_state = check_run_state_for_mode(mode, raw_state);
-            assert_shadow_check_state(mode, &check_state);
-            if let Some(check_run_id) = check_context.job.github_check_run_id {
-                let request = crate::github::client::UpdateCheckRunRequest {
-                    details_url,
-                    state: check_state,
-                    output: crate::github::client::CheckRunOutput {
-                        title,
-                        summary,
-                        text: Some(text),
-                    },
-                };
-                github
-                    .update_check_run(installation_id, owner, repo, check_run_id, &request)
-                    .await
-                    .map(|refreshed| (None, refreshed))
-            } else {
-                let request = crate::github::client::CreateCheckRunRequest {
-                    name: check_name,
-                    head_sha: check_context.run.head_sha.as_str().to_owned(),
-                    external_id,
-                    details_url,
-                    state: check_state,
-                    output: crate::github::client::CheckRunOutput {
-                        title,
-                        summary,
-                        text: Some(text),
-                    },
-                };
-                github
-                    .create_check_run(installation_id, owner, repo, &request)
-                    .await
-                    .map(|created| (Some(created.check_run_id), created.refreshed_installation_id))
-            }
+            (
+                check_state,
+                crate::github::client::CheckRunOutput { title, summary, text: Some(text) },
+            )
         },
+    };
+
+    if stage == features::github::CheckRunStage::Queued {
+        assert!(check_context.job.github_check_run_id.is_none());
+    }
+    assert_shadow_check_state(mode, &check_state);
+    let outcome = if let Some(check_run_id) = check_context.job.github_check_run_id {
+        let request = crate::github::client::UpdateCheckRunRequest {
+            name: check_name,
+            details_url,
+            state: check_state,
+            output,
+        };
+        github
+            .update_check_run(installation_id, owner, repo, check_run_id, &request)
+            .await
+            .map(|refreshed| (None, refreshed))
+    } else {
+        let request = crate::github::client::CreateCheckRunRequest {
+            name: check_name,
+            head_sha: check_context.run.head_sha.as_str().to_owned(),
+            external_id,
+            details_url,
+            state: check_state,
+            output,
+        };
+        github
+            .create_check_run(installation_id, owner, repo, &request)
+            .await
+            .map(|created| (Some(created.check_run_id), created.refreshed_installation_id))
     };
 
     let (created_check_run_id, refreshed_installation_id) = match outcome {
@@ -622,12 +584,14 @@ async fn report_run_check_run_inner(
     run_id: database::types::RunId,
     stage: features::github::CheckRunStage,
     check_context: &database::queries::ci_runs::RunCheckContext,
-    metric_name: &database::types::ci::JobName,
 ) -> Result<(), crate::outbox::Error> {
     let owner = &check_context.project.github_owner;
     let repo = &check_context.project.github_repo;
     let installation_id = check_context.project.installation_id;
-    let check_name = features::github::AGGREGATE_CHECK_RUN_NAME.to_owned();
+    let check_name = features::github::check_run_name(
+        check_context.run.trigger.event(),
+        &features::github::AGGREGATE_JOB_NAME,
+    );
     let details_url =
         features::github::details_url(github.details_base_url().as_str(), check_context.run.id);
     let external_id = format!("run-{}", *check_context.run.id);
@@ -640,10 +604,10 @@ async fn report_run_check_run_inner(
             {
                 return Ok(());
             }
-            let (title, summary) = features::github::queued_run_check_run_output_header(
+            let (title, summary) = features::github::queued_check_run_output_header(
                 mode,
-                check_context.run.id,
-                &check_context.run.ref_name,
+                &features::github::AGGREGATE_JOB_NAME,
+                &check_context.run,
             );
             let check_state = check_run_state_for_mode(
                 mode,
@@ -680,6 +644,7 @@ async fn report_run_check_run_inner(
             assert_shadow_check_state(mode, &check_state);
             if let Some(check_run_id) = check_context.run.github_check_run_id {
                 let request = crate::github::client::UpdateCheckRunRequest {
+                    name: check_name,
                     details_url,
                     state: check_state,
                     output: crate::github::client::CheckRunOutput { title, summary, text },
@@ -722,6 +687,7 @@ async fn report_run_check_run_inner(
             assert_shadow_check_state(mode, &check_state);
             if let Some(check_run_id) = check_context.run.github_check_run_id {
                 let request = crate::github::client::UpdateCheckRunRequest {
+                    name: check_name,
                     details_url,
                     state: check_state,
                     output: crate::github::client::CheckRunOutput { title, summary, text },
@@ -754,7 +720,7 @@ async fn report_run_check_run_inner(
                 pool,
                 id,
                 &check_context.project,
-                metric_name,
+                &features::github::AGGREGATE_JOB_NAME,
                 stage,
                 &owner,
                 &repo,
