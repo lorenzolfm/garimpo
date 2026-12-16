@@ -271,7 +271,7 @@ pub fn alerts(
         if alert.state != crate::sources::AlertState::Active {
             continue;
         }
-        if let Some(finding) = alert_finding(probe, alert, now, None) {
+        if let Some(finding) = alert_finding(probe, alert, now, None, |_| true) {
             findings.push(finding);
         }
         if findings.len() >= FINDINGS_PER_PROBE_MAX * 2 {
@@ -279,7 +279,20 @@ pub fn alerts(
         }
     }
     findings.sort_by_key(|finding| std::cmp::Reverse(finding.severity));
+    let mut sources = std::collections::BTreeMap::new();
+    for finding in &findings {
+        let instances = finding.alert().unwrap_or_else(|| unreachable!("alert probe")).instances;
+        let previous = sources.entry(finding.fingerprint).or_insert(instances);
+        if *previous != instances {
+            *previous = crate::finding::AlertInstances::Shared;
+        }
+    }
     keep_unique(&mut findings);
+    for finding in &mut findings {
+        if sources[&finding.fingerprint] == crate::finding::AlertInstances::Shared {
+            finding.mark_shared_alert();
+        }
+    }
     assert!(findings.len() <= FINDINGS_PER_PROBE_MAX);
     findings
 }
@@ -289,6 +302,7 @@ pub(crate) fn alert_finding(
     alert: &crate::sources::Alert,
     now: time::OffsetDateTime,
     ends_at: Option<time::OffsetDateTime>,
+    include: impl FnOnce(crate::fingerprint::Fingerprint) -> bool,
 ) -> Option<crate::finding::Finding> {
     let min_active = time::Duration::minutes(i64::from(probe.min_active_minutes));
     let matches =
@@ -314,6 +328,9 @@ pub(crate) fn alert_finding(
         &subject,
         &identity,
     );
+    if !include(fingerprint) {
+        return None;
+    }
     let runbook = alert
         .annotations
         .get("runbook")
@@ -328,6 +345,7 @@ pub(crate) fn alert_finding(
         title: crate::finding::one_line(alertname, crate::finding::TITLE_MAX_CHARS),
         runbook,
         evidence: crate::finding::Evidence::Alert(crate::finding::AlertEvidence {
+            instances: crate::finding::AlertInstances::Single(alert.instance),
             alertname: crate::finding::one_line(alertname, crate::finding::TITLE_MAX_CHARS),
             labels: evidence_labels(&alert.labels),
             summary: alert.annotations.get("summary").cloned(),
@@ -337,4 +355,44 @@ pub(crate) fn alert_finding(
             ends_at,
         }),
     })
+}
+
+#[must_use]
+pub fn active_alerts_for(
+    config: &crate::config::Config,
+    alerts: &[crate::sources::Alert],
+    requested: &std::collections::BTreeSet<crate::fingerprint::Fingerprint>,
+    now: time::OffsetDateTime,
+) -> std::collections::BTreeMap<crate::fingerprint::Fingerprint, crate::finding::Finding> {
+    let mut active = std::collections::BTreeMap::new();
+    for probe in config.alert_probes() {
+        for alert in alerts.iter().filter(|alert| alert.state == crate::sources::AlertState::Active)
+        {
+            let Some(finding) =
+                alert_finding(probe, alert, now, None, |fp| requested.contains(&fp))
+            else {
+                continue;
+            };
+            match active.entry(finding.fingerprint) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(finding);
+                },
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let shared = entry
+                        .get()
+                        .alert()
+                        .zip(finding.alert())
+                        .is_some_and(|(old, next)| !old.same_instance(next));
+                    if finding.severity > entry.get().severity {
+                        entry.insert(finding);
+                    }
+                    if shared {
+                        entry.get_mut().mark_shared_alert();
+                    }
+                },
+            }
+        }
+    }
+    assert!(active.len() <= requested.len());
+    active
 }

@@ -102,6 +102,7 @@ pub enum AlertState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alert {
+    pub(crate) instance: crate::fingerprint::Fingerprint,
     pub(crate) labels: std::collections::BTreeMap<String, String>,
     pub(crate) annotations: std::collections::BTreeMap<String, String>,
     pub(crate) starts_at: time::OffsetDateTime,
@@ -344,6 +345,7 @@ impl AlertFields {
             .map(|(key, value)| (key, crate::finding::bounded_text(&value, ANNOTATION_MAX_CHARS)))
             .collect();
         Ok(Alert {
+            instance: crate::fingerprint::Fingerprint::of_alert_labels(&self.labels),
             labels: self.labels,
             annotations,
             starts_at,

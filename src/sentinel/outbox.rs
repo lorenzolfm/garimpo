@@ -115,7 +115,8 @@ impl crate::outbox::Outside for features::sentinel::SentinelGithubWrite {
         ) && *finding.absent_sweeps > 0
             && let Ok(sentinel::finding::Evidence::Alert(alert)) =
                 serde_json::from_value(finding.evidence_json.clone())
-            && alert.ends_at().is_some()
+            && (alert.ends_at().is_some()
+                || alert.instances() == sentinel::finding::AlertInstances::Shared)
         {
             return fail_permanently(&pool, action_id, "alert resolved before delivery".to_owned())
                 .await;
@@ -340,29 +341,32 @@ impl crate::outbox::Outside for features::sentinel::SentinelGithubWrite {
                 };
                 let issue =
                     database::queries::sentinel::IssueRef { repo: db_repo, number: db_number, url };
-                features::sentinel::complete_github_quiet(
-                    &pool,
-                    action_id,
-                    fingerprint,
-                    issue,
-                    close,
-                )
-                .await?;
+                features::sentinel::complete_github_quiet(&pool, action_id, issue, close).await?;
             },
         }
         Ok(())
     }
 }
 
-impl crate::outbox::Outside for features::sentinel::webhook::TriageNotification {
-    const TRANSACTIONS: database::Budget = database::Budget::of(2);
+impl crate::outbox::Prepared for features::sentinel::webhook::TriageNotification {
+    const TRANSACTIONS: database::Budget = database::Budget::of(1);
+    type Plan = Option<features::sentinel::CommitSweepInput>;
 
-    async fn handle(
+    async fn prepare(
         context: crate::outbox::Context,
-        _id: database::queries::outbox::MessageId,
         message: Self,
-    ) -> Result<(), crate::outbox::Error> {
+    ) -> Result<Self::Plan, crate::outbox::Error> {
         let runtime = context.sentinel.ok_or("Sentinel is not configured")?;
-        runtime.triage_notification(&context.database.pool(), message).await
+        runtime.prepare_notification(&context.database.pool(), message).await
+    }
+
+    async fn commit(
+        connection: &mut database::WriteConnection<'_>,
+        plan: &Self::Plan,
+    ) -> Result<(), database::Error> {
+        if let Some(plan) = plan {
+            features::sentinel::commit_plan(connection, plan).await?;
+        }
+        Ok(())
     }
 }

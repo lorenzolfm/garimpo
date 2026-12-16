@@ -182,8 +182,8 @@ pub struct PlannedQuietItem {
 
 #[derive(Debug, Clone)]
 pub struct CommitSweepInput {
-    pub openings_left_today: u32,
-    pub tally: sentinel::triage::Tally,
+    pub ledger_started_at: time::OffsetDateTime,
+    pub max_opened_per_day: u32,
     pub ledger: Vec<sentinel::ledger::LedgerEntry>,
     pub active_items: Vec<PlannedActiveItem>,
     pub quiet_items: Vec<PlannedQuietItem>,
@@ -193,7 +193,7 @@ pub struct CommitSweepInput {
 #[derive(Debug, Clone)]
 pub enum Coverage {
     Sweep { started_at: time::OffsetDateTime, failed_probes: Vec<sentinel::config::ProbeName> },
-    Notification(webhook::TriageNotification),
+    Notification(webhook::ConfirmedNotification),
 }
 
 #[must_use]
@@ -754,8 +754,8 @@ fn observed_finding(
 async fn insert_sighting(
     connection: &mut database::WriteConnection<'_>,
     observed: &database::queries::sentinel::UpsertObservedFinding,
-) -> Result<(), database::Error> {
-    database::queries::sentinel::insert_sighting_bounded(
+) -> Result<database::types::SentinelSightingId, database::Error> {
+    let sighting = database::queries::sentinel::insert_sighting_bounded(
         connection,
         &observed.fingerprint,
         observed.seen_at,
@@ -764,7 +764,7 @@ async fn insert_sighting(
         &observed.evidence_json,
     )
     .await?;
-    Ok(())
+    Ok(sighting.id)
 }
 
 pub struct CommittedPlan {
@@ -772,374 +772,289 @@ pub struct CommittedPlan {
     pub actions: Vec<database::queries::sentinel::SentinelAction>,
 }
 
-pub async fn commit_sweep(
-    pool: &database::Pool,
-    input: CommitSweepInput,
+pub async fn commit_plan(
+    connection: &mut database::WriteConnection<'_>,
+    input: &CommitSweepInput,
 ) -> Result<CommittedPlan, database::Error> {
-    pool.write(async move |connection| {
-        let now = connection.now().get();
-        let best_ledger = sentinel::ledger::index_best(&input.ledger);
-        let mut sorted_ledger: Vec<&sentinel::ledger::LedgerEntry> =
-            best_ledger.values().copied().collect();
-        sorted_ledger.sort_by_key(|entry| entry.fingerprint());
-        for entry in sorted_ledger {
-            if let Coverage::Notification(notification) = &input.coverage
-                && !notification.contains(entry.fingerprint())
-            {
+    let now = connection.now().get();
+    let current = match &input.coverage {
+        Coverage::Notification(notification) => Some(notification.current(connection).await?),
+        Coverage::Sweep { .. } => None,
+    };
+    let best_ledger = sentinel::ledger::index_best(&input.ledger);
+    let mut sorted_ledger: Vec<_> = best_ledger
+        .values()
+        .copied()
+        .filter(|entry| current.as_ref().is_none_or(|keys| keys.contains_key(&entry.fingerprint())))
+        .collect();
+    sorted_ledger.sort_by_key(|entry| entry.fingerprint());
+    let mut superseded_ledger = std::collections::BTreeSet::new();
+    for entry in sorted_ledger {
+        let fp = db_fingerprint(entry.fingerprint());
+        let Some(existing) =
+            database::queries::sentinel::get_finding_for_update(connection, &fp).await?
+        else {
+            continue;
+        };
+        if existing
+            .issue_updated_at
+            .is_some_and(|at| at > input.ledger_started_at && at > entry.updated_at())
+        {
+            superseded_ledger.insert(entry.fingerprint());
+            continue;
+        }
+        let Some(issue) = issue_link_from_ledger(entry) else {
+            continue;
+        };
+        let state = match entry.state() {
+            sentinel::ledger::IssueState::Open => {
+                database::queries::sentinel::GithubIssueState::Open
+            },
+            sentinel::ledger::IssueState::ClosedCompleted => {
+                database::queries::sentinel::GithubIssueState::ClosedCompleted
+            },
+            sentinel::ledger::IssueState::ClosedNotPlanned => {
+                database::queries::sentinel::GithubIssueState::ClosedNotPlanned
+            },
+        };
+        let sync = database::queries::sentinel::SyncGithubIssue { issue, state };
+        drop(
+            database::queries::sentinel::sync_github_issue(connection, existing, &sync, now)
+                .await?,
+        );
+    }
+
+    let since = now - time::Duration::DAY;
+    let listed: Vec<_> = input
+        .ledger
+        .iter()
+        .filter(|entry| entry.created_at() > since && entry.created_at() <= now)
+        .map(|entry| db_fingerprint(entry.fingerprint()))
+        .collect();
+    let mut openings_left =
+        input.max_opened_per_day.saturating_sub(u32::try_from(listed.len()).unwrap_or(u32::MAX));
+    if let Some(limit) = std::num::NonZeroU16::new(
+        u16::try_from(openings_left)
+            .unwrap_or_else(|_| unreachable!("configured daily budget fits in u16")),
+    ) && input.active_items.iter().any(|item| {
+        matches!(
+            item.decision,
+            PlannedActiveDecision::Open { .. } | PlannedActiveDecision::Reopen { .. }
+        )
+    }) {
+        let reserved = database::queries::sentinel::reserved_openings(
+            connection,
+            &listed,
+            since,
+            <SentinelGithubWrite as crate::outbox::Message>::ADDRESS,
+            limit,
+        )
+        .await?;
+        openings_left -= reserved;
+    }
+    let mut seen_fingerprints = Vec::with_capacity(input.active_items.len());
+    let mut actions = Vec::with_capacity(input.active_items.len() + input.quiet_items.len());
+    for item in &input.active_items {
+        let fp = db_fingerprint(item.finding.fingerprint());
+        seen_fingerprints.push(fp.clone());
+        if superseded_ledger.contains(&item.finding.fingerprint()) {
+            continue;
+        }
+        let existing = database::queries::sentinel::get_finding_for_update(connection, &fp).await?;
+        let previous_alert = existing.as_ref().and_then(webhook::stored_alert);
+        let mut finding = std::borrow::Cow::Borrowed(&item.finding);
+        if let (Some(incoming), Some(previous)) = (finding.alert(), &previous_alert) {
+            if previous.supersedes(incoming) {
                 continue;
             }
-            let Some(issue) = issue_link_from_ledger(entry) else {
-                continue;
-            };
-            let state = match entry.state() {
-                sentinel::ledger::IssueState::Open => {
-                    database::queries::sentinel::GithubIssueState::Open
-                },
-                sentinel::ledger::IssueState::ClosedCompleted => {
-                    database::queries::sentinel::GithubIssueState::ClosedCompleted
-                },
-                sentinel::ledger::IssueState::ClosedNotPlanned => {
-                    database::queries::sentinel::GithubIssueState::ClosedNotPlanned
-                },
-            };
-            let sync = database::queries::sentinel::SyncGithubIssue {
-                fingerprint: db_fingerprint(entry.fingerprint()),
-                issue,
-                state,
-            };
-            drop(database::queries::sentinel::sync_github_issue(connection, &sync, now).await?);
+            if !incoming.same_instance(previous)
+                && incoming.instances() != sentinel::finding::AlertInstances::Shared
+            {
+                finding.to_mut().mark_shared_alert();
+            }
         }
-
-        let mut tally = input.tally;
-        let mut openings_left = input.openings_left_today;
-        let mut reserved = std::collections::BTreeSet::new();
-        if (tally.opened > 0 || tally.reopened > 0) && openings_left > 0 {
-            let listed: Vec<_> = input
-                .ledger
-                .iter()
-                .filter(|entry| entry.created_at() > now - time::Duration::DAY)
-                .map(|entry| db_fingerprint(entry.fingerprint()))
-                .collect();
-            let limit = std::num::NonZeroU16::new(u16::try_from(openings_left).unwrap_or(u16::MAX))
-                .unwrap_or(std::num::NonZeroU16::MIN);
-            reserved.extend(
-                database::queries::sentinel::unlisted_openings(
-                    connection,
-                    &listed,
-                    now - time::Duration::DAY,
-                    limit,
-                )
-                .await?,
-            );
-            openings_left =
-                openings_left.saturating_sub(u32::try_from(reserved.len()).unwrap_or(u32::MAX));
-        }
-        let mut seen_fingerprints = Vec::with_capacity(input.active_items.len());
-        let mut actions = Vec::with_capacity(input.active_items.len() + input.quiet_items.len());
-        for item in &input.active_items {
-            let fp = db_fingerprint(item.finding.fingerprint());
-            seen_fingerprints.push(fp.clone());
-            let existing =
-                database::queries::sentinel::get_finding_for_update(connection, &fp).await?;
-            let seen_at = match &input.coverage {
-                Coverage::Sweep { started_at, .. } => {
-                    if existing.as_ref().is_some_and(|row| {
-                        row.last_seen > *started_at || webhook::superseded(&item.finding, row)
-                    }) {
-                        continue;
-                    }
-                    *started_at
-                },
-                Coverage::Notification(notification) => {
-                    let Some(row) = existing.as_ref() else { continue };
-                    if !notification.matches(item.finding.fingerprint(), row, false) {
-                        continue;
-                    }
-                    row.last_seen
-                },
-            };
-            let ledger_entry = best_ledger.get(&item.finding.fingerprint()).copied();
-            let ledger_issue = ledger_entry.and_then(issue_link_from_ledger);
-            let existing_issue = existing
-                .as_ref()
-                .and_then(database::queries::sentinel::SentinelFinding::issue_link);
-            let issue = ledger_issue.clone().or_else(|| existing_issue.clone());
-            let held_for_day = PlannedActiveDecision::Held {
+        let seen_at = match &input.coverage {
+            Coverage::Sweep { started_at, .. } => {
+                if existing.as_ref().is_some_and(|row| row.last_seen > *started_at) {
+                    continue;
+                }
+                *started_at
+            },
+            Coverage::Notification(_) => {
+                match current.as_ref().and_then(|keys| keys.get(&item.finding.fingerprint())) {
+                    Some(webhook::Presence::Active(seen_at)) => *seen_at,
+                    _ => continue,
+                }
+            },
+        };
+        let ledger_entry = best_ledger.get(&item.finding.fingerprint()).copied();
+        let ledger_issue = ledger_entry.and_then(issue_link_from_ledger);
+        let existing_issue =
+            existing.as_ref().and_then(database::queries::sentinel::SentinelFinding::issue_link);
+        let issue = ledger_issue.clone().or_else(|| existing_issue.clone());
+        let needs_opening = match &item.decision {
+            PlannedActiveDecision::Open { .. } => issue.is_none(),
+            PlannedActiveDecision::Reopen { .. } => true,
+            _ => false,
+        };
+        let pending_opening = if needs_opening {
+            reconcile_pending_action(connection, &fp, now).await?
+        } else {
+            None
+        };
+        let held_for_day;
+        let decision = if needs_opening && openings_left == 0 && pending_opening.is_none() {
+            held_for_day = PlannedActiveDecision::Held {
                 hold: sentinel::triage::Hold::DayBudget,
                 entry: ledger_entry.cloned(),
             };
-            let decision = if openings_left == 0 && !reserved.contains(&fp) {
-                match &item.decision {
-                    PlannedActiveDecision::Open { .. } if issue.is_none() => {
-                        tally.opened -= 1;
-                        tally.held += 1;
-                        &held_for_day
-                    },
-                    PlannedActiveDecision::Reopen { .. } => {
-                        tally.reopened -= 1;
-                        tally.held += 1;
-                        &held_for_day
-                    },
-                    other => other,
-                }
-            } else {
-                &item.decision
-            };
-            let existing_mute_reason = existing.as_ref().and_then(|row| row.mute_reason.clone());
-            let existing_is_muted = existing.as_ref().is_some_and(|row| {
-                row.state == database::types::sentinel::SentinelFindingState::Muted
-            });
-            let (state, hold_reason, mute_reason) = if existing_is_muted
-                && existing_mute_reason.is_some()
-            {
-                (
-                    database::types::sentinel::SentinelFindingState::Muted,
-                    None,
-                    existing_mute_reason.clone(),
-                )
-            } else if ledger_issue.is_some() {
-                match ledger_entry.map(sentinel::ledger::LedgerEntry::state) {
-                    Some(sentinel::ledger::IssueState::ClosedNotPlanned) => (
-                        database::types::sentinel::SentinelFindingState::ClosedNotPlanned,
-                        None,
-                        None,
-                    ),
-                    Some(sentinel::ledger::IssueState::ClosedCompleted) => (
-                        database::types::sentinel::SentinelFindingState::ClosedCompleted,
-                        match decision {
-                            PlannedActiveDecision::Held { hold, .. } => {
-                                non_empty(&hold.to_string())
-                            },
-                            _ => None,
-                        },
-                        None,
-                    ),
-                    Some(sentinel::ledger::IssueState::Open) => {
-                        (database::types::sentinel::SentinelFindingState::Open, None, None)
-                    },
-                    None => unreachable!("ledger_issue is only Some when ledger_entry is Some"),
-                }
-            } else if existing_issue.is_some()
-                && let Some(ref row) = existing
-            {
-                let preserved_state = match row.state {
-                    database::types::sentinel::SentinelFindingState::Quiet
-                    | database::types::sentinel::SentinelFindingState::Open
-                    | database::types::sentinel::SentinelFindingState::Held => {
-                        database::types::sentinel::SentinelFindingState::Open
-                    },
-                    database::types::sentinel::SentinelFindingState::ClosedCompleted => {
-                        database::types::sentinel::SentinelFindingState::ClosedCompleted
-                    },
-                    database::types::sentinel::SentinelFindingState::ClosedNotPlanned => {
-                        database::types::sentinel::SentinelFindingState::ClosedNotPlanned
-                    },
-                    database::types::sentinel::SentinelFindingState::Muted => {
-                        database::types::sentinel::SentinelFindingState::Muted
-                    },
-                };
-                let next_hold = if preserved_state
-                    == database::types::sentinel::SentinelFindingState::ClosedCompleted
-                {
+            &held_for_day
+        } else {
+            &item.decision
+        };
+        let existing_mute_reason = existing.as_ref().and_then(|row| row.mute_reason.clone());
+        let existing_is_muted = existing
+            .as_ref()
+            .is_some_and(|row| row.state == database::types::sentinel::SentinelFindingState::Muted);
+        let (state, hold_reason, mute_reason) = if existing_is_muted
+            && existing_mute_reason.is_some()
+        {
+            (
+                database::types::sentinel::SentinelFindingState::Muted,
+                None,
+                existing_mute_reason.clone(),
+            )
+        } else if ledger_issue.is_some() {
+            match ledger_entry.map(sentinel::ledger::LedgerEntry::state) {
+                Some(sentinel::ledger::IssueState::ClosedNotPlanned) => {
+                    (database::types::sentinel::SentinelFindingState::ClosedNotPlanned, None, None)
+                },
+                Some(sentinel::ledger::IssueState::ClosedCompleted) => (
+                    database::types::sentinel::SentinelFindingState::ClosedCompleted,
                     match decision {
                         PlannedActiveDecision::Held { hold, .. } => non_empty(&hold.to_string()),
                         _ => None,
-                    }
-                } else {
-                    None
-                };
-                (preserved_state, next_hold, None)
-            } else {
-                let hold_text = match decision {
+                    },
+                    None,
+                ),
+                Some(sentinel::ledger::IssueState::Open) => {
+                    (database::types::sentinel::SentinelFindingState::Open, None, None)
+                },
+                None => unreachable!("ledger_issue is only Some when ledger_entry is Some"),
+            }
+        } else if existing_issue.is_some()
+            && let Some(ref row) = existing
+        {
+            let preserved_state = match row.state {
+                database::types::sentinel::SentinelFindingState::Quiet
+                | database::types::sentinel::SentinelFindingState::Open
+                | database::types::sentinel::SentinelFindingState::Held => {
+                    database::types::sentinel::SentinelFindingState::Open
+                },
+                database::types::sentinel::SentinelFindingState::ClosedCompleted => {
+                    database::types::sentinel::SentinelFindingState::ClosedCompleted
+                },
+                database::types::sentinel::SentinelFindingState::ClosedNotPlanned => {
+                    database::types::sentinel::SentinelFindingState::ClosedNotPlanned
+                },
+                database::types::sentinel::SentinelFindingState::Muted => {
+                    database::types::sentinel::SentinelFindingState::Muted
+                },
+            };
+            let next_hold = if preserved_state
+                == database::types::sentinel::SentinelFindingState::ClosedCompleted
+            {
+                match decision {
                     PlannedActiveDecision::Held { hold, .. } => non_empty(&hold.to_string()),
                     _ => None,
-                };
-                (database::types::sentinel::SentinelFindingState::Held, hold_text, None)
-            };
-            let observed = observed_finding(
-                &item.finding,
-                seen_at,
-                state,
-                issue.clone(),
-                hold_reason,
-                mute_reason.clone(),
-            );
-            drop(
-                database::queries::sentinel::upsert_observed_finding(connection, &observed).await?,
-            );
-            if matches!(input.coverage, Coverage::Sweep { .. }) {
-                insert_sighting(connection, &observed).await?;
-            }
-
-            let is_not_planned =
-                state == database::types::sentinel::SentinelFindingState::ClosedNotPlanned;
-            let action = if state == database::types::sentinel::SentinelFindingState::Muted {
-                let reason = mute_reason
-                    .as_ref()
-                    .and_then(|text| non_empty(&format!("muted: {}", &**text)))
-                    .unwrap_or_else(|| {
-                        non_empty("muted in ledger")
-                            .unwrap_or_else(|| unreachable!("static text is non-empty"))
-                    });
-                record_action(
-                    connection,
-                    &fp,
-                    database::types::sentinel::SentinelActionKind::Hold,
-                    Some(reason),
-                    issue.as_ref().map(|link| link.reference.clone()),
-                    now,
-                )
-                .await?
-            } else {
-                match decision {
-                    PlannedActiveDecision::Open { payload } => {
-                        if let Some(ref existing_link) = issue {
-                            let (kind, reason) = if is_not_planned {
-                                (
-                                    database::types::sentinel::SentinelActionKind::Hold,
-                                    non_empty("issue already closed as not planned"),
-                                )
-                            } else {
-                                (database::types::sentinel::SentinelActionKind::Keep, None)
-                            };
-                            record_action(
-                                connection,
-                                &fp,
-                                kind,
-                                reason,
-                                Some(existing_link.reference.clone()),
-                                now,
-                            )
-                            .await?
-                        } else if let Some(pending) =
-                            reconcile_pending_action(connection, &fp, now).await?
-                        {
-                            pending
-                        } else {
-                            openings_left = openings_left.saturating_sub(1);
-                            enqueue_github_action(
-                                connection,
-                                &fp,
-                                database::types::sentinel::SentinelActionKind::Open,
-                                None,
-                                payload,
-                                now,
-                            )
-                            .await?
-                        }
-                    },
-                    PlannedActiveDecision::Comment { entry, payload } => {
-                        if let Some(pending) =
-                            reconcile_pending_action(connection, &fp, now).await?
-                        {
-                            pending
-                        } else {
-                            enqueue_github_action(
-                                connection,
-                                &fp,
-                                database::types::sentinel::SentinelActionKind::Comment,
-                                issue_ref_from_ledger(entry),
-                                payload,
-                                now,
-                            )
-                            .await?
-                        }
-                    },
-                    PlannedActiveDecision::Reopen { entry, payload } => {
-                        if let Some(pending) =
-                            reconcile_pending_action(connection, &fp, now).await?
-                        {
-                            pending
-                        } else {
-                            openings_left = openings_left.saturating_sub(1);
-                            enqueue_github_action(
-                                connection,
-                                &fp,
-                                database::types::sentinel::SentinelActionKind::Reopen,
-                                issue_ref_from_ledger(entry),
-                                payload,
-                                now,
-                            )
-                            .await?
-                        }
-                    },
-                    PlannedActiveDecision::Keep { entry } => {
-                        database::queries::sentinel::insert_action(
-                            connection,
-                            &database::queries::sentinel::NewSentinelAction {
-                                fingerprint: fp.clone(),
-                                kind: database::types::sentinel::SentinelActionKind::Keep,
-                                status: database::types::sentinel::SentinelActionStatus::Recorded,
-                                reason: None,
-                                issue: issue_ref_from_ledger(entry),
-                                payload_json: None,
-                                created_at: now,
-                                completed_at: Some(now),
-                            },
-                        )
-                        .await?
-                    },
-                    PlannedActiveDecision::Held { hold, entry } => {
-                        let reason = non_empty(&hold.to_string())
-                            .unwrap_or_else(|| unreachable!("Hold display is never empty"));
-                        database::queries::sentinel::insert_action(
-                            connection,
-                            &database::queries::sentinel::NewSentinelAction {
-                                fingerprint: fp.clone(),
-                                kind: database::types::sentinel::SentinelActionKind::Hold,
-                                status: database::types::sentinel::SentinelActionStatus::Recorded,
-                                reason: Some(reason),
-                                issue: entry.as_ref().and_then(issue_ref_from_ledger),
-                                payload_json: None,
-                                created_at: now,
-                                completed_at: Some(now),
-                            },
-                        )
-                        .await?
-                    },
                 }
+            } else {
+                None
             };
-            actions.push(action);
+            (preserved_state, next_hold, None)
+        } else {
+            let hold_text = match decision {
+                PlannedActiveDecision::Held { hold, .. } => non_empty(&hold.to_string()),
+                _ => None,
+            };
+            (database::types::sentinel::SentinelFindingState::Held, hold_text, None)
+        };
+        let observed = observed_finding(
+            &finding,
+            seen_at,
+            state,
+            issue.clone(),
+            hold_reason,
+            mute_reason.clone(),
+        );
+        drop(database::queries::sentinel::upsert_observed_finding(connection, &observed).await?);
+        if matches!(input.coverage, Coverage::Sweep { .. }) {
+            insert_sighting(connection, &observed).await?;
         }
 
-        if let Coverage::Sweep { failed_probes, started_at } = &input.coverage {
-            let failed_probes: Vec<_> = failed_probes.iter().map(db_probe_name).collect();
-            database::queries::sentinel::increment_absent_sweeps(
+        let is_not_planned =
+            state == database::types::sentinel::SentinelFindingState::ClosedNotPlanned;
+        let action = if state == database::types::sentinel::SentinelFindingState::Muted {
+            let reason = mute_reason
+                .as_ref()
+                .and_then(|text| non_empty(&format!("muted: {}", &**text)))
+                .unwrap_or_else(|| {
+                    non_empty("muted in ledger")
+                        .unwrap_or_else(|| unreachable!("static text is non-empty"))
+                });
+            record_action(
                 connection,
-                &seen_fingerprints,
-                &failed_probes,
-                *started_at,
+                &fp,
+                database::types::sentinel::SentinelActionKind::Hold,
+                Some(reason),
+                issue.as_ref().map(|link| link.reference.clone()),
+                now,
             )
-            .await?;
-        }
-
-        for quiet in &input.quiet_items {
-            let fp = db_fingerprint(quiet.fingerprint);
-            let Some(existing) =
-                database::queries::sentinel::get_finding_for_update(connection, &fp).await?
-            else {
-                continue;
-            };
-            if existing.state != database::types::sentinel::SentinelFindingState::Open
-                || existing.quiet_notified_at.is_some()
-                || existing.last_seen != quiet.last_seen
-            {
-                continue;
-            }
-            if let Coverage::Notification(notification) = &input.coverage
-                && !notification.matches(quiet.fingerprint, &existing, true)
-            {
-                continue;
-            }
-            let action = match &quiet.decision {
-                PlannedQuietDecision::Quiet { entry, payload } => {
+            .await?
+        } else {
+            match decision {
+                PlannedActiveDecision::Open { payload } => {
+                    if let Some(ref existing_link) = issue {
+                        let (kind, reason) = if is_not_planned {
+                            (
+                                database::types::sentinel::SentinelActionKind::Hold,
+                                non_empty("issue already closed as not planned"),
+                            )
+                        } else {
+                            (database::types::sentinel::SentinelActionKind::Keep, None)
+                        };
+                        record_action(
+                            connection,
+                            &fp,
+                            kind,
+                            reason,
+                            Some(existing_link.reference.clone()),
+                            now,
+                        )
+                        .await?
+                    } else if let Some(pending) = pending_opening {
+                        pending
+                    } else {
+                        openings_left -= 1;
+                        enqueue_github_action(
+                            connection,
+                            &fp,
+                            database::types::sentinel::SentinelActionKind::Open,
+                            None,
+                            payload,
+                            now,
+                        )
+                        .await?
+                    }
+                },
+                PlannedActiveDecision::Comment { entry, payload } => {
                     if let Some(pending) = reconcile_pending_action(connection, &fp, now).await? {
                         pending
                     } else {
                         enqueue_github_action(
                             connection,
                             &fp,
-                            database::types::sentinel::SentinelActionKind::Quiet,
+                            database::types::sentinel::SentinelActionKind::Comment,
                             issue_ref_from_ledger(entry),
                             payload,
                             now,
@@ -1147,17 +1062,31 @@ pub async fn commit_sweep(
                         .await?
                     }
                 },
-                PlannedQuietDecision::Held { hold } => {
-                    let reason = non_empty(&hold.to_string())
-                        .unwrap_or_else(|| unreachable!("Hold display is never empty"));
+                PlannedActiveDecision::Reopen { entry, payload } => {
+                    if let Some(pending) = pending_opening {
+                        pending
+                    } else {
+                        openings_left -= 1;
+                        enqueue_github_action(
+                            connection,
+                            &fp,
+                            database::types::sentinel::SentinelActionKind::Reopen,
+                            issue_ref_from_ledger(entry),
+                            payload,
+                            now,
+                        )
+                        .await?
+                    }
+                },
+                PlannedActiveDecision::Keep { entry } => {
                     database::queries::sentinel::insert_action(
                         connection,
                         &database::queries::sentinel::NewSentinelAction {
-                            fingerprint: fp,
-                            kind: database::types::sentinel::SentinelActionKind::Hold,
+                            fingerprint: fp.clone(),
+                            kind: database::types::sentinel::SentinelActionKind::Keep,
                             status: database::types::sentinel::SentinelActionStatus::Recorded,
-                            reason: Some(reason),
-                            issue: existing.issue_ref(),
+                            reason: None,
+                            issue: issue_ref_from_ledger(entry),
                             payload_json: None,
                             created_at: now,
                             completed_at: Some(now),
@@ -1165,13 +1094,119 @@ pub async fn commit_sweep(
                     )
                     .await?
                 },
-            };
-            actions.push(action);
-        }
+                PlannedActiveDecision::Held { hold, entry } => {
+                    let reason = non_empty(&hold.to_string())
+                        .unwrap_or_else(|| unreachable!("Hold display is never empty"));
+                    database::queries::sentinel::insert_action(
+                        connection,
+                        &database::queries::sentinel::NewSentinelAction {
+                            fingerprint: fp.clone(),
+                            kind: database::types::sentinel::SentinelActionKind::Hold,
+                            status: database::types::sentinel::SentinelActionStatus::Recorded,
+                            reason: Some(reason),
+                            issue: entry.as_ref().and_then(issue_ref_from_ledger),
+                            payload_json: None,
+                            created_at: now,
+                            completed_at: Some(now),
+                        },
+                    )
+                    .await?
+                },
+            }
+        };
+        actions.push(action);
+    }
 
-        Ok(CommittedPlan { tally, actions })
-    })
-    .await
+    if let Coverage::Sweep { failed_probes, started_at } = &input.coverage {
+        let failed_probes: Vec<_> = failed_probes.iter().map(db_probe_name).collect();
+        database::queries::sentinel::increment_absent_sweeps(
+            connection,
+            &seen_fingerprints,
+            &failed_probes,
+            *started_at,
+        )
+        .await?;
+    }
+
+    for quiet in &input.quiet_items {
+        if superseded_ledger.contains(&quiet.fingerprint) {
+            continue;
+        }
+        if current.as_ref().is_some_and(|keys| {
+            !matches!(keys.get(&quiet.fingerprint), Some(webhook::Presence::Absent))
+        }) {
+            continue;
+        }
+        let fp = db_fingerprint(quiet.fingerprint);
+        let Some(existing) =
+            database::queries::sentinel::get_finding_for_update(connection, &fp).await?
+        else {
+            continue;
+        };
+        if existing.state != database::types::sentinel::SentinelFindingState::Open
+            || existing.quiet_notified_at.is_some()
+            || existing.last_seen != quiet.last_seen
+        {
+            continue;
+        }
+        let action = match &quiet.decision {
+            PlannedQuietDecision::Quiet { entry, payload } => {
+                if let Some(pending) = reconcile_pending_action(connection, &fp, now).await? {
+                    pending
+                } else {
+                    enqueue_github_action(
+                        connection,
+                        &fp,
+                        database::types::sentinel::SentinelActionKind::Quiet,
+                        issue_ref_from_ledger(entry),
+                        payload,
+                        now,
+                    )
+                    .await?
+                }
+            },
+            PlannedQuietDecision::Held { hold } => {
+                let reason = non_empty(&hold.to_string())
+                    .unwrap_or_else(|| unreachable!("Hold display is never empty"));
+                database::queries::sentinel::insert_action(
+                    connection,
+                    &database::queries::sentinel::NewSentinelAction {
+                        fingerprint: fp,
+                        kind: database::types::sentinel::SentinelActionKind::Hold,
+                        status: database::types::sentinel::SentinelActionStatus::Recorded,
+                        reason: Some(reason),
+                        issue: existing.issue_ref(),
+                        payload_json: None,
+                        created_at: now,
+                        completed_at: Some(now),
+                    },
+                )
+                .await?
+            },
+        };
+        actions.push(action);
+    }
+
+    let mut tally = sentinel::triage::Tally::default();
+    for action in &actions {
+        let counter = match action.kind {
+            database::types::sentinel::SentinelActionKind::FileIssue
+                if action.issue_number.is_some() =>
+            {
+                &mut tally.reopened
+            },
+            database::types::sentinel::SentinelActionKind::Open
+            | database::types::sentinel::SentinelActionKind::FileIssue => &mut tally.opened,
+            database::types::sentinel::SentinelActionKind::Reopen => &mut tally.reopened,
+            database::types::sentinel::SentinelActionKind::Comment => &mut tally.commented,
+            database::types::sentinel::SentinelActionKind::Quiet => &mut tally.quieted,
+            database::types::sentinel::SentinelActionKind::Keep => &mut tally.kept,
+            database::types::sentinel::SentinelActionKind::Hold
+            | database::types::sentinel::SentinelActionKind::Mute => &mut tally.held,
+        };
+        *counter += 1;
+    }
+    Ok(CommittedPlan { tally, actions })
 }
 
 pub async fn load_github_write_job(
@@ -1330,30 +1365,38 @@ pub async fn complete_github_reopen(
 pub async fn complete_github_quiet(
     pool: &database::Pool,
     action_id: database::types::SentinelActionId,
-    fingerprint: database::types::sentinel::SentinelFingerprint,
     issue: database::queries::sentinel::IssueRef,
     closed: bool,
 ) -> Result<(), database::Error> {
     pool.write(async move |connection| {
         let now = connection.now().get();
-        let finding =
-            database::queries::sentinel::apply_github_quiet(connection, &fingerprint, closed, now)
-                .await?;
-        if finding.is_none() {
+        let Some(action) =
+            database::queries::sentinel::mark_action_succeeded(connection, action_id, &issue, now)
+                .await?
+        else {
+            return Ok(());
+        };
+        let Some(row) = database::queries::sentinel::apply_github_quiet(
+            connection,
+            &action.fingerprint,
+            closed,
+            now,
+        )
+        .await?
+        else {
             tracing::warn!(
                 action_id = *action_id,
-                fingerprint = fingerprint.as_str(),
+                fingerprint = action.fingerprint.as_str(),
                 "sentinel finding missing or unlinked when recording GitHub quiet"
             );
-        }
-        let marked =
-            database::queries::sentinel::mark_action_succeeded(connection, action_id, &issue, now)
-                .await?;
-        if marked.is_none() {
-            tracing::warn!(
-                action_id = *action_id,
-                "sentinel quiet action was no longer enqueued when completing"
-            );
+            return Ok(());
+        };
+        if closed
+            && *row.absent_sweeps == 0
+            && row.kind == database::types::sentinel::SentinelProbeKind::Alert
+            && row.state == database::types::sentinel::SentinelFindingState::ClosedCompleted
+        {
+            webhook::retriage_after_close(connection, &row).await?;
         }
         Ok(())
     })

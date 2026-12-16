@@ -90,7 +90,7 @@ impl<C: InService + Clone> Served<C> {
 
 fn app_routes(
     draining: stop::Draining,
-    grafana_enabled: bool,
+    state: &crate::state::AppState,
 ) -> budgeted::BudgetedRouter<crate::state::AppState> {
     let readyz = move || {
         std::future::ready(if draining.has_begun() {
@@ -105,7 +105,14 @@ fn app_routes(
             .route("/healthz", axum::routing::get(healthz))
             .route("/readyz", axum::routing::get(readyz)),
     );
-    if grafana_enabled { routes.merge(grafana::routes()) } else { routes }
+    match (&state.sentinel_config, &state.grafana_webhook_secret) {
+        (Some(config), Some(secret)) => routes.merge(grafana::routes(
+            state.database.clone(),
+            std::sync::Arc::clone(config),
+            std::sync::Arc::clone(secret),
+        )),
+        _ => routes,
+    }
 }
 
 fn with_fallbacks<S: Clone + Send + Sync + 'static>(
@@ -133,7 +140,7 @@ fn outer_layers_with_limit<S: Clone + Send + Sync + 'static>(
 }
 
 pub fn router(state: crate::state::AppState, draining: stop::Draining) -> axum::Router {
-    router_from(app_routes(draining, state.grafana_webhook_secret.is_some()), state)
+    router_from(app_routes(draining, &state), state)
 }
 
 pub(crate) fn router_from<S: Clone + Send + Sync + 'static>(
@@ -148,7 +155,7 @@ pub fn router_with<C: InService + Clone>(
     state: crate::state::AppState,
     draining: stop::Draining,
 ) -> Served<C> {
-    served::<_, C>(app_routes(draining, state.grafana_webhook_secret.is_some())).with_state(state)
+    served::<_, C>(app_routes(draining, &state)).with_state(state)
 }
 
 pub fn served<S: Clone + Send + Sync + 'static, C: InService + Clone>(

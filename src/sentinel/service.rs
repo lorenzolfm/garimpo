@@ -79,68 +79,82 @@ impl SentinelRuntime {
         let (_, repo_ledgers) = ledger_result
             .map_err(|error| features::sentinel::SweepError::Ledger(error.to_string()))?;
 
+        let findings_observed = u32::try_from(observed.findings.len()).unwrap_or(u32::MAX);
+        let probe_failures = u32::try_from(observed.failures.len()).unwrap_or(u32::MAX);
         let failed_probes = observed.failures.into_iter().map(|(probe, _)| probe).collect();
-        self.triage(
-            pool,
-            now,
-            observed.findings,
-            tracked,
-            repo_ledgers,
-            features::sentinel::Coverage::Sweep { failed_probes, started_at: now },
-        )
-        .await
+        let input = self
+            .prepare_plan(
+                now,
+                &observed.findings,
+                &tracked,
+                repo_ledgers,
+                features::sentinel::Coverage::Sweep { failed_probes, started_at: now },
+            )
+            .await;
+        let features::sentinel::CommittedPlan { actions, tally } = pool
+            .write(async move |connection| {
+                features::sentinel::commit_plan(connection, &input).await
+            })
+            .await
+            .map_err(features::sentinel::SweepError::Database)?;
+        Ok(features::sentinel::SweepSummary { findings_observed, probe_failures, tally, actions })
     }
 
-    pub(crate) async fn triage_notification(
+    pub(crate) async fn prepare_notification(
         &self,
         pool: &database::Pool,
         notification: features::sentinel::webhook::TriageNotification,
-    ) -> Result<(), crate::outbox::Error> {
-        let features::sentinel::webhook::NotificationFindings { active, tracked } =
-            features::sentinel::webhook::load(pool, notification.clone()).await?;
+    ) -> Result<Option<features::sentinel::CommitSweepInput>, crate::outbox::Error> {
+        let refresh = notification.findings_to_refresh();
+        let observed_at = pool.now().get();
+        let current = if refresh.is_empty() {
+            std::collections::BTreeMap::new()
+        } else {
+            let alerts = self.grafana.alerts().await?;
+            sentinel::detect::active_alerts_for(&self.config, &alerts, &refresh, observed_at)
+        };
+        let features::sentinel::webhook::NotificationFindings { active, tracked, confirmed } =
+            features::sentinel::webhook::load(pool, notification, current, observed_at).await?;
         if tracked.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
+        let ledger_started_at = pool.now().get();
         let (_, ledger) =
             crate::sentinel::sweep::fetch_ledger(&self.config, &self.github, self.login.as_deref())
                 .await?;
-        self.triage(
-            pool,
-            pool.now().get(),
-            active,
-            tracked,
-            ledger,
-            features::sentinel::Coverage::Notification(notification),
-        )
-        .await?;
-        Ok(())
+        Ok(Some(
+            self.prepare_plan(
+                ledger_started_at,
+                &active,
+                &tracked,
+                ledger,
+                features::sentinel::Coverage::Notification(confirmed),
+            )
+            .await,
+        ))
     }
 
-    async fn triage(
+    async fn prepare_plan(
         &self,
-        pool: &database::Pool,
         now: time::OffsetDateTime,
-        findings: Vec<sentinel::finding::Finding>,
-        tracked: Vec<sentinel::triage::TrackedFinding>,
+        findings: &[sentinel::finding::Finding],
+        tracked: &[sentinel::triage::TrackedFinding],
         repo_ledgers: Vec<crate::sentinel::sweep::RepoLedger>,
         coverage: features::sentinel::Coverage,
-    ) -> Result<features::sentinel::SweepSummary, features::sentinel::SweepError> {
+    ) -> features::sentinel::CommitSweepInput {
         let ledger: Vec<_> = repo_ledgers.into_iter().flat_map(|repo| repo.entries).collect();
         let failed_probes: &[_] = match &coverage {
             features::sentinel::Coverage::Sweep { failed_probes, .. } => failed_probes,
             features::sentinel::Coverage::Notification(_) => &[],
         };
         let plan = sentinel::triage::plan_with_history(
-            &findings,
-            &tracked,
+            findings,
+            tracked,
             failed_probes,
             &ledger,
             &self.config,
             now,
         );
-        let tally = plan.tally();
-        let openings_left_today =
-            self.config.policy().max_opened_per_day().saturating_sub(plan.opened_last_day());
         let best_ledger = sentinel::ledger::index_best(&ledger);
 
         let explanations = match &coverage {
@@ -265,23 +279,14 @@ impl SentinelRuntime {
             });
         }
 
-        let findings_observed = u32::try_from(findings.len()).unwrap_or(u32::MAX);
-        let probe_failures = u32::try_from(failed_probes.len()).unwrap_or(u32::MAX);
-
-        let input = features::sentinel::CommitSweepInput {
+        features::sentinel::CommitSweepInput {
             ledger,
             active_items,
             quiet_items,
             coverage,
-            tally,
-            openings_left_today,
-        };
-        let features::sentinel::CommittedPlan { actions, tally } =
-            features::sentinel::commit_sweep(pool, input)
-                .await
-                .map_err(features::sentinel::SweepError::Database)?;
-
-        Ok(features::sentinel::SweepSummary { findings_observed, probe_failures, tally, actions })
+            ledger_started_at: now,
+            max_opened_per_day: self.config.policy().max_opened_per_day(),
+        }
     }
 
     async fn explain_writes(

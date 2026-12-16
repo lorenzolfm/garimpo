@@ -32,6 +32,20 @@ pub trait Outside: features::outbox::Message {
     ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
+pub trait Prepared: features::outbox::Message {
+    const TRANSACTIONS: database::Budget;
+    type Plan: Send + Sync;
+
+    fn prepare(
+        context: Context,
+        message: Self,
+    ) -> impl Future<Output = Result<Self::Plan, Error>> + Send;
+    fn commit(
+        connection: &mut database::WriteConnection<'_>,
+        plan: &Self::Plan,
+    ) -> impl Future<Output = Result<(), database::Error>> + Send;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InDatabaseMode {
     PerPod,
@@ -109,6 +123,15 @@ impl Handler {
     }
 
     #[must_use]
+    pub const fn prepared<M: Prepared>() -> Self {
+        Self {
+            address: M::ADDRESS,
+            mode: Mode::Outside(M::CONCURRENCY),
+            deliver: deliver_prepared::<M>,
+        }
+    }
+
+    #[must_use]
     pub const fn outside<M: Outside>() -> Self {
         Self {
             address: M::ADDRESS,
@@ -152,6 +175,39 @@ fn deliver_in_database<M: InDatabase>(
             Ok(Ok(true)) => Delivered::Handled,
             Ok(Ok(false)) => Delivered::Lost,
             Ok(Err(error)) => Delivered::Failed(error.to_string()),
+        }
+    })
+}
+
+fn deliver_prepared<M: Prepared>(
+    context: Context,
+    writes: Writes,
+    claimed: database::queries::outbox::Claimed,
+    deadline: tokio::time::Instant,
+) -> Delivery {
+    Box::pin(async move {
+        let message = match decoded::<M>(&claimed) {
+            Ok(message) => message,
+            Err(failed) => return failed,
+        };
+        let handled = async {
+            let plan = database::within(M::TRANSACTIONS, M::prepare(context, message)).await?;
+            let hold = claimed.hold();
+            writes
+                .write(async move |connection| {
+                    if !database::queries::outbox::finish(connection, hold).await? {
+                        return Ok(Delivered::Lost);
+                    }
+                    M::commit(connection, &plan).await?;
+                    Ok(Delivered::Handled)
+                })
+                .await
+                .map_err(Error::from)
+        };
+        match tokio::time::timeout_at(deadline, handled).await {
+            Err(_elapsed) => timed_out(),
+            Ok(Err(error)) => Delivered::Failed(error.to_string()),
+            Ok(Ok(delivered)) => delivered,
         }
     })
 }

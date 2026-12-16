@@ -66,18 +66,37 @@ fn grouped_alerts_use_the_sweep_identity_matchers_and_per_alert_status() {
     let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
     let observations =
         sentinel::webhook::parse(payload.to_string().as_bytes(), &config, now).unwrap();
-    let observations = observations.observations();
+    let observations = observations.findings();
     assert_eq!(observations.len(), 2);
-    let active = observations.iter().find(|item| item.resolved_at.is_none()).unwrap();
+    let active =
+        observations.iter().find(|item| item.alert().unwrap().ends_at().is_none()).unwrap();
     assert_eq!(
-        observations.iter().find(|item| item.resolved_at.is_some()).unwrap().finding.title(),
+        observations.iter().find(|item| item.alert().unwrap().ends_at().is_some()).unwrap().title(),
         "Quiet"
     );
     let mut polled = firing;
     polled["status"] = serde_json::json!({"state": "active"});
     let alerts = sentinel::sources::parse_alerts(&serde_json::to_vec(&[polled]).unwrap()).unwrap();
     let sweep = sentinel::detect::alerts(&config.alert_probes()[0], &alerts, now);
-    assert_eq!(active.finding, sweep[0]);
+    assert_eq!(active, &sweep[0]);
+}
+
+#[test]
+fn a_shared_finding_keeps_the_firing_sibling_in_either_group_order() {
+    let config = sentinel::config::parse(CONFIG).unwrap();
+    let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let mut firing = alert("DiskFull", "firing");
+    firing["labels"]["pod"] = "a".into();
+    let mut resolved = alert("DiskFull", "resolved");
+    resolved["labels"]["pod"] = "b".into();
+    for group in [[&resolved, &firing], [&firing, &resolved]] {
+        let body = serde_json::to_vec(&serde_json::json!({"alerts": group})).unwrap();
+        let notification = sentinel::webhook::parse(&body, &config, now).unwrap();
+        let [finding] = notification.findings() else { panic!("expected one finding") };
+        let evidence = finding.alert().unwrap();
+        assert_eq!(evidence.instances(), sentinel::finding::AlertInstances::Shared);
+        assert!(evidence.ends_at().is_none());
+    }
 }
 
 #[test]

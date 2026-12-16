@@ -1016,3 +1016,320 @@ min_active_minutes = 0
     assert_eq!(count, 1);
     harness.stop().await;
 }
+
+async fn send_alert(router: &axum::Router, alert: &serde_json::Value) {
+    let body = serde_json::to_vec(&serde_json::json!({ "alerts": [alert] })).unwrap();
+    assert_eq!(
+        post_notification(router, &body, &[&signature(&body)]).await,
+        axum::http::StatusCode::ACCEPTED
+    );
+}
+
+async fn wait_for_webhook_sql(db: &tokio_postgres::Client, condition: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if db.query_one(condition, &[]).await.unwrap().get::<_, bool>(0) {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {condition}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn grafana_webhook_resolving_one_instance_preserves_its_firing_sibling() {
+    let config = r#"
+[sentinel]
+default_repo = "acme/ops"
+quiet_after_hours = 1
+close_on_quiet = true
+
+[[alert_probe]]
+name = "alerts"
+identity_labels = ["alertname"]
+min_active_minutes = 0
+"#;
+    let alerts = alerts_json(&[("DiskFull", "db", "critical")]);
+    let mut polled: Vec<serde_json::Value> = serde_json::from_str(&alerts).unwrap();
+    polled[0]["labels"]["instance"] = "first".into();
+    let mut harness = SentinelHarness::start(config, serde_json::to_string(&polled).unwrap()).await;
+    let (db, connection) =
+        tokio_postgres::connect(harness.test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let mut first = polled[0].clone();
+    first["status"] = "firing".into();
+    send_alert(&harness.router, &first).await;
+    let fp = harness
+        .client
+        .list_findings(crate::proto::ListFindingsRequest::default())
+        .await
+        .unwrap()
+        .into_inner()
+        .findings[0]
+        .fingerprint
+        .clone();
+    harness.wait_for_state(&fp, crate::proto::SentinelFindingState::Open).await;
+    let mut sibling = first.clone();
+    sibling["labels"]["instance"] = "second".into();
+    let past = harness.pool.now().get() - time::Duration::hours(3);
+    sibling["startsAt"] = (past - time::Duration::minutes(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+        .into();
+    sibling["endsAt"] = past.format(&time::format_description::well_known::Rfc3339).unwrap().into();
+    sibling["status"] = "resolved".into();
+    db.execute(
+        "UPDATE sentinel_findings SET first_seen = NOW() - INTERVAL '5 hours',
+         last_seen = NOW() - INTERVAL '4 hours' WHERE fingerprint = $1",
+        &[&fp],
+    )
+    .await
+    .unwrap();
+    send_alert(&harness.router, &sibling).await;
+    wait_for_webhook_sql(
+        &db,
+        "SELECT NOT EXISTS (SELECT FROM outbox WHERE address = 'sentinel-webhook-triage')",
+    )
+    .await;
+    let detail = harness
+        .client
+        .get_finding(crate::proto::GetFindingRequest { fingerprint: fp.clone() })
+        .await
+        .unwrap()
+        .into_inner();
+    let row = detail.finding.unwrap();
+    assert_eq!(row.absent_sweeps, 0);
+    assert_eq!(row.state, i32::from(crate::proto::SentinelFindingState::Open));
+    assert_eq!(detail.sightings.len(), 2);
+    assert!(harness.mocks.github_requests().iter().all(|req| req.method != "PATCH"));
+
+    harness.mocks.set_alerts("[]".to_owned());
+    db.execute(
+        "UPDATE sentinel_findings SET last_seen = NOW() - INTERVAL '4 hours'
+         WHERE fingerprint = $1",
+        &[&fp],
+    )
+    .await
+    .unwrap();
+    first["endsAt"] = sibling["endsAt"].clone();
+    first["status"] = "resolved".into();
+    send_alert(&harness.router, &first).await;
+    harness.wait_for_state(&fp, crate::proto::SentinelFindingState::ClosedCompleted).await;
+    sibling["status"] = "firing".into();
+    send_alert(&harness.router, &sibling).await;
+    wait_for_webhook_sql(
+        &db,
+        "SELECT NOT EXISTS (SELECT FROM outbox WHERE address = 'sentinel-webhook-triage')",
+    )
+    .await;
+    let reopened: i64 = db
+        .query_one("SELECT count(*) FROM sentinel_actions WHERE kind = 'reopen'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(reopened, 0);
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn grafana_webhook_counts_a_delivered_reopen_against_the_next_notification() {
+    let config = r#"
+[sentinel]
+default_repo = "acme/ops"
+max_opened_per_day = 1
+
+[[alert_probe]]
+name = "alerts"
+min_active_minutes = 0
+"#;
+    let mut harness = SentinelHarness::start(config, "[]".to_owned()).await;
+    let (db, connection) =
+        tokio_postgres::connect(harness.test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let mut alerts: Vec<serde_json::Value> = serde_json::from_str(&alerts_json(&[
+        ("First", "db", "critical"),
+        ("Second", "db", "critical"),
+    ]))
+    .unwrap();
+    for alert in &mut alerts {
+        alert["status"] = "firing".into();
+    }
+    let body = serde_json::to_vec(&serde_json::json!({"alerts": [alerts[0]]})).unwrap();
+    let parsed = sentinel::webhook::parse(
+        &body,
+        &sentinel::config::parse(config).unwrap(),
+        harness.pool.now().get(),
+    )
+    .unwrap();
+    let finding = &parsed.findings()[0];
+    let ago = (harness.pool.now().get() - time::Duration::days(3))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    harness.mocks.state.lock().unwrap().issues.push(MockGithubIssue {
+        number: 17,
+        html_url: "https://github.com/acme/ops/issues/17".to_owned(),
+        body: sentinel::ledger::marker(finding.fingerprint(), finding.probe()),
+        state: "closed".to_owned(),
+        state_reason: Some("completed".to_owned()),
+        created_at: ago.clone(),
+        updated_at: ago,
+    });
+    send_alert(&harness.router, &alerts[0]).await;
+    harness
+        .wait_for_state(
+            &finding.fingerprint().to_string(),
+            crate::proto::SentinelFindingState::Open,
+        )
+        .await;
+    send_alert(&harness.router, &alerts[1]).await;
+    wait_for_webhook_sql(
+        &db,
+        "SELECT EXISTS (SELECT FROM sentinel_findings WHERE title = 'Second'
+         AND hold_reason = 'max_opened_per_day reached')",
+    )
+    .await;
+    assert!(
+        harness
+            .mocks
+            .github_requests()
+            .iter()
+            .all(|req| req.method != "POST" || req.target != "/repos/acme/ops/issues")
+    );
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn grafana_webhook_retries_its_plan_atomically_with_acknowledgement() {
+    let config = r#"
+[sentinel]
+default_repo = "acme/ops"
+
+[[alert_probe]]
+name = "alerts"
+min_active_minutes = 0
+"#;
+    let harness = SentinelHarness::start(config, "[]".to_owned()).await;
+    let (db, connection) =
+        tokio_postgres::connect(harness.test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    db.batch_execute(
+        "CREATE FUNCTION refuse_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'refusing triage acknowledgement'; END $$;
+         CREATE TRIGGER refuse_ack BEFORE DELETE ON outbox FOR EACH ROW
+         WHEN (OLD.address = 'sentinel-webhook-triage') EXECUTE FUNCTION refuse_ack()",
+    )
+    .await
+    .unwrap();
+    let mut alerts: Vec<serde_json::Value> =
+        serde_json::from_str(&alerts_json(&[("Noise", "db", "info")])).unwrap();
+    alerts[0]["status"] = "firing".into();
+    send_alert(&harness.router, &alerts[0]).await;
+    wait_for_webhook_sql(
+        &db,
+        "SELECT EXISTS (SELECT FROM outbox WHERE address = 'sentinel-webhook-triage'
+         AND last_error IS NOT NULL)",
+    )
+    .await;
+    let actions: i64 =
+        db.query_one("SELECT count(*) FROM sentinel_actions", &[]).await.unwrap().get(0);
+    assert_eq!(actions, 0);
+    db.batch_execute(
+        "DROP TRIGGER refuse_ack ON outbox;
+         UPDATE outbox SET available_at = NOW() WHERE address = 'sentinel-webhook-triage'",
+    )
+    .await
+    .unwrap();
+    wait_for_webhook_sql(
+        &db,
+        "SELECT NOT EXISTS (SELECT FROM outbox WHERE address = 'sentinel-webhook-triage')",
+    )
+    .await;
+    let actions: i64 = db
+        .query_one("SELECT count(*) FROM sentinel_actions WHERE kind = 'hold'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(actions, 1);
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn grafana_webhook_retriages_an_alert_that_fired_during_a_quiet_write() {
+    let config = r#"
+[sentinel]
+default_repo = "acme/ops"
+
+[[alert_probe]]
+name = "alerts"
+min_active_minutes = 0
+"#;
+    let mut harness = SentinelHarness::start(config, "[]".to_owned()).await;
+    let mut alerts: Vec<serde_json::Value> =
+        serde_json::from_str(&alerts_json(&[("DiskFull", "db", "critical")])).unwrap();
+    alerts[0]["status"] = "firing".into();
+    send_alert(&harness.router, &alerts[0]).await;
+    let fp = harness
+        .client
+        .list_findings(crate::proto::ListFindingsRequest::default())
+        .await
+        .unwrap()
+        .into_inner()
+        .findings[0]
+        .fingerprint
+        .clone();
+    harness.wait_for_state(&fp, crate::proto::SentinelFindingState::Open).await;
+
+    let (db, connection) =
+        tokio_postgres::connect(harness.test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let key = database::types::sentinel::SentinelFingerprint::parse(fp.clone()).unwrap();
+    let issue = database::within(
+        database::Budget::of(1),
+        harness.pool.read(async move |conn| {
+            Ok(database::queries::sentinel::get_finding(conn, &key)
+                .await?
+                .unwrap()
+                .issue_ref()
+                .unwrap())
+        }),
+    )
+    .await
+    .unwrap();
+    for closed in [false, true] {
+        let id: i64 = db
+            .query_one(
+                "INSERT INTO sentinel_actions (fingerprint, kind, status, payload_json, created_at)
+                 VALUES ($1::text, 'quiet', 'enqueued', '{}', NOW()) RETURNING id",
+                &[&fp],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if closed {
+            harness.mocks.set_issue_state(1, "closed", Some("completed"));
+        }
+        let id = database::types::SentinelActionId::try_from(id).unwrap();
+        for _ in 0..2 {
+            database::within(
+                database::Budget::of(1),
+                features::sentinel::complete_github_quiet(&harness.pool, id, issue.clone(), closed),
+            )
+            .await
+            .unwrap();
+            let response =
+                harness.wait_for_state(&fp, crate::proto::SentinelFindingState::Open).await;
+            let finding = response.finding.unwrap();
+            assert_eq!(finding.absent_sweeps, 0);
+            assert!(finding.quiet_notified_at.is_none());
+            assert_eq!(response.sightings.len(), 1);
+        }
+    }
+    let reopened = harness
+        .mocks
+        .github_requests()
+        .into_iter()
+        .filter(|req| req.method == "PATCH" && req.body.contains("open"))
+        .count();
+    assert_eq!(reopened, 1);
+    harness.stop().await;
+}

@@ -1,7 +1,7 @@
 use hmac::Mac as _;
 
 pub const PAYLOAD_BYTES_MAX: usize = 64 * 1024;
-pub const FINDINGS_MAX: usize = 100;
+pub const FINDINGS_MAX: u16 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignatureCheck {
@@ -57,21 +57,14 @@ enum Status {
 }
 
 #[derive(Debug)]
-pub struct Observation {
-    pub finding: crate::finding::Finding,
-    starts_at: time::OffsetDateTime,
-    pub resolved_at: Option<time::OffsetDateTime>,
-}
-
-#[derive(Debug)]
 pub struct Notification {
-    observations: Vec<Observation>,
+    findings: Vec<crate::finding::Finding>,
 }
 
 impl Notification {
     #[must_use]
-    pub fn observations(&self) -> &[Observation] {
-        &self.observations
+    pub fn findings(&self) -> &[crate::finding::Finding] {
+        &self.findings
     }
 }
 
@@ -88,7 +81,7 @@ pub fn parse(
     }
     let notification: RawNotification = serde_json::from_slice(body)
         .map_err(|error| crate::sources::SourceError::Json { message: error.to_string() })?;
-    let mut observations: std::collections::BTreeMap<_, Observation> =
+    let mut observations: std::collections::BTreeMap<_, crate::finding::Finding> =
         std::collections::BTreeMap::new();
     for item in notification.alerts {
         let alert = item.fields.into_alert(crate::sources::AlertState::Active)?;
@@ -102,31 +95,44 @@ pub fn parse(
             },
         };
         for probe in config.alert_probes() {
-            let Some(finding) = crate::detect::alert_finding(probe, &alert, now, resolved_at)
+            let Some(finding) =
+                crate::detect::alert_finding(probe, &alert, now, resolved_at, |_| true)
             else {
                 continue;
             };
             let fingerprint = finding.fingerprint();
-            let next = Observation { finding, starts_at: alert.starts_at, resolved_at };
             match observations.entry(fingerprint) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(next);
+                    entry.insert(finding);
                 },
                 std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    let old = entry.get();
-                    if (next.starts_at, next.resolved_at) > (old.starts_at, old.resolved_at) {
-                        entry.insert(next);
+                    let previous = entry.get_mut();
+                    let old = previous.alert().unwrap_or_else(|| unreachable!("alert probe"));
+                    let incoming = finding.alert().unwrap_or_else(|| unreachable!("alert probe"));
+                    let shared = !old.same_instance(incoming);
+                    let replace = if shared {
+                        (incoming.ends_at().is_none(), finding.severity(), incoming.starts_at())
+                            > (old.ends_at().is_none(), previous.severity(), old.starts_at())
+                    } else {
+                        (incoming.starts_at(), incoming.ends_at())
+                            > (old.starts_at(), old.ends_at())
+                    };
+                    if replace {
+                        *previous = finding;
+                    }
+                    if shared {
+                        previous.mark_shared_alert();
                     }
                 },
             }
-            if observations.len() > FINDINGS_MAX {
+            if observations.len() > usize::from(FINDINGS_MAX) {
                 return Err(crate::sources::SourceError::TooMany {
                     what: "matched findings",
                     count: observations.len(),
-                    max: FINDINGS_MAX,
+                    max: usize::from(FINDINGS_MAX),
                 });
             }
         }
     }
-    Ok(Notification { observations: observations.into_values().collect() })
+    Ok(Notification { findings: observations.into_values().collect() })
 }

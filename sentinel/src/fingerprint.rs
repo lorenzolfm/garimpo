@@ -31,6 +31,25 @@ impl Fingerprint {
             hasher.update(b"=");
             hasher.update(value.as_bytes());
         }
+        Self::from_hash(hasher)
+    }
+
+    pub(crate) fn of_alert_labels(labels: &std::collections::BTreeMap<String, String>) -> Self {
+        let mut hasher = sha2::Sha256::new();
+        for (key, value) in labels {
+            for part in [key, value] {
+                hasher.update(
+                    u64::try_from(part.len())
+                        .unwrap_or_else(|_| unreachable!("bounded alert"))
+                        .to_le_bytes(),
+                );
+                hasher.update(part.as_bytes());
+            }
+        }
+        Self::from_hash(hasher)
+    }
+
+    fn from_hash(hasher: sha2::Sha256) -> Self {
         let digest = hasher.finalize();
         let mut bytes = [0_u8; BYTES];
         bytes.copy_from_slice(&digest[..BYTES]);

@@ -210,7 +210,13 @@ the full homelab and routes each service to its repository (`garimpo`, `elo`, `s
   Configure the contact point's Max Alerts and notification grouping to fit these bounds.
   Each alert uses the configured alert probes, minimum active duration and sweep fingerprint.
   A 202 acknowledges the database commit. The outbox applies the triage policy and delivers the
-  GitHub writes. A resolution advances only its finding's last-seen time and starts the
+  GitHub writes. Live opening and reopening jobs reserve daily slots across notifications and
+  sweeps. A delivered reopen counts for 24 hours. A delivered open counts once across the local
+  actions and GitHub ledger. Manual filing can still bypass admission.
+  When multiple Grafana label sets share a finding, the triage worker checks Grafana for active
+  instances of that fingerprint before filing or quieting it. It also checks a repeated firing
+  for an episode a sweep has already observed as absent.
+  A resolution advances only its finding's last-seen time and starts the
   `quiet_after_hours` wait from the last observation or resolution, whichever is later. A later
   sweep can deliver the Quiet comment when that wait expires. The server reserves a serial outbox
   slot for webhook triage and checks for 73 usable Postgres connections across two pods and a

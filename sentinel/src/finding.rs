@@ -161,6 +161,17 @@ impl Finding {
     }
 
     #[must_use]
+    pub const fn alert(&self) -> Option<&AlertEvidence> {
+        if let Evidence::Alert(alert) = &self.evidence { Some(alert) } else { None }
+    }
+
+    pub fn mark_shared_alert(&mut self) {
+        if let Evidence::Alert(alert) = &mut self.evidence {
+            alert.mark_shared();
+        }
+    }
+
+    #[must_use]
     pub const fn evidence(&self) -> &Evidence {
         &self.evidence
     }
@@ -289,8 +300,19 @@ impl LogEvidence {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertInstances {
+    #[default]
+    Unknown,
+    Single(crate::fingerprint::Fingerprint),
+    Shared,
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AlertEvidence {
+    #[serde(default)]
+    pub(crate) instances: AlertInstances,
     pub(crate) alertname: String,
     pub(crate) labels: Vec<(String, String)>,
     pub(crate) summary: Option<String>,
@@ -307,6 +329,29 @@ pub struct AlertEvidence {
 }
 
 impl AlertEvidence {
+    #[must_use]
+    pub const fn instances(&self) -> AlertInstances {
+        self.instances
+    }
+
+    pub fn mark_shared(&mut self) {
+        self.instances = AlertInstances::Shared;
+    }
+
+    #[must_use]
+    pub fn same_instance(&self, other: &Self) -> bool {
+        matches!(self.instances, AlertInstances::Single(_)) && self.instances == other.instances
+    }
+
+    #[must_use]
+    pub fn supersedes(&self, incoming: &Self) -> bool {
+        self.same_instance(incoming)
+            && (self.starts_at > incoming.starts_at
+                || (self.starts_at == incoming.starts_at
+                    && self.ends_at.is_some()
+                    && self.ends_at >= incoming.ends_at))
+    }
+
     #[must_use]
     pub fn alertname(&self) -> &str {
         &self.alertname
