@@ -13,10 +13,10 @@
     everyNightDays,
     formatMinuteOfDay,
     formatSliceDuration,
-    formatSlotDurationSeconds,
     getTimeZoneDateParts,
     isEveryNight,
     localDateKey,
+    slotDurationSeconds,
     type BatchKindName,
     type DaysOfWeekValue,
     type ProjectScheduleOption,
@@ -46,6 +46,13 @@
     enabled: boolean;
   }
 
+  export interface BookingSuccessInfo {
+    slotPublicId: string | null;
+    slotStartsAt: string | null;
+    slotCapacityUnit: string | null;
+    summary: string | null;
+  }
+
   interface Props {
     mode: BookingFormMode;
     projects: readonly ProjectScheduleOption[];
@@ -56,7 +63,7 @@
     serverProblem: string | null;
     initialValues?: Partial<BookingFormValues> | null;
     onClose: () => void;
-    onSuccess: (slotPublicId: string | null, slotStartsAt: string | null) => void;
+    onSuccess: (info: BookingSuccessInfo) => void;
   }
 
   let {
@@ -111,6 +118,7 @@
         scheduleEnabled: initialValues.enabled ?? true,
         customMachineMode: workers.length === 0,
         userEditedTimeZone: Boolean(initialValues.timeZone),
+        userEditedStartDate: Boolean(initialValues.startDate),
       };
     }
 
@@ -129,6 +137,7 @@
         scheduleEnabled: s.enabled,
         customMachineMode: workers.length === 0,
         userEditedTimeZone: true,
+        userEditedStartDate: true,
       };
     }
 
@@ -136,7 +145,7 @@
       const slot = mode.slot;
       const tz = slot.scheduleTimeZone || browserTimeZone;
       const parts = getTimeZoneDateParts(new Date(slot.startsAt), tz);
-      const durSec = formatSlotDurationSeconds(slot.startsAt, slot.endsAt);
+      const durSec = slotDurationSeconds(slot.startsAt, slot.endsAt);
       return {
         projectPublicId: slot.projectPublicId,
         batchKind: slot.kind,
@@ -150,6 +159,7 @@
         scheduleEnabled: true,
         customMachineMode: workers.length === 0,
         userEditedTimeZone: Boolean(slot.scheduleTimeZone),
+        userEditedStartDate: true,
       };
     }
 
@@ -166,6 +176,7 @@
       scheduleEnabled: true,
       customMachineMode: workers.length === 0,
       userEditedTimeZone: false,
+      userEditedStartDate: false,
     };
   }
 
@@ -183,6 +194,21 @@
   let submitting = $state(false);
   let customMachineMode = $state(initial.customMachineMode);
   let userEditedTimeZone = $state(initial.userEditedTimeZone);
+  let userEditedStartDate = $state(initial.userEditedStartDate);
+
+  const projectOptions = $derived.by(() => {
+    if (mode.kind === "new") {
+      return projects;
+    }
+    const existingId =
+      mode.kind === "edit-schedule" ? mode.schedule.projectPublicId : mode.slot.projectPublicId;
+    const existingSlug =
+      mode.kind === "edit-schedule" ? mode.schedule.projectSlug : mode.slot.projectSlug;
+    if (projects.some((project) => project.publicId === existingId)) {
+      return projects;
+    }
+    return [{ publicId: existingId, slug: existingSlug, enabled: false, targets: [] }, ...projects];
+  });
 
   const machineOptions = $derived.by(() => {
     const names = new Set<string>();
@@ -224,14 +250,17 @@
       scheduleEnabled = next.scheduleEnabled;
       customMachineMode = next.customMachineMode;
       userEditedTimeZone = next.userEditedTimeZone;
+      userEditedStartDate = next.userEditedStartDate;
     }
   });
 
   $effect(() => {
-    if (mode.kind === "new" && !userEditedTimeZone && browserTimeZone) {
-      timeZone = browserTimeZone;
-      if (!initialValues?.startDate) {
-        startDate = localDateKey(now, browserTimeZone);
+    const detectedZone = browserTimeZone;
+    if (mode.kind === "new" && !userEditedTimeZone && detectedZone) {
+      timeZone = detectedZone;
+      if (!userEditedStartDate && !initialValues?.startDate) {
+        const snapshotNow = untrack(() => now);
+        startDate = localDateKey(snapshotNow, detectedZone);
       }
     }
   });
@@ -310,7 +339,7 @@
           ? Math.max(0, Math.min(59, Math.floor(minutes)))
           : 0;
     const total = safeHours * 60 + safeMins;
-    durationMinutes = Math.max(1, Math.min(1440, total));
+    durationMinutes = Math.max(0, Math.min(1440, total));
   }
 
   const inputClass =
@@ -338,7 +367,7 @@
     <AlertBanner tone="error">{serverProblem}</AlertBanner>
   {/if}
 
-  {#if projects.length === 0}
+  {#if mode.kind === "new" && projects.length === 0}
     <AlertBanner tone="warning">
       No enabled projects are available to schedule. Enable a project on the Projects page first.
     </AlertBanner>
@@ -354,8 +383,19 @@
             await update({ reset: false });
             if (result.type === "success") {
               const data = result.data as
-                { slotPublicId?: string | null; slotStartsAt?: string | null } | undefined;
-              onSuccess(data?.slotPublicId ?? null, data?.slotStartsAt ?? null);
+                | {
+                    slotPublicId?: string | null;
+                    slotStartsAt?: string | null;
+                    slotCapacityUnit?: string | null;
+                    summary?: string | null;
+                  }
+                | undefined;
+              onSuccess({
+                slotPublicId: data?.slotPublicId ?? null,
+                slotStartsAt: data?.slotStartsAt ?? null,
+                slotCapacityUnit: data?.slotCapacityUnit ?? null,
+                summary: data?.summary ?? null,
+              });
             }
           } finally {
             submitting = false;
@@ -383,7 +423,7 @@
             disabled={mode.kind !== "new"}
             class={inputClass}
           >
-            {#each projects as project (project.publicId)}
+            {#each projectOptions as project (project.publicId)}
               <option value={project.publicId}>{project.slug}</option>
             {/each}
           </select>
@@ -576,6 +616,8 @@
               type="date"
               name="startDate"
               bind:value={startDate}
+              oninput={() => (userEditedStartDate = true)}
+              onchange={() => (userEditedStartDate = true)}
               required
               class={inputClass}
             />
@@ -609,7 +651,7 @@
                 type="number"
                 min="0"
                 max="59"
-                step="5"
+                step="1"
                 value={durationRemMinutes}
                 oninput={(event) =>
                   setDurationParts(durationHours, Number(event.currentTarget.value))}

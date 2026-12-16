@@ -8,15 +8,15 @@
     allocateTargetSlices,
     batchKindLabel,
     enabledTargetsForKind,
-    formatDateTimeInZone,
     formatDaysOfWeekSummary,
     formatMinuteOfDay,
     formatSliceDuration,
-    formatSlotDurationSeconds,
+    formatSlotDateTimeRange,
     formatSlotTimeRange,
     isDifferentTimeZone,
     jobStateBadgeClass,
     slotDisplayState,
+    slotDurationSeconds as computeSlotDurationSeconds,
     type ProjectScheduleOption,
     type ScheduleView,
     type SlotDetailView,
@@ -65,7 +65,7 @@
   const jobs = $derived(detail.jobs);
   const displayState = $derived(slotDisplayState(slot));
   const visual = $derived(SLOT_STATE_VISUALS[displayState]);
-  const slotDurationSeconds = $derived(formatSlotDurationSeconds(slot.startsAt, slot.endsAt));
+  const slotDurationSeconds = $derived(computeSlotDurationSeconds(slot.startsAt, slot.endsAt));
   const projectOption = $derived(
     projects.find((candidate) => candidate.publicId === slot.projectPublicId),
   );
@@ -143,9 +143,8 @@
       </div>
 
       <p class="font-mono text-xs text-fg-secondary">
-        {formatDateTimeInZone(slot.startsAt, browserTimeZone)} –
-        {formatSlotTimeRange(slot.startsAt, slot.endsAt, browserTimeZone).split("–")[1]}
-        ({browserTimeZone}) · {formatSliceDuration(slotDurationSeconds)} · machine
+        {formatSlotDateTimeRange(slot.startsAt, slot.endsAt, browserTimeZone)} ({browserTimeZone}) ·
+        {formatSliceDuration(slotDurationSeconds)} · machine
         <span class="text-fg-primary">{slot.capacityUnit}</span>
       </p>
 
@@ -189,10 +188,12 @@
         action="?/startSlotNow"
         use:enhance={() => {
           pendingAction = "start";
-          return async ({ update }) => {
+          return async ({ result, update }) => {
             try {
               await update();
-              onActionCompleted();
+              if (result.type !== "success") {
+                onActionCompleted();
+              }
             } finally {
               pendingAction = null;
             }
@@ -224,11 +225,13 @@
             action="?/cancelSlot"
             use:enhance={() => {
               pendingAction = "cancel";
-              return async ({ update }) => {
+              return async ({ result, update }) => {
                 try {
                   await update();
                   confirmingCancel = false;
-                  onActionCompleted();
+                  if (result.type !== "success") {
+                    onActionCompleted();
+                  }
                 } finally {
                   pendingAction = null;
                 }
@@ -290,10 +293,12 @@
         action="?/setScheduleEnabled"
         use:enhance={() => {
           pendingAction = "toggle";
-          return async ({ update }) => {
+          return async ({ result, update }) => {
             try {
               await update();
-              onActionCompleted();
+              if (result.type !== "success") {
+                onActionCompleted();
+              }
             } finally {
               pendingAction = null;
             }
@@ -379,7 +384,7 @@
               {formatSliceDuration(job.budgetSeconds)}
             </td>
             <td class="px-4 py-2.5 text-right">
-              {#if runIdForLinks && job.id}
+              {#if runIdForLinks}
                 <a
                   href={`/runs/${runIdForLinks}#job-${job.id}`}
                   aria-label={`Live log for ${job.targetName}`}
@@ -387,15 +392,6 @@
                          hover:text-accent-hover"
                 >
                   {slot.status === "active" ? "Live log" : "View log"}
-                </a>
-              {:else if runIdForLinks}
-                <a
-                  href={`/runs/${runIdForLinks}`}
-                  aria-label={`Run logs for ${job.targetName}`}
-                  class="font-mono text-xs font-medium text-accent underline underline-offset-2
-                         hover:text-accent-hover"
-                >
-                  Open run
                 </a>
               {:else}
                 <span class="font-mono text-xs text-fg-muted">—</span>

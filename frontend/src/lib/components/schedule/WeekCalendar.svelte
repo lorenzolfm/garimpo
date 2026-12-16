@@ -36,9 +36,10 @@
   const segmentsByDay = $derived(segmentSlotsForWeek(slots, weekStart, browserTimeZone));
 
   function segmentStyle(segment: SlotCalendarSegment): string {
-    const topPx = (segment.startMinute / 60) * HOUR_HEIGHT_PX;
+    const rawTopPx = (segment.startMinute / 60) * HOUR_HEIGHT_PX;
     const rawHeightPx = ((segment.endMinute - segment.startMinute) / 60) * HOUR_HEIGHT_PX;
-    const heightPx = Math.max(MIN_BLOCK_HEIGHT_PX, rawHeightPx);
+    const heightPx = Math.min(DAY_HEIGHT_PX, Math.max(MIN_BLOCK_HEIGHT_PX, rawHeightPx));
+    const topPx = Math.max(0, Math.min(rawTopPx, DAY_HEIGHT_PX - heightPx));
     const widthPct = 100 / segment.laneCount;
     const leftPct = segment.lane * widthPct;
     return (
@@ -146,8 +147,9 @@
               class={[
                 "absolute z-20 flex flex-col justify-between overflow-hidden border px-2 py-1 ",
                 "text-left transition-colors focus-visible:z-30",
-                segment.continuesFromPreviousDay ? "rounded-b-md border-t-dashed" : "rounded-t-md",
-                segment.continuesToNextDay ? "border-b-dashed" : "rounded-b-md",
+                !segment.continuesFromPreviousDay && "rounded-t-md",
+                !segment.continuesToNextDay && "rounded-b-md",
+                (segment.continuesFromPreviousDay || segment.continuesToNextDay) && "border-dashed",
                 visual.blockClass,
                 selected && "ring-2 ring-accent ring-offset-1 ring-offset-surface",
               ]}

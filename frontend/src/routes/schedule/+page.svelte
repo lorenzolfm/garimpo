@@ -5,6 +5,7 @@
   import SlotBookingForm, {
     type BookingFormMode,
     type BookingFormValues,
+    type BookingSuccessInfo,
   } from "$lib/components/schedule/SlotBookingForm.svelte";
   import SlotDetailPanel from "$lib/components/schedule/SlotDetailPanel.svelte";
   import WeekCalendar from "$lib/components/schedule/WeekCalendar.svelte";
@@ -70,6 +71,7 @@
   let refreshing = false;
   let togglingScheduleId = $state<string | null>(null);
   let dismissedFeedback = $state(false);
+  let bookingNotice = $state<string | null>(null);
 
   function initialBookingMode(): BookingFormMode | null {
     if (!form || "ok" in form) {
@@ -110,6 +112,7 @@
   $effect(() => {
     if (form !== null) {
       dismissedFeedback = false;
+      bookingNotice = null;
     }
   });
 
@@ -121,6 +124,8 @@
     try {
       await invalidate("app:schedule");
       now = new Date();
+    } catch (caught) {
+      console.error("Schedule refresh failed:", caught);
     } finally {
       refreshing = false;
     }
@@ -138,8 +143,12 @@
     return () => clearInterval(timer);
   });
 
+  const selectedSlotDetail = $derived(
+    data.selectedSlotState.kind === "loaded" ? data.selectedSlotState.detail : null,
+  );
+
   const hasActiveSlot = $derived(
-    data.selectedSlot?.slot.status === "active" ||
+    selectedSlotDetail?.slot.status === "active" ||
       data.slots.some((slot) => slot.status === "active"),
   );
 
@@ -161,6 +170,9 @@
     }
     for (const schedule of data.schedules) {
       names.add(schedule.capacityUnit);
+    }
+    if (data.machineFilter) {
+      names.add(data.machineFilter);
     }
     return [...names].sort((a, b) => a.localeCompare(b));
   });
@@ -240,10 +252,34 @@
   });
 
   const formInitialValues = $derived.by((): Partial<BookingFormValues> | null => {
-    if (!form || "ok" in form || !("values" in form) || !form.values) {
+    if (
+      dismissedFeedback ||
+      bookingMode === null ||
+      !form ||
+      "ok" in form ||
+      !("values" in form) ||
+      !form.values
+    ) {
       return null;
     }
-    return form.values;
+    if (bookingMode.kind === "new" && form.action === "book") {
+      return form.values;
+    }
+    if (
+      bookingMode.kind === "edit-schedule" &&
+      form.action === "updateSchedule" &&
+      form.values.schedulePublicId === bookingMode.schedule.publicId
+    ) {
+      return form.values;
+    }
+    if (
+      bookingMode.kind === "edit-slot" &&
+      form.action === "updateSlot" &&
+      form.values.slotPublicId === bookingMode.slot.publicId
+    ) {
+      return form.values;
+    }
+    return null;
   });
 
   const pageActionProblem = $derived.by(() => {
@@ -261,34 +297,54 @@
   });
 
   const pageActionNotice = $derived.by(() => {
-    if (!form || !("ok" in form) || !form.ok || dismissedFeedback) {
+    if (dismissedFeedback) {
       return null;
     }
-    return form.summary;
+    if (form && "ok" in form && form.ok) {
+      return form.summary;
+    }
+    return bookingNotice;
   });
 
   function openNewBooking() {
     dismissedFeedback = true;
+    bookingNotice = null;
     bookingMode = { kind: "new" };
   }
 
   function openEditSchedule(schedule: ScheduleView) {
     dismissedFeedback = true;
+    bookingNotice = null;
     bookingMode = { kind: "edit-schedule", schedule };
   }
 
   function openEditSlot(slot: SlotView) {
     dismissedFeedback = true;
+    bookingNotice = null;
     bookingMode = { kind: "edit-slot", slot };
   }
 
-  async function handleBookingSuccess(slotPublicId: string | null, slotStartsAt: string | null) {
+  async function handleBookingSuccess(info: BookingSuccessInfo) {
     bookingMode = null;
-    if (slotPublicId) {
-      const targetWeek = slotStartsAt
-        ? startOfWeekDateKey(localDateKey(new Date(slotStartsAt), browserTimeZone))
+    dismissedFeedback = false;
+    bookingNotice = info.summary;
+    const nextMachine =
+      data.machineFilter && info.slotCapacityUnit && info.slotCapacityUnit !== data.machineFilter
+        ? null
+        : data.machineFilter;
+    if (info.slotPublicId) {
+      const targetWeek = info.slotStartsAt
+        ? startOfWeekDateKey(localDateKey(new Date(info.slotStartsAt), browserTimeZone))
         : data.weekStart;
-      await goto(buildScheduleUrl({ week: targetWeek, slot: slotPublicId }), {
+      await goto(
+        buildScheduleUrl({ week: targetWeek, slot: info.slotPublicId, machine: nextMachine }),
+        {
+          noScroll: true,
+          keepFocus: true,
+        },
+      );
+    } else if (nextMachine !== data.machineFilter) {
+      await goto(buildScheduleUrl({ machine: nextMachine }), {
         noScroll: true,
         keepFocus: true,
       });
@@ -332,9 +388,13 @@
   {#if data.problem}
     <AlertBanner tone="error">{data.problem}</AlertBanner>
   {/if}
-  {#if data.selectedSlotMissing}
+  {#if data.selectedSlotState.kind === "missing"}
     <AlertBanner tone="warning">
       The requested slot was not found. It may have been removed or rescheduled.
+    </AlertBanner>
+  {:else if data.selectedSlotState.kind === "error"}
+    <AlertBanner tone="error">
+      Could not load the requested slot: {data.selectedSlotState.message}
     </AlertBanner>
   {/if}
   {#if pageActionProblem}
@@ -455,14 +515,13 @@
       serverProblem={formProblem}
       initialValues={formInitialValues}
       onClose={() => (bookingMode = null)}
-      onSuccess={(slotPublicId, slotStartsAt) =>
-        void handleBookingSuccess(slotPublicId, slotStartsAt)}
+      onSuccess={(info) => void handleBookingSuccess(info)}
     />
   {/if}
 
-  {#if data.selectedSlot}
+  {#if selectedSlotDetail}
     <SlotDetailPanel
-      detail={data.selectedSlot}
+      detail={selectedSlotDetail}
       projects={data.projects}
       {browserTimeZone}
       {now}
@@ -491,7 +550,7 @@
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
-        {#if machineNames.length > 1}
+        {#if machineNames.length > 1 || data.machineFilter !== null}
           <label class="inline-flex items-center gap-2 text-xs text-fg-secondary">
             <span class="sr-only">Filter by machine</span>
             <select

@@ -15,7 +15,7 @@ import {
   type BatchKindName,
   type DaysOfWeekValue,
   type RepeatMode,
-  type SlotDetailView,
+  type SelectedSlotState,
 } from "$lib/schedule";
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
 import {
@@ -35,6 +35,10 @@ import {
 } from "$lib/server/schedule";
 import { fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
+
+const INVALID_MACHINE_MESSAGE =
+  "Machine name must use lowercase letters, digits, '-', or '_', and start and end with a " +
+  "letter or digit.";
 
 function parseBatchKind(raw: string): BatchKindName | null {
   if (raw === "fuzz" || raw === "mutation") {
@@ -67,6 +71,17 @@ function parseDurationMinutes(raw: string): number | null {
   return minutes;
 }
 
+function parseEnabledSwitch(raw: string): boolean | null {
+  const trimmed = raw.trim();
+  if (trimmed === "true") {
+    return true;
+  }
+  if (trimmed === "false") {
+    return false;
+  }
+  return null;
+}
+
 function parseDaysOfWeek(form: FormData, repeat: RepeatMode): DaysOfWeekValue {
   if (repeat === "every_night") {
     return everyNightDays();
@@ -87,6 +102,7 @@ function captureBookingValues(form: FormData) {
   for (const key of WEEKDAY_KEYS) {
     days[key] = form.get(`day_${key}`) === "on";
   }
+  const rawEnabled = readFormString(form, "enabled").trim();
   return {
     projectPublicId: readFormString(form, "projectPublicId"),
     kind: readFormString(form, "kind"),
@@ -99,8 +115,62 @@ function captureBookingValues(form: FormData) {
     daysOfWeek: days as DaysOfWeekValue,
     schedulePublicId: readFormString(form, "schedulePublicId"),
     slotPublicId: readFormString(form, "slotPublicId"),
-    enabled: form.get("enabled") !== "false",
+    enabled: rawEnabled !== "false",
   };
+}
+
+type CapturedBookingValues = ReturnType<typeof captureBookingValues>;
+
+type CommonBookingParseResult =
+  | {
+      ok: true;
+      kind: BatchKindName;
+      capacityUnit: string;
+      startMinute: number;
+      durationMinutes: number;
+      timeZone: string;
+    }
+  | { ok: false; problem: string };
+
+function parseCommonBookingFields(values: CapturedBookingValues): CommonBookingParseResult {
+  const kind = parseBatchKind(values.kind);
+  if (!kind) {
+    return { ok: false, problem: "Choose fuzz or mutation." };
+  }
+  const capacityUnit = values.capacityUnit.trim();
+  if (!isValidCapacityUnit(capacityUnit)) {
+    return { ok: false, problem: INVALID_MACHINE_MESSAGE };
+  }
+  const startMinute = parseTimeOfDayToMinute(values.startTime);
+  if (startMinute === null) {
+    return { ok: false, problem: "Enter a valid start time in HH:MM format." };
+  }
+  const durationMinutes = parseDurationMinutes(values.durationMinutes);
+  if (durationMinutes === null) {
+    return { ok: false, problem: "Duration must be between 1 minute and 24 hours." };
+  }
+  const timeZone = values.timeZone.trim();
+  if (!isValidIanaTimeZone(timeZone)) {
+    return { ok: false, problem: "Choose a valid IANA time zone." };
+  }
+  return { ok: true, kind, capacityUnit, startMinute, durationMinutes, timeZone };
+}
+
+async function loadSelectedSlotState(selectedSlotId: string | null): Promise<SelectedSlotState> {
+  if (selectedSlotId === null) {
+    return { kind: "none" };
+  }
+  try {
+    const detail = await getSlotDetail(selectedSlotId);
+    if (detail === null) {
+      return { kind: "missing" };
+    }
+    return { kind: "loaded", detail };
+  } catch (caught) {
+    console.error("GetSlot failed on schedule page:", caught);
+    const { message } = scheduleProblem(caught);
+    return { kind: "error", message };
+  }
 }
 
 export const load: PageServerLoad = async ({ url, locals, depends }) => {
@@ -116,10 +186,11 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
 
   const rawSlot = url.searchParams.get("slot");
   const selectedSlotId = isValidUuid(rawSlot) ? rawSlot.trim() : null;
-  const machineFilter = url.searchParams.get("machine")?.trim() || null;
+  const rawMachine = url.searchParams.get("machine")?.trim() ?? "";
+  const machineFilter = isValidCapacityUnit(rawMachine) ? rawMachine : null;
 
   try {
-    const [projects, workers, schedules, slots, selectedSlot] = await Promise.all([
+    const [projects, workers, schedules, slots, selectedSlotState] = await Promise.all([
       listProjectOptions(),
       listWorkerOptions().catch((caught) => {
         console.error("ListWorkers failed on schedule page:", caught);
@@ -127,12 +198,7 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
       }),
       listSchedules(),
       listSlotsForWeekAndHorizon(weekStart, now),
-      selectedSlotId
-        ? getSlotDetail(selectedSlotId).catch((caught) => {
-            console.error("GetSlot failed on schedule page:", caught);
-            return null;
-          })
-        : Promise.resolve<SlotDetailView | null>(null),
+      loadSelectedSlotState(selectedSlotId),
     ]);
 
     return {
@@ -142,8 +208,7 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
       weekStart,
       machineFilter,
       selectedSlotId,
-      selectedSlotMissing: selectedSlotId !== null && selectedSlot === null,
-      selectedSlot,
+      selectedSlotState,
       projects,
       workers,
       schedules,
@@ -159,8 +224,7 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
       weekStart,
       machineFilter,
       selectedSlotId,
-      selectedSlotMissing: false,
-      selectedSlot: null as SlotDetailView | null,
+      selectedSlotState: { kind: "none" } as SelectedSlotState,
       projects: [],
       workers: [],
       schedules: [],
@@ -178,47 +242,19 @@ export const actions = {
     if (!isValidUuid(values.projectPublicId)) {
       return fail(400, { action: "book", problem: "Choose a project.", values });
     }
-    const kind = parseBatchKind(values.kind);
-    if (!kind) {
-      return fail(400, { action: "book", problem: "Choose fuzz or mutation.", values });
-    }
-    const capacityUnit = values.capacityUnit.trim();
-    if (!isValidCapacityUnit(capacityUnit)) {
-      return fail(400, {
-        action: "book",
-        problem: "Enter a valid machine name (letters, numbers, ., _, :, -).",
-        values,
-      });
-    }
     const repeat = parseRepeatMode(values.repeat);
     if (!repeat) {
       return fail(400, { action: "book", problem: "Choose how often this slot repeats.", values });
     }
-    const startMinute = parseTimeOfDayToMinute(values.startTime);
-    if (startMinute === null) {
-      return fail(400, {
-        action: "book",
-        problem: "Enter a valid start time in HH:MM format.",
-        values,
-      });
-    }
-    const durationMinutes = parseDurationMinutes(values.durationMinutes);
-    if (durationMinutes === null) {
-      return fail(400, {
-        action: "book",
-        problem: "Duration must be between 1 minute and 24 hours.",
-        values,
-      });
-    }
-    const timeZone = values.timeZone.trim() || "UTC";
-    if (!isValidIanaTimeZone(timeZone)) {
-      return fail(400, { action: "book", problem: "Choose a valid IANA time zone.", values });
+    const common = parseCommonBookingFields(values);
+    if (!common.ok) {
+      return fail(400, { action: "book", problem: common.problem, values });
     }
 
-    const durationSeconds = durationMinutes * 60;
+    const durationSeconds = common.durationMinutes * 60;
     try {
       if (repeat === "once") {
-        const startMs = localDateTimeToUtcMs(values.startDate, startMinute, timeZone);
+        const startMs = localDateTimeToUtcMs(values.startDate, common.startMinute, common.timeZone);
         if (startMs === null) {
           return fail(400, { action: "book", problem: "Choose a valid start date.", values });
         }
@@ -233,8 +269,8 @@ export const actions = {
         }
         const slot = await bookSlot(session.token, {
           projectPublicId: values.projectPublicId.trim(),
-          kind,
-          capacityUnit,
+          kind: common.kind,
+          capacityUnit: common.capacityUnit,
           startsAt,
           endsAt,
         });
@@ -243,6 +279,7 @@ export const actions = {
           ok: true as const,
           slotPublicId: slot.publicId,
           slotStartsAt: slot.startsAt,
+          slotCapacityUnit: slot.capacityUnit,
           schedulePublicId: null as string | null,
           summary: `Booked one-off ${slot.projectSlug} ${slot.kind} slot on ${slot.capacityUnit}.`,
         };
@@ -258,11 +295,11 @@ export const actions = {
       }
       const { schedule, materializedSlots } = await createSchedule(session.token, {
         projectPublicId: values.projectPublicId.trim(),
-        kind,
-        capacityUnit,
+        kind: common.kind,
+        capacityUnit: common.capacityUnit,
         daysOfWeek,
-        startMinuteOfDay: startMinute,
-        timeZone,
+        startMinuteOfDay: common.startMinute,
+        timeZone: common.timeZone,
         durationSeconds,
         enabled: true,
       });
@@ -271,6 +308,7 @@ export const actions = {
         ok: true as const,
         slotPublicId: materializedSlots[0]?.publicId ?? null,
         slotStartsAt: materializedSlots[0]?.startsAt ?? null,
+        slotCapacityUnit: schedule.capacityUnit,
         schedulePublicId: schedule.publicId,
         summary:
           `Scheduled ${schedule.projectSlug} ${schedule.kind} on ${schedule.capacityUnit} ` +
@@ -291,18 +329,6 @@ export const actions = {
     if (!isValidUuid(values.schedulePublicId)) {
       return fail(400, { action: "updateSchedule", problem: "Invalid schedule ID.", values });
     }
-    const kind = parseBatchKind(values.kind);
-    if (!kind) {
-      return fail(400, { action: "updateSchedule", problem: "Choose fuzz or mutation.", values });
-    }
-    const capacityUnit = values.capacityUnit.trim();
-    if (!isValidCapacityUnit(capacityUnit)) {
-      return fail(400, {
-        action: "updateSchedule",
-        problem: "Enter a valid machine name.",
-        values,
-      });
-    }
     const repeat = parseRepeatMode(values.repeat);
     if (!repeat || repeat === "once") {
       return fail(400, {
@@ -319,47 +345,36 @@ export const actions = {
         values,
       });
     }
-    const startMinute = parseTimeOfDayToMinute(values.startTime);
-    if (startMinute === null) {
+    const enabled = parseEnabledSwitch(readFormString(form, "enabled"));
+    if (enabled === null) {
       return fail(400, {
         action: "updateSchedule",
-        problem: "Enter a valid start time in HH:MM format.",
+        problem: "Invalid schedule switch state.",
         values,
       });
     }
-    const durationMinutes = parseDurationMinutes(values.durationMinutes);
-    if (durationMinutes === null) {
-      return fail(400, {
-        action: "updateSchedule",
-        problem: "Duration must be between 1 minute and 24 hours.",
-        values,
-      });
-    }
-    const timeZone = values.timeZone.trim() || "UTC";
-    if (!isValidIanaTimeZone(timeZone)) {
-      return fail(400, {
-        action: "updateSchedule",
-        problem: "Choose a valid IANA time zone.",
-        values,
-      });
+    const common = parseCommonBookingFields(values);
+    if (!common.ok) {
+      return fail(400, { action: "updateSchedule", problem: common.problem, values });
     }
 
     try {
       const { schedule, materializedSlots } = await updateSchedule(session.token, {
         publicId: values.schedulePublicId.trim(),
-        kind,
-        capacityUnit,
+        kind: common.kind,
+        capacityUnit: common.capacityUnit,
         daysOfWeek,
-        startMinuteOfDay: startMinute,
-        timeZone,
-        durationSeconds: durationMinutes * 60,
-        enabled: values.enabled,
+        startMinuteOfDay: common.startMinute,
+        timeZone: common.timeZone,
+        durationSeconds: common.durationMinutes * 60,
+        enabled,
       });
       return {
         action: "updateSchedule",
         ok: true as const,
         slotPublicId: materializedSlots[0]?.publicId ?? null,
         slotStartsAt: materializedSlots[0]?.startsAt ?? null,
+        slotCapacityUnit: schedule.capacityUnit,
         schedulePublicId: schedule.publicId,
         summary: `Updated schedule for ${schedule.projectSlug} ${schedule.kind}.`,
       };
@@ -377,40 +392,16 @@ export const actions = {
     if (!isValidUuid(values.slotPublicId)) {
       return fail(400, { action: "updateSlot", problem: "Invalid slot ID.", values });
     }
-    const kind = parseBatchKind(values.kind);
-    if (!kind) {
-      return fail(400, { action: "updateSlot", problem: "Choose fuzz or mutation.", values });
+    const common = parseCommonBookingFields(values);
+    if (!common.ok) {
+      return fail(400, { action: "updateSlot", problem: common.problem, values });
     }
-    const capacityUnit = values.capacityUnit.trim();
-    if (!isValidCapacityUnit(capacityUnit)) {
-      return fail(400, { action: "updateSlot", problem: "Enter a valid machine name.", values });
-    }
-    const startMinute = parseTimeOfDayToMinute(values.startTime);
-    if (startMinute === null) {
-      return fail(400, {
-        action: "updateSlot",
-        problem: "Enter a valid start time in HH:MM format.",
-        values,
-      });
-    }
-    const durationMinutes = parseDurationMinutes(values.durationMinutes);
-    if (durationMinutes === null) {
-      return fail(400, {
-        action: "updateSlot",
-        problem: "Duration must be between 1 minute and 24 hours.",
-        values,
-      });
-    }
-    const timeZone = values.timeZone.trim() || "UTC";
-    if (!isValidIanaTimeZone(timeZone)) {
-      return fail(400, { action: "updateSlot", problem: "Choose a valid IANA time zone.", values });
-    }
-    const startMs = localDateTimeToUtcMs(values.startDate, startMinute, timeZone);
+    const startMs = localDateTimeToUtcMs(values.startDate, common.startMinute, common.timeZone);
     if (startMs === null) {
       return fail(400, { action: "updateSlot", problem: "Choose a valid start date.", values });
     }
     const startsAt = new Date(startMs);
-    const endsAt = new Date(startMs + durationMinutes * 60_000);
+    const endsAt = new Date(startMs + common.durationMinutes * 60_000);
     if (endsAt.getTime() <= Date.now()) {
       return fail(400, {
         action: "updateSlot",
@@ -422,8 +413,8 @@ export const actions = {
     try {
       const slot = await updateSlot(session.token, {
         publicId: values.slotPublicId.trim(),
-        kind,
-        capacityUnit,
+        kind: common.kind,
+        capacityUnit: common.capacityUnit,
         startsAt,
         endsAt,
       });
@@ -432,6 +423,7 @@ export const actions = {
         ok: true as const,
         slotPublicId: slot.publicId,
         slotStartsAt: slot.startsAt,
+        slotCapacityUnit: slot.capacityUnit,
         summary: `Updated slot for ${slot.projectSlug} ${slot.kind}.`,
       };
     } catch (caught) {
@@ -444,14 +436,13 @@ export const actions = {
     const session = requireAuthenticatedSession(locals);
     const form = await request.formData();
     const publicId = readFormString(form, "schedulePublicId").trim();
-    const rawEnabled = readFormString(form, "enabled").trim();
+    const enabled = parseEnabledSwitch(readFormString(form, "enabled"));
     if (!isValidUuid(publicId)) {
       return fail(400, { action: "setScheduleEnabled", problem: "Invalid schedule ID." });
     }
-    if (rawEnabled !== "true" && rawEnabled !== "false") {
+    if (enabled === null) {
       return fail(400, { action: "setScheduleEnabled", problem: "Invalid schedule switch state." });
     }
-    const enabled = rawEnabled === "true";
     try {
       const schedule = await setScheduleEnabled(session.token, publicId, enabled);
       return {

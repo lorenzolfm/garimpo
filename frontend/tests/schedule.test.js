@@ -43,6 +43,7 @@ let mockSlotRuns = new Map();
 /** @type {any} */
 let lastCreateScheduleReq = null;
 let rejectNextCreateConflict = false;
+let failNextGetSlotUnavailable = false;
 
 /** @param {Date} date */
 function protoTs(date) {
@@ -165,8 +166,13 @@ before(async () => {
   });
 
   register(ProjectsService, {
-    ListDomainProjects: () => ({
-      projects: [
+    ListDomainProjects: ({ request }) => {
+      if (request.limit !== undefined && (request.limit === 0 || request.limit > 100)) {
+        throw Object.assign(new Error("limit must be at most 100"), {
+          code: status.INVALID_ARGUMENT,
+        });
+      }
+      const allProjects = [
         {
           project: {
             id: 10n,
@@ -225,14 +231,46 @@ before(async () => {
             },
           ],
         },
-      ],
-    }),
+        {
+          project: {
+            id: 20n,
+            publicId: OTHER_PROJECT_ID,
+            slug: "garimpo",
+            githubOwner: "lorenzolfm",
+            githubRepo: "garimpo",
+            defaultBranch: "main",
+            visibility: 1,
+            trustedAuthorsOnly: true,
+            trustedAuthors: ["lorenzolfm"],
+            allowForks: false,
+            defaultLabels: [],
+            enabled: true,
+            createdAt: nowTs,
+            updatedAt: nowTs,
+            managedInGit: true,
+            mode: 1,
+          },
+          targets: [],
+        },
+      ];
+      const after = request.after;
+      const filtered =
+        after === undefined ? allProjects : allProjects.filter((item) => item.project.id > after);
+      if (after === undefined) {
+        return { projects: [filtered[0]], nextAfter: filtered[0].project.id };
+      }
+      return { projects: filtered, nextAfter: undefined };
+    },
   });
 
   register(SchedulesService, {
     ListSchedules: () => ({ schedules: mockSchedules }),
     ListSlots: () => ({ slots: mockSlots }),
     GetSlot: ({ request }) => {
+      if (failNextGetSlotUnavailable) {
+        failNextGetSlotUnavailable = false;
+        throw Object.assign(new Error("backend unavailable"), { code: status.UNAVAILABLE });
+      }
       const slot = mockSlots.find((item) => item.publicId === request.publicId);
       if (!slot) {
         throw Object.assign(new Error("slot not found"), { code: status.NOT_FOUND });
@@ -421,6 +459,7 @@ beforeEach(() => {
   mockSlotRuns = new Map();
   lastCreateScheduleReq = null;
   rejectNextCreateConflict = false;
+  failNextGetSlotUnavailable = false;
 });
 
 /**
@@ -691,6 +730,89 @@ describe("schedule pure logic", () => {
     assert.equal(scheduleLib.isDifferentTimeZone("America/Sao_Paulo", "UTC"), true);
     assert.equal(scheduleLib.isDifferentTimeZone("UTC", "UTC"), false);
   });
+
+  it("matches backend validation for capacity units, IANA time zones, and date keys", () => {
+    assert.equal(scheduleLib.isValidCapacityUnit("homelab-1"), true);
+    assert.equal(scheduleLib.isValidCapacityUnit("a"), true);
+    assert.equal(scheduleLib.isValidCapacityUnit("gpu_0"), true);
+    assert.equal(scheduleLib.isValidCapacityUnit("Homelab-1"), false);
+    assert.equal(scheduleLib.isValidCapacityUnit("homelab.local"), false);
+    assert.equal(scheduleLib.isValidCapacityUnit("gpu:0"), false);
+    assert.equal(scheduleLib.isValidCapacityUnit("-homelab"), false);
+    assert.equal(scheduleLib.isValidCapacityUnit("homelab-"), false);
+
+    assert.equal(scheduleLib.isValidIanaTimeZone("America/Sao_Paulo"), true);
+    assert.equal(scheduleLib.isValidIanaTimeZone("+03:00"), false);
+    assert.equal(scheduleLib.isValidIanaTimeZone("America/../UTC"), false);
+    assert.notEqual(scheduleLib.localDateTimeToUtcMs("2026-12-16", 60, " UTC "), null);
+
+    assert.equal(scheduleLib.parseDateKey("9999-12-31"), null);
+    assert.equal(scheduleLib.parseDateKey("0000-01-01"), null);
+    assert.notEqual(scheduleLib.parseDateKey("2026-12-16"), null);
+  });
+
+  it("detects completed-slot conflicts, overnight yesterday windows, and DST self-overlaps", () => {
+    const nowMs = Date.parse("2026-12-16T01:30:00.000Z");
+    const completedHolding = [
+      {
+        publicId: SLOT_ID,
+        projectPublicId: ELO_PROJECT_ID,
+        projectSlug: "elo",
+        schedulePublicId: null,
+        scheduleDate: null,
+        scheduleTimeZone: null,
+        kind: /** @type {"fuzz"} */ ("fuzz"),
+        capacityUnit: "homelab-1",
+        startsAt: "2026-12-16T00:00:00.000Z",
+        endsAt: "2026-12-16T04:00:00.000Z",
+        status: /** @type {"completed"} */ ("completed"),
+        runId: "10",
+        runPublicId: RUN_PUBLIC_ID,
+        runState: "succeeded",
+        hasCrashedJob: false,
+        createdAt: null,
+        updatedAt: null,
+      },
+    ];
+    const completedConflict = scheduleLib.checkBookingConflicts(
+      {
+        capacityUnit: "homelab-1",
+        repeat: "every_night",
+        startDate: "2026-12-16",
+        startTime: "22:00",
+        durationMinutes: 360,
+        timeZone: "UTC",
+        daysOfWeek: scheduleLib.everyNightDays(),
+      },
+      completedHolding,
+      nowMs,
+      "UTC",
+    );
+    assert.equal(completedConflict.ok, false);
+    if (!completedConflict.ok) {
+      assert.equal(completedConflict.reason, "conflict");
+    }
+
+    const dstSelfOverlap = scheduleLib.checkBookingConflicts(
+      {
+        capacityUnit: "homelab-1",
+        repeat: "every_night",
+        startDate: "2026-03-01",
+        startTime: "01:00",
+        durationMinutes: 1440,
+        timeZone: "America/New_York",
+        daysOfWeek: scheduleLib.everyNightDays(),
+      },
+      [],
+      Date.parse("2026-03-01T12:00:00.000Z"),
+      "UTC",
+    );
+    assert.equal(dstSelfOverlap.ok, false);
+    if (!dstSelfOverlap.ok) {
+      assert.equal(dstSelfOverlap.reason, "invalid_input");
+      assert.match(dstSelfOverlap.message, /Consecutive occurrences overlap/);
+    }
+  });
 });
 
 describe("schedule SSR and accessibility", () => {
@@ -828,39 +950,41 @@ describe("schedule SSR and accessibility", () => {
           weekStart: "2026-12-14",
           machineFilter: null,
           selectedSlotId: SLOT_ID,
-          selectedSlotMissing: false,
-          selectedSlot: {
-            slot,
-            schedule,
-            run: {
-              id: "77",
-              publicId: RUN_PUBLIC_ID,
-              state: "running",
-              cancelReason: null,
-              refName: "refs/heads/main",
-              headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-              actor: "garimpo[bot]",
-              createdAt: "2026-12-17T04:00:00.000Z",
-              startedAt: "2026-12-17T04:00:00.000Z",
-              finishedAt: null,
-            },
-            jobs: [
-              {
-                id: "501",
-                publicId: JOB_A_PUBLIC_ID,
-                name: "fuzz:parser",
-                targetName: "parser",
-                kind: "fuzz",
+          selectedSlotState: {
+            kind: "loaded",
+            detail: {
+              slot,
+              schedule,
+              run: {
+                id: "77",
+                publicId: RUN_PUBLIC_ID,
                 state: "running",
-                attempt: 1,
-                maxAttempts: 1,
-                exitCode: null,
-                budgetSeconds: 7200,
+                cancelReason: null,
+                refName: "refs/heads/main",
+                headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                actor: "garimpo[bot]",
+                createdAt: "2026-12-17T04:00:00.000Z",
                 startedAt: "2026-12-17T04:00:00.000Z",
-                stoppingAt: null,
                 finishedAt: null,
               },
-            ],
+              jobs: [
+                {
+                  id: "501",
+                  publicId: JOB_A_PUBLIC_ID,
+                  name: "fuzz:parser",
+                  targetName: "parser",
+                  kind: "fuzz",
+                  state: "running",
+                  attempt: 1,
+                  maxAttempts: 1,
+                  exitCode: null,
+                  budgetSeconds: 7200,
+                  startedAt: "2026-12-17T04:00:00.000Z",
+                  stoppingAt: null,
+                  finishedAt: null,
+                },
+              ],
+            },
           },
           projects: [],
           workers: [],
@@ -951,5 +1075,68 @@ describe("schedule end-to-end HTTP flow", () => {
     });
     assert.equal(pauseRes.status, 200);
     assert.equal(mockSchedules[0].enabled, false);
+  });
+
+  it("handles extreme weeks, slot load errors, and invalid booking inputs", async () => {
+    const extremeWeek = await fetch(`${origin}/schedule?week=9999-12-31`, {
+      headers: { cookie: COOKIE },
+    });
+    assert.equal(extremeWeek.status, 200);
+
+    failNextGetSlotUnavailable = true;
+    const slotErrRes = await fetch(`${origin}/schedule?slot=${SLOT_ID}`, {
+      headers: { cookie: COOKIE },
+    });
+    const slotErrHtml = await slotErrRes.text();
+    assert.equal(slotErrRes.status, 200);
+    assert.match(slotErrHtml, /Could not load the requested slot/);
+    assert.doesNotMatch(slotErrHtml, /The requested slot was not found/);
+
+    const missingRes = await fetch(`${origin}/schedule?slot=${SLOT_ID}`, {
+      headers: { cookie: COOKIE },
+    });
+    const missingHtml = await missingRes.text();
+    assert.equal(missingRes.status, 200);
+    assert.match(missingHtml, /The requested slot was not found/);
+
+    const badUnitRes = await postAction("/schedule?/book", {
+      projectPublicId: ELO_PROJECT_ID,
+      kind: "fuzz",
+      capacityUnit: "Homelab.1",
+      repeat: "every_night",
+      startTime: "01:00",
+      durationMinutes: "60",
+      timeZone: "UTC",
+    });
+    const badUnitJson = await badUnitRes.json();
+    assert.equal(badUnitJson.type, "failure");
+    assert.equal(badUnitJson.status, 400);
+
+    const missingTzRes = await postAction("/schedule?/book", {
+      projectPublicId: ELO_PROJECT_ID,
+      kind: "fuzz",
+      capacityUnit: "homelab-1",
+      repeat: "every_night",
+      startTime: "01:00",
+      durationMinutes: "60",
+      timeZone: "",
+    });
+    const missingTzJson = await missingTzRes.json();
+    assert.equal(missingTzJson.type, "failure");
+    assert.equal(missingTzJson.status, 400);
+
+    const badEnabledRes = await postAction("/schedule?/updateSchedule", {
+      schedulePublicId: SCHEDULE_ID,
+      kind: "fuzz",
+      capacityUnit: "homelab-1",
+      repeat: "every_night",
+      startTime: "01:00",
+      durationMinutes: "60",
+      timeZone: "UTC",
+      enabled: "maybe",
+    });
+    const badEnabledJson = await badEnabledRes.json();
+    assert.equal(badEnabledJson.type, "failure");
+    assert.equal(badEnabledJson.status, 400);
   });
 });

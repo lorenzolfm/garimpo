@@ -1,4 +1,8 @@
-import type { ProjectWithTargets, Target } from "$lib/proto/garimpo/v1/projects";
+import type {
+  ListDomainProjectsResponse,
+  ProjectWithTargets,
+  Target,
+} from "$lib/proto/garimpo/v1/projects";
 import type { DomainJob, DomainRun } from "$lib/proto/garimpo/v1/runs";
 import {
   BatchKind,
@@ -20,7 +24,12 @@ import {
 import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
 import {
   MATERIALIZE_HORIZON_DAYS,
+  SCHEDULE_DURATION_SECONDS_MAX,
   addDaysToDateKey,
+  hasAnyDaySelected,
+  isValidCapacityUnit,
+  isValidIanaTimeZone,
+  isValidUuid,
   parseJobBudgetSeconds,
   stripJobKindPrefix,
   type BatchKindName,
@@ -41,17 +50,26 @@ import {
   control,
   describeGrpcError,
   grpcStatusToHttp,
+  invariant,
   projects,
   schedules,
   unary,
 } from "$lib/server/grpc";
 
-const PROJECTS_LIMIT = 200;
+const PROJECTS_PAGE_LIMIT = 100;
+const PROJECTS_MAX_PAGES = 20;
 const WORKERS_LIMIT = 200;
 const SCHEDULES_LIMIT = 256;
 const SLOTS_LIMIT = 500;
 const MAX_SINGLE_RANGE_MS = 88 * 24 * 60 * 60 * 1000;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const MINUTES_PER_DAY = 1440;
+
+invariant(PROJECTS_PAGE_LIMIT >= 1 && PROJECTS_PAGE_LIMIT <= 100, "PROJECTS_PAGE_LIMIT <= 100");
+invariant(PROJECTS_MAX_PAGES >= 1, "PROJECTS_MAX_PAGES must be positive");
+invariant(WORKERS_LIMIT >= 1 && WORKERS_LIMIT <= 500, "WORKERS_LIMIT <= 500");
+invariant(SCHEDULES_LIMIT >= 1 && SCHEDULES_LIMIT <= 256, "SCHEDULES_LIMIT <= 256");
+invariant(SLOTS_LIMIT >= 1 && SLOTS_LIMIT <= 500, "SLOTS_LIMIT <= 500");
 
 function iso(timestamp: Timestamp | undefined): string | null {
   return timestamp === undefined ? null : Timestamp.toDate(timestamp).toISOString();
@@ -150,14 +168,43 @@ function workerOption(worker: Worker): WorkerOption {
   };
 }
 
+function requirePositiveId(id: bigint, entity: string): string {
+  if (id <= 0n) {
+    throw new InvalidResponseError(`${entity} response has non-positive id: ${id.toString()}`);
+  }
+  return id.toString();
+}
+
 export function scheduleView(schedule: Schedule): ScheduleView {
+  const daysOfWeek = daysOfWeekView(schedule.daysOfWeek);
+  if (!hasAnyDaySelected(daysOfWeek)) {
+    throw new InvalidResponseError(`Schedule ${schedule.publicId} has no days of week selected`);
+  }
+  if (
+    !Number.isInteger(schedule.startMinuteOfDay) ||
+    schedule.startMinuteOfDay < 0 ||
+    schedule.startMinuteOfDay >= MINUTES_PER_DAY
+  ) {
+    throw new InvalidResponseError(
+      `Schedule ${schedule.publicId} has out-of-range start_minute_of_day`,
+    );
+  }
+  if (
+    !Number.isInteger(schedule.durationSeconds) ||
+    schedule.durationSeconds < 1 ||
+    schedule.durationSeconds > SCHEDULE_DURATION_SECONDS_MAX
+  ) {
+    throw new InvalidResponseError(
+      `Schedule ${schedule.publicId} has out-of-range duration_seconds`,
+    );
+  }
   return {
     publicId: schedule.publicId,
     projectPublicId: schedule.projectPublicId,
     projectSlug: schedule.projectSlug,
     kind: batchKindName(schedule.kind),
     capacityUnit: schedule.capacityUnit,
-    daysOfWeek: daysOfWeekView(schedule.daysOfWeek),
+    daysOfWeek,
     startMinuteOfDay: schedule.startMinuteOfDay,
     timeZone: schedule.timeZone,
     durationSeconds: schedule.durationSeconds,
@@ -168,19 +215,39 @@ export function scheduleView(schedule: Schedule): ScheduleView {
 }
 
 export function slotView(slot: Slot): SlotView {
+  const startsAt = requireIso(slot.startsAt, "starts_at");
+  const endsAt = requireIso(slot.endsAt, "ends_at");
+  if (Date.parse(endsAt) <= Date.parse(startsAt)) {
+    throw new InvalidResponseError(`Slot ${slot.publicId} ends_at is not after starts_at`);
+  }
+  const status = slotStatusName(slot.status);
+  const schedulePublicId = slot.schedulePublicId ?? null;
+  const scheduleDate = slot.scheduleDate ?? null;
+  if ((schedulePublicId === null) !== (scheduleDate === null)) {
+    throw new InvalidResponseError(
+      `Slot ${slot.publicId} schedule_public_id and schedule_date disagree`,
+    );
+  }
+  const runId = slot.runId === undefined ? null : requirePositiveId(slot.runId, "Slot.run_id");
+  if ((status === "active" || status === "completed") && runId === null) {
+    throw new InvalidResponseError(`Slot ${slot.publicId} in status ${status} is missing run_id`);
+  }
+  if ((status === "scheduled" || status === "missed") && runId !== null) {
+    throw new InvalidResponseError(`Slot ${slot.publicId} in status ${status} cannot have run_id`);
+  }
   return {
     publicId: slot.publicId,
     projectPublicId: slot.projectPublicId,
     projectSlug: slot.projectSlug,
-    schedulePublicId: slot.schedulePublicId ?? null,
-    scheduleDate: slot.scheduleDate ?? null,
+    schedulePublicId,
+    scheduleDate,
     scheduleTimeZone: slot.scheduleTimeZone ?? null,
     kind: batchKindName(slot.kind),
     capacityUnit: slot.capacityUnit,
-    startsAt: requireIso(slot.startsAt, "starts_at"),
-    endsAt: requireIso(slot.endsAt, "ends_at"),
-    status: slotStatusName(slot.status),
-    runId: slot.runId !== undefined && slot.runId > 0n ? slot.runId.toString() : null,
+    startsAt,
+    endsAt,
+    status,
+    runId,
     runPublicId: slot.runPublicId ?? null,
     runState: slot.runState === undefined ? null : enumName(RunState, slot.runState),
     hasCrashedJob: slot.hasCrashedJob,
@@ -191,7 +258,7 @@ export function slotView(slot: Slot): SlotView {
 
 function slotRunView(run: DomainRun): SlotRunView {
   return {
-    id: run.id > 0n ? run.id.toString() : "",
+    id: requirePositiveId(run.id, "DomainRun"),
     publicId: run.publicId,
     state: enumName(RunState, run.state),
     cancelReason:
@@ -207,7 +274,7 @@ function slotRunView(run: DomainRun): SlotRunView {
 
 function slotJobView(job: DomainJob): SlotJobView {
   return {
-    id: job.id > 0n ? job.id.toString() : "",
+    id: requirePositiveId(job.id, "DomainJob"),
     publicId: job.publicId,
     name: job.name,
     targetName: stripJobKindPrefix(job.name),
@@ -225,19 +292,61 @@ function slotJobView(job: DomainJob): SlotJobView {
 
 export async function listProjectOptions(): Promise<ProjectScheduleOption[]> {
   const client = projects();
-  const response = await unary(client, client.listDomainProjects, {
-    includeDisabled: false,
-    limit: PROJECTS_LIMIT,
-  });
-  return response.projects
-    .map(projectScheduleOption)
-    .filter((item): item is ProjectScheduleOption => item !== null)
-    .sort((a, b) => a.slug.localeCompare(b.slug));
+  const collected: ProjectScheduleOption[] = [];
+  let after: bigint | undefined = undefined;
+
+  for (let page = 0; page < PROJECTS_MAX_PAGES; page += 1) {
+    const response: ListDomainProjectsResponse = await unary(client, client.listDomainProjects, {
+      includeDisabled: false,
+      after,
+      limit: PROJECTS_PAGE_LIMIT,
+    });
+    if (response.projects.length > PROJECTS_PAGE_LIMIT) {
+      throw new InvalidResponseError(
+        `ListDomainProjects returned ${response.projects.length} projects for limit ` +
+          `${PROJECTS_PAGE_LIMIT}`,
+      );
+    }
+    let lastId: bigint | undefined = after;
+    for (const item of response.projects) {
+      const option = projectScheduleOption(item);
+      if (option === null || !item.project) {
+        throw new InvalidResponseError("ListDomainProjects returned an item without a project");
+      }
+      if (item.project.id <= 0n) {
+        throw new InvalidResponseError("ListDomainProjects returned a non-positive project id");
+      }
+      if (lastId !== undefined && item.project.id <= lastId) {
+        throw new InvalidResponseError("ListDomainProjects ids must be strictly ascending");
+      }
+      lastId = item.project.id;
+      collected.push(option);
+    }
+    if (response.nextAfter === undefined) {
+      break;
+    }
+    if (after !== undefined && response.nextAfter <= after) {
+      throw new InvalidResponseError("ListDomainProjects next_after did not advance");
+    }
+    if (lastId !== undefined && response.nextAfter !== lastId) {
+      throw new InvalidResponseError(
+        "ListDomainProjects next_after must match the last project id",
+      );
+    }
+    after = response.nextAfter;
+  }
+
+  return collected.sort((a, b) => a.slug.localeCompare(b.slug));
 }
 
 export async function listWorkerOptions(): Promise<WorkerOption[]> {
   const client = control();
   const response = await unary(client, client.listWorkers, { limit: WORKERS_LIMIT });
+  if (response.workers.length > WORKERS_LIMIT) {
+    throw new InvalidResponseError(
+      `ListWorkers returned ${response.workers.length} workers for limit ${WORKERS_LIMIT}`,
+    );
+  }
   return response.workers
     .filter((worker) => worker.status !== WorkerStatus.REVOKED)
     .map(workerOption)
@@ -254,10 +363,25 @@ export async function listSchedules(): Promise<ScheduleView[]> {
     includeDisabled: true,
     limit: SCHEDULES_LIMIT,
   });
+  if (response.schedules.length > SCHEDULES_LIMIT) {
+    throw new InvalidResponseError(
+      `ListSchedules returned ${response.schedules.length} schedules for limit ${SCHEDULES_LIMIT}`,
+    );
+  }
   return response.schedules.map(scheduleView);
 }
 
 async function listSlotsRange(startDate: Date, endDate: Date): Promise<SlotView[]> {
+  const startMs = startDate.getTime();
+  const endMs = endDate.getTime();
+  invariant(
+    Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs,
+    "listSlotsRange requires valid ordered dates",
+  );
+  invariant(
+    endMs - startMs <= MAX_SINGLE_RANGE_MS,
+    "listSlotsRange span must not exceed MAX_SINGLE_RANGE_MS",
+  );
   const client = schedules();
   const response = await unary(client, client.listSlots, {
     rangeStart: Timestamp.fromDate(startDate),
@@ -265,6 +389,11 @@ async function listSlotsRange(startDate: Date, endDate: Date): Promise<SlotView[
     excludeCancelled: false,
     limit: SLOTS_LIMIT,
   });
+  if (response.slots.length > SLOTS_LIMIT) {
+    throw new InvalidResponseError(
+      `ListSlots returned ${response.slots.length} slots for limit ${SLOTS_LIMIT}`,
+    );
+  }
   return response.slots.map(slotView);
 }
 
@@ -277,11 +406,11 @@ export async function listSlotsForWeekAndHorizon(
   const horizonStart = new Date(now.getTime() - MS_PER_DAY);
   const horizonEnd = new Date(now.getTime() + (MATERIALIZE_HORIZON_DAYS + 2) * MS_PER_DAY);
 
-  const combinedStart = new Date(Math.min(weekRangeStart.getTime(), horizonStart.getTime()));
-  const combinedEnd = new Date(Math.max(weekRangeEnd.getTime(), horizonEnd.getTime()));
-
-  if (combinedEnd.getTime() - combinedStart.getTime() <= MAX_SINGLE_RANGE_MS) {
-    return listSlotsRange(combinedStart, combinedEnd);
+  const weekInsideHorizon =
+    weekRangeStart.getTime() >= horizonStart.getTime() &&
+    weekRangeEnd.getTime() <= horizonEnd.getTime();
+  if (weekInsideHorizon) {
+    return listSlotsRange(horizonStart, horizonEnd);
   }
 
   const [weekSlots, horizonSlots] = await Promise.all([
@@ -332,6 +461,22 @@ export async function createSchedule(
   token: string,
   input: CreateScheduleInput,
 ): Promise<{ schedule: ScheduleView; materializedSlots: SlotView[] }> {
+  invariant(isValidUuid(input.projectPublicId), "createSchedule requires a valid project UUID");
+  invariant(isValidCapacityUnit(input.capacityUnit), "createSchedule requires a valid unit");
+  invariant(hasAnyDaySelected(input.daysOfWeek), "createSchedule requires at least one day");
+  invariant(
+    Number.isInteger(input.startMinuteOfDay) &&
+      input.startMinuteOfDay >= 0 &&
+      input.startMinuteOfDay < MINUTES_PER_DAY,
+    "createSchedule requires startMinuteOfDay in 0..1439",
+  );
+  invariant(isValidIanaTimeZone(input.timeZone), "createSchedule requires a valid IANA time zone");
+  invariant(
+    Number.isInteger(input.durationSeconds) &&
+      input.durationSeconds >= 1 &&
+      input.durationSeconds <= SCHEDULE_DURATION_SECONDS_MAX,
+    "createSchedule requires durationSeconds in 1..86400",
+  );
   const client = schedules();
   const response = await unary(
     client,
@@ -372,6 +517,22 @@ export async function updateSchedule(
   token: string,
   input: UpdateScheduleInput,
 ): Promise<{ schedule: ScheduleView; materializedSlots: SlotView[] }> {
+  invariant(isValidUuid(input.publicId), "updateSchedule requires a valid schedule UUID");
+  invariant(isValidCapacityUnit(input.capacityUnit), "updateSchedule requires a valid unit");
+  invariant(hasAnyDaySelected(input.daysOfWeek), "updateSchedule requires at least one day");
+  invariant(
+    Number.isInteger(input.startMinuteOfDay) &&
+      input.startMinuteOfDay >= 0 &&
+      input.startMinuteOfDay < MINUTES_PER_DAY,
+    "updateSchedule requires startMinuteOfDay in 0..1439",
+  );
+  invariant(isValidIanaTimeZone(input.timeZone), "updateSchedule requires a valid IANA time zone");
+  invariant(
+    Number.isInteger(input.durationSeconds) &&
+      input.durationSeconds >= 1 &&
+      input.durationSeconds <= SCHEDULE_DURATION_SECONDS_MAX,
+    "updateSchedule requires durationSeconds in 1..86400",
+  );
   const client = schedules();
   const response = await unary(
     client,
@@ -402,6 +563,7 @@ export async function setScheduleEnabled(
   publicId: string,
   enabled: boolean,
 ): Promise<ScheduleView> {
+  invariant(isValidUuid(publicId), "setScheduleEnabled requires a valid schedule UUID");
   const client = schedules();
   const response = await unary(
     client,
@@ -427,6 +589,12 @@ export interface BookSlotInput {
 }
 
 export async function bookSlot(token: string, input: BookSlotInput): Promise<SlotView> {
+  invariant(isValidUuid(input.projectPublicId), "bookSlot requires a valid project UUID");
+  invariant(isValidCapacityUnit(input.capacityUnit), "bookSlot requires a valid capacity unit");
+  invariant(
+    input.endsAt.getTime() > input.startsAt.getTime(),
+    "bookSlot requires endsAt strictly after startsAt",
+  );
   const client = schedules();
   const response = await unary(
     client,
@@ -455,6 +623,12 @@ export interface UpdateSlotInput {
 }
 
 export async function updateSlot(token: string, input: UpdateSlotInput): Promise<SlotView> {
+  invariant(isValidUuid(input.publicId), "updateSlot requires a valid slot UUID");
+  invariant(isValidCapacityUnit(input.capacityUnit), "updateSlot requires a valid capacity unit");
+  invariant(
+    input.endsAt.getTime() > input.startsAt.getTime(),
+    "updateSlot requires endsAt strictly after startsAt",
+  );
   const client = schedules();
   const response = await unary(
     client,
@@ -475,6 +649,7 @@ export async function updateSlot(token: string, input: UpdateSlotInput): Promise
 }
 
 export async function cancelSlot(token: string, publicId: string): Promise<SlotView> {
+  invariant(isValidUuid(publicId), "cancelSlot requires a valid slot UUID");
   const client = schedules();
   const response = await unary(
     client,
@@ -492,6 +667,7 @@ export async function startSlotNow(
   token: string,
   publicId: string,
 ): Promise<{ slot: SlotView; run: SlotRunView; jobs: SlotJobView[] }> {
+  invariant(isValidUuid(publicId), "startSlotNow requires a valid slot UUID");
   const client = schedules();
   const response = await unary(
     client,

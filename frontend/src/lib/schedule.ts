@@ -49,12 +49,39 @@ export const COMMON_TIME_ZONES = [
 ] as const;
 
 const DATE_KEY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+const DATE_KEY_YEAR_MIN = 1970;
+const DATE_KEY_YEAR_MAX = 9998;
 const TIME_OF_DAY_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const CAPACITY_UNIT_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/;
+const CAPACITY_UNIT_PATTERN = /^[a-z0-9]([a-z0-9_-]{0,62}[a-z0-9])?$/;
+const IANA_TIME_ZONE_PATTERN = /^[A-Za-z0-9_+.-]+(\/[A-Za-z0-9_+.-]+)*$/;
+const IANA_TIME_ZONE_DOT_SEGMENT_PATTERN = /(^|\/)\.\.?(\/|$)/;
+const IANA_TIME_ZONE_BYTES_MAX = 64;
 const MINUTES_PER_DAY = 1440;
 const MS_PER_MINUTE = 60_000;
 const MS_PER_SECOND = 1_000;
+const MS_PER_DAY = 86_400_000;
+const PARTS_FORMATTERS_MAX = 64;
+
+function assertInvariant(condition: unknown, message: string): asserts condition {
+  if (!condition) {
+    throw new Error(`Invariant violation: ${message}`);
+  }
+}
+
+function assertNever(value: never): never {
+  throw new Error(`Invariant violation: unexpected variant ${String(value)}`);
+}
+
+assertInvariant(WEEKDAY_KEYS.length === 7, "WEEKDAY_KEYS must have 7 days");
+assertInvariant(MATERIALIZE_HORIZON_DAYS > 0, "MATERIALIZE_HORIZON_DAYS must be positive");
+assertInvariant(
+  SCHEDULE_DURATION_SECONDS_MIN > 0 &&
+    SCHEDULE_DURATION_SECONDS_MIN < SCHEDULE_DURATION_SECONDS_MAX,
+  "SCHEDULE_DURATION_SECONDS bounds must be ordered",
+);
+assertInvariant(MINUTES_PER_DAY === 24 * 60, "MINUTES_PER_DAY must be 1440");
+assertInvariant(DATE_KEY_YEAR_MIN < DATE_KEY_YEAR_MAX, "DATE_KEY_YEAR bounds must be ordered");
 
 export interface TargetView {
   publicId: string;
@@ -152,6 +179,12 @@ export interface SlotDetailView {
   jobs: SlotJobView[];
 }
 
+export type SelectedSlotState =
+  | { kind: "none" }
+  | { kind: "loaded"; detail: SlotDetailView }
+  | { kind: "missing" }
+  | { kind: "error"; message: string };
+
 export interface TargetSlice {
   target: TargetView;
   seconds: number;
@@ -189,12 +222,8 @@ export interface BookingConflict {
 
 export type BookingConflictCheck =
   | { ok: true; occurrenceCount: number }
-  | {
-      ok: false;
-      reason: "invalid_input" | "past_window" | "conflict";
-      message: string;
-      conflicts: BookingConflict[];
-    };
+  | { ok: false; reason: "invalid_input" | "past_window"; message: string }
+  | { ok: false; reason: "conflict"; message: string; conflicts: BookingConflict[] };
 
 export interface NextUpSummary {
   running: SlotView[];
@@ -243,6 +272,8 @@ export function slotDisplayState(
       return "missed";
     case "cancelled":
       return "cancelled";
+    default:
+      return assertNever(slot.status);
   }
 }
 
@@ -382,21 +413,32 @@ export function allocateTargetSlices(
   const count = targets.length;
   const base = Math.floor(total / count);
   let extra = total % count;
-  return targets.map((target) => {
+  let allocatedSum = 0;
+  const slices = targets.map((target) => {
     const allocated = extra > 0 ? base + 1 : base;
     if (extra > 0) {
       extra -= 1;
     }
-    return {
-      target,
-      seconds: Math.max(1, allocated),
-    };
+    const seconds = Math.max(1, allocated);
+    allocatedSum += seconds;
+    return { target, seconds };
   });
+  assertInvariant(extra === 0, "target slice remainder must be fully distributed");
+  assertInvariant(slices.length === count, "slice count must equal target count");
+  if (total >= count) {
+    assertInvariant(allocatedSum === total, "allocated slice sum must equal total budget");
+  }
+  return slices;
 }
 
 export function isValidIanaTimeZone(timeZone: string): boolean {
   const trimmed = timeZone.trim();
-  if (trimmed.length === 0 || trimmed.length > 64) {
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > IANA_TIME_ZONE_BYTES_MAX ||
+    !IANA_TIME_ZONE_PATTERN.test(trimmed) ||
+    IANA_TIME_ZONE_DOT_SEGMENT_PATTERN.test(trimmed)
+  ) {
     return false;
   }
   try {
@@ -408,10 +450,11 @@ export function isValidIanaTimeZone(timeZone: string): boolean {
 }
 
 export function canonicalTimeZone(timeZone: string): string {
+  const trimmed = timeZone.trim();
   try {
-    return new Intl.DateTimeFormat("en-US", { timeZone }).resolvedOptions().timeZone;
+    return new Intl.DateTimeFormat("en-US", { timeZone: trimmed }).resolvedOptions().timeZone;
   } catch {
-    return timeZone;
+    return trimmed;
   }
 }
 
@@ -438,6 +481,9 @@ export function parseDateKey(
   const year = Number(match[1]);
   const month = Number(match[2]);
   const day = Number(match[3]);
+  if (year < DATE_KEY_YEAR_MIN || year > DATE_KEY_YEAR_MAX) {
+    return null;
+  }
   const probe = new Date(Date.UTC(year, month - 1, day));
   if (
     probe.getUTCFullYear() !== year ||
@@ -514,10 +560,11 @@ export interface LocalDateTimeParts {
 const partsFormatters = new Map<string, Intl.DateTimeFormat>();
 
 function getPartsFormatter(timeZone: string): Intl.DateTimeFormat {
-  let formatter = partsFormatters.get(timeZone);
+  const key = timeZone.trim();
+  let formatter = partsFormatters.get(key);
   if (!formatter) {
     formatter = new Intl.DateTimeFormat("en-US", {
-      timeZone,
+      timeZone: key,
       year: "numeric",
       month: "2-digit",
       day: "2-digit",
@@ -526,7 +573,10 @@ function getPartsFormatter(timeZone: string): Intl.DateTimeFormat {
       second: "2-digit",
       hourCycle: "h23",
     });
-    partsFormatters.set(timeZone, formatter);
+    if (partsFormatters.size >= PARTS_FORMATTERS_MAX) {
+      partsFormatters.clear();
+    }
+    partsFormatters.set(key, formatter);
   }
   return formatter;
 }
@@ -597,24 +647,25 @@ export function localDateTimeToUtcMs(
   timeZone: string,
 ): number | null {
   const parsed = parseDateKey(dateKey);
-  if (
-    !parsed ||
-    !Number.isInteger(minuteOfDay) ||
-    minuteOfDay < 0 ||
-    minuteOfDay >= MINUTES_PER_DAY ||
-    !isValidIanaTimeZone(timeZone)
-  ) {
+  if (!parsed) {
+    return null;
+  }
+  if (!Number.isInteger(minuteOfDay) || minuteOfDay < 0 || minuteOfDay >= MINUTES_PER_DAY) {
+    return null;
+  }
+  const trimmedZone = timeZone.trim();
+  if (!isValidIanaTimeZone(trimmedZone)) {
     return null;
   }
   const hour = Math.floor(minuteOfDay / 60);
   const minute = minuteOfDay % 60;
   const wallUtc = Date.UTC(parsed.year, parsed.month - 1, parsed.day, hour, minute, 0, 0);
-  const offset1 = timeZoneOffsetMs(wallUtc, timeZone);
+  const offset1 = timeZoneOffsetMs(wallUtc, trimmedZone);
   const guess1 = wallUtc - offset1;
-  const offset2 = timeZoneOffsetMs(guess1, timeZone);
+  const offset2 = timeZoneOffsetMs(guess1, trimmedZone);
   const guess2 = wallUtc - offset2;
   if (guess2 !== guess1) {
-    const check = getTimeZoneDateParts(new Date(guess2), timeZone);
+    const check = getTimeZoneDateParts(new Date(guess2), trimmedZone);
     if (check.dateKey === dateKey && check.minuteOfDay === minuteOfDay) {
       return guess2;
     }
@@ -677,6 +728,17 @@ export function formatTimeInZone(iso: string, timeZone: string): string {
   return formatMinuteOfDay(parts.minuteOfDay);
 }
 
+function dateKeyDayDelta(startDateKey: string, endDateKey: string): number {
+  const start = parseDateKey(startDateKey);
+  const end = parseDateKey(endDateKey);
+  if (!start || !end) {
+    return 0;
+  }
+  const startMs = Date.UTC(start.year, start.month - 1, start.day);
+  const endMs = Date.UTC(end.year, end.month - 1, end.day);
+  return Math.round((endMs - startMs) / MS_PER_DAY);
+}
+
 export function formatSlotTimeRange(
   startsAtIso: string,
   endsAtIso: string,
@@ -691,10 +753,32 @@ export function formatSlotTimeRange(
   const endParts = getTimeZoneDateParts(end, timeZone);
   const startText = formatMinuteOfDay(startParts.minuteOfDay);
   const endText = formatMinuteOfDay(endParts.minuteOfDay);
-  if (startParts.dateKey !== endParts.dateKey) {
-    return `${startText}–${endText} (+1d)`;
+  const dayDelta = dateKeyDayDelta(startParts.dateKey, endParts.dateKey);
+  if (dayDelta > 0) {
+    return `${startText}–${endText} (+${dayDelta}d)`;
   }
   return `${startText}–${endText}`;
+}
+
+export function formatSlotDateTimeRange(
+  startsAtIso: string,
+  endsAtIso: string,
+  timeZone: string,
+): string {
+  const start = new Date(startsAtIso);
+  const end = new Date(endsAtIso);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+    return "—";
+  }
+  const startLabel = formatDateTimeInZone(startsAtIso, timeZone);
+  const startParts = getTimeZoneDateParts(start, timeZone);
+  const endParts = getTimeZoneDateParts(end, timeZone);
+  const endText = formatMinuteOfDay(endParts.minuteOfDay);
+  const dayDelta = dateKeyDayDelta(startParts.dateKey, endParts.dateKey);
+  if (dayDelta > 0) {
+    return `${startLabel} – ${endText} (+${dayDelta}d)`;
+  }
+  return `${startLabel} – ${endText}`;
 }
 
 export function formatDateTimeInZone(iso: string, timeZone: string): string {
@@ -703,7 +787,7 @@ export function formatDateTimeInZone(iso: string, timeZone: string): string {
     return "—";
   }
   return new Intl.DateTimeFormat("en-US", {
-    timeZone,
+    timeZone: timeZone.trim(),
     weekday: "short",
     month: "short",
     day: "numeric",
@@ -790,7 +874,7 @@ export function formatCountdown(targetIso: string, nowMs: number): string {
   return `in ${minutes}m`;
 }
 
-export function formatSlotDurationSeconds(startsAtIso: string, endsAtIso: string): number {
+export function slotDurationSeconds(startsAtIso: string, endsAtIso: string): number {
   const startMs = Date.parse(startsAtIso);
   const endMs = Date.parse(endsAtIso);
   if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) {
@@ -858,6 +942,10 @@ function assignOverlapLanes(segments: RawSegment[]): SlotCalendarSegment[] {
 
     const laneCount = Math.max(1, laneEnds.length);
     for (const item of placed) {
+      assertInvariant(
+        item.lane >= 0 && item.lane < laneCount,
+        "assigned overlap lane must be within laneCount",
+      );
       result.push({
         ...item.segment,
         lane: item.lane,
@@ -866,6 +954,7 @@ function assignOverlapLanes(segments: RawSegment[]): SlotCalendarSegment[] {
     }
     clusterStart = clusterEnd;
   }
+  assertInvariant(result.length === segments.length, "overlap lane assignment must preserve count");
   return result;
 }
 
@@ -958,28 +1047,39 @@ export function resolveNextUp(slots: readonly SlotView[], nowMs: number): NextUp
   return { running, next };
 }
 
+export interface CandidateWindow {
+  scheduleDate: string | null;
+  startsAtMs: number;
+  endsAtMs: number;
+}
+
 export function buildCandidateWindows(
   input: BookingCandidateInput,
   nowMs: number,
-): Array<{ startsAtMs: number; endsAtMs: number }> | null {
+): CandidateWindow[] | null {
   const startMinute = parseTimeOfDayToMinute(input.startTime);
+  if (startMinute === null) {
+    return null;
+  }
   if (
-    startMinute === null ||
     !Number.isFinite(input.durationMinutes) ||
     input.durationMinutes < 1 ||
-    input.durationMinutes > MINUTES_PER_DAY ||
-    !isValidIanaTimeZone(input.timeZone)
+    input.durationMinutes > MINUTES_PER_DAY
   ) {
+    return null;
+  }
+  const trimmedZone = input.timeZone.trim();
+  if (!isValidIanaTimeZone(trimmedZone)) {
     return null;
   }
   const durationMs = Math.round(input.durationMinutes) * MS_PER_MINUTE;
 
   if (input.repeat === "once") {
-    const startMs = localDateTimeToUtcMs(input.startDate, startMinute, input.timeZone);
+    const startMs = localDateTimeToUtcMs(input.startDate, startMinute, trimmedZone);
     if (startMs === null) {
       return null;
     }
-    return [{ startsAtMs: startMs, endsAtMs: startMs + durationMs }];
+    return [{ scheduleDate: null, startsAtMs: startMs, endsAtMs: startMs + durationMs }];
   }
 
   const effectiveDays: DaysOfWeekValue =
@@ -988,15 +1088,15 @@ export function buildCandidateWindows(
     return null;
   }
 
-  const todayInZone = localDateKey(new Date(nowMs), input.timeZone);
-  const windows: Array<{ startsAtMs: number; endsAtMs: number }> = [];
-  for (let offset = 0; offset <= MATERIALIZE_HORIZON_DAYS; offset += 1) {
+  const todayInZone = localDateKey(new Date(nowMs), trimmedZone);
+  const windows: CandidateWindow[] = [];
+  for (let offset = -1; offset <= MATERIALIZE_HORIZON_DAYS; offset += 1) {
     const dateKey = addDaysToDateKey(todayInZone, offset);
     const weekday = weekdayOfDateKey(dateKey);
     if (!effectiveDays[weekday]) {
       continue;
     }
-    const startMs = localDateTimeToUtcMs(dateKey, startMinute, input.timeZone);
+    const startMs = localDateTimeToUtcMs(dateKey, startMinute, trimmedZone);
     if (startMs === null) {
       continue;
     }
@@ -1004,9 +1104,13 @@ export function buildCandidateWindows(
     if (endMs <= nowMs) {
       continue;
     }
-    windows.push({ startsAtMs: startMs, endsAtMs: endMs });
+    windows.push({ scheduleDate: dateKey, startsAtMs: startMs, endsAtMs: endMs });
   }
   return windows;
+}
+
+function slotHoldsReservation(status: SlotStatusName): boolean {
+  return status === "scheduled" || status === "active" || status === "completed";
 }
 
 export function checkBookingConflicts(
@@ -1020,8 +1124,9 @@ export function checkBookingConflicts(
     return {
       ok: false,
       reason: "invalid_input",
-      message: "Choose a valid machine / capacity unit.",
-      conflicts: [],
+      message:
+        "Machine name must use lowercase letters, digits, '-', or '_', and start and end with a " +
+        "letter or digit.",
     };
   }
 
@@ -1030,34 +1135,72 @@ export function checkBookingConflicts(
       ok: false,
       reason: "invalid_input",
       message: "Select at least one day of the week.",
-      conflicts: [],
     };
   }
 
-  const windows = buildCandidateWindows(input, nowMs);
-  if (windows === null) {
+  const rawWindows = buildCandidateWindows(input, nowMs);
+  if (rawWindows === null) {
     return {
       ok: false,
       reason: "invalid_input",
       message: "Enter a valid start time, duration (1m–24h), and time zone.",
-      conflicts: [],
     };
   }
 
-  if (input.repeat === "once" && windows.length === 1 && windows[0].endsAtMs <= nowMs) {
+  if (input.repeat === "once" && rawWindows.length === 1 && rawWindows[0].endsAtMs <= nowMs) {
     return {
       ok: false,
       reason: "past_window",
       message: "This slot window has already ended. Choose a future start time.",
-      conflicts: [],
     };
+  }
+
+  const keptScheduleDates = new Set<string>();
+  if (input.excludeSchedulePublicId) {
+    for (const slot of existingSlots) {
+      if (slot.schedulePublicId !== input.excludeSchedulePublicId || !slot.scheduleDate) {
+        continue;
+      }
+      const slotStartMs = Date.parse(slot.startsAt);
+      const isDeletableFuture =
+        slot.status === "scheduled" && !Number.isNaN(slotStartMs) && slotStartMs > nowMs;
+      if (!isDeletableFuture) {
+        keptScheduleDates.add(slot.scheduleDate);
+      }
+    }
+  }
+
+  const windows =
+    keptScheduleDates.size > 0
+      ? rawWindows.filter(
+          (candidate) =>
+            candidate.scheduleDate === null || !keptScheduleDates.has(candidate.scheduleDate),
+        )
+      : rawWindows;
+
+  for (let i = 1; i < windows.length; i += 1) {
+    const previous = windows[i - 1];
+    const current = windows[i];
+    if (previous.startsAtMs < current.endsAtMs && current.startsAtMs < previous.endsAtMs) {
+      const when = formatDateTimeInZone(
+        new Date(current.startsAtMs).toISOString(),
+        browserTimeZone,
+      );
+      return {
+        ok: false,
+        reason: "invalid_input",
+        message:
+          `Consecutive occurrences overlap around ${when} (e.g. a 24h schedule across a DST ` +
+          `transition). Shorten the duration.`,
+      };
+    }
   }
 
   const holdingSlots = existingSlots.filter((slot) => {
     if (slot.capacityUnit !== unit) {
       return false;
     }
-    if (slot.status !== "scheduled" && slot.status !== "active") {
+    if (!slotHoldsReservation(slot.status)) {
       return false;
     }
     if (input.excludeSlotPublicId && slot.publicId === input.excludeSlotPublicId) {
@@ -1068,7 +1211,10 @@ export function checkBookingConflicts(
       slot.schedulePublicId === input.excludeSchedulePublicId &&
       slot.status === "scheduled"
     ) {
-      return false;
+      const slotStartMs = Date.parse(slot.startsAt);
+      if (!Number.isNaN(slotStartMs) && slotStartMs > nowMs) {
+        return false;
+      }
     }
     return true;
   });
