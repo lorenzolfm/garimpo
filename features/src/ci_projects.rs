@@ -606,6 +606,7 @@ pub enum SecretError {
     Database(database::Error),
     Seal(seal::SealError),
     Open(seal::OpenError),
+    OpenCancelled(tokio::task::JoinError),
 }
 
 impl std::fmt::Display for SecretError {
@@ -613,6 +614,7 @@ impl std::fmt::Display for SecretError {
         match self {
             Self::Database(error) => std::fmt::Display::fmt(error, formatter),
             Self::Seal(error) => std::fmt::Display::fmt(error, formatter),
+            Self::OpenCancelled(error) => write!(formatter, "secret decryption cancelled: {error}"),
             Self::Open(error) => std::fmt::Display::fmt(error, formatter),
         }
     }

@@ -36,7 +36,12 @@ export const load: PageServerLoad = async ({ locals, params }) => {
       }),
     ]);
     if (response.run === undefined) {
-      error(502, "GetRun returned no run.");
+      console.error("GetRun returned no run in response");
+      error(
+        502,
+        "Could not load this run because the control plane returned " +
+          "an incomplete response. Please try again.",
+      );
     }
     const project = projects.find((candidate) => candidate.id === response.run?.projectId);
     const workerNames: Record<string, string> = {};
@@ -111,7 +116,13 @@ export const actions: Actions = {
       const metadata = authMetadata(session.token);
       const current = await unary(client, client.getRun, { runId }, { metadata });
       if (current.run === undefined) {
-        return fail(502, { problem: "GetRun returned no run.", rerunJobId: jobId.toString() });
+        console.error("GetRun returned no run in response");
+        return fail(502, {
+          problem:
+            "Could not load this run because the control plane returned " +
+            "an incomplete response. Please try again.",
+          rerunJobId: jobId.toString(),
+        });
       }
       if (!current.jobs.some((job) => job.id === jobId)) {
         return fail(404, {

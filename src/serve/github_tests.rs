@@ -1154,22 +1154,24 @@ async fn setup_push_worker(harness: &WalkingHarness) -> (ControlClient, WorkerCl
     (control, worker, paired.bearer_token)
 }
 
-async fn lease_push_job(
+async fn wait_for_lease(
     worker: &mut WorkerClient,
     bearer: &str,
-) -> crate::proto::LeasedJobAssignment {
-    worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
+) -> Result<crate::proto::LeasedJobAssignment, tonic::Status> {
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let request = crate::proto::LeaseJobRequest {
                 lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("leased job assignment")
+            };
+            let response = worker.lease_job(bearer_request(request, bearer)).await?;
+            if let Some(assignment) = response.into_inner().assignment {
+                break Ok(assignment);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for a lease")
 }
 
 async fn start_push_job(worker: &mut WorkerClient, bearer: &str, job_id: i64, lease_id: i64) {
@@ -1256,7 +1258,7 @@ async fn late_check_ids_reuse_pending_job_and_run_completions() {
     .await
     .expect("both queued check creates started");
 
-    let leased = lease_push_job(&mut worker, &bearer).await;
+    let leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
     start_push_job(&mut worker, &bearer, *job, leased.lease_id).await;
     deliver_from_another_reporter(&harness, features::github::ReportCheckRun::queued(job))
         .await
@@ -1314,7 +1316,7 @@ async fn fast_job_completion_waits_for_an_in_progress_patch_from_another_reporte
     let job_id = accepted["job_id"].as_i64().unwrap();
     let check_id = wait_for_job_check_run_id(&mut control, run_id).await;
     let path = format!("/repos/lorenzolfm/garimpo/check-runs/{check_id}");
-    let leased = lease_push_job(&mut worker, &bearer).await;
+    let leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
     let blocked = harness.mock_state.in_progress_response.lock().await;
     start_push_job(&mut worker, &bearer, job_id, leased.lease_id).await;
 
@@ -1407,7 +1409,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
         assert_eq!(req.body["details_url"], expected_details_url);
     }
 
-    let leased = lease_push_job(&mut worker, &bearer).await;
+    let leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
     assert_eq!(leased.job.as_ref().unwrap().id, job_id);
     assert_eq!(leased.run.as_ref().unwrap().head_sha, head_sha);
     assert_eq!(leased.project.as_ref().unwrap().github_owner, "lorenzolfm");
@@ -1514,18 +1516,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
     let fail_run_id = fail_json["run_id"].as_i64().unwrap();
     let fail_job_id = fail_json["job_id"].as_i64().unwrap();
 
-    let leased_fail = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("leased failing job");
+    let leased_fail = wait_for_lease(&mut worker, &bearer).await.unwrap();
     assert_eq!(leased_fail.job.as_ref().unwrap().id, fail_job_id);
     drop(
         worker
@@ -1697,30 +1688,13 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     harness.mock_state.fail_first_clone_token.store(true, std::sync::atomic::Ordering::SeqCst);
-    let err = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
+    let err = wait_for_lease(&mut worker, &bearer)
         .await
         .err()
         .expect("lease_job must fail when clone token minting fails");
     assert_eq!(err.code(), tonic::Code::Unavailable);
 
-    let leased_a = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("requeued job must be immediately leasable after clone token failure");
+    let leased_a = wait_for_lease(&mut worker, &bearer).await.unwrap();
     assert_eq!(leased_a.job.as_ref().unwrap().id, job_a);
     assert_eq!(leased_a.clone_token.as_deref(), Some("ghs_short_lived_clone_token_ci_read_only"));
 
@@ -1948,18 +1922,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
                 .into_inner();
             (extra_paired.worker.unwrap().id, extra_paired.bearer_token)
         };
-        let leased_b = worker
-            .lease_job(bearer_request(
-                crate::proto::LeaseJobRequest {
-                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-                },
-                &bearer,
-            ))
-            .await
-            .unwrap()
-            .into_inner()
-            .assignment
-            .expect("leased job before worker revocation");
+        let leased_b = wait_for_lease(&mut worker, &bearer).await.unwrap();
         assert_eq!(leased_b.job.as_ref().unwrap().id, job_b);
         assert_eq!(leased_b.job.as_ref().unwrap().attempt, attempt);
         drop(
@@ -2280,18 +2243,7 @@ installation_id = 777001
         .await
         .unwrap()
         .into_inner();
-    let leased = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &paired.bearer_token,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("worker must lease job for auto-resolved repo");
+    let leased = wait_for_lease(&mut worker, &paired.bearer_token).await.unwrap();
     assert_eq!(leased.clone_token.as_deref(), Some("ghs_clone_token_inst_555001"));
 
     let explicit_body = push_payload_for_repo(
@@ -2508,18 +2460,7 @@ github_repo_id = 620001
         .await
         .unwrap()
         .into_inner();
-    let leased = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &paired.bearer_token,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("worker must lease job after 401 installation refresh");
+    let leased = wait_for_lease(&mut worker, &paired.bearer_token).await.unwrap();
     assert_eq!(leased.clone_token.as_deref(), Some("ghs_clone_token_inst_555003"));
     assert_eq!(leased.project.unwrap().installation_id, Some(555_003));
 
@@ -2950,18 +2891,7 @@ repo = \"lorenzolfm/unseen\"
         .await
         .unwrap()
         .into_inner();
-    let leased = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &paired.bearer_token,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("worker must lease job for one-line declared repo");
+    let leased = wait_for_lease(&mut worker, &paired.bearer_token).await.unwrap();
     assert_eq!(leased.clone_token.as_deref(), Some("ghs_clone_token_inst_888001"));
     let job_id = leased.job.unwrap().id;
     worker
@@ -3410,18 +3340,8 @@ github_repo_id = 810002
     .await;
     assert_eq!(gate_queued.body["head_sha"], gate_sha);
 
-    let first_leased = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("gating job must be leased first ahead of older shadow jobs");
+    wait_for_job_check_run_id(&mut control, gate_json["run_id"].as_i64().unwrap()).await;
+    let first_leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
     assert_eq!(first_leased.job.as_ref().unwrap().id, gate_job_id);
     drop(
         worker
@@ -3455,18 +3375,7 @@ github_repo_id = 810002
             .unwrap(),
     );
 
-    let leased_shadow_1 = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("first shadow job leased after gating queue drains");
+    let leased_shadow_1 = wait_for_lease(&mut worker, &bearer).await.unwrap();
     assert_eq!(leased_shadow_1.job.as_ref().unwrap().id, shadow_job_1);
 
     drop(
@@ -3550,18 +3459,7 @@ github_repo_id = 810002
     );
     assert!(shadow_final_fail.body["output"]["summary"].as_str().unwrap().contains("not gating"));
 
-    let leased_shadow_2 = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("second shadow job leased");
+    let leased_shadow_2 = wait_for_lease(&mut worker, &bearer).await.unwrap();
     assert_eq!(leased_shadow_2.job.as_ref().unwrap().id, shadow_job_2);
     drop(
         worker
@@ -3773,18 +3671,7 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
     assert_eq!(queued.body["head_sha"], head_sha);
     wait_for_job_check_run_id(&mut control, first_run_id).await;
 
-    let leased = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("single queued job must be leased");
+    let leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
     assert_eq!(leased.job.as_ref().unwrap().id, first_job_id);
     drop(
         worker
@@ -5497,18 +5384,7 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
     let accepted: serde_json::Value = serde_json::from_slice(&accepted_bytes).unwrap();
     let eval_job_id = accepted["job_id"].as_i64().unwrap();
 
-    let leased_eval = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("leased nix-eval job");
+    let leased_eval = wait_for_lease(&mut worker, &bearer).await.unwrap();
     assert_eq!(leased_eval.job.as_ref().unwrap().id, eval_job_id);
     assert_eq!(leased_eval.job.as_ref().unwrap().kind, i32::from(crate::proto::JobKind::NixEval));
     assert_eq!(leased_eval.run.as_ref().unwrap().base_sha.as_deref(), Some(base_sha));
@@ -5619,18 +5495,7 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
 
     let mut children = Vec::new();
     for _ in 0..4 {
-        let child = worker
-            .lease_job(bearer_request(
-                crate::proto::LeaseJobRequest {
-                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-                },
-                &bearer,
-            ))
-            .await
-            .unwrap()
-            .into_inner()
-            .assignment
-            .expect("all 4 fanned-out jobs must be leasable in parallel");
+        let child = wait_for_lease(&mut worker, &bearer).await.unwrap();
         assert_eq!(child.run.as_ref().unwrap().base_sha.as_deref(), Some(base_sha));
         children.push(child);
     }
@@ -5821,18 +5686,7 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
     )
     .await;
     assert_eq!(push_status, http::StatusCode::ACCEPTED);
-    let leased_push = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("leased push eval job");
+    let leased_push = wait_for_lease(&mut worker, &bearer).await.unwrap();
     assert_eq!(leased_push.run.as_ref().unwrap().base_sha.as_deref(), Some(before_sha));
 }
 

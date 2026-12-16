@@ -256,6 +256,20 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
         .into_inner();
     let eval_job = &main_run.jobs[0];
 
+    let db = served.look().await.unwrap();
+    let flip_tag = "UPDATE project_secrets SET ciphertext = set_byte(
+        ciphertext, length(ciphertext) - 1, get_byte(ciphertext, length(ciphertext) - 1) # 1
+    ) WHERE name = 'ATTIC_TOKEN'";
+    assert_eq!(db.execute(flip_tag, &[]).await.unwrap(), 1);
+    let Err(failed) = worker_client
+        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .await
+    else {
+        panic!("a corrupt secret must prevent assignment");
+    };
+    assert_eq!(failed.code(), tonic::Code::Internal);
+    assert_eq!(db.execute(flip_tag, &[]).await.unwrap(), 1);
+
     let assignment = worker_client
         .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
         .await
@@ -264,7 +278,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
         .assignment
         .unwrap();
     assert_eq!(assignment.job.as_ref().unwrap().id, eval_job.id);
-    assert_eq!(assignment.lease_id, 1);
+    assert_eq!(assignment.lease_id, 2);
     assert_eq!(assignment.secrets.len(), 1);
     assert_eq!(assignment.secrets[0].name, "ATTIC_TOKEN");
     assert_eq!(assignment.secrets[0].value, b"secret-attic-value");
