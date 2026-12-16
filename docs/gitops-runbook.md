@@ -70,6 +70,10 @@ volumes:
 
 ### Field Reference
 
+To trust a GitHub App, include its full login (for example, `github-actions[bot]`) in both
+`GITHUB_TRUSTED_SENDERS` and the project's `trusted_authors`. The login `github-actions` names a
+different account. Repository owners still use ordinary GitHub logins.
+
 | Section | Field | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
 | `[defaults]` | `installation_id` | No | Auto-resolved | Optional fallback GitHub App installation ID for all projects. When omitted (and not set per project), resolved via `GET /repos/{owner}/{repo}/installation`. |
