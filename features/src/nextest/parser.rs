@@ -7,11 +7,121 @@ const SUITES: usize = 8;
 pub(super) struct Parser {
     line: Vec<u8>,
     oversized: bool,
-    after_summary: bool,
-    suite: crate::nextest::Suite,
-    previous: Option<(u32, Option<u32>, time::OffsetDateTime)>,
-    unnumbered_last: Option<crate::nextest::FinalTest>,
+    sources: indexmap::IndexMap<String, Option<Invocation>>,
     finished: Vec<crate::nextest::Suite>,
+}
+
+struct Invocation {
+    suite: crate::nextest::Suite,
+    previous: Option<Completion>,
+}
+
+struct Completion {
+    index: u32,
+    total: Option<u32>,
+    at: time::OffsetDateTime,
+    may_retry: bool,
+    test: crate::nextest::FinalTest,
+}
+
+#[derive(Clone, Copy)]
+struct Summary {
+    completed: u32,
+    planned: u32,
+    ms: u32,
+}
+
+impl Summary {
+    fn parse(rest: &str, ms: u32) -> Option<Self> {
+        let (count, rest) = rest.split_once(' ')?;
+        if !rest.starts_with("tests run:") && !rest.starts_with("test run:") {
+            return None;
+        }
+        let (completed, planned) = count.split_once('/').unwrap_or((count, count));
+        let completed = completed.parse().ok()?;
+        let planned = planned.parse().ok()?;
+        (completed <= planned).then_some(Self { completed, planned, ms })
+    }
+}
+
+impl Invocation {
+    fn record(
+        &mut self,
+        name: &str,
+        ms: u32,
+        at: time::OffsetDateTime,
+        progress: Option<(u32, u32)>,
+        retry: Option<std::num::NonZeroU32>,
+        may_retry: bool,
+    ) {
+        let suite = &mut self.suite;
+        let (index, total) = if let Some((index, count)) = progress {
+            (index, Some(count))
+        } else {
+            let first = retry.is_none_or(|attempt| attempt.get() == 1);
+            (suite.test_count.saturating_add(u32::from(first)).max(1), None)
+        };
+        suite.test_count = index;
+        let alone_ms = if index == 1 {
+            (total.is_none_or(|count| count == 1) && retry.is_none()).then_some(ms)
+        } else {
+            self.previous.as_ref().and_then(|prev| {
+                if prev.may_retry
+                    || prev.total != total
+                    || prev.index.checked_add(1) != Some(index)
+                    || prev.at >= at
+                {
+                    return None;
+                }
+                let gap = u32::try_from((at - prev.at).whole_milliseconds()).ok()?;
+                Some(gap.min(ms))
+            })
+        };
+        let last = crate::nextest::FinalTest { name: name.to_owned(), alone_ms };
+
+        self.previous = Some(Completion { index, total, at, may_retry, test: last });
+        let rank = suite.slowest.partition_point(|test| test.ms >= ms);
+        if retry.is_some()
+            && let Some(old) = suite.slowest.iter().position(|test| test.name == name)
+        {
+            if old < rank {
+                return;
+            }
+            suite.slowest.remove(old);
+        }
+        if rank < SLOWEST {
+            if suite.slowest.len() == SLOWEST {
+                suite.slowest.pop();
+            }
+            suite.slowest.insert(
+                rank,
+                crate::nextest::SlowTest { name: name.to_owned(), ms, main_ms: None },
+            );
+        }
+    }
+
+    fn finish(mut self, summary: Option<Summary>) -> crate::nextest::Suite {
+        if let Some(summary) = summary {
+            self.suite.test_count = summary.completed;
+            self.suite.total_ms = Some(summary.ms);
+        }
+        self.suite.last = self.previous.and_then(|mut last| {
+            if let Some(summary) = summary {
+                if last.index != summary.completed
+                    || last.total.is_some_and(|n| n != summary.planned)
+                {
+                    return None;
+                }
+                if summary.completed < summary.planned {
+                    last.test.alone_ms = None;
+                }
+                Some(last.test)
+            } else {
+                (last.total == Some(last.index)).then_some(last.test)
+            }
+        });
+        self.suite
+    }
 }
 
 impl Parser {
@@ -49,18 +159,26 @@ impl Parser {
         }
     }
 
-    fn close_suite(&mut self) {
-        let suite = std::mem::take(&mut self.suite);
-        if !suite.slowest.is_empty() {
-            self.finished.push(suite);
-        }
-        self.previous = None;
-        self.unnumbered_last = None;
+    pub(super) fn finish(mut self) -> Vec<crate::nextest::Suite> {
+        self.finished.extend(self.sources.into_values().flatten().map(|s| s.finish(None)));
+        assert!(self.finished.len() <= SUITES);
+        self.finished
     }
 
-    pub(super) fn finish(mut self) -> Vec<crate::nextest::Suite> {
-        self.close_suite();
-        self.finished
+    fn source(&mut self, name: &str) -> Option<&mut Option<Invocation>> {
+        if self.sources.contains_key(name) {
+            return self.sources.get_mut(name);
+        }
+        let active = self.sources.values().flatten().count();
+        if self.finished.len() + active >= SUITES || self.sources.len() >= SUITES {
+            return None;
+        }
+        let suite = crate::nextest::Suite { source: name.to_owned(), ..Default::default() };
+        Some(
+            self.sources
+                .entry(name.to_owned())
+                .or_insert(Some(Invocation { suite, previous: None })),
+        )
     }
 
     fn observe(
@@ -69,16 +187,14 @@ impl Parser {
         at: time::OffsetDateTime,
         samples: &mut crate::nextest::Samples,
     ) {
-        let line = line
+        let (source, line) = line
             .split_once("> ")
             .filter(|(prefix, _)| !prefix.chars().any(char::is_whitespace))
-            .map_or(line, |(_, body)| body.trim_start());
+            .map_or(("", line), |(prefix, body)| (prefix, body.trim_start()));
         if line.starts_with("Nextest run ID ") {
-            self.close_suite();
-            self.after_summary = false;
-            return;
-        }
-        if self.after_summary {
+            if let Some(Some(invocation)) = self.sources.shift_remove(source) {
+                self.finished.push(invocation.finish(None));
+            }
             return;
         }
         let Some((status, rest)) = line.split_once('[') else { return };
@@ -87,37 +203,43 @@ impl Parser {
         let rest = rest.trim_start();
         let status = status.trim();
         if status == "Summary" {
-            if let Some((count, rest)) = rest.split_once(' ')
-                && (rest.starts_with("tests run:") || rest.starts_with("test run:"))
-                && let Ok(count) = count.split('/').next().unwrap_or("").parse::<u32>()
+            if let Some(summary) = Summary::parse(rest, ms)
+                && let Some(invocation) = self.source(source).and_then(Option::take)
+                && !invocation.suite.slowest.is_empty()
             {
-                if count == self.suite.test_count && self.unnumbered_last.is_some() {
-                    self.suite.last = self.unnumbered_last.take();
-                }
-                self.suite.test_count = count;
-                self.suite.total_ms = Some(ms);
-                self.close_suite();
-                self.after_summary = true;
+                self.finished.push(invocation.finish(Some(summary)));
             }
             return;
         }
-        let status = if let Some(retry) = status.strip_prefix("TRY ") {
+        let (retry, status) = if let Some(retry) = status.strip_prefix("TRY ") {
             let Some((tries, status)) = retry.split_once(' ') else { return };
-            if tries.parse::<std::num::NonZeroU32>().is_err() {
-                return;
-            }
-            status
+            let Ok(attempt) = tries.parse::<std::num::NonZeroU32>() else { return };
+            (Some(attempt), status)
         } else {
-            status
+            (None, status)
         };
         if !matches!(
             status,
-            "PASS" | "FAIL" | "LEAK" | "TIMEOUT" | "XFAIL" | "XPASS" | "EXEC FAIL" | "ABORT"
+            "PASS"
+                | "FAIL"
+                | "LEAK"
+                | "TIMEOUT"
+                | "XFAIL"
+                | "XPASS"
+                | "EXEC FAIL"
+                | "ABORT"
+                | "TIMEOUT-PASS"
+                | "LEAK-FAIL"
+                | "FAIL + LEAK"
+                | "FL+LK"
+                | "LKFAIL"
+                | "TMPASS"
+                | "TMT"
         ) && !status.starts_with("SIG")
         {
             return;
         }
-        let (index, total, name) = if let Some(rest) = rest.strip_prefix('(') {
+        let (progress, name) = if let Some(rest) = rest.strip_prefix('(') {
             let Some((progress, name)) = rest.split_once(") ") else { return };
             let Some((index, count)) = progress.split_once('/') else { return };
             let (Ok(index), Ok(count)) = (index.trim().parse::<u32>(), count.trim().parse::<u32>())
@@ -127,9 +249,9 @@ impl Parser {
             if index == 0 || index > count {
                 return;
             }
-            (index, Some(count), name.trim())
+            (Some((index, count)), name.trim())
         } else {
-            (self.suite.test_count.saturating_add(1), None, rest.trim())
+            (None, rest.trim())
         };
         if name.len() > NAME_BYTES
             || name.chars().any(char::is_control)
@@ -137,41 +259,12 @@ impl Parser {
         {
             return;
         }
-        if let Some(sample) = samples.get_mut(name) {
+        let Some(invocation) = self.source(source).and_then(Option::as_mut) else { return };
+        if let Some(sample) = samples.get_mut(source).and_then(|tests| tests.get_mut(name)) {
             *sample = Some(sample.unwrap_or_default().max(ms));
         }
-        let suite = &mut self.suite;
-        suite.test_count = total.unwrap_or(index);
-        if total.is_none_or(|count| index == count) {
-            let alone_ms = if index == 1 {
-                Some(ms)
-            } else {
-                self.previous.and_then(|(prev, prev_total, before)| {
-                    if prev_total != total || prev != index - 1 || before >= at {
-                        return None;
-                    }
-                    let gap = u32::try_from((at - before).whole_milliseconds()).ok()?;
-                    Some(gap.min(ms))
-                })
-            };
-            let last = crate::nextest::FinalTest { name: name.to_owned(), alone_ms };
-            if total.is_some() {
-                suite.last = Some(last);
-            } else {
-                self.unnumbered_last = Some(last);
-            }
-        }
-        self.previous = Some((index, total, at));
-        let rank = suite.slowest.partition_point(|test| test.ms >= ms);
-        if rank < SLOWEST {
-            if suite.slowest.len() == SLOWEST {
-                suite.slowest.pop();
-            }
-            suite.slowest.insert(
-                rank,
-                crate::nextest::SlowTest { name: name.to_owned(), ms, main_ms: None },
-            );
-        }
+        let may_retry = progress.is_none() && retry.is_some() && status != "PASS";
+        invocation.record(name, ms, at, progress, retry, may_retry);
     }
 }
 
@@ -194,6 +287,90 @@ fn milliseconds(value: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_truncated_run_reports_only_confirmed_progress() {
+        let mut parser = crate::nextest::parser::Parser::default();
+        parser.feed(
+            b"PASS [1s] (2/100) lib second\n",
+            time::OffsetDateTime::UNIX_EPOCH,
+            &mut crate::nextest::Samples::new(),
+        );
+        let suites = parser.finish();
+        assert_eq!(suites[0].test_count, 2);
+        assert_eq!(suites[0].total_ms, None);
+        assert!(suites[0].last.is_none());
+    }
+
+    #[test]
+    fn interleaved_builds_keep_their_results_summaries_and_final_replays_separate() {
+        let mut parser = crate::nextest::parser::Parser::default();
+        let mut samples = crate::nextest::Samples::from([(
+            "left".to_owned(),
+            std::collections::HashMap::from([("lib a".to_owned(), None)]),
+        )]);
+        let at = time::OffsetDateTime::UNIX_EPOCH;
+        parser.feed(
+            b"left> PASS [2s] (1/2) lib a\nright> PASS [20s] (1/3) lib a\n",
+            at,
+            &mut samples,
+        );
+        let later = at + time::Duration::seconds(2);
+        parser.feed(
+            concat!(
+                "right> FAIL + LEAK [2s] (2/3) lib y\n",
+                "right> Summary [3s] 2/3 tests run: 1 passed, 1 failed\n",
+                "right> FAIL + LEAK [2s] (2/3) lib y\n",
+                "left> TIMEOUT-PASS [5s] (2/2) lib b\n",
+                "left> Summary [6s] 2 tests run: 2 passed\n",
+            )
+            .as_bytes(),
+            later,
+            &mut samples,
+        );
+        let suites = parser.finish();
+        assert_eq!(suites.len(), 2);
+        assert_eq!(suites[0].slowest.len(), 2);
+        assert_eq!(suites[0].last.as_ref().unwrap().name, "lib y");
+        assert_eq!(suites[0].last.as_ref().unwrap().alone_ms, None);
+        assert_eq!(suites[1].slowest.len(), 2);
+        assert_eq!(suites[1].slowest[0].name, "lib b");
+        assert_eq!(suites[1].last.as_ref().unwrap().alone_ms, Some(2000));
+        assert_eq!(samples["left"]["lib a"], Some(2000));
+    }
+
+    #[test]
+    fn plain_retries_rank_the_slowest_attempt_once() {
+        let mut parser = crate::nextest::parser::Parser::default();
+        let mut samples = crate::nextest::Samples::new();
+        parser.feed(
+            concat!(
+                "TRY 1 FAIL [5s] lib flaky\n",
+                "PASS [3s] lib other\n",
+                "TRY 2 PASS [2s] lib flaky\n",
+                "Summary [9s] 2 tests run: 2 passed\n",
+            )
+            .as_bytes(),
+            time::OffsetDateTime::UNIX_EPOCH,
+            &mut samples,
+        );
+        let suites = parser.finish();
+        assert_eq!(suites[0].slowest.len(), 2);
+        assert_eq!(suites[0].slowest[0].ms, 5000);
+        assert_eq!(suites[0].last.as_ref().unwrap().name, "lib flaky");
+        assert_eq!(suites[0].last.as_ref().unwrap().alone_ms, None);
+    }
+
+    #[test]
+    fn interleaved_unfinished_sources_share_the_suite_limit() {
+        let mut parser = crate::nextest::parser::Parser::default();
+        let mut samples = crate::nextest::Samples::new();
+        for i in 0..super::SUITES * 2 {
+            let line = format!("src-{i}> PASS [1s] (1/1) lib test\n");
+            parser.feed(line.as_bytes(), time::OffsetDateTime::UNIX_EPOCH, &mut samples);
+        }
+        assert_eq!(parser.finish().len(), super::SUITES);
+    }
+
     #[test]
     fn garimpos_cron_test_is_longest_and_holds_up_the_end() {
         let mut parser = crate::nextest::parser::Parser::default();

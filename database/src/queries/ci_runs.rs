@@ -3389,15 +3389,15 @@ pub async fn read_log_chunks(
     after_seq: Option<crate::types::NonNegativeBigint>,
     limit: std::num::NonZeroU16,
 ) -> Result<Vec<JobLogChunk>, crate::Error> {
-    read_log_chunks_in_window(connection, job_id, after_seq, limit, None).await
+    read_log_page(connection, job_id, after_seq, limit, None).await
 }
 
-pub async fn read_log_chunks_in_window(
+async fn read_log_page(
     connection: &mut crate::ReadConnection<'_>,
     job_id: crate::types::JobId,
     after_seq: Option<crate::types::NonNegativeBigint>,
     limit: std::num::NonZeroU16,
-    window: Option<(time::OffsetDateTime, time::OffsetDateTime)>,
+    attempt: Option<&FinishedTestJob>,
 ) -> Result<Vec<JobLogChunk>, crate::Error> {
     let mut query = crate::schema::job_log_chunks::table
         .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
@@ -3407,8 +3407,14 @@ pub async fn read_log_chunks_in_window(
     if let Some(seq) = after_seq {
         query = query.filter(crate::schema::job_log_chunks::seq.gt(seq));
     }
-    if let Some((start, end)) = window {
-        query = query.filter(crate::schema::job_log_chunks::created_at.between(start, end));
+    if let Some(job) = attempt {
+        if let Some(first) = job.first_log_seq {
+            query = query.filter(crate::schema::job_log_chunks::seq.ge(first));
+        } else if *job.attempt > 1 {
+            let Some(start) = job.started_at else { return Ok(Vec::new()) };
+            query = query
+                .filter(crate::schema::job_log_chunks::created_at.between(start, job.finished_at));
+        }
     }
     let rows = query.load_up_to(connection, limit).await?;
     Ok(rows.into_iter().map(JobLogChunk::from).collect())
@@ -3701,38 +3707,52 @@ pub async fn read_log_tail(
 #[derive(Clone, Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
 pub struct FinishedTestJob {
-    pub id: crate::types::JobId,
-    pub attempt: crate::types::NonNegativeSmallint,
-    pub run_id: crate::types::RunId,
+    id: crate::types::JobId,
+    attempt: crate::types::NonNegativeSmallint,
+    run_id: crate::types::RunId,
     #[diesel(select_expression = crate::schema::runs::project_id)]
     #[diesel(select_expression_type = crate::schema::runs::project_id)]
-    pub project_id: crate::types::ProjectId,
-    pub name: crate::types::ci::JobName,
+    project_id: crate::types::ProjectId,
+    name: crate::types::ci::JobName,
     kind: crate::types::ci::JobKind,
     required_arch: crate::types::ci::WorkerArch,
-    #[diesel(select_expression = crate::schema::jobs::started_at.assume_not_null())]
-    #[diesel(select_expression_type = diesel::dsl::AssumeNotNull<crate::schema::jobs::started_at>)]
-    pub started_at: time::OffsetDateTime,
+    first_log_seq: Option<crate::types::NonNegativeBigint>,
+    started_at: Option<time::OffsetDateTime>,
     #[diesel(select_expression = crate::schema::jobs::finished_at.assume_not_null())]
     #[diesel(select_expression_type = diesel::dsl::AssumeNotNull<crate::schema::jobs::finished_at>)]
-    pub finished_at: time::OffsetDateTime,
+    finished_at: time::OffsetDateTime,
+}
+
+pub async fn read_attempt_log_chunks(
+    connection: &mut crate::ReadConnection<'_>,
+    job: &FinishedTestJob,
+    after_seq: Option<crate::types::NonNegativeBigint>,
+    limit: std::num::NonZeroU16,
+) -> Result<Vec<JobLogChunk>, crate::Error> {
+    read_log_page(connection, job.id, after_seq, limit, Some(job)).await
 }
 
 pub async fn finished_test_job(
     connection: &mut crate::ReadConnection<'_>,
     job_id: crate::types::JobId,
+    attempt: crate::types::NonNegativeSmallint,
 ) -> Result<Option<FinishedTestJob>, crate::Error> {
+    if *attempt == 0 {
+        return Ok(None);
+    }
     crate::schema::jobs::table
         .inner_join(
             crate::schema::runs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
         )
         .filter(crate::schema::jobs::id.eq(job_id))
-        .filter(crate::schema::jobs::started_at.is_not_null())
+        .filter(crate::schema::jobs::attempt.eq(attempt))
         .filter(crate::schema::jobs::finished_at.is_not_null())
         .select(FinishedTestJob::as_select())
         .load_at_most_one(connection)
         .await
 }
+
+pub const MAIN_TEST_JOBS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(3).unwrap();
 
 pub async fn earlier_main_test_jobs(
     connection: &mut crate::ReadConnection<'_>,
@@ -3755,6 +3775,6 @@ pub async fn earlier_main_test_jobs(
         .filter(crate::schema::jobs::finished_at.le(job.started_at))
         .order(crate::schema::runs::id.desc())
         .select(FinishedTestJob::as_select())
-        .load_up_to(connection, std::num::NonZeroU16::new(3).unwrap_or_else(|| unreachable!()))
+        .load_up_to(connection, MAIN_TEST_JOBS_MAX)
         .await
 }

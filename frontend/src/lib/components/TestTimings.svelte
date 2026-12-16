@@ -13,7 +13,7 @@
     <div class="flex flex-wrap items-baseline gap-x-3">
       <h3 class="font-semibold">Slowest tests</h3>
       <span class="text-fg-secondary">
-        {suite.testCount}
+        {suite.totalMs === undefined ? "At least " : ""}{suite.testCount}
         {suite.testCount === 1 ? "test" : "tests"}
         {#if suite.totalMs !== undefined}in {seconds(suite.totalMs)}{/if}
       </span>

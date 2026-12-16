@@ -133,7 +133,7 @@ export const GET: RequestHandler = ({ params, request }) => {
         send("run", snapshot);
         for (const job of response.jobs) {
           followLogs(job.id);
-          if (job.finishedAt !== undefined && job.startedAt !== undefined) {
+          if (job.finishedAt !== undefined && job.attempt > 0) {
             readTimings(job.id, job.attempt);
           }
         }

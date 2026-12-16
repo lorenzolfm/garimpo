@@ -1,9 +1,11 @@
 mod parser;
 
-type Samples = std::collections::HashMap<String, Option<u32>>;
+type BySource<T> = std::collections::HashMap<String, std::collections::HashMap<String, T>>;
+type Samples = BySource<Option<u32>>;
 
 #[derive(Clone, Debug, Default)]
 pub struct Suite {
+    source: String,
     pub test_count: u32,
     pub total_ms: Option<u32>,
     pub slowest: Vec<SlowTest>,
@@ -38,14 +40,9 @@ async fn scan(
     let mut cursor = None;
     let mut remaining = MAX_BYTES;
     for _ in 0..MAX_PAGES {
-        let page = database::queries::ci_runs::read_log_chunks_in_window(
-            connection,
-            job.id,
-            cursor,
-            PAGE_SIZE,
-            Some((job.started_at, job.finished_at)),
-        )
-        .await?;
+        let page =
+            database::queries::ci_runs::read_attempt_log_chunks(connection, job, cursor, PAGE_SIZE)
+                .await?;
         let full = page.len() == usize::from(PAGE_SIZE.get());
         for chunk in page {
             cursor = Some(chunk.seq);
@@ -79,55 +76,80 @@ async fn compare(
     connection: &mut database::ReadConnection<'_>,
     job: &database::queries::ci_runs::FinishedTestJob,
     names: &Samples,
-) -> Result<std::collections::HashMap<String, u32>, database::Error> {
-    let mut history = std::collections::HashMap::<String, Vec<u32>>::new();
+) -> Result<BySource<u32>, database::Error> {
+    let mut history = BySource::<Vec<u32>>::new();
     for earlier in database::queries::ci_runs::earlier_main_test_jobs(connection, job).await? {
         let mut samples = names.clone();
         scan(connection, &earlier, &mut samples).await?;
-        for (name, ms) in samples {
-            if let Some(ms) = ms {
-                history.entry(name).or_default().push(ms);
+        for (source, tests) in samples {
+            let records = history.entry(source).or_default();
+            for (name, ms) in tests {
+                if let Some(ms) = ms {
+                    records.entry(name).or_default().push(ms);
+                }
             }
         }
     }
     Ok(history
         .into_iter()
-        .filter_map(|(name, mut times)| {
-            times.sort_unstable();
-            let last = times.len().checked_sub(1)?;
-            Some((name, u32::midpoint(times[last / 2], times[times.len() / 2])))
+        .map(|(source, tests)| {
+            let medians = tests
+                .into_iter()
+                .map(|(name, mut times)| {
+                    let max = usize::from(database::queries::ci_runs::MAIN_TEST_JOBS_MAX.get());
+                    assert!((1..=max).contains(&times.len()));
+                    times.sort_unstable();
+                    let middle = times.len() / 2;
+                    (name, u32::midpoint(times[(times.len() - 1) / 2], times[middle]))
+                })
+                .collect();
+            (source, medians)
         })
         .collect())
 }
 
+type JobAttempt = (database::types::JobId, database::types::NonNegativeSmallint);
 type Cache = indexmap::IndexMap<(database::types::JobId, i16), std::sync::Arc<[Suite]>>;
+
+struct Reader {
+    pool: database::Pool,
+    cache: tokio::sync::Mutex<Cache>,
+    scan_lock: tokio::sync::Mutex<()>,
+}
 
 #[derive(Clone)]
 pub struct Reports {
-    cache: std::sync::Arc<tokio::sync::Mutex<Cache>>,
-    finished: tokio::sync::mpsc::Sender<(database::types::JobId, i16)>,
+    reader: std::sync::Arc<Reader>,
+    finished: tokio::sync::mpsc::Sender<JobAttempt>,
 }
 
 impl Reports {
     #[must_use]
     pub fn new(pool: database::Pool) -> Self {
         let (finished, mut queue) = tokio::sync::mpsc::channel(64);
-        let cache = std::sync::Arc::new(tokio::sync::Mutex::new(Cache::new()));
-        let background = std::sync::Arc::clone(&cache);
+        let reader = std::sync::Arc::new(Reader {
+            pool,
+            cache: tokio::sync::Mutex::default(),
+            scan_lock: tokio::sync::Mutex::default(),
+        });
+        let background = std::sync::Arc::clone(&reader);
         tokio::spawn(async move {
-            while let Some((job_id, attempt)) = queue.recv().await {
-                let mut cache = background.lock().await;
-                database::within(
-                    database::Budget::of(2),
-                    read_report(&mut cache, &pool, job_id, attempt),
-                )
-                .await;
+            while let Some(key) = queue.recv().await {
+                if let Err(error) =
+                    database::within(database::Budget::of(2), background.read(key)).await
+                {
+                    tracing::warn!(%error, job_id = *key.0, "could not read nextest results");
+                }
             }
         });
-        Self { cache, finished }
+        Self { reader, finished }
     }
 
-    pub fn job_finished(&self, job_id: database::types::JobId, attempt: i16) {
+    pub fn job_finished(
+        &self,
+        job_id: database::types::JobId,
+        attempt: database::types::NonNegativeSmallint,
+    ) {
         if self.finished.try_send((job_id, attempt)).is_err() {
             tracing::debug!(job_id = *job_id, "deferring test timings until the job is viewed");
         }
@@ -135,72 +157,73 @@ impl Reports {
 
     pub async fn for_job(
         &self,
-        pool: &database::Pool,
         job_id: database::types::JobId,
-        attempt: i16,
-    ) -> Option<std::sync::Arc<[Suite]>> {
-        let mut cache = self.cache.lock().await;
-        read_report(&mut cache, pool, job_id, attempt).await
+        attempt: database::types::NonNegativeSmallint,
+    ) -> Result<std::sync::Arc<[Suite]>, database::Error> {
+        self.reader.read((job_id, attempt)).await
     }
 }
 
-async fn read_report(
-    cache: &mut Cache,
-    pool: &database::Pool,
-    job_id: database::types::JobId,
-    attempt: i16,
-) -> Option<std::sync::Arc<[Suite]>> {
-    let key = (job_id, attempt);
-    let cached = cache.get(&key).cloned();
-    let hit = cached.is_some();
-    let collect = pool.read(async move |connection| {
-        let Some(job) = database::queries::ci_runs::finished_test_job(connection, job_id).await?
-        else {
-            return Ok(None);
-        };
-        if *job.attempt != attempt {
-            return Ok(None);
-        }
-        let suites = if let Some(suites) = &cached {
-            std::sync::Arc::clone(suites)
+impl Reader {
+    async fn read(&self, key: JobAttempt) -> Result<std::sync::Arc<[Suite]>, database::Error> {
+        let (job_id, attempt) = key;
+        let cache_key = (job_id, *attempt);
+        let mut cached = self.cache.lock().await.get(&cache_key).cloned();
+        let scan_guard = if cached.is_none() {
+            let guard = self.scan_lock.lock().await;
+            cached = self.cache.lock().await.get(&cache_key).cloned();
+            Some(guard)
         } else {
-            scan(connection, &job, &mut Samples::new()).await?.into()
+            None
         };
-        Ok(Some((job, suites)))
-    });
-    let (job, mut suites) = match collect.await {
-        Ok(report) => report?,
-        Err(error) => {
-            tracing::warn!(%error, job_id = *job_id, "could not read nextest results");
-            return None;
-        },
-    };
-    if hit {
-        return Some(suites);
-    }
-    if !suites.is_empty() {
-        let names = suites
-            .iter()
-            .flat_map(|suite| suite.slowest.iter().map(|test| (test.name.clone(), None)))
-            .collect();
-        let comparison = pool.read(async move |connection| compare(connection, &job, &names).await);
-        match comparison.await {
-            Ok(medians) => {
-                for suite in std::sync::Arc::make_mut(&mut suites) {
-                    for test in &mut suite.slowest {
-                        test.main_ms = medians.get(&test.name).copied();
-                    }
-                }
-            },
-            Err(error) => {
-                tracing::warn!(%error, job_id = *job_id, "could not read main test timings");
-                return Some(suites);
-            },
+        let hit = cached.is_some();
+        let collect = self.pool.read(async move |connection| {
+            let Some(job) =
+                database::queries::ci_runs::finished_test_job(connection, job_id, attempt).await?
+            else {
+                return Ok(None);
+            };
+            let suites = if let Some(suites) = &cached {
+                std::sync::Arc::clone(suites)
+            } else {
+                scan(connection, &job, &mut Samples::new()).await?.into()
+            };
+            Ok(Some((job, suites)))
+        });
+        let Some((job, mut suites)) = collect.await? else { return Ok(std::sync::Arc::default()) };
+        if hit {
+            return Ok(suites);
         }
+        if !suites.is_empty() {
+            let mut names = Samples::new();
+            for suite in suites.iter() {
+                let tests = names.entry(suite.source.clone()).or_default();
+                tests.extend(suite.slowest.iter().map(|test| (test.name.clone(), None)));
+            }
+            let comparison =
+                self.pool.read(async move |connection| compare(connection, &job, &names).await);
+            match comparison.await {
+                Ok(medians) => {
+                    for suite in std::sync::Arc::make_mut(&mut suites) {
+                        let Some(tests) = medians.get(&suite.source) else { continue };
+                        for test in &mut suite.slowest {
+                            test.main_ms = tests.get(&test.name).copied();
+                        }
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(%error, job_id = *job_id, "could not read main test timings");
+                    return Ok(suites);
+                },
+            }
+        }
+        let mut cache = self.cache.lock().await;
+        if cache.len() == CACHED_JOBS {
+            cache.shift_remove_index(0);
+        }
+        cache.insert(cache_key, std::sync::Arc::clone(&suites));
+        drop(cache);
+        drop(scan_guard);
+        Ok(suites)
     }
-    if cache.len() == CACHED_JOBS {
-        cache.shift_remove_index(0);
-    }
-    cache.insert(key, std::sync::Arc::clone(&suites));
-    Some(suites)
 }

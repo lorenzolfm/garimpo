@@ -1407,7 +1407,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 database::queries::ci_runs::CompleteJobOutcome::Completed { job, run, .. }
                 | database::queries::ci_runs::CompleteJobOutcome::Requeued { job, run } => {
                     if job.lifecycle.is_terminal() {
-                        self.timings.job_finished(job.id, *job.attempt);
+                        self.timings.job_finished(job.id, job.attempt);
                     }
                     Ok(tonic::Response::new(crate::proto::CompleteJobResponse {
                         job: Some(proto_job(&job)),
@@ -2528,32 +2528,37 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         let job_id = database::types::JobId::try_from(request.job_id)
             .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
         let attempt = i16::try_from(request.attempt)
-            .map_err(|_| tonic::Status::invalid_argument("attempt is out of range"))?;
-        let suites = self.timings.for_job(&self.state.database, job_id, attempt).await;
-        let report =
-            suites.filter(|suites| !suites.is_empty()).map(|suites| crate::proto::JobTestTimings {
-                attempt: request.attempt,
-                suites: suites
-                    .iter()
-                    .map(|suite| crate::proto::NextestSuite {
-                        test_count: suite.test_count,
-                        total_ms: suite.total_ms,
-                        slowest: suite
-                            .slowest
-                            .iter()
-                            .map(|test| crate::proto::SlowTest {
-                                name: test.name.clone(),
-                                ms: test.ms,
-                                main_ms: test.main_ms,
-                            })
-                            .collect(),
-                        last: suite.last.as_ref().map(|test| crate::proto::FinalTest {
+            .ok()
+            .and_then(|value| database::types::NonNegativeSmallint::try_from(value).ok())
+            .ok_or_else(|| tonic::Status::invalid_argument("attempt is out of range"))?;
+        let suites = self
+            .timings
+            .for_job(job_id, attempt)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let report = (!suites.is_empty()).then(|| crate::proto::JobTestTimings {
+            attempt: request.attempt,
+            suites: suites
+                .iter()
+                .map(|suite| crate::proto::NextestSuite {
+                    test_count: suite.test_count,
+                    total_ms: suite.total_ms,
+                    slowest: suite
+                        .slowest
+                        .iter()
+                        .map(|test| crate::proto::SlowTest {
                             name: test.name.clone(),
-                            alone_ms: test.alone_ms,
-                        }),
-                    })
-                    .collect(),
-            });
+                            ms: test.ms,
+                            main_ms: test.main_ms,
+                        })
+                        .collect(),
+                    last: suite.last.as_ref().map(|test| crate::proto::FinalTest {
+                        name: test.name.clone(),
+                        alone_ms: test.alone_ms,
+                    }),
+                })
+                .collect(),
+        });
         Ok(tonic::Response::new(crate::proto::GetJobTestTimingsResponse { report }))
     }
 

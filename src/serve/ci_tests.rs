@@ -228,21 +228,6 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
     assert_eq!(assignment.secrets[0].name, "ATTIC_TOKEN");
     assert_eq!(assignment.secrets[0].value, b"secret-attic-value");
 
-    let renewed = worker_client
-        .renew_lease(bearer_request(
-            crate::proto::RenewLeaseRequest {
-                job_id: eval_job.id,
-                lease_id: assignment.lease_id,
-                lease_ttl: None,
-                mark_running: true,
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(!renewed.cancel_requested);
-
     let mut baseline = String::from("PASS [0.005s] (1/12) lib slow_on_pr\n");
     for index in 2..12 {
         use std::fmt::Write as _;
@@ -280,6 +265,21 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
     assert_eq!(streamed.chunks_accepted, 3);
     assert_eq!(streamed.last_seq, Some(2));
     assert!(!streamed.truncated);
+
+    let renewed = worker_client
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id: eval_job.id,
+                lease_id: assignment.lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!renewed.cancel_requested);
 
     let eval_completed = worker_client
         .complete_job(bearer_request(
