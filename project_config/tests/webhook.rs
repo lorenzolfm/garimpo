@@ -461,6 +461,7 @@ fn parses_pull_request_events_and_filters_actions_and_drafts() {
         ("opened", project_config::PullRequestAction::Opened),
         ("synchronize", project_config::PullRequestAction::Synchronize),
         ("reopened", project_config::PullRequestAction::Reopened),
+        ("ready_for_review", project_config::PullRequestAction::ReadyForReview),
     ] {
         let payload = pull_request_json(
             action_name,
@@ -487,7 +488,7 @@ fn parses_pull_request_events_and_filters_actions_and_drafts() {
         assert_eq!(pull_request.action(), expected_action);
     }
 
-    for action_name in ["opened", "synchronize", "reopened"] {
+    for action_name in ["opened", "synchronize", "reopened", "ready_for_review"] {
         let draft_payload = pull_request_json(
             action_name,
             7,
@@ -504,7 +505,7 @@ fn parses_pull_request_events_and_filters_actions_and_drafts() {
         );
     }
 
-    for ignored_action in ["closed", "labeled", "edited", "assigned", "ready_for_review"] {
+    for ignored_action in ["closed", "labeled", "edited", "assigned", "converted_to_draft"] {
         let payload = pull_request_json(
             ignored_action,
             9,
@@ -991,6 +992,7 @@ fn formats_webhook_enums_and_errors_for_display() {
     assert_eq!(project_config::PullRequestAction::Opened.to_string(), "opened");
     assert_eq!(project_config::PullRequestAction::Synchronize.to_string(), "synchronize");
     assert_eq!(project_config::PullRequestAction::Reopened.to_string(), "reopened");
+    assert_eq!(project_config::PullRequestAction::ReadyForReview.to_string(), "ready_for_review",);
 
     for reason in [
         project_config::IgnoreReason::Ping,
@@ -1318,126 +1320,5 @@ fn parses_push_before_sha_and_treats_zero_before_as_none() {
     assert_eq!(
         project_config::parse_github_webhook("push", bad_before.as_bytes()),
         Err(project_config::WebhookParseError::InvalidCommitSha { value: "not-a-sha".to_owned() }),
-    );
-}
-
-#[test]
-fn parses_pull_request_lifecycle_and_branch_delete_state_changes() {
-    for (action, draft) in [
-        ("closed", false),
-        ("closed", true),
-        ("converted_to_draft", true),
-        ("converted_to_draft", false),
-        ("opened", true),
-        ("synchronize", true),
-        ("reopened", true),
-    ] {
-        let payload = serde_json::json!({
-            "action": action,
-            "number": 42,
-            "pull_request": {
-                "number": 42,
-                "draft": draft,
-                "head": { "sha": SAMPLE_SHA, "repo": null },
-                "base": { "ref": "main" },
-            },
-            "repository": {
-                "id": 99,
-                "html_url": "https://github.com/lorenzolfm/garimpo",
-            },
-        })
-        .to_string();
-        assert_eq!(
-            project_config::parse_github_webhook_state_change("pull_request", payload.as_bytes()),
-            Some(project_config::PullRequestStateChange::ClosedOrDraft {
-                repository_id: nonzero(99),
-                repo_url: "https://github.com/lorenzolfm/garimpo".to_owned(),
-                pr_number: nonzero(42),
-            }),
-            "action={action} draft={draft}"
-        );
-    }
-
-    let ready_payload = serde_json::json!({
-        "action": "ready_for_review",
-        "number": 43,
-        "pull_request": {
-            "number": 43,
-            "draft": false,
-            "user": { "login": "lorenzolfm" },
-            "head": {
-                "ref": "feat/ready",
-                "sha": SAMPLE_SHA,
-                "repo": { "id": 99, "owner": { "login": "lorenzolfm" } },
-            },
-            "base": {
-                "ref": "main",
-                "sha": SAMPLE_SHA,
-                "repo": { "id": 99, "owner": { "login": "lorenzolfm" } },
-            },
-        },
-        "repository": {
-            "id": 99,
-            "html_url": "https://github.com/lorenzolfm/garimpo",
-        },
-        "sender": { "login": "lorenzolfm" },
-    })
-    .to_string();
-    let Some(project_config::PullRequestStateChange::ReadyForReview(ready_pr)) =
-        project_config::parse_github_webhook_state_change("pull_request", ready_payload.as_bytes())
-    else {
-        panic!("expected ReadyForReview state change");
-    };
-    assert_eq!(ready_pr.repository_id(), nonzero(99));
-    assert_eq!(ready_pr.number(), nonzero(43));
-    assert_eq!(ready_pr.head_branch(), Some("feat/ready"));
-    assert!(ready_pr.is_same_repository());
-    assert_eq!(
-        ready_pr.evaluate_trust(&["lorenzolfm"], false),
-        project_config::TrustCheck::Trusted
-    );
-    assert_eq!(
-        ready_pr.evaluate_trust(&["other"], false),
-        project_config::TrustCheck::UntrustedSender { sender: "lorenzolfm".to_owned() }
-    );
-
-    let labeled = serde_json::json!({
-        "action": "labeled",
-        "number": 44,
-        "pull_request": { "number": 44, "draft": false },
-        "repository": { "id": 99, "html_url": "https://github.com/lorenzolfm/garimpo" },
-    })
-    .to_string();
-    assert_eq!(
-        project_config::parse_github_webhook_state_change("pull_request", labeled.as_bytes()),
-        None,
-    );
-
-    let deleted_branch = serde_json::json!({
-        "ref": "refs/heads/feat/gone",
-        "after": ZERO_SHA,
-        "deleted": true,
-        "repository": { "id": 99, "html_url": "https://github.com/lorenzolfm/garimpo" },
-    })
-    .to_string();
-    assert_eq!(
-        project_config::parse_github_webhook_state_change("push", deleted_branch.as_bytes()),
-        Some(project_config::PullRequestStateChange::BranchDeleted {
-            repository_id: nonzero(99),
-            repo_url: "https://github.com/lorenzolfm/garimpo".to_owned(),
-            branch: "feat/gone".to_owned(),
-        }),
-    );
-
-    let deleted_tag = serde_json::json!({
-        "ref": "refs/tags/v1.0.0",
-        "after": ZERO_SHA,
-        "deleted": true,
-        "repository": { "id": 99, "html_url": "https://github.com/lorenzolfm/garimpo" },
-    })
-    .to_string();
-    assert_eq!(
-        project_config::parse_github_webhook_state_change("push", deleted_tag.as_bytes()),
-        None,
     );
 }

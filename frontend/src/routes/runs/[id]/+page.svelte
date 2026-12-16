@@ -2,6 +2,8 @@
   import { enhance } from "$app/forms";
   import { invalidateAll } from "$app/navigation";
   import { onDestroy, tick } from "svelte";
+  import { CargoLog, type CargoTiming } from "$lib/cargo-log";
+  import CargoTimings from "$lib/components/CargoTimings.svelte";
   import TestTimings from "$lib/components/TestTimings.svelte";
   import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";
   import FuzzJobSummaryCard from "$lib/components/FuzzJobSummaryCard.svelte";
@@ -52,7 +54,8 @@
   const run = $derived<RunView>(live?.run ?? data.run);
   const jobs = $derived<JobView[]>(live?.jobs ?? data.jobs);
   let timings = $state<Record<string, JobTestTimings>>({});
-  let logs = $state<Record<string, JobLog>>({});
+  type LiveLog = JobLog & { cargo: CargoLog; commands: CargoTiming[] };
+  let logs = $state<Record<string, LiveLog>>({});
   let connection = $state<StreamConnection>("connecting");
   let streamProblem = $state<string | null>(null);
   let now = $state(new Date());
@@ -113,10 +116,11 @@
     pending = [];
     for (const [jobId, delta] of groupByJob(batch.map((chunk) => decoder.decode(chunk)))) {
       if (logs[jobId] === undefined) {
-        logs[jobId] = { segments: [], bytes: 0 };
+        logs[jobId] = { segments: [], bytes: 0, cargo: new CargoLog(), commands: [] };
       }
       const log = logs[jobId];
       for (const segment of delta.segments) {
+        log.commands.push(...log.cargo.append(segment));
         appendSegment(log.segments, segment.stream, segment.text);
       }
       log.bytes += delta.bytes;
@@ -626,6 +630,9 @@
       {/if}
       {#if job.finishedAt && report?.attempt === job.attempt}
         <TestTimings suites={report.suites} />
+      {/if}
+      {#if log?.commands.length}
+        <CargoTimings timings={log.commands} />
       {/if}
       <JobLogViewer
         runId={run.id}
