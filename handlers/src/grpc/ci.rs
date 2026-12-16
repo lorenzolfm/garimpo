@@ -788,6 +788,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     const HEARTBEAT_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(4);
     const RENEW_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const RELEASE_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const STREAM_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(
         1 + STREAM_LOGS_CHUNKS_MAX.div_ceil(database::queries::ci_runs::LOG_CHUNKS_APPEND_MAX),
     );
@@ -1103,6 +1104,49 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 },
                 database::queries::ci_runs::RenewLeaseOutcome::StaleLease => {
                     Err(tonic::Status::failed_precondition("stale or expired job lease"))
+                },
+            }
+        }
+        .instrument(span)
+        .await
+    }
+
+    async fn release_lease(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ReleaseLeaseRequest>,
+    ) -> Result<tonic::Response<crate::proto::ReleaseLeaseResponse>, tonic::Status> {
+        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let request = request.into_inner();
+        let job_id = database::types::JobId::try_from(request.job_id)
+            .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
+        let span = tracing::info_span!(
+            "release_lease",
+            worker_id = *worker.id,
+            job_id = *job_id,
+            run_id = tracing::field::Empty,
+            project = tracing::field::Empty,
+        );
+        async move {
+            let lease_id = database::types::LeaseId::try_from(request.lease_id)
+                .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
+            match features::ci_runs::release_lease(
+                &self.state.database,
+                worker.id,
+                job_id,
+                lease_id,
+            )
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?
+            {
+                database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, run }
+                | database::queries::ci_runs::ReleaseLeaseOutcome::WorkerLost {
+                    job, run, ..
+                } => Ok(tonic::Response::new(crate::proto::ReleaseLeaseResponse {
+                    job: Some(proto_job(&job)),
+                    run: Some(proto_run(&run)),
+                })),
+                database::queries::ci_runs::ReleaseLeaseOutcome::StaleLease => {
+                    Err(tonic::Status::failed_precondition("stale or inactive job lease"))
                 },
             }
         }

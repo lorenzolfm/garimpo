@@ -163,6 +163,50 @@ jobs:
           fi
           attic login --set-default -- ci "$endpoint" "$ATTIC_TOKEN"
 
+      - name: Fetch the dev lint base
+        id: lint-base
+        if: >-
+          ${{ !cancelled()
+          && steps.validate.outcome == 'success'
+          && steps.checkout.outcome == 'success' }}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BEFORE: ${{ github.event.before }}
+          SERVER_URL: ${{ github.server_url }}
+          TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+        run: |
+          set -euo pipefail
+          against="HEAD^1"
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            if [[ "$BEFORE" =~ ^(0{40}|0{64})$ ]]; then
+              echo "::notice::this push created $REF, so dev lint compares with HEAD^1"
+            elif [[ "$BEFORE" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+              against="$BEFORE"
+              if ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+                basic="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+                echo "::add-mask::$basic"
+                GIT_CONFIG_COUNT=1 \
+                  GIT_CONFIG_KEY_0="http.$SERVER_URL/.extraheader" \
+                  GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic" \
+                  git fetch --no-tags --no-recurse-submodules --depth=1 origin "$BEFORE"
+              fi
+            else
+              echo "the push names no commit it moved $REF from: \"$BEFORE\"" >&2
+              exit 1
+            fi
+          fi
+          if ! commit="$(git rev-parse --verify --quiet "$against^{commit}")"; then
+            echo "dev lint base $against is not in the checkout" >&2
+            exit 1
+          fi
+          head="$(git rev-parse --verify 'HEAD^{commit}')"
+          if [[ "$commit" == "$head" ]]; then
+            echo "dev lint base $against is HEAD, so it would compare nothing" >&2
+            exit 1
+          fi
+          echo "against=$commit" >> "$GITHUB_OUTPUT"
+
       - name: Run Nix checks and OCI image builds
         id: nix-run
         if: >-
@@ -204,11 +248,12 @@ jobs:
       - name: Git-aware repo lints (dev lint)
         if: >-
           ${{ !cancelled()
-          && steps.validate.outcome == 'success'
-          && steps.checkout.outcome == 'success'
+          && steps.lint-base.outcome == 'success'
           && (steps.nix-check.outputs.installed == 'true'
               || steps.nix-install.outcome == 'success') }}
-        run: nix run --no-update-lock-file .#dev -- lint --against HEAD^1
+        env:
+          AGAINST: ${{ steps.lint-base.outputs.against }}
+        run: nix run --no-update-lock-file .#dev -- lint --against "$AGAINST"
 
   publish:
     if: >-
@@ -224,6 +269,7 @@ jobs:
     outputs:
       garimpo: ${{ steps.publish.outputs.garimpo }}
       garimpo-web: ${{ steps.publish.outputs.garimpo-web }}
+      garimpo-worker: ${{ steps.publish.outputs.garimpo-worker }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -237,7 +283,7 @@ jobs:
           set -euo pipefail
           refs="$(nix run --no-update-lock-file .#dev -- publish)"
           printf '%s\n' "$refs"
-          for name in garimpo garimpo-web; do
+          for name in garimpo garimpo-web garimpo-worker; do
             image="ghcr.io/lorenzolfm/$name"
             digest="$(sed -nE "s|^$image:$GITHUB_SHA@(sha256:[0-9a-f]{64})\$|\1|p" <<< "$refs")"
             if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
@@ -278,22 +324,122 @@ jobs:
           fi
           url="repos/$GITHUB_REPOSITORY/compare/$deployed...$GITHUB_SHA"
           status="$(gh api "$url" --jq .status)"
-          echo "$GITHUB_SHA is $status compared with the deployed $deployed"
+          echo "garimpo: $GITHUB_SHA is $status compared with the deployed $deployed"
           case "$status" in
-            ahead) newer=true ;;
-            identical | behind) newer=false ;;
+            ahead) deploy_app=true ;;
+            identical | behind) deploy_app=false ;;
             *) exit 1 ;;
           esac
-          echo "newer=$newer" >> "$GITHUB_OUTPUT"
+
+          deploy_worker=false
+          if [[ "$status" != "behind" ]]; then
+            worker_field='^[[:space:]]*(-[[:space:]]+)?(image|reference):[[:space:]]+'
+            worker_repo='ghcr\.io/lorenzolfm/garimpo-worker:'
+            worker_ref='(sha-)?([0-9a-f]{40})@(sha256:[0-9a-f]{64})[[:space:]]*$'
+            worker_pin="${worker_field}${worker_repo}${worker_ref}"
+            mapfile -t worker_lines < <(
+              grep -E "${worker_field}${worker_repo}" apps/garimpo/worker.yaml || true
+            )
+            if [[ "${#worker_lines[@]}" -eq 0 ]]; then
+              echo "apps/garimpo/worker.yaml does not pin garimpo-worker" >&2
+              exit 1
+            fi
+            mapfile -t worker_pins < <(
+              printf '%s\n' "${worker_lines[@]}" | sed -nE "s#$worker_pin#\4@\5#p"
+            )
+            if [[ "${#worker_pins[@]}" -ne "${#worker_lines[@]}" ]]; then
+              echo "garimpo-worker: worker.yaml uses a non-commit tag; deploying"
+              deploy_worker=true
+            else
+              mapfile -t unique_worker_pins < <(
+                printf '%s\n' "${worker_pins[@]}" | sort -u
+              )
+              if [[ "${#unique_worker_pins[@]}" -ne 1 ]]; then
+                echo "garimpo-worker: worker.yaml pins differ; deploying to align them"
+                deploy_worker=true
+              else
+                worker_deployed="${unique_worker_pins[0]%%@*}"
+                worker_url="repos/$GITHUB_REPOSITORY/compare/$worker_deployed...$GITHUB_SHA"
+                if ! compare_json="$(gh api "$worker_url")"; then
+                  echo "garimpo-worker: compare API failed for $worker_deployed...$GITHUB_SHA;" \
+                    "deploying to be safe" >&2
+                  deploy_worker=true
+                elif ! worker_status="$(jq -r '.status // ""' <<< "$compare_json")"; then
+                  echo "garimpo-worker: compare API returned invalid JSON; deploying to be safe" >&2
+                  deploy_worker=true
+                else
+                  echo "garimpo-worker: $GITHUB_SHA is $worker_status compared with" \
+                    "the deployed $worker_deployed"
+                  case "$worker_status" in
+                    identical | behind) deploy_worker=false ;;
+                    ahead)
+                      uncertain="$(jq -r '
+                        (.files | type) != "array"
+                        or (.files | length) >= 300
+                        or any(
+                          .files[];
+                          (.filename | type) != "string" or (.filename | length) == 0
+                        )
+                        or (.total_commits | type) != "number"
+                        or (.total_commits > 250)
+                      ' <<< "$compare_json")"
+                      if [[ "$uncertain" == "true" ]]; then
+                        echo "garimpo-worker: compare diff is truncated or incomplete; deploying"
+                        deploy_worker=true
+                      else
+                        mapfile -t changed_files < <(
+                          jq -r '.files[] | .filename, (.previous_filename // empty)' \
+                            <<< "$compare_json"
+                        )
+                        for path in "${changed_files[@]}"; do
+                          case "$path" in
+                            worker/* | runner/* | artifacts/* | proto_build/* | proto/* | \
+                            Cargo.toml | Cargo.lock | rust-toolchain.toml | \
+                            flake.nix | flake.lock | nix/worker-image.nix | \
+                            .cargo/config.toml)
+                              echo "garimpo-worker: build input changed ($path); deploying"
+                              deploy_worker=true
+                              break
+                              ;;
+                          esac
+                        done
+                      fi
+                      ;;
+                    *)
+                      echo "garimpo-worker: unexpected compare status '$worker_status'; deploying"
+                      deploy_worker=true
+                      ;;
+                  esac
+                fi
+              fi
+            fi
+          fi
+          echo "deploy_app=$deploy_app" >> "$GITHUB_OUTPUT"
+          echo "deploy_worker=$deploy_worker" >> "$GITHUB_OUTPUT"
 
       - name: Deploy through a homelab pull request
-        if: ${{ steps.compare.outputs.newer == 'true' }}
+        if: >-
+          ${{ steps.compare.outputs.deploy_app == 'true'
+          || steps.compare.outputs.deploy_worker == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
+          DEPLOY_APP: ${{ steps.compare.outputs.deploy_app }}
+          DEPLOY_WORKER: ${{ steps.compare.outputs.deploy_worker }}
           GARIMPO: ${{ needs.publish.outputs.garimpo }}
           GARIMPO_WEB: ${{ needs.publish.outputs.garimpo-web }}
-        run: >-
-          python3 .github/scripts/image_deploy.py
-          --app garimpo --source lorenzolfm/garimpo --sha "$GITHUB_SHA"
-          --pin "apps/garimpo/app.yaml=$GARIMPO"
-          --pin "apps/garimpo/app.yaml=$GARIMPO_WEB"
+          GARIMPO_WORKER: ${{ needs.publish.outputs.garimpo-worker }}
+        run: |
+          set -euo pipefail
+          pins=()
+          if [[ "$DEPLOY_APP" == "true" ]]; then
+            pins+=(
+              --pin "apps/garimpo/app.yaml=$GARIMPO"
+              --pin "apps/garimpo/app.yaml=$GARIMPO_WEB"
+            )
+          fi
+          if [[ "$DEPLOY_WORKER" == "true" ]]; then
+            pins+=(--pin "apps/garimpo/worker.yaml=$GARIMPO_WORKER")
+          fi
+          python3 .github/scripts/image_deploy.py \
+            --app garimpo --source lorenzolfm/garimpo --sha "$GITHUB_SHA" \
+            "${pins[@]}"

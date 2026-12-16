@@ -1973,6 +1973,7 @@ struct LockedExpiredLeaseRow {
     max_attempts: crate::types::ci::MaxAttempts,
     worker_id: Option<crate::types::WorkerId>,
     lease_id: crate::types::LeaseId,
+    lease_expires_at: Option<time::OffsetDateTime>,
     github_check_run_id: Option<crate::types::PositiveBigint>,
     started_at: Option<time::OffsetDateTime>,
 }
@@ -2293,6 +2294,114 @@ pub async fn complete_job(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
+pub enum ReleaseLeaseOutcome {
+    Requeued { job: Box<JobRecord>, run: Box<RunRecord> },
+    WorkerLost { job: Box<JobRecord>, run: Box<RunRecord>, cascaded: Vec<TerminatedJobRef> },
+    StaleLease,
+}
+
+pub async fn release_lease(
+    connection: &mut crate::WriteConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    job_id: crate::types::JobId,
+    lease_id: crate::types::LeaseId,
+) -> Result<ReleaseLeaseOutcome, crate::Error> {
+    let now = connection.now();
+    let Some(run_row) = lock_run_for_worker_lease(connection, worker_id, job_id, lease_id).await?
+    else {
+        return Ok(ReleaseLeaseOutcome::StaleLease);
+    };
+    let active_row: Option<JobRow> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq(job_id))
+        .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
+        .filter(crate::schema::jobs::lease_id.eq(lease_id))
+        .filter(
+            crate::schema::jobs::state
+                .eq_any([crate::types::ci::JobState::Leased, crate::types::ci::JobState::Running]),
+        )
+        .select(JobRow::as_select())
+        .for_update()
+        .load_at_most_one(connection)
+        .await?;
+    let Some(active_row) = active_row else {
+        return Ok(ReleaseLeaseOutcome::StaleLease);
+    };
+    let active = JobRecord::from_row(active_row)?;
+    assert_eq!(
+        run_row.state,
+        crate::types::ci::RunState::Running,
+        "active lease for job {} must belong to a running run",
+        *job_id,
+    );
+    assert!(*active.attempt > 0, "active lease must have positive attempt");
+    assert!(
+        *active.attempt <= active.max_attempts.get(),
+        "attempt {} exceeds max_attempts {}",
+        *active.attempt,
+        active.max_attempts.get(),
+    );
+    let target = crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq(job_id))
+        .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
+        .filter(crate::schema::jobs::lease_id.eq(lease_id))
+        .filter(
+            crate::schema::jobs::state
+                .eq_any([crate::types::ci::JobState::Leased, crate::types::ci::JobState::Running]),
+        );
+    let needed = (*active.attempt).saturating_add(1).max(active.max_attempts.get());
+    if let Ok(next_max_attempts) = crate::types::ci::MaxAttempts::try_new(needed) {
+        let requeued: JobRow = diesel::update(target)
+            .set((
+                crate::schema::jobs::state.eq(crate::types::ci::JobState::Queued),
+                crate::schema::jobs::max_attempts.eq(next_max_attempts),
+                crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
+                crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::updated_at.eq(now),
+            ))
+            .returning(JobRow::as_select())
+            .get_one(connection)
+            .await?;
+        let job = JobRecord::from_row(requeued)?;
+        assert_eq!(job.id, job_id);
+        assert_eq!(job.lifecycle.state(), crate::types::ci::JobState::Queued);
+        assert_eq!(job.max_attempts, next_max_attempts);
+        assert!(
+            *job.attempt < job.max_attempts.get(),
+            "requeued job {} must remain leasable (attempt {} < max_attempts {})",
+            *job_id,
+            *job.attempt,
+            job.max_attempts.get(),
+        );
+        let run = bump_run_version_locked(connection, &run_row).await?;
+        Ok(ReleaseLeaseOutcome::Requeued { job: Box::new(job), run: Box::new(run) })
+    } else {
+        assert_eq!(
+            *active.attempt,
+            crate::types::ci::JOB_MAX_ATTEMPTS_MAX,
+            "release_lease may only mark worker_lost when attempt reaches the max_attempts cap",
+        );
+        let lost: JobRow = diesel::update(target)
+            .set((
+                crate::schema::jobs::state.eq(crate::types::ci::JobState::WorkerLost),
+                crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::finished_at.eq(Some(now.get())),
+                crate::schema::jobs::updated_at.eq(now),
+            ))
+            .returning(JobRow::as_select())
+            .get_one(connection)
+            .await?;
+        let job = JobRecord::from_row(lost)?;
+        assert_eq!(job.id, job_id);
+        assert_eq!(job.lifecycle.state(), crate::types::ci::JobState::WorkerLost);
+        let (run, cascaded) = reconcile_run_state_locked(connection, run_row, None).await?;
+        Ok(ReleaseLeaseOutcome::WorkerLost { job: Box::new(job), run: Box::new(run), cascaded })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub enum ReleaseUnstartedLeaseOutcome {
     Requeued,
     WorkerLost { terminated: Vec<TerminatedJobRef>, terminated_run: Option<TerminatedRunRef> },
@@ -2469,11 +2578,25 @@ pub async fn expire_lease(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpiredLeaseDetail {
+    pub job_id: crate::types::JobId,
+    pub run_id: crate::types::RunId,
+    pub expired_for: std::time::Duration,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpiredLeases {
-    pub total: usize,
+    pub details: Vec<ExpiredLeaseDetail>,
     pub terminated: Vec<TerminatedJobRef>,
     pub terminated_runs: Vec<TerminatedRunRef>,
+}
+
+impl ExpiredLeases {
+    #[must_use]
+    pub const fn total(&self) -> usize {
+        self.details.len()
+    }
 }
 
 pub async fn expire_stale_leases_detailed(
@@ -2493,7 +2616,11 @@ pub async fn expire_stale_leases_detailed(
         .await?
         .into_rows();
     if expired.is_empty() {
-        return Ok(ExpiredLeases { total: 0, terminated: Vec::new(), terminated_runs: Vec::new() });
+        return Ok(ExpiredLeases {
+            details: Vec::new(),
+            terminated: Vec::new(),
+            terminated_runs: Vec::new(),
+        });
     }
     let mut by_run: std::collections::BTreeMap<
         crate::types::RunId,
@@ -2502,7 +2629,8 @@ pub async fn expire_stale_leases_detailed(
     for row in expired {
         by_run.entry(row.run_id).or_default().insert(row.id, row.lease_id);
     }
-    let mut total = 0;
+    let mut updated_total = 0;
+    let mut details = Vec::new();
     let mut terminated = Vec::new();
     let mut terminated_runs = Vec::new();
     for (run_id, expected_leases) in by_run {
@@ -2535,8 +2663,16 @@ pub async fn expire_stale_leases_detailed(
             if expected_leases.get(&row.id) != Some(&row.lease_id) {
                 continue;
             }
+            let lease_expires_at = row.lease_expires_at.ok_or_else(|| {
+                crate::Error::Query(diesel::result::Error::DeserializationError(
+                    format!("expired job {} has no lease_expires_at", *row.id).into(),
+                ))
+            })?;
+            let expired_for = std::time::Duration::try_from(now.get() - lease_expires_at)
+                .unwrap_or_else(|_| unreachable!("filtered lease_expires_at <= now"));
             if *row.attempt < row.max_attempts.get() {
                 requeue_ids.push(row.id);
+                details.push(ExpiredLeaseDetail { job_id: row.id, run_id, expired_for });
             } else {
                 let worker_id = row.worker_id.ok_or_else(|| {
                     crate::Error::Query(diesel::result::Error::DeserializationError(
@@ -2544,6 +2680,7 @@ pub async fn expire_stale_leases_detailed(
                     ))
                 })?;
                 lost_ids.push(row.id);
+                details.push(ExpiredLeaseDetail { job_id: row.id, run_id, expired_for });
                 lost_terminated.push(TerminatedJobRef {
                     job_id: row.id,
                     run_id,
@@ -2578,7 +2715,7 @@ pub async fn expire_stale_leases_detailed(
             ))
             .execute_exact(connection, requeue_ids.len())
             .await?;
-            total += requeue_ids.len();
+            updated_total += requeue_ids.len();
         }
         if !lost_ids.is_empty() {
             diesel::update(
@@ -2597,7 +2734,7 @@ pub async fn expire_stale_leases_detailed(
             ))
             .execute_exact(connection, lost_ids.len())
             .await?;
-            total += lost_ids.len();
+            updated_total += lost_ids.len();
         }
         if lost_ids.is_empty() {
             bump_run_version_locked(connection, &run_row).await?;
@@ -2615,7 +2752,9 @@ pub async fn expire_stale_leases_detailed(
             }
         }
     }
-    Ok(ExpiredLeases { total, terminated, terminated_runs })
+    assert_eq!(details.len(), updated_total);
+    assert!(details.len() <= usize::from(batch.get()));
+    Ok(ExpiredLeases { details, terminated, terminated_runs })
 }
 
 pub(crate) async fn release_worker_leases(

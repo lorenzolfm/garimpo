@@ -88,6 +88,13 @@
       >
         Passkeys
       </a>
+      <a
+        href="/admin/permissions"
+        class="rounded border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-300
+               transition-colors hover:border-zinc-700 hover:text-zinc-100"
+      >
+        Permissions
+      </a>
     </nav>
   </div>
 
@@ -278,9 +285,17 @@
   </div>
 
   <div class="space-y-4">
-    <div>
-      <h2 class="text-lg font-semibold tracking-tight">Granted Permissions</h2>
-      <p class="text-xs text-zinc-400">Capabilities currently granted to your admin identity.</p>
+    <div class="flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <h2 class="text-lg font-semibold tracking-tight">Granted Permissions</h2>
+        <p class="text-xs text-zinc-400">Capabilities currently granted to your admin identity.</p>
+      </div>
+      <a
+        href="/admin/permissions"
+        class="text-xs font-medium text-amber-400 transition-colors hover:text-amber-300"
+      >
+        Manage permissions &rarr;
+      </a>
     </div>
 
     {#if data.permissions.status === "forbidden"}

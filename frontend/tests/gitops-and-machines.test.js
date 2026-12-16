@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
+import { Server, ServerCredentials, status as grpcStatus } from "@grpc/grpc-js";
 import { createServer } from "vite";
 
 /** @type {import("vite").ViteDevServer} */
@@ -58,7 +59,7 @@ describe("projects page", () => {
         data: {
           pageTitle: "Projects",
           problem: null,
-          undeclaredState: { kind: "listed", repos: [] },
+          undeclaredState: new Promise(() => {}),
           projects: [
             {
               id: "1",
@@ -121,6 +122,7 @@ describe("projects page", () => {
     assert.match(body, /trusted: lorenzolfm/);
     assert.match(body, /labels: nix, homelab-2/);
     assert.match(body, /Last run found no[\s\S]*checks\.x86_64-linux/);
+    assert.match(body, /role="status"[^>]*>[\s\S]*Loading undeclared repositories…/);
     assert.doesNotMatch(body, /Install the GitHub App on/);
     assert.doesNotMatch(body, /GitHub App cannot see/);
     assert.doesNotMatch(body, /Read-only; edit/);
@@ -133,7 +135,7 @@ describe("projects page", () => {
         data: {
           pageTitle: "Projects",
           problem: null,
-          undeclaredState: { kind: "listed", repos: [] },
+          undeclaredState: new Promise(() => {}),
           projects: [
             {
               id: "4",
@@ -166,7 +168,7 @@ describe("projects page", () => {
         data: {
           pageTitle: "Projects",
           problem: null,
-          undeclaredState: { kind: "listed", repos: [] },
+          undeclaredState: new Promise(() => {}),
           projects: [
             {
               id: "3",
@@ -528,6 +530,181 @@ describe("project helpers", () => {
       () => copyAnnouncement(/** @type {any} */ ({ kind: "copied", repository: "  " })),
       /state\.repository must be non-empty/,
     );
+  });
+});
+
+describe("projects loader", () => {
+  /** @type {import("@grpc/grpc-js").Server} */
+  let controlService;
+  /** @type {import("vite").ViteDevServer} */
+  let loaderVite;
+  /** @type {string | undefined} */
+  let previousGrpcUrl;
+  /** @type {any} */
+  let loadProjectsPage;
+  /** @typedef {import("@grpc/grpc-js").sendUnaryData<Buffer>} DiscoveryCallback */
+  /** @type {(callback: DiscoveryCallback) => void} */
+  let respondToDiscovery;
+  /** @type {Buffer} */
+  let listedRepos;
+  const projectsUrl = new URL("http://localhost/projects");
+
+  before(async () => {
+    const { ListProjectsResponse, ListUndeclaredReposResponse } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/control.ts",
+    );
+    const { ProjectMode, ProjectVisibility } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/types.ts",
+    );
+
+    listedRepos = Buffer.from(
+      ListUndeclaredReposResponse.toBinary({
+        outcome: {
+          oneofKind: "listed",
+          listed: {
+            repos: [
+              {
+                githubOwner: "lorenzolfm",
+                githubRepo: "serialmint",
+                githubRepoId: 9001n,
+                installationId: 42n,
+                visibility: ProjectVisibility.PRIVATE,
+                defaultBranch: "main",
+                archived: false,
+                suggestedSlug: "serialmint",
+                projectsTomlSnippet:
+                  '[[projects]]\nslug = "serialmint"\nrepo = "lorenzolfm/serialmint"',
+              },
+            ],
+          },
+        },
+      }),
+    );
+
+    controlService = new Server();
+    controlService.addService(
+      {
+        listProjects: {
+          path: "/garimpo.v1.ControlService/ListProjects",
+          requestStream: false,
+          responseStream: false,
+          requestSerialize: (/** @type {Buffer} */ value) => value,
+          requestDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+          responseSerialize: (/** @type {Buffer} */ value) => value,
+          responseDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+        },
+        listUndeclaredRepos: {
+          path: "/garimpo.v1.ControlService/ListUndeclaredRepos",
+          requestStream: false,
+          responseStream: false,
+          requestSerialize: (/** @type {Buffer} */ value) => value,
+          requestDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+          responseSerialize: (/** @type {Buffer} */ value) => value,
+          responseDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+        },
+      },
+      {
+        listProjects: (
+          /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
+          /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
+        ) => {
+          const payload = ListProjectsResponse.toBinary({
+            projects: [
+              {
+                id: 1n,
+                slug: "garimpo",
+                githubOwner: "lorenzolfm",
+                githubRepo: "garimpo",
+                githubRepoId: 1004n,
+                installationId: 42n,
+                visibility: ProjectVisibility.PUBLIC,
+                mode: ProjectMode.GATE,
+                defaultLabels: ["nix"],
+                enabled: true,
+                managedInGit: true,
+              },
+            ],
+          });
+          callback(null, Buffer.from(payload));
+        },
+        listUndeclaredRepos: (
+          /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
+          /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
+        ) => {
+          respondToDiscovery(callback);
+        },
+      },
+    );
+
+    const controlPort = await new Promise((resolve, reject) =>
+      controlService.bindAsync("127.0.0.1:0", ServerCredentials.createInsecure(), (error, port) =>
+        error ? reject(error) : resolve(port),
+      ),
+    );
+    previousGrpcUrl = process.env.GARIMPO_GRPC_URL;
+    process.env.GARIMPO_GRPC_URL = `127.0.0.1:${controlPort}`;
+
+    loaderVite = await createServer({
+      logLevel: "error",
+      server: { middlewareMode: true, hmr: false, ws: false },
+      appType: "custom",
+    });
+    ({ load: loadProjectsPage } = await loaderVite.ssrLoadModule(
+      "/src/routes/projects/+page.server.ts",
+    ));
+  });
+
+  after(async () => {
+    if (previousGrpcUrl === undefined) {
+      delete process.env.GARIMPO_GRPC_URL;
+    } else {
+      process.env.GARIMPO_GRPC_URL = previousGrpcUrl;
+    }
+    await loaderVite.close();
+    controlService.forceShutdown();
+  });
+
+  it("returns projects while repository discovery is pending", { timeout: 15_000 }, async () => {
+    /** @type {PromiseWithResolvers<DiscoveryCallback>} */
+    const request = Promise.withResolvers();
+    respondToDiscovery = request.resolve;
+
+    const data = await loadProjectsPage({ url: projectsUrl });
+    assert.equal(data.projects.length, 1);
+    assert.equal(data.projects[0].slug, "garimpo");
+    assert.ok(data.undeclaredState instanceof Promise);
+
+    const reply = await request.promise;
+    reply(null, listedRepos);
+    const undeclared = await data.undeclaredState;
+    assert.equal(undeclared.kind, "listed");
+    assert.equal(undeclared.repos.length, 1);
+    assert.equal(undeclared.repos[0].repository, "lorenzolfm/serialmint");
+  });
+
+  it("serves the repository snippet as HTML when following the no-script link", async () => {
+    respondToDiscovery = (reply) => reply(null, listedRepos);
+    const data = await loadProjectsPage({ url: projectsUrl });
+    const pending = render(projectsPage, { props: { data, form: null } });
+    const link = pending.body.match(/<noscript>\s*<a[^>]*href="([^"]+)"/);
+    assert.ok(link, "the loading section must offer a no-script link");
+    await data.undeclaredState;
+
+    const url = new URL(link[1], projectsUrl);
+    const loaded = await loadProjectsPage({ url });
+    const { body } = render(projectsPage, { props: { data: loaded, form: null } });
+    assert.match(body, /<code>\[\[projects\]\][\s\S]*lorenzolfm\/serialmint/);
+    assert.doesNotMatch(body, /Loading undeclared repositories/);
+  });
+
+  it("resolves undeclaredState to error instead of rejecting on gRPC failure", async () => {
+    respondToDiscovery = (reply) =>
+      reply({ code: grpcStatus.DEADLINE_EXCEEDED, details: "github timeout" });
+
+    const data = await loadProjectsPage({ url: projectsUrl });
+    const undeclared = await data.undeclaredState;
+    assert.equal(undeclared.kind, "error");
+    assert.equal(undeclared.problem, "Control plane request timed out. Please try again.");
   });
 });
 

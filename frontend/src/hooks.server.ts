@@ -33,7 +33,9 @@ function isAdminApiRoute(routeId: RouteId): boolean {
   return (
     routeId === "/admin/passkeys/begin" ||
     routeId === "/admin/passkeys/finish" ||
-    routeId === "/admin/passkeys/step-up"
+    routeId === "/admin/passkeys/step-up" ||
+    routeId === "/admin/permissions/grant" ||
+    routeId === "/admin/permissions/revoke"
   );
 }
 
