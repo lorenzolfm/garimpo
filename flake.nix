@@ -364,6 +364,11 @@
 
           image = checkImage "garimpo-image.tar.gz" uncheckedImage [ binary ];
 
+          workerDeploy = import ./nix/worker-deploy-check.nix {
+            inherit pkgs;
+            root = ./.;
+          };
+
           workerImageBundle = import ./nix/worker-image.nix {
             inherit
               pkgs
@@ -1459,6 +1464,7 @@
                 migrations
                 shellcheck
                 webCheck
+                workerDeploy
                 ;
               lineWidth = lineWidthCheck;
               inherit selectExpressionsAreOneValue testOnlyQueries vulnixWhitelist;

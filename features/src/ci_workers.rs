@@ -197,6 +197,19 @@ pub async fn update_worker(
     .await
 }
 
+pub async fn update_worker_by_name(
+    pool: &database::Pool,
+    name: &database::types::WorkerName,
+    patch: &database::queries::ci_workers::WorkerUpdate,
+) -> Result<database::queries::ci_workers::UpdateWorkerOutcome, database::Error> {
+    let name = name.clone();
+    let patch = patch.clone();
+    pool.write(async move |connection| {
+        database::queries::ci_workers::update_worker_by_name(connection, &name, &patch).await
+    })
+    .await
+}
+
 pub async fn revoke_worker(
     pool: &database::Pool,
     worker_id: database::types::WorkerId,
