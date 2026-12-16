@@ -1,16 +1,22 @@
-pub const EXPIRE_ENROLMENTS: crate::cron::Cron = crate::cron::Cron::new(
-    "expire-totp-enrolments",
-    std::time::Duration::from_mins(1),
-    std::time::Duration::from_secs(30),
-    database::Budget::of(1),
-    |context, _stop| {
-        Box::pin(async move {
-            let expired = features::admin_totp::expire_enrolments(&context.database.pool()).await?;
-            tracing::info!(expired, "ended the TOTP enrolments past their life");
-            Ok(crate::cron::JobEnd::Finished)
-        })
-    },
-);
+pub const EXPIRE_ENROLMENTS: crate::cron::Cron =
+    expire_enrolments(std::time::Duration::from_mins(1));
+
+const fn expire_enrolments(interval: std::time::Duration) -> crate::cron::Cron {
+    crate::cron::Cron::new(
+        "expire-totp-enrolments",
+        interval,
+        std::time::Duration::from_secs(30),
+        database::Budget::of(1),
+        |context, _stop| {
+            Box::pin(async move {
+                let expired =
+                    features::admin_totp::expire_enrolments(&context.database.pool()).await?;
+                tracing::info!(expired, "ended the TOTP enrolments past their life");
+                Ok(crate::cron::JobEnd::Finished)
+            })
+        },
+    )
+}
 
 pub const EXPIRE_CHALLENGES: crate::cron::Cron = crate::cron::Cron::new(
     "expire-passkey-challenges",
@@ -133,11 +139,19 @@ pub const SENTINEL_SWEEP: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
-pub static CRONS: &[crate::cron::Cron] = &[
-    EXPIRE_ENROLMENTS,
-    EXPIRE_CHALLENGES,
-    BATCH_SCHEDULER_TICK,
-    ARTIFACT_RETENTION,
-    REFLECT_INSIGHTS,
-    SENTINEL_SWEEP,
-];
+const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 6] {
+    [
+        enrolments,
+        EXPIRE_CHALLENGES,
+        BATCH_SCHEDULER_TICK,
+        ARTIFACT_RETENTION,
+        REFLECT_INSIGHTS,
+        SENTINEL_SWEEP,
+    ]
+}
+
+pub static CRONS: &[crate::cron::Cron] = &crons(EXPIRE_ENROLMENTS);
+
+#[cfg(feature = "testing")]
+pub static FAST_ENROLMENTS: &[crate::cron::Cron] =
+    &crons(expire_enrolments(std::time::Duration::from_secs(2)));

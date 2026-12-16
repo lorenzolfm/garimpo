@@ -977,6 +977,7 @@ dependencies = [
  "doctest_macros",
  "features",
  "flate2",
+ "garimpo",
  "garimpo-worker",
  "getrandom 0.4.3",
  "handlers",

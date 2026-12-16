@@ -141,6 +141,7 @@ async fn serve(
         database_url,
         cipher,
         indexes,
+        crons,
         drain_window,
         migrate_wait,
         telemetry,
@@ -166,8 +167,8 @@ async fn serve(
         None => None,
     };
     let (cipher, indexes) = (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes));
-    let schedule = garimpo::cron::Schedule::new(garimpo::crons::CRONS)
-        .map_err(|error| format!("crons: {error}"))?;
+    let schedule =
+        garimpo::cron::Schedule::new(crons).map_err(|error| format!("crons: {error}"))?;
     let schedule = std::sync::Arc::new(schedule);
     let outbox = garimpo::outbox::Outbox::new(garimpo::messages::HANDLERS)
         .map_err(|error| format!("outbox: {error}"))?;
