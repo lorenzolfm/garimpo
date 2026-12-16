@@ -480,6 +480,7 @@ fn spawn_worker(
         nix_binary: "nix".to_owned(),
         nix_eval_jobs_binary: "nix-eval-jobs".to_owned(),
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        batch: None,
     };
     let runtime_env = garimpo_worker::secrets::WorkerRuntimeEnv {
         nix_remote: Some("local".to_owned()),

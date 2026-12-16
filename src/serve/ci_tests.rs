@@ -48,6 +48,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
             podman: true,
             docker: false,
             attic: true,
+            fuzz: false,
         }),
         labels: vec!["nix".to_owned()],
         max_concurrency: 2,
@@ -77,6 +78,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                 podman: true,
                 docker: false,
                 attic: true,
+                fuzz: false,
             }),
             accepting_work: true,
             active_jobs: 0,
@@ -99,6 +101,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                     podman: true,
                     docker: false,
                     attic: true,
+                    fuzz: false,
                 }),
                 accepting_work: true,
                 active_jobs: 0,
@@ -292,6 +295,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                     },
                 )),
                 stats: None,
+                summary_json: None,
             },
             &bearer,
         ))
@@ -401,6 +405,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                 outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
                     crate::proto::JobSucceededInput { summary_markdown: None },
                 )),
+                summary_json: None,
             },
             &bearer,
         ))
@@ -438,6 +443,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                     podman: true,
                     docker: false,
                     attic: true,
+                    fuzz: false,
                 }),
                 accepting_work: true,
                 active_jobs: 0,
@@ -598,6 +604,7 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
                 podman: false,
                 docker: false,
                 attic: false,
+                fuzz: false,
             }),
             labels: Vec::new(),
             max_concurrency: 1,
@@ -699,6 +706,7 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
                     crate::proto::JobSucceededInput { summary_markdown: None },
                 )),
                 stats: None,
+                summary_json: None,
             },
             &paired.bearer_token,
         ))
@@ -808,6 +816,7 @@ default_labels = [\"nix\"]
                 podman: false,
                 docker: false,
                 attic: false,
+                fuzz: false,
             }),
             labels: Vec::new(),
             max_concurrency: 1,
@@ -837,6 +846,7 @@ default_labels = [\"nix\"]
                 podman: false,
                 docker: false,
                 attic: false,
+                fuzz: false,
             }),
             labels: Vec::new(),
             max_concurrency: 1,
@@ -889,6 +899,7 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
                 podman: false,
                 docker: false,
                 attic: true,
+                fuzz: false,
             }),
             labels: Vec::new(),
             max_concurrency: 2,
@@ -1026,6 +1037,7 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
                         crate::proto::JobSucceededInput { summary_markdown: None },
                     )),
                     stats: Some(bad_stats),
+                    summary_json: None,
                 },
                 &bearer,
             ))
@@ -1041,6 +1053,7 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
             crate::proto::JobSucceededInput { summary_markdown: Some("old worker ok".to_owned()) },
         )),
         stats: None,
+        summary_json: None,
     }
     .encode_to_vec();
     let decoded_old =
@@ -1094,6 +1107,7 @@ async fn control_grpc_returns_project_performance_and_insights() {
                 podman: true,
                 docker: false,
                 attic: true,
+                fuzz: false,
             }),
             labels: vec![],
             max_concurrency: 4,
@@ -1184,6 +1198,7 @@ async fn control_grpc_returns_project_performance_and_insights() {
                     crate::proto::JobSucceededInput { summary_markdown: None },
                 )),
                 stats: None,
+                summary_json: None,
             },
             &bearer,
         ))
@@ -1273,6 +1288,7 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
                 podman: false,
                 docker: false,
                 attic: false,
+                fuzz: false,
             }),
             labels: Vec::new(),
             max_concurrency: 2,
