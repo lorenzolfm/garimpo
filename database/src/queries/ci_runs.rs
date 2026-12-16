@@ -1640,8 +1640,11 @@ fn job_queued_at() -> JobQueuedAt {
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
 struct EligibleJob {
+    id: crate::types::JobId,
+    attempt: crate::types::NonNegativeSmallint,
+    lease_id: crate::types::NonNegativeBigint,
     #[diesel(embed)]
-    job: JobRow,
+    run: RunRow,
     #[diesel(
         select_expression = job_queued_at().assume_not_null(),
         select_expression_type = diesel::dsl::AssumeNotNull<JobQueuedAt>,
@@ -1697,20 +1700,19 @@ async fn find_eligible_for_kinds(
             crate::types::ci::JobKind::Mutation => false,
         })
         .collect();
-    let shadow =
-        crate::schema::projects::mode.is_not_distinct_from(Some(crate::types::ProjectMode::Shadow));
+    let shadow = diesel::dsl::exists(
+        crate::schema::projects::table
+            .filter(crate::schema::projects::id.eq(crate::schema::runs::project_id))
+            .filter(crate::schema::projects::mode.eq(Some(crate::types::ProjectMode::Shadow))),
+    );
     let priority = diesel::dsl::case_when(
         job_queued_at().lt(connection.now().get() - time::Duration::HOUR),
         crate::types::ci::RunPriority::High.into_sql::<crate::schema::sql_types::RunPriority>(),
     )
     .otherwise(crate::schema::runs::priority);
-    let mut rows = crate::schema::jobs::table
+    let mut rows = crate::schema::runs::table
         .inner_join(
-            crate::schema::runs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
-        )
-        .inner_join(
-            crate::schema::projects::table
-                .on(crate::schema::runs::project_id.eq(crate::schema::projects::id)),
+            crate::schema::jobs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
         )
         .filter(crate::schema::jobs::state.eq(crate::types::ci::JobState::Queued))
         .filter(crate::schema::jobs::kind.eq_any(supported))
@@ -1728,14 +1730,11 @@ async fn find_eligible_for_kinds(
             crate::schema::jobs::id.asc(),
         ))
         .select(EligibleJob::as_select())
+        .for_update()
+        .skip_locked()
         .load_up_to(connection, std::num::NonZeroU16::MIN)
         .await?;
     assert!(rows.len() <= 1);
-    if let Some(candidate) = rows.first() {
-        assert_eq!(candidate.job.state, crate::types::ci::JobState::Queued);
-        assert_eq!(candidate.job.required_arch, worker.arch);
-        assert!(worker.labels.contains_all(&candidate.job.required_labels));
-    }
     Ok(rows.pop())
 }
 
@@ -1796,26 +1795,19 @@ pub async fn lease_next_job(
         None
     };
 
-    let Some(EligibleJob { job: candidate, queued_at }) = chosen else {
+    let Some(candidate) = chosen else {
         if !has_ci_capacity {
             return Ok(LeaseJobOutcome::AtCapacity);
         }
         return Ok(LeaseJobOutcome::NoEligibleJob);
     };
 
-    let run_row: RunRow = crate::schema::runs::table
-        .filter(crate::schema::runs::id.eq(candidate.run_id))
-        .select(RunRow::as_select())
-        .for_update()
-        .load_one(connection)
-        .await?;
-    if !matches!(
+    let run_row = candidate.run;
+    assert!(matches!(
         run_row.state,
         crate::types::ci::RunState::Pending | crate::types::ci::RunState::Running
-    ) {
-        return Ok(LeaseJobOutcome::NoEligibleJob);
-    }
-
+    ));
+    let queued_at = candidate.queued_at;
     let next_lease_raw = (*candidate.lease_id).checked_add(1).ok_or_else(|| {
         crate::Error::Query(diesel::result::Error::DeserializationError("lease_id overflow".into()))
     })?;
@@ -1853,6 +1845,8 @@ pub async fn lease_next_job(
     };
     let job = JobRecord::from_row(leased_row)?;
     assert_eq!(job.run_id, run_row.id);
+    assert_eq!(job.required_arch, worker.arch);
+    assert!(worker.labels.contains_all(&job.required_labels));
     let run_started = run_row.state == crate::types::ci::RunState::Pending;
     let updated_run_row = if run_started {
         let next_version = next_run_version(run_row.version)?;
