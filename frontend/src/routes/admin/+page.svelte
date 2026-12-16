@@ -1,11 +1,51 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import {
+    AlertBanner,
+    DataTable,
+    StatusBadge,
+    type DataTableColumns,
+    type StatusTone,
+  } from "$lib/components/ui";
   import { formatDuration, formatTimestamp, shortId } from "$lib/format";
   import type { ActionData, PageData } from "./$types";
+
+  type CronState = Extract<PageData["crons"], { status: "ok" }>["items"][number]["state"];
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let togglingKey = $state<string | null>(null);
+
+  const cronColumns: DataTableColumns = [
+    { label: "Cron Key" },
+    { label: "Schedule" },
+    { label: "Status" },
+    { label: "Last Changed" },
+    { label: "Action", align: "right" },
+  ];
+
+  const permissionColumns: DataTableColumns = [
+    { label: "RPC Method" },
+    { label: "State" },
+    { label: "Granted" },
+    { label: "Origin / Expiry" },
+  ];
+
+  function assertNever(value: never): never {
+    throw new Error(`Unexpected variant: ${String(value)}`);
+  }
+
+  function cronStatusBadge(state: CronState): { tone: StatusTone; label: string } {
+    if (state.kind === "never_changed") {
+      return { tone: "neutral", label: "Disabled (default)" };
+    }
+    if (state.kind === "changed") {
+      return state.enabled
+        ? { tone: "ok", label: "Enabled" }
+        : { tone: "neutral", label: "Disabled" };
+    }
+    return assertNever(state);
+  }
 </script>
 
 <section class="space-y-8">
@@ -47,6 +87,13 @@
       >
         Passkeys
       </a>
+      <a
+        href="/admin/permissions"
+        class="rounded border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-300
+               transition-colors hover:border-zinc-700 hover:text-zinc-100"
+      >
+        Permissions
+      </a>
     </nav>
   </div>
 
@@ -54,10 +101,11 @@
     <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5">
       <h2 class="font-mono text-xs uppercase tracking-wider text-zinc-400">Account</h2>
       <p class="mt-2 break-all font-mono text-xs text-zinc-200">{data.publicId}</p>
-      <div class="mt-4">
+      <div class="mt-3">
         <a
           href="/admin/password"
-          class="text-xs font-medium text-amber-400 transition-colors hover:text-amber-300"
+          class="inline-flex min-h-9 items-center text-xs font-medium text-amber-400
+                 transition-colors hover:text-amber-300"
         >
           Change password &rarr;
         </a>
@@ -71,10 +119,11 @@
       <p class="mt-2 text-sm text-zinc-300">
         Enroll an authenticator app, generate recovery codes, or remove TOTP.
       </p>
-      <div class="mt-4">
+      <div class="mt-3">
         <a
           href="/admin/totp"
-          class="text-xs font-medium text-amber-400 transition-colors hover:text-amber-300"
+          class="inline-flex min-h-9 items-center text-xs font-medium text-amber-400
+                 transition-colors hover:text-amber-300"
         >
           Manage TOTP &rarr;
         </a>
@@ -91,10 +140,11 @@
       {:else}
         <p class="mt-2 text-xs text-rose-300">{data.passkeys.message}</p>
       {/if}
-      <div class="mt-4">
+      <div class="mt-3">
         <a
           href="/admin/passkeys"
-          class="text-xs font-medium text-amber-400 transition-colors hover:text-amber-300"
+          class="inline-flex min-h-9 items-center text-xs font-medium text-amber-400
+                 transition-colors hover:text-amber-300"
         >
           Manage passkeys &rarr;
         </a>
@@ -159,113 +209,93 @@
         </p>
       </div>
     {:else if data.crons.status === "error"}
-      <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-rose-300">
-        {data.crons.message}
-      </div>
+      <AlertBanner tone="error">{data.crons.message}</AlertBanner>
     {:else if data.crons.items.length === 0}
       <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-zinc-400">
         No background crons are registered.
       </div>
     {:else}
-      <div class="overflow-x-auto rounded-lg border border-zinc-800 bg-zinc-900/40">
-        <table class="w-full text-left text-sm">
-          <thead
-            class="border-b border-zinc-800 bg-zinc-900/80 font-mono text-xs uppercase
-                   tracking-wider text-zinc-400"
-          >
-            <tr>
-              <th class="px-4 py-3">Cron Key</th>
-              <th class="px-4 py-3">Schedule</th>
-              <th class="px-4 py-3">Status</th>
-              <th class="px-4 py-3">Last Changed</th>
-              <th class="px-4 py-3 text-right">Action</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-zinc-800/80">
-            {#each data.crons.items as cron (cron.key)}
-              {@const isEnabled = cron.state.kind === "changed" && cron.state.enabled}
-              <tr class="hover:bg-zinc-900/50">
-                <td class="px-4 py-3.5 font-mono text-xs text-zinc-100">{cron.key}</td>
-                <td class="px-4 py-3.5 font-mono text-xs text-zinc-400">
-                  every {formatDuration(cron.intervalSeconds)}
-                  <span class="text-zinc-600">/</span>
-                  timeout {formatDuration(cron.timeoutSeconds)}
-                </td>
-                <td class="px-4 py-3.5">
-                  {#if isEnabled}
-                    <span
-                      class="inline-flex items-center gap-1.5 rounded-full border
-                             border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 font-mono
-                             text-xs text-emerald-300"
-                    >
-                      <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
-                      Enabled
-                    </span>
+      <DataTable caption="Background Crons" columns={cronColumns}>
+        {#each data.crons.items as cron (cron.key)}
+          {@const isEnabled = cron.state.kind === "changed" && cron.state.enabled}
+          {@const badge = cronStatusBadge(cron.state)}
+          {@const isToggling = togglingKey === cron.key}
+          <tr class="hover:bg-zinc-900/50">
+            <td class="px-4 py-3.5 font-mono text-xs text-zinc-100">{cron.key}</td>
+            <td class="px-4 py-3.5 font-mono text-xs text-fg-secondary">
+              every {formatDuration(cron.intervalSeconds)}
+              <span class="text-fg-muted">/</span>
+              timeout {formatDuration(cron.timeoutSeconds)}
+            </td>
+            <td class="px-4 py-3.5">
+              <StatusBadge tone={badge.tone} label={badge.label} live={false} size="sm" />
+            </td>
+            <td class="px-4 py-3.5 text-xs text-fg-secondary">
+              {#if cron.state.kind === "never_changed"}
+                <span class="text-fg-muted">Never changed</span>
+              {:else}
+                <div>{formatTimestamp(cron.state.at)}</div>
+                <div class="font-mono text-[11px] text-fg-muted" title={cron.state.by}>
+                  by {shortId(cron.state.by)}
+                </div>
+              {/if}
+            </td>
+            <td class="px-4 py-3.5 text-right">
+              <form
+                method="POST"
+                action="?/toggleCron"
+                use:enhance={() => {
+                  togglingKey = cron.key;
+                  return async ({ update }) => {
+                    togglingKey = null;
+                    await update();
+                  };
+                }}
+              >
+                <input type="hidden" name="key" value={cron.key} />
+                <input type="hidden" name="enabled" value={isEnabled ? "false" : "true"} />
+                <button
+                  type="submit"
+                  disabled={isToggling}
+                  aria-label={isToggling
+                    ? `Saving... cron ${cron.key}`
+                    : isEnabled
+                      ? `Turn Off cron ${cron.key}`
+                      : `Turn On cron ${cron.key}`}
+                  class={isEnabled
+                    ? "rounded border border-rose-500/40 bg-rose-500/10 px-3 py-1 text-xs " +
+                      "font-medium text-rose-300 transition-colors hover:bg-rose-500/20 " +
+                      "disabled:opacity-50"
+                    : "rounded border border-emerald-500/40 bg-emerald-500/10 px-3 py-1 " +
+                      "text-xs font-medium text-emerald-300 transition-colors " +
+                      "hover:bg-emerald-500/20 disabled:opacity-50"}
+                >
+                  {#if isToggling}
+                    Saving...
                   {:else}
-                    <span
-                      class="inline-flex items-center gap-1.5 rounded-full border border-zinc-700
-                             bg-zinc-800/70 px-2.5 py-0.5 font-mono text-xs text-zinc-400"
-                    >
-                      <span class="h-1.5 w-1.5 rounded-full bg-zinc-500"></span>
-                      {cron.state.kind === "never_changed" ? "Disabled (default)" : "Disabled"}
-                    </span>
+                    {isEnabled ? "Turn Off" : "Turn On"}
                   {/if}
-                </td>
-                <td class="px-4 py-3.5 text-xs text-zinc-400">
-                  {#if cron.state.kind === "never_changed"}
-                    <span class="text-zinc-500">Never changed</span>
-                  {:else}
-                    <div>{formatTimestamp(cron.state.at)}</div>
-                    <div class="font-mono text-[11px] text-zinc-500" title={cron.state.by}>
-                      by {shortId(cron.state.by)}
-                    </div>
-                  {/if}
-                </td>
-                <td class="px-4 py-3.5 text-right">
-                  <form
-                    method="POST"
-                    action="?/toggleCron"
-                    use:enhance={() => {
-                      togglingKey = cron.key;
-                      return async ({ update }) => {
-                        togglingKey = null;
-                        await update();
-                      };
-                    }}
-                  >
-                    <input type="hidden" name="key" value={cron.key} />
-                    <input type="hidden" name="enabled" value={isEnabled ? "false" : "true"} />
-                    <button
-                      type="submit"
-                      disabled={togglingKey === cron.key}
-                      class={isEnabled
-                        ? "rounded border border-rose-500/40 bg-rose-500/10 px-3 py-1 text-xs " +
-                          "font-medium text-rose-300 transition-colors hover:bg-rose-500/20 " +
-                          "disabled:opacity-50"
-                        : "rounded border border-emerald-500/40 bg-emerald-500/10 px-3 py-1 " +
-                          "text-xs font-medium text-emerald-300 transition-colors " +
-                          "hover:bg-emerald-500/20 disabled:opacity-50"}
-                    >
-                      {#if togglingKey === cron.key}
-                        Saving...
-                      {:else}
-                        {isEnabled ? "Turn Off" : "Turn On"}
-                      {/if}
-                    </button>
-                  </form>
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
+                </button>
+              </form>
+            </td>
+          </tr>
+        {/each}
+      </DataTable>
     {/if}
   </div>
 
   <div class="space-y-4">
-    <div>
-      <h2 class="text-lg font-semibold tracking-tight">Granted Permissions</h2>
-      <p class="text-xs text-zinc-400">RPC grants currently recorded for your admin identity.</p>
+    <div class="flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <h2 class="text-lg font-semibold tracking-tight">Granted Permissions</h2>
+        <p class="text-xs text-zinc-400">RPC grants currently recorded for your admin identity.</p>
+      </div>
+      <a
+        href="/admin/permissions"
+        class="text-xs font-medium text-amber-400 transition-colors hover:text-amber-300"
+      >
+        Manage permissions &rarr;
+      </a>
     </div>
 
     {#if data.permissions.status === "forbidden"}
@@ -279,9 +309,7 @@
         </p>
       </div>
     {:else if data.permissions.status === "error"}
-      <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-rose-300">
-        {data.permissions.message}
-      </div>
+      <AlertBanner tone="error">{data.permissions.message}</AlertBanner>
     {:else if data.permissions.items.length === 0}
       <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-zinc-400">
         No explicit RPC permissions granted.
@@ -296,65 +324,50 @@
           Showing the first {data.permissions.items.length} grants; more records exist.
         </div>
       {/if}
-      <div class="overflow-x-auto rounded-lg border border-zinc-800 bg-zinc-900/40">
-        <table class="w-full text-left text-sm">
-          <thead
-            class="border-b border-zinc-800 bg-zinc-900/80 font-mono text-xs uppercase
-                   tracking-wider text-zinc-400"
-          >
-            <tr>
-              <th class="px-4 py-3">RPC Method</th>
-              <th class="px-4 py-3">State</th>
-              <th class="px-4 py-3">Granted</th>
-              <th class="px-4 py-3">Origin / Expiry</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-zinc-800/80">
-            {#each data.permissions.items as perm, idx (`${idx}:${perm.method}`)}
-              <tr class="hover:bg-zinc-900/50">
-                <td class="px-4 py-3 font-mono text-xs text-zinc-100">{perm.method}</td>
-                <td class="px-4 py-3">
-                  {#if perm.status.kind === "active"}
-                    <span
-                      class="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5
-                             py-0.5 font-mono text-xs text-emerald-300"
-                    >
-                      Active
-                    </span>
-                  {:else if perm.status.kind === "revoked"}
-                    <span
-                      class="rounded-full border border-rose-500/30 bg-rose-500/10 px-2.5 py-0.5
-                             font-mono text-xs text-rose-300"
-                    >
-                      Revoked
-                    </span>
-                  {:else}
-                    <span
-                      class="rounded-full border border-zinc-700 bg-zinc-800 px-2.5 py-0.5
-                             font-mono text-xs text-zinc-400"
-                    >
-                      Expired
-                    </span>
-                  {/if}
-                </td>
-                <td class="px-4 py-3 text-xs text-zinc-400">{formatTimestamp(perm.grantedAt)}</td>
-                <td class="px-4 py-3 text-xs text-zinc-400">
-                  {#if perm.granter.kind === "at_creation"}
-                    Granted at creation (no expiry)
-                  {:else}
-                    <span title={perm.granter.by}>By {shortId(perm.granter.by)}</span>
-                    {#if perm.granter.expiresAt}
-                      &middot; expires {formatTimestamp(perm.granter.expiresAt)}
-                    {:else}
-                      &middot; no expiry
-                    {/if}
-                  {/if}
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
+      <DataTable caption="Granted Permissions" columns={permissionColumns}>
+        {#each data.permissions.items as perm, idx (`${idx}:${perm.method}`)}
+          <tr class="hover:bg-zinc-900/50">
+            <td class="px-4 py-3 font-mono text-xs text-zinc-100">{perm.method}</td>
+            <td class="px-4 py-3">
+              {#if perm.status.kind === "active"}
+                <span
+                  class="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5
+                         py-0.5 font-mono text-xs text-emerald-300"
+                >
+                  Active
+                </span>
+              {:else if perm.status.kind === "revoked"}
+                <span
+                  class="rounded-full border border-rose-500/30 bg-rose-500/10 px-2.5 py-0.5
+                         font-mono text-xs text-rose-300"
+                >
+                  Revoked
+                </span>
+              {:else}
+                <span
+                  class="rounded-full border border-zinc-700 bg-zinc-800 px-2.5 py-0.5
+                         font-mono text-xs text-zinc-400"
+                >
+                  Expired
+                </span>
+              {/if}
+            </td>
+            <td class="px-4 py-3 text-xs text-zinc-400">{formatTimestamp(perm.grantedAt)}</td>
+            <td class="px-4 py-3 text-xs text-zinc-400">
+              {#if perm.granter.kind === "at_creation"}
+                Granted at creation (no expiry)
+              {:else}
+                <span title={perm.granter.by}>By {shortId(perm.granter.by)}</span>
+                {#if perm.granter.expiresAt}
+                  &middot; expires {formatTimestamp(perm.granter.expiresAt)}
+                {:else}
+                  &middot; no expiry
+                {/if}
+              {/if}
+            </td>
+          </tr>
+        {/each}
+      </DataTable>
     {/if}
   </div>
 </section>

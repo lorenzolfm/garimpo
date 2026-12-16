@@ -124,6 +124,14 @@ class MockControlClient {
     this.watchCalls = [];
     /** @type {Array<{ request: any, stream: MockGrpcStream }>} */
     this.logCalls = [];
+    /**
+     * @type {((
+     *   req: import("../src/lib/proto/garimpo/v1/control").GetJobTestTimingsRequest,
+     * ) => Promise<
+     *   import("../src/lib/proto/garimpo/v1/control").GetJobTestTimingsResponse
+     * >) | undefined}
+     */
+    this.getJobTestTimings = undefined;
     this.historicalChunksByJob = historicalChunksByJob;
     this.replayedChunkCount = 0;
   }
@@ -611,6 +619,120 @@ describe("Slow subscriber eviction", () => {
 
     acHealthy.abort();
     await colHealthy.close();
+    assert.equal(registry.brokerCount, 0);
+  });
+});
+
+describe("Test timings multiplexing", () => {
+  it("fetches timings once per job attempt and waits before end", async () => {
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const client = new MockControlClient();
+    /** @type {Array<import("../src/lib/proto/garimpo/v1/control").GetJobTestTimingsRequest>} */
+    const timingsCalls = [];
+    /** @type {(value: { report: any }) => void} */
+    let resolveTimings = () => {};
+    client.getJobTestTimings = (req) => {
+      timingsCalls.push(req);
+      return new Promise((resolve) => {
+        resolveTimings = resolve;
+      });
+    };
+    const runId = 800n;
+
+    const ac1 = new AbortController();
+    const res1 = registry.openEventStream(
+      runId,
+      new Request("http://localhost/runs/800/events", { signal: ac1.signal }),
+      client,
+    );
+    const col1 = new SseCollector(res1);
+
+    const finishedJob = {
+      ...makeJob(801, protoTypes.JobState.SUCCEEDED),
+      finishedAt: { seconds: 100n, nanos: 0 },
+    };
+    client.watchCalls[0].stream.pushData({
+      run: makeRun(runId, protoTypes.RunState.SUCCEEDED),
+      jobs: [finishedJob],
+    });
+    // End watchRun and log stream while getJobTestTimings is still pending.
+    client.logCalls[0].stream.finish();
+    client.watchCalls[0].stream.finish();
+
+    await col1.waitFor((events) => events.some((e) => e.event === "run"));
+    assert.equal(timingsCalls.length, 1);
+    assert.equal(timingsCalls[0].jobId, 801n);
+    assert.equal(timingsCalls[0].attempt, 1);
+    assert.equal(
+      col1.events.some((e) => e.event === "end"),
+      false,
+      "must not emit end before pending getJobTestTimings resolves",
+    );
+
+    const report = { attempt: 1, suites: [{ testCount: 1, totalMs: 500, slowest: [] }] };
+    resolveTimings({ report });
+
+    await col1.pumpPromise;
+    const timingEvent = col1.events.find((e) => e.event === "test-timings");
+    assert.ok(timingEvent);
+    assert.equal(timingEvent.data.jobId, "801");
+    assert.deepEqual(timingEvent.data.report, report);
+    assert.equal(col1.events.at(-1)?.event, "end");
+    assert.equal(registry.brokerCount, 0);
+  });
+
+  it("replays cached test timings to late subscribers without extra RPCs", async () => {
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const client = new MockControlClient();
+    /** @type {Array<import("../src/lib/proto/garimpo/v1/control").GetJobTestTimingsRequest>} */
+    const timingsCalls = [];
+    const report = { attempt: 1, suites: [{ testCount: 2, totalMs: 900, slowest: [] }] };
+    client.getJobTestTimings = async (req) => {
+      timingsCalls.push(req);
+      return { report };
+    };
+    const runId = 802n;
+
+    const ac1 = new AbortController();
+    const col1 = new SseCollector(
+      registry.openEventStream(
+        runId,
+        new Request("http://localhost/runs/802/events", { signal: ac1.signal }),
+        client,
+      ),
+    );
+
+    client.watchCalls[0].stream.pushData({
+      run: makeRun(runId, protoTypes.RunState.RUNNING),
+      jobs: [
+        {
+          ...makeJob(803, protoTypes.JobState.SUCCEEDED),
+          finishedAt: { seconds: 100n, nanos: 0 },
+        },
+        makeJob(804, protoTypes.JobState.RUNNING),
+      ],
+    });
+    await col1.waitFor((events) => events.some((e) => e.event === "test-timings"));
+    assert.equal(timingsCalls.length, 1);
+
+    const ac2 = new AbortController();
+    const col2 = new SseCollector(
+      registry.openEventStream(
+        runId,
+        new Request("http://localhost/runs/802/events", { signal: ac2.signal }),
+        client,
+      ),
+    );
+    await col2.waitFor((events) => events.some((e) => e.event === "test-timings"));
+    assert.equal(timingsCalls.length, 1, "late subscriber must use cached timings");
+    assert.deepEqual(col2.events.find((e) => e.event === "test-timings")?.data, {
+      jobId: "803",
+      report,
+    });
+
+    ac1.abort();
+    ac2.abort();
+    await Promise.all([col1.close(), col2.close()]);
     assert.equal(registry.brokerCount, 0);
   });
 });

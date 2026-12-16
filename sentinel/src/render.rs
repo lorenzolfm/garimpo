@@ -15,6 +15,12 @@ pub struct IssueDraft {
     pub labels: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Link {
+    pub label: String,
+    pub url: String,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Context<'c> {
     pub grafana_url: Option<&'c crate::config::GrafanaUrl>,
@@ -110,6 +116,65 @@ pub fn regression_comment_with_explanation(
     body.push_str(&links(finding, context));
     body.push_str(&footer(finding));
     finish(body, "")
+}
+
+#[must_use]
+pub fn quiet_comment(
+    fingerprint: crate::fingerprint::Fingerprint,
+    last_seen: time::OffsetDateTime,
+    close: bool,
+    now: time::OffsetDateTime,
+) -> String {
+    let hours = (now - last_seen).whole_hours().max(0);
+    let unit = if hours == 1 { "hour" } else { "hours" };
+    let closing = if close {
+        "Closing as completed; if it comes back, Sentinel will reopen it as a regression."
+    } else {
+        "Close this issue as completed if the problem is resolved."
+    };
+    let body = format!(
+        "**Quiet.** Not seen for {hours} {unit} (last seen {}). {closing}\n\n\
+         <sub>Filed by garimpo sentinel. Fingerprint {}.</sub>\n",
+        when(last_seen),
+        code(&fingerprint.to_string()),
+    );
+    finish(body, "")
+}
+
+#[must_use]
+pub fn explore_links(
+    evidence: &crate::finding::Evidence,
+    grafana_url: Option<&crate::config::GrafanaUrl>,
+    now: time::OffsetDateTime,
+) -> Vec<Link> {
+    let from = now - time::Duration::HOUR * 6;
+    let mut links: Vec<Link> = Vec::new();
+    if let Some(grafana) = grafana_url {
+        match evidence {
+            crate::finding::Evidence::Metric(metric) => links.push(Link {
+                label: "Open the query in Grafana Explore".to_owned(),
+                url: explore_url(grafana, &metric.datasource_uid, &metric.query, from, now),
+            }),
+            crate::finding::Evidence::Logs(logs) => {
+                links.push(Link {
+                    label: "Open the error lines in Grafana Explore".to_owned(),
+                    url: explore_url(grafana, &logs.datasource_uid, &logs.lines_query, from, now),
+                });
+                links.push(Link {
+                    label: "Open the error volume in Grafana Explore".to_owned(),
+                    url: explore_url(grafana, &logs.datasource_uid, &logs.volume_query, from, now),
+                });
+            },
+            crate::finding::Evidence::Alert(_) => {},
+        }
+    }
+    if let crate::finding::Evidence::Alert(alert) = evidence
+        && let Some(url) = &alert.generator_url
+        && is_safe_url(url)
+    {
+        links.push(Link { label: "Open the alert rule in Grafana".to_owned(), url: url.clone() });
+    }
+    links
 }
 
 fn triage_section(explanation: &crate::explain::Explanation) -> String {
@@ -336,48 +401,12 @@ fn label_list(labels: &[(String, String)]) -> String {
 }
 
 fn links(finding: &crate::finding::Finding, context: Context<'_>) -> String {
-    let from = context.now - time::Duration::HOUR * 6;
-    let mut lines: Vec<String> = Vec::new();
-    if let Some(grafana) = context.grafana_url {
-        match &finding.evidence {
-            crate::finding::Evidence::Metric(metric) => lines.push(format!(
-                "- [Open the query in Grafana Explore]({})",
-                explore_url(grafana, &metric.datasource_uid, &metric.query, from, context.now)
-            )),
-            crate::finding::Evidence::Logs(logs) => {
-                lines.push(format!(
-                    "- [Open the error lines in Grafana Explore]({})",
-                    explore_url(
-                        grafana,
-                        &logs.datasource_uid,
-                        &logs.lines_query,
-                        from,
-                        context.now
-                    )
-                ));
-                lines.push(format!(
-                    "- [Open the error volume in Grafana Explore]({})",
-                    explore_url(
-                        grafana,
-                        &logs.datasource_uid,
-                        &logs.volume_query,
-                        from,
-                        context.now
-                    )
-                ));
-            },
-            crate::finding::Evidence::Alert(_) => {},
-        }
-    }
-    if let crate::finding::Evidence::Alert(alert) = &finding.evidence
-        && let Some(url) = &alert.generator_url
-        && is_safe_url(url)
-    {
-        lines.push(format!("- [Open the alert rule in Grafana]({url})"));
-    }
-    if lines.is_empty() {
+    let items = explore_links(&finding.evidence, context.grafana_url, context.now);
+    if items.is_empty() {
         return String::new();
     }
+    let lines: Vec<String> =
+        items.into_iter().map(|link| format!("- [{}]({})", link.label, link.url)).collect();
     format!("\n#### Look closer\n\n{}\n", lines.join("\n"))
 }
 

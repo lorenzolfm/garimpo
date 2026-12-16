@@ -27,21 +27,29 @@ const _: () = assert!(
 
 pub(crate) struct WorkerGrpc {
     state: crate::state::AppState,
+    timings: features::nextest::Reports,
 }
 
 impl WorkerGrpc {
-    pub(crate) const fn new(state: crate::state::AppState) -> Self {
-        Self { state }
+    pub(crate) const fn new(
+        state: crate::state::AppState,
+        timings: features::nextest::Reports,
+    ) -> Self {
+        Self { state, timings }
     }
 }
 
 pub(crate) struct ControlGrpc {
     state: crate::state::AppState,
+    timings: features::nextest::Reports,
 }
 
 impl ControlGrpc {
-    pub(crate) const fn new(state: crate::state::AppState) -> Self {
-        Self { state }
+    pub(crate) const fn new(
+        state: crate::state::AppState,
+        timings: features::nextest::Reports,
+    ) -> Self {
+        Self { state, timings }
     }
 }
 
@@ -788,11 +796,13 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     const HEARTBEAT_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(4);
     const RENEW_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const RELEASE_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const STREAM_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(
         1 + STREAM_LOGS_CHUNKS_MAX.div_ceil(database::queries::ci_runs::LOG_CHUNKS_APPEND_MAX),
     );
     const REPORT_EVAL_JOBS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const COMPLETE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const REPORT_RUN_FLAKE_CHECKS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const QUERY_MISSING_PATHS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const UPLOAD_NAR_TRANSACTIONS: database::Budget = database::Budget::of(3);
 
@@ -1110,6 +1120,49 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         .await
     }
 
+    async fn release_lease(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ReleaseLeaseRequest>,
+    ) -> Result<tonic::Response<crate::proto::ReleaseLeaseResponse>, tonic::Status> {
+        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let request = request.into_inner();
+        let job_id = database::types::JobId::try_from(request.job_id)
+            .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
+        let span = tracing::info_span!(
+            "release_lease",
+            worker_id = *worker.id,
+            job_id = *job_id,
+            run_id = tracing::field::Empty,
+            project = tracing::field::Empty,
+        );
+        async move {
+            let lease_id = database::types::LeaseId::try_from(request.lease_id)
+                .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
+            match features::ci_runs::release_lease(
+                &self.state.database,
+                worker.id,
+                job_id,
+                lease_id,
+            )
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?
+            {
+                database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, run }
+                | database::queries::ci_runs::ReleaseLeaseOutcome::WorkerLost {
+                    job, run, ..
+                } => Ok(tonic::Response::new(crate::proto::ReleaseLeaseResponse {
+                    job: Some(proto_job(&job)),
+                    run: Some(proto_run(&run)),
+                })),
+                database::queries::ci_runs::ReleaseLeaseOutcome::StaleLease => {
+                    Err(tonic::Status::failed_precondition("stale or inactive job lease"))
+                },
+            }
+        }
+        .instrument(span)
+        .await
+    }
+
     async fn stream_logs(
         &self,
         request: tonic::Request<crate::grpc::whole::WholeStream<crate::proto::StreamLogsRequest>>,
@@ -1353,6 +1406,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             {
                 database::queries::ci_runs::CompleteJobOutcome::Completed { job, run, .. }
                 | database::queries::ci_runs::CompleteJobOutcome::Requeued { job, run } => {
+                    if job.lifecycle.is_terminal() {
+                        self.timings.job_finished(job.id, job.attempt);
+                    }
                     Ok(tonic::Response::new(crate::proto::CompleteJobResponse {
                         job: Some(proto_job(&job)),
                         run: Some(proto_run(&run)),
@@ -1365,6 +1421,33 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         }
         .instrument(span)
         .await
+    }
+
+    async fn report_run_flake_checks(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ReportRunFlakeChecksRequest>,
+    ) -> Result<tonic::Response<crate::proto::ReportRunFlakeChecksResponse>, tonic::Status> {
+        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let request = request.into_inner();
+        let job_id = database::types::JobId::try_from(request.job_id)
+            .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
+        let lease_id = database::types::LeaseId::try_from(request.lease_id)
+            .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
+        let observed = request.root_flake_has_x86_64_linux_checks.ok_or_else(|| {
+            tonic::Status::invalid_argument("root_flake_has_x86_64_linux_checks is required")
+        })?;
+        let outcome = features::ci_runs::report_run_flake_checks(
+            &self.state.database,
+            worker.id,
+            job_id,
+            lease_id,
+            observed,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        let updated =
+            matches!(outcome, database::queries::ci_runs::ReportRunFlakeChecksOutcome::Updated);
+        Ok(tonic::Response::new(crate::proto::ReportRunFlakeChecksResponse { updated }))
     }
 
     async fn query_missing_paths(
@@ -1744,6 +1827,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const RERUN_JOB_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const WATCH_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const STREAM_JOB_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const GET_JOB_TEST_TIMINGS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const GET_PROJECT_PERFORMANCE_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_INSIGHTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
 
@@ -2438,6 +2522,48 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         }
         .instrument(span)
         .await
+    }
+
+    async fn get_job_test_timings(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetJobTestTimingsRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetJobTestTimingsResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let job_id = database::types::JobId::try_from(request.job_id)
+            .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
+        let attempt = i16::try_from(request.attempt)
+            .ok()
+            .and_then(|value| database::types::NonNegativeSmallint::try_from(value).ok())
+            .ok_or_else(|| tonic::Status::invalid_argument("attempt is out of range"))?;
+        let suites = self
+            .timings
+            .for_job(job_id, attempt)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let report = (!suites.is_empty()).then(|| crate::proto::JobTestTimings {
+            attempt: request.attempt,
+            suites: suites
+                .iter()
+                .map(|suite| crate::proto::NextestSuite {
+                    test_count: suite.test_count,
+                    total_ms: suite.total_ms,
+                    slowest: suite
+                        .slowest
+                        .iter()
+                        .map(|test| crate::proto::SlowTest {
+                            name: test.name.clone(),
+                            ms: test.ms,
+                            main_ms: test.main_ms,
+                        })
+                        .collect(),
+                    last: suite.last.as_ref().map(|test| crate::proto::FinalTest {
+                        name: test.name.clone(),
+                        alone_ms: test.alone_ms,
+                    }),
+                })
+                .collect(),
+        });
+        Ok(tonic::Response::new(crate::proto::GetJobTestTimingsResponse { report }))
     }
 
     async fn stream_job_logs(

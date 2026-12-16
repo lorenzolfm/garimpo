@@ -1,17 +1,277 @@
-import { grpcProblem, listWorkers, workerView } from "$lib/server/ci";
-import type { PageServerLoad } from "./$types";
+import {
+  PAIRING_TTL_DEFAULT,
+  parseLabelsInput,
+  parseMachineName,
+  parseMaxConcurrency,
+  parsePairingTtlSeconds,
+} from "$lib/machines";
+import {
+  createPairingToken,
+  grpcCode,
+  grpcProblem,
+  listWorkers,
+  parseId,
+  revokeWorker,
+  updateWorker,
+  workerView,
+} from "$lib/server/ci";
+import { grpcStatusToHttp } from "$lib/server/grpc";
+import { fail } from "@sveltejs/kit";
+import type { Actions, PageServerLoad } from "./$types";
 
-export const load: PageServerLoad = async ({ depends }) => {
+export const load: PageServerLoad = async ({ depends, url }) => {
   depends("garimpo:machines");
+  const controls = {
+    pair: url.searchParams.has("pair") || url.searchParams.has("dismiss"),
+    edit: url.searchParams.get("edit"),
+    revoke: url.searchParams.get("revoke"),
+  };
   try {
     const workers = await listWorkers();
     return {
       pageTitle: "Machines",
+      controls,
       workers: workers.map(workerView),
       problem: null,
     };
   } catch (caught) {
     console.error("ListWorkers failed:", caught);
-    return { pageTitle: "Machines", workers: [], problem: grpcProblem(caught) };
+    return { pageTitle: "Machines", controls, workers: [], problem: grpcProblem(caught) };
   }
 };
+
+function text(form: FormData, name: string): string {
+  const value = form.get(name);
+  return typeof value === "string" ? value : "";
+}
+
+function errorStatus(caught: unknown): number {
+  const code = grpcCode(caught);
+  return code === null ? 502 : grpcStatusToHttp(code);
+}
+
+export const actions = {
+  pair: async ({ request }) => {
+    const form = await request.formData();
+    const rawMachineName = text(form, "machineName");
+    const rawLabels = form.get("labels");
+    const rawTtl = form.has("ttl") ? text(form, "ttl") : PAIRING_TTL_DEFAULT;
+    const values = {
+      machineName: rawMachineName,
+      labels: text(form, "labels"),
+      ttl: rawTtl,
+    };
+
+    const parsedName = parseMachineName(rawMachineName);
+    if (!parsedName.ok) {
+      return fail(400, {
+        action: "pair" as const,
+        ok: false as const,
+        problem: parsedName.problem,
+        values,
+      });
+    }
+    const parsedLabels = parseLabelsInput(rawLabels ?? "");
+    if (!parsedLabels.ok) {
+      return fail(400, {
+        action: "pair" as const,
+        ok: false as const,
+        problem: parsedLabels.problem,
+        values,
+      });
+    }
+    const parsedTtl = parsePairingTtlSeconds(rawTtl);
+    if (!parsedTtl.ok) {
+      return fail(400, {
+        action: "pair" as const,
+        ok: false as const,
+        problem: parsedTtl.problem,
+        values,
+      });
+    }
+
+    try {
+      const pairing = await createPairingToken({
+        machineName: parsedName.value,
+        labels: parsedLabels.value,
+        ttlSeconds: parsedTtl.value,
+      });
+      return {
+        action: "pair" as const,
+        ok: true as const,
+        pairing,
+      };
+    } catch (caught) {
+      console.error("CreatePairingToken failed:", caught);
+      return fail(errorStatus(caught), {
+        action: "pair" as const,
+        ok: false as const,
+        problem: grpcProblem(caught),
+        values,
+      });
+    }
+  },
+
+  togglePause: async ({ request }) => {
+    const form = await request.formData();
+    const rawWorkerId = text(form, "workerId");
+    const workerId = parseId(rawWorkerId);
+    if (workerId === null) {
+      return fail(400, {
+        action: "togglePause" as const,
+        ok: false as const,
+        workerId: rawWorkerId,
+        problem: "Invalid worker id.",
+      });
+    }
+    const rawPaused = text(form, "paused");
+    if (rawPaused !== "true" && rawPaused !== "false") {
+      return fail(400, {
+        action: "togglePause" as const,
+        ok: false as const,
+        workerId: rawWorkerId,
+        problem: "Invalid pause target state.",
+      });
+    }
+    try {
+      const updated = await updateWorker({ workerId, paused: rawPaused === "true" });
+      return {
+        action: "togglePause" as const,
+        ok: true as const,
+        worker: workerView(updated),
+      };
+    } catch (caught) {
+      console.error("UpdateWorker (togglePause) failed:", caught);
+      return fail(errorStatus(caught), {
+        action: "togglePause" as const,
+        ok: false as const,
+        workerId: rawWorkerId,
+        problem: grpcProblem(caught),
+      });
+    }
+  },
+
+  drain: async ({ request }) => {
+    const form = await request.formData();
+    const rawWorkerId = text(form, "workerId");
+    const workerId = parseId(rawWorkerId);
+    if (workerId === null) {
+      return fail(400, {
+        action: "drain" as const,
+        ok: false as const,
+        workerId: rawWorkerId,
+        problem: "Invalid worker id.",
+      });
+    }
+    try {
+      const updated = await updateWorker({ workerId, drain: true });
+      return {
+        action: "drain" as const,
+        ok: true as const,
+        worker: workerView(updated),
+      };
+    } catch (caught) {
+      console.error("UpdateWorker (drain) failed:", caught);
+      return fail(errorStatus(caught), {
+        action: "drain" as const,
+        ok: false as const,
+        workerId: rawWorkerId,
+        problem: grpcProblem(caught),
+      });
+    }
+  },
+
+  update: async ({ request }) => {
+    const form = await request.formData();
+    const rawWorkerId = text(form, "workerId");
+    const rawMaxConcurrency = text(form, "maxConcurrency");
+    const rawLabels = form.get("labels");
+    const values = {
+      maxConcurrency: rawMaxConcurrency,
+      originalSlots: text(form, "originalSlots"),
+      originalLabels: text(form, "originalLabels"),
+      labels: text(form, "labels"),
+    };
+
+    const workerId = parseId(rawWorkerId);
+    if (workerId === null) {
+      return fail(400, {
+        action: "update" as const,
+        ok: false as const,
+        workerId: rawWorkerId,
+        problem: "Invalid worker id.",
+        fieldErrors: {} as { maxConcurrency?: string; labels?: string },
+        values,
+      });
+    }
+
+    const parsedSlots = parseMaxConcurrency(rawMaxConcurrency);
+    const parsedLabels = parseLabelsInput(rawLabels);
+    if (!parsedSlots.ok || !parsedLabels.ok) {
+      const fieldErrors = {
+        maxConcurrency: parsedSlots.ok ? undefined : parsedSlots.problem,
+        labels: parsedLabels.ok ? undefined : parsedLabels.problem,
+      };
+      const problem = "Check the worker settings below.";
+      return fail(400, {
+        action: "update" as const,
+        ok: false as const,
+        workerId: rawWorkerId,
+        problem,
+        fieldErrors,
+        values,
+      });
+    }
+
+    try {
+      const maxConcurrency =
+        form.get("originalSlots") === String(parsedSlots.value) ? undefined : parsedSlots.value;
+      const labels =
+        form.get("originalLabels") === parsedLabels.value.join(", ")
+          ? undefined
+          : parsedLabels.value;
+      const updated = await updateWorker({ workerId, maxConcurrency, labels });
+      return { action: "update" as const, ok: true as const, worker: workerView(updated) };
+    } catch (caught) {
+      console.error("UpdateWorker (update) failed:", caught);
+      return fail(errorStatus(caught), {
+        action: "update" as const,
+        ok: false as const,
+        workerId: rawWorkerId,
+        problem: grpcProblem(caught),
+        fieldErrors: {} as { maxConcurrency?: string; labels?: string },
+        values,
+      });
+    }
+  },
+
+  revoke: async ({ request }) => {
+    const form = await request.formData();
+    const rawWorkerId = text(form, "workerId");
+    const workerId = parseId(rawWorkerId);
+    if (workerId === null) {
+      return fail(400, {
+        action: "revoke" as const,
+        ok: false as const,
+        workerId: rawWorkerId,
+        problem: "Invalid worker id.",
+      });
+    }
+    try {
+      const revoked = await revokeWorker(workerId);
+      return {
+        action: "revoke" as const,
+        ok: true as const,
+        worker: workerView(revoked),
+      };
+    } catch (caught) {
+      console.error("RevokeWorker failed:", caught);
+      return fail(errorStatus(caught), {
+        action: "revoke" as const,
+        ok: false as const,
+        workerId: rawWorkerId,
+        problem: grpcProblem(caught),
+      });
+    }
+  },
+} satisfies Actions;

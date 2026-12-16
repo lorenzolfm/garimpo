@@ -12,13 +12,13 @@ const ADMIN: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
 
 const OUTBOX: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
     "outbox",
-    std::num::NonZeroU16::new(10).unwrap(),
+    std::num::NonZeroU16::new(12).unwrap(),
     database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
 );
 
 const CRONS: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
     "crons",
-    std::num::NonZeroU16::new(8).unwrap(),
+    std::num::NonZeroU16::new(9).unwrap(),
     database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
 );
 
@@ -150,9 +150,11 @@ const _: () = assert!(all_checkouts_under(&ALL, crate::shutdown::WAIT_MIN));
 
 const _: () = assert!(garimpo::outbox::SLOTS_MAX * 2 <= OUTBOX.connections_max().get());
 
+const LEADER_REAPER_CONNECTIONS: usize = 1;
+
 #[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
 const _: () = assert!(
-    garimpo::crons::CRONS.len() + garimpo::cron::CONNECTIONS_EXTRA
+    garimpo::crons::CRONS.len() + garimpo::cron::CONNECTIONS_EXTRA + LEADER_REAPER_CONNECTIONS
         <= CRONS.connections_max().get() as usize
 );
 
@@ -234,10 +236,10 @@ mod tests {
             ]),
             Some(12)
         );
-        assert_eq!(crate::databases::connections_total(&crate::databases::SERVED), Some(30));
+        assert_eq!(crate::databases::connections_total(&crate::databases::SERVED), Some(33));
         let overflow = [pool("a", database_runtime::CONNECTIONS_MAX, 1); 65];
         assert_eq!(crate::databases::connections_total(&overflow), None);
-        assert_eq!(crate::databases::CONNECTIONS_REQUIRED, 67);
+        assert_eq!(crate::databases::CONNECTIONS_REQUIRED, 73);
     }
 
     #[test]

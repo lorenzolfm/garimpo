@@ -3,46 +3,14 @@ import {
   CHALLENGE_BYTES,
   CLIENT_DATA_BYTES_MAX,
   PASSKEY_NAME_MAX_CHARS,
-  buildPasskeyStepUpProof,
-  buildPasswordStepUpProof,
   finishAddPasskey,
   isPlainObject,
   parseBase64UrlField,
-  parsePasskeyAssertion,
-  parseSecondFactorFields,
+  parseStepUpProof,
 } from "$lib/server/auth";
 import { describeGrpcError, grpcStatusToHttp } from "$lib/server/grpc";
 import { json } from "@sveltejs/kit";
 import type { RequestHandler } from "./$types";
-
-function parseStepUp(stepUp: unknown) {
-  if (!isPlainObject(stepUp)) {
-    return { error: "Step-up verification is required." as const };
-  }
-  if (stepUp.kind === "password") {
-    if (typeof stepUp.password !== "string" || stepUp.password.length === 0) {
-      return { error: "Current password is required." as const };
-    }
-    const kindRaw = stepUp.secondFactorKind ?? "none";
-    const codeRaw = stepUp.secondFactorCode ?? "";
-    if (typeof kindRaw !== "string" || typeof codeRaw !== "string") {
-      return { error: "Invalid second factor payload." as const };
-    }
-    const parsedFactor = parseSecondFactorFields(kindRaw, codeRaw, { allowNone: true });
-    if (!parsedFactor.ok) {
-      return { error: parsedFactor.error };
-    }
-    return { proof: buildPasswordStepUpProof(stepUp.password, parsedFactor.value) };
-  }
-  if (stepUp.kind === "passkey") {
-    const parsedAssertion = parsePasskeyAssertion(stepUp.assertion);
-    if (!parsedAssertion.ok) {
-      return { error: parsedAssertion.error };
-    }
-    return { proof: buildPasskeyStepUpProof(parsedAssertion.assertion) };
-  }
-  return { error: "Invalid step-up verification method." as const };
-}
 
 export const POST: RequestHandler = async ({ request, locals }) => {
   if (locals.session?.status !== "authenticated") {
@@ -100,8 +68,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     return json({ error: attestationObject.error }, { status: 400 });
   }
 
-  const parsedProof = parseStepUp(body.stepUp);
-  if ("error" in parsedProof) {
+  const parsedProof = parseStepUpProof(body.stepUp);
+  if (!parsedProof.ok) {
     return json({ error: parsedProof.error }, { status: 400 });
   }
 

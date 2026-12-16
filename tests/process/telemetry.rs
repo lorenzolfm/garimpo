@@ -7,6 +7,8 @@ const CRON_SLOT: &str = "cron slot";
 
 const OUTBOX_CLAIM: &str = "outbox claim";
 
+const CI_LEASE_REAP: &str = "ci lease reap";
+
 fn traces_of(
     spans: &[(
         opentelemetry_proto::tonic::resource::v1::Resource,
@@ -26,6 +28,7 @@ fn background_traces(
 ) -> std::collections::BTreeSet<Vec<u8>> {
     let mut traces = traces_of(spans, CRON_SLOT);
     traces.extend(traces_of(spans, OUTBOX_CLAIM));
+    traces.extend(traces_of(spans, CI_LEASE_REAP));
     traces
 }
 
@@ -523,8 +526,8 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "expire-passkey-challenges",
         "expire-totp-enrolments",
         "prune-cron-runs",
-        "reap-ci-leases",
         "reflect-insights",
+        "sentinel-sweep",
     ];
     switcher.on(&keys).await.unwrap();
     let booted =
@@ -600,6 +603,19 @@ async fn otlp_logs_off_leaves_the_rest() {
 const ADMIN_EMAIL: &str = "the-admin@example.com";
 const WRONG_PASSWORD: &str = "the-wrong-password-of-the-admin";
 const NEW_PASSWORD: &str = "the-new-password-of-the-admin";
+
+fn contains_totp_code(text: &str, codes: [&str; 2]) -> bool {
+    text.split(|c: char| !c.is_alphanumeric()).any(|word| codes.contains(&word))
+}
+
+#[test]
+fn totp_codes_are_detected_as_values_in_telemetry() {
+    let codes = ["578908", "012345"];
+    let metadata = "20:21:04.578908Z trace_id=4bf92f3577b34da6a3ce929d0e012345";
+    assert!(!contains_totp_code(metadata, codes));
+    assert!(contains_totp_code("totp_code=\"578908\"", codes));
+    assert!(contains_totp_code("received code 012345", codes));
+}
 
 #[tokio::test]
 async fn no_admin_password_token_or_email_is_exported_or_written() {
@@ -687,11 +703,16 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
     ended.well();
     let mut secrets =
         vec![ADMIN_EMAIL, "someone-else", password, WRONG_PASSWORD, NEW_PASSWORD, &token];
-    secrets.extend([uri.as_str(), &base32, &confirming, &signing_in, &totp_token]);
+    secrets.extend([uri.as_str(), &base32, &totp_token]);
     secrets.extend(codes.recovery_codes.iter().map(String::as_str));
-    for secret in &secrets {
-        assert!(!ended.stdout.contains(secret), "{secret} on stdout");
-    }
+    let totp_codes = [confirming.as_str(), signing_in.as_str()];
+    let assert_redacted = |text: &str, output: &str| {
+        for secret in &secrets {
+            assert!(!text.contains(secret), "admin secret in {output}");
+        }
+        assert!(!contains_totp_code(text, totp_codes), "TOTP code in {output}");
+    };
+    assert_redacted(&ended.stdout, "stdout");
     let requests = collector.spans();
     let methods: std::collections::BTreeSet<_> = requests
         .iter()
@@ -701,8 +722,13 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
     assert_eq!(methods.len(), 7, "{methods:?}");
     for export in collector.exports() {
         let bytes = String::from_utf8_lossy(&export.bytes);
-        for secret in &secrets {
-            assert!(!bytes.contains(secret), "{secret} in {}", export.path);
+        assert_redacted(&bytes, &export.path);
+        if totp_codes.iter().any(|code| bytes.contains(code)) {
+            assert!(
+                !contains_totp_code(&export.decoded_fields(), totp_codes),
+                "TOTP code in {}",
+                export.path
+            );
         }
     }
 }
@@ -1128,6 +1154,209 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
             512,
         )])
     );
+}
+
+#[tokio::test]
+async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects() {
+    let mut booted = crate::booted::Booted::start_on_its_own(
+        "report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects",
+        &[],
+    )
+    .await;
+
+    let channel = booted.channel().await;
+    let mut control =
+        crate::proto::control_service_client::ControlServiceClient::new(channel.clone());
+    let mut worker_client = crate::proto::worker_service_client::WorkerServiceClient::new(channel);
+
+    let issued = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: Vec::new(),
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: issued.token,
+            name: "flake-worker-1".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8_192,
+                disk_free_mib: 50_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: false,
+                podman: false,
+                docker: false,
+                attic: false,
+            }),
+            labels: vec!["nix".to_owned()],
+            max_concurrency: 2,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "flake-rpc".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "flake-rpc".to_owned(),
+            github_repo_id: 207_001,
+            installation_id: 207_002,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: vec!["nix".to_owned()],
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let triggered = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "flake-check".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: vec!["nix".to_owned()],
+                spec_json: "{}".to_owned(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let run_id = triggered.run.unwrap().id;
+
+    let leased = worker_client
+        .lease_job(bearer_rpc(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    let job_id = leased.job.unwrap().id;
+    worker_client
+        .renew_lease(bearer_rpc(
+            crate::proto::RenewLeaseRequest {
+                job_id,
+                lease_id: leased.lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+    let completed = worker_client
+        .complete_job(bearer_rpc(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id: leased.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+                stats: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .run
+        .unwrap();
+
+    let missing = worker_client
+        .report_run_flake_checks(bearer_rpc(
+            crate::proto::ReportRunFlakeChecksRequest {
+                job_id,
+                lease_id: leased.lease_id,
+                root_flake_has_x86_64_linux_checks: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), tonic::Code::InvalidArgument);
+
+    let first_report = worker_client
+        .report_run_flake_checks(bearer_rpc(
+            crate::proto::ReportRunFlakeChecksRequest {
+                job_id,
+                lease_id: leased.lease_id,
+                root_flake_has_x86_64_linux_checks: Some(false),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(first_report.updated);
+
+    let duplicate_report = worker_client
+        .report_run_flake_checks(bearer_rpc(
+            crate::proto::ReportRunFlakeChecksRequest {
+                job_id,
+                lease_id: leased.lease_id,
+                root_flake_has_x86_64_linux_checks: Some(true),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!duplicate_report.updated);
+
+    let listed = control
+        .list_projects(crate::proto::ListProjectsRequest { limit: Some(10) })
+        .await
+        .unwrap()
+        .into_inner();
+    let found = listed.projects.into_iter().find(|item| item.id == project.id).unwrap();
+    assert_eq!(found.last_run_has_x86_64_linux_checks, Some(false));
+
+    let fetched = control
+        .get_run(crate::proto::GetRunRequest { run_id })
+        .await
+        .unwrap()
+        .into_inner()
+        .run
+        .unwrap();
+    assert_eq!(fetched.version, completed.version + 1);
+    assert_eq!(fetched.root_flake_has_x86_64_linux_checks, Some(false));
+
+    booted.terminate().await.well();
 }
 
 #[tokio::test]

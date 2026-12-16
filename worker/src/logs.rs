@@ -166,8 +166,8 @@ impl<'a> BoundedLogRecorder<'a> {
             return;
         }
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.budget.tail_bytes() > 0 {
-            append_tail(&mut state.tail, &data, self.budget.tail_bytes());
+        if let Some(limit) = std::num::NonZeroUsize::new(self.budget.tail_bytes()) {
+            append_tail(&mut state.tail, &data, limit);
         }
 
         let data_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
@@ -225,21 +225,27 @@ impl<'a> BoundedLogRecorder<'a> {
     }
 }
 
-fn append_tail(tail: &mut std::collections::VecDeque<u8>, data: &[u8], limit: usize) {
-    if limit == 0 {
+pub(crate) fn append_tail(
+    tail: &mut std::collections::VecDeque<u8>,
+    data: &[u8],
+    limit: std::num::NonZeroUsize,
+) {
+    let limit = limit.get();
+    assert!(tail.len() <= limit, "tail buffer exceeded its bound before append");
+    if data.is_empty() {
         return;
     }
     if data.len() >= limit {
         tail.clear();
         tail.extend(&data[data.len() - limit..]);
-        return;
+    } else {
+        let overflow = tail.len().saturating_add(data.len()).saturating_sub(limit);
+        if overflow > 0 {
+            drop(tail.drain(..overflow));
+        }
+        tail.extend(data);
     }
-    let overflow = tail.len().saturating_add(data.len()).saturating_sub(limit);
-    if overflow > 0 {
-        drop(tail.drain(..overflow));
-    }
-    tail.extend(data);
-    assert!(tail.len() <= limit);
+    assert!(tail.len() <= limit, "tail buffer exceeded its bound after append");
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -400,5 +406,23 @@ mod tests {
             String::from_utf8(combined).unwrap(),
             "ALLOWED=visible_value\nLEAK_ERR=[REDACTED]\nSECRET=[REDACTED]\nHOST_USER=unset\n",
         );
+    }
+
+    #[test]
+    fn append_tail_enforces_limit_across_empty_overflow_and_large_chunks() {
+        let limit = std::num::NonZeroUsize::new(5).unwrap();
+        let mut tail = std::collections::VecDeque::new();
+
+        crate::logs::append_tail(&mut tail, b"", limit);
+        assert!(tail.is_empty());
+
+        crate::logs::append_tail(&mut tail, b"abc", limit);
+        assert_eq!(tail.iter().copied().collect::<Vec<_>>(), b"abc");
+
+        crate::logs::append_tail(&mut tail, b"defg", limit);
+        assert_eq!(tail.iter().copied().collect::<Vec<_>>(), b"cdefg");
+
+        crate::logs::append_tail(&mut tail, b"0123456789", limit);
+        assert_eq!(tail.iter().copied().collect::<Vec<_>>(), b"56789");
     }
 }

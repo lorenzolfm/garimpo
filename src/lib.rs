@@ -5,6 +5,7 @@ pub mod github;
 pub mod messages;
 pub mod metrics;
 pub mod outbox;
+pub mod reaper;
 pub mod sentinel;
 pub mod watch;
 

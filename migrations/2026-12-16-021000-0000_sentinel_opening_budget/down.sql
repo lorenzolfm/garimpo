@@ -1,0 +1,3 @@
+DROP INDEX outbox_live_action_delivery;
+
+DROP INDEX sentinel_actions_completed_openings;

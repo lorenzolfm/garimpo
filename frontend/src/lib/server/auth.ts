@@ -1,3 +1,15 @@
+import {
+  GRANT_PERMISSION_METHOD,
+  LIST_CRONS_METHOD,
+  LIST_PERMISSIONS_METHOD,
+  PERMISSIONED_ADMIN_METHODS,
+  REVOKE_PERMISSION_METHOD,
+  SET_CRON_ENABLED_METHOD,
+  isPermissionedAdminMethod,
+  isValidAdminPublicId,
+  type PermissionExpiryInput,
+  type PermissionedAdminMethod,
+} from "$lib/permissions";
 import type {
   BeginAddPasskeyResponse,
   BeginPasskeySignInResponse,
@@ -22,9 +34,16 @@ export const ADMIN_TIMEOUT_MS = 30_000;
 export const MUST_CHANGE_PASSWORD_MESSAGE =
   "the password is the one the admin was made with: change it first";
 export const TOTP_ON_MESSAGE = "TOTP is on: remove it to enrol again";
-export const SET_CRON_ENABLED_METHOD = "/garimpo.admin.v1.AdminService/SetCronEnabled";
-export const LIST_CRONS_METHOD = "/garimpo.admin.v1.AdminService/ListCrons";
-export const LIST_PERMISSIONS_METHOD = "/garimpo.admin.v1.AdminService/ListPermissions";
+export {
+  GRANT_PERMISSION_METHOD,
+  LIST_CRONS_METHOD,
+  LIST_PERMISSIONS_METHOD,
+  PERMISSIONED_ADMIN_METHODS,
+  REVOKE_PERMISSION_METHOD,
+  SET_CRON_ENABLED_METHOD,
+  type PermissionExpiryInput,
+  type PermissionedAdminMethod,
+};
 
 export const MIN_PASSWORD_LENGTH = 15;
 export const MAX_PASSWORD_BYTES = 1024;
@@ -186,7 +205,7 @@ export function clearSessionCookie(cookies: Cookies, url: URL, request: Request)
   });
 }
 
-export function safeRedirectTarget(next: unknown, fallback = "/admin"): string {
+export function safeRedirectTarget(next: unknown, fallback = "/"): string {
   invariant(
     fallback.startsWith("/") && !fallback.startsWith("//"),
     "redirect fallback must be a relative path",
@@ -337,6 +356,52 @@ export function buildPasskeyStepUpProof(assertion: PasskeyAssertion): StepUpProo
       passkey: assertion,
     },
   };
+}
+
+export function parseStepUpProof(
+  stepUp: unknown,
+): { ok: true; proof: StepUpProof } | { ok: false; error: string } {
+  if (!isPlainObject(stepUp)) {
+    return { ok: false, error: "Step-up verification is required." };
+  }
+  if (stepUp.kind === "password") {
+    if (typeof stepUp.password !== "string" || stepUp.password.length === 0) {
+      return { ok: false, error: "Current password is required." };
+    }
+    if (Buffer.byteLength(stepUp.password, "utf8") > MAX_PASSWORD_BYTES) {
+      return { ok: false, error: `Current password must be at most ${MAX_PASSWORD_BYTES} bytes.` };
+    }
+    const kindRaw = stepUp.secondFactorKind ?? "none";
+    const codeRaw = stepUp.secondFactorCode ?? "";
+    if (typeof kindRaw !== "string" || typeof codeRaw !== "string") {
+      return { ok: false, error: "Invalid second factor payload." };
+    }
+    const parsedFactor = parseSecondFactorFields(kindRaw, codeRaw, { allowNone: true });
+    if (!parsedFactor.ok) {
+      return { ok: false, error: parsedFactor.error };
+    }
+    return { ok: true, proof: buildPasswordStepUpProof(stepUp.password, parsedFactor.value) };
+  }
+  if (stepUp.kind === "passkey") {
+    const parsedAssertion = parsePasskeyAssertion(stepUp.assertion);
+    if (!parsedAssertion.ok) {
+      return { ok: false, error: parsedAssertion.error };
+    }
+    return { ok: true, proof: buildPasskeyStepUpProof(parsedAssertion.assertion) };
+  }
+  return { ok: false, error: "Invalid step-up verification method." };
+}
+
+function dateToTimestamp(date: Date): Timestamp {
+  const ms = date.getTime();
+  invariant(Number.isFinite(ms), "dateToTimestamp requires a valid Date");
+  const seconds = Math.floor(ms / 1_000);
+  const nanos = (ms - seconds * 1_000) * 1_000_000;
+  invariant(
+    Number.isInteger(nanos) && nanos >= 0 && nanos < 1_000_000_000,
+    "dateToTimestamp produced out-of-range nanos",
+  );
+  return { seconds: BigInt(seconds), nanos };
 }
 
 export function timestampToIso(timestamp?: Timestamp): string | null {
@@ -590,6 +655,19 @@ export async function confirmTotp(
   return response.recoveryCodes;
 }
 
+export async function verifyStepUp(token: string, proof: StepUpProof): Promise<void> {
+  const client = admin();
+  await unary(
+    client,
+    client.verifyStepUp,
+    { proof },
+    {
+      metadata: authMetadata(token),
+      timeoutMs: ADMIN_TIMEOUT_MS,
+    },
+  );
+}
+
 export async function removeTotp(token: string, proof: StepUpProof): Promise<void> {
   const client = admin();
   await unary(
@@ -717,6 +795,7 @@ function summarizePermission(permission: Permission, nowMs: number): PermissionS
     status = { kind: "active" };
   }
 
+  invariant(permission.method.length > 0, "ListPermissions returned an empty method");
   return {
     method: permission.method,
     grantedAt: timestampToIso(permission.grantedAt),
@@ -725,11 +804,70 @@ function summarizePermission(permission: Permission, nowMs: number): PermissionS
   };
 }
 
+export async function grantPermission(
+  token: string,
+  publicId: string,
+  method: PermissionedAdminMethod,
+  expiry: PermissionExpiryInput,
+  proof: StepUpProof,
+): Promise<void> {
+  invariant(isValidAdminPublicId(publicId), "grantPermission requires a valid UUIDv7 publicId");
+  invariant(isPermissionedAdminMethod(method), "grantPermission requires a permissioned method");
+  invariant(proof.by.oneofKind !== undefined, "grantPermission requires a step-up proof");
+  const client = admin();
+  let protoExpiry:
+    | { oneofKind: "never"; never: Record<string, never> }
+    | { oneofKind: "expiresAt"; expiresAt: Timestamp };
+  switch (expiry.kind) {
+    case "never":
+      protoExpiry = { oneofKind: "never", never: {} };
+      break;
+    case "expires_at":
+      protoExpiry = { oneofKind: "expiresAt", expiresAt: dateToTimestamp(expiry.expiresAt) };
+      break;
+    default:
+      assertNever(expiry);
+  }
+  await unary(
+    client,
+    client.grantPermission,
+    {
+      publicId,
+      method,
+      expiry: protoExpiry,
+      proof,
+    },
+    { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
+  );
+}
+
+export async function revokePermission(
+  token: string,
+  publicId: string,
+  method: PermissionedAdminMethod,
+  proof: StepUpProof,
+): Promise<void> {
+  invariant(isValidAdminPublicId(publicId), "revokePermission requires a valid UUIDv7 publicId");
+  invariant(isPermissionedAdminMethod(method), "revokePermission requires a permissioned method");
+  invariant(proof.by.oneofKind !== undefined, "revokePermission requires a step-up proof");
+  const client = admin();
+  await unary(
+    client,
+    client.revokePermission,
+    {
+      publicId,
+      method,
+      proof,
+    },
+    { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
+  );
+}
+
 export async function listPermissions(
   token: string,
   publicId: string,
 ): Promise<PermissionListResult> {
-  invariant(publicId.length > 0, "listPermissions requires non-empty publicId");
+  invariant(isValidAdminPublicId(publicId), "listPermissions requires a valid UUIDv7 publicId");
   const client = admin();
   const metadata = authMetadata(token);
   const nowMs = Date.now();

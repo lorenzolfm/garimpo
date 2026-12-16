@@ -11,9 +11,11 @@ service WorkerService {
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
   rpc LeaseJob(LeaseJobRequest) returns (LeaseJobResponse);
   rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
+  rpc ReleaseLease(ReleaseLeaseRequest) returns (ReleaseLeaseResponse);
   rpc StreamLogs(stream StreamLogsRequest) returns (StreamLogsResponse);
   rpc ReportEvalJobs(ReportEvalJobsRequest) returns (ReportEvalJobsResponse);
   rpc CompleteJob(CompleteJobRequest) returns (CompleteJobResponse);
+  rpc ReportRunFlakeChecks(ReportRunFlakeChecksRequest) returns (ReportRunFlakeChecksResponse);
   rpc QueryMissingPaths(QueryMissingPathsRequest) returns (QueryMissingPathsResponse);
   rpc UploadNar(stream UploadNarRequest) returns (UploadNarResponse);
 }
@@ -80,6 +82,16 @@ message RenewLeaseRequest {
 message RenewLeaseResponse {
   google.protobuf.Timestamp lease_expires_at = 1;
   bool cancel_requested = 2;
+}
+
+message ReleaseLeaseRequest {
+  int64 job_id = 1;
+  int64 lease_id = 2;
+}
+
+message ReleaseLeaseResponse {
+  Job job = 1;
+  Run run = 2;
 }
 
 message StreamLogsRequest {
@@ -166,6 +178,18 @@ message CompleteJobRequest {
 message CompleteJobResponse {
   Job job = 1;
   Run run = 2;
+}
+
+message ReportRunFlakeChecksRequest {
+  reserved 1;
+  reserved "run_id";
+  optional bool root_flake_has_x86_64_linux_checks = 2;
+  int64 job_id = 3;
+  int64 lease_id = 4;
+}
+
+message ReportRunFlakeChecksResponse {
+  bool updated = 1;
 }
 
 message QueryMissingPathsRequest {

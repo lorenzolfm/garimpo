@@ -12,16 +12,20 @@ const RUN_JOBS_MAX: usize = 512;
 const JOB_DEPENDENCIES_MAX: usize = 64;
 const RESERVED_AGGREGATE_JOB_NAME: &str = "all";
 const LOGS_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const SHUTDOWN_LOGS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const RENEWS_PER_TTL: u32 = 3;
 const MIRROR_REF_PREFIX: &str = "refs/garimpo/commits";
 const MIRROR_COMMIT_REFS_MAX: usize = 64;
 const MIRROR_PRUNE_BATCH_MAX: usize = 256;
 const MIRROR_REF_LIST_BYTES_MAX: usize = 512 * 1024;
 const FLAKE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-const FLAKE_PROBE_OUTPUT_MAX_BYTES: usize = 16 * 1024;
-const FLAKE_PROBE_CHUNK_BYTES: usize = 4 * 1024;
-const FLAKE_PROBE_DRAIN_CHUNKS_MAX: usize = 1024;
-const FLAKE_CHECKS_PROBE_EXPR: &str = "x: builtins.isAttrs x && builtins.attrNames x != []";
+const FLAKE_PROBE_OUTPUT_MAX_BYTES: u16 = 16;
+const FLAKE_CHECKS_PROBE_EXPR: &str = concat!(
+    "outputs: let checks = outputs.checks.x86_64-linux or {}; ",
+    "in builtins.isAttrs checks && builtins.attrNames checks != []"
+);
+const FLAKE_REPORT_ATTEMPTS: u32 = 3;
+const FLAKE_REPORT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
 pub const BASE_SHA_ENV_KEY: &str = "GARIMPO_BASE_SHA";
 
 const _: () = assert!(COMPLETE_ATTEMPTS > 0);
@@ -33,10 +37,11 @@ const _: () = assert!(MIRROR_COMMIT_REFS_MAX > 0);
 const _: () = assert!(MIRROR_PRUNE_BATCH_MAX > 0);
 const _: () = assert!(MIRROR_REF_LIST_BYTES_MAX > 0);
 const _: () = assert!(FLAKE_PROBE_TIMEOUT.as_secs() > 0);
-const _: () = assert!(FLAKE_PROBE_OUTPUT_MAX_BYTES > 0);
-const _: () = assert!(FLAKE_PROBE_CHUNK_BYTES > 0);
-const _: () = assert!(FLAKE_PROBE_DRAIN_CHUNKS_MAX > 0);
+const _: () = assert!(FLAKE_PROBE_OUTPUT_MAX_BYTES >= 6);
+const _: () = assert!(FLAKE_REPORT_ATTEMPTS > 0);
 const _: () = assert!(JOB_DEPENDENCIES_MAX > 0);
+const _: () = assert!(!SHUTDOWN_LOGS_WAIT.is_zero());
+const _: () = assert!(SHUTDOWN_LOGS_WAIT.as_secs() <= LOGS_WAIT.as_secs());
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ending {
@@ -159,10 +164,18 @@ async fn start_lease(
             mark_running: true,
         });
         request.set_timeout(timeout);
-        match client.renew_lease(request).await {
+        let outcome = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Err(crate::process::StopCause::Shutdown),
+            response = client.renew_lease(request) => response,
+        };
+        match outcome {
             Ok(response) if response.get_ref().cancel_requested => {
                 tracing::info!("the run was cancelled before the job started");
                 return Err(crate::process::StopCause::Cancelled);
+            },
+            Ok(_) if shutdown.is_cancelled() => {
+                return Err(crate::process::StopCause::Shutdown);
             },
             Ok(_) => return Ok(()),
             Err(status) if status.code() == tonic::Code::FailedPrecondition => {
@@ -172,12 +185,16 @@ async fn start_lease(
             Err(status) if attempt < INITIAL_RENEW_ATTEMPTS => {
                 tracing::warn!(attempt, %status, "marking the lease running failed; retrying");
                 tokio::select! {
+                    biased;
                     () = shutdown.cancelled() => return Err(crate::process::StopCause::Shutdown),
                     () = tokio::time::sleep(INITIAL_RENEW_BACKOFF * attempt) => {},
                 }
             },
             Err(status) => {
                 tracing::warn!(attempt, %status, "marking the lease running failed; giving up");
+                if shutdown.is_cancelled() {
+                    return Err(crate::process::StopCause::Shutdown);
+                }
                 return Err(crate::process::StopCause::LeaseLost);
             },
         }
@@ -795,7 +812,39 @@ struct ExecutedCommand {
     env: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Default)]
+enum FlakeObservation {
+    #[default]
+    Unknown,
+    Known(bool),
+    Probe(crate::agent::FlakeChecksKey),
+}
+
+async fn root_flake_is_file(source: &std::path::Path) -> Option<bool> {
+    match tokio::fs::metadata(source.join(crate::config::FLAKE_FILE_NAME)).await {
+        Ok(metadata) => Some(metadata.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(error) => {
+            tracing::debug!(%error, "checking flake.nix existence failed");
+            None
+        },
+    }
+}
+
+fn plan_flake_probe(
+    context: &crate::agent::Context,
+    run: &crate::proto::Run,
+    project: &crate::proto::Project,
+) -> FlakeObservation {
+    let url = clone_url(&context.options.git_base_url, &project.github_owner, &project.github_repo);
+    let key = crate::agent::FlakeChecksKey {
+        mirror_key: mirror_key(&url),
+        head_sha: run.head_sha.clone(),
+    };
+    FlakeObservation::Probe(key)
+}
+
+#[derive(Default)]
 struct ExecutionStats {
     executed: Option<ExecutedCommand>,
     checkout_duration: Option<std::time::Duration>,
@@ -803,7 +852,7 @@ struct ExecutionStats {
     build_duration: Option<std::time::Duration>,
     nix_builds: Option<crate::proto::NixBuildCounts>,
     eval_cache_status: Option<crate::proto::EvalCacheStatusCounts>,
-    root_flake_has_x86_64_linux_checks: Option<bool>,
+    flake: FlakeObservation,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -1325,11 +1374,11 @@ async fn execute_nix_eval(
 
     let mut discovered = Vec::new();
     let mut eval_errors = Vec::new();
-    let has_flake = source.join(crate::config::FLAKE_FILE_NAME).is_file();
-    if !has_flake {
-        stats.root_flake_has_x86_64_linux_checks = Some(false);
+    let has_flake = root_flake_is_file(&source).await;
+    if has_flake == Some(false) && run.root_flake_has_x86_64_linux_checks.is_none() {
+        stats.flake = FlakeObservation::Known(false);
     }
-    if has_flake && config.nix.should_evaluate_system(host_system) {
+    if has_flake == Some(true) && config.nix.should_evaluate_system(host_system) {
         let eval_limits = match crate::nix::EvalLimits::for_memory_ceiling(
             context.options.memory_ceiling_mib,
             context.host.cpu_cores(),
@@ -1484,18 +1533,12 @@ async fn execute_nix_eval(
         .await;
     }
 
-    if has_flake && stats.root_flake_has_x86_64_linux_checks.is_none() {
-        stats.root_flake_has_x86_64_linux_checks =
-            if host_system == crate::NixSystem::X86_64Linux && !discovered.is_empty() {
-                Some(true)
+    if has_flake == Some(true) && run.root_flake_has_x86_64_linux_checks.is_none() {
+        stats.flake =
+            if discovered.iter().any(|job| job.flake_attr.starts_with("checks.x86_64-linux.")) {
+                FlakeObservation::Known(true)
             } else {
-                probe_root_flake_x86_64_linux_checks_with_binary(
-                    &source,
-                    &env,
-                    stopper,
-                    &context.options.nix_binary,
-                )
-                .await
+                plan_flake_probe(context, run, project)
             };
     }
 
@@ -1735,7 +1778,17 @@ async fn execute_step(
         return (ending, stats);
     }
 
-    let should_probe_flake = !matches!(target, StepJobTarget::CiTomlStep(_));
+    let flake = if run.root_flake_has_x86_64_linux_checks.is_some()
+        || matches!(target, StepJobTarget::CiTomlStep(_))
+    {
+        FlakeObservation::Unknown
+    } else {
+        match root_flake_is_file(&source).await {
+            Some(true) => plan_flake_probe(context, run, project),
+            Some(false) => FlakeObservation::Known(false),
+            None => FlakeObservation::Unknown,
+        }
+    };
     let (argv, step_env, command_label, effective_timeout) = match target {
         StepJobTarget::CiTomlStep(step_name) => {
             let step_name = step_name.as_str();
@@ -1906,139 +1959,142 @@ async fn execute_step(
         },
         crate::process::StepEnd::Stopped(cause) => stopped(cause, effective_timeout),
     };
-    if should_probe_flake
-        && matches!(
-            ending,
-            Ending::Complete(
-                crate::proto::complete_job_request::Outcome::Succeeded(_)
-                    | crate::proto::complete_job_request::Outcome::Failed(_)
-            )
+    if matches!(
+        ending,
+        Ending::Complete(
+            crate::proto::complete_job_request::Outcome::Succeeded(_)
+                | crate::proto::complete_job_request::Outcome::Failed(_)
         )
-    {
-        stats.root_flake_has_x86_64_linux_checks =
-            probe_root_flake_x86_64_linux_checks_with_binary(
-                &source,
-                &step_env,
-                stopper,
-                &context.options.nix_binary,
-            )
-            .await;
+    ) {
+        stats.flake = flake;
     }
     stats.executed = Some(ExecutedCommand { argv, cwd: source, env: step_env });
     (ending, stats)
 }
 
-fn classify_flake_checks_probe(success: bool, stdout: &[u8], stderr: &[u8]) -> Option<bool> {
-    if success {
-        return match std::str::from_utf8(stdout).ok().map(str::trim) {
-            Some("true") => Some(true),
-            Some("false") => Some(false),
-            _ => None,
-        };
-    }
-    let stderr_text = String::from_utf8_lossy(stderr);
-    if stderr_text.contains("does not provide attribute") { Some(false) } else { None }
-}
-
-async fn read_bounded_tail<R: tokio::io::AsyncRead + Unpin>(
-    stream: Option<R>,
-    max_bytes: usize,
-) -> Vec<u8> {
+async fn read_probe_output(stdout: tokio::process::ChildStdout) -> Option<bool> {
     use tokio::io::AsyncReadExt as _;
 
-    assert!(max_bytes > 0);
-    let Some(mut reader) = stream else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(max_bytes.saturating_add(FLAKE_PROBE_CHUNK_BYTES));
-    let mut chunk = [0_u8; FLAKE_PROBE_CHUNK_BYTES];
-    for _ in 0..FLAKE_PROBE_DRAIN_CHUNKS_MAX {
-        match reader.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(read) => {
-                out.extend_from_slice(&chunk[..read]);
-                if out.len() > max_bytes {
-                    let excess = out.len() - max_bytes;
-                    out.drain(..excess);
-                }
-                assert!(out.len() <= max_bytes);
-            },
-            Err(error) => {
-                tracing::debug!(%error, "reading flake probe output failed");
-                break;
-            },
-        }
+    let mut bytes = Vec::with_capacity(usize::from(FLAKE_PROBE_OUTPUT_MAX_BYTES) + 1);
+    let read =
+        stdout.take(u64::from(FLAKE_PROBE_OUTPUT_MAX_BYTES) + 1).read_to_end(&mut bytes).await;
+    match read {
+        Ok(count) if count <= usize::from(FLAKE_PROBE_OUTPUT_MAX_BYTES) => {
+            serde_json::from_slice(&bytes).ok()
+        },
+        Ok(_) => None,
+        Err(error) => {
+            tracing::debug!(%error, "could not read the flake probe result");
+            None
+        },
     }
-    assert!(out.len() <= max_bytes);
-    out
 }
 
 async fn probe_root_flake_x86_64_linux_checks_with_binary(
-    source: &std::path::Path,
-    env: &[(String, String)],
-    stopper: &mut crate::process::Stopper,
+    mirror: &std::path::Path,
+    head_sha: &str,
+    env: &crate::secrets::ScrubbedEnv,
+    shutdown: &tokio_util::sync::CancellationToken,
     nix_binary: &str,
-) -> Option<bool> {
-    if !source.join(crate::config::FLAKE_FILE_NAME).is_file() {
-        return Some(false);
+) -> Option<crate::agent::FlakeProbeResult> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    assert!(mirror.is_absolute());
+    assert!(is_commit(head_sha));
+    let mut reference = String::from("git+file://");
+    for &byte in mirror.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            reference.push(char::from(byte));
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            reference.push('%');
+            reference.push(char::from(HEX[usize::from(byte >> 4)]));
+            reference.push(char::from(HEX[usize::from(byte & 15)]));
+        }
     }
-    let mut command = tokio::process::Command::new(nix_binary);
+    reference.push_str("?rev=");
+    reference.push_str(head_sha);
+    reference.push_str("#.");
+    let deadline = tokio::time::Instant::now() + FLAKE_PROBE_TIMEOUT;
+    let evaluate = |lock_flag: &'static str| {
+        let mut command = tokio::process::Command::new(nix_binary);
+        env.apply_to_tokio_command(&mut command);
+        command
+            .args([
+                "eval",
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "--json",
+                lock_flag,
+                &reference,
+                "--apply",
+                FLAKE_CHECKS_PROBE_EXPR,
+            ])
+            .current_dir(mirror);
+        run_flake_probe(command, shutdown, deadline)
+    };
+    match evaluate("--no-update-lock-file").await {
+        Ok(value) => Some(crate::agent::FlakeProbeResult::Locked(value)),
+        Err(FlakeProbeFailure::Evaluation) => evaluate("--no-write-lock-file")
+            .await
+            .ok()
+            .map(crate::agent::FlakeProbeResult::Unlocked),
+        Err(FlakeProbeFailure::Unavailable) => None,
+    }
+}
+
+enum FlakeProbeFailure {
+    Evaluation,
+    Unavailable,
+}
+
+async fn run_flake_probe(
+    mut command: tokio::process::Command,
+    shutdown: &tokio_util::sync::CancellationToken,
+    deadline: tokio::time::Instant,
+) -> Result<bool, FlakeProbeFailure> {
+    if shutdown.is_cancelled() || tokio::time::Instant::now() >= deadline {
+        return Err(FlakeProbeFailure::Unavailable);
+    }
     command
-        .args([
-            "eval",
-            "--extra-experimental-features",
-            "nix-command flakes",
-            "--json",
-            "--no-write-lock-file",
-            ".#checks.x86_64-linux",
-            "--apply",
-            FLAKE_CHECKS_PROBE_EXPR,
-        ])
-        .current_dir(source)
-        .env_clear()
-        .envs(env.iter().map(|(key, value)| (key.as_str(), value.as_str())))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .process_group(0)
         .kill_on_drop(true);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
-            tracing::debug!(%error, binary = nix_binary, "could not spawn nix for flake probe");
-            return None;
+            tracing::debug!(%error, "could not spawn nix for flake probe");
+            return Err(FlakeProbeFailure::Unavailable);
         },
     };
     let group =
         child.id().and_then(|id| i32::try_from(id).ok()).and_then(rustix::process::Pid::from_raw);
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let Some(stdout) = child.stdout.take() else {
+        unreachable!("the probe pipes stdout");
+    };
     let result = {
         let run_probe = async {
-            let (stdout_bytes, stderr_bytes, status) = tokio::join!(
-                read_bounded_tail(stdout, FLAKE_PROBE_OUTPUT_MAX_BYTES),
-                read_bounded_tail(stderr, FLAKE_PROBE_OUTPUT_MAX_BYTES),
-                child.wait(),
-            );
+            let (observed, status) = tokio::join!(read_probe_output(stdout), child.wait());
             match status {
-                Ok(exit) => {
-                    classify_flake_checks_probe(exit.success(), &stdout_bytes, &stderr_bytes)
-                },
+                Ok(exit) if exit.success() => observed.ok_or(FlakeProbeFailure::Unavailable),
+                Ok(_) => Err(FlakeProbeFailure::Evaluation),
                 Err(error) => {
                     tracing::debug!(%error, "waiting for root flake probe process failed");
-                    None
+                    Err(FlakeProbeFailure::Unavailable)
                 },
             }
         };
         tokio::select! {
             biased;
-            cause = stopper.wait() => {
-                tracing::debug!(?cause, "root flake checks.x86_64-linux probe stopped");
-                None
+            () = shutdown.cancelled() => {
+                tracing::debug!("root flake checks.x86_64-linux probe stopped on shutdown");
+                Err(FlakeProbeFailure::Unavailable)
             },
-            () = tokio::time::sleep(FLAKE_PROBE_TIMEOUT) => {
+            () = tokio::time::sleep_until(deadline) => {
                 tracing::debug!("root flake checks.x86_64-linux probe timed out");
-                None
+                Err(FlakeProbeFailure::Unavailable)
             },
             result = run_probe => result,
         }
@@ -2046,7 +2102,9 @@ async fn probe_root_flake_x86_64_linux_checks_with_binary(
     if let Some(group) = group {
         crate::process::signal_group(group, rustix::process::Signal::KILL);
     }
-    drop(child.wait().await);
+    if let Err(error) = child.wait().await {
+        tracing::warn!(%error, "could not reap the flake probe");
+    }
     result
 }
 
@@ -2147,6 +2205,9 @@ fn ending_line(ending: &Ending) -> String {
                 input.summary_markdown.as_deref().unwrap_or_default()
             )
         },
+        Ending::Abandon(crate::process::StopCause::Shutdown) => {
+            "stopped (Shutdown); releasing lease back to queue".to_owned()
+        },
         Ending::Abandon(cause) => format!("stopped ({cause:?}); not reporting an outcome"),
     }
 }
@@ -2167,7 +2228,11 @@ fn complete_retry_action(
     assert!(attempt <= COMPLETE_ATTEMPTS, "attempt counter must stay within COMPLETE_ATTEMPTS");
     match status.code() {
         tonic::Code::InvalidArgument if has_stats => CompleteRetryAction::RetryWithoutStats,
-        tonic::Code::FailedPrecondition | tonic::Code::InvalidArgument => CompleteRetryAction::Stop,
+        tonic::Code::FailedPrecondition
+        | tonic::Code::InvalidArgument
+        | tonic::Code::Unauthenticated
+        | tonic::Code::PermissionDenied
+        | tonic::Code::Unimplemented => CompleteRetryAction::Stop,
         _ if attempt < COMPLETE_ATTEMPTS => {
             CompleteRetryAction::RetryAfterBackoff(COMPLETE_BACKOFF * attempt)
         },
@@ -2175,8 +2240,94 @@ fn complete_retry_action(
     }
 }
 
-async fn complete(
-    context: &crate::agent::Context,
+type CompleteResult = Result<crate::proto::CompleteJobResponse, tonic::Status>;
+type FlakeReportResult = Result<crate::proto::ReportRunFlakeChecksResponse, tonic::Status>;
+
+trait JobBackend: Clone + Send + Sync + 'static {
+    fn start_lease(
+        &self,
+        job_id: i64,
+        lease_id: i64,
+        ttl: std::time::Duration,
+        shutdown: &tokio_util::sync::CancellationToken,
+    ) -> impl std::future::Future<Output = Result<(), crate::process::StopCause>> + Send;
+
+    fn start_logs(
+        &self,
+        job_id: i64,
+        lease_id: i64,
+    ) -> (crate::upload::Sender, tokio::task::JoinHandle<crate::upload::Uploaded>);
+
+    fn start_lease_keeper(
+        &self,
+        job_id: i64,
+        lease_id: i64,
+        ttl: std::time::Duration,
+    ) -> tokio::task::JoinHandle<crate::process::StopCause>;
+
+    fn send_complete_job(
+        &self,
+        request: crate::proto::CompleteJobRequest,
+    ) -> impl std::future::Future<Output = CompleteResult> + Send;
+
+    fn send_report_run_flake_checks(
+        &self,
+        request: crate::proto::ReportRunFlakeChecksRequest,
+    ) -> impl std::future::Future<Output = FlakeReportResult> + Send;
+}
+
+impl JobBackend for crate::agent::Client {
+    async fn start_lease(
+        &self,
+        job_id: i64,
+        lease_id: i64,
+        ttl: std::time::Duration,
+        shutdown: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), crate::process::StopCause> {
+        let mut client = self.clone();
+        start_lease(&mut client, job_id, lease_id, ttl, shutdown).await
+    }
+
+    fn start_logs(
+        &self,
+        job_id: i64,
+        lease_id: i64,
+    ) -> (crate::upload::Sender, tokio::task::JoinHandle<crate::upload::Uploaded>) {
+        crate::upload::start(self.clone(), job_id, lease_id)
+    }
+
+    fn start_lease_keeper(
+        &self,
+        job_id: i64,
+        lease_id: i64,
+        ttl: std::time::Duration,
+    ) -> tokio::task::JoinHandle<crate::process::StopCause> {
+        tokio::spawn(
+            keep_lease(self.clone(), job_id, lease_id, ttl).instrument(tracing::Span::current()),
+        )
+    }
+
+    async fn send_complete_job(
+        &self,
+        request: crate::proto::CompleteJobRequest,
+    ) -> Result<crate::proto::CompleteJobResponse, tonic::Status> {
+        let mut request = tonic::Request::new(request);
+        request.set_timeout(crate::agent::RPC_TIMEOUT);
+        self.clone().complete_job(request).await.map(tonic::Response::into_inner)
+    }
+
+    async fn send_report_run_flake_checks(
+        &self,
+        request: crate::proto::ReportRunFlakeChecksRequest,
+    ) -> Result<crate::proto::ReportRunFlakeChecksResponse, tonic::Status> {
+        let mut request = tonic::Request::new(request);
+        request.set_timeout(crate::agent::RPC_TIMEOUT);
+        self.clone().report_run_flake_checks(request).await.map(tonic::Response::into_inner)
+    }
+}
+
+async fn complete<B: JobBackend>(
+    backend: &B,
     job_id: i64,
     lease_id: i64,
     outcome: crate::proto::complete_job_request::Outcome,
@@ -2192,11 +2343,8 @@ async fn complete(
     let mut stripped_stats = false;
     for _ in 0..COMPLETE_RPC_STEPS_MAX {
         assert!(attempt <= COMPLETE_ATTEMPTS);
-        let mut request = tonic::Request::new(message.clone());
-        request.set_timeout(crate::agent::RPC_TIMEOUT);
-        match context.client.clone().complete_job(request).await {
+        match backend.send_complete_job(message.clone()).await {
             Ok(response) => {
-                let response = response.into_inner();
                 tracing::info!(
                     job_state = response.job.map(|job| job.state),
                     run_state = response.run.map(|run| run.state),
@@ -2239,9 +2387,244 @@ async fn complete(
     unreachable!("complete loop terminates within COMPLETE_RPC_STEPS_MAX iterations");
 }
 
-pub async fn run(
+async fn report_flake_checks<B: JobBackend>(
+    backend: &B,
+    shutdown: &tokio_util::sync::CancellationToken,
+    job_id: i64,
+    lease_id: i64,
+    observed: bool,
+) {
+    let request = crate::proto::ReportRunFlakeChecksRequest {
+        job_id,
+        lease_id,
+        root_flake_has_x86_64_linux_checks: Some(observed),
+    };
+    for attempt in 1..=FLAKE_REPORT_ATTEMPTS {
+        let response = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            result = backend.send_report_run_flake_checks(request) => result,
+        };
+        match response {
+            Ok(response) => {
+                tracing::debug!(
+                    job_id,
+                    lease_id,
+                    observed,
+                    updated = response.updated,
+                    "reported async run flake checks probe result"
+                );
+                return;
+            },
+            Err(status)
+                if matches!(
+                    status.code(),
+                    tonic::Code::InvalidArgument
+                        | tonic::Code::FailedPrecondition
+                        | tonic::Code::Unimplemented
+                        | tonic::Code::PermissionDenied
+                        | tonic::Code::Unauthenticated
+                ) =>
+            {
+                tracing::warn!(
+                    job_id, lease_id, %status, "garimpo rejected the flake checks report"
+                );
+                return;
+            },
+            Err(status) if attempt < FLAKE_REPORT_ATTEMPTS => {
+                tracing::warn!(
+                    job_id, lease_id,
+                    attempt,
+                    %status,
+                    "reporting async run flake checks failed; retrying"
+                );
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(FLAKE_REPORT_BACKOFF * attempt) => {},
+                }
+            },
+            Err(status) => {
+                tracing::warn!(
+                    job_id, lease_id,
+                    attempt,
+                    %status,
+                    "gave up reporting async run flake checks"
+                );
+                return;
+            },
+        }
+    }
+}
+
+async fn observe_flake_checks(
     context: &crate::agent::Context,
+    key: &crate::agent::FlakeChecksKey,
+    scratch: &std::path::Path,
+) -> Option<bool> {
+    match context.flake_checks.try_begin_probe(key) {
+        crate::agent::FlakeProbeClaim::Cached(value) => Some(value),
+        crate::agent::FlakeProbeClaim::InFlight(mut result) => {
+            tokio::select! {
+                () = context.shutdown.cancelled() => None,
+                changed = result.changed() => changed.ok().and_then(|()| *result.borrow()),
+            }
+        },
+        crate::agent::FlakeProbeClaim::StartProbe(guard) => {
+            let permit = tokio::select! {
+                biased;
+                () = context.shutdown.cancelled() => return None,
+                acquired = context.flake_probe_permits.acquire() => acquired.ok()?,
+            };
+            let mirror = context.git_cache_dir.join(format!("{}.git", key.mirror_key.as_str()));
+            let probe_home = scratch.join("flake-probe");
+            if let Err(error) = tokio::fs::create_dir(&probe_home).await {
+                tracing::warn!(%error, "could not create a clean home for the flake probe");
+                return None;
+            }
+            let mut env = crate::secrets::ScrubbedEnv::build(
+                &context.runtime_env,
+                &probe_home,
+                &probe_home,
+                &std::collections::BTreeMap::new(),
+                &[],
+                true,
+            );
+            env.set_worker_var(
+                "XDG_CACHE_HOME",
+                context.options.state_dir.join(crate::agent::CACHE_DIR).display().to_string(),
+            );
+            let observed = probe_root_flake_x86_64_linux_checks_with_binary(
+                &mirror,
+                &key.head_sha,
+                &env,
+                &context.shutdown,
+                &context.options.nix_binary,
+            )
+            .await;
+            drop(permit);
+            guard.finish(observed);
+            observed.map(crate::agent::FlakeProbeResult::value)
+        },
+    }
+}
+
+async fn remove_scratch(scratch: std::path::PathBuf) {
+    match tokio::task::spawn_blocking(move || crate::agent::remove_tree(&scratch)).await {
+        Ok(Ok(_)) => {},
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "could not remove the scratch dir");
+        },
+        Err(error) => {
+            tracing::warn!(%error, "the scratch dir cleanup task failed");
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseRetryAction {
+    RetryAfterBackoff(std::time::Duration),
+    Stop,
+}
+
+fn release_retry_action(status: &tonic::Status, attempt: u32) -> ReleaseRetryAction {
+    assert!(attempt >= 1, "attempt counter must be 1-based");
+    assert!(attempt <= COMPLETE_ATTEMPTS, "attempt counter must stay within COMPLETE_ATTEMPTS");
+    match status.code() {
+        tonic::Code::FailedPrecondition
+        | tonic::Code::InvalidArgument
+        | tonic::Code::Unauthenticated
+        | tonic::Code::PermissionDenied
+        | tonic::Code::Unimplemented => ReleaseRetryAction::Stop,
+        _ if attempt < COMPLETE_ATTEMPTS => {
+            ReleaseRetryAction::RetryAfterBackoff(COMPLETE_BACKOFF * attempt)
+        },
+        _ => ReleaseRetryAction::Stop,
+    }
+}
+
+fn resolve_ending_for_shutdown(ending: Ending, shutdown_cancelled: bool) -> Ending {
+    if !shutdown_cancelled {
+        return ending;
+    }
+    match ending {
+        Ending::Complete(
+            crate::proto::complete_job_request::Outcome::Failed(_)
+            | crate::proto::complete_job_request::Outcome::InfraFailed(_),
+        ) => Ending::Abandon(crate::process::StopCause::Shutdown),
+        other => other,
+    }
+}
+
+async fn release_lease(context: &crate::agent::Context, job_id: i64, lease_id: i64) {
+    assert!(job_id > 0);
+    assert!(lease_id > 0);
+    let message = crate::proto::ReleaseLeaseRequest { job_id, lease_id };
+    for attempt in 1..=COMPLETE_ATTEMPTS {
+        let mut request = tonic::Request::new(message);
+        request.set_timeout(crate::agent::RPC_TIMEOUT);
+        match context.client.clone().release_lease(request).await {
+            Ok(response) => {
+                let response = response.into_inner();
+                let job_state = response.job.map(|job| job.state);
+                let run_state = response.run.map(|run| run.state);
+                if job_state == Some(i32::from(crate::proto::JobState::Queued)) {
+                    tracing::info!(
+                        job_state,
+                        run_state,
+                        "released the job's lease back to the queue"
+                    );
+                } else {
+                    tracing::warn!(
+                        job_state,
+                        run_state,
+                        "released the job's lease without requeuing"
+                    );
+                }
+                return;
+            },
+            Err(status) => match release_retry_action(&status, attempt) {
+                ReleaseRetryAction::RetryAfterBackoff(delay) => {
+                    tracing::warn!(attempt, %status, "releasing the job's lease failed");
+                    tokio::time::sleep(delay).await;
+                },
+                ReleaseRetryAction::Stop => {
+                    match status.code() {
+                        tonic::Code::FailedPrecondition => {
+                            tracing::warn!(
+                                %status,
+                                "garimpo refused the release: the lease is gone"
+                            );
+                        },
+                        tonic::Code::Unimplemented => {
+                            tracing::warn!(
+                                %status,
+                                "garimpo does not support ReleaseLease; its lease will expire"
+                            );
+                        },
+                        tonic::Code::InvalidArgument
+                        | tonic::Code::Unauthenticated
+                        | tonic::Code::PermissionDenied => {
+                            tracing::error!(%status, "garimpo rejected ReleaseLease");
+                        },
+                        _ => {
+                            tracing::warn!(attempt, %status, "releasing the job's lease failed");
+                            tracing::error!(
+                                "gave up releasing the job's lease; its lease will expire"
+                            );
+                        },
+                    }
+                    return;
+                },
+            },
+        }
+    }
+    unreachable!("release loop terminates within COMPLETE_ATTEMPTS iterations");
+}
+
+async fn run_with_backend<B: JobBackend>(
+    context: &std::sync::Arc<crate::agent::Context>,
     mut assignment: crate::proto::LeasedJobAssignment,
+    backend: B,
 ) {
     let clone_token = assignment.clone_token.take().map(crate::secrets::SecretValue::new);
     let cache_push_name = assignment.cache_push_name.take();
@@ -2254,39 +2637,42 @@ pub async fn run(
     let span = tracing::info_span!("job", job_id = job.id, lease_id, run_id = job.run_id, project,);
     async {
         tracing::info!(name = job.name, "leased a job");
-        let mut start_client = context.client.clone();
-        if let Err(cause) = start_lease(
-            &mut start_client,
-            job.id,
-            lease_id,
-            context.options.lease_ttl,
-            &context.shutdown,
-        )
-        .await
+        if let Err(cause) = backend
+            .start_lease(job.id, lease_id, context.options.lease_ttl, &context.shutdown)
+            .await
         {
-            tracing::info!(?cause, "job stopped before starting");
+            if cause == crate::process::StopCause::Shutdown {
+                tracing::info!("job stopped before starting; releasing lease back to queue");
+                release_lease(context, job.id, lease_id).await;
+            } else {
+                tracing::info!(?cause, "job stopped before starting");
+            }
             return;
         }
         let scratch = context.jobs_dir.join(format!("job-{}-lease-{lease_id}", job.id));
-        let (logs, uploaded) = crate::upload::start(context.client.clone(), job.id, lease_id);
-        let keeper = tokio::spawn(
-            keep_lease(context.client.clone(), job.id, lease_id, context.options.lease_ttl)
-                .instrument(tracing::Span::current()),
-        );
+        let (logs, uploaded) = backend.start_logs(job.id, lease_id);
+        let keeper = backend.start_lease_keeper(job.id, lease_id, context.options.lease_ttl);
         let mut stopper = crate::process::Stopper::new(
             context.shutdown.clone(),
             tokio::time::Instant::now() + context.options.job_timeout,
             keeper,
         );
-        let (ending, exec_stats) =
+        let (raw_ending, exec_stats) =
             execute(context, &assignment, clone_token, &job, &scratch, &logs, &mut stopper).await;
+        let ending = resolve_ending_for_shutdown(raw_ending, context.shutdown.is_cancelled());
         drop(assignment);
         let line = ending_line(&ending);
         tracing::info!(ending = line, "the job ended");
         logs.system(&line).await;
         drop(logs);
+        let logs_wait = if ending == Ending::Abandon(crate::process::StopCause::Shutdown) {
+            SHUTDOWN_LOGS_WAIT
+        } else {
+            LOGS_WAIT
+        };
+        let mut uploaded = uploaded;
         let (upload_duration, log_bytes_lost) =
-            match tokio::time::timeout(LOGS_WAIT, uploaded).await {
+            match tokio::time::timeout(logs_wait, &mut uploaded).await {
                 Ok(Ok(summary)) => {
                     if summary.dropped_bytes > 0 {
                         tracing::warn!(?summary, "some of the job's log did not reach garimpo");
@@ -2298,36 +2684,51 @@ pub async fn run(
                     (None, None)
                 },
                 Err(_) => {
+                    uploaded.abort();
                     tracing::error!("the log upload did not finish in time");
                     (None, None)
                 },
             };
+        let mut flake = exec_stats.flake;
+        if let FlakeObservation::Probe(key) = &flake
+            && let Some(value) = context.flake_checks.get(key)
+        {
+            flake = FlakeObservation::Known(value);
+        }
         let succeeded = matches!(
             ending,
             Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(_))
         );
-        let reported = if let Ending::Complete(outcome) = ending {
-            let stats = crate::proto::JobExecutionStats {
-                nix_builds: exec_stats.nix_builds,
-                eval_cache_status: exec_stats.eval_cache_status,
-                checkout_duration: exec_stats.checkout_duration.map(crate::proto_duration),
-                eval_duration: exec_stats.eval_duration.map(crate::proto_duration),
-                build_duration: exec_stats.build_duration.map(crate::proto_duration),
-                upload_duration: upload_duration.map(crate::proto_duration),
-                log_bytes_lost,
-                root_flake_has_x86_64_linux_checks: exec_stats.root_flake_has_x86_64_linux_checks,
-            };
-            let has_any_stat = stats.nix_builds.is_some()
-                || stats.eval_cache_status.is_some()
-                || stats.checkout_duration.is_some()
-                || stats.eval_duration.is_some()
-                || stats.build_duration.is_some()
-                || stats.upload_duration.is_some()
-                || stats.log_bytes_lost.is_some()
-                || stats.root_flake_has_x86_64_linux_checks.is_some();
-            complete(context, job.id, lease_id, outcome, has_any_stat.then_some(stats)).await
-        } else {
-            false
+        let reported = match ending {
+            Ending::Complete(outcome) => {
+                let stats = crate::proto::JobExecutionStats {
+                    nix_builds: exec_stats.nix_builds,
+                    eval_cache_status: exec_stats.eval_cache_status,
+                    checkout_duration: exec_stats.checkout_duration.map(crate::proto_duration),
+                    eval_duration: exec_stats.eval_duration.map(crate::proto_duration),
+                    build_duration: exec_stats.build_duration.map(crate::proto_duration),
+                    upload_duration: upload_duration.map(crate::proto_duration),
+                    log_bytes_lost,
+                    root_flake_has_x86_64_linux_checks: match flake {
+                        FlakeObservation::Known(value) => Some(value),
+                        FlakeObservation::Unknown | FlakeObservation::Probe(_) => None,
+                    },
+                };
+                let has_any_stat = stats.nix_builds.is_some()
+                    || stats.eval_cache_status.is_some()
+                    || stats.checkout_duration.is_some()
+                    || stats.eval_duration.is_some()
+                    || stats.build_duration.is_some()
+                    || stats.upload_duration.is_some()
+                    || stats.log_bytes_lost.is_some()
+                    || stats.root_flake_has_x86_64_linux_checks.is_some();
+                complete(&backend, job.id, lease_id, outcome, has_any_stat.then_some(stats)).await
+            },
+            Ending::Abandon(crate::process::StopCause::Shutdown) => {
+                release_lease(context, job.id, lease_id).await;
+                false
+            },
+            Ending::Abandon(_) => false,
         };
         drop(stopper);
         if succeeded
@@ -2357,21 +2758,44 @@ pub async fn run(
                 );
             }
         }
-        let scratch_to_remove = scratch;
-        match tokio::task::spawn_blocking(move || crate::agent::remove_tree(&scratch_to_remove))
-            .await
+        if let FlakeObservation::Probe(key) = flake
+            && reported
+            && !context.shutdown.is_cancelled()
         {
-            Ok(Ok(_)) => {},
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "could not remove the scratch dir");
-            },
-            Err(error) => {
-                tracing::warn!(%error, "the scratch dir cleanup task failed");
-            },
+            let probe_context = std::sync::Arc::clone(context);
+            let probe_scratch = scratch.clone();
+            if context.flake_probes.try_spawn(
+                async move {
+                    let observed = observe_flake_checks(&probe_context, &key, &probe_scratch).await;
+                    remove_scratch(probe_scratch).await;
+                    if let Some(value) = observed {
+                        report_flake_checks(
+                            &backend,
+                            &probe_context.shutdown,
+                            job.id,
+                            lease_id,
+                            value,
+                        )
+                        .await;
+                    }
+                }
+                .in_current_span(),
+            ) {
+                return;
+            }
+            tracing::debug!("skipped flake probe because all background slots are occupied");
         }
+        remove_scratch(scratch).await;
     }
     .instrument(span)
     .await;
+}
+
+pub async fn run(
+    context: &std::sync::Arc<crate::agent::Context>,
+    assignment: crate::proto::LeasedJobAssignment,
+) {
+    run_with_backend(context, assignment, context.client.clone()).await;
 }
 
 #[cfg(test)]
@@ -2433,59 +2857,34 @@ mod tests {
         );
     }
 
-    #[test]
-    fn classifies_flake_checks_probe_output() {
-        assert_eq!(crate::job::classify_flake_checks_probe(true, b"true\n", b""), Some(true));
-        assert_eq!(crate::job::classify_flake_checks_probe(true, b"false\n", b""), Some(false));
-        assert_eq!(crate::job::classify_flake_checks_probe(true, b"unexpected", b""), None);
-        assert_eq!(
-            crate::job::classify_flake_checks_probe(
-                false,
-                b"",
-                b"error: flake 'path:/tmp/x' does not provide attribute 'checks.x86_64-linux'\n",
-            ),
-            Some(false)
-        );
-        assert_eq!(
-            crate::job::classify_flake_checks_probe(false, b"", b"error: syntax error"),
-            None
-        );
-    }
-
     #[tokio::test]
-    async fn flake_checks_probe_detects_missing_flake_and_drains_large_stderr() {
+    async fn flake_checks_probe_handles_large_stderr_and_leaves_errors_unknown() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let dir =
             std::env::temp_dir().join(format!("garimpo-flake-probe-test-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut stopper = crate::process::Stopper::new(
-            tokio_util::sync::CancellationToken::new(),
-            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
-            tokio::spawn(std::future::pending()),
-        );
+        let shutdown = tokio_util::sync::CancellationToken::new();
 
-        let no_flake = crate::job::probe_root_flake_x86_64_linux_checks_with_binary(
+        let sha = "a".repeat(40);
+        let env = crate::secrets::ScrubbedEnv::build(
+            &crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
             &dir,
+            &dir,
+            &std::collections::BTreeMap::new(),
             &[],
-            &mut stopper,
-            "/nonexistent/nix",
-        )
-        .await;
-        assert_eq!(no_flake, Some(false));
-
-        std::fs::write(dir.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+            true,
+        );
         let missing_bin = crate::job::probe_root_flake_x86_64_linux_checks_with_binary(
             &dir,
-            &[],
-            &mut stopper,
+            &sha,
+            &env,
+            &shutdown,
             "/nonexistent/nix",
         )
         .await;
-        assert_eq!(missing_bin, None);
-
-        let env = [("PATH".to_owned(), crate::secrets::WorkerRuntimeEnv::from_host_minimal().path)];
+        assert!(missing_bin.is_none());
         let noisy_ok = dir.join("fake-nix-ok.sh");
         std::fs::write(
             &noisy_ok,
@@ -2500,12 +2899,13 @@ mod tests {
         std::fs::set_permissions(&noisy_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
         let noisy_ok_result = crate::job::probe_root_flake_x86_64_linux_checks_with_binary(
             &dir,
+            &sha,
             &env,
-            &mut stopper,
+            &shutdown,
             noisy_ok.to_str().unwrap(),
         )
         .await;
-        assert_eq!(noisy_ok_result, Some(true));
+        assert!(matches!(noisy_ok_result, Some(crate::agent::FlakeProbeResult::Locked(true))));
 
         let noisy_missing = dir.join("fake-nix-missing.sh");
         std::fs::write(
@@ -2522,14 +2922,73 @@ mod tests {
         std::fs::set_permissions(&noisy_missing, std::fs::Permissions::from_mode(0o755)).unwrap();
         let noisy_missing_result = crate::job::probe_root_flake_x86_64_linux_checks_with_binary(
             &dir,
+            &sha,
             &env,
-            &mut stopper,
+            &shutdown,
             noisy_missing.to_str().unwrap(),
         )
         .await;
-        assert_eq!(noisy_missing_result, Some(false));
+        assert!(noisy_missing_result.is_none());
 
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test]
+    async fn probe_uses_pinned_outputs_and_only_caches_locked_evaluations() {
+        let root = std::env::temp_dir().join(format!("garimpo-probe-{}", uuid::Uuid::new_v4()));
+        let source = root.join("source #1");
+        std::fs::create_dir_all(&source).unwrap();
+        git(&source, &["init", "--quiet"]);
+        std::fs::write(
+            source.join("flake.nix"),
+            "{ outputs = _: { packages.x86_64-linux.checks.x86_64-linux.extra = {}; }; }",
+        )
+        .unwrap();
+        git(&source, &["add", "flake.nix"]);
+        git(&source, &["commit", "--quiet", "-m", "only packages"]);
+        let locked = git(&source, &["rev-parse", "HEAD"]);
+
+        std::fs::create_dir(source.join("dep")).unwrap();
+        std::fs::write(source.join("dep/flake.nix"), "{ outputs = _: {}; }").unwrap();
+        std::fs::write(
+            source.join("flake.nix"),
+            r#"{ inputs.dep.url = "path:./dep"; outputs = _: { checks.x86_64-linux.x = {}; }; }"#,
+        )
+        .unwrap();
+        git(&source, &["add", "flake.nix", "dep"]);
+        git(&source, &["commit", "--quiet", "-m", "unlocked input"]);
+        let unlocked = git(&source, &["rev-parse", "HEAD"]);
+        std::fs::remove_file(source.join("flake.nix")).unwrap();
+
+        let runtime = crate::secrets::WorkerRuntimeEnv {
+            nix_remote: Some(format!("local?root={}", root.join("store").display())),
+            xdg_cache_home: Some(root.join("cache").display().to_string()),
+            ..crate::secrets::WorkerRuntimeEnv::from_host_minimal()
+        };
+        let env = crate::secrets::ScrubbedEnv::build(
+            &runtime,
+            &root,
+            &root,
+            &std::collections::BTreeMap::new(),
+            &[],
+            true,
+        );
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let probe = async |sha: &str| {
+            crate::job::probe_root_flake_x86_64_linux_checks_with_binary(
+                &source, sha, &env, &shutdown, "nix",
+            )
+            .await
+        };
+        assert!(matches!(
+            probe(&locked).await,
+            Some(crate::agent::FlakeProbeResult::Locked(false))
+        ));
+        assert!(matches!(
+            probe(&unlocked).await,
+            Some(crate::agent::FlakeProbeResult::Unlocked(true))
+        ));
+        crate::agent::remove_tree(&root).unwrap();
     }
 
     #[test]
@@ -3126,6 +3585,134 @@ mod tests {
         assert_eq!(crate::job::git_step_label(&checkout_argv), "git checkout");
     }
 
+    #[derive(Clone, Default)]
+    struct MockJobBackend {
+        completed: std::sync::Arc<std::sync::Mutex<Vec<crate::proto::CompleteJobRequest>>>,
+        flake_reports:
+            std::sync::Arc<std::sync::Mutex<Vec<crate::proto::ReportRunFlakeChecksRequest>>>,
+    }
+
+    impl MockJobBackend {
+        fn completed_requests(&self) -> Vec<crate::proto::CompleteJobRequest> {
+            self.completed.lock().unwrap().clone()
+        }
+
+        fn flake_report_requests(&self) -> Vec<crate::proto::ReportRunFlakeChecksRequest> {
+            self.flake_reports.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::job::JobBackend for MockJobBackend {
+        fn start_lease(
+            &self,
+            _job_id: i64,
+            _lease_id: i64,
+            _ttl: std::time::Duration,
+            _shutdown: &tokio_util::sync::CancellationToken,
+        ) -> impl std::future::Future<Output = Result<(), crate::process::StopCause>> + Send
+        {
+            std::future::ready(Ok(()))
+        }
+
+        fn start_logs(
+            &self,
+            _job_id: i64,
+            _lease_id: i64,
+        ) -> (crate::upload::Sender, tokio::task::JoinHandle<crate::upload::Uploaded>) {
+            let (sender, mut receiver) = crate::upload::channel();
+            let handle = tokio::spawn(async move {
+                while receiver.recv().await.is_some() {}
+                crate::upload::Uploaded {
+                    end: crate::upload::End::Uploaded,
+                    dropped_bytes: 0,
+                    duration: Some(std::time::Duration::from_millis(1)),
+                }
+            });
+            (sender, handle)
+        }
+
+        fn start_lease_keeper(
+            &self,
+            _job_id: i64,
+            _lease_id: i64,
+            _ttl: std::time::Duration,
+        ) -> tokio::task::JoinHandle<crate::process::StopCause> {
+            tokio::spawn(std::future::pending())
+        }
+
+        fn send_complete_job(
+            &self,
+            request: crate::proto::CompleteJobRequest,
+        ) -> impl std::future::Future<Output = crate::job::CompleteResult> + Send {
+            self.completed.lock().unwrap().push(request);
+            std::future::ready(Ok(crate::proto::CompleteJobResponse { job: None, run: None }))
+        }
+
+        fn send_report_run_flake_checks(
+            &self,
+            request: crate::proto::ReportRunFlakeChecksRequest,
+        ) -> impl std::future::Future<Output = crate::job::FlakeReportResult> + Send {
+            self.flake_reports.lock().unwrap().push(request);
+            std::future::ready(Ok(crate::proto::ReportRunFlakeChecksResponse { updated: true }))
+        }
+    }
+
+    fn test_step_context(
+        state_dir: &std::path::Path,
+        git_base_url: String,
+        command: Vec<String>,
+        nix_binary: String,
+    ) -> std::sync::Arc<crate::agent::Context> {
+        let jobs_dir = state_dir.join(crate::agent::JOBS_DIR);
+        let git_cache_dir =
+            state_dir.join(crate::agent::CACHE_DIR).join(crate::agent::GIT_CACHE_DIR);
+        std::fs::create_dir_all(&jobs_dir).unwrap();
+        std::fs::create_dir_all(&git_cache_dir).unwrap();
+        let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let token = crate::agent::Token::parse("test-worker-token").unwrap();
+        let client = crate::proto::worker_service_client::WorkerServiceClient::with_interceptor(
+            channel,
+            crate::agent::bearer(&token),
+        );
+        let options = crate::options::RunOptions {
+            server: "http://127.0.0.1:1".to_owned(),
+            name: "test-worker".to_owned(),
+            state_dir: state_dir.to_path_buf(),
+            token_file: None,
+            github_token_file: None,
+            max_concurrency: std::num::NonZeroU16::new(2).unwrap(),
+            labels: Vec::new(),
+            command,
+            git_base_url,
+            lease_ttl: std::time::Duration::from_secs(30),
+            job_timeout: std::time::Duration::from_secs(60),
+            nix_binary,
+            nix_eval_jobs_binary: "nix-eval-jobs".to_owned(),
+            memory_ceiling_mib: crate::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        };
+        std::sync::Arc::new(crate::agent::Context {
+            client,
+            options,
+            host: crate::HostInfo::detect().unwrap(),
+            runtime_env: crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+            nix_daemon: None,
+            nix_daemon_health: crate::nix_daemon::DaemonHealth::default(),
+            poll_every: std::time::Duration::from_millis(50),
+            jobs_dir,
+            git_cache_dir,
+            git_mirrors: crate::agent::GitMirrorLocks::default(),
+            flake_checks: crate::agent::FlakeChecksCache::default(),
+            flake_probe_permits: tokio::sync::Semaphore::new(
+                crate::agent::FLAKE_PROBE_CONCURRENCY_MAX,
+            ),
+            flake_probes: crate::agent::FlakeProbeTasks::default(),
+            github_token: None,
+            shutdown: tokio_util::sync::CancellationToken::new(),
+            draining: std::sync::atomic::AtomicBool::new(false),
+            active_jobs: std::sync::atomic::AtomicU32::new(0),
+        })
+    }
+
     fn test_context(
         scratch: &std::path::Path,
         git_base_url: String,
@@ -3170,11 +3757,275 @@ mod tests {
             jobs_dir,
             git_cache_dir,
             git_mirrors: crate::agent::GitMirrorLocks::default(),
+            flake_checks: crate::agent::FlakeChecksCache::default(),
+            flake_probe_permits: tokio::sync::Semaphore::new(
+                crate::agent::FLAKE_PROBE_CONCURRENCY_MAX,
+            ),
+            flake_probes: crate::agent::FlakeProbeTasks::default(),
             github_token: None,
             shutdown: tokio_util::sync::CancellationToken::new(),
             draining: std::sync::atomic::AtomicBool::new(false),
             active_jobs: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    fn test_assignment(
+        job_id: i64,
+        lease_id: i64,
+        run_id: i64,
+        head_sha: &str,
+        root_flake_has_x86_64_linux_checks: Option<bool>,
+    ) -> crate::proto::LeasedJobAssignment {
+        crate::proto::LeasedJobAssignment {
+            job: Some(crate::proto::Job {
+                id: job_id,
+                run_id,
+                name: "build".to_owned(),
+                kind: i32::from(crate::proto::JobKind::Step),
+                state: i32::from(crate::proto::JobState::Running),
+                depends_on: Vec::new(),
+                required_arch: i32::from(crate::proto::WorkerArch::X8664),
+                required_labels: Vec::new(),
+                spec_json: "{}".to_owned(),
+                attempt: 1,
+                max_attempts: 1,
+                worker_id: Some(1),
+                lease_id,
+                lease_expires_at: None,
+                exit_code: None,
+                summary_markdown: None,
+                created_at: None,
+                started_at: None,
+                github_check_run_id: None,
+                finished_at: None,
+                updated_at: None,
+            }),
+            run: Some(crate::proto::Run {
+                id: run_id,
+                project_id: 1,
+                trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: head_sha.to_owned(),
+                base_sha: None,
+                pr_number: None,
+                actor: "tester".to_owned(),
+                state: i32::from(crate::proto::RunState::Running),
+                cancel_reason: None,
+                version: 1,
+                created_at: None,
+                started_at: None,
+                finished_at: None,
+                updated_at: None,
+                root_flake_has_x86_64_linux_checks,
+            }),
+            lease_id,
+            lease_expires_at: None,
+            secrets: Vec::new(),
+            project: Some(crate::proto::Project {
+                id: 1,
+                slug: "flake-demo".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "flake-demo".to_owned(),
+                github_repo_id: None,
+                installation_id: None,
+                visibility: i32::from(crate::proto::ProjectVisibility::Public),
+                trust_policy: None,
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+                created_at: None,
+                updated_at: None,
+                managed_in_git: false,
+                last_run_has_x86_64_linux_checks: None,
+                mode: i32::from(crate::proto::ProjectMode::Gate),
+                cache_name: None,
+            }),
+            clone_token: None,
+            cache_push_name: None,
+        }
+    }
+
+    fn setup_flake_bare_repo(root: &std::path::Path) -> (String, String) {
+        let author = root.join("author");
+        let repos = root.join("repos");
+        std::fs::create_dir_all(&author).unwrap();
+        std::fs::create_dir_all(repos.join("lorenzolfm")).unwrap();
+        git(&author, &["init", "--quiet", "--initial-branch=main"]);
+        std::fs::write(author.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        git(&author, &["add", "flake.nix"]);
+        git(&author, &["commit", "--quiet", "-m", "init"]);
+        let sha = git(&author, &["rev-parse", "HEAD"]);
+        let bare = repos.join("lorenzolfm/flake-demo.git");
+        git(
+            root,
+            &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
+        );
+        (format!("file://{}", repos.display()), sha)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn slow_nix_probe_runs_async_completes_fast_and_warms_worker_cache() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root =
+            std::env::temp_dir().join(format!("garimpo-async-probe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (git_base, sha) = setup_flake_bare_repo(&root);
+        let calls_file = root.join("nix-calls.log");
+        let release = root.join("release-probe");
+        let fake_nix = root.join("fake-nix.sh");
+        std::fs::write(
+            &fake_nix,
+            format!(
+                "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$6\" >> '{}'\n\
+                 while [ ! -e '{}' ]; do sleep 0.05; done\nprintf 'true\\n'\n",
+                calls_file.display(),
+                release.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let state_dir = root.join("state");
+        let context = test_step_context(
+            &state_dir,
+            git_base,
+            vec!["rm".to_owned(), "flake.nix".to_owned()],
+            fake_nix.to_string_lossy().into_owned(),
+        );
+        let backend = MockJobBackend::default();
+
+        let job1 = test_assignment(10, 1, 100, &sha, None);
+        crate::job::run_with_backend(&context, job1, backend.clone()).await;
+        let overlapping = test_assignment(12, 3, 102, &sha, None);
+        crate::job::run_with_backend(&context, overlapping, backend.clone()).await;
+        let completed = backend.completed_requests();
+        assert_eq!(completed.len(), 2);
+        assert!(completed.iter().all(|request| {
+            request.stats.as_ref().unwrap().root_flake_has_x86_64_linux_checks.is_none()
+        }));
+        assert_eq!(backend.flake_report_requests(), []);
+        std::fs::write(&release, "").unwrap();
+        context.flake_probes.drain().await;
+
+        let mut reports = backend.flake_report_requests();
+        reports.sort_by_key(|report| report.job_id);
+        let receipts: Vec<_> = reports.iter().map(|r| (r.job_id, r.lease_id)).collect();
+        assert_eq!(receipts, [(10, 1), (12, 3)]);
+        assert!(reports.iter().all(|r| r.root_flake_has_x86_64_linux_checks == Some(true)));
+        assert!(!context.jobs_dir.join("job-10-lease-1").exists());
+        assert!(!context.jobs_dir.join("job-12-lease-3").exists());
+        let calls = std::fs::read_to_string(&calls_file).unwrap();
+        assert_eq!(calls.lines().count(), 1);
+        assert!(calls.trim().starts_with("git+file://"));
+        assert!(calls.trim().ends_with(&format!(".git?rev={sha}#.")));
+
+        let job2 = test_assignment(11, 2, 101, &sha, None);
+        crate::job::run_with_backend(&context, job2, backend.clone()).await;
+        context.flake_probes.drain().await;
+
+        let completed_reqs = backend.completed_requests();
+        assert_eq!(completed_reqs.len(), 3);
+        assert_eq!(
+            completed_reqs[2].stats.as_ref().and_then(|s| s.root_flake_has_x86_64_linux_checks),
+            Some(true)
+        );
+        assert_eq!(backend.flake_report_requests().len(), 2);
+        let calls_after = std::fs::read_to_string(&calls_file).unwrap();
+        assert_eq!(calls_after.lines().count(), 1, "cache hit must spawn zero nix processes");
+        assert!(!context.jobs_dir.join("job-11-lease-2").exists());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn skips_nix_probe_when_assignment_run_already_has_flake_checks() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root =
+            std::env::temp_dir().join(format!("garimpo-skip-probe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (git_base, sha) = setup_flake_bare_repo(&root);
+        let calls_file = root.join("nix-calls.log");
+        let fake_nix = root.join("fake-nix.sh");
+        std::fs::write(
+            &fake_nix,
+            format!("#!/bin/sh\necho called >> '{}'\nprintf 'true\\n'\n", calls_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let state_dir = root.join("state");
+        let context = test_step_context(
+            &state_dir,
+            git_base,
+            vec!["true".to_owned()],
+            fake_nix.to_string_lossy().into_owned(),
+        );
+        let backend = MockJobBackend::default();
+
+        let job = test_assignment(20, 1, 200, &sha, Some(true));
+        crate::job::run_with_backend(&context, job, backend.clone()).await;
+        context.flake_probes.drain().await;
+
+        assert!(!calls_file.exists(), "known run flake checks must spawn zero nix processes");
+        assert_eq!(backend.flake_report_requests(), []);
+        assert!(!context.jobs_dir.join("job-20-lease-1").exists());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_cancels_running_background_probe_and_cleans_up_scratch() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root =
+            std::env::temp_dir().join(format!("garimpo-shutdown-probe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (git_base, sha) = setup_flake_bare_repo(&root);
+        let started_marker = root.join("probe-started");
+        let fake_nix = root.join("fake-nix-hang.sh");
+        std::fs::write(
+            &fake_nix,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nsleep 30\nprintf 'true\\n'\n",
+                started_marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let state_dir = root.join("state");
+        let context = test_step_context(
+            &state_dir,
+            git_base,
+            vec!["true".to_owned()],
+            fake_nix.to_string_lossy().into_owned(),
+        );
+        let backend = MockJobBackend::default();
+
+        let job = test_assignment(30, 1, 300, &sha, None);
+        crate::job::run_with_backend(&context, job, backend.clone()).await;
+
+        let wait_started = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !started_marker.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(wait_started.is_ok(), "background probe did not start in time");
+
+        let scratch = context.jobs_dir.join("job-30-lease-1");
+        assert!(scratch.exists(), "scratch dir must be owned by running background probe");
+
+        context.shutdown.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(10), context.flake_probes.drain())
+            .await
+            .expect("shutdown must terminate a running probe before its 30s timeout");
+        assert!(!scratch.exists(), "shutdown must remove transferred scratch dir");
+        assert_eq!(backend.flake_report_requests(), []);
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     fn write_executable(path: &std::path::Path, content: &str) {
@@ -3794,5 +4645,66 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn release_retry_action_stops_on_permanent_errors_and_retries_transient_ones() {
+        for code in [
+            tonic::Code::FailedPrecondition,
+            tonic::Code::InvalidArgument,
+            tonic::Code::Unauthenticated,
+            tonic::Code::PermissionDenied,
+            tonic::Code::Unimplemented,
+        ] {
+            assert_eq!(
+                crate::job::release_retry_action(&tonic::Status::new(code, "permanent"), 1),
+                crate::job::ReleaseRetryAction::Stop,
+                "{code:?}"
+            );
+        }
+        assert_eq!(
+            crate::job::release_retry_action(&tonic::Status::unavailable("restarting"), 1),
+            crate::job::ReleaseRetryAction::RetryAfterBackoff(crate::job::COMPLETE_BACKOFF)
+        );
+        assert_eq!(
+            crate::job::release_retry_action(
+                &tonic::Status::unavailable("restarting"),
+                crate::job::COMPLETE_ATTEMPTS,
+            ),
+            crate::job::ReleaseRetryAction::Stop
+        );
+        assert_eq!(
+            crate::job::ending_line(&crate::job::Ending::Abandon(
+                crate::process::StopCause::Shutdown
+            )),
+            "stopped (Shutdown); releasing lease back to queue"
+        );
+    }
+
+    #[test]
+    fn resolve_ending_for_shutdown_requeues_failures_and_preserves_success() {
+        let succeeded =
+            crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(
+                crate::proto::JobSucceededInput { summary_markdown: Some("ok".to_owned()) },
+            ));
+        let failed = crate::job::failed(None, "killed by signal 15".to_owned());
+        let infra = crate::job::infra_failed("nix daemon stopped".to_owned());
+        let timed_out =
+            crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::TimedOut(
+                crate::proto::JobTimedOutInput { summary_markdown: Some("timed out".to_owned()) },
+            ));
+
+        assert_eq!(crate::job::resolve_ending_for_shutdown(failed.clone(), false), failed);
+        assert_eq!(crate::job::resolve_ending_for_shutdown(infra.clone(), false), infra);
+        assert_eq!(crate::job::resolve_ending_for_shutdown(succeeded.clone(), true), succeeded);
+        assert_eq!(crate::job::resolve_ending_for_shutdown(timed_out.clone(), true), timed_out);
+        assert_eq!(
+            crate::job::resolve_ending_for_shutdown(failed, true),
+            crate::job::Ending::Abandon(crate::process::StopCause::Shutdown)
+        );
+        assert_eq!(
+            crate::job::resolve_ending_for_shutdown(infra, true),
+            crate::job::Ending::Abandon(crate::process::StopCause::Shutdown)
+        );
     }
 }

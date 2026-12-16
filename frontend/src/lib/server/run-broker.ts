@@ -1,4 +1,7 @@
 import type {
+  GetJobTestTimingsRequest,
+  GetJobTestTimingsResponse,
+  JobTestTimings,
   StreamJobLogsRequest,
   StreamJobLogsResponse,
   WatchRunRequest,
@@ -33,6 +36,7 @@ const TERMINAL_JOB_STATES = new Set<JobState>([
 export interface RunStreamClient {
   watchRun(request: WatchRunRequest): ClientReadableStream<WatchRunResponse>;
   streamJobLogs(request: StreamJobLogsRequest): ClientReadableStream<StreamJobLogsResponse>;
+  getJobTestTimings?: (request: GetJobTestTimingsRequest) => Promise<GetJobTestTimingsResponse>;
 }
 
 export interface RunBrokerOptions {
@@ -364,6 +368,10 @@ class RunBroker {
   private readonly subscribers = new Set<SseSubscriber>();
   private readonly calls = new Set<ClientReadableStream<unknown>>();
   private readonly jobs = new Map<string, TrackedJob>();
+  private readonly requestedTimings = new Map<bigint, number>();
+  private readonly latestTimings = new Map<string, JobTestTimings>();
+  private timingsQueue: Promise<void> = Promise.resolve();
+  private timingsOpen = 0;
   private latestSnapshot: RunSnapshot | null = null;
   private runEnded = false;
   private logsOpen = 0;
@@ -414,6 +422,9 @@ class RunBroker {
       this.broadcast("run", snapshot);
       for (const job of response.jobs) {
         this.handleJobState(job.id, job.state);
+        if (job.finishedAt !== undefined && job.attempt > 0) {
+          this.readTimings(job.id, job.attempt);
+        }
       }
     });
     watch.on("error", (caught: unknown) => {
@@ -435,6 +446,9 @@ class RunBroker {
     }
     if (this.latestSnapshot !== null) {
       subscriber.sendEvent("run", this.latestSnapshot);
+    }
+    for (const [jobId, report] of this.latestTimings) {
+      subscriber.sendEvent("test-timings", { jobId, report });
     }
     for (const [key, tracked] of this.jobs) {
       const afterSeq = subscriber.cursors.get(key);
@@ -552,6 +566,38 @@ class RunBroker {
     call.on("end", settle);
   }
 
+  private readTimings(jobId: bigint, attempt: number): void {
+    const getTimings = this.client.getJobTestTimings;
+    if (getTimings === undefined || this.requestedTimings.get(jobId) === attempt) {
+      return;
+    }
+    this.requestedTimings.set(jobId, attempt);
+    this.timingsOpen += 1;
+    this.timingsQueue = this.timingsQueue.then(async () => {
+      try {
+        if (!this.closed && this.requestedTimings.get(jobId) === attempt) {
+          const { report } = await getTimings({ jobId, attempt });
+          if (
+            !this.closed &&
+            this.requestedTimings.get(jobId) === attempt &&
+            report !== undefined
+          ) {
+            const key = jobId.toString();
+            this.latestTimings.set(key, report);
+            this.broadcast("test-timings", { jobId: key, report });
+          }
+        }
+      } catch (caught) {
+        console.error(`Reading test timings for job ${jobId} failed`, caught);
+      } finally {
+        this.timingsOpen -= 1;
+        if (!this.closed) {
+          this.endIfDone();
+        }
+      }
+    });
+  }
+
   private broadcast(event: string, data: unknown): void {
     for (const subscriber of Array.from(this.subscribers)) {
       subscriber.sendEvent(event, data);
@@ -567,7 +613,7 @@ class RunBroker {
   }
 
   private isUpstreamDone(): boolean {
-    return this.runEnded && this.logsOpen === 0;
+    return this.runEnded && this.logsOpen === 0 && this.timingsOpen === 0;
   }
 
   private endSubscriberIfDone(subscriber: SseSubscriber): void {
@@ -597,6 +643,8 @@ class RunBroker {
     }
     this.calls.clear();
     this.jobs.clear();
+    this.requestedTimings.clear();
+    this.latestTimings.clear();
     this.latestSnapshot = null;
     this.onEvict();
   }

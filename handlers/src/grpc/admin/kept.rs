@@ -111,6 +111,13 @@ impl Kept for crate::proto::admin::RemoveTotpRequest {
     }
 }
 
+impl Kept for crate::proto::admin::VerifyStepUpRequest {
+    fn kept(&self) -> Self {
+        let Self { proof } = self;
+        Self { proof: proof.as_ref().map(kept_proof) }
+    }
+}
+
 impl Kept for crate::proto::admin::GrantPermissionRequest {
     fn kept(&self) -> Self {
         let Self { public_id, method, expiry, proof } = self;

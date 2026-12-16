@@ -33,7 +33,9 @@ function isAdminApiRoute(routeId: RouteId): boolean {
   return (
     routeId === "/admin/passkeys/begin" ||
     routeId === "/admin/passkeys/finish" ||
-    routeId === "/admin/passkeys/step-up"
+    routeId === "/admin/passkeys/step-up" ||
+    routeId === "/admin/permissions/grant" ||
+    routeId === "/admin/permissions/revoke"
   );
 }
 
@@ -141,7 +143,7 @@ export const handle: Handle = async ({ event, resolve }) => {
   }
 
   if (routeId === "/login") {
-    const next = safeRedirectTarget(event.url.searchParams.get("next"), "/admin");
+    const next = safeRedirectTarget(event.url.searchParams.get("next"));
     redirect(303, next);
   }
 

@@ -96,51 +96,10 @@ impl Kind {
     }
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::OutboxKind)]
-enum StoredKind {
-    Expiring,
-    Lasting,
-}
-
-impl StoredKind {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Expiring => "expiring",
-            Self::Lasting => "lasting",
-        }
-    }
-}
-
-impl diesel::serialize::ToSql<crate::schema::sql_types::OutboxKind, diesel::pg::Pg> for StoredKind {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        out.write_all(self.label().as_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
-
-impl diesel::deserialize::FromSql<crate::schema::sql_types::OutboxKind, diesel::pg::Pg>
-    for StoredKind
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        [Self::Expiring, Self::Lasting]
-            .into_iter()
-            .find(|kind| kind.label().as_bytes() == bytes.as_bytes())
-            .ok_or_else(|| {
-                let text = String::from_utf8_lossy(bytes.as_bytes());
-                format!("an outbox_kind of {text:?}").into()
-            })
+crate::types::ci::sql_enum! {
+    StoredKind as crate::schema::sql_types::OutboxKind, "an", "outbox_kind" {
+        Expiring => "expiring",
+        Lasting => "lasting",
     }
 }
 
@@ -1010,7 +969,7 @@ impl Rooms {
     }
 }
 
-fn live() -> diesel::dsl::And<
+pub(super) fn live() -> diesel::dsl::And<
     diesel::dsl::IsNull<crate::schema::outbox::dead_at>,
     diesel::dsl::IsNull<crate::schema::outbox::expired_at>,
 > {
@@ -1945,6 +1904,28 @@ pub async fn has_live_matching(
                 tag_field,
             )
             .eq(tag_value),
+        )
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
+        .await?;
+    Ok(!found.is_empty())
+}
+
+pub async fn has_live_with_field(
+    connection: &mut crate::ReadConnection<'_>,
+    address: Address,
+    field: &str,
+    value: &str,
+) -> Result<bool, crate::Error> {
+    let found: Vec<MessageId> = crate::schema::outbox::table
+        .select(crate::schema::outbox::id)
+        .filter(live())
+        .filter(crate::schema::outbox::address.eq(address))
+        .filter(
+            crate::queries::sql_functions::jsonb_extract_path_text(
+                crate::schema::outbox::payload,
+                field,
+            )
+            .eq(value),
         )
         .load_up_to(connection, std::num::NonZeroU16::MIN)
         .await?;
