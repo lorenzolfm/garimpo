@@ -130,6 +130,7 @@ async fn serve(
         admin_grpc_socket,
         cache,
         webhook,
+        grafana_webhook_secret,
         github_app,
         projects_file,
         sentinel,
@@ -140,6 +141,8 @@ async fn serve(
         database_url,
         cipher,
         indexes,
+        #[cfg(feature = "testing")]
+        fast_enrolments,
         drain_window,
         migrate_wait,
         telemetry,
@@ -165,8 +168,11 @@ async fn serve(
         None => None,
     };
     let (cipher, indexes) = (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes));
-    let schedule = garimpo::cron::Schedule::new(garimpo::crons::CRONS)
-        .map_err(|error| format!("crons: {error}"))?;
+    let crons = garimpo::crons::CRONS;
+    #[cfg(feature = "testing")]
+    let crons = if fast_enrolments { garimpo::crons::FAST_ENROLMENTS } else { crons };
+    let schedule =
+        garimpo::cron::Schedule::new(crons).map_err(|error| format!("crons: {error}"))?;
     let schedule = std::sync::Arc::new(schedule);
     let outbox = garimpo::outbox::Outbox::new(garimpo::messages::HANDLERS)
         .map_err(|error| format!("outbox: {error}"))?;
@@ -234,6 +240,8 @@ async fn serve(
         accessible_repo_lister,
         nar_writer,
         cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
+        grafana_webhook_secret: grafana_webhook_secret
+            .map(|secret| std::sync::Arc::new(secret.into_exposed())),
         sentinel_config,
         sentinel_sweeper,
     };

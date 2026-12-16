@@ -16,6 +16,12 @@ const _: () = assert!(LEASE_TTL_DEFAULT.as_secs() <= LEASE_TTL_MAX.as_secs());
 const _: () = assert!(JOB_TIMEOUT_DEFAULT.as_secs() <= JOB_TIMEOUT_MAX.as_secs());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchConfig {
+    pub backend: crate::batch::BatchBackend,
+    pub data_dir: std::path::PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOptions {
     pub server: String,
     pub name: String,
@@ -31,6 +37,7 @@ pub struct RunOptions {
     pub nix_binary: String,
     pub nix_eval_jobs_binary: String,
     pub memory_ceiling_mib: std::num::NonZeroU32,
+    pub batch: Option<BatchConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +79,12 @@ struct Given {
     nix_binary: Option<String>,
     nix_eval_jobs_binary: Option<String>,
     memory_ceiling_mib: Option<String>,
+    batch_backend: Option<String>,
+    batch_data_dir: Option<String>,
+    batch_namespace: Option<String>,
+    batch_node_name: Option<String>,
+    batch_pvc_name: Option<String>,
+    podman_bin: Option<String>,
 }
 
 fn set_once(
@@ -129,6 +142,12 @@ impl RunOptions {
                 "--nix-binary" => "--nix-binary",
                 "--nix-eval-jobs" => "--nix-eval-jobs",
                 "--memory-ceiling-mib" => "--memory-ceiling-mib",
+                "--batch-backend" => "--batch-backend",
+                "--batch-data-dir" => "--batch-data-dir",
+                "--batch-namespace" => "--batch-namespace",
+                "--batch-node-name" => "--batch-node-name",
+                "--batch-pvc-name" => "--batch-pvc-name",
+                "--podman-bin" => "--podman-bin",
                 _ => return Err(OptionError::Unknown(flag)),
             };
             let value = iter.next().ok_or(OptionError::MissingValue(name))?;
@@ -147,6 +166,12 @@ impl RunOptions {
                 "--nix-binary" => set_once(&mut given.nix_binary, name, value)?,
                 "--nix-eval-jobs" => set_once(&mut given.nix_eval_jobs_binary, name, value)?,
                 "--memory-ceiling-mib" => set_once(&mut given.memory_ceiling_mib, name, value)?,
+                "--batch-backend" => set_once(&mut given.batch_backend, name, value)?,
+                "--batch-data-dir" => set_once(&mut given.batch_data_dir, name, value)?,
+                "--batch-namespace" => set_once(&mut given.batch_namespace, name, value)?,
+                "--batch-node-name" => set_once(&mut given.batch_node_name, name, value)?,
+                "--batch-pvc-name" => set_once(&mut given.batch_pvc_name, name, value)?,
+                "--podman-bin" => set_once(&mut given.podman_bin, name, value)?,
                 _ => unreachable!("{name} is matched above"),
             }
         }
@@ -175,6 +200,16 @@ impl RunOptions {
         let state_dir = absolute_path(
             "--state-dir",
             given.state_dir.ok_or(OptionError::Missing("--state-dir"))?,
+        )?;
+        let batch = parse_batch_config(
+            given.batch_backend.as_deref(),
+            given.batch_data_dir,
+            given.batch_namespace,
+            given.batch_node_name,
+            given.batch_pvc_name,
+            given.podman_bin.as_deref(),
+            &name,
+            &state_dir,
         )?;
         let token_file =
             given.token_file.map(|raw| absolute_path("--token-file", raw)).transpose()?;
@@ -285,8 +320,121 @@ impl RunOptions {
             nix_binary,
             nix_eval_jobs_binary,
             memory_ceiling_mib,
+            batch,
         })
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "parses the six CLI batch flags alongside worker name and state dir"
+)]
+fn parse_batch_config(
+    batch_backend: Option<&str>,
+    batch_data_dir: Option<String>,
+    batch_namespace: Option<String>,
+    batch_node_name: Option<String>,
+    batch_pvc_name: Option<String>,
+    podman_bin: Option<&str>,
+    worker_name: &str,
+    state_dir: &std::path::Path,
+) -> Result<Option<BatchConfig>, OptionError> {
+    let Some(backend_name) = batch_backend else {
+        for (flag, present) in [
+            ("--batch-data-dir", batch_data_dir.is_some()),
+            ("--batch-namespace", batch_namespace.is_some()),
+            ("--batch-node-name", batch_node_name.is_some()),
+            ("--batch-pvc-name", batch_pvc_name.is_some()),
+            ("--podman-bin", podman_bin.is_some()),
+        ] {
+            if present {
+                return Err(OptionError::Invalid { flag, reason: "requires --batch-backend" });
+            }
+        }
+        return Ok(None);
+    };
+    let data_dir = match batch_data_dir {
+        Some(raw) => absolute_path("--batch-data-dir", raw)?,
+        None => state_dir.join("batch-data"),
+    };
+    let backend = match backend_name {
+        "k8s" => {
+            if podman_bin.is_some() {
+                return Err(OptionError::Invalid {
+                    flag: "--podman-bin",
+                    reason: "is only valid with --batch-backend podman",
+                });
+            }
+            let defaults = runner::K8sRunnerConfig::default();
+            let namespace = batch_namespace.unwrap_or(defaults.namespace);
+            let node_name = batch_node_name.unwrap_or_else(|| worker_name.to_owned());
+            let pvc_name = batch_pvc_name.unwrap_or(defaults.pvc_name);
+            if namespace.trim().is_empty() {
+                return Err(OptionError::Invalid {
+                    flag: "--batch-namespace",
+                    reason: "must not be empty",
+                });
+            }
+            if node_name.trim().is_empty() {
+                return Err(OptionError::Invalid {
+                    flag: "--batch-node-name",
+                    reason: "must not be empty",
+                });
+            }
+            if pvc_name.trim().is_empty() {
+                return Err(OptionError::Invalid {
+                    flag: "--batch-pvc-name",
+                    reason: "must not be empty",
+                });
+            }
+            crate::batch::BatchBackend::Kubernetes { namespace, node_name, pvc_name }
+        },
+        "podman" => {
+            for (flag, present) in [
+                ("--batch-namespace", batch_namespace.is_some()),
+                ("--batch-node-name", batch_node_name.is_some()),
+                ("--batch-pvc-name", batch_pvc_name.is_some()),
+            ] {
+                if present {
+                    return Err(OptionError::Invalid {
+                        flag,
+                        reason: "is only valid with --batch-backend k8s",
+                    });
+                }
+            }
+            let binary_raw = podman_bin.unwrap_or("podman");
+            if binary_raw.trim().is_empty() || binary_raw.contains('\0') {
+                return Err(OptionError::Invalid {
+                    flag: "--podman-bin",
+                    reason: "must not be empty or contain NUL",
+                });
+            }
+            crate::batch::BatchBackend::Podman { binary: std::path::PathBuf::from(binary_raw) }
+        },
+        "local" => {
+            for (flag, present) in [
+                ("--batch-namespace", batch_namespace.is_some()),
+                ("--batch-node-name", batch_node_name.is_some()),
+                ("--batch-pvc-name", batch_pvc_name.is_some()),
+                ("--podman-bin", podman_bin.is_some()),
+            ] {
+                if present {
+                    return Err(OptionError::Invalid {
+                        flag,
+                        reason: "is not valid with --batch-backend local",
+                    });
+                }
+            }
+            crate::batch::BatchBackend::Local
+        },
+        _ => {
+            return Err(OptionError::Invalid {
+                flag: "--batch-backend",
+                reason: "must be k8s, podman, or local",
+            });
+        },
+    };
+    Ok(Some(BatchConfig { backend, data_dir }))
 }
 
 #[cfg(test)]
@@ -404,5 +552,90 @@ mod tests {
         assert!(matches!(parse(&https), Err(crate::options::OptionError::Invalid { .. })));
         let relative = ["--server", "http://g:1", "--name", "n", "--state-dir", "s"];
         assert!(matches!(parse(&relative), Err(crate::options::OptionError::Invalid { .. })));
+    }
+
+    #[test]
+    fn parses_batch_backend_options_and_rejects_mismatched_flags() {
+        let none = parse(&REQUIRED).unwrap();
+        assert_eq!(none.batch, None);
+
+        let mut local_args = REQUIRED.to_vec();
+        local_args.extend(["--batch-backend", "local"]);
+        let local = parse(&local_args).unwrap();
+        assert_eq!(
+            local.batch,
+            Some(crate::options::BatchConfig {
+                backend: crate::batch::BatchBackend::Local,
+                data_dir: std::path::PathBuf::from("/var/lib/w/batch-data"),
+            })
+        );
+
+        let mut podman_args = REQUIRED.to_vec();
+        podman_args.extend([
+            "--batch-backend",
+            "podman",
+            "--batch-data-dir",
+            "/srv/garimpo-data",
+            "--podman-bin",
+            "/run/current-system/sw/bin/podman",
+        ]);
+        let podman = parse(&podman_args).unwrap();
+        assert_eq!(
+            podman.batch,
+            Some(crate::options::BatchConfig {
+                backend: crate::batch::BatchBackend::Podman {
+                    binary: std::path::PathBuf::from("/run/current-system/sw/bin/podman"),
+                },
+                data_dir: std::path::PathBuf::from("/srv/garimpo-data"),
+            })
+        );
+
+        let mut k8s_args = REQUIRED.to_vec();
+        k8s_args.extend([
+            "--batch-backend",
+            "k8s",
+            "--batch-namespace",
+            "fuzz-ns",
+            "--batch-node-name",
+            "worker-node-1",
+            "--batch-pvc-name",
+            "fuzz-pvc",
+        ]);
+        let k8s = parse(&k8s_args).unwrap();
+        assert_eq!(
+            k8s.batch,
+            Some(crate::options::BatchConfig {
+                backend: crate::batch::BatchBackend::Kubernetes {
+                    namespace: "fuzz-ns".to_owned(),
+                    node_name: "worker-node-1".to_owned(),
+                    pvc_name: "fuzz-pvc".to_owned(),
+                },
+                data_dir: std::path::PathBuf::from("/var/lib/w/batch-data"),
+            })
+        );
+
+        let refused = |extra: &[&str]| {
+            let mut arguments = REQUIRED.to_vec();
+            arguments.extend(extra);
+            parse(&arguments).unwrap_err()
+        };
+        for extra in [
+            &["--batch-backend", "docker"][..],
+            &["--batch-data-dir", "/srv/data"][..],
+            &["--batch-namespace", "garimpo"][..],
+            &["--podman-bin", "podman"][..],
+            &["--batch-backend", "local", "--batch-data-dir", "relative/dir"][..],
+            &["--batch-backend", "local", "--podman-bin", "podman"][..],
+            &["--batch-backend", "local", "--batch-namespace", "garimpo"][..],
+            &["--batch-backend", "podman", "--batch-namespace", "garimpo"][..],
+            &["--batch-backend", "podman", "--podman-bin", "   "][..],
+            &["--batch-backend", "k8s", "--podman-bin", "podman"][..],
+            &["--batch-backend", "k8s", "--batch-namespace", "   "][..],
+        ] {
+            assert!(
+                matches!(refused(extra), crate::options::OptionError::Invalid { .. }),
+                "{extra:?}"
+            );
+        }
     }
 }

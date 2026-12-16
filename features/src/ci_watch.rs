@@ -87,13 +87,6 @@ impl crate::watch::Watch for JobLogsWatch {
     }
 
     fn is_last(value: &Self::Value) -> bool {
-        matches!(
-            value.job_state,
-            database::types::ci::JobState::Succeeded
-                | database::types::ci::JobState::Failed
-                | database::types::ci::JobState::Cancelled
-                | database::types::ci::JobState::TimedOut
-                | database::types::ci::JobState::WorkerLost
-        )
+        value.job_state.is_terminal()
     }
 }

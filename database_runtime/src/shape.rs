@@ -21,6 +21,8 @@ shapes_of_one_value!(
     diesel::sql_types::BigInt,
     diesel::sql_types::Text,
     diesel::sql_types::Bytea,
+    diesel::sql_types::Date,
     diesel::sql_types::Timestamptz,
+    diesel::sql_types::Array<diesel::sql_types::Timestamptz>,
     diesel::sql_types::Uuid
 );

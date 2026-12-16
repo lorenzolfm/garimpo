@@ -18,6 +18,13 @@ pub const CACHE_DIR: &str = "cache";
 pub const GIT_CACHE_DIR: &str = "git";
 const TOKEN_BYTES_MAX: usize = 256;
 const MIB: u64 = 1024 * 1024;
+pub const FLAKE_CACHE_ENTRIES_MAX: usize = 512;
+pub const FLAKE_PROBE_CONCURRENCY_MAX: usize = 2;
+const FLAKE_PROBE_TASKS_MAX: usize = 8;
+
+const _: () = assert!(FLAKE_CACHE_ENTRIES_MAX > 0);
+const _: () = assert!(FLAKE_PROBE_CONCURRENCY_MAX > 0);
+const _: () = assert!(FLAKE_PROBE_CONCURRENCY_MAX <= FLAKE_PROBE_TASKS_MAX);
 
 pub type Client = crate::proto::worker_service_client::WorkerServiceClient<
     tonic::service::interceptor::InterceptedService<tonic::transport::Channel, Bearer>,
@@ -50,6 +57,7 @@ pub enum Error {
     Unauthenticated(tonic::Status),
     Hardware(std::io::Error),
     Signal(std::io::Error),
+    Batch(crate::batch::BatchError),
     Task(tokio::task::JoinError),
 }
 
@@ -88,6 +96,7 @@ impl std::fmt::Display for Error {
             ),
             Self::Hardware(error) => write!(f, "failed to read the host's memory or disk: {error}"),
             Self::Signal(error) => write!(f, "failed to watch for SIGTERM: {error}"),
+            Self::Batch(error) => write!(f, "failed to initialize batch backend: {error}"),
             Self::Task(error) => write!(f, "a worker task failed: {error}"),
         }
     }
@@ -123,17 +132,188 @@ impl GitMirrorLocks {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FlakeChecksKey {
+    pub mirror_key: artifacts::layout::Sha256Hex,
+    pub head_sha: String,
+}
+
+#[derive(Default)]
+struct FlakeChecksCacheState {
+    entries: std::collections::BTreeMap<FlakeChecksKey, bool>,
+    order: std::collections::VecDeque<FlakeChecksKey>,
+    in_flight: std::collections::BTreeMap<FlakeChecksKey, tokio::sync::watch::Sender<Option<bool>>>,
+}
+
+#[derive(Clone)]
+pub struct FlakeChecksCache {
+    capacity: usize,
+    state: std::sync::Arc<std::sync::Mutex<FlakeChecksCacheState>>,
+}
+
+impl Default for FlakeChecksCache {
+    fn default() -> Self {
+        Self::with_capacity(FLAKE_CACHE_ENTRIES_MAX)
+    }
+}
+
+pub enum FlakeProbeClaim {
+    Cached(bool),
+    InFlight(tokio::sync::watch::Receiver<Option<bool>>),
+    StartProbe(FlakeProbeGuard),
+}
+
+#[derive(Clone, Copy)]
+pub enum FlakeProbeResult {
+    Locked(bool),
+    Unlocked(bool),
+}
+
+impl FlakeProbeResult {
+    #[must_use]
+    pub const fn value(self) -> bool {
+        match self {
+            Self::Locked(value) | Self::Unlocked(value) => value,
+        }
+    }
+}
+
+pub struct FlakeProbeGuard {
+    cache: FlakeChecksCache,
+    key: FlakeChecksKey,
+    result: Option<FlakeProbeResult>,
+}
+
+impl FlakeProbeGuard {
+    pub fn finish(mut self, result: Option<FlakeProbeResult>) {
+        self.result = result;
+    }
+}
+
+impl Drop for FlakeProbeGuard {
+    fn drop(&mut self) {
+        self.cache.finish_probe(&self.key, self.result);
+    }
+}
+
+impl FlakeChecksCache {
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        assert!(capacity > 0, "flake checks cache capacity must be positive");
+        Self {
+            capacity,
+            state: std::sync::Arc::new(std::sync::Mutex::new(FlakeChecksCacheState::default())),
+        }
+    }
+
+    pub fn get(&self, key: &FlakeChecksKey) -> Option<bool> {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.entries.get(key).copied()
+    }
+
+    #[must_use]
+    pub fn try_begin_probe(&self, key: &FlakeChecksKey) -> FlakeProbeClaim {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&value) = state.entries.get(key) {
+            return FlakeProbeClaim::Cached(value);
+        }
+        match state.in_flight.entry(key.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                return FlakeProbeClaim::InFlight(entry.get().subscribe());
+            },
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(tokio::sync::watch::Sender::new(None));
+            },
+        }
+        FlakeProbeClaim::StartProbe(FlakeProbeGuard {
+            cache: self.clone(),
+            key: key.clone(),
+            result: None,
+        })
+    }
+
+    fn finish_probe(&self, key: &FlakeChecksKey, result: Option<FlakeProbeResult>) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(sender) = state.in_flight.remove(key) else {
+            unreachable!("only an active probe can finish");
+        };
+        if let Some(FlakeProbeResult::Locked(value)) = result {
+            if state.entries.len() == self.capacity {
+                let Some(oldest) = state.order.pop_front() else {
+                    unreachable!("a full cache has an oldest entry");
+                };
+                assert!(state.entries.remove(&oldest).is_some());
+            }
+            state.order.push_back(key.clone());
+            assert!(state.entries.insert(key.clone(), value).is_none());
+        }
+        sender.send_replace(result.map(FlakeProbeResult::value));
+        assert_eq!(state.entries.len(), state.order.len());
+        assert!(state.entries.len() <= self.capacity);
+    }
+}
+
+#[derive(Default)]
+pub struct FlakeProbeTasks {
+    tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
+}
+
+impl FlakeProbeTasks {
+    #[must_use]
+    pub fn try_spawn<F>(&self, future: F) -> bool
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut set = self.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Some(joined) = set.try_join_next() {
+            Self::check_task(joined);
+        }
+        if set.len() == FLAKE_PROBE_TASKS_MAX {
+            return false;
+        }
+        set.spawn(future);
+        assert!(set.len() <= FLAKE_PROBE_TASKS_MAX);
+        true
+    }
+
+    fn check_task(joined: Result<(), tokio::task::JoinError>) {
+        if let Err(error) = joined {
+            tracing::warn!(%error, "a background flake probe task failed");
+        }
+    }
+
+    pub async fn drain(&self) {
+        let mut set = {
+            let mut guard = self.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        while let Some(joined) = set.join_next().await {
+            Self::check_task(joined);
+        }
+    }
+}
+
+pub struct BatchRuntime {
+    pub runner: crate::batch::BatchRunner,
+    pub data_dir: std::path::PathBuf,
+    pub schedule: crate::batch::PollSchedule,
+}
+
 pub struct Context {
     pub client: Client,
     pub options: crate::options::RunOptions,
     pub runtime_env: crate::secrets::WorkerRuntimeEnv,
     pub nix_daemon: Option<crate::nix_daemon::DaemonSocket>,
     pub nix_daemon_health: crate::nix_daemon::DaemonHealth,
+    pub batch: Option<BatchRuntime>,
     pub poll_every: std::time::Duration,
     pub host: crate::HostInfo,
     pub jobs_dir: std::path::PathBuf,
     pub git_cache_dir: std::path::PathBuf,
     pub git_mirrors: GitMirrorLocks,
+    pub flake_checks: FlakeChecksCache,
+    pub flake_probe_permits: tokio::sync::Semaphore,
+    pub flake_probes: FlakeProbeTasks,
     pub github_token: Option<Token>,
     pub shutdown: tokio_util::sync::CancellationToken,
     pub draining: std::sync::atomic::AtomicBool,
@@ -184,11 +364,17 @@ impl Context {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "worker capability probe holds independent runtime flags"
+)]
 #[derive(Debug, Clone, Copy)]
 struct Probe {
     host: crate::HostInfo,
     nix: bool,
     nix_eval_jobs: bool,
+    podman: bool,
+    fuzz: bool,
 }
 
 impl Probe {
@@ -215,9 +401,10 @@ impl Probe {
         crate::proto::WorkerCapabilities {
             nix: self.nix,
             nix_eval_jobs: self.nix_eval_jobs,
-            podman: false,
+            podman: self.podman,
             docker: false,
             attic: false,
+            fuzz: self.fuzz,
         }
     }
 }
@@ -613,7 +800,37 @@ pub async fn serve_with_runtime(
             &jobs_dir,
         )
         .await;
-    let probe = Probe { host, nix, nix_eval_jobs };
+    let batch = if let Some(batch_cfg) = &options.batch {
+        private_dir(&batch_cfg.data_dir)?;
+        let podman_available = match &batch_cfg.backend {
+            crate::batch::BatchBackend::Podman { binary } => {
+                let binary_str = binary.to_string_lossy();
+                has_tool(&binary_str, "--version", "podman", &jobs_dir).await
+            },
+            crate::batch::BatchBackend::Kubernetes { .. } | crate::batch::BatchBackend::Local => {
+                true
+            },
+        };
+        if podman_available {
+            let local_jobs_dir = jobs_dir.join("local-batch");
+            let runner = crate::batch::BatchRunner::from_backend(
+                &batch_cfg.backend,
+                &batch_cfg.data_dir,
+                &local_jobs_dir,
+            )
+            .map_err(Error::Batch)?;
+            let schedule = crate::batch::PollSchedule::for_backend(&batch_cfg.backend);
+            Some(BatchRuntime { runner, data_dir: batch_cfg.data_dir.clone(), schedule })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let podman =
+        batch.as_ref().is_some_and(|rt| matches!(rt.runner, crate::batch::BatchRunner::Podman(_)));
+    let fuzz = batch.is_some();
+    let probe = Probe { host, nix, nix_eval_jobs, podman, fuzz };
     let nix_daemon =
         crate::nix_daemon::DaemonSocket::for_worker(probe.nix, runtime_env.nix_remote.as_deref());
     let channel = tonic::transport::Endpoint::from_shared(options.server.clone())
@@ -633,11 +850,15 @@ pub async fn serve_with_runtime(
         runtime_env,
         nix_daemon,
         nix_daemon_health: crate::nix_daemon::DaemonHealth::default(),
+        batch,
         poll_every,
         host,
         jobs_dir,
         git_cache_dir,
         git_mirrors: GitMirrorLocks::default(),
+        flake_checks: FlakeChecksCache::default(),
+        flake_probe_permits: tokio::sync::Semaphore::new(FLAKE_PROBE_CONCURRENCY_MAX),
+        flake_probes: FlakeProbeTasks::default(),
         github_token,
         draining: std::sync::atomic::AtomicBool::new(false),
         shutdown,
@@ -662,26 +883,38 @@ pub async fn serve_with_runtime(
             },
         }
     }
+    let total_slots = if context.batch.is_some() {
+        context.options.max_concurrency.get().saturating_add(1)
+    } else {
+        context.options.max_concurrency.get()
+    };
     tracing::info!(
         name = context.options.name,
         server = context.options.server,
-        slots = context.options.max_concurrency.get(),
+        slots = total_slots,
         command = context.options.command.join(" "),
         nix = probe.nix,
         nix_eval_jobs = probe.nix_eval_jobs,
+        podman = probe.podman,
+        fuzz = probe.fuzz,
         nix_daemon_socket = ?context.nix_daemon.as_ref().map(crate::nix_daemon::DaemonSocket::path),
         "garimpo-worker is online and leasing jobs"
     );
     let mut slots = tokio::task::JoinSet::new();
-    for index in 0..context.options.max_concurrency.get() {
+    for index in 0..total_slots {
         slots.spawn(slot(std::sync::Arc::clone(&context), index));
     }
     let mut beating = tokio::task::JoinSet::new();
     beating.spawn(heartbeats(std::sync::Arc::clone(&context), probe));
+    let mut slot_result = Ok(());
     while let Some(joined) = slots.join_next().await {
-        joined.map_err(Error::Task)?;
+        if let Err(error) = joined {
+            context.shutdown.cancel();
+            slot_result = Err(Error::Task(error));
+        }
     }
     context.shutdown.cancel();
+    context.flake_probes.drain().await;
     assert_eq!(beating.len(), 1, "beating JoinSet must hold the heartbeat task");
     let Some(joined) = beating.join_next().await else {
         unreachable!("beating JoinSet holds one heartbeat task");
@@ -689,7 +922,7 @@ pub async fn serve_with_runtime(
     joined.map_err(Error::Task)??;
     assert!(beating.is_empty());
     tracing::info!("garimpo-worker stopped");
-    Ok(())
+    slot_result
 }
 
 #[cfg(test)]
@@ -791,5 +1024,88 @@ mod tests {
         assert!(!guard.contains_key(&key_a));
         drop(guard);
         drop(lock_b);
+    }
+
+    #[tokio::test]
+    async fn probe_tasks_bound_pending_work_and_reuse_capacity() {
+        let tasks = crate::agent::FlakeProbeTasks::default();
+        let release = tokio_util::sync::CancellationToken::new();
+        for _ in 0..crate::agent::FLAKE_PROBE_TASKS_MAX {
+            assert!(tasks.try_spawn(release.clone().cancelled_owned()));
+        }
+        assert!(!tasks.try_spawn(std::future::ready(())));
+        release.cancel();
+        tasks.drain().await;
+        assert!(tasks.try_spawn(std::future::ready(())));
+        tasks.drain().await;
+    }
+
+    #[test]
+    fn flake_checks_cache_deduplicates_in_flight_and_evicts_bounded_entries() {
+        let cache = crate::agent::FlakeChecksCache::with_capacity(2);
+        let mirror = artifacts::layout::Sha256Hex::digest(b"https://github.com/a/repo.git");
+        let key_a =
+            crate::agent::FlakeChecksKey { mirror_key: mirror.clone(), head_sha: "a".repeat(40) };
+        let key_b =
+            crate::agent::FlakeChecksKey { mirror_key: mirror.clone(), head_sha: "b".repeat(40) };
+        let key_c = crate::agent::FlakeChecksKey { mirror_key: mirror, head_sha: "c".repeat(40) };
+
+        let crate::agent::FlakeProbeClaim::StartProbe(guard_a) = cache.try_begin_probe(&key_a)
+        else {
+            panic!("expected StartProbe for key_a");
+        };
+        assert!(matches!(
+            cache.try_begin_probe(&key_a),
+            crate::agent::FlakeProbeClaim::InFlight(_)
+        ));
+
+        drop(guard_a);
+        let crate::agent::FlakeProbeClaim::StartProbe(guard_a) = cache.try_begin_probe(&key_a)
+        else {
+            panic!("dropping guard must release in_flight key");
+        };
+        guard_a.finish(None);
+        let crate::agent::FlakeProbeClaim::StartProbe(guard_a) = cache.try_begin_probe(&key_a)
+        else {
+            panic!("finishing with None must not populate cache");
+        };
+        guard_a.finish(Some(crate::agent::FlakeProbeResult::Unlocked(false)));
+        let crate::agent::FlakeProbeClaim::StartProbe(guard_a) = cache.try_begin_probe(&key_a)
+        else {
+            panic!("an unlocked observation must not populate the commit cache");
+        };
+        guard_a.finish(Some(crate::agent::FlakeProbeResult::Locked(true)));
+        assert!(matches!(
+            cache.try_begin_probe(&key_a),
+            crate::agent::FlakeProbeClaim::Cached(true)
+        ));
+
+        let crate::agent::FlakeProbeClaim::StartProbe(guard_b) = cache.try_begin_probe(&key_b)
+        else {
+            panic!("expected StartProbe for key_b");
+        };
+        guard_b.finish(Some(crate::agent::FlakeProbeResult::Locked(false)));
+        assert!(matches!(
+            cache.try_begin_probe(&key_b),
+            crate::agent::FlakeProbeClaim::Cached(false)
+        ));
+
+        let crate::agent::FlakeProbeClaim::StartProbe(guard_c) = cache.try_begin_probe(&key_c)
+        else {
+            panic!("expected StartProbe for key_c");
+        };
+        guard_c.finish(Some(crate::agent::FlakeProbeResult::Locked(true)));
+        assert!(matches!(
+            cache.try_begin_probe(&key_c),
+            crate::agent::FlakeProbeClaim::Cached(true)
+        ));
+        assert!(matches!(
+            cache.try_begin_probe(&key_b),
+            crate::agent::FlakeProbeClaim::Cached(false)
+        ));
+        assert!(matches!(
+            cache.try_begin_probe(&key_a),
+            crate::agent::FlakeProbeClaim::StartProbe(_)
+        ));
     }
 }

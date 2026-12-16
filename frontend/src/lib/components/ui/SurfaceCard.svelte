@@ -3,6 +3,7 @@
 
   interface Props {
     as?: "article" | "section" | "div";
+    id?: string;
     padding?: "none" | "sm" | "md" | "lg";
     ariaLabelledby?: string;
     class?: string;
@@ -11,6 +12,7 @@
 
   let {
     as = "article",
+    id,
     padding = "md",
     ariaLabelledby,
     class: className = "",
@@ -27,6 +29,7 @@
 
 <svelte:element
   this={as}
+  {id}
   aria-labelledby={ariaLabelledby}
   class={[
     "surface-card rounded-card border border-border-subtle",

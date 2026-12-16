@@ -13,6 +13,7 @@ service RunsService {
   rpc GetRun(RunsServiceGetRunRequest) returns (RunsServiceGetRunResponse);
   rpc ListArtifacts(ListArtifactsRequest) returns (ListArtifactsResponse);
   rpc AcknowledgeCrash(AcknowledgeCrashRequest) returns (AcknowledgeCrashResponse);
+  rpc GetArtifactPayload(GetArtifactPayloadRequest) returns (stream GetArtifactPayloadResponse);
 }
 
 message RunTriggerEventChoice {
@@ -127,6 +128,17 @@ message AcknowledgeCrashResponse {
   JobArtifact artifact = 1;
 }
 
+message GetArtifactPayloadRequest {
+  string artifact_public_id = 1;
+}
+
+message GetArtifactPayloadResponse {
+  oneof payload {
+    JobArtifact artifact = 1;
+    bytes chunk = 2;
+  }
+}
+
 message DomainRun {
   string public_id = 1;
   string project_public_id = 2;
@@ -143,6 +155,7 @@ message DomainRun {
   optional google.protobuf.Timestamp started_at = 13;
   optional google.protobuf.Timestamp finished_at = 14;
   google.protobuf.Timestamp updated_at = 15;
+  int64 id = 16;
 }
 
 message DomainJob {
@@ -164,6 +177,7 @@ message DomainJob {
   optional google.protobuf.Timestamp stopping_at = 16;
   optional google.protobuf.Timestamp finished_at = 17;
   google.protobuf.Timestamp updated_at = 18;
+  int64 id = 19;
 }
 
 message JobArtifact {

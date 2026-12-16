@@ -14,7 +14,7 @@ const LABEL_BYTES_MAX: usize = 64;
 const DEPENDS_ON_MAX: usize = 64;
 const JOB_MAX_ATTEMPTS_LIMIT: i16 = 100;
 
-fn proto_timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
+pub(super) fn proto_timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
     let nanos = i32::try_from(at.nanosecond())
         .unwrap_or_else(|_| unreachable!("nanosecond is strictly below 1_000_000_000"));
     prost_types::Timestamp { seconds: at.unix_timestamp(), nanos }
@@ -70,7 +70,7 @@ fn proto_trigger_event(value: database::types::RunTriggerEvent) -> i32 {
     }
 }
 
-fn proto_run_state(value: database::types::RunState) -> i32 {
+pub(super) fn proto_run_state(value: database::types::RunState) -> i32 {
     match value {
         database::types::RunState::Pending => crate::proto::RunState::Pending.into(),
         database::types::RunState::Running => crate::proto::RunState::Running.into(),
@@ -168,7 +168,7 @@ fn proto_target(
     }
 }
 
-fn proto_run(
+pub(super) fn proto_run(
     project_public_id: database::types::Uuidv7,
     row: &database::queries::runs::RunRow,
 ) -> crate::proto::DomainRun {
@@ -191,10 +191,11 @@ fn proto_run(
         started_at: row.started_at.map(proto_timestamp),
         finished_at: row.finished_at.map(proto_timestamp),
         updated_at: Some(proto_timestamp(row.updated_at)),
+        id: *row.id,
     }
 }
 
-fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::DomainJob {
+pub(super) fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::DomainJob {
     crate::proto::DomainJob {
         public_id: row.public_id.to_string(),
         name: row.name.clone().into_string(),
@@ -216,6 +217,7 @@ fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::DomainJob {
         stopping_at: row.stopping_at.map(proto_timestamp),
         finished_at: row.finished_at.map(proto_timestamp),
         updated_at: Some(proto_timestamp(row.updated_at)),
+        id: *row.id,
     }
 }
 
@@ -236,12 +238,18 @@ fn proto_artifact(
     }
 }
 
-fn parse_uuid(field: &'static str, raw: &str) -> Result<database::types::Uuidv7, tonic::Status> {
+pub(super) fn parse_uuid(
+    field: &'static str,
+    raw: &str,
+) -> Result<database::types::Uuidv7, tonic::Status> {
     raw.parse::<database::types::Uuidv7>()
         .map_err(|error| tonic::Status::invalid_argument(format!("{field}: {error}")))
 }
 
-fn parse_limit(raw: Option<u32>, max: u16) -> Result<std::num::NonZeroU16, tonic::Status> {
+pub(super) fn parse_limit(
+    raw: Option<u32>,
+    max: u16,
+) -> Result<std::num::NonZeroU16, tonic::Status> {
     let value = match raw {
         None => max,
         Some(0) => return Err(tonic::Status::invalid_argument("limit must be at least 1")),
@@ -581,6 +589,41 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
     }
 }
 
+pub(crate) struct ArtifactPayloadStream {
+    artifact: Option<crate::proto::JobArtifact>,
+    payload: Vec<u8>,
+    offset: usize,
+}
+
+impl tonic::codegen::tokio_stream::Stream for ArtifactPayloadStream {
+    type Item = Result<crate::proto::GetArtifactPayloadResponse, tonic::Status>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if let Some(artifact) = self.artifact.take() {
+            return std::task::Poll::Ready(Some(Ok(crate::proto::GetArtifactPayloadResponse {
+                payload: Some(crate::proto::get_artifact_payload_response::Payload::Artifact(
+                    artifact,
+                )),
+            })));
+        }
+        if self.offset >= self.payload.len() {
+            return std::task::Poll::Ready(None);
+        }
+        let end = self
+            .offset
+            .saturating_add(features::runs::ARTIFACT_CHUNK_BYTES_MAX)
+            .min(self.payload.len());
+        let chunk = self.payload[self.offset..end].to_vec();
+        self.offset = end;
+        std::task::Poll::Ready(Some(Ok(crate::proto::GetArtifactPayloadResponse {
+            payload: Some(crate::proto::get_artifact_payload_response::Payload::Chunk(chunk)),
+        })))
+    }
+}
+
 #[tonic::async_trait]
 impl crate::grpc::whole::public::RunsService for Runs {
     const TRIGGER_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -589,6 +632,9 @@ impl crate::grpc::whole::public::RunsService for Runs {
     const GET_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_ARTIFACTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const ACKNOWLEDGE_CRASH_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const GET_ARTIFACT_PAYLOAD_TRANSACTIONS: database::Budget = database::Budget::of(1);
+
+    type GetArtifactPayloadStream = ArtifactPayloadStream;
 
     async fn trigger_run(
         &self,
@@ -1015,6 +1061,37 @@ impl crate::grpc::whole::public::RunsService for Runs {
             },
             features::runs::AcknowledgeCrashOutcome::NotFound => {
                 Err(tonic::Status::not_found("crash artifact not found"))
+            },
+        }
+    }
+
+    async fn get_artifact_payload(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetArtifactPayloadRequest>,
+    ) -> Result<tonic::Response<Self::GetArtifactPayloadStream>, tonic::Status> {
+        let req = request.into_inner();
+        let artifact_public_id = parse_uuid("artifact_public_id", &req.artifact_public_id)?;
+        let span = tracing::info_span!("get_artifact_payload", job_id = tracing::field::Empty);
+        let outcome =
+            features::runs::get_artifact_payload(&self.state.database, artifact_public_id)
+                .instrument(span)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::runs::GetArtifactPayloadOutcome::Found {
+                job_public_id,
+                artifact,
+                payload: Some(payload),
+            } => Ok(tonic::Response::new(ArtifactPayloadStream {
+                artifact: Some(proto_artifact(&job_public_id.to_string(), &artifact)),
+                payload,
+                offset: 0,
+            })),
+            features::runs::GetArtifactPayloadOutcome::Found { payload: None, .. } => {
+                Err(tonic::Status::not_found("artifact payload is not stored"))
+            },
+            features::runs::GetArtifactPayloadOutcome::NotFound => {
+                Err(tonic::Status::not_found("artifact not found"))
             },
         }
     }

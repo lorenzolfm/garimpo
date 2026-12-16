@@ -969,7 +969,7 @@ impl Rooms {
     }
 }
 
-fn live() -> diesel::dsl::And<
+pub(super) fn live() -> diesel::dsl::And<
     diesel::dsl::IsNull<crate::schema::outbox::dead_at>,
     diesel::dsl::IsNull<crate::schema::outbox::expired_at>,
 > {
@@ -1911,7 +1911,7 @@ pub async fn has_live_matching(
 }
 
 pub async fn has_live_with_field(
-    connection: &mut crate::WriteConnection<'_>,
+    connection: &mut crate::ReadConnection<'_>,
     address: Address,
     field: &str,
     value: &str,
