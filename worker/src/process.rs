@@ -50,6 +50,17 @@ impl Stopper {
         self.shutdown.is_cancelled() || self.cause == Some(StopCause::Shutdown)
     }
 
+    pub async fn check_stopped(&mut self) -> Option<StopCause> {
+        if let Some(cause) = self.cause {
+            return Some(cause);
+        }
+        tokio::select! {
+            biased;
+            cause = self.wait() => Some(cause),
+            () = std::future::ready(()) => None,
+        }
+    }
+
     pub async fn wait(&mut self) -> StopCause {
         if let Some(cause) = self.cause {
             return cause;
@@ -105,7 +116,8 @@ pub enum TimedStepEnd {
 
 enum RawEnd {
     Exited(std::process::ExitStatus),
-    Step(StepEnd),
+    WaitFailed(std::io::Error),
+    Stopped(StopCause),
     AttemptTimedOut,
 }
 
@@ -292,7 +304,7 @@ async fn run_inner(
         biased;
         cause = stopper.wait() => {
             terminate(group, &mut child).await;
-            RawEnd::Step(StepEnd::Stopped(cause))
+            RawEnd::Stopped(cause)
         },
         () = async {
             match attempt_deadline {
@@ -305,18 +317,22 @@ async fn run_inner(
         },
         waited = child.wait() => match waited {
             Ok(status) if !status.success() && stopper.is_shutdown() => {
-                RawEnd::Step(StepEnd::Stopped(StopCause::Shutdown))
+                RawEnd::Stopped(StopCause::Shutdown)
             },
             Ok(status) => RawEnd::Exited(status),
-            Err(error) => RawEnd::Step(StepEnd::WaitFailed(error)),
+            Err(error) => RawEnd::WaitFailed(error),
         },
     };
     signal_group(group, rustix::process::Signal::KILL);
     let stderr_tail = drain_readers(stdout_reader, stderr_reader, READERS_WAIT).await;
     match raw_end {
         RawEnd::Exited(status) => TimedStepEnd::Step(StepEnd::Exited { status, stderr_tail }),
-        RawEnd::Step(end) => TimedStepEnd::Step(end),
-        RawEnd::AttemptTimedOut => TimedStepEnd::AttemptTimedOut { stderr_tail },
+        RawEnd::WaitFailed(error) => TimedStepEnd::Step(StepEnd::WaitFailed(error)),
+        RawEnd::Stopped(cause) => TimedStepEnd::Step(StepEnd::Stopped(cause)),
+        RawEnd::AttemptTimedOut => match stopper.check_stopped().await {
+            Some(cause) => TimedStepEnd::Step(StepEnd::Stopped(cause)),
+            None => TimedStepEnd::AttemptTimedOut { stderr_tail },
+        },
     }
 }
 
@@ -622,6 +638,51 @@ mod tests {
         .await;
         assert!(matches!(
             cancelled_end,
+            crate::process::TimedStepEnd::Step(crate::process::StepEnd::Stopped(
+                crate::process::StopCause::Shutdown
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn run_with_timeout_reports_stopper_if_job_stops_while_terminating_attempt() {
+        let masker = std::sync::Arc::new(crate::secrets::SecretMasker::empty());
+        let argv = [
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "trap 'sleep 0.3; exit 0' TERM; sleep 30 & wait".to_owned(),
+        ];
+        let env = [("PATH".to_owned(), crate::secrets::WorkerRuntimeEnv::from_host_minimal().path)];
+        let step = crate::process::Step {
+            argv: &argv,
+            cwd: std::path::Path::new("/"),
+            env: &env,
+            stdout: crate::upload::Stream::Stdout,
+            stderr: crate::upload::Stream::Stderr,
+            masker: &masker,
+        };
+        let (logs, _receiver) = crate::upload::channel();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let shutdown_trigger = shutdown.clone();
+        let mut stopper = crate::process::Stopper::new(
+            shutdown,
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            shutdown_trigger.cancel();
+        });
+        let end = crate::process::run_with_timeout(
+            &step,
+            &logs,
+            &mut stopper,
+            std::time::Duration::from_millis(80),
+        )
+        .await;
+        trigger.await.unwrap();
+        assert!(matches!(
+            end,
             crate::process::TimedStepEnd::Step(crate::process::StepEnd::Stopped(
                 crate::process::StopCause::Shutdown
             ))

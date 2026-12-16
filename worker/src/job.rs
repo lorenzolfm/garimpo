@@ -34,10 +34,13 @@ const FETCH_LOW_SPEED_LIMIT_BYTES_PER_SEC: u32 = 1;
 const FETCH_LOW_SPEED_TIME: std::time::Duration = std::time::Duration::from_secs(20);
 const FETCH_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const FETCH_REASON_MAX_BYTES: usize = 256;
+const MIRROR_PAIR_RECONCILE_MAX: u32 = 4;
 pub const BASE_SHA_ENV_KEY: &str = "GARIMPO_BASE_SHA";
 
 const fn fetch_backoff_secs(attempt: u32, initial_secs: u64, max_secs: u64) -> u64 {
     assert!(attempt >= 1);
+    assert!(initial_secs > 0);
+    assert!(initial_secs <= max_secs);
     let shift = if attempt - 1 > 31 { 31 } else { attempt - 1 };
     let factor = 1_u64 << shift;
     let scaled = initial_secs.saturating_mul(factor);
@@ -45,6 +48,7 @@ const fn fetch_backoff_secs(attempt: u32, initial_secs: u64, max_secs: u64) -> u
 }
 
 const fn fetch_total_backoff_secs(max_attempts: u32, initial_secs: u64, max_secs: u64) -> u64 {
+    assert!(max_attempts >= 1);
     let mut total = 0_u64;
     let mut attempt = 1_u32;
     while attempt < max_attempts {
@@ -73,6 +77,8 @@ const _: () = assert!(FETCH_LOW_SPEED_LIMIT_BYTES_PER_SEC > 0);
 const _: () = assert!(FETCH_LOW_SPEED_TIME.as_secs() > 0);
 const _: () = assert!(FETCH_LOW_SPEED_TIME.as_secs() <= FETCH_ATTEMPT_TIMEOUT.as_secs());
 const _: () = assert!(FETCH_REASON_MAX_BYTES > 0);
+const _: () = assert!(MIRROR_PAIR_RECONCILE_MAX >= 1);
+const _: () = FetchRetryPolicy::DEFAULT.assert_valid();
 const _: () = assert!(
     fetch_total_backoff_secs(
         FETCH_RETRY_MAX_ATTEMPTS,
@@ -348,6 +354,16 @@ impl FetchRetryPolicy {
         attempt_timeout: FETCH_ATTEMPT_TIMEOUT,
     };
 
+    const fn assert_valid(&self) {
+        assert!(self.max_attempts >= 1);
+        assert!(!self.initial_backoff.is_zero());
+        assert!(self.initial_backoff.as_nanos() <= self.max_backoff.as_nanos());
+        assert!(self.low_speed_limit > 0);
+        assert!(self.low_speed_time.as_secs() > 0);
+        assert!(!self.attempt_timeout.is_zero());
+        assert!(self.low_speed_time.as_nanos() <= self.attempt_timeout.as_nanos());
+    }
+
     fn backoff_for_attempt(&self, attempt: u32) -> std::time::Duration {
         assert!(attempt >= 1, "fetch attempt counter must be 1-based");
         assert!(attempt < self.max_attempts, "backoff requested only before a subsequent try");
@@ -359,7 +375,9 @@ impl FetchRetryPolicy {
     }
 
     fn low_speed_time_secs(&self) -> u64 {
-        self.low_speed_time.as_secs().max(1)
+        let secs = self.low_speed_time.as_secs();
+        assert!(secs > 0, "low_speed_time must be at least one second");
+        secs
     }
 }
 
@@ -669,6 +687,7 @@ impl FetchTarget {
 enum GitFetchFailure {
     TransientNetwork(String),
     Permanent,
+    Unclassified,
 }
 
 fn backoff_text(duration: std::time::Duration) -> String {
@@ -689,7 +708,9 @@ fn backoff_text(duration: std::time::Duration) -> String {
 }
 
 fn contains_http_status_in_range(lower: &str, prefix: &str, min_code: u16, max_code: u16) -> bool {
+    assert!(!prefix.is_empty(), "HTTP status prefix must not be empty");
     assert!(min_code <= max_code);
+    assert!(max_code <= 999);
     let mut rest = lower;
     while let Some(pos) = rest.find(prefix) {
         let after = &rest[pos + prefix.len()..];
@@ -717,15 +738,27 @@ fn is_transient_rpc_curl_error(lower: &str) -> bool {
     let mut rest = lower;
     while let Some(pos) = rest.find(PREFIX) {
         let after = &rest[pos + PREFIX.len()..];
-        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-        if let Ok(code) = digits.parse::<u16>()
-            && matches!(code, 6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 | 92)
+        let digit_len = after.bytes().take_while(u8::is_ascii_digit).count();
+        if let Ok(code) = after[..digit_len].parse::<u16>()
+            && matches!(code, 5 | 6 | 7 | 16 | 18 | 28 | 35 | 52 | 55 | 56 | 92)
         {
             return true;
         }
         rest = after;
     }
     false
+}
+
+fn strip_fetch_line_url_prefix(line: &str) -> &str {
+    let without_prefix =
+        line.strip_prefix("fatal: ").or_else(|| line.strip_prefix("error: ")).unwrap_or(line);
+    if let Some(rest) = without_prefix.strip_prefix("unable to access '")
+        && let Some((_, detail)) = rest.split_once("': ")
+    {
+        detail
+    } else {
+        without_prefix
+    }
 }
 
 fn is_permanent_fetch_line(lower: &str) -> bool {
@@ -754,49 +787,54 @@ fn is_permanent_fetch_line(lower: &str) -> bool {
         || lower.contains("self-signed certificate")
         || contains_http_status_in_range(lower, "returned error: ", 400, 499)
         || contains_http_status_in_range(lower, "rpc failed; http ", 400, 499)
+        || contains_http_status_in_range(lower, "http/1.1 ", 400, 499)
+        || contains_http_status_in_range(lower, "http/2 ", 400, 499)
 }
 
 fn is_specific_transient_network_line(lower: &str) -> bool {
-    lower.contains("failed to connect to ")
-        || lower.contains("could not connect to server")
-        || lower.contains("couldn't connect to server")
-        || lower.contains("connection refused")
-        || lower.contains("network is unreachable")
-        || lower.contains("no route to host")
-        || lower.contains("host is unreachable")
-        || lower.contains("network is down")
-        || lower.contains("software caused connection abort")
-        || lower.contains("cannot assign requested address")
-        || lower.contains("could not resolve host")
-        || lower.contains("couldn't resolve host")
-        || lower.contains("could not resolve proxy")
-        || lower.contains("temporary failure in name resolution")
-        || lower.contains("name or service not known")
-        || lower.contains("resolve timed out")
-        || lower.contains("operation timed out")
-        || lower.contains("connection timed out")
-        || lower.contains("timed out after")
-        || lower.contains("operation too slow")
-        || lower.contains("connection reset by peer")
-        || lower.contains("empty reply from server")
-        || lower.contains("broken pipe")
-        || lower.contains("unexpected eof")
-        || lower.contains("connection closed")
-        || lower.contains("recv failure")
-        || lower.contains("send failure")
-        || lower.contains("transfer closed with")
-        || lower.contains("gnutls_handshake() failed")
-        || lower.contains("ssl_connect")
-        || lower.contains("ssl_read")
-        || lower.contains("failed to receive handshake")
-        || lower.contains("error in the pull function")
-        || lower.contains("error in the push function")
-        || lower.contains("http/2 stream")
-        || contains_http_status_in_range(lower, "returned error: ", 500, 599)
-        || contains_http_status_in_range(lower, "rpc failed; http ", 500, 599)
-        || contains_http_status_in_range(lower, "http/1.1 ", 500, 599)
-        || contains_http_status_in_range(lower, "http/2 ", 500, 599)
-        || is_transient_rpc_curl_error(lower)
+    let detail = strip_fetch_line_url_prefix(lower);
+    detail.contains("failed to connect to ")
+        || detail.contains("could not connect to server")
+        || detail.contains("couldn't connect to server")
+        || detail.contains("connection refused")
+        || detail.contains("network is unreachable")
+        || detail.contains("no route to host")
+        || detail.contains("host is unreachable")
+        || detail.contains("network is down")
+        || detail.contains("software caused connection abort")
+        || detail.contains("cannot assign requested address")
+        || detail.contains("could not resolve host")
+        || detail.contains("couldn't resolve host")
+        || detail.contains("could not resolve proxy")
+        || detail.contains("temporary failure in name resolution")
+        || detail.contains("name or service not known")
+        || detail.contains("resolve timed out")
+        || detail.contains("operation timed out")
+        || detail.contains("connection timed out")
+        || detail.contains("timed out after")
+        || detail.contains("operation too slow")
+        || detail.contains("connection reset by peer")
+        || detail.contains("empty reply from server")
+        || detail.contains("broken pipe")
+        || detail.contains("unexpected eof")
+        || detail.contains("connection closed")
+        || detail.contains("recv failure")
+        || detail.contains("send failure")
+        || detail.contains("transfer closed with")
+        || detail.contains("gnutls_handshake() failed")
+        || detail.contains("ssl_connect:")
+        || detail.contains("openssl ssl_connect")
+        || detail.contains("ssl_read:")
+        || detail.contains("openssl ssl_read")
+        || detail.contains("failed to receive handshake")
+        || detail.contains("error in the pull function")
+        || detail.contains("error in the push function")
+        || detail.contains("http/2 stream")
+        || contains_http_status_in_range(detail, "returned error: ", 500, 599)
+        || contains_http_status_in_range(detail, "rpc failed; http ", 500, 599)
+        || contains_http_status_in_range(detail, "http/1.1 ", 500, 599)
+        || contains_http_status_in_range(detail, "http/2 ", 500, 599)
+        || is_transient_rpc_curl_error(detail)
 }
 
 fn is_generic_transient_network_line(lower: &str) -> bool {
@@ -811,7 +849,9 @@ fn scrub_url_userinfo(text: &str) -> String {
         out.push_str(&rest[..after_scheme]);
         rest = &rest[after_scheme..];
         let authority_end = rest
-            .find(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '\'' | '"' | ')' | '>'))
+            .find(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '\'' | '"' | ')' | '>')
+            })
             .unwrap_or(rest.len());
         let authority = &rest[..authority_end];
         if let Some(at_pos) = authority.rfind('@') {
@@ -831,18 +871,7 @@ fn sanitize_fetch_reason(raw: &str, masker: &crate::secrets::SecretMasker) -> St
     let no_ansi = crate::secrets::strip_ansi(&redacted);
     let redacted_again = masker.mask_str(&no_ansi);
     let scrubbed = scrub_url_userinfo(&redacted_again);
-    let trimmed = scrubbed.trim();
-    let without_prefix = trimmed
-        .strip_prefix("fatal: ")
-        .or_else(|| trimmed.strip_prefix("error: "))
-        .unwrap_or(trimmed);
-    let concise = if let Some(rest) = without_prefix.strip_prefix("unable to access '")
-        && let Some((_, detail)) = rest.split_once("': ")
-    {
-        detail
-    } else {
-        without_prefix
-    };
+    let concise = strip_fetch_line_url_prefix(scrubbed.trim());
     let mut cleaned = String::with_capacity(concise.len().min(FETCH_REASON_MAX_BYTES));
     for ch in concise.trim().chars() {
         let mapped = match ch {
@@ -869,7 +898,7 @@ fn classify_git_fetch_stderr(
     masker: &crate::secrets::SecretMasker,
 ) -> GitFetchFailure {
     if stderr_tail.is_empty() {
-        return GitFetchFailure::Permanent;
+        return GitFetchFailure::Unclassified;
     }
     let decoded = String::from_utf8_lossy(stderr_tail);
     let cleaned = crate::secrets::strip_ansi(&decoded);
@@ -900,7 +929,7 @@ fn classify_git_fetch_stderr(
     }
     match fallback {
         Some(reason) => GitFetchFailure::TransientNetwork(reason),
-        None => GitFetchFailure::Permanent,
+        None => GitFetchFailure::Unclassified,
     }
 }
 
@@ -947,6 +976,8 @@ async fn pin_mirror_ref(
     stopper: &mut crate::process::Stopper,
     job_timeout: std::time::Duration,
 ) -> Option<Ending> {
+    assert!(is_commit(sha), "pin_mirror_ref requires a full 40-char commit SHA");
+    assert!(is_valid_mirror_commit_ref(ref_name), "ref_name must be a valid mirror commit ref");
     let pin_ref = vec![
         "git".to_owned(),
         "-c".to_owned(),
@@ -1006,7 +1037,7 @@ async fn ensure_mirror_commit<'lock>(
     assert!(is_commit(sha), "ensure_mirror_commit requires a full 40-char commit SHA");
     assert!(is_valid_mirror_commit_ref(ref_name), "ref_name must be a valid mirror commit ref");
     let policy = checkout.fetch_retry;
-    assert!(policy.max_attempts >= 1, "fetch max_attempts must be positive");
+    policy.assert_valid();
     let mirror_dir = &checkout.mirror.dir;
     let mirror_str = mirror_dir.to_string_lossy().into_owned();
     let fetch_argv = network_fetch_argv(&mirror_str, &checkout.url, sha, ref_name, policy);
@@ -1086,8 +1117,18 @@ async fn ensure_mirror_commit<'lock>(
                 crate::process::TimedStepEnd::AttemptTimedOut { stderr_tail } => {
                     match classify_git_fetch_stderr(&stderr_tail, masker) {
                         GitFetchFailure::TransientNetwork(reason) => reason,
-                        GitFetchFailure::Permanent => {
+                        GitFetchFailure::Unclassified => {
                             format!("timed out after {}", backoff_text(policy.attempt_timeout))
+                        },
+                        GitFetchFailure::Permanent => {
+                            drop(guard);
+                            return Err(failed(
+                                None,
+                                format!(
+                                    "`git fetch` timed out after {}, see the log.",
+                                    backoff_text(policy.attempt_timeout)
+                                ),
+                            ));
                         },
                     }
                 },
@@ -1109,6 +1150,11 @@ async fn ensure_mirror_commit<'lock>(
                     }
                 },
             };
+
+        if let Some(cause) = stopper.check_stopped().await {
+            drop(guard);
+            return Err(stopped(cause, job_timeout));
+        }
 
         let should_retry =
             attempt < policy.max_attempts && started.elapsed() < policy.min_total_duration;
@@ -1231,28 +1277,34 @@ async fn check_out(
         && base_sha != checkout.sha
     {
         let ref_name = format!("{MIRROR_REF_PREFIX}/{base_sha}");
-        let base_released_lock;
-        (guard, base_released_lock) = match ensure_mirror_commit(
-            checkout,
-            FetchTarget::BaseCommit,
-            base_sha,
-            &ref_name,
-            guard,
-            &checkout.mirror.lock,
-            &local_env,
-            &auth_env,
-            &masker,
-            logs,
-            stopper,
-            job_timeout,
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(ending) => return Some(ending),
-        };
-        if base_released_lock {
-            guard = match ensure_mirror_commit(
+        let mut reconciled = false;
+        for _ in 0..MIRROR_PAIR_RECONCILE_MAX {
+            let base_released_lock;
+            (guard, base_released_lock) = match ensure_mirror_commit(
+                checkout,
+                FetchTarget::BaseCommit,
+                base_sha,
+                &ref_name,
+                guard,
+                &checkout.mirror.lock,
+                &local_env,
+                &auth_env,
+                &masker,
+                logs,
+                stopper,
+                job_timeout,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(ending) => return Some(ending),
+            };
+            if !base_released_lock {
+                reconciled = true;
+                break;
+            }
+            let commit_released_lock;
+            (guard, commit_released_lock) = match ensure_mirror_commit(
                 checkout,
                 FetchTarget::Commit,
                 checkout.sha,
@@ -1268,9 +1320,21 @@ async fn check_out(
             )
             .await
             {
-                Ok((guard, _)) => guard,
+                Ok(result) => result,
                 Err(ending) => return Some(ending),
             };
+            if !commit_released_lock {
+                reconciled = true;
+                break;
+            }
+        }
+        if !reconciled {
+            drop(guard);
+            return Some(infra_failed(
+                "Network failure: `git fetch` could not keep both the head and base commits \
+                 pinned in the local mirror across retries."
+                    .to_owned(),
+            ));
         }
         base_ref = Some(ref_name);
     }
@@ -5296,6 +5360,7 @@ mod tests {
              fatal: expected flush after ref listing\n",
             "error: RPC failed; curl 56 Recv failure: Connection reset by peer\n\
              fatal: early EOF\n",
+            "error: RPC failed; curl 16 Error in the HTTP2 framing layer\n",
             "fatal: the remote end hung up unexpectedly\n",
         ];
         for sample in transient_cases {
@@ -5309,7 +5374,6 @@ mod tests {
         }
 
         let permanent_cases = [
-            "",
             "fatal: git upload-pack: not our ref 0123456789abcdef0123456789abcdef01234567\n\
              fatal: remote error: upload-pack: not our ref \
              0123456789abcdef0123456789abcdef01234567\n",
@@ -5324,6 +5388,7 @@ mod tests {
             "fatal: repository 'https://github.com/o/r.git/' not found\n",
             "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned \
              error: 404\n",
+            "HTTP/2 403\nfatal: the remote end hung up unexpectedly\n",
             "fatal: write error: No space left on device\n\
              fatal: the remote end hung up unexpectedly\n",
             "error: unable to write file /mirror/objects/tmp: Read-only file system\n",
@@ -5337,6 +5402,25 @@ mod tests {
                 "expected permanent classification for: {sample:?}"
             );
         }
+
+        let unclassified_cases = [
+            "",
+            "fatal: unable to access 'https://github.com/org/ssl_read.git/': Unsupported \
+             protocol\n",
+            "fatal: unable to access 'https://github.com/org/ssl_connect.git/': Bad URL syntax\n",
+        ];
+        for sample in unclassified_cases {
+            assert_eq!(
+                crate::job::classify_git_fetch_stderr(sample.as_bytes(), &masker),
+                crate::job::GitFetchFailure::Unclassified,
+                "expected unclassified result for: {sample:?}"
+            );
+        }
+
+        assert_eq!(
+            crate::job::scrub_url_userinfo("https://github.com?email=a@b"),
+            "https://github.com?email=a@b"
+        );
 
         let encoded = mask_secrets[1].expose();
         let leaky_stderr = format!(
@@ -5693,6 +5777,22 @@ mod tests {
             assert!(!log.contains(secret.expose()), "{log}");
         }
 
+        let author = scratch.join("author");
+        git(&author, &["checkout", "--quiet", "-b", "base-only", &sha1]);
+        std::fs::write(author.join("BASE"), "diverged-base\n").unwrap();
+        git(&author, &["add", "BASE"]);
+        git(&author, &["commit", "--quiet", "-m", "diverged-base"]);
+        let diverged_base_sha = git(&author, &["rev-parse", "HEAD"]);
+        git(
+            &author,
+            &[
+                "push",
+                "--quiet",
+                &scratch.join("root/lorenzolfm/private.git").to_string_lossy(),
+                "base-only",
+            ],
+        );
+
         let (base_flaky, _) = flaky_private_git_server(
             scratch.join("root"),
             vec![FaultAction::Http503, FaultAction::DropConnection],
@@ -5704,18 +5804,17 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let base_mirror = scratch.join("base-mirror.git");
         let base_job = scratch.join("job-base");
         std::fs::create_dir(&base_job).unwrap();
         let base_checkout = crate::job::Checkout {
             url: crate::job::clone_url(&base_flaky, "lorenzolfm", "private"),
             sha: &sha2,
-            base_sha: Some(&sha1),
+            base_sha: Some(&diverged_base_sha),
             parent: &base_job,
             dir: &base_job.join("src"),
             mirror: crate::job::MirrorCheckout {
-                dir: base_mirror,
-                lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+                dir: mirror_dir,
+                lock: std::sync::Arc::clone(&mirror_lock),
             },
             env: &env,
             auth: Some(&base_auth.git),
@@ -5727,7 +5826,10 @@ mod tests {
         })
         .await;
         assert_eq!(base_ending, None, "{base_log}");
-        assert_eq!(git(&base_job.join("src"), &["cat-file", "-t", &sha1]), "commit");
+        assert_eq!(git(&base_job.join("src"), &["cat-file", "-t", &diverged_base_sha]), "commit");
+        assert!(base_log.contains("git fetch (base commit) try 1 failed:"), "{base_log}");
+        assert!(base_log.contains("git fetch (base commit) try 2 failed:"), "{base_log}");
+        assert!(base_log.contains("git fetch (base commit) try 3 succeeded"), "{base_log}");
 
         let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_base = format!("http://{}", closed_listener.local_addr().unwrap());
