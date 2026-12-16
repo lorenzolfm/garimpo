@@ -1,3 +1,4 @@
+import type { FuzzJobSummaryView } from "$lib/fuzz";
 import { requireAuthenticatedSession } from "$lib/server/auth";
 import {
   grpcCode,
@@ -8,6 +9,7 @@ import {
   parseId,
   runView,
 } from "$lib/server/ci";
+import { getRunFuzzSummary } from "$lib/server/fuzz";
 import { authMetadata, control, invariant, unary } from "$lib/server/grpc";
 import { status as GrpcStatus } from "@grpc/grpc-js";
 import { error, fail } from "@sveltejs/kit";
@@ -21,12 +23,16 @@ export const load: PageServerLoad = async ({ locals, params }) => {
   }
   try {
     const client = control();
-    const [response, projects, workers] = await Promise.all([
+    const [response, projects, workers, fuzzSummaryList] = await Promise.all([
       unary(client, client.getRun, { runId }, { metadata: authMetadata(session.token) }),
       listProjects(session.token),
       listWorkers(session.token).catch((caught) => {
         console.error("ListWorkers failed:", caught);
         return [];
+      }),
+      getRunFuzzSummary(runId, session.token).catch((caught) => {
+        console.error("GetRunFuzzSummary failed:", caught);
+        return [] as FuzzJobSummaryView[];
       }),
     ]);
     if (response.run === undefined) {
@@ -37,11 +43,16 @@ export const load: PageServerLoad = async ({ locals, params }) => {
     for (const worker of workers) {
       workerNames[worker.id.toString()] = worker.name;
     }
+    const fuzzSummaries: Record<string, FuzzJobSummaryView> = {};
+    for (const summary of fuzzSummaryList) {
+      fuzzSummaries[summary.jobId] = summary;
+    }
     return {
       pageTitle: `Run #${response.run.id}`,
       run: runView(response.run),
       jobs: response.jobs.map(jobView),
       workerNames,
+      fuzzSummaries,
       project:
         project === undefined
           ? null

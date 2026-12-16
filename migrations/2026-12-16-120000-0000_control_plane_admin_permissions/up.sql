@@ -51,6 +51,9 @@ ALTER DOMAIN admin_permission_method
       '/garimpo.v1.RunsService/GetRun',
       '/garimpo.v1.RunsService/ListArtifacts',
       '/garimpo.v1.RunsService/AcknowledgeCrash',
-      '/garimpo.v1.RunsService/GetArtifactPayload'
+      '/garimpo.v1.RunsService/GetArtifactPayload',
+      '/garimpo.v1.RunsService/GetRunFuzzSummary',
+      '/garimpo.v1.RunsService/GetProjectFuzzing',
+      '/garimpo.v1.RunsService/GetCrashReport'
     )
   );

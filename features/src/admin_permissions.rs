@@ -245,7 +245,16 @@ impl Permission {
     pub const RUNS_GET_ARTIFACT_PAYLOAD: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::RunsGetArtifactPayload);
 
-    pub const CONTROL_PLANE: [Self; 31] = [
+    pub const RUNS_GET_RUN_FUZZ_SUMMARY: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::RunsGetRunFuzzSummary);
+
+    pub const RUNS_GET_PROJECT_FUZZING: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::RunsGetProjectFuzzing);
+
+    pub const RUNS_GET_CRASH_REPORT: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::RunsGetCrashReport);
+
+    pub const CONTROL_PLANE: [Self; 34] = [
         Self::CONTROL_CREATE_PAIRING_TOKEN,
         Self::CONTROL_LIST_WORKERS,
         Self::CONTROL_UPDATE_WORKER,
@@ -277,6 +286,9 @@ impl Permission {
         Self::RUNS_LIST_ARTIFACTS,
         Self::RUNS_ACKNOWLEDGE_CRASH,
         Self::RUNS_GET_ARTIFACT_PAYLOAD,
+        Self::RUNS_GET_RUN_FUZZ_SUMMARY,
+        Self::RUNS_GET_PROJECT_FUZZING,
+        Self::RUNS_GET_CRASH_REPORT,
     ];
 
     #[must_use]
