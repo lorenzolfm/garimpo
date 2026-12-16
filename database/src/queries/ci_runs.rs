@@ -1679,25 +1679,26 @@ struct ActiveJobKindRow {
 
 const BATCH_CONCURRENCY_MAX: usize = 1;
 
-async fn find_eligible_for_kinds(
+enum LeaseQueue {
+    Ci,
+    Fuzz,
+}
+
+async fn find_eligible_job(
     connection: &mut crate::WriteConnection<'_>,
     worker: &WorkerLeaseEligibilityRow,
-    kinds: &[crate::types::ci::JobKind],
+    queue: LeaseQueue,
 ) -> Result<Option<EligibleJob>, crate::Error> {
     assert_eq!(worker.status, crate::types::ci::WorkerStatus::Online);
     assert!(!worker.paused);
     assert!(worker.accepting_work);
-    assert_ne!(kinds, []);
-    assert!(kinds.len() <= crate::types::ci::JobKind::CI.len());
-    let supported: Vec<_> = kinds
-        .iter()
-        .copied()
+    let supported: Vec<_> = crate::types::ci::JobKind::CI
+        .into_iter()
         .filter(|kind| match kind {
             crate::types::ci::JobKind::NixEval => worker.cap_nix_eval_jobs,
             crate::types::ci::JobKind::NixBuild => worker.cap_nix,
             crate::types::ci::JobKind::Step => true,
-            crate::types::ci::JobKind::Fuzz => worker.cap_fuzz.unwrap_or(false),
-            crate::types::ci::JobKind::Mutation => false,
+            crate::types::ci::JobKind::Fuzz | crate::types::ci::JobKind::Mutation => false,
         })
         .collect();
     let shadow = diesel::dsl::exists(
@@ -1710,30 +1711,52 @@ async fn find_eligible_for_kinds(
         crate::types::ci::RunPriority::High.into_sql::<crate::schema::sql_types::RunPriority>(),
     )
     .otherwise(crate::schema::runs::priority);
-    let mut rows = crate::schema::runs::table
-        .inner_join(
-            crate::schema::jobs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
-        )
-        .filter(crate::schema::jobs::state.eq(crate::types::ci::JobState::Queued))
-        .filter(crate::schema::jobs::kind.eq_any(supported))
-        .filter(crate::schema::jobs::required_arch.eq(worker.arch))
-        .filter(crate::schema::jobs::required_labels.is_contained_by(&worker.labels))
-        .filter(job_queued_at().is_not_null())
-        .filter(
-            crate::schema::runs::state
-                .eq_any([crate::types::ci::RunState::Pending, crate::types::ci::RunState::Running]),
-        )
-        .order((
-            shadow.asc(),
-            priority.asc(),
-            crate::schema::jobs::created_at.asc(),
-            crate::schema::jobs::id.asc(),
-        ))
-        .select(EligibleJob::as_select())
-        .for_update()
-        .skip_locked()
-        .load_up_to(connection, std::num::NonZeroU16::MIN)
-        .await?;
+    let eligible =
+        || {
+            crate::schema::runs::table
+                .inner_join(
+                    crate::schema::jobs::table
+                        .on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
+                )
+                .filter(crate::schema::jobs::state.eq(crate::types::ci::JobState::Queued))
+                .filter(crate::schema::jobs::required_arch.eq(worker.arch))
+                .filter(crate::schema::jobs::required_labels.is_contained_by(&worker.labels))
+                .filter(job_queued_at().is_not_null())
+                .filter(crate::schema::runs::state.eq_any([
+                    crate::types::ci::RunState::Pending,
+                    crate::types::ci::RunState::Running,
+                ]))
+        };
+    let ci = eligible().filter(crate::schema::jobs::kind.eq_any(supported));
+    let order = (
+        shadow.asc(),
+        priority.asc(),
+        crate::schema::jobs::created_at.asc(),
+        crate::schema::jobs::id.asc(),
+    );
+    let mut rows = match queue {
+        LeaseQueue::Ci => {
+            ci.order(order)
+                .select(EligibleJob::as_select())
+                .for_update()
+                .skip_locked()
+                .load_up_to(connection, std::num::NonZeroU16::MIN)
+                .await?
+        },
+        LeaseQueue::Fuzz => {
+            assert_eq!(worker.cap_fuzz, Some(true));
+            let ready_ci = ci.select(crate::schema::jobs::id).into_boxed::<diesel::pg::Pg>();
+            eligible()
+                .filter(crate::schema::jobs::kind.eq(crate::types::ci::JobKind::Fuzz))
+                .filter(diesel::dsl::not(diesel::dsl::exists(ready_ci)))
+                .order(order)
+                .select(EligibleJob::as_select())
+                .for_update()
+                .skip_locked()
+                .load_up_to(connection, std::num::NonZeroU16::MIN)
+                .await?
+        },
+    };
     assert!(rows.len() <= 1);
     Ok(rows.pop())
 }
@@ -1777,23 +1800,14 @@ pub async fn lease_next_job(
     let has_ci_capacity = active_ci_leases < ci_limit;
     let has_batch_capacity =
         worker.cap_fuzz.unwrap_or(false) && active_batch_leases < BATCH_CONCURRENCY_MAX;
-    if !has_ci_capacity && !has_batch_capacity {
-        return Ok(LeaseJobOutcome::AtCapacity);
-    }
-
-    let ci_candidate =
-        find_eligible_for_kinds(connection, &worker, &crate::types::ci::JobKind::CI).await?;
-    let chosen = if let Some(ci_job) = ci_candidate {
-        if has_ci_capacity {
-            Some(ci_job)
-        } else {
-            return Ok(LeaseJobOutcome::AtCapacity);
-        }
-    } else if has_batch_capacity {
-        find_eligible_for_kinds(connection, &worker, &[crate::types::ci::JobKind::Fuzz]).await?
+    let mut chosen = if has_ci_capacity {
+        find_eligible_job(connection, &worker, LeaseQueue::Ci).await?
     } else {
         None
     };
+    if chosen.is_none() && has_batch_capacity {
+        chosen = find_eligible_job(connection, &worker, LeaseQueue::Fuzz).await?;
+    }
 
     let Some(candidate) = chosen else {
         if !has_ci_capacity {
