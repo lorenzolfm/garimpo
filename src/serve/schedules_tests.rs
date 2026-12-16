@@ -263,15 +263,23 @@ async fn schedules_grpc_end_to_end_lifecycle_auth_and_audit_log() {
     let run = started.run.unwrap();
     assert_eq!(active_slot.status, i32::from(crate::proto::SlotStatus::Active));
     assert_eq!(active_slot.run_public_id.as_deref(), Some(run.public_id.as_str()));
+    assert_eq!(active_slot.run_id, Some(run.id));
+    assert!(run.id > 0);
     assert_eq!(started.jobs.len(), 2);
+    assert!(started.jobs.iter().all(|job| job.id > 0));
 
     let slot_detail = schedules
         .get_slot(crate::proto::GetSlotRequest { public_id: night_to_start })
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(slot_detail.run.as_ref().unwrap().public_id, run.public_id);
+    let detail_slot = slot_detail.slot.as_ref().unwrap();
+    let detail_run = slot_detail.run.as_ref().unwrap();
+    assert_eq!(detail_slot.run_id, Some(run.id));
+    assert_eq!(detail_run.public_id, run.public_id);
+    assert_eq!(detail_run.id, run.id);
     assert_eq!(slot_detail.jobs.len(), 2);
+    assert!(slot_detail.jobs.iter().all(|job| job.id > 0));
     assert_eq!(slot_detail.schedule.as_ref().unwrap().public_id, schedule.public_id);
 
     let run_detail = runs

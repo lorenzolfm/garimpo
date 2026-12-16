@@ -1,0 +1,318 @@
+<script lang="ts">
+  import {
+    HOUR_MARKS,
+    SLOT_STATE_VISUALS,
+    batchKindLabel,
+    formatDayHeader,
+    formatMinuteOfDay,
+    formatSlotTimeRange,
+    getTimeZoneDateParts,
+    isDifferentTimeZone,
+    localDateKey,
+    segmentSlotsForWeek,
+    weekDateKeys,
+    type SlotCalendarSegment,
+    type SlotView,
+  } from "$lib/schedule";
+
+  interface Props {
+    slots: readonly SlotView[];
+    weekStart: string;
+    browserTimeZone: string;
+    now: Date;
+    selectedSlotId: string | null;
+    slotHref: (slotPublicId: string) => string;
+  }
+
+  const HOUR_HEIGHT_PX = 36;
+  const DAY_HEIGHT_PX = 24 * HOUR_HEIGHT_PX;
+  const MIN_BLOCK_HEIGHT_PX = 28;
+
+  let { slots, weekStart, browserTimeZone, now, selectedSlotId, slotHref }: Props = $props();
+
+  const days = $derived(weekDateKeys(weekStart));
+  const todayDateKey = $derived(localDateKey(now, browserTimeZone));
+  const nowMinuteOfDay = $derived(getTimeZoneDateParts(now, browserTimeZone).minuteOfDay);
+  const segmentsByDay = $derived(segmentSlotsForWeek(slots, weekStart, browserTimeZone));
+
+  function segmentStyle(segment: SlotCalendarSegment): string {
+    const topPx = (segment.startMinute / 60) * HOUR_HEIGHT_PX;
+    const rawHeightPx = ((segment.endMinute - segment.startMinute) / 60) * HOUR_HEIGHT_PX;
+    const heightPx = Math.max(MIN_BLOCK_HEIGHT_PX, rawHeightPx);
+    const widthPct = 100 / segment.laneCount;
+    const leftPct = segment.lane * widthPct;
+    return (
+      `top: ${topPx.toFixed(1)}px; height: ${heightPx.toFixed(1)}px; ` +
+      `left: calc(${leftPct.toFixed(3)}% + 2px); width: calc(${widthPct.toFixed(3)}% - 4px);`
+    );
+  }
+
+  function blockAriaLabel(segment: SlotCalendarSegment): string {
+    const slot = segment.slot;
+    const range = formatSlotTimeRange(slot.startsAt, slot.endsAt, browserTimeZone);
+    const state = SLOT_STATE_VISUALS[segment.displayState].label;
+    return `${slot.projectSlug} ${slot.kind}, ${state}, ${range} on ${slot.capacityUnit}`;
+  }
+</script>
+
+<div class="space-y-4">
+  <div class="hidden overflow-hidden rounded-lg border border-border-default bg-surface md:block">
+    <div
+      class="grid grid-cols-[3.5rem_repeat(7,minmax(0,1fr))] border-b border-border-default
+             bg-surface-elevated"
+    >
+      <div class="px-2 py-2.5 text-right font-mono text-[11px] text-fg-muted">
+        <span class="sr-only">Hour</span>
+      </div>
+      {#each days as dateKey (dateKey)}
+        {@const header = formatDayHeader(dateKey)}
+        {@const isToday = dateKey === todayDateKey}
+        <div class={["border-l border-border-subtle px-2.5 py-2.5", isToday && "bg-accent/8"]}>
+          <div class="flex items-center justify-between gap-1">
+            <span
+              class={[
+                "font-mono text-xs font-semibold uppercase tracking-wider",
+                isToday ? "text-accent" : "text-fg-secondary",
+              ]}
+            >
+              {header.weekdayShort}
+            </span>
+            {#if isToday}
+              <span
+                class="rounded-full border border-accent/40 bg-accent/15 px-1.5 py-px font-mono
+                       text-[10px] font-medium text-accent-hover"
+              >
+                Today
+              </span>
+            {/if}
+          </div>
+          <p class="mt-0.5 text-xs font-medium text-fg-primary">{header.monthDay}</p>
+        </div>
+      {/each}
+    </div>
+
+    <div class="grid grid-cols-[3.5rem_repeat(7,minmax(0,1fr))]">
+      <div class="relative bg-surface-subtle" style={`height: ${DAY_HEIGHT_PX}px;`}>
+        {#each HOUR_MARKS as hour (hour)}
+          <div
+            class="absolute inset-x-0 pr-2 text-right font-mono text-[11px] leading-none
+                   text-fg-muted"
+            style={`top: ${hour * HOUR_HEIGHT_PX + 4}px;`}
+          >
+            {formatMinuteOfDay(hour * 60)}
+          </div>
+        {/each}
+      </div>
+
+      {#each days as dateKey (dateKey)}
+        {@const daySegments = segmentsByDay[dateKey] ?? []}
+        {@const isToday = dateKey === todayDateKey}
+        <div
+          class={["relative border-l border-border-subtle", isToday && "bg-accent/[0.03]"]}
+          style={`height: ${DAY_HEIGHT_PX}px;`}
+        >
+          {#each HOUR_MARKS as hour (hour)}
+            <div
+              aria-hidden="true"
+              class="pointer-events-none absolute inset-x-0 border-t border-border-subtle/70"
+              style={`top: ${hour * HOUR_HEIGHT_PX}px;`}
+            ></div>
+          {/each}
+
+          {#if isToday}
+            <div
+              aria-hidden="true"
+              class="pointer-events-none absolute inset-x-0 z-10 border-t border-accent"
+              style={`top: ${((nowMinuteOfDay / 60) * HOUR_HEIGHT_PX).toFixed(1)}px;`}
+            >
+              <span class="absolute -top-1 -left-1 h-2 w-2 rounded-full bg-accent"></span>
+            </div>
+          {/if}
+
+          {#each daySegments as segment (`${segment.slot.publicId}:${segment.dateKey}`)}
+            {@const visual = SLOT_STATE_VISUALS[segment.displayState]}
+            {@const selected = selectedSlotId === segment.slot.publicId}
+            {@const durationMinutes = segment.endMinute - segment.startMinute}
+            {@const showBlockTz =
+              durationMinutes >= 120 &&
+              isDifferentTimeZone(segment.slot.scheduleTimeZone, browserTimeZone) &&
+              segment.slot.scheduleTimeZone !== null}
+            <a
+              href={slotHref(segment.slot.publicId)}
+              data-sveltekit-noscroll
+              aria-current={selected ? "true" : undefined}
+              aria-label={blockAriaLabel(segment)}
+              style={segmentStyle(segment)}
+              class={[
+                "absolute z-20 flex flex-col justify-between overflow-hidden border px-2 py-1 ",
+                "text-left transition-colors focus-visible:z-30",
+                segment.continuesFromPreviousDay ? "rounded-b-md border-t-dashed" : "rounded-t-md",
+                segment.continuesToNextDay ? "border-b-dashed" : "rounded-b-md",
+                visual.blockClass,
+                selected && "ring-2 ring-accent ring-offset-1 ring-offset-surface",
+              ]}
+            >
+              <div class="min-w-0">
+                <div class="flex items-center justify-between gap-1">
+                  <span class="truncate text-xs font-semibold leading-tight">
+                    {segment.slot.projectSlug}
+                  </span>
+                  <span class="shrink-0 font-mono text-[10px] font-medium uppercase tracking-wide">
+                    {segment.slot.kind}
+                  </span>
+                </div>
+                {#if durationMinutes < 45}
+                  <p class="mt-0.5 flex items-center gap-1 truncate font-mono text-[10px]">
+                    <span
+                      aria-hidden="true"
+                      class={["h-1.5 w-1.5 shrink-0 rounded-full", visual.dotClass]}
+                    ></span>
+                    <span class="truncate">{visual.label}</span>
+                  </p>
+                {:else if durationMinutes >= 75}
+                  <p class="mt-0.5 truncate font-mono text-[10px] text-fg-secondary">
+                    {formatSlotTimeRange(
+                      segment.slot.startsAt,
+                      segment.slot.endsAt,
+                      browserTimeZone,
+                    )}
+                  </p>
+                  {#if showBlockTz && segment.slot.scheduleTimeZone}
+                    <p class="truncate font-mono text-[10px] text-accent-hover">
+                      {formatSlotTimeRange(
+                        segment.slot.startsAt,
+                        segment.slot.endsAt,
+                        segment.slot.scheduleTimeZone,
+                      )}
+                      {segment.slot.scheduleTimeZone}
+                    </p>
+                  {/if}
+                {/if}
+              </div>
+
+              {#if durationMinutes >= 45}
+                <div class="flex items-center justify-between gap-1">
+                  <span class="inline-flex items-center gap-1 font-mono text-[10px] font-medium">
+                    <span
+                      aria-hidden="true"
+                      class={["h-1.5 w-1.5 shrink-0 rounded-full", visual.dotClass]}
+                    ></span>
+                    {visual.label}
+                  </span>
+                  {#if durationMinutes >= 105}
+                    <span class="truncate font-mono text-[10px] text-fg-muted">
+                      {segment.slot.capacityUnit}
+                    </span>
+                  {/if}
+                </div>
+              {/if}
+            </a>
+          {/each}
+        </div>
+      {/each}
+    </div>
+  </div>
+
+  <div class="space-y-3 md:hidden" aria-label="Weekly schedule by day">
+    {#each days as dateKey (dateKey)}
+      {@const header = formatDayHeader(dateKey)}
+      {@const daySegments = segmentsByDay[dateKey] ?? []}
+      {@const isToday = dateKey === todayDateKey}
+      <section
+        aria-label={header.fullLabel}
+        class={[
+          "rounded-lg border bg-surface p-3.5",
+          isToday ? "border-accent/45" : "border-border-default",
+        ]}
+      >
+        <div class="flex items-center justify-between gap-2">
+          <h3 class="text-sm font-semibold text-fg-primary">{header.fullLabel}</h3>
+          {#if isToday}
+            <span
+              class="rounded-full border border-accent/40 bg-accent/15 px-2 py-0.5 font-mono
+                     text-[11px] font-medium text-accent-hover"
+            >
+              Today
+            </span>
+          {/if}
+        </div>
+
+        {#if daySegments.length === 0}
+          <p class="mt-2 text-xs text-fg-muted">No slots booked.</p>
+        {:else}
+          <ul class="mt-2.5 space-y-2">
+            {#each daySegments as segment (`mobile:${segment.slot.publicId}:${segment.dateKey}`)}
+              {@const visual = SLOT_STATE_VISUALS[segment.displayState]}
+              {@const selected = selectedSlotId === segment.slot.publicId}
+              {@const showScheduleTz = isDifferentTimeZone(
+                segment.slot.scheduleTimeZone,
+                browserTimeZone,
+              )}
+              <li>
+                <a
+                  href={slotHref(segment.slot.publicId)}
+                  data-sveltekit-noscroll
+                  aria-current={selected ? "true" : undefined}
+                  aria-label={blockAriaLabel(segment)}
+                  class={[
+                    "block min-h-11 rounded-md border px-3 py-2.5 transition-colors",
+                    visual.blockClass,
+                    selected && "ring-2 ring-accent ring-offset-1 ring-offset-surface",
+                  ]}
+                >
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex min-w-0 items-center gap-2">
+                      <span class="truncate text-sm font-semibold">
+                        {segment.slot.projectSlug}
+                      </span>
+                      <span
+                        class="rounded border border-border-strong bg-surface/60 px-1.5 py-0.5
+                               font-mono text-[11px] uppercase"
+                      >
+                        {batchKindLabel(segment.slot.kind)}
+                      </span>
+                    </div>
+                    <span
+                      class={[
+                        "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 ",
+                        "font-mono text-[11px] font-medium",
+                        visual.badgeClass,
+                      ]}
+                    >
+                      <span aria-hidden="true" class={["h-1.5 w-1.5 rounded-full", visual.dotClass]}
+                      ></span>
+                      {visual.label}
+                    </span>
+                  </div>
+
+                  <div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs">
+                    <span>
+                      {formatSlotTimeRange(
+                        segment.slot.startsAt,
+                        segment.slot.endsAt,
+                        browserTimeZone,
+                      )}
+                    </span>
+                    <span class="text-fg-secondary">{segment.slot.capacityUnit}</span>
+                    {#if segment.continuesFromPreviousDay}
+                      <span class="text-fg-muted">continued from prev day</span>
+                    {/if}
+                  </div>
+                  {#if showScheduleTz && segment.slot.scheduleTimeZone}
+                    <p class="mt-1 font-mono text-[11px] text-fg-secondary">
+                      Schedule: {formatSlotTimeRange(
+                        segment.slot.startsAt,
+                        segment.slot.endsAt,
+                        segment.slot.scheduleTimeZone,
+                      )} ({segment.slot.scheduleTimeZone})
+                    </p>
+                  {/if}
+                </a>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </section>
+    {/each}
+  </div>
+</div>

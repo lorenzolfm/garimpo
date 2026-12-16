@@ -1,0 +1,955 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer as createHttpServer } from "node:http";
+import { after, before, beforeEach, describe, it } from "node:test";
+import { Server, ServerCredentials, status } from "@grpc/grpc-js";
+import { createServer } from "vite";
+
+const TOKEN = "test-schedule-admin-token";
+const COOKIE = `garimpo_session=${TOKEN}`;
+const ELO_PROJECT_ID = "01950000-0000-7000-8000-000000000001";
+const OTHER_PROJECT_ID = "01950000-0000-7000-8000-000000000002";
+const TARGET_A_ID = "01950000-0000-7000-8000-000000000011";
+const TARGET_B_ID = "01950000-0000-7000-8000-000000000012";
+const TARGET_MUT_ID = "01950000-0000-7000-8000-000000000013";
+const SCHEDULE_ID = "01950000-0000-7000-8000-000000000101";
+const SLOT_ID = "01950000-0000-7000-8000-000000000201";
+const RUN_PUBLIC_ID = "01950000-0000-7000-8000-000000000301";
+const JOB_A_PUBLIC_ID = "01950000-0000-7000-8000-000000000401";
+const JOB_B_PUBLIC_ID = "01950000-0000-7000-8000-000000000402";
+
+const rpc = new Server();
+/** @type {import("vite").ViteDevServer} */
+let vite;
+/** @type {import("node:http").Server} */
+let http;
+/** @type {string} */
+let origin;
+/** @type {typeof import("../src/lib/schedule")} */
+let scheduleLib;
+/** @type {typeof import("svelte/server").render} */
+let render;
+/** @type {import("svelte").Component<any>} */
+let schedulePage;
+/** @type {import("svelte").Component<any>} */
+let bookingFormComponent;
+
+/** @type {Array<any>} */
+let mockSchedules = [];
+/** @type {Array<any>} */
+let mockSlots = [];
+/** @type {Map<string, { run: any; jobs: any[] }>} */
+let mockSlotRuns = new Map();
+/** @type {any} */
+let lastCreateScheduleReq = null;
+let rejectNextCreateConflict = false;
+
+/** @param {Date} date */
+function protoTs(date) {
+  return {
+    seconds: BigInt(Math.floor(date.getTime() / 1000)),
+    nanos: (date.getTime() % 1000) * 1_000_000,
+  };
+}
+
+/** @typedef {import("@grpc/grpc-js").ServerUnaryCall<any, any>} UnaryCall */
+
+/**
+ * @param {import("@protobuf-ts/runtime-rpc").ServiceType} service
+ * @param {Record<string, (call: UnaryCall) => object>} handlers
+ */
+function register(service, handlers) {
+  /** @type {import("@grpc/grpc-js").ServiceDefinition} */
+  const definition = {};
+  /** @type {import("@grpc/grpc-js").UntypedServiceImplementation} */
+  const implementation = {};
+  for (const method of service.methods) {
+    const handle = handlers[method.name];
+    if (!handle) continue;
+    Object.assign(definition, {
+      [method.name]: {
+        path: `/${service.typeName}/${method.name}`,
+        requestStream: false,
+        responseStream: false,
+        requestDeserialize: (/** @type {Buffer} */ data) => method.I.fromBinary(data),
+        responseSerialize: (/** @type {object} */ data) => Buffer.from(method.O.toBinary(data)),
+      },
+    });
+    Object.assign(implementation, {
+      [method.name]: (
+        /** @type {import("@grpc/grpc-js").ServerUnaryCall<any, any>} */ call,
+        /** @type {import("@grpc/grpc-js").sendUnaryData<any>} */ reply,
+      ) => {
+        try {
+          reply(null, handle(call));
+        } catch (error) {
+          reply(/** @type {Error} */ (error));
+        }
+      },
+    });
+  }
+  rpc.addService(definition, implementation);
+}
+
+/** @param {import("@grpc/grpc-js").ServerUnaryCall<any, any>} call */
+function requireBearer(call) {
+  assert.deepEqual(call.metadata.get("authorization"), [`Bearer ${TOKEN}`]);
+}
+
+before(async () => {
+  const port = await new Promise((resolve, reject) => {
+    rpc.bindAsync("127.0.0.1:0", ServerCredentials.createInsecure(), (error, boundPort) => {
+      if (error) reject(error);
+      else resolve(boundPort);
+    });
+  });
+  process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
+
+  vite = await createServer({
+    logLevel: "error",
+    server: { middlewareMode: true, hmr: false, ws: false },
+  });
+
+  scheduleLib = /** @type {typeof scheduleLib} */ (
+    await vite.ssrLoadModule("/src/lib/schedule.ts")
+  );
+  ({ render } = /** @type {{ render: typeof render }} */ (
+    await vite.ssrLoadModule("svelte/server")
+  ));
+  schedulePage = (await vite.ssrLoadModule("/src/routes/schedule/+page.svelte")).default;
+  bookingFormComponent = (
+    await vite.ssrLoadModule("/src/lib/components/schedule/SlotBookingForm.svelte")
+  ).default;
+
+  const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
+  const { ControlService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts");
+  const { ProjectsService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/projects.ts");
+  const { SchedulesService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/schedules.ts");
+
+  const nowTs = protoTs(new Date("2026-12-16T10:00:00.000Z"));
+
+  register(AdminService, {
+    WhoAmI: (call) => {
+      requireBearer(call);
+      return { publicId: "admin-schedule-test" };
+    },
+  });
+
+  register(ControlService, {
+    ListWorkers: () => ({
+      workers: [
+        {
+          id: 1n,
+          name: "homelab-1",
+          status: 1,
+          os: 1,
+          arch: 1,
+          hardware: { cpuCores: 16, memoryMib: 32768, diskFreeMib: 204800n },
+          capabilities: {
+            nix: true,
+            nixEvalJobs: true,
+            podman: true,
+            docker: false,
+            attic: true,
+            fuzz: true,
+          },
+          labels: ["fuzz"],
+          maxConcurrency: 4,
+          paused: false,
+          acceptingWork: true,
+          createdAt: nowTs,
+          lastHeartbeatAt: nowTs,
+        },
+      ],
+    }),
+  });
+
+  register(ProjectsService, {
+    ListDomainProjects: () => ({
+      projects: [
+        {
+          project: {
+            id: 10n,
+            publicId: ELO_PROJECT_ID,
+            slug: "elo",
+            githubOwner: "lorenzolfm",
+            githubRepo: "elo",
+            defaultBranch: "main",
+            visibility: 1,
+            trustedAuthorsOnly: true,
+            trustedAuthors: ["lorenzolfm"],
+            allowForks: false,
+            defaultLabels: [],
+            enabled: true,
+            createdAt: nowTs,
+            updatedAt: nowTs,
+            managedInGit: true,
+            mode: 1,
+          },
+          targets: [
+            {
+              publicId: TARGET_A_ID,
+              projectPublicId: ELO_PROJECT_ID,
+              name: "parser",
+              kind: 4,
+              cpuMillicores: 2000,
+              memoryMib: 2048,
+              defaultDurationSeconds: 3600,
+              enabled: true,
+              createdAt: nowTs,
+              updatedAt: nowTs,
+            },
+            {
+              publicId: TARGET_B_ID,
+              projectPublicId: ELO_PROJECT_ID,
+              name: "evaluator",
+              kind: 4,
+              cpuMillicores: 2000,
+              memoryMib: 2048,
+              defaultDurationSeconds: 3600,
+              enabled: true,
+              createdAt: nowTs,
+              updatedAt: nowTs,
+            },
+            {
+              publicId: TARGET_MUT_ID,
+              projectPublicId: ELO_PROJECT_ID,
+              name: "core-mutants",
+              kind: 5,
+              cpuMillicores: 4000,
+              memoryMib: 4096,
+              defaultDurationSeconds: 7200,
+              enabled: true,
+              createdAt: nowTs,
+              updatedAt: nowTs,
+            },
+          ],
+        },
+      ],
+    }),
+  });
+
+  register(SchedulesService, {
+    ListSchedules: () => ({ schedules: mockSchedules }),
+    ListSlots: () => ({ slots: mockSlots }),
+    GetSlot: ({ request }) => {
+      const slot = mockSlots.find((item) => item.publicId === request.publicId);
+      if (!slot) {
+        throw Object.assign(new Error("slot not found"), { code: status.NOT_FOUND });
+      }
+      const schedule = slot.schedulePublicId
+        ? mockSchedules.find((item) => item.publicId === slot.schedulePublicId)
+        : undefined;
+      const attached = mockSlotRuns.get(slot.publicId);
+      return {
+        slot,
+        schedule,
+        run: attached?.run,
+        jobs: attached?.jobs ?? [],
+      };
+    },
+    CreateSchedule: (call) => {
+      requireBearer(call);
+      lastCreateScheduleReq = call.request;
+      if (rejectNextCreateConflict) {
+        rejectNextCreateConflict = false;
+        throw Object.assign(
+          new Error(`capacity unit ${call.request.capacityUnit} already has an overlapping slot`),
+          { code: status.ALREADY_EXISTS },
+        );
+      }
+      const req = call.request;
+      const createdAt = protoTs(new Date());
+      const schedule = {
+        publicId: SCHEDULE_ID,
+        projectPublicId: req.projectPublicId,
+        projectSlug: "elo",
+        kind: req.kind?.kind.oneofKind === "mutation" ? 2 : 1,
+        capacityUnit: req.capacityUnit,
+        daysOfWeek: req.daysOfWeek,
+        startMinuteOfDay: req.startMinuteOfDay,
+        timeZone: req.timeZone,
+        durationSeconds: req.durationSeconds,
+        enabled: req.enabled,
+        createdAt,
+        updatedAt: createdAt,
+      };
+      const futureStart = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      const futureEnd = new Date(futureStart.getTime() + req.durationSeconds * 1000);
+      const slot = {
+        publicId: SLOT_ID,
+        projectPublicId: req.projectPublicId,
+        projectSlug: "elo",
+        schedulePublicId: SCHEDULE_ID,
+        scheduleDate: futureStart.toISOString().slice(0, 10),
+        scheduleTimeZone: req.timeZone,
+        kind: schedule.kind,
+        capacityUnit: req.capacityUnit,
+        startsAt: protoTs(futureStart),
+        endsAt: protoTs(futureEnd),
+        status: 1,
+        hasCrashedJob: false,
+        createdAt,
+        updatedAt: createdAt,
+      };
+      mockSchedules = [schedule];
+      mockSlots = [slot];
+      return { schedule, materializedSlots: [slot] };
+    },
+    StartSlotNow: (call) => {
+      requireBearer(call);
+      const slot = mockSlots.find((item) => item.publicId === call.request.publicId);
+      if (!slot) {
+        throw Object.assign(new Error("slot not found"), { code: status.NOT_FOUND });
+      }
+      const now = new Date();
+      const end = new Date(now.getTime() + 4 * 3600 * 1000);
+      slot.status = 2;
+      slot.startsAt = protoTs(now);
+      slot.endsAt = protoTs(end);
+      slot.runId = 77n;
+      slot.runPublicId = RUN_PUBLIC_ID;
+      slot.runState = 2;
+      const run = {
+        id: 77n,
+        publicId: RUN_PUBLIC_ID,
+        projectPublicId: slot.projectPublicId,
+        triggerEvent: 4,
+        refName: "refs/heads/main",
+        headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        actor: "garimpo[bot]",
+        state: 2,
+        version: 1n,
+        createdAt: protoTs(now),
+        startedAt: protoTs(now),
+        updatedAt: protoTs(now),
+      };
+      const jobs = [
+        {
+          id: 501n,
+          publicId: JOB_A_PUBLIC_ID,
+          name: "fuzz:parser",
+          kind: 4,
+          dependsOn: [],
+          requiredArch: 1,
+          requiredLabels: [],
+          specJson: JSON.stringify({ duration_seconds: 7200 }),
+          state: 3,
+          attempt: 1,
+          maxAttempts: 1,
+          leaseId: 1n,
+          summaryJson: "{}",
+          createdAt: protoTs(now),
+          startedAt: protoTs(now),
+          updatedAt: protoTs(now),
+        },
+        {
+          id: 502n,
+          publicId: JOB_B_PUBLIC_ID,
+          name: "fuzz:evaluator",
+          kind: 4,
+          dependsOn: [],
+          requiredArch: 1,
+          requiredLabels: [],
+          specJson: JSON.stringify({ duration_seconds: 7200 }),
+          state: 1,
+          attempt: 0,
+          maxAttempts: 1,
+          leaseId: 0n,
+          summaryJson: "{}",
+          createdAt: protoTs(now),
+          updatedAt: protoTs(now),
+        },
+      ];
+      mockSlotRuns.set(slot.publicId, { run, jobs });
+      return { slot, run, jobs };
+    },
+    CancelSlot: (call) => {
+      requireBearer(call);
+      const slot = mockSlots.find((item) => item.publicId === call.request.publicId);
+      if (!slot) {
+        throw Object.assign(new Error("slot not found"), { code: status.NOT_FOUND });
+      }
+      slot.status = 4;
+      slot.runState = 5;
+      const attached = mockSlotRuns.get(slot.publicId);
+      if (attached) {
+        attached.run.state = 5;
+        for (const job of attached.jobs) {
+          job.state = 6;
+        }
+      }
+      return { slot };
+    },
+    SetScheduleEnabled: (call) => {
+      requireBearer(call);
+      const schedule = mockSchedules.find((item) => item.publicId === call.request.publicId);
+      if (!schedule) {
+        throw Object.assign(new Error("schedule not found"), { code: status.NOT_FOUND });
+      }
+      schedule.enabled = call.request.switch?.oneofKind === "on";
+      return { schedule };
+    },
+  });
+
+  http = createHttpServer(vite.middlewares);
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  const address = /** @type {import("node:net").AddressInfo} */ (http.address());
+  origin = `http://127.0.0.1:${address.port}`;
+});
+
+after(async () => {
+  try {
+    if (http?.listening) {
+      await new Promise((resolve, reject) =>
+        http.close((error) => (error ? reject(error) : resolve(undefined))),
+      );
+    }
+  } finally {
+    try {
+      await vite?.close();
+    } finally {
+      rpc.forceShutdown();
+    }
+  }
+});
+
+beforeEach(() => {
+  mockSchedules = [];
+  mockSlots = [];
+  mockSlotRuns = new Map();
+  lastCreateScheduleReq = null;
+  rejectNextCreateConflict = false;
+});
+
+/**
+ * @param {string} path
+ * @param {Record<string, string>} body
+ */
+function postAction(path, body) {
+  return fetch(`${origin}${path}`, {
+    method: "POST",
+    headers: {
+      origin,
+      cookie: COOKIE,
+      accept: "application/json",
+      "content-type": "application/x-www-form-urlencoded",
+    },
+    body: new URLSearchParams(body).toString(),
+  });
+}
+
+describe("schedule pure logic", () => {
+  it("maps every slot status and crash flag to the six display states", () => {
+    assert.equal(
+      scheduleLib.slotDisplayState({ status: "scheduled", hasCrashedJob: false }),
+      "booked",
+    );
+    assert.equal(
+      scheduleLib.slotDisplayState({ status: "active", hasCrashedJob: false }),
+      "running",
+    );
+    assert.equal(
+      scheduleLib.slotDisplayState({ status: "completed", hasCrashedJob: false }),
+      "done",
+    );
+    assert.equal(
+      scheduleLib.slotDisplayState({ status: "completed", hasCrashedJob: true }),
+      "crashed",
+    );
+    assert.equal(
+      scheduleLib.slotDisplayState({ status: "missed", hasCrashedJob: false }),
+      "missed",
+    );
+    assert.equal(
+      scheduleLib.slotDisplayState({ status: "cancelled", hasCrashedJob: false }),
+      "cancelled",
+    );
+  });
+
+  it("allocates target slices fairly and deterministically", () => {
+    const targets = [
+      {
+        publicId: "t1",
+        name: "parser",
+        kind: "fuzz",
+        cpuMillicores: 1000,
+        memoryMib: 1024,
+        defaultDurationSeconds: 60,
+        enabled: true,
+      },
+      {
+        publicId: "t2",
+        name: "decoder",
+        kind: "fuzz",
+        cpuMillicores: 1000,
+        memoryMib: 1024,
+        defaultDurationSeconds: 60,
+        enabled: true,
+      },
+      {
+        publicId: "t3",
+        name: "eval",
+        kind: "fuzz",
+        cpuMillicores: 1000,
+        memoryMib: 1024,
+        defaultDurationSeconds: 60,
+        enabled: true,
+      },
+    ];
+    const slices = scheduleLib.allocateTargetSlices(10, targets);
+    assert.deepEqual(
+      slices.map((item) => [item.target.name, item.seconds]),
+      [
+        ["parser", 4],
+        ["decoder", 3],
+        ["eval", 3],
+      ],
+    );
+  });
+
+  it("splits midnight-crossing slots across days and assigns non-overlapping lanes", () => {
+    const slots = [
+      {
+        publicId: "slot-cross",
+        projectPublicId: ELO_PROJECT_ID,
+        projectSlug: "elo",
+        schedulePublicId: null,
+        scheduleDate: null,
+        scheduleTimeZone: "UTC",
+        kind: /** @type {"fuzz"} */ ("fuzz"),
+        capacityUnit: "homelab-1",
+        startsAt: "2026-12-16T22:00:00.000Z",
+        endsAt: "2026-12-17T02:00:00.000Z",
+        status: /** @type {"scheduled"} */ ("scheduled"),
+        runId: null,
+        runPublicId: null,
+        runState: null,
+        hasCrashedJob: false,
+        createdAt: null,
+        updatedAt: null,
+      },
+      {
+        publicId: "slot-parallel",
+        projectPublicId: OTHER_PROJECT_ID,
+        projectSlug: "garimpo",
+        schedulePublicId: null,
+        scheduleDate: null,
+        scheduleTimeZone: "UTC",
+        kind: /** @type {"mutation"} */ ("mutation"),
+        capacityUnit: "homelab-2",
+        startsAt: "2026-12-16T23:00:00.000Z",
+        endsAt: "2026-12-16T23:59:00.000Z",
+        status: /** @type {"scheduled"} */ ("scheduled"),
+        runId: null,
+        runPublicId: null,
+        runState: null,
+        hasCrashedJob: false,
+        createdAt: null,
+        updatedAt: null,
+      },
+    ];
+
+    const byDay = scheduleLib.segmentSlotsForWeek(slots, "2026-12-14", "UTC");
+    assert.equal(byDay["2026-12-16"].length, 2);
+    assert.equal(byDay["2026-12-16"][0].laneCount, 2);
+    assert.equal(byDay["2026-12-16"][1].laneCount, 2);
+    assert.notEqual(byDay["2026-12-16"][0].lane, byDay["2026-12-16"][1].lane);
+
+    const dec17 = byDay["2026-12-17"];
+    assert.equal(dec17.length, 1);
+    assert.equal(dec17[0].slot.publicId, "slot-cross");
+    assert.equal(dec17[0].continuesFromPreviousDay, true);
+    assert.equal(dec17[0].startMinute, 0);
+    assert.equal(dec17[0].endMinute, 120);
+  });
+
+  it("explains conflicts before saving and ignores self when editing", () => {
+    const nowMs = Date.parse("2026-12-16T12:00:00.000Z");
+    const existing = [
+      {
+        publicId: SLOT_ID,
+        projectPublicId: ELO_PROJECT_ID,
+        projectSlug: "elo",
+        schedulePublicId: SCHEDULE_ID,
+        scheduleDate: "2026-12-17",
+        scheduleTimeZone: "UTC",
+        kind: /** @type {"fuzz"} */ ("fuzz"),
+        capacityUnit: "homelab-1",
+        startsAt: "2026-12-17T01:00:00.000Z",
+        endsAt: "2026-12-17T05:00:00.000Z",
+        status: /** @type {"scheduled"} */ ("scheduled"),
+        runId: null,
+        runPublicId: null,
+        runState: null,
+        hasCrashedJob: false,
+        createdAt: null,
+        updatedAt: null,
+      },
+    ];
+
+    const overlap = scheduleLib.checkBookingConflicts(
+      {
+        capacityUnit: "homelab-1",
+        repeat: "every_night",
+        startDate: "2026-12-17",
+        startTime: "03:00",
+        durationMinutes: 120,
+        timeZone: "UTC",
+        daysOfWeek: scheduleLib.everyNightDays(),
+      },
+      existing,
+      nowMs,
+      "UTC",
+    );
+    assert.equal(overlap.ok, false);
+    if (!overlap.ok) {
+      assert.equal(overlap.reason, "conflict");
+      assert.match(overlap.message, /Conflicts with elo fuzz on homelab-1/);
+    }
+
+    const otherMachine = scheduleLib.checkBookingConflicts(
+      {
+        capacityUnit: "homelab-2",
+        repeat: "every_night",
+        startDate: "2026-12-17",
+        startTime: "03:00",
+        durationMinutes: 120,
+        timeZone: "UTC",
+        daysOfWeek: scheduleLib.everyNightDays(),
+      },
+      existing,
+      nowMs,
+      "UTC",
+    );
+    assert.equal(otherMachine.ok, true);
+
+    const editingSelf = scheduleLib.checkBookingConflicts(
+      {
+        capacityUnit: "homelab-1",
+        repeat: "every_night",
+        startDate: "2026-12-17",
+        startTime: "02:00",
+        durationMinutes: 180,
+        timeZone: "UTC",
+        daysOfWeek: scheduleLib.everyNightDays(),
+        excludeSchedulePublicId: SCHEDULE_ID,
+      },
+      existing,
+      nowMs,
+      "UTC",
+    );
+    assert.equal(editingSelf.ok, true);
+  });
+
+  it("resolves active running slots and next upcoming booked slot", () => {
+    const nowMs = Date.parse("2026-12-16T12:00:00.000Z");
+    const slots = [
+      {
+        publicId: "past-done",
+        projectPublicId: ELO_PROJECT_ID,
+        projectSlug: "elo",
+        schedulePublicId: null,
+        scheduleDate: null,
+        scheduleTimeZone: null,
+        kind: /** @type {"fuzz"} */ ("fuzz"),
+        capacityUnit: "homelab-1",
+        startsAt: "2026-12-16T01:00:00.000Z",
+        endsAt: "2026-12-16T05:00:00.000Z",
+        status: /** @type {"completed"} */ ("completed"),
+        runId: "10",
+        runPublicId: null,
+        runState: "succeeded",
+        hasCrashedJob: false,
+        createdAt: null,
+        updatedAt: null,
+      },
+      {
+        publicId: "next-slot",
+        projectPublicId: ELO_PROJECT_ID,
+        projectSlug: "elo",
+        schedulePublicId: SCHEDULE_ID,
+        scheduleDate: "2026-12-17",
+        scheduleTimeZone: "America/Sao_Paulo",
+        kind: /** @type {"fuzz"} */ ("fuzz"),
+        capacityUnit: "homelab-1",
+        startsAt: "2026-12-17T04:00:00.000Z",
+        endsAt: "2026-12-17T08:00:00.000Z",
+        status: /** @type {"scheduled"} */ ("scheduled"),
+        runId: null,
+        runPublicId: null,
+        runState: null,
+        hasCrashedJob: false,
+        createdAt: null,
+        updatedAt: null,
+      },
+    ];
+    const nextUp = scheduleLib.resolveNextUp(slots, nowMs);
+    assert.equal(nextUp.running.length, 0);
+    assert.equal(nextUp.next?.publicId, "next-slot");
+    assert.equal(scheduleLib.isDifferentTimeZone("America/Sao_Paulo", "UTC"), true);
+    assert.equal(scheduleLib.isDifferentTimeZone("UTC", "UTC"), false);
+  });
+});
+
+describe("schedule SSR and accessibility", () => {
+  it("renders conflict explanation and disables submit in SlotBookingForm", () => {
+    const existingSlots = [
+      {
+        publicId: SLOT_ID,
+        projectPublicId: ELO_PROJECT_ID,
+        projectSlug: "elo",
+        schedulePublicId: SCHEDULE_ID,
+        scheduleDate: "2026-12-17",
+        scheduleTimeZone: "UTC",
+        kind: "fuzz",
+        capacityUnit: "homelab-1",
+        startsAt: "2026-12-17T01:00:00.000Z",
+        endsAt: "2026-12-17T05:00:00.000Z",
+        status: "scheduled",
+        runId: null,
+        runPublicId: null,
+        runState: null,
+        hasCrashedJob: false,
+        createdAt: null,
+        updatedAt: null,
+      },
+    ];
+
+    const { body } = render(bookingFormComponent, {
+      props: {
+        mode: { kind: "new" },
+        projects: [
+          {
+            publicId: ELO_PROJECT_ID,
+            slug: "elo",
+            enabled: true,
+            targets: [
+              {
+                publicId: TARGET_A_ID,
+                name: "parser",
+                kind: "fuzz",
+                cpuMillicores: 2000,
+                memoryMib: 2048,
+                defaultDurationSeconds: 3600,
+                enabled: true,
+              },
+              {
+                publicId: TARGET_B_ID,
+                name: "evaluator",
+                kind: "fuzz",
+                cpuMillicores: 2000,
+                memoryMib: 2048,
+                defaultDurationSeconds: 3600,
+                enabled: true,
+              },
+            ],
+          },
+        ],
+        workers: [
+          {
+            name: "homelab-1",
+            status: "online",
+            arch: "x86_64",
+            fuzzCapable: true,
+            paused: false,
+          },
+        ],
+        existingSlots,
+        browserTimeZone: "UTC",
+        now: new Date("2026-12-16T12:00:00.000Z"),
+        serverProblem: null,
+        initialValues: {
+          projectPublicId: ELO_PROJECT_ID,
+          kind: "fuzz",
+          capacityUnit: "homelab-1",
+          repeat: "every_night",
+          startDate: "2026-12-17",
+          startTime: "01:00",
+          durationMinutes: "240",
+          timeZone: "UTC",
+          daysOfWeek: scheduleLib.everyNightDays(),
+        },
+        onClose: () => {},
+        onSuccess: () => {},
+      },
+    });
+
+    assert.match(body, /Targets that will run \(2\)/);
+    assert.match(body, />parser</);
+    assert.match(body, />evaluator</);
+    assert.match(body, />2h</);
+    assert.match(body, /role="alert"[^>]*>[\s\S]*Conflicts with elo fuzz on homelab-1/);
+    assert.match(body, /<button[^>]*type="submit"[^>]*disabled/);
+  });
+
+  it("renders desktop grid, mobile day list, schedule TZ difference, and slot jobs", () => {
+    const slot = {
+      publicId: SLOT_ID,
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "elo",
+      schedulePublicId: SCHEDULE_ID,
+      scheduleDate: "2026-12-17",
+      scheduleTimeZone: "America/Sao_Paulo",
+      kind: "fuzz",
+      capacityUnit: "homelab-1",
+      startsAt: "2026-12-17T04:00:00.000Z",
+      endsAt: "2026-12-17T08:00:00.000Z",
+      status: "active",
+      runId: "77",
+      runPublicId: RUN_PUBLIC_ID,
+      runState: "running",
+      hasCrashedJob: false,
+      createdAt: "2026-12-16T10:00:00.000Z",
+      updatedAt: "2026-12-16T10:00:00.000Z",
+    };
+    const schedule = {
+      publicId: SCHEDULE_ID,
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "elo",
+      kind: "fuzz",
+      capacityUnit: "homelab-1",
+      daysOfWeek: scheduleLib.everyNightDays(),
+      startMinuteOfDay: 60,
+      timeZone: "America/Sao_Paulo",
+      durationSeconds: 14400,
+      enabled: true,
+      createdAt: "2026-12-16T10:00:00.000Z",
+      updatedAt: "2026-12-16T10:00:00.000Z",
+    };
+
+    const { body } = render(schedulePage, {
+      props: {
+        data: {
+          pageTitle: "Schedule",
+          problem: null,
+          loadedAt: "2026-12-17T04:30:00.000Z",
+          weekStart: "2026-12-14",
+          machineFilter: null,
+          selectedSlotId: SLOT_ID,
+          selectedSlotMissing: false,
+          selectedSlot: {
+            slot,
+            schedule,
+            run: {
+              id: "77",
+              publicId: RUN_PUBLIC_ID,
+              state: "running",
+              cancelReason: null,
+              refName: "refs/heads/main",
+              headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              actor: "garimpo[bot]",
+              createdAt: "2026-12-17T04:00:00.000Z",
+              startedAt: "2026-12-17T04:00:00.000Z",
+              finishedAt: null,
+            },
+            jobs: [
+              {
+                id: "501",
+                publicId: JOB_A_PUBLIC_ID,
+                name: "fuzz:parser",
+                targetName: "parser",
+                kind: "fuzz",
+                state: "running",
+                attempt: 1,
+                maxAttempts: 1,
+                exitCode: null,
+                budgetSeconds: 7200,
+                startedAt: "2026-12-17T04:00:00.000Z",
+                stoppingAt: null,
+                finishedAt: null,
+              },
+            ],
+          },
+          projects: [],
+          workers: [],
+          schedules: [schedule],
+          slots: [slot],
+        },
+        form: null,
+      },
+    });
+
+    assert.match(body, /Pause updates/);
+    assert.match(body, /aria-label="Weekly schedule by day"/);
+    assert.match(body, /grid-cols-\[3\.5rem_repeat\(7,minmax\(0,1fr\)\)\]/);
+    assert.match(body, /Schedule time zone:[\s\S]*America\/Sao_Paulo/);
+    assert.match(body, /href="\/runs\/77#job-501"/);
+    assert.match(body, /Live log/);
+    assert.match(body, /Cancel this night/);
+    assert.match(body, /Pause schedule/);
+  });
+});
+
+describe("schedule end-to-end HTTP flow", () => {
+  it("books elo nightly fuzzing, rejects conflicts, starts, watches, and cancels", async () => {
+    const initial = await fetch(`${origin}/schedule`, { headers: { cookie: COOKIE } });
+    const initialHtml = await initial.text();
+    assert.equal(initial.status, 200);
+    assert.match(initialHtml, /<title>Schedule \| garimpo<\/title>/);
+    assert.match(initialHtml, /href="\/schedule"/);
+
+    const bookRes = await postAction("/schedule?/book", {
+      projectPublicId: ELO_PROJECT_ID,
+      kind: "fuzz",
+      capacityUnit: "homelab-1",
+      repeat: "every_night",
+      startTime: "01:00",
+      durationMinutes: "240",
+      timeZone: "UTC",
+    });
+    assert.equal(bookRes.status, 200);
+    assert.ok(lastCreateScheduleReq !== null);
+    assert.equal(lastCreateScheduleReq.projectPublicId, ELO_PROJECT_ID);
+    assert.equal(lastCreateScheduleReq.kind.kind.oneofKind, "fuzz");
+    assert.equal(lastCreateScheduleReq.startMinuteOfDay, 60);
+    assert.equal(lastCreateScheduleReq.durationSeconds, 14400);
+    assert.equal(lastCreateScheduleReq.daysOfWeek.monday, true);
+    assert.equal(lastCreateScheduleReq.daysOfWeek.sunday, true);
+
+    rejectNextCreateConflict = true;
+    const conflictRes = await postAction("/schedule?/book", {
+      projectPublicId: ELO_PROJECT_ID,
+      kind: "fuzz",
+      capacityUnit: "homelab-1",
+      repeat: "every_night",
+      startTime: "02:00",
+      durationMinutes: "120",
+      timeZone: "UTC",
+    });
+    const conflictJson = await conflictRes.json();
+    assert.equal(conflictJson.type, "failure");
+    assert.equal(conflictJson.status, 409);
+
+    const startRes = await postAction("/schedule?/startSlotNow", {
+      slotPublicId: SLOT_ID,
+    });
+    assert.equal(startRes.status, 200);
+    assert.equal(mockSlots[0].status, 2);
+
+    const detailRes = await fetch(`${origin}/schedule?slot=${SLOT_ID}`, {
+      headers: { cookie: COOKIE },
+    });
+    const detailHtml = await detailRes.text();
+    assert.equal(detailRes.status, 200);
+    assert.match(detailHtml, /Jobs \(2\)/);
+    assert.match(detailHtml, />parser</);
+    assert.match(detailHtml, />evaluator</);
+    assert.match(detailHtml, /href="\/runs\/77#job-501"/);
+    assert.match(detailHtml, /href="\/runs\/77#job-502"/);
+
+    const cancelRes = await postAction("/schedule?/cancelSlot", {
+      slotPublicId: SLOT_ID,
+    });
+    assert.equal(cancelRes.status, 200);
+    assert.equal(mockSlots[0].status, 4);
+
+    const pauseRes = await postAction("/schedule?/setScheduleEnabled", {
+      schedulePublicId: SCHEDULE_ID,
+      enabled: "false",
+    });
+    assert.equal(pauseRes.status, 200);
+    assert.equal(mockSchedules[0].enabled, false);
+  });
+});

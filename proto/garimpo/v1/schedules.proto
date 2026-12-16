@@ -212,4 +212,5 @@ message Slot {
   bool has_crashed_job = 14;
   google.protobuf.Timestamp created_at = 15;
   google.protobuf.Timestamp updated_at = 16;
+  optional int64 run_id = 17;
 }
