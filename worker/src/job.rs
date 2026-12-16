@@ -26,7 +26,33 @@ const FLAKE_CHECKS_PROBE_EXPR: &str = concat!(
 );
 const FLAKE_REPORT_ATTEMPTS: u32 = 3;
 const FLAKE_REPORT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+const FETCH_RETRY_MAX_ATTEMPTS: u32 = 13;
+const FETCH_RETRY_MIN_TOTAL_DURATION: std::time::Duration = std::time::Duration::from_mins(15);
+const FETCH_RETRY_INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+const FETCH_RETRY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(120);
+const FETCH_LOW_SPEED_LIMIT_BYTES_PER_SEC: u32 = 1;
+const FETCH_LOW_SPEED_TIME: std::time::Duration = std::time::Duration::from_secs(20);
+const FETCH_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const FETCH_REASON_MAX_BYTES: usize = 256;
 pub const BASE_SHA_ENV_KEY: &str = "GARIMPO_BASE_SHA";
+
+const fn fetch_backoff_secs(attempt: u32, initial_secs: u64, max_secs: u64) -> u64 {
+    assert!(attempt >= 1);
+    let shift = if attempt - 1 > 31 { 31 } else { attempt - 1 };
+    let factor = 1_u64 << shift;
+    let scaled = initial_secs.saturating_mul(factor);
+    if scaled < max_secs { scaled } else { max_secs }
+}
+
+const fn fetch_total_backoff_secs(max_attempts: u32, initial_secs: u64, max_secs: u64) -> u64 {
+    let mut total = 0_u64;
+    let mut attempt = 1_u32;
+    while attempt < max_attempts {
+        total = total.saturating_add(fetch_backoff_secs(attempt, initial_secs, max_secs));
+        attempt += 1;
+    }
+    total
+}
 
 const _: () = assert!(COMPLETE_ATTEMPTS > 0);
 const _: () = assert!(COMPLETE_RPC_STEPS_MAX == COMPLETE_ATTEMPTS + 1);
@@ -39,6 +65,21 @@ const _: () = assert!(MIRROR_REF_LIST_BYTES_MAX > 0);
 const _: () = assert!(FLAKE_PROBE_TIMEOUT.as_secs() > 0);
 const _: () = assert!(FLAKE_PROBE_OUTPUT_MAX_BYTES >= 6);
 const _: () = assert!(FLAKE_REPORT_ATTEMPTS > 0);
+const _: () = assert!(FETCH_RETRY_MAX_ATTEMPTS >= 2);
+const _: () = assert!(FETCH_RETRY_MIN_TOTAL_DURATION.as_secs() >= 15 * 60);
+const _: () = assert!(!FETCH_RETRY_INITIAL_BACKOFF.is_zero());
+const _: () = assert!(FETCH_RETRY_INITIAL_BACKOFF.as_secs() <= FETCH_RETRY_MAX_BACKOFF.as_secs());
+const _: () = assert!(FETCH_LOW_SPEED_LIMIT_BYTES_PER_SEC > 0);
+const _: () = assert!(FETCH_LOW_SPEED_TIME.as_secs() > 0);
+const _: () = assert!(FETCH_LOW_SPEED_TIME.as_secs() <= FETCH_ATTEMPT_TIMEOUT.as_secs());
+const _: () = assert!(FETCH_REASON_MAX_BYTES > 0);
+const _: () = assert!(
+    fetch_total_backoff_secs(
+        FETCH_RETRY_MAX_ATTEMPTS,
+        FETCH_RETRY_INITIAL_BACKOFF.as_secs(),
+        FETCH_RETRY_MAX_BACKOFF.as_secs(),
+    ) >= FETCH_RETRY_MIN_TOTAL_DURATION.as_secs()
+);
 const _: () = assert!(JOB_DEPENDENCIES_MAX > 0);
 const _: () = assert!(!SHUTDOWN_LOGS_WAIT.is_zero());
 const _: () = assert!(SHUTDOWN_LOGS_WAIT.as_secs() <= LOGS_WAIT.as_secs());
@@ -285,6 +326,43 @@ fn clone_auth(
     Ok(Some(CloneAuth { credential, git }))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FetchRetryPolicy {
+    max_attempts: u32,
+    min_total_duration: std::time::Duration,
+    initial_backoff: std::time::Duration,
+    max_backoff: std::time::Duration,
+    low_speed_limit: u32,
+    low_speed_time: std::time::Duration,
+    attempt_timeout: std::time::Duration,
+}
+
+impl FetchRetryPolicy {
+    const DEFAULT: Self = Self {
+        max_attempts: FETCH_RETRY_MAX_ATTEMPTS,
+        min_total_duration: FETCH_RETRY_MIN_TOTAL_DURATION,
+        initial_backoff: FETCH_RETRY_INITIAL_BACKOFF,
+        max_backoff: FETCH_RETRY_MAX_BACKOFF,
+        low_speed_limit: FETCH_LOW_SPEED_LIMIT_BYTES_PER_SEC,
+        low_speed_time: FETCH_LOW_SPEED_TIME,
+        attempt_timeout: FETCH_ATTEMPT_TIMEOUT,
+    };
+
+    fn backoff_for_attempt(&self, attempt: u32) -> std::time::Duration {
+        assert!(attempt >= 1, "fetch attempt counter must be 1-based");
+        assert!(attempt < self.max_attempts, "backoff requested only before a subsequent try");
+        assert!(!self.initial_backoff.is_zero(), "initial fetch backoff must be positive");
+        assert!(self.initial_backoff <= self.max_backoff, "initial backoff must not exceed max");
+        let shift = (attempt - 1).min(31);
+        let factor = 1_u32 << shift;
+        self.initial_backoff.saturating_mul(factor).min(self.max_backoff)
+    }
+
+    fn low_speed_time_secs(&self) -> u64 {
+        self.low_speed_time.as_secs().max(1)
+    }
+}
+
 struct MirrorCheckout {
     dir: std::path::PathBuf,
     lock: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -299,6 +377,7 @@ struct Checkout<'a> {
     mirror: MirrorCheckout,
     env: &'a [(String, String)],
     auth: Option<&'a crate::secrets::GitCloneAuth>,
+    fetch_retry: FetchRetryPolicy,
 }
 
 fn mirror_key(url: &str) -> artifacts::layout::Sha256Hex {
@@ -571,6 +650,505 @@ async fn prune_mirror_refs(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchTarget {
+    Commit,
+    BaseCommit,
+}
+
+impl FetchTarget {
+    const fn log_label(self) -> &'static str {
+        match self {
+            Self::Commit => "git fetch",
+            Self::BaseCommit => "git fetch (base commit)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GitFetchFailure {
+    TransientNetwork(String),
+    Permanent,
+}
+
+fn backoff_text(duration: std::time::Duration) -> String {
+    let secs = duration.as_secs();
+    if secs == 0 {
+        return format!("{}ms", duration.as_millis());
+    }
+    let (hours, minutes, seconds) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if hours > 0 {
+        format!("{hours}h {minutes:02}m {seconds:02}s")
+    } else if minutes > 0 {
+        if seconds == 0 { format!("{minutes}m") } else { format!("{minutes}m {seconds:02}s") }
+    } else if duration.subsec_millis() == 0 {
+        format!("{seconds}s")
+    } else {
+        format!("{}.{}s", seconds, duration.subsec_millis() / 100)
+    }
+}
+
+fn contains_http_status_in_range(lower: &str, prefix: &str, min_code: u16, max_code: u16) -> bool {
+    assert!(min_code <= max_code);
+    let mut rest = lower;
+    while let Some(pos) = rest.find(prefix) {
+        let after = &rest[pos + prefix.len()..];
+        let bytes = after.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_digit()
+            && bytes[1].is_ascii_digit()
+            && bytes[2].is_ascii_digit()
+            && !bytes.get(3).is_some_and(u8::is_ascii_digit)
+        {
+            let code = u16::from(bytes[0] - b'0') * 100
+                + u16::from(bytes[1] - b'0') * 10
+                + u16::from(bytes[2] - b'0');
+            if (min_code..=max_code).contains(&code) {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
+fn is_transient_rpc_curl_error(lower: &str) -> bool {
+    const PREFIX: &str = "rpc failed; curl ";
+    let mut rest = lower;
+    while let Some(pos) = rest.find(PREFIX) {
+        let after = &rest[pos + PREFIX.len()..];
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(code) = digits.parse::<u16>()
+            && matches!(code, 6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 | 92)
+        {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn is_permanent_fetch_line(lower: &str) -> bool {
+    lower.contains("no space left on device")
+        || lower.contains("disk quota exceeded")
+        || lower.contains("read-only file system")
+        || lower.contains("permission denied")
+        || lower.contains("unable to write")
+        || lower.contains("unable to create")
+        || lower.contains("cannot create")
+        || lower.contains("insufficient permission")
+        || lower.contains("not our ref")
+        || lower.contains("couldn't find remote ref")
+        || lower.contains("unadvertised object")
+        || lower.contains("not a valid object")
+        || (lower.contains("repository '") && lower.contains("not found"))
+        || lower.contains("does not appear to be a git repository")
+        || lower.contains("could not read username")
+        || lower.contains("could not read password")
+        || lower.contains("authentication failed")
+        || lower.contains("terminal prompts disabled")
+        || lower.contains("invalid username or password")
+        || lower.contains("invalid username or token")
+        || lower.contains("ssl certificate problem")
+        || lower.contains("certificate verify failed")
+        || lower.contains("self-signed certificate")
+        || contains_http_status_in_range(lower, "returned error: ", 400, 499)
+        || contains_http_status_in_range(lower, "rpc failed; http ", 400, 499)
+}
+
+fn is_specific_transient_network_line(lower: &str) -> bool {
+    lower.contains("failed to connect to ")
+        || lower.contains("could not connect to server")
+        || lower.contains("couldn't connect to server")
+        || lower.contains("connection refused")
+        || lower.contains("network is unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("host is unreachable")
+        || lower.contains("network is down")
+        || lower.contains("software caused connection abort")
+        || lower.contains("cannot assign requested address")
+        || lower.contains("could not resolve host")
+        || lower.contains("couldn't resolve host")
+        || lower.contains("could not resolve proxy")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("name or service not known")
+        || lower.contains("resolve timed out")
+        || lower.contains("operation timed out")
+        || lower.contains("connection timed out")
+        || lower.contains("timed out after")
+        || lower.contains("operation too slow")
+        || lower.contains("connection reset by peer")
+        || lower.contains("empty reply from server")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("connection closed")
+        || lower.contains("recv failure")
+        || lower.contains("send failure")
+        || lower.contains("transfer closed with")
+        || lower.contains("gnutls_handshake() failed")
+        || lower.contains("ssl_connect")
+        || lower.contains("ssl_read")
+        || lower.contains("failed to receive handshake")
+        || lower.contains("error in the pull function")
+        || lower.contains("error in the push function")
+        || lower.contains("http/2 stream")
+        || contains_http_status_in_range(lower, "returned error: ", 500, 599)
+        || contains_http_status_in_range(lower, "rpc failed; http ", 500, 599)
+        || contains_http_status_in_range(lower, "http/1.1 ", 500, 599)
+        || contains_http_status_in_range(lower, "http/2 ", 500, 599)
+        || is_transient_rpc_curl_error(lower)
+}
+
+fn is_generic_transient_network_line(lower: &str) -> bool {
+    lower.contains("the remote end hung up unexpectedly") || lower.contains("early eof")
+}
+
+fn scrub_url_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = scheme_pos + 3;
+        out.push_str(&rest[..after_scheme]);
+        rest = &rest[after_scheme..];
+        let authority_end = rest
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '\'' | '"' | ')' | '>'))
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str(crate::secrets::REDACTED);
+            out.push_str(&authority[at_pos..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &rest[authority_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn sanitize_fetch_reason(raw: &str, masker: &crate::secrets::SecretMasker) -> String {
+    let redacted = masker.mask_str(raw);
+    let no_ansi = crate::secrets::strip_ansi(&redacted);
+    let redacted_again = masker.mask_str(&no_ansi);
+    let scrubbed = scrub_url_userinfo(&redacted_again);
+    let trimmed = scrubbed.trim();
+    let without_prefix = trimmed
+        .strip_prefix("fatal: ")
+        .or_else(|| trimmed.strip_prefix("error: "))
+        .unwrap_or(trimmed);
+    let concise = if let Some(rest) = without_prefix.strip_prefix("unable to access '")
+        && let Some((_, detail)) = rest.split_once("': ")
+    {
+        detail
+    } else {
+        without_prefix
+    };
+    let mut cleaned = String::with_capacity(concise.len().min(FETCH_REASON_MAX_BYTES));
+    for ch in concise.trim().chars() {
+        let mapped = match ch {
+            '\t' | '\r' | '\n' => Some(' '),
+            ch if ch.is_control() => None,
+            ch => Some(ch),
+        };
+        let Some(mapped) = mapped else {
+            continue;
+        };
+        if cleaned.len() + mapped.len_utf8() > FETCH_REASON_MAX_BYTES {
+            break;
+        }
+        cleaned.push(mapped);
+    }
+    let result = cleaned.trim().to_owned();
+    assert!(!result.contains('\0'));
+    assert!(result.len() <= FETCH_REASON_MAX_BYTES);
+    result
+}
+
+fn classify_git_fetch_stderr(
+    stderr_tail: &[u8],
+    masker: &crate::secrets::SecretMasker,
+) -> GitFetchFailure {
+    if stderr_tail.is_empty() {
+        return GitFetchFailure::Permanent;
+    }
+    let decoded = String::from_utf8_lossy(stderr_tail);
+    let cleaned = crate::secrets::strip_ansi(&decoded);
+    for line in cleaned.lines() {
+        let lower = line.to_ascii_lowercase();
+        if is_permanent_fetch_line(&lower) {
+            return GitFetchFailure::Permanent;
+        }
+    }
+    let mut fallback: Option<String> = None;
+    for line in cleaned.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if is_specific_transient_network_line(&lower) {
+            let reason = sanitize_fetch_reason(trimmed, masker);
+            if !reason.is_empty() {
+                return GitFetchFailure::TransientNetwork(reason);
+            }
+        } else if fallback.is_none() && is_generic_transient_network_line(&lower) {
+            let reason = sanitize_fetch_reason(trimmed, masker);
+            if !reason.is_empty() {
+                fallback = Some(reason);
+            }
+        }
+    }
+    match fallback {
+        Some(reason) => GitFetchFailure::TransientNetwork(reason),
+        None => GitFetchFailure::Permanent,
+    }
+}
+
+fn network_fetch_failure_summary(
+    target: FetchTarget,
+    attempts: u32,
+    elapsed: &str,
+    reason: &str,
+    masker: &crate::secrets::SecretMasker,
+) -> String {
+    assert!(attempts > 0);
+    assert_ne!(elapsed, "");
+    assert_ne!(reason, "");
+    let try_word = if attempts == 1 { "try" } else { "tries" };
+    let raw = match target {
+        FetchTarget::Commit => format!(
+            "Network failure: `git fetch` could not reach the remote after {attempts} \
+             {try_word} ({elapsed}); last error: {reason}."
+        ),
+        FetchTarget::BaseCommit => format!(
+            "Network failure: `git fetch` for the base commit could not reach the remote after \
+             {attempts} {try_word} ({elapsed}); last error: {reason}."
+        ),
+    };
+    let summary = crate::secrets::sanitize_check_run_summary(
+        &raw,
+        masker,
+        crate::secrets::CHECK_RUN_MAX_BYTES,
+    );
+    assert_ne!(summary, "");
+    assert!(!summary.contains('\0'));
+    assert!(summary.len() <= crate::secrets::CHECK_RUN_MAX_BYTES);
+    summary
+}
+
+async fn pin_mirror_ref(
+    mirror_str: &str,
+    ref_name: &str,
+    sha: &str,
+    cwd: &std::path::Path,
+    local_env: &[(String, String)],
+    masker: &std::sync::Arc<crate::secrets::SecretMasker>,
+    logs: &crate::upload::Sender,
+    stopper: &mut crate::process::Stopper,
+    job_timeout: std::time::Duration,
+) -> Option<Ending> {
+    let pin_ref = vec![
+        "git".to_owned(),
+        "-c".to_owned(),
+        "gc.autoDetach=false".to_owned(),
+        "--git-dir".to_owned(),
+        mirror_str.to_owned(),
+        "update-ref".to_owned(),
+        ref_name.to_owned(),
+        sha.to_owned(),
+    ];
+    run_git_step(&pin_ref, cwd, local_env, masker, logs, stopper, job_timeout).await
+}
+
+fn network_fetch_argv(
+    mirror_str: &str,
+    url: &str,
+    sha: &str,
+    ref_name: &str,
+    policy: FetchRetryPolicy,
+) -> Vec<String> {
+    assert!(!url.starts_with('-'), "fetch URL must not start with '-'");
+    assert!(is_commit(sha), "network fetch requires a full 40-char commit SHA");
+    assert!(is_valid_mirror_commit_ref(ref_name), "ref_name must be a valid mirror commit ref");
+    let refspec = format!("+{sha}:{ref_name}");
+    vec![
+        "git".to_owned(),
+        "-c".to_owned(),
+        "gc.autoDetach=false".to_owned(),
+        "-c".to_owned(),
+        format!("http.lowSpeedLimit={}", policy.low_speed_limit),
+        "-c".to_owned(),
+        format!("http.lowSpeedTime={}", policy.low_speed_time_secs()),
+        "--git-dir".to_owned(),
+        mirror_str.to_owned(),
+        "fetch".to_owned(),
+        "--no-tags".to_owned(),
+        "--quiet".to_owned(),
+        url.to_owned(),
+        refspec,
+    ]
+}
+
+async fn ensure_mirror_commit<'lock>(
+    checkout: &Checkout<'_>,
+    target: FetchTarget,
+    sha: &str,
+    ref_name: &str,
+    mut guard: tokio::sync::MutexGuard<'lock, ()>,
+    mirror_lock: &'lock tokio::sync::Mutex<()>,
+    local_env: &[(String, String)],
+    auth_env: &[(String, String)],
+    masker: &std::sync::Arc<crate::secrets::SecretMasker>,
+    logs: &crate::upload::Sender,
+    stopper: &mut crate::process::Stopper,
+    job_timeout: std::time::Duration,
+) -> Result<(tokio::sync::MutexGuard<'lock, ()>, bool), Ending> {
+    assert!(is_commit(sha), "ensure_mirror_commit requires a full 40-char commit SHA");
+    assert!(is_valid_mirror_commit_ref(ref_name), "ref_name must be a valid mirror commit ref");
+    let policy = checkout.fetch_retry;
+    assert!(policy.max_attempts >= 1, "fetch max_attempts must be positive");
+    let mirror_dir = &checkout.mirror.dir;
+    let mirror_str = mirror_dir.to_string_lossy().into_owned();
+    let fetch_argv = network_fetch_argv(&mirror_str, &checkout.url, sha, ref_name, policy);
+    let label = target.log_label();
+    let started = tokio::time::Instant::now();
+    let mut released_lock = false;
+
+    for attempt in 1..=policy.max_attempts {
+        let has_commit = match mirror_has_commit(mirror_dir, sha, local_env, stopper).await {
+            Ok(has_commit) => has_commit,
+            Err(cause) => {
+                drop(guard);
+                return Err(stopped(cause, job_timeout));
+            },
+        };
+        if has_commit {
+            if attempt > 1 {
+                logs.system(&format!("{label} satisfied from local mirror before try {attempt}"))
+                    .await;
+            }
+            if let Some(ending) = pin_mirror_ref(
+                &mirror_str,
+                ref_name,
+                sha,
+                checkout.parent,
+                local_env,
+                masker,
+                logs,
+                stopper,
+                job_timeout,
+            )
+            .await
+            {
+                drop(guard);
+                return Err(ending);
+            }
+            return Ok((guard, released_lock));
+        }
+
+        if attempt == 1 && target == FetchTarget::BaseCommit {
+            logs.system(&format!("fetching base commit {sha}")).await;
+        }
+
+        let step = crate::process::Step {
+            argv: &fetch_argv,
+            cwd: checkout.parent,
+            env: auth_env,
+            stdout: crate::upload::Stream::System,
+            stderr: crate::upload::Stream::System,
+            masker,
+        };
+        let transient_reason =
+            match crate::process::run_with_timeout(&step, logs, stopper, policy.attempt_timeout)
+                .await
+            {
+                crate::process::TimedStepEnd::Step(crate::process::StepEnd::Exited {
+                    status,
+                    ..
+                }) if status.success() => {
+                    if attempt > 1 {
+                        logs.system(&format!("{label} try {attempt} succeeded")).await;
+                    }
+                    return Ok((guard, released_lock));
+                },
+                crate::process::TimedStepEnd::Step(crate::process::StepEnd::Stopped(cause)) => {
+                    drop(guard);
+                    return Err(stopped(cause, job_timeout));
+                },
+                crate::process::TimedStepEnd::Step(crate::process::StepEnd::SpawnFailed(error)) => {
+                    drop(guard);
+                    return Err(failed(None, format!("Could not start `git`: {error}.")));
+                },
+                crate::process::TimedStepEnd::Step(crate::process::StepEnd::WaitFailed(error)) => {
+                    drop(guard);
+                    return Err(failed(None, format!("Lost track of `git fetch`: {error}.")));
+                },
+                crate::process::TimedStepEnd::AttemptTimedOut { stderr_tail } => {
+                    match classify_git_fetch_stderr(&stderr_tail, masker) {
+                        GitFetchFailure::TransientNetwork(reason) => reason,
+                        GitFetchFailure::Permanent => {
+                            format!("timed out after {}", backoff_text(policy.attempt_timeout))
+                        },
+                    }
+                },
+                crate::process::TimedStepEnd::Step(crate::process::StepEnd::Exited {
+                    status,
+                    stderr_tail,
+                }) => {
+                    if status.code().is_some()
+                        && let GitFetchFailure::TransientNetwork(reason) =
+                            classify_git_fetch_stderr(&stderr_tail, masker)
+                    {
+                        reason
+                    } else {
+                        drop(guard);
+                        return Err(failed(
+                            None,
+                            format!("`git fetch` failed ({status}), see the log."),
+                        ));
+                    }
+                },
+            };
+
+        let should_retry =
+            attempt < policy.max_attempts && started.elapsed() < policy.min_total_duration;
+        if !should_retry {
+            let elapsed = elapsed_text(started.elapsed());
+            let line = masker.mask_str(&format!(
+                "{label} try {attempt} failed: {transient_reason}; giving up after {elapsed}"
+            ));
+            logs.system(&line).await;
+            drop(guard);
+            let summary =
+                network_fetch_failure_summary(target, attempt, &elapsed, &transient_reason, masker);
+            return Err(infra_failed(summary));
+        }
+
+        let delay = policy.backoff_for_attempt(attempt);
+        let next_attempt = attempt + 1;
+        let line = masker.mask_str(&format!(
+            "{label} try {attempt} failed: {transient_reason}; try {next_attempt} starts in {}",
+            backoff_text(delay)
+        ));
+        logs.system(&line).await;
+        drop(guard);
+        released_lock = true;
+
+        tokio::select! {
+            biased;
+            cause = stopper.wait() => return Err(stopped(cause, job_timeout)),
+            () = tokio::time::sleep(delay) => {},
+        }
+        guard = tokio::select! {
+            biased;
+            cause = stopper.wait() => return Err(stopped(cause, job_timeout)),
+            locked = mirror_lock.lock() => locked,
+        };
+    }
+
+    unreachable!("ensure_mirror_commit exits inside bounded policy.max_attempts loop")
+}
+
 async fn check_out(
     checkout: &Checkout<'_>,
     logs: &crate::upload::Sender,
@@ -600,9 +1178,10 @@ async fn check_out(
     let mirror_dir = &checkout.mirror.dir;
     let mirror_str = mirror_dir.to_string_lossy().into_owned();
 
-    let guard = tokio::select! {
-        guard = checkout.mirror.lock.lock() => guard,
+    let mut guard = tokio::select! {
+        biased;
         cause = stopper.wait() => return Some(stopped(cause, job_timeout)),
+        guard = checkout.mirror.lock.lock() => guard,
     };
     if !mirror_dir.join("HEAD").exists() {
         let init_mirror = vec![
@@ -628,48 +1207,39 @@ async fn check_out(
         }
     }
     let commit_ref = format!("{MIRROR_REF_PREFIX}/{}", checkout.sha);
-    let has_commit = match mirror_has_commit(mirror_dir, checkout.sha, &local_env, stopper).await {
-        Ok(has_commit) => has_commit,
-        Err(cause) => {
-            drop(guard);
-            return Some(stopped(cause, job_timeout));
-        },
+    guard = match ensure_mirror_commit(
+        checkout,
+        FetchTarget::Commit,
+        checkout.sha,
+        &commit_ref,
+        guard,
+        &checkout.mirror.lock,
+        &local_env,
+        &auth_env,
+        &masker,
+        logs,
+        stopper,
+        job_timeout,
+    )
+    .await
+    {
+        Ok((guard, _)) => guard,
+        Err(ending) => return Some(ending),
     };
-    if has_commit {
-        let pin_ref = vec![
-            "git".to_owned(),
-            "-c".to_owned(),
-            "gc.autoDetach=false".to_owned(),
-            "--git-dir".to_owned(),
-            mirror_str.clone(),
-            "update-ref".to_owned(),
-            commit_ref.clone(),
-            checkout.sha.to_owned(),
-        ];
-        if let Some(ending) =
-            run_git_step(&pin_ref, checkout.parent, &local_env, &masker, logs, stopper, job_timeout)
-                .await
-        {
-            drop(guard);
-            return Some(ending);
-        }
-    } else {
-        let refspec = format!("+{}:{commit_ref}", checkout.sha);
-        let fetch_mirror = vec![
-            "git".to_owned(),
-            "-c".to_owned(),
-            "gc.autoDetach=false".to_owned(),
-            "--git-dir".to_owned(),
-            mirror_str.clone(),
-            "fetch".to_owned(),
-            "--no-tags".to_owned(),
-            "--quiet".to_owned(),
-            checkout.url.clone(),
-            refspec,
-        ];
-        if let Some(ending) = run_git_step(
-            &fetch_mirror,
-            checkout.parent,
+    let mut base_ref = None;
+    if let Some(base_sha) = checkout.base_sha
+        && base_sha != checkout.sha
+    {
+        let ref_name = format!("{MIRROR_REF_PREFIX}/{base_sha}");
+        let base_released_lock;
+        (guard, base_released_lock) = match ensure_mirror_commit(
+            checkout,
+            FetchTarget::BaseCommit,
+            base_sha,
+            &ref_name,
+            guard,
+            &checkout.mirror.lock,
+            &local_env,
             &auth_env,
             &masker,
             logs,
@@ -678,65 +1248,18 @@ async fn check_out(
         )
         .await
         {
-            drop(guard);
-            return Some(ending);
-        }
-    }
-    let mut base_ref = None;
-    if let Some(base_sha) = checkout.base_sha
-        && base_sha != checkout.sha
-    {
-        let ref_name = format!("{MIRROR_REF_PREFIX}/{base_sha}");
-        let has_base = match mirror_has_commit(mirror_dir, base_sha, &local_env, stopper).await {
-            Ok(has_base) => has_base,
-            Err(cause) => {
-                drop(guard);
-                return Some(stopped(cause, job_timeout));
-            },
+            Ok(result) => result,
+            Err(ending) => return Some(ending),
         };
-        if has_base {
-            let pin_base = vec![
-                "git".to_owned(),
-                "-c".to_owned(),
-                "gc.autoDetach=false".to_owned(),
-                "--git-dir".to_owned(),
-                mirror_str.clone(),
-                "update-ref".to_owned(),
-                ref_name.clone(),
-                base_sha.to_owned(),
-            ];
-            if let Some(ending) = run_git_step(
-                &pin_base,
-                checkout.parent,
+        if base_released_lock {
+            guard = match ensure_mirror_commit(
+                checkout,
+                FetchTarget::Commit,
+                checkout.sha,
+                &commit_ref,
+                guard,
+                &checkout.mirror.lock,
                 &local_env,
-                &masker,
-                logs,
-                stopper,
-                job_timeout,
-            )
-            .await
-            {
-                drop(guard);
-                return Some(ending);
-            }
-        } else {
-            logs.system(&format!("fetching base commit {base_sha}")).await;
-            let refspec = format!("+{base_sha}:{ref_name}");
-            let fetch_base = vec![
-                "git".to_owned(),
-                "-c".to_owned(),
-                "gc.autoDetach=false".to_owned(),
-                "--git-dir".to_owned(),
-                mirror_str.clone(),
-                "fetch".to_owned(),
-                "--no-tags".to_owned(),
-                "--quiet".to_owned(),
-                checkout.url.clone(),
-                refspec,
-            ];
-            if let Some(ending) = run_git_step(
-                &fetch_base,
-                checkout.parent,
                 &auth_env,
                 &masker,
                 logs,
@@ -745,9 +1268,9 @@ async fn check_out(
             )
             .await
             {
-                drop(guard);
-                return Some(ending);
-            }
+                Ok((guard, _)) => guard,
+                Err(ending) => return Some(ending),
+            };
         }
         base_ref = Some(ref_name);
     }
@@ -1317,6 +1840,7 @@ async fn checkout_repo(
         mirror,
         env,
         auth: auth.as_ref().map(|auth| &auth.git),
+        fetch_retry: FetchRetryPolicy::DEFAULT,
     };
     let with = auth.as_ref().map_or("no credential", |auth| auth.credential.describe());
     logs.system(&format!("fetching {} at {} with {with}", checkout.url, checkout.sha)).await;
@@ -3212,6 +3736,7 @@ mod tests {
             mirror: crate::job::MirrorCheckout { dir: mirror_dir, lock: mirror_lock },
             env: &env,
             auth,
+            fetch_retry: crate::job::FetchRetryPolicy::DEFAULT,
         };
         let timeout = std::time::Duration::from_mins(1);
         logged(async |logs, stopper| crate::job::check_out(&checkout, logs, stopper, timeout).await)
@@ -3543,6 +4068,7 @@ mod tests {
             },
             env: &env,
             auth: None,
+            fetch_retry: crate::job::FetchRetryPolicy::DEFAULT,
         };
         let shutdown = tokio_util::sync::CancellationToken::new();
         shutdown.cancel();
@@ -4706,5 +5232,958 @@ mod tests {
             crate::job::resolve_ending_for_shutdown(infra, true),
             crate::job::Ending::Abandon(crate::process::StopCause::Shutdown)
         );
+    }
+
+    #[test]
+    fn default_fetch_retry_policy_grows_backoff_and_covers_at_least_fifteen_minutes() {
+        let policy = crate::job::FetchRetryPolicy::DEFAULT;
+        let waits: Vec<std::time::Duration> =
+            (1..policy.max_attempts).map(|attempt| policy.backoff_for_attempt(attempt)).collect();
+        assert_eq!(
+            &waits[..6],
+            &[
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(20),
+                std::time::Duration::from_secs(40),
+                std::time::Duration::from_secs(80),
+                std::time::Duration::from_secs(120),
+            ]
+        );
+        for pair in waits.windows(2) {
+            assert!(pair[1] >= pair[0], "backoff must never decrease: {waits:?}");
+        }
+        let total_wait: std::time::Duration = waits.iter().copied().sum();
+        assert!(
+            total_wait >= std::time::Duration::from_mins(15),
+            "total backoff wait {total_wait:?} must be at least 15 minutes"
+        );
+        assert!(policy.low_speed_time <= std::time::Duration::from_secs(30));
+        assert!(policy.attempt_timeout <= std::time::Duration::from_secs(60));
+        assert_eq!(crate::job::backoff_text(std::time::Duration::from_millis(50)), "50ms");
+        assert_eq!(crate::job::backoff_text(std::time::Duration::from_secs(5)), "5s");
+        assert_eq!(crate::job::backoff_text(std::time::Duration::from_secs(80)), "1m 20s");
+        assert_eq!(crate::job::backoff_text(std::time::Duration::from_secs(120)), "2m");
+    }
+
+    #[test]
+    fn classifies_transient_network_and_permanent_git_fetch_failures() {
+        let secret = crate::secrets::SecretValue::new(CLONE_TOKEN);
+        let auth =
+            crate::secrets::GitCloneAuth::for_github_token("https://github.com", secret).unwrap();
+        let mask_secrets = auth.mask_secrets();
+        let masker = crate::secrets::SecretMasker::from_secrets(mask_secrets.iter()).unwrap();
+
+        let transient_cases = [
+            "fatal: unable to access 'https://github.com/o/r.git/': Failed to connect to \
+             github.com port 443 after 20001 ms: Could not connect to server\n",
+            "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: \
+             github.com\n",
+            "fatal: unable to access 'https://github.com/o/r.git/': Operation too slow. Less \
+             than 1 bytes/sec transferred the last 20 seconds\n",
+            "fatal: unable to access 'https://github.com/o/r.git/': Recv failure: Connection \
+             reset by peer\n",
+            "fatal: unable to access 'https://github.com/o/r.git/': Empty reply from server\n",
+            "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned \
+             error: 500\n",
+            "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned \
+             error: 502\n",
+            "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned \
+             error: 503\n",
+            "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned \
+             error: 504\n",
+            "error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502\n\
+             fatal: expected flush after ref listing\n",
+            "error: RPC failed; curl 56 Recv failure: Connection reset by peer\n\
+             fatal: early EOF\n",
+            "fatal: the remote end hung up unexpectedly\n",
+        ];
+        for sample in transient_cases {
+            assert!(
+                matches!(
+                    crate::job::classify_git_fetch_stderr(sample.as_bytes(), &masker),
+                    crate::job::GitFetchFailure::TransientNetwork(_)
+                ),
+                "expected transient network classification for: {sample:?}"
+            );
+        }
+
+        let permanent_cases = [
+            "",
+            "fatal: git upload-pack: not our ref 0123456789abcdef0123456789abcdef01234567\n\
+             fatal: remote error: upload-pack: not our ref \
+             0123456789abcdef0123456789abcdef01234567\n",
+            "fatal: couldn't find remote ref refs/heads/missing\n",
+            "error: Server does not allow request for unadvertised object deadbeef\n",
+            "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n",
+            "fatal: Authentication failed for 'https://github.com/o/r.git/'\n",
+            "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned \
+             error: 401\n",
+            "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned \
+             error: 403\n",
+            "fatal: repository 'https://github.com/o/r.git/' not found\n",
+            "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned \
+             error: 404\n",
+            "fatal: write error: No space left on device\n\
+             fatal: the remote end hung up unexpectedly\n",
+            "error: unable to write file /mirror/objects/tmp: Read-only file system\n",
+            "fatal: unable to access 'https://github.com/o/r.git/': SSL certificate problem: \
+             self-signed certificate\n",
+        ];
+        for sample in permanent_cases {
+            assert_eq!(
+                crate::job::classify_git_fetch_stderr(sample.as_bytes(), &masker),
+                crate::job::GitFetchFailure::Permanent,
+                "expected permanent classification for: {sample:?}"
+            );
+        }
+
+        let encoded = mask_secrets[1].expose();
+        let leaky_stderr = format!(
+            "fatal: unable to access 'https://x-access-token:{CLONE_TOKEN}@github.com/o/r.git/': \
+             Recv failure: Connection reset by peer (token={CLONE_TOKEN} auth={encoded})\n"
+        );
+        let crate::job::GitFetchFailure::TransientNetwork(reason) =
+            crate::job::classify_git_fetch_stderr(leaky_stderr.as_bytes(), &masker)
+        else {
+            panic!("expected transient network error");
+        };
+        assert!(!reason.contains(CLONE_TOKEN), "{reason}");
+        assert!(!reason.contains(encoded), "{reason}");
+        assert!(reason.contains("Connection reset by peer"), "{reason}");
+
+        let url_userinfo_stderr =
+            b"fatal: https://user:other-secret@github.com/o/r.git/: Could not resolve host\n";
+        let crate::job::GitFetchFailure::TransientNetwork(scrubbed_reason) =
+            crate::job::classify_git_fetch_stderr(url_userinfo_stderr, &masker)
+        else {
+            panic!("expected transient network error");
+        };
+        assert!(!scrubbed_reason.contains("other-secret"), "{scrubbed_reason}");
+        assert!(scrubbed_reason.contains("[REDACTED]@github.com"), "{scrubbed_reason}");
+
+        let summary = crate::job::network_fetch_failure_summary(
+            crate::job::FetchTarget::Commit,
+            13,
+            "16m 35s",
+            &format!("Connection reset by peer ({CLONE_TOKEN} {encoded})"),
+            &masker,
+        );
+        assert!(summary.contains("Network failure"), "{summary}");
+        assert!(summary.contains("13 tries"), "{summary}");
+        assert!(!summary.contains(CLONE_TOKEN), "{summary}");
+        assert!(!summary.contains(encoded), "{summary}");
+    }
+
+    #[derive(Clone, Copy)]
+    enum FaultAction {
+        DropConnection,
+        Http503,
+        Hang(std::time::Duration),
+    }
+
+    fn flaky_private_git_server(
+        root: std::path::PathBuf,
+        faults: Vec<FaultAction>,
+    ) -> (String, std::sync::Arc<ServerTrace>) {
+        use base64::Engine as _;
+        use std::io::Write as _;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let expected = format!(
+            "basic {}",
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("x-access-token:{CLONE_TOKEN}"))
+        );
+        let trace = ServerTrace::new();
+        let trace_clone = std::sync::Arc::clone(&trace);
+        let faults =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(faults)));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let next_fault = faults.lock().unwrap().pop_front();
+                if let Some(fault) = next_fault {
+                    trace_clone.requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    match fault {
+                        FaultAction::DropConnection => {
+                            drop(stream);
+                            continue;
+                        },
+                        FaultAction::Http503 => {
+                            let _request = read_request(&stream);
+                            let body = b"upstream unavailable";
+                            let response = format!(
+                                "HTTP/1.1 503 Service Unavailable\r\n\
+                                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            drop(stream.write_all(response.as_bytes()));
+                            drop(stream.write_all(body));
+                            continue;
+                        },
+                        FaultAction::Hang(duration) => {
+                            std::thread::spawn(move || {
+                                std::thread::sleep(duration);
+                                drop(stream);
+                            });
+                            continue;
+                        },
+                    }
+                }
+                let request = read_request(&stream);
+                trace_clone.requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if request.path.ends_with("/git-upload-pack") {
+                    trace_clone.upload_pack_bodies.lock().unwrap().push(request.body.clone());
+                }
+                let authorization = request
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name == "authorization")
+                    .map(|(_, value)| value.clone());
+                let response =
+                    if authorization.is_some_and(|value| value.eq_ignore_ascii_case(&expected)) {
+                        serve_git(&root, &request)
+                    } else {
+                        b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"git\"\r\n\
+                          Content-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    };
+                drop(stream.write_all(&response));
+            }
+        });
+        (base, trace)
+    }
+
+    fn setup_private_bare_repo(scratch: &std::path::Path) -> (std::path::PathBuf, String, String) {
+        let author = scratch.join("author");
+        let root = scratch.join("root");
+        std::fs::create_dir_all(&author).unwrap();
+        std::fs::create_dir_all(root.join("lorenzolfm")).unwrap();
+        git(&author, &["init", "--quiet", "--initial-branch=main"]);
+        std::fs::write(author.join("README"), "v1\n").unwrap();
+        git(&author, &["add", "README"]);
+        git(&author, &["commit", "--quiet", "-m", "v1"]);
+        let sha1 = git(&author, &["rev-parse", "HEAD"]);
+
+        std::fs::write(author.join("README"), "v2\n").unwrap();
+        git(&author, &["add", "README"]);
+        git(&author, &["commit", "--quiet", "-m", "v2"]);
+        let sha2 = git(&author, &["rev-parse", "HEAD"]);
+
+        let served = root.join("lorenzolfm/private.git");
+        git(
+            scratch,
+            &["clone", "--quiet", "--bare", &author.to_string_lossy(), &served.to_string_lossy()],
+        );
+        git(&served, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        (root, sha1, sha2)
+    }
+
+    fn fast_test_fetch_policy(
+        max_attempts: u32,
+        initial_backoff: std::time::Duration,
+    ) -> crate::job::FetchRetryPolicy {
+        crate::job::FetchRetryPolicy {
+            max_attempts,
+            min_total_duration: std::time::Duration::from_mins(1),
+            initial_backoff,
+            max_backoff: initial_backoff.saturating_mul(8),
+            low_speed_limit: 1,
+            low_speed_time: std::time::Duration::from_secs(1),
+            attempt_timeout: std::time::Duration::from_secs(5),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn execute_retries_transient_network_fetch_failures_and_ends_green_without_leaking_token()
+    {
+        let scratch =
+            std::env::temp_dir().join(format!("garimpo-retry-green-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (root, _sha1, sha2) = setup_private_bare_repo(&scratch);
+        let (base, trace) = flaky_private_git_server(root, vec![FaultAction::Http503]);
+
+        let context =
+            test_context(&scratch, base.clone(), "nix".to_owned(), "nix-eval-jobs".to_owned());
+        let project = crate::proto::Project {
+            id: 1,
+            slug: "private".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "private".to_owned(),
+            github_repo_id: Some(100),
+            installation_id: Some(200),
+            visibility: i32::from(crate::proto::ProjectVisibility::Private),
+            mode: i32::from(crate::proto::ProjectMode::Gate),
+            trust_policy: None,
+            default_labels: vec!["homelab-2".to_owned()],
+            config_override_toml: None,
+            enabled: true,
+            created_at: None,
+            updated_at: None,
+            managed_in_git: true,
+            last_run_has_x86_64_linux_checks: None,
+            cache_name: None,
+        };
+        let run = crate::proto::Run {
+            id: 1,
+            project_id: 1,
+            trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: sha2,
+            base_sha: None,
+            pr_number: None,
+            actor: "lorenzolfm".to_owned(),
+            state: i32::from(crate::proto::RunState::Running),
+            cancel_reason: None,
+            version: 1,
+            created_at: None,
+            started_at: None,
+            finished_at: None,
+            updated_at: None,
+            root_flake_has_x86_64_linux_checks: None,
+        };
+        let job = crate::proto::Job {
+            id: 1,
+            run_id: 1,
+            name: "build".to_owned(),
+            kind: i32::from(crate::proto::JobKind::Step),
+            depends_on: Vec::new(),
+            required_arch: i32::from(crate::proto::WorkerArch::X8664),
+            required_labels: vec!["homelab-2".to_owned()],
+            spec_json: "{}".to_owned(),
+            state: i32::from(crate::proto::JobState::Running),
+            attempt: 1,
+            max_attempts: 1,
+            worker_id: Some(1),
+            lease_id: 1,
+            lease_expires_at: None,
+            github_check_run_id: None,
+            summary_markdown: None,
+            exit_code: None,
+            created_at: None,
+            started_at: None,
+            finished_at: None,
+            updated_at: None,
+        };
+        let assignment = crate::proto::LeasedJobAssignment {
+            job: Some(job.clone()),
+            run: Some(run),
+            project: Some(project),
+            lease_id: 1,
+            lease_expires_at: None,
+            secrets: Vec::new(),
+            clone_token: None,
+            cache_push_name: None,
+        };
+        let auth_check = crate::job::clone_auth(
+            &base,
+            Some(crate::secrets::SecretValue::new(CLONE_TOKEN)),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let mask_secrets = auth_check.git.mask_secrets();
+        let job_scratch = context.jobs_dir.join("retry-green");
+        let (logs, mut receiver) = crate::upload::channel();
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let (ending, _stats) = crate::job::execute(
+            &context,
+            &assignment,
+            Some(crate::secrets::SecretValue::new(CLONE_TOKEN)),
+            &job,
+            &job_scratch,
+            &logs,
+            &mut stopper,
+        )
+        .await;
+        drop(logs);
+        let mut log_bytes = Vec::new();
+        while let Some((_, bytes)) = receiver.recv().await {
+            log_bytes.extend_from_slice(&bytes);
+        }
+        let log_text = String::from_utf8(log_bytes).unwrap();
+        assert_eq!(summary(&ending).0, "succeeded", "{log_text}");
+        assert!(trace.request_count() >= 2, "expected retry after initial 503");
+        assert!(
+            log_text.contains("[garimpo-worker] git fetch try 1 failed:"),
+            "missing retry log line: {log_text}"
+        );
+        assert!(log_text.contains("503"), "missing failure reason in retry log line: {log_text}");
+        assert!(
+            log_text.contains("try 2 starts in 5s"),
+            "missing next try delay in retry log line: {log_text}"
+        );
+        assert!(
+            log_text.contains("[garimpo-worker] git fetch try 2 succeeded"),
+            "missing recovery log line: {log_text}"
+        );
+        for secret in mask_secrets {
+            assert!(!log_text.contains(secret.expose()), "credential leaked in logs: {log_text}");
+        }
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retries_commit_and_base_fetches_and_reports_network_failure() {
+        let scratch =
+            std::env::temp_dir().join(format!("garimpo-retry-matrix-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (root, sha1, sha2) = setup_private_bare_repo(&scratch);
+        let (base, trace) = flaky_private_git_server(
+            root,
+            vec![
+                FaultAction::DropConnection,
+                FaultAction::Http503,
+                FaultAction::Hang(std::time::Duration::from_secs(10)),
+            ],
+        );
+        let auth = crate::job::clone_auth(
+            &base,
+            Some(crate::secrets::SecretValue::new(CLONE_TOKEN)),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let mask_secrets = auth.git.mask_secrets();
+        let mirror_dir = scratch.join("mirror.git");
+        let mirror_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let env = crate::job::job_env(
+            &crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+            &scratch,
+            &scratch,
+        );
+
+        let job_dir = scratch.join("job-head");
+        std::fs::create_dir(&job_dir).unwrap();
+        let checkout = crate::job::Checkout {
+            url: crate::job::clone_url(&base, "lorenzolfm", "private"),
+            sha: &sha2,
+            base_sha: None,
+            parent: &job_dir,
+            dir: &job_dir.join("src"),
+            mirror: crate::job::MirrorCheckout {
+                dir: mirror_dir.clone(),
+                lock: std::sync::Arc::clone(&mirror_lock),
+            },
+            env: &env,
+            auth: Some(&auth.git),
+            fetch_retry: fast_test_fetch_policy(5, std::time::Duration::from_millis(20)),
+        };
+        let (ending, log) = logged(async |logs, stopper| {
+            crate::job::check_out(&checkout, logs, stopper, std::time::Duration::from_mins(1)).await
+        })
+        .await;
+        assert_eq!(ending, None, "{log}");
+        assert_eq!(std::fs::read_to_string(job_dir.join("src/README")).unwrap(), "v2\n");
+        assert!(log.contains("git fetch try 1 failed:"), "{log}");
+        assert!(log.contains("try 2 starts in 20ms"), "{log}");
+        assert!(log.contains("git fetch try 2 failed:"), "{log}");
+        assert!(log.contains("try 3 starts in 40ms"), "{log}");
+        assert!(log.contains("git fetch try 3 failed:"), "{log}");
+        assert!(log.contains("try 4 starts in 80ms"), "{log}");
+        assert!(log.contains("git fetch try 4 succeeded"), "{log}");
+        assert!(trace.request_count() >= 4);
+        for secret in &mask_secrets {
+            assert!(!log.contains(secret.expose()), "{log}");
+        }
+
+        let (base_flaky, _) = flaky_private_git_server(
+            scratch.join("root"),
+            vec![FaultAction::Http503, FaultAction::DropConnection],
+        );
+        let base_auth = crate::job::clone_auth(
+            &base_flaky,
+            Some(crate::secrets::SecretValue::new(CLONE_TOKEN)),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let base_mirror = scratch.join("base-mirror.git");
+        let base_job = scratch.join("job-base");
+        std::fs::create_dir(&base_job).unwrap();
+        let base_checkout = crate::job::Checkout {
+            url: crate::job::clone_url(&base_flaky, "lorenzolfm", "private"),
+            sha: &sha2,
+            base_sha: Some(&sha1),
+            parent: &base_job,
+            dir: &base_job.join("src"),
+            mirror: crate::job::MirrorCheckout {
+                dir: base_mirror,
+                lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            },
+            env: &env,
+            auth: Some(&base_auth.git),
+            fetch_retry: fast_test_fetch_policy(5, std::time::Duration::from_millis(20)),
+        };
+        let (base_ending, base_log) = logged(async |logs, stopper| {
+            crate::job::check_out(&base_checkout, logs, stopper, std::time::Duration::from_mins(1))
+                .await
+        })
+        .await;
+        assert_eq!(base_ending, None, "{base_log}");
+        assert_eq!(git(&base_job.join("src"), &["cat-file", "-t", &sha1]), "commit");
+
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_base = format!("http://{}", closed_listener.local_addr().unwrap());
+        drop(closed_listener);
+        let closed_auth = crate::job::clone_auth(
+            &closed_base,
+            Some(crate::secrets::SecretValue::new(CLONE_TOKEN)),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let closed_job = scratch.join("job-closed");
+        std::fs::create_dir(&closed_job).unwrap();
+        let closed_checkout = crate::job::Checkout {
+            url: crate::job::clone_url(&closed_base, "lorenzolfm", "private"),
+            sha: &sha2,
+            base_sha: None,
+            parent: &closed_job,
+            dir: &closed_job.join("src"),
+            mirror: crate::job::MirrorCheckout {
+                dir: scratch.join("closed-mirror.git"),
+                lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            },
+            env: &env,
+            auth: Some(&closed_auth.git),
+            fetch_retry: fast_test_fetch_policy(3, std::time::Duration::from_millis(15)),
+        };
+        let (closed_ending, closed_log) = logged(async |logs, stopper| {
+            crate::job::check_out(
+                &closed_checkout,
+                logs,
+                stopper,
+                std::time::Duration::from_mins(1),
+            )
+            .await
+        })
+        .await;
+        let Some(crate::job::Ending::Complete(
+            crate::proto::complete_job_request::Outcome::InfraFailed(infra),
+        )) = closed_ending
+        else {
+            panic!("expected InfraFailed after exhausting retries, got {closed_ending:?}");
+        };
+        let summary_text = infra.summary_markdown.unwrap();
+        assert!(summary_text.contains("Network failure"), "{summary_text}");
+        assert!(summary_text.contains("3 tries"), "{summary_text}");
+        assert!(closed_log.contains("git fetch try 1 failed:"), "{closed_log}");
+        assert!(closed_log.contains("git fetch try 2 failed:"), "{closed_log}");
+        assert!(closed_log.contains("git fetch try 3 failed:"), "{closed_log}");
+        assert!(closed_log.contains("giving up after"), "{closed_log}");
+        for secret in closed_auth.git.mask_secrets() {
+            assert!(!closed_log.contains(secret.expose()), "{closed_log}");
+            assert!(!summary_text.contains(secret.expose()), "{summary_text}");
+        }
+
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn missing_commit_and_refused_credentials_fail_on_the_first_try() {
+        let scratch =
+            std::env::temp_dir().join(format!("garimpo-no-retry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (root, _sha1, sha2) = setup_private_bare_repo(&scratch);
+        let (base, trace) = private_git_server(root);
+        let valid_auth = crate::job::clone_auth(
+            &base,
+            Some(crate::secrets::SecretValue::new(CLONE_TOKEN)),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let env = crate::job::job_env(
+            &crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+            &scratch,
+            &scratch,
+        );
+
+        let missing_sha = "0123456789abcdef0123456789abcdef01234567";
+        let missing_job = scratch.join("missing");
+        std::fs::create_dir(&missing_job).unwrap();
+        let missing_checkout = crate::job::Checkout {
+            url: crate::job::clone_url(&base, "lorenzolfm", "private"),
+            sha: missing_sha,
+            base_sha: None,
+            parent: &missing_job,
+            dir: &missing_job.join("src"),
+            mirror: crate::job::MirrorCheckout {
+                dir: scratch.join("missing-mirror.git"),
+                lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            },
+            env: &env,
+            auth: Some(&valid_auth.git),
+            fetch_retry: fast_test_fetch_policy(5, std::time::Duration::from_millis(20)),
+        };
+        let (ending, log) = logged(async |logs, stopper| {
+            crate::job::check_out(
+                &missing_checkout,
+                logs,
+                stopper,
+                std::time::Duration::from_mins(1),
+            )
+            .await
+        })
+        .await;
+        assert!(
+            matches!(
+                ending,
+                Some(crate::job::Ending::Complete(
+                    crate::proto::complete_job_request::Outcome::Failed(_)
+                ))
+            ),
+            "missing commit must fail immediately as Failed, got {ending:?}"
+        );
+        assert_eq!(trace.upload_pack_bodies().len(), 1, "missing commit must not be retried");
+        assert!(!log.contains("starts in"), "missing commit must not log retries: {log}");
+
+        let before_auth_fail = trace.request_count();
+        let bad_auth =
+            crate::job::clone_auth(&base, Some(crate::secrets::SecretValue::new(FILE_TOKEN)), None)
+                .unwrap()
+                .unwrap();
+        let bad_auth_job = scratch.join("bad-auth");
+        std::fs::create_dir(&bad_auth_job).unwrap();
+        let bad_auth_checkout = crate::job::Checkout {
+            url: crate::job::clone_url(&base, "lorenzolfm", "private"),
+            sha: &sha2,
+            base_sha: None,
+            parent: &bad_auth_job,
+            dir: &bad_auth_job.join("src"),
+            mirror: crate::job::MirrorCheckout {
+                dir: scratch.join("bad-auth-mirror.git"),
+                lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            },
+            env: &env,
+            auth: Some(&bad_auth.git),
+            fetch_retry: fast_test_fetch_policy(5, std::time::Duration::from_millis(20)),
+        };
+        let (auth_ending, auth_log) = logged(async |logs, stopper| {
+            crate::job::check_out(
+                &bad_auth_checkout,
+                logs,
+                stopper,
+                std::time::Duration::from_mins(1),
+            )
+            .await
+        })
+        .await;
+        assert!(
+            matches!(
+                auth_ending,
+                Some(crate::job::Ending::Complete(
+                    crate::proto::complete_job_request::Outcome::Failed(_)
+                ))
+            ),
+            "refused credentials must fail immediately as Failed, got {auth_ending:?}"
+        );
+        assert_eq!(
+            trace.request_count(),
+            before_auth_fail + 1,
+            "refused credentials must not be retried"
+        );
+        assert!(!auth_log.contains("starts in"), "{auth_log}");
+
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelling_shutting_down_or_timing_out_ends_fetch_retry_wait_at_once() {
+        let scratch =
+            std::env::temp_dir().join(format!("garimpo-retry-stop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_base = format!("http://{}", closed_listener.local_addr().unwrap());
+        drop(closed_listener);
+        let env = crate::job::job_env(
+            &crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+            &scratch,
+            &scratch,
+        );
+        let sha = "a".repeat(40);
+        let long_wait_policy = fast_test_fetch_policy(5, std::time::Duration::from_secs(30));
+
+        let (logs, mut receiver) = crate::upload::channel();
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let keeper =
+            tokio::spawn(
+                async move { cancel_rx.await.unwrap_or(crate::process::StopCause::Cancelled) },
+            );
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            keeper,
+        );
+        let cancel_job = scratch.join("cancel");
+        std::fs::create_dir(&cancel_job).unwrap();
+        let cancel_checkout = crate::job::Checkout {
+            url: crate::job::clone_url(&closed_base, "lorenzolfm", "private"),
+            sha: &sha,
+            base_sha: None,
+            parent: &cancel_job,
+            dir: &cancel_job.join("src"),
+            mirror: crate::job::MirrorCheckout {
+                dir: scratch.join("cancel-mirror.git"),
+                lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            },
+            env: &env,
+            auth: None,
+            fetch_retry: long_wait_policy,
+        };
+        let cancel_trigger = tokio::spawn(async move {
+            let mut seen = String::new();
+            while let Some((_, bytes)) = receiver.recv().await {
+                seen.push_str(&String::from_utf8_lossy(&bytes));
+                if seen.contains("try 2 starts in 30s") {
+                    cancel_tx.send(crate::process::StopCause::Cancelled).unwrap();
+                    break;
+                }
+            }
+            while receiver.recv().await.is_some() {}
+        });
+        let started = tokio::time::Instant::now();
+        let ending = crate::job::check_out(
+            &cancel_checkout,
+            &logs,
+            &mut stopper,
+            std::time::Duration::from_mins(1),
+        )
+        .await;
+        drop(logs);
+        cancel_trigger.await.unwrap();
+        assert_eq!(ending, Some(crate::job::Ending::Abandon(crate::process::StopCause::Cancelled)));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "cancel must interrupt 30s retry wait at once, took {:?}",
+            started.elapsed()
+        );
+
+        let (logs, mut receiver) = crate::upload::channel();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let shutdown_clone = shutdown.clone();
+        let mut stopper = crate::process::Stopper::new(
+            shutdown,
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let shutdown_job = scratch.join("shutdown");
+        std::fs::create_dir(&shutdown_job).unwrap();
+        let shutdown_checkout = crate::job::Checkout {
+            url: crate::job::clone_url(&closed_base, "lorenzolfm", "private"),
+            sha: &sha,
+            base_sha: None,
+            parent: &shutdown_job,
+            dir: &shutdown_job.join("src"),
+            mirror: crate::job::MirrorCheckout {
+                dir: scratch.join("shutdown-mirror.git"),
+                lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            },
+            env: &env,
+            auth: None,
+            fetch_retry: long_wait_policy,
+        };
+        let shutdown_trigger = tokio::spawn(async move {
+            let mut seen = String::new();
+            while let Some((_, bytes)) = receiver.recv().await {
+                seen.push_str(&String::from_utf8_lossy(&bytes));
+                if seen.contains("try 2 starts in 30s") {
+                    shutdown_clone.cancel();
+                    break;
+                }
+            }
+            while receiver.recv().await.is_some() {}
+        });
+        let started = tokio::time::Instant::now();
+        let ending = crate::job::check_out(
+            &shutdown_checkout,
+            &logs,
+            &mut stopper,
+            std::time::Duration::from_mins(1),
+        )
+        .await;
+        drop(logs);
+        shutdown_trigger.await.unwrap();
+        assert_eq!(ending, Some(crate::job::Ending::Abandon(crate::process::StopCause::Shutdown)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+        let (logs, mut receiver) = crate::upload::channel();
+        let job_timeout = std::time::Duration::from_millis(300);
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + job_timeout,
+            tokio::spawn(std::future::pending()),
+        );
+        let timeout_job = scratch.join("timeout");
+        std::fs::create_dir(&timeout_job).unwrap();
+        let timeout_checkout = crate::job::Checkout {
+            url: crate::job::clone_url(&closed_base, "lorenzolfm", "private"),
+            sha: &sha,
+            base_sha: None,
+            parent: &timeout_job,
+            dir: &timeout_job.join("src"),
+            mirror: crate::job::MirrorCheckout {
+                dir: scratch.join("timeout-mirror.git"),
+                lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            },
+            env: &env,
+            auth: None,
+            fetch_retry: long_wait_policy,
+        };
+        let drain = tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+        let started = tokio::time::Instant::now();
+        let ending =
+            crate::job::check_out(&timeout_checkout, &logs, &mut stopper, job_timeout).await;
+        drop(logs);
+        drain.await.unwrap();
+        assert!(
+            matches!(
+                ending,
+                Some(crate::job::Ending::Complete(
+                    crate::proto::complete_job_request::Outcome::TimedOut(_)
+                ))
+            ),
+            "expected TimedOut, got {ending:?}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fetch_retry_releases_mirror_lock_while_waiting_for_next_try() {
+        let scratch =
+            std::env::temp_dir().join(format!("garimpo-retry-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (root, sha1, sha2) = setup_private_bare_repo(&scratch);
+        let (good_base, _trace) = private_git_server(root);
+        let good_auth = crate::job::clone_auth(
+            &good_base,
+            Some(crate::secrets::SecretValue::new(CLONE_TOKEN)),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let mirror_dir = scratch.join("shared-mirror.git");
+        let mirror_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+
+        let warm_dir = scratch.join("warm");
+        std::fs::create_dir(&warm_dir).unwrap();
+        let (warm_ending, warm_log) = check_out_with_mirror(
+            &warm_dir,
+            mirror_dir.clone(),
+            std::sync::Arc::clone(&mirror_lock),
+            &good_base,
+            &sha1,
+            Some(&good_auth.git),
+        )
+        .await;
+        assert_eq!(warm_ending, None, "{warm_log}");
+
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_base = format!("http://{}", closed_listener.local_addr().unwrap());
+        drop(closed_listener);
+
+        let (logs_a, mut receiver_a) = crate::upload::channel();
+        let (waiting_tx, waiting_rx) = tokio::sync::oneshot::channel::<()>();
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let keeper_a =
+            tokio::spawn(
+                async move { cancel_rx.await.unwrap_or(crate::process::StopCause::Cancelled) },
+            );
+        let waiter_task = tokio::spawn(async move {
+            let mut seen = String::new();
+            let mut waiting_tx = Some(waiting_tx);
+            while let Some((_, bytes)) = receiver_a.recv().await {
+                seen.push_str(&String::from_utf8_lossy(&bytes));
+                if seen.contains("try 2 starts in 30s")
+                    && let Some(tx) = waiting_tx.take()
+                {
+                    tx.send(()).unwrap();
+                }
+            }
+        });
+
+        let waiting_dir = scratch.join("job-a");
+        std::fs::create_dir(&waiting_dir).unwrap();
+        let env_a = crate::job::job_env(
+            &crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+            &waiting_dir,
+            &waiting_dir,
+        );
+        let mirror_dir_a = mirror_dir.clone();
+        let mirror_lock_a = std::sync::Arc::clone(&mirror_lock);
+        let sha2_owned = sha2.clone();
+        let job_a = tokio::spawn(async move {
+            let mut stopper = crate::process::Stopper::new(
+                tokio_util::sync::CancellationToken::new(),
+                tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+                keeper_a,
+            );
+            let checkout = crate::job::Checkout {
+                url: crate::job::clone_url(&closed_base, "lorenzolfm", "private"),
+                sha: &sha2_owned,
+                base_sha: None,
+                parent: &waiting_dir,
+                dir: &waiting_dir.join("src"),
+                mirror: crate::job::MirrorCheckout { dir: mirror_dir_a, lock: mirror_lock_a },
+                env: &env_a,
+                auth: None,
+                fetch_retry: fast_test_fetch_policy(5, std::time::Duration::from_secs(30)),
+            };
+            let ending = crate::job::check_out(
+                &checkout,
+                &logs_a,
+                &mut stopper,
+                std::time::Duration::from_mins(1),
+            )
+            .await;
+            drop(logs_a);
+            ending
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting_rx)
+            .await
+            .expect("job A did not enter retry wait in time")
+            .unwrap();
+
+        let cached_dir = scratch.join("job-b");
+        std::fs::create_dir(&cached_dir).unwrap();
+        let started_b = tokio::time::Instant::now();
+        let (ending_b, log_b) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            check_out_with_mirror(
+                &cached_dir,
+                mirror_dir,
+                std::sync::Arc::clone(&mirror_lock),
+                &good_base,
+                &sha1,
+                Some(&good_auth.git),
+            ),
+        )
+        .await
+        .expect("job B was blocked by job A holding the mirror lock during retry wait");
+        assert_eq!(ending_b, None, "{log_b}");
+        assert_eq!(std::fs::read_to_string(cached_dir.join("src/README")).unwrap(), "v1\n");
+        assert!(started_b.elapsed() < std::time::Duration::from_secs(5));
+
+        cancel_tx.send(crate::process::StopCause::Cancelled).unwrap();
+        let ending_a = tokio::time::timeout(std::time::Duration::from_secs(5), job_a)
+            .await
+            .expect("job A did not stop after cancel")
+            .unwrap();
+        assert_eq!(
+            ending_a,
+            Some(crate::job::Ending::Abandon(crate::process::StopCause::Cancelled))
+        );
+        waiter_task.await.unwrap();
+        std::fs::remove_dir_all(&scratch).unwrap();
     }
 }
