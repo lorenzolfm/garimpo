@@ -95,8 +95,9 @@ pub(crate) async fn conclude_cancelled_run(
     newly_cancelled: &[database::queries::ci_runs::JobRecord],
 ) -> Result<Vec<crate::metrics::TerminalJobEvent>, database::Error> {
     let github_triggered = crate::github::is_github_triggered(run.run.trigger.event());
-    let reports: Vec<(database::types::JobId, crate::github::CheckRunStage)> = run
-        .jobs
+    let run_terminal = run.run.lifecycle.is_terminal();
+    let jobs_to_report = if run_terminal { run.jobs.as_slice() } else { newly_cancelled };
+    let reports: Vec<(database::types::JobId, crate::github::CheckRunStage)> = jobs_to_report
         .iter()
         .filter(|job| {
             matches!(job.lifecycle, database::queries::ci_runs::JobLifecycle::Cancelled { .. })
@@ -105,7 +106,7 @@ pub(crate) async fn conclude_cancelled_run(
         .map(|job| (job.id, crate::github::CheckRunStage::Completed))
         .collect();
     crate::github::enqueue_check_run_reports(connection, &reports).await?;
-    if github_triggered || run.run.github_check_run_id.is_some() {
+    if run_terminal && (github_triggered || run.run.github_check_run_id.is_some()) {
         crate::github::enqueue_run_check_run_report(
             connection,
             run.run.id,
@@ -532,25 +533,27 @@ pub async fn report_eval_jobs(
                     jobs.iter().map(|job| (job.id, crate::github::CheckRunStage::Queued)).collect();
                 crate::github::enqueue_check_run_reports(connection, &reports).await?;
             }
-            let project_slug = if let Some((_, run)) = inserted {
-                Some(
+            let project_slug = match &outcome {
+                database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { run, .. }
+                | database::queries::ci_runs::ReportEvalJobsOutcome::Superseded { run } => Some(
                     database::queries::metrics::get_project_slug(connection, run.project_id)
                         .await?,
-                )
-            } else {
-                None
+                ),
+                _ => None,
             };
             Ok((outcome, project_slug))
         })
         .await?;
-    if let database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { ref jobs, .. } = outcome
-        && let Some(first) = jobs.first()
-    {
-        let span = tracing::Span::current();
-        span.record("run_id", *first.run_id);
-        if let Some(slug) = project_slug {
-            span.record("project", &*slug);
-        }
+    match outcome {
+        database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { ref run, .. }
+        | database::queries::ci_runs::ReportEvalJobsOutcome::Superseded { ref run } => {
+            let span = tracing::Span::current();
+            span.record("run_id", *run.id);
+            if let Some(slug) = project_slug {
+                span.record("project", &*slug);
+            }
+        },
+        _ => {},
     }
     Ok(outcome)
 }

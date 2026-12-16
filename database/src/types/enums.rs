@@ -349,6 +349,14 @@ impl RunState {
             Self::Cancelled => "cancelled",
         }
     }
+
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        match self {
+            Self::Pending | Self::Running => false,
+            Self::Succeeded | Self::Failed | Self::Cancelled => true,
+        }
+    }
 }
 
 impl_pg_enum!(RunState as "run_state" over RunState);

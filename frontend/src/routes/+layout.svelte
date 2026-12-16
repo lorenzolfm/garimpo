@@ -54,7 +54,7 @@
       href: "/projects",
       label: "Projects",
       icon: "projects",
-      owns: (id: string) => id === "/projects",
+      owns: (id: string) => id === "/projects" || id.startsWith("/projects/"),
     },
     {
       href: "/machines",
