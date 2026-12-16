@@ -255,7 +255,7 @@
 
   const inputClass =
     "w-full rounded-control border border-border-default bg-canvas px-3 py-2 font-mono text-xs " +
-    "text-fg-primary placeholder:text-fg-muted focus:border-accent focus:outline-none";
+    "text-fg-primary placeholder:text-fg-muted focus:border-accent";
 
   const rowButtonClass =
     "rounded border border-border-default px-2 py-1 font-mono text-[11px] text-fg-secondary " +
@@ -698,7 +698,7 @@
                           : undefined}
                         class="w-20 rounded-control border border-border-default bg-canvas
                                px-2.5 py-1 font-mono text-xs text-fg-primary
-                               focus:border-accent focus:outline-none"
+                               focus:border-accent"
                       />
                     </div>
                     <div class="flex items-center gap-2">
@@ -716,8 +716,7 @@
                         aria-invalid={activeEditErrors?.fieldErrors.labels ? "true" : undefined}
                         class="w-64 rounded-control border border-border-default bg-canvas
                                px-2.5 py-1 font-mono text-xs text-fg-primary
-                               placeholder:text-fg-muted focus:border-accent
-                               focus:outline-none"
+                               placeholder:text-fg-muted focus:border-accent"
                       />
                     </div>
                   </div>

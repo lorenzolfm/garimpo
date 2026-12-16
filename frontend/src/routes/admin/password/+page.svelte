@@ -1,5 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { FormField, SelectField, TextInput } from "$lib/components/ui";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
@@ -105,103 +106,65 @@
     }}
     class="space-y-4 rounded-lg border border-zinc-800 bg-zinc-900/50 p-6"
   >
-    <div class="space-y-1.5">
-      <label
-        for="currentPassword"
-        class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-      >
-        Current Password
-      </label>
-      <input
+    <FormField for="currentPassword" label="Current Password">
+      <TextInput
         id="currentPassword"
         name="currentPassword"
         type="password"
         required
         autocomplete="current-password"
-        class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100
-               focus:border-amber-400 focus:outline-none"
       />
-    </div>
+    </FormField>
 
-    <div class="space-y-1.5">
-      <label
-        for="newPassword"
-        class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-      >
-        New Password (min 15 characters)
-      </label>
-      <input
+    <FormField for="newPassword" label="New Password (min 15 characters)">
+      <TextInput
         id="newPassword"
         name="newPassword"
         type="password"
         required
-        minlength="15"
+        minlength={15}
         autocomplete="new-password"
-        class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100
-               focus:border-amber-400 focus:outline-none"
       />
-    </div>
+    </FormField>
 
-    <div class="space-y-1.5">
-      <label
-        for="confirmPassword"
-        class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-      >
-        Confirm New Password
-      </label>
-      <input
+    <FormField for="confirmPassword" label="Confirm New Password">
+      <TextInput
         id="confirmPassword"
         name="confirmPassword"
         type="password"
         required
-        minlength="15"
+        minlength={15}
         autocomplete="new-password"
-        class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100
-               focus:border-amber-400 focus:outline-none"
       />
-    </div>
+    </FormField>
 
     {#if !data.mustChangePassword}
       <div class="space-y-2 border-t border-zinc-800 pt-4">
-        <label
-          for="secondFactorKind"
-          class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-        >
-          Second Factor (required if TOTP is enabled)
-        </label>
-        <select
-          id="secondFactorKind"
-          name="secondFactorKind"
-          bind:value={secondFactorKind}
-          class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100
-                 focus:border-amber-400 focus:outline-none"
-        >
-          <option value="none">None</option>
-          <option value="totp">Authenticator code (TOTP)</option>
-          <option value="recovery">One-time recovery code</option>
-        </select>
+        <FormField for="secondFactorKind" label="Second Factor (required if TOTP is enabled)">
+          <SelectField id="secondFactorKind" name="secondFactorKind" bind:value={secondFactorKind}>
+            <option value="none">None</option>
+            <option value="totp">Authenticator code (TOTP)</option>
+            <option value="recovery">One-time recovery code</option>
+          </SelectField>
+        </FormField>
 
         {#if secondFactorKind !== "none"}
-          <div class="space-y-1.5 pt-1">
-            <label
-              for="secondFactorCode"
-              class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-            >
-              {secondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
-            </label>
-            <input
+          <FormField
+            for="secondFactorCode"
+            label={secondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
+            class="pt-1"
+          >
+            <TextInput
               id="secondFactorCode"
               name="secondFactorCode"
               type="text"
               required
+              mono
               autocomplete={secondFactorKind === "totp" ? "one-time-code" : "off"}
               inputmode={secondFactorKind === "totp" ? "numeric" : "text"}
               placeholder={secondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
-              class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-sm
-                     text-zinc-100 placeholder:text-fg-muted focus:border-amber-400
-                     focus:outline-none"
             />
-          </div>
+          </FormField>
         {/if}
       </div>
     {:else}

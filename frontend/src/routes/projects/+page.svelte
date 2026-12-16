@@ -1,7 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { tick } from "svelte";
-  import { AlertBanner } from "$lib/components/ui";
+  import { AlertBanner, FormField, TextInput } from "$lib/components/ui";
   import {
     INITIAL_COPY_FEEDBACK,
     copyAnnouncement,
@@ -37,10 +37,6 @@
   function copySnippet(repository: string, snippet: string) {
     void copyController.copy(repository, snippet);
   }
-
-  const inputClass =
-    "w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs " +
-    "text-zinc-100 placeholder:text-fg-muted focus:border-amber-400 focus:outline-none";
 </script>
 
 <section class="space-y-6">
@@ -187,19 +183,38 @@
             <input type="hidden" name="projectId" value={project.id} />
             <fieldset class="flex min-w-0 flex-wrap items-end gap-2 border-0 p-0">
               <legend class="sr-only">Run {project.slug}</legend>
-              <label class="flex flex-col gap-1 text-[11px] text-fg-secondary">
-                branch
-                <input name="branch" value="main" required class={`${inputClass} w-32`} />
-              </label>
-              <label class="flex flex-col gap-1 text-[11px] text-fg-secondary">
-                commit (optional)
-                <input
+              <FormField
+                for={`run-branch-${project.id}`}
+                label="branch"
+                density="sm"
+                labelStyle="compact"
+                class="w-32"
+              >
+                <TextInput
+                  id={`run-branch-${project.id}`}
+                  name="branch"
+                  value="main"
+                  required
+                  size="sm"
+                  mono
+                />
+              </FormField>
+              <FormField
+                for={`run-sha-${project.id}`}
+                label="commit (optional)"
+                density="sm"
+                labelStyle="compact"
+                class="w-44"
+              >
+                <TextInput
+                  id={`run-sha-${project.id}`}
                   name="sha"
                   placeholder="branch head"
                   pattern={"[0-9a-fA-F]{40}"}
-                  class={`${inputClass} w-44`}
+                  size="sm"
+                  mono
                 />
-              </label>
+              </FormField>
               <button
                 type="submit"
                 disabled={pending !== null || !project.enabled || !project.appVisible}
@@ -316,56 +331,69 @@
       Projects marked <span class="font-mono text-sky-300">managed in git</span> are read-only.
     </p>
     <form method="POST" action="?/upsert" class="mt-4 grid gap-3 sm:grid-cols-2">
-      <label class="flex flex-col gap-1 text-xs text-zinc-400">
-        slug
-        <input
+      <FormField for="project-slug" label="slug" density="sm" labelStyle="compact">
+        <TextInput
+          id="project-slug"
           name="slug"
           required
           placeholder="garimpo"
-          value={form?.action === "upsert" ? form.values?.slug : ""}
-          class={inputClass}
+          value={form?.action === "upsert" ? (form.values?.slug ?? "") : ""}
+          size="sm"
+          mono
         />
-      </label>
-      <label class="flex flex-col gap-1 text-xs text-zinc-400">
-        GitHub owner
-        <input
+      </FormField>
+      <FormField for="project-owner" label="GitHub owner" density="sm" labelStyle="compact">
+        <TextInput
+          id="project-owner"
           name="owner"
           required
           placeholder="lorenzolfm"
-          value={form?.action === "upsert" ? form.values?.owner : ""}
-          class={inputClass}
+          value={form?.action === "upsert" ? (form.values?.owner ?? "") : ""}
+          size="sm"
+          mono
         />
-      </label>
-      <label class="flex flex-col gap-1 text-xs text-zinc-400">
-        GitHub repository
-        <input
+      </FormField>
+      <FormField for="project-repo" label="GitHub repository" density="sm" labelStyle="compact">
+        <TextInput
+          id="project-repo"
           name="repo"
           required
           placeholder="ci"
-          value={form?.action === "upsert" ? form.values?.repo : ""}
-          class={inputClass}
+          value={form?.action === "upsert" ? (form.values?.repo ?? "") : ""}
+          size="sm"
+          mono
         />
-      </label>
-      <label class="flex flex-col gap-1 text-xs text-zinc-400">
-        repository id (<code>gh api repos/OWNER/REPO -q .id</code>)
-        <input
+      </FormField>
+      <FormField for="project-repo-id" density="sm" labelStyle="compact">
+        {#snippet label()}
+          repository id (<code>gh api repos/OWNER/REPO -q .id</code>)
+        {/snippet}
+        <TextInput
+          id="project-repo-id"
           name="repoId"
           required
           inputmode="numeric"
-          value={form?.action === "upsert" ? form.values?.repoId : ""}
-          class={inputClass}
+          value={form?.action === "upsert" ? (form.values?.repoId ?? "") : ""}
+          size="sm"
+          mono
         />
-      </label>
-      <label class="flex flex-col gap-1 text-xs text-zinc-400">
-        GitHub App installation id
-        <input
+      </FormField>
+      <FormField
+        for="project-installation-id"
+        label="GitHub App installation id"
+        density="sm"
+        labelStyle="compact"
+      >
+        <TextInput
+          id="project-installation-id"
           name="installationId"
           required
           inputmode="numeric"
-          value={form?.action === "upsert" ? form.values?.installationId : ""}
-          class={inputClass}
+          value={form?.action === "upsert" ? (form.values?.installationId ?? "") : ""}
+          size="sm"
+          mono
         />
-      </label>
+      </FormField>
       <label class="flex items-center gap-2 self-end text-xs text-zinc-400">
         <input type="checkbox" name="private" class="accent-amber-400" />
         private repository
