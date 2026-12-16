@@ -1,2 +1,4 @@
-pub static HANDLERS: &[crate::outbox::Handler] =
-    &[crate::outbox::Handler::outside::<features::github::ReportCheckRun>()];
+pub static HANDLERS: &[crate::outbox::Handler] = &[
+    crate::outbox::Handler::outside::<features::github::ReportCheckRun>(),
+    crate::outbox::Handler::outside::<features::sentinel::SentinelGithubWrite>(),
+];

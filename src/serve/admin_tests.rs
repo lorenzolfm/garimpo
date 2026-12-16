@@ -396,6 +396,40 @@ async fn remove(
 }
 
 #[tokio::test]
+async fn verify_step_up_requires_the_sessions_factors_and_spends_the_proof() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut client = client(&served.admin_url).await;
+    let token = changed_as(&served, &mut client, EMAIL).await;
+    let uri = enrol(&mut client, &token).await.unwrap();
+    let secret = totp::testing::secret_of_uri(&uri);
+    let codes = confirm(&mut client, &token, NEW, &totp_code(&secret, 0)).await.unwrap();
+    let request = |factor| crate::proto::admin::VerifyStepUpRequest {
+        proof: Some(crate::proto::admin::StepUpProof {
+            by: Some(crate::proto::admin::step_up_proof::By::Password(by_password(factor))),
+        }),
+    };
+    let password_only = client.verify_step_up(with_token(request(NO_FACTOR_TO_STEP_UP), &token));
+    let refused = handlers::grpc::admin::FRESH_REFUSED;
+    assert_status(password_only.await, tonic::Code::PermissionDenied, refused, &[NEW]);
+    let recovery =
+        crate::proto::admin::password_proof::SecondFactor::RecoveryCode(codes[0].clone());
+    let valid = request(Some(recovery));
+    client.verify_step_up(with_token(valid.clone(), &token)).await.unwrap();
+    let replay = client.verify_step_up(with_token(valid, &token)).await;
+    assert_status(replay, tonic::Code::PermissionDenied, refused, &[NEW, &codes[0]]);
+    who_am_i(&mut client, &token).await.unwrap();
+
+    let logged = bodies(&served).await;
+    let kept: Vec<_> =
+        logged.iter().filter(|(method, _)| *method == path("VerifyStepUp")).collect();
+    assert_eq!(kept.len(), 3);
+    for (_, body) in kept {
+        assert!(!body.windows(NEW.len()).any(|text| text == NEW.as_bytes()));
+        assert!(!body.windows(codes[0].len()).any(|text| text == codes[0].as_bytes()));
+    }
+}
+
+#[tokio::test]
 async fn an_admin_turns_totp_on_then_signs_in_with_a_code_once_and_turns_it_off() {
     let served = crate::testing::Served::start().await.unwrap();
     let mut client = client(&served.admin_url).await;
@@ -645,6 +679,23 @@ async fn an_admin_signs_in_with_a_passkey_alone_then_steps_up_with_it_to_remove_
     assert_status(alone, tonic::Code::Unauthenticated, handlers::grpc::admin::REFUSED, &[NEW]);
     let stepping_up = begin_stepping_up(&mut client, &token).await.unwrap();
     assert_eq!(stepping_up.allowed_credential_ids, [laptop.credential_id().to_vec()]);
+    let verify = crate::proto::admin::VerifyStepUpRequest {
+        proof: Some(crate::proto::admin::StepUpProof {
+            by: Some(crate::proto::admin::step_up_proof::By::Passkey(assertion(
+                &mut laptop,
+                &stepping_up.challenge,
+            ))),
+        }),
+    };
+    client.verify_step_up(with_token(verify.clone(), &token)).await.unwrap();
+    let replay = client.verify_step_up(with_token(verify, &token)).await;
+    assert_status(
+        replay,
+        tonic::Code::FailedPrecondition,
+        handlers::grpc::admin::NO_STEP_UP_CHALLENGE,
+        &[],
+    );
+    let stepping_up = begin_stepping_up(&mut client, &token).await.unwrap();
     let request = crate::proto::admin::RemovePasskeyRequest {
         credential_id: laptop.credential_id().to_vec(),
         proof: Some(crate::proto::admin::StepUpProof {
@@ -829,7 +880,7 @@ async fn each_method_of_the_service_writes_one_log_answered_with_its_code() {
         answered.push((None, format!("/{method}"), Some(code_of(&result))));
     }
 
-    assert_eq!(methods.len(), 19, "{methods:?}");
+    assert_eq!(methods.len(), 20, "{methods:?}");
     assert_eq!(logs(&served).await, answered);
     assert!(answered.iter().any(|(_, _, code)| *code != Some(0)), "{answered:?}");
 }
@@ -865,7 +916,7 @@ async fn each_method_that_takes_a_session_logs_the_session_of_its_token() {
         logged.push((named, path, Some(code_of(&result))));
     }
 
-    assert_eq!(methods.len(), 19, "{methods:?}");
+    assert_eq!(methods.len(), 20, "{methods:?}");
     assert_eq!(logs(&served).await, logged);
 }
 
@@ -1400,7 +1451,7 @@ fn oneofs_of_each_method(descriptors: &[u8]) -> (Oneofs, Oneofs) {
 }
 
 #[test]
-fn the_oneofs_of_a_response_are_a_permission_s_and_a_cron_s() {
+fn the_response_oneofs_match_the_service_descriptors() {
     let (_, answered) = oneofs_of_each_method(handlers::proto::admin::FILE_DESCRIPTOR_SET);
     let (_, public) = oneofs_of_each_method(handlers::proto::FILE_DESCRIPTOR_SET);
     let (_, control) = oneofs_of_each_method(handlers::proto::CONTROL_FILE_DESCRIPTOR_SET);
@@ -1413,7 +1464,13 @@ fn the_oneofs_of_a_response_are_a_permission_s_and_a_cron_s() {
             (path("ListCrons"), "crons.switch".to_owned()),
         ]
     );
-    assert_eq!(public, [("/garimpo.v1.WorkerService/UploadNar".to_owned(), "outcome".to_owned())]);
+    assert_eq!(
+        public,
+        [
+            ("/garimpo.v1.WorkerService/UploadNar".to_owned(), "outcome".to_owned()),
+            ("/garimpo.v1.SentinelService/GetFilingStatus".to_owned(), "filing".to_owned()),
+        ]
+    );
     assert_eq!(
         control,
         [

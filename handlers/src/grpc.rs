@@ -1,6 +1,7 @@
 pub mod admin;
 mod ci;
 mod domain;
+mod sentinel;
 mod whole;
 
 struct Ci;
@@ -39,8 +40,9 @@ fn database_status(error: &database::Error) -> tonic::Status {
 
 #[must_use]
 pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
-    let worker = crate::grpc::ci::WorkerGrpc::new(state);
-    crate::grpc::whole::public::routes(Ci, worker)
+    let worker = crate::grpc::ci::WorkerGrpc::new(state.clone());
+    let sentinel = crate::grpc::sentinel::Sentinel { state };
+    crate::grpc::whole::public::routes(Ci, worker, sentinel)
 }
 
 #[cfg(test)]

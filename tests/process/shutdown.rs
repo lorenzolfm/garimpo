@@ -82,14 +82,14 @@ async fn after_the_signal_health_and_readyz_say_not_ready_before_the_listeners_c
     let channel = booted.channel().await;
     assert_eq!(
         health(channel.clone()).await,
-        [tonic_health::pb::health_check_response::ServingStatus::Serving; 3]
+        [tonic_health::pb::health_check_response::ServingStatus::Serving; 4]
     );
     assert_eq!(readyz(rest_address).await, "HTTP/1.1 200 OK");
 
     let signalled = booted.signal("TERM").await;
     let not_serving = async || {
         health(channel.clone()).await
-            == [tonic_health::pb::health_check_response::ServingStatus::NotServing; 3]
+            == [tonic_health::pb::health_check_response::ServingStatus::NotServing; 4]
     };
     until("gRPC's health not serving", not_serving).await;
     let not_ready = async || readyz(rest_address).await == "HTTP/1.1 503 Service Unavailable";
@@ -128,7 +128,7 @@ async fn each_watch_of_the_health_ends_at_the_stop_and_the_exit_is_0() {
         );
         watches.push((service, watch));
     }
-    assert_eq!(watches.len(), 3);
+    assert_eq!(watches.len(), 4);
 
     let signalled = booted.signal("TERM").await;
     for (service, watch) in &mut watches {

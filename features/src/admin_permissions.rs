@@ -31,6 +31,7 @@ impl Rpc {
             | Self::RemovePasskey
             | Self::BeginPasskeySignIn
             | Self::FinishPasskeySignIn
+            | Self::VerifyStepUp
             | Self::BeginPasskeyStepUp => None,
             Self::GrantPermission => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::GrantPermission)
@@ -72,6 +73,7 @@ impl Rpc {
             | Self::FinishAddPasskey
             | Self::ListPasskeys
             | Self::RemovePasskey
+            | Self::VerifyStepUp
             | Self::BeginPasskeyStepUp
             | Self::GrantPermission
             | Self::RevokePermission
@@ -939,6 +941,7 @@ pub(crate) mod tests {
             "BeginPasskeySignIn",
             "FinishPasskeySignIn",
             "BeginPasskeyStepUp",
+            "VerifyStepUp",
         ];
         let permissioned = [
             "GrantPermission",
