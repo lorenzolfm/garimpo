@@ -1110,6 +1110,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
 
     let in_progress =
         wait_for_check_event(&harness.mock_state, "PATCH", "in_progress", &job_check_path).await;
+    assert_eq!(in_progress.body["name"], "garimpo (push) / nix-eval");
     assert_eq!(in_progress.body["details_url"], expected_details_url);
     assert!(in_progress.body["started_at"].as_str().is_some());
 
@@ -1164,6 +1165,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
 
     let completed_check =
         wait_for_check_event(&harness.mock_state, "PATCH", "completed", &job_check_path).await;
+    assert_eq!(completed_check.body["name"], "garimpo (push) / nix-eval");
     assert_eq!(completed_check.body["conclusion"], "success");
     assert_eq!(completed_check.body["details_url"], expected_details_url);
     assert!(completed_check.body["completed_at"].as_str().is_some());
@@ -1179,6 +1181,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
     );
     let completed_aggregate =
         wait_for_check_event(&harness.mock_state, "PATCH", "completed", &agg_check_path).await;
+    assert_eq!(completed_aggregate.body["name"], "garimpo (push) / all");
     assert_eq!(completed_aggregate.body["conclusion"], "success");
 
     let failing_sha = "fedcba9876543210fedcba9876543210fedcba98";

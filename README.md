@@ -30,9 +30,16 @@ Adding a repository to `garimpo` takes two steps — and configuration always st
    - verify per project whether its root flake exposed `checks.x86_64-linux` on the last run.
 
 Pull requests report the aggregate check `garimpo / all`. Pushes report `garimpo (push) / all`.
-Use the PR check for pull request rules and the push check for automation that follows a push.
-Both events can build the same commit. History steps receive the PR target SHA or the push's
-previous tip in `GARIMPO_BASE_SHA`. A new branch has no previous tip.
+Use the PR check for pull request rules. For branch-specific automation, match the push check
+and verify the ref on the linked Garimpo run. Two branches can report the same check name and
+commit with different comparison bases. If two PRs share a head commit, the linked run shows
+the PR ref, and its `GetRun` response includes the base SHA. History steps receive the PR target
+SHA or the push's previous tip in `GARIMPO_BASE_SHA`. A new branch has no previous tip.
+
+Garimpo evaluates non-draft PRs when they open, reopen, or receive a new head commit. After
+marking a draft ready or changing its target branch, reopen the PR or push a new commit to get
+a check against the current target. This also refreshes an open PR whose last check came from
+a push before the naming change.
 
 See the [GitOps Runbook](docs/gitops-runbook.md) for the full `projects.toml` reference and machine enrollment commands.
 
