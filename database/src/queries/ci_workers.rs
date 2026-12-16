@@ -507,6 +507,32 @@ pub async fn update_worker(
     Ok(UpdateWorkerOutcome::Updated(Worker::from_row(row)?))
 }
 
+pub async fn update_worker_by_name(
+    connection: &mut crate::WriteConnection<'_>,
+    name: &crate::types::ci::WorkerName,
+    patch: &WorkerUpdate,
+) -> Result<UpdateWorkerOutcome, crate::Error> {
+    let active_id: Option<crate::types::WorkerId> = crate::schema::workers::table
+        .filter(crate::schema::workers::name.eq(name))
+        .filter(crate::schema::workers::status.ne(crate::types::ci::WorkerStatus::Revoked))
+        .select(crate::schema::workers::id)
+        .load_at_most_one(connection)
+        .await?;
+    if let Some(worker_id) = active_id {
+        return update_worker(connection, worker_id, patch).await;
+    }
+    let revoked_any: Vec<crate::types::WorkerId> = crate::schema::workers::table
+        .filter(crate::schema::workers::name.eq(name))
+        .select(crate::schema::workers::id)
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
+        .await?;
+    if revoked_any.is_empty() {
+        Ok(UpdateWorkerOutcome::NotFound)
+    } else {
+        Ok(UpdateWorkerOutcome::Revoked)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum RevokeWorkerOutcome {

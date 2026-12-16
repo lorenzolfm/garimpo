@@ -81,6 +81,8 @@ system, for example `x86_64-linux` or `aarch64-darwin`):
 - `shared-ci-*`: `nix flake check` (all six `prototypes/shared-ci` flake checks)
 - `webCheck`: `npm --prefix frontend run check`, `npm --prefix frontend run format:check`,
   and `npm --prefix frontend test` (Svelte check, Prettier, and frontend tests)
+- `workerDeploy`: `nix build .#checks.<sys>.workerDeploy` (CI worker deploy change
+  detection and transitive crate coverage)
 - `selectExpressionsAreOneValue`: `nix build .#checks.<sys>.selectExpressionsAreOneValue`
   (forbids tuple `select_expression = (...)` in `.rs`)
 - `testOnlyQueries`: `nix build .#checks.<sys>.testOnlyQueries` (no test-only queries
@@ -111,6 +113,10 @@ system, for example `x86_64-linux` or `aarch64-darwin`):
   the previous tip (`github.event.before`) on pushes to an existing branch and
   `HEAD^1` on branch creation, pull requests, and manual runs)
 - Scheduled `dev vulnix`: `dev vulnix` (runtime closure NVD vulnerability scan)
+- The weekly `properties` sweep uses 2048 base cases. To replay a failure in the dev shell,
+  copy the logged `PROPTEST_RNG_SEED=… PROPTEST_CASES=… dev test --profile sweep` command.
+  Manual sweeps start at the normal 256-case budget because tests check generated coverage.
+  Some tests double the base count, so twice that count must fit in a `u32`.
 
 GitHub Actions skips the checks when Stitch pushes to a pull request. To check such a
 branch, run `gh workflow run ci.yml --ref <branch>`. On `main`, a newer push replaces a
@@ -125,7 +131,9 @@ Additional `dev` commands (`dev help` lists all):
 - `dev fuzz <target | all>`: run `libFuzzer` against `fuzz/corpus`
 - `dev publish`: push the three images of a clean `HEAD` to GHCR, tagged with the commit.
   On `main`, CI runs it once `nix` passes, then deploys `garimpo` and `garimpo-web`
-  through an auto-merged homelab pull request; `garimpo-worker` is bumped by hand
+  through an auto-merged homelab pull request, also pinning `garimpo-worker` in the same
+  pull request whenever the worker's build inputs changed since the commit in
+  `apps/garimpo/worker.yaml`
 
 ## Repository Guardrails
 

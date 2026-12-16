@@ -45,6 +45,11 @@ impl Stopper {
         assert!(self.deadline <= previous);
     }
 
+    #[must_use]
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.is_cancelled() || self.cause == Some(StopCause::Shutdown)
+    }
+
     pub async fn wait(&mut self) -> StopCause {
         if let Some(cause) = self.cause {
             return cause;
@@ -261,13 +266,17 @@ pub async fn run(step: &Step<'_>, logs: &crate::upload::Sender, stopper: &mut St
         ))
     });
     let raw_end = tokio::select! {
-        waited = child.wait() => match waited {
-            Ok(status) => Ok(status),
-            Err(error) => Err(StepEnd::WaitFailed(error)),
-        },
+        biased;
         cause = stopper.wait() => {
             terminate(group, &mut child).await;
             Err(StepEnd::Stopped(cause))
+        },
+        waited = child.wait() => match waited {
+            Ok(status) if !status.success() && stopper.is_shutdown() => {
+                Err(StepEnd::Stopped(StopCause::Shutdown))
+            },
+            Ok(status) => Ok(status),
+            Err(error) => Err(StepEnd::WaitFailed(error)),
         },
     };
     signal_group(group, rustix::process::Signal::KILL);
@@ -486,5 +495,32 @@ mod tests {
                 .is_err(),
             "stuck stdout reader task must be aborted on timeout"
         );
+    }
+
+    #[tokio::test]
+    async fn run_reports_shutdown_instead_of_exit_when_shutdown_is_already_cancelled() {
+        let masker = std::sync::Arc::new(crate::secrets::SecretMasker::empty());
+        let argv = ["false".to_owned()];
+        let step = crate::process::Step {
+            argv: &argv,
+            cwd: std::path::Path::new("/"),
+            env: &[("PATH".to_owned(), crate::secrets::WorkerRuntimeEnv::from_host_minimal().path)],
+            stdout: crate::upload::Stream::Stdout,
+            stderr: crate::upload::Stream::Stderr,
+            masker: &masker,
+        };
+        let (logs, _receiver) = crate::upload::channel();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
+        let mut stopper = crate::process::Stopper::new(
+            shutdown,
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let end = crate::process::run(&step, &logs, &mut stopper).await;
+        assert!(matches!(
+            end,
+            crate::process::StepEnd::Stopped(crate::process::StopCause::Shutdown)
+        ));
     }
 }
