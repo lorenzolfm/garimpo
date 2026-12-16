@@ -17,6 +17,7 @@ const SIGHTINGS_PRUNE_BATCH_MAX: u16 = 256;
 const _: () = assert!(TRACKED_FINDINGS_MAX > 0);
 const _: () = assert!(LIST_LIMIT_DEFAULT > 0);
 const _: () = assert!(LIST_LIMIT_DEFAULT <= LIST_LIMIT_MAX);
+const _: () = assert!(LIST_LIMIT_MAX < u16::MAX);
 const _: () = assert!(SIGHTINGS_PER_FINDING_MAX > 0);
 const _: () = assert!(ACTIONS_PER_FINDING_MAX > 0);
 const _: () = assert!(SIGHTINGS_PRUNE_BATCH_MAX > 0);
@@ -182,10 +183,23 @@ pub struct NewSentinelAction {
     pub completed_at: Option<time::OffsetDateTime>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindingsCursor {
+    pub last_seen: time::OffsetDateTime,
+    pub fingerprint: crate::types::sentinel::SentinelFingerprint,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListFindingsFilter {
     pub state: Option<crate::types::sentinel::SentinelFindingState>,
     pub min_severity: Option<crate::types::sentinel::SentinelSeverity>,
+    pub after: Option<FindingsCursor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindingsPage {
+    pub findings: Vec<SentinelFinding>,
+    pub next: Option<FindingsCursor>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -221,9 +235,9 @@ pub async fn list_tracked_findings(
 
 pub async fn list_findings(
     connection: &mut crate::ReadConnection<'_>,
-    filter: ListFindingsFilter,
+    filter: &ListFindingsFilter,
     limit: std::num::NonZeroU16,
-) -> Result<Vec<SentinelFinding>, crate::Error> {
+) -> Result<FindingsPage, crate::Error> {
     let capped = std::num::NonZeroU16::new(limit.get().min(LIST_LIMIT_MAX))
         .unwrap_or_else(|| unreachable!("min of two positive u16 values is positive"));
     let mut query = crate::schema::sentinel_findings::table.into_boxed();
@@ -247,16 +261,33 @@ pub async fn list_findings(
         };
         query = query.filter(crate::schema::sentinel_findings::severity.eq_any(allowed));
     }
-    let rows = query
+    if let Some(after) = &filter.after {
+        let older = crate::schema::sentinel_findings::last_seen.lt(after.last_seen);
+        let tied = crate::schema::sentinel_findings::last_seen.eq(after.last_seen);
+        let later_fingerprint =
+            crate::schema::sentinel_findings::fingerprint.gt(&after.fingerprint);
+        query = query.filter(older.or(tied.and(later_fingerprint)));
+    }
+    let with_lookahead = capped
+        .checked_add(1)
+        .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX leaves room for lookahead"));
+    let mut rows = query
         .order((
             crate::schema::sentinel_findings::last_seen.desc(),
             crate::schema::sentinel_findings::fingerprint.asc(),
         ))
         .select(SentinelFinding::as_select())
-        .load_up_to(connection, capped)
+        .load_up_to(connection, with_lookahead)
         .await?;
+    let next = if rows.len() == usize::from(with_lookahead.get()) {
+        rows.truncate(usize::from(capped.get()));
+        let last = rows.last().unwrap_or_else(|| unreachable!("page limit is nonzero"));
+        Some(FindingsCursor { last_seen: last.last_seen, fingerprint: last.fingerprint.clone() })
+    } else {
+        None
+    };
     assert!(rows.len() <= usize::from(capped.get()));
-    Ok(rows)
+    Ok(FindingsPage { findings: rows, next })
 }
 
 pub async fn get_finding(
@@ -314,6 +345,39 @@ pub async fn list_actions_for_finding(
         .select(SentinelAction::as_select())
         .load_up_to(connection, limit)
         .await
+}
+
+pub async fn filing_action(
+    connection: &mut crate::ReadConnection<'_>,
+    fingerprint: &crate::types::sentinel::SentinelFingerprint,
+    requested: Option<crate::types::SentinelActionId>,
+) -> Result<Option<SentinelAction>, crate::Error> {
+    let kinds = [
+        crate::types::sentinel::SentinelActionKind::FileIssue,
+        crate::types::sentinel::SentinelActionKind::Open,
+        crate::types::sentinel::SentinelActionKind::Reopen,
+    ];
+    if let Some(pending) = find_pending_action(connection, fingerprint).await?
+        && kinds.contains(&pending.kind)
+    {
+        return Ok(Some(pending));
+    }
+    let mut query = crate::schema::sentinel_actions::table
+        .filter(crate::schema::sentinel_actions::fingerprint.eq(fingerprint))
+        .filter(crate::schema::sentinel_actions::kind.eq_any(kinds))
+        .into_boxed();
+    if let Some(id) = requested {
+        query = query.filter(crate::schema::sentinel_actions::id.eq(id));
+    }
+    let mut rows = query
+        .order((
+            crate::schema::sentinel_actions::created_at.desc(),
+            crate::schema::sentinel_actions::id.desc(),
+        ))
+        .select(SentinelAction::as_select())
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
+        .await?;
+    Ok(rows.pop())
 }
 
 pub async fn sync_github_issue(
@@ -594,7 +658,7 @@ pub async fn get_action(
 }
 
 pub async fn find_pending_action(
-    connection: &mut crate::WriteConnection<'_>,
+    connection: &mut crate::ReadConnection<'_>,
     fingerprint: &crate::types::sentinel::SentinelFingerprint,
 ) -> Result<Option<SentinelAction>, crate::Error> {
     crate::schema::sentinel_actions::table

@@ -480,7 +480,10 @@ fn spawn_worker(
         nix_eval_jobs_binary: "nix-eval-jobs".to_owned(),
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
     };
-    let runtime_env = garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal();
+    let runtime_env = garimpo_worker::secrets::WorkerRuntimeEnv {
+        nix_remote: Some("local".to_owned()),
+        ..garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal()
+    };
     let shutdown = tokio_util::sync::CancellationToken::new();
     let worker_shutdown = shutdown.clone();
     let handle = tokio::spawn(garimpo_worker::agent::serve_with_runtime(

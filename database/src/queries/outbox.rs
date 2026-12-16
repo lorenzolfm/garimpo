@@ -1911,7 +1911,7 @@ pub async fn has_live_matching(
 }
 
 pub async fn has_live_with_field(
-    connection: &mut crate::WriteConnection<'_>,
+    connection: &mut crate::ReadConnection<'_>,
     address: Address,
     field: &str,
     value: &str,

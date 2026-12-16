@@ -224,6 +224,23 @@ fn parse_fingerprint(
         .map_err(|error| tonic::Status::invalid_argument(format!("fingerprint: {error}")))
 }
 
+fn parse_page_token(
+    token: &str,
+) -> Result<database::queries::sentinel::FindingsCursor, tonic::Status> {
+    let invalid = || tonic::Status::invalid_argument("invalid findings page token");
+    if token.len() > 20 + 1 + database::types::sentinel::FINGERPRINT_HEX_LEN {
+        return Err(invalid());
+    }
+    let (micros, fingerprint) = token.split_once(':').ok_or_else(invalid)?;
+    let micros = micros.parse::<i64>().map_err(|_| invalid())?;
+    let last_seen = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(micros) * 1000)
+        .map_err(|_| invalid())?;
+    Ok(database::queries::sentinel::FindingsCursor {
+        last_seen,
+        fingerprint: parse_fingerprint(fingerprint.to_owned())?,
+    })
+}
+
 fn parse_limit(raw: Option<u32>) -> Result<std::num::NonZeroU16, tonic::Status> {
     let value = match raw {
         None => features::sentinel::LIST_LIMIT_DEFAULT,
@@ -263,6 +280,7 @@ fn parse_mute_reason(raw: &str) -> Result<database::types::NonEmptyText, tonic::
 impl crate::grpc::whole::public::SentinelService for Sentinel {
     const LIST_FINDINGS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_FINDING_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const GET_FILING_STATUS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const SWEEP_NOW_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const FILE_ISSUE_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const MUTE_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -275,16 +293,20 @@ impl crate::grpc::whole::public::SentinelService for Sentinel {
         let filter = database::queries::sentinel::ListFindingsFilter {
             state: request.state.as_ref().map(parse_state_choice),
             min_severity: request.min_severity.as_ref().map(parse_severity_choice),
+            after: request.page_token.as_deref().map(parse_page_token).transpose()?,
         };
         let limit = parse_limit(request.limit)?;
-        let features::sentinel::ListFindingsOutcome::Listed(findings) =
+        let features::sentinel::ListFindingsOutcome::Listed(page) =
             features::sentinel::list_findings(&self.state.database, filter, limit)
                 .await
                 .map_err(|error| crate::grpc::database_status(&error))?;
         let grafana_url =
             self.state.sentinel_config.as_deref().and_then(|config| config.policy().grafana_url());
         Ok(tonic::Response::new(crate::proto::ListFindingsResponse {
-            findings: findings.iter().map(|row| proto_finding(row, grafana_url)).collect(),
+            findings: page.findings.iter().map(|row| proto_finding(row, grafana_url)).collect(),
+            next_page_token: page.next.map(|cursor| {
+                format!("{}:{}", cursor.last_seen.unix_timestamp_nanos() / 1000, cursor.fingerprint)
+            }),
         }))
     }
 
@@ -308,6 +330,54 @@ impl crate::grpc::whole::public::SentinelService for Sentinel {
             finding: Some(proto_finding(&detail.finding, grafana_url)),
             sightings: detail.sightings.iter().map(proto_sighting).collect(),
             actions: detail.actions.iter().map(proto_action).collect(),
+        }))
+    }
+
+    async fn get_filing_status(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetFilingStatusRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetFilingStatusResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let fingerprint = parse_fingerprint(request.fingerprint)?;
+        let requested = request
+            .action_id
+            .map(database::types::SentinelActionId::try_from)
+            .transpose()
+            .map_err(|_| tonic::Status::invalid_argument("invalid filing action ID"))?;
+        let outcome =
+            features::sentinel::filing_status(&self.state.database, fingerprint, requested)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+        let status = match outcome {
+            features::sentinel::GetFindingOutcome::Found(status) => status,
+            features::sentinel::GetFindingOutcome::NotFound => {
+                return Err(tonic::Status::not_found("finding not found"));
+            },
+        };
+        let grafana_url =
+            self.state.sentinel_config.as_deref().and_then(|config| config.policy().grafana_url());
+        let filing = match status.filing {
+            features::sentinel::Filing::Idle => {
+                crate::proto::get_filing_status_response::Filing::Idle(())
+            },
+            features::sentinel::Filing::Queued(id) => {
+                crate::proto::get_filing_status_response::Filing::QueuedActionId(*id)
+            },
+            features::sentinel::Filing::Filed(issue) => {
+                crate::proto::get_filing_status_response::Filing::FiledIssue(
+                    crate::proto::SentinelLink {
+                        label: format!("{}#{}", issue.repo, *issue.number),
+                        url: (*issue.url).to_owned(),
+                    },
+                )
+            },
+            features::sentinel::Filing::Failed => {
+                crate::proto::get_filing_status_response::Filing::Failed(())
+            },
+        };
+        Ok(tonic::Response::new(crate::proto::GetFilingStatusResponse {
+            finding: Some(proto_finding(&status.finding, grafana_url)),
+            filing: Some(filing),
         }))
     }
 

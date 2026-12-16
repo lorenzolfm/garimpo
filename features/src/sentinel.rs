@@ -100,13 +100,13 @@ pub struct FindingDetail {
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListFindingsOutcome {
-    Listed(Vec<database::queries::sentinel::SentinelFinding>),
+    Listed(database::queries::sentinel::FindingsPage),
 }
 
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GetFindingOutcome {
-    Found(Box<FindingDetail>),
+pub enum GetFindingOutcome<Detail> {
+    Found(Box<Detail>),
     NotFound,
 }
 
@@ -389,6 +389,19 @@ pub fn explore_links_for_finding(
     sentinel::render::explore_links(&evidence, grafana_url, row.last_seen)
 }
 
+async fn delivery_is_live(
+    connection: &mut database::ReadConnection<'_>,
+    id: database::types::SentinelActionId,
+) -> Result<bool, database::Error> {
+    database::queries::outbox::has_live_with_field(
+        connection,
+        <SentinelGithubWrite as crate::outbox::Message>::ADDRESS,
+        "action_id",
+        &(*id).to_string(),
+    )
+    .await
+}
+
 async fn reconcile_pending_action(
     connection: &mut database::WriteConnection<'_>,
     fingerprint: &database::types::sentinel::SentinelFingerprint,
@@ -399,15 +412,7 @@ async fn reconcile_pending_action(
     else {
         return Ok(None);
     };
-    let action_id_text = (*pending.id).to_string();
-    let is_live = database::queries::outbox::has_live_with_field(
-        connection,
-        <SentinelGithubWrite as crate::outbox::Message>::ADDRESS,
-        "action_id",
-        &action_id_text,
-    )
-    .await?;
-    if is_live {
+    if delivery_is_live(connection, pending.id).await? {
         return Ok(Some(pending));
     }
     tracing::warn!(
@@ -501,18 +506,18 @@ pub async fn list_findings(
     filter: database::queries::sentinel::ListFindingsFilter,
     limit: std::num::NonZeroU16,
 ) -> Result<ListFindingsOutcome, database::Error> {
-    let rows = pool
+    let page = pool
         .read(async move |connection| {
-            database::queries::sentinel::list_findings(connection, filter, limit).await
+            database::queries::sentinel::list_findings(connection, &filter, limit).await
         })
         .await?;
-    Ok(ListFindingsOutcome::Listed(rows))
+    Ok(ListFindingsOutcome::Listed(page))
 }
 
 pub async fn get_finding(
     pool: &database::Pool,
     fingerprint: database::types::sentinel::SentinelFingerprint,
-) -> Result<GetFindingOutcome, database::Error> {
+) -> Result<GetFindingOutcome<FindingDetail>, database::Error> {
     pool.read(async move |connection| {
         let Some(finding) =
             database::queries::sentinel::get_finding(connection, &fingerprint).await?
@@ -525,6 +530,60 @@ pub async fn get_finding(
         let actions =
             database::queries::sentinel::list_actions_for_finding(connection, &fingerprint).await?;
         Ok(GetFindingOutcome::Found(Box::new(FindingDetail { finding, sightings, actions })))
+    })
+    .await
+}
+
+pub enum Filing {
+    Idle,
+    Queued(database::types::SentinelActionId),
+    Filed(database::queries::sentinel::IssueRef),
+    Failed,
+}
+
+pub struct FilingStatus {
+    pub finding: database::queries::sentinel::SentinelFinding,
+    pub filing: Filing,
+}
+
+pub async fn filing_status(
+    pool: &database::Pool,
+    fingerprint: database::types::sentinel::SentinelFingerprint,
+    requested: Option<database::types::SentinelActionId>,
+) -> Result<GetFindingOutcome<FilingStatus>, database::Error> {
+    pool.read(async move |connection| {
+        let Some(finding) =
+            database::queries::sentinel::get_finding(connection, &fingerprint).await?
+        else {
+            return Ok(GetFindingOutcome::NotFound);
+        };
+        let action =
+            database::queries::sentinel::filing_action(connection, &fingerprint, requested).await?;
+        let filing = match action {
+            None => Filing::Idle,
+            Some(action) => match action.status {
+                database::types::sentinel::SentinelActionStatus::Enqueued => {
+                    if delivery_is_live(connection, action.id).await? {
+                        Filing::Queued(action.id)
+                    } else {
+                        Filing::Failed
+                    }
+                },
+                database::types::sentinel::SentinelActionStatus::Succeeded => {
+                    let (Some(repo), Some(number), Some(url)) =
+                        (action.issue_repo, action.issue_number, action.issue_url)
+                    else {
+                        unreachable!("a succeeded sentinel action has an issue")
+                    };
+                    Filing::Filed(database::queries::sentinel::IssueRef { repo, number, url })
+                },
+                database::types::sentinel::SentinelActionStatus::Failed => Filing::Failed,
+                database::types::sentinel::SentinelActionStatus::Recorded => {
+                    unreachable!("filing actions cannot have recorded status")
+                },
+            },
+        };
+        Ok(GetFindingOutcome::Found(Box::new(FilingStatus { finding, filing })))
     })
     .await
 }
