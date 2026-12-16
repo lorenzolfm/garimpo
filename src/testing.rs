@@ -80,6 +80,8 @@ impl Served {
             accessible_repo_lister: None,
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
+            sentinel_config: None,
+            sentinel_sweeper: None,
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

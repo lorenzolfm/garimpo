@@ -384,6 +384,8 @@ mod tests {
             accessible_repo_lister: None,
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
+            sentinel_config: None,
+            sentinel_sweeper: None,
         };
         let router = crate::rest::router(state, draining);
         let readyz =

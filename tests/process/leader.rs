@@ -396,8 +396,12 @@ async fn the_gauges_come_from_the_leader_alone() {
         points
     };
     let outbox = last_points("garimpo.outbox", &["message.state", "message.address"]);
-    let each = [("unhandled", "a-removed-message", 1), ("waiting", "github-check-run", 0)]
-        .map(|(state, address, count)| (vec![state.to_owned(), address.to_owned()], count));
+    let each = [
+        ("unhandled", "a-removed-message", 1),
+        ("waiting", "github-check-run", 0),
+        ("waiting", "sentinel-github-write", 0),
+    ]
+    .map(|(state, address, count)| (vec![state.to_owned(), address.to_owned()], count));
     assert_eq!(outbox, each);
 
     let jobs = last_points("garimpo.jobs", &["project.slug", "check.name", "job.state"]);
