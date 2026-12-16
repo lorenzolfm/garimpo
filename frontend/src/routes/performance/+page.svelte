@@ -2,6 +2,7 @@
   import { afterNavigate, goto, invalidate, replaceState } from "$app/navigation";
   import { navigating, page } from "$app/state";
   import TrendChart, { type ChartSeries } from "$lib/components/performance/TrendChart.svelte";
+  import { StatusBadge } from "$lib/components/ui";
   import {
     buildAnnotations,
     formatDeltaPercent,
@@ -629,13 +630,12 @@
                       {worker.workerName}
                     </td>
                     <td class="px-4 py-2.5">
-                      <span
-                        class={`rounded border px-2 py-0.5 font-mono text-xs ${workerStatusTone(
-                          worker.status,
-                        )}`}
-                      >
-                        {worker.status}
-                      </span>
+                      <StatusBadge
+                        tone={workerStatusTone(worker.status)}
+                        label={worker.status}
+                        size="sm"
+                        live={false}
+                      />
                     </td>
                     <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
                       {worker.maxConcurrency}

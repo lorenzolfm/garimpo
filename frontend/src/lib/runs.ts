@@ -164,10 +164,12 @@ export function stateTone(state: string): StatusTone {
     case "succeeded":
       return "ok";
     case "failed":
+    case "crashed":
     case "timed_out":
     case "worker_lost":
       return "error";
     case "cancelled":
+    case "preempted":
       return "neutral";
     case "running":
     case "leased":

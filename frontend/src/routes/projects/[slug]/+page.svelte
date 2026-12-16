@@ -1,0 +1,109 @@
+<script lang="ts">
+  import { AlertBanner, DataTable, StatusBadge, SurfaceCard } from "$lib/components/ui";
+  import type { DataTableColumns } from "$lib/components/ui";
+  import { formatTime, shortSha, stateTone } from "$lib/runs";
+  import type { PageData } from "./$types";
+
+  let { data }: { data: PageData } = $props();
+
+  const slug = $derived(data.project.slug);
+  const unackedCrashes = $derived(data.fuzzing.unacknowledgedCrashes);
+  const fuzzTargetCount = $derived(data.fuzzing.targets.length);
+
+  const runColumns: DataTableColumns = [
+    { label: "Run" },
+    { label: "State" },
+    { label: "Ref" },
+    { label: "Commit" },
+    { label: "Trigger" },
+    { label: "Created", align: "right" },
+  ];
+</script>
+
+<div class="space-y-6">
+  {#if unackedCrashes.length > 0}
+    <AlertBanner tone="error">
+      <span>
+        {unackedCrashes.length === 1
+          ? "1 unacknowledged fuzz crash needs triage."
+          : `${unackedCrashes.length} unacknowledged fuzz crashes need triage.`}
+      </span>
+      <a
+        href={`/projects/${slug}/fuzzing`}
+        class="ml-2 font-mono font-semibold underline underline-offset-2"
+      >
+        Open Fuzzing tab
+      </a>
+    </AlertBanner>
+  {/if}
+
+  <SurfaceCard as="section" ariaLabelledby="fuzzing-overview-heading" class="space-y-3">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h2
+          id="fuzzing-overview-heading"
+          class="text-lg font-semibold tracking-tight text-fg-primary"
+        >
+          Fuzzing
+        </h2>
+        <p class="mt-1 text-sm text-fg-secondary">
+          {#if fuzzTargetCount === 0}
+            No fuzz targets synced yet.
+          {:else}
+            {fuzzTargetCount} fuzz {fuzzTargetCount === 1 ? "target" : "targets"} configured ·
+            {unackedCrashes.length} unacknowledged
+            {unackedCrashes.length === 1 ? "crash" : "crashes"}.
+          {/if}
+        </p>
+      </div>
+      <a
+        href={`/projects/${slug}/fuzzing`}
+        class="inline-flex min-h-9 items-center rounded border border-amber-400/50 bg-amber-400/10
+               px-3.5 text-xs font-semibold text-amber-200 transition-colors hover:bg-amber-400/20"
+      >
+        Open Fuzzing tab
+      </a>
+    </div>
+  </SurfaceCard>
+
+  <section aria-labelledby="recent-runs-heading" class="space-y-3">
+    <h2 id="recent-runs-heading" class="text-lg font-semibold tracking-tight text-fg-primary">
+      Recent runs
+    </h2>
+    {#if data.runsProblem}
+      <AlertBanner tone="error">Could not load recent runs: {data.runsProblem}</AlertBanner>
+    {:else if data.recentRuns.length === 0}
+      <p class="text-sm text-fg-secondary">No runs recorded for {slug} yet.</p>
+    {:else}
+      <DataTable caption={`Recent runs for ${slug}`} columns={runColumns} density="compact">
+        {#each data.recentRuns as run (run.id)}
+          <tr class="hover:bg-zinc-900/60">
+            <td class="px-4 py-2.5 font-mono text-xs">
+              <a
+                href={`/runs/${run.id}`}
+                class="font-semibold text-amber-300 hover:text-amber-200 hover:underline"
+              >
+                #{run.id}
+              </a>
+            </td>
+            <td class="px-4 py-2.5">
+              <StatusBadge tone={stateTone(run.state)} label={run.state} size="sm" live={false} />
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+              {run.refName.replace(/^refs\/heads\//, "")}
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+              {shortSha(run.headSha)}
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs text-fg-muted">
+              {run.trigger} · {run.actor}
+            </td>
+            <td class="px-4 py-2.5 text-right font-mono text-xs text-fg-muted">
+              {formatTime(run.createdAt)}
+            </td>
+          </tr>
+        {/each}
+      </DataTable>
+    {/if}
+  </section>
+</div>

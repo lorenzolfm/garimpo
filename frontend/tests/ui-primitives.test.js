@@ -33,9 +33,11 @@ describe("stateTone", () => {
   it("maps run and job states to semantic StatusTone values", () => {
     assert.equal(stateTone("succeeded"), "ok");
     assert.equal(stateTone("failed"), "error");
+    assert.equal(stateTone("crashed"), "error");
     assert.equal(stateTone("timed_out"), "error");
     assert.equal(stateTone("worker_lost"), "error");
     assert.equal(stateTone("cancelled"), "neutral");
+    assert.equal(stateTone("preempted"), "neutral");
     assert.equal(stateTone("running"), "info");
     assert.equal(stateTone("leased"), "info");
     assert.equal(stateTone("queued"), "warning");

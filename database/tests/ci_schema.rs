@@ -225,6 +225,11 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
+        "project trusted author with repeated bot suffix",
+        "UPDATE projects SET trusted_authors = ARRAY['app[bot][bot]']",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
         "project trusted_authors_only without trusted_authors",
         "UPDATE projects SET trusted_authors_only = TRUE, trusted_authors = ARRAY[]::text[]",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,

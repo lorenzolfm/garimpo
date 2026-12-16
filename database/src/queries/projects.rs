@@ -94,9 +94,7 @@ pub struct UpsertProject {
     pub installation_id: crate::types::PositiveBigint,
     pub default_branch: crate::types::NonEmptyText,
     pub visibility: crate::types::ProjectVisibility,
-    pub trusted_authors_only: bool,
-    pub trusted_authors: Vec<String>,
-    pub allow_forks: bool,
+    pub trust_policy: crate::types::ci::TrustPolicy,
     pub default_labels: Vec<String>,
     pub config_override_toml: Option<crate::types::ConfigToml>,
     pub enabled: bool,
@@ -135,8 +133,9 @@ pub async fn upsert_project(
     }
     let now = connection.now();
     let public_id = crate::types::Uuidv7::new(now);
-    let trusted_authors: Vec<Option<&str>> =
-        input.trusted_authors.iter().map(String::as_str).map(Some).collect();
+    let trusted_authors_only = input.trust_policy.trusted_authors_only();
+    let trusted_authors = input.trust_policy.stored_authors();
+    let allow_forks = input.trust_policy.allow_forks();
     let default_labels: Vec<Option<&str>> =
         input.default_labels.iter().map(String::as_str).map(Some).collect();
     let upsert = diesel::insert_into(crate::schema::projects::table)
@@ -149,9 +148,9 @@ pub async fn upsert_project(
             crate::schema::projects::installation_id.eq(Some(input.installation_id)),
             crate::schema::projects::default_branch.eq(&input.default_branch),
             crate::schema::projects::visibility.eq(input.visibility),
-            crate::schema::projects::trusted_authors_only.eq(input.trusted_authors_only),
+            crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
             crate::schema::projects::trusted_authors.eq(&trusted_authors),
-            crate::schema::projects::allow_forks.eq(input.allow_forks),
+            crate::schema::projects::allow_forks.eq(allow_forks),
             crate::schema::projects::default_labels.eq(&default_labels),
             crate::schema::projects::synced_config_toml
                 .eq(Option::<crate::types::ConfigToml>::None),
@@ -171,9 +170,9 @@ pub async fn upsert_project(
             crate::schema::projects::installation_id.eq(Some(input.installation_id)),
             crate::schema::projects::default_branch.eq(&input.default_branch),
             crate::schema::projects::visibility.eq(input.visibility),
-            crate::schema::projects::trusted_authors_only.eq(input.trusted_authors_only),
+            crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
             crate::schema::projects::trusted_authors.eq(&trusted_authors),
-            crate::schema::projects::allow_forks.eq(input.allow_forks),
+            crate::schema::projects::allow_forks.eq(allow_forks),
             crate::schema::projects::default_labels.eq(&default_labels),
             crate::schema::projects::config_override_toml.eq(&input.config_override_toml),
             crate::schema::projects::enabled.eq(input.enabled),

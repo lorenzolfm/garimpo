@@ -130,7 +130,13 @@
           <li class="flex flex-wrap items-center justify-between gap-4 px-6 py-5">
             <div class="min-w-0 space-y-1.5">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="font-mono text-sm font-semibold text-fg-primary">{project.slug}</span>
+                <a
+                  href={`/projects/${project.slug}`}
+                  class="font-mono text-sm font-semibold text-fg-primary underline-offset-2
+                         transition-colors hover:text-accent hover:underline"
+                >
+                  {project.slug}
+                </a>
                 <StatusBadge
                   tone={projectStatusTones[status.kind]}
                   label={status.label}
@@ -140,6 +146,15 @@
                 {#if project.mode === "shadow"}
                   <StatusBadge tone="info" label="Shadow" size="sm" live={false} />
                 {/if}
+                <a
+                  href={`/projects/${project.slug}/fuzzing`}
+                  class="inline-flex items-center rounded-control border border-border-default
+                         bg-surface-subtle px-2 py-0.5 font-mono text-[11px] font-medium
+                         text-fg-secondary transition-colors hover:border-accent/50
+                         hover:text-accent"
+                >
+                  Fuzzing
+                </a>
               </div>
               <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-secondary">
                 <a

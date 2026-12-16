@@ -4,6 +4,7 @@
   import { onDestroy, tick } from "svelte";
   import TestTimings from "$lib/components/TestTimings.svelte";
   import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";
+  import FuzzJobSummaryCard from "$lib/components/FuzzJobSummaryCard.svelte";
   import JobLogViewer from "$lib/components/JobLogViewer.svelte";
   import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
   import {
@@ -238,6 +239,9 @@
       statusAnnouncement = "Stream ended.";
       source.close();
       clearInterval(timer);
+      if (jobs.some((job) => job.kind === "fuzz")) {
+        void invalidateAll();
+      }
     });
     source.addEventListener("error", () => {
       if (!active) {
@@ -390,7 +394,16 @@
 
   <PageHeader title={`Run #${run.id}`}>
     <span class="block font-mono text-xs text-fg-secondary">
-      {data.project?.slug ?? `project ${run.projectId}`} ·
+      {#if data.project}
+        <a
+          href={`/projects/${data.project.slug}`}
+          class="underline-offset-2 transition-colors hover:text-fg-primary hover:underline"
+          >{data.project.slug}</a
+        >
+      {:else}
+        project {run.projectId}
+      {/if}
+      ·
       {run.refName.replace(/^refs\/heads\//, "")} ·
       {#if data.project}
         <a
@@ -502,6 +515,7 @@
   {#each jobs as job (job.id)}
     {@const log = logs[job.id]}
     {@const report = timings[job.id]}
+    {@const fuzzSummary = data.fuzzSummaries?.[job.id]}
     {@const hasOutput = hasJobLogOutput(log)}
     {@const workerLabel = formatWorkerLabel(job.workerId, data.workerNames)}
     <SurfaceCard id={`job-${job.id}`} padding="none" class="scroll-mt-20 overflow-hidden">
@@ -594,6 +608,9 @@
       </header>
       {#if job.summary}
         <MarkdownSummary content={job.summary} />
+      {/if}
+      {#if fuzzSummary}
+        <FuzzJobSummaryCard summary={fuzzSummary} projectSlug={data.project?.slug ?? null} />
       {/if}
       {#if job.finishedAt && report?.attempt === job.attempt}
         <TestTimings suites={report.suites} />
