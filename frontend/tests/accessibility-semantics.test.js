@@ -324,7 +324,7 @@ describe("admin route accessibility", () => {
       { label: "Action", align: "right" },
     ]);
     assertAccessibleTable(permissionsTable, "Granted Permissions", [
-      "RPC Method",
+      "Permission",
       "State",
       "Granted",
       "Origin / Expiry",

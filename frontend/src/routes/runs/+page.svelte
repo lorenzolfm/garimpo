@@ -6,6 +6,7 @@
     LiveRefreshControl,
     type DataTableColumns,
   } from "$lib/components/ui";
+  import { runStateLabel, runTriggerLabel } from "$lib/labels";
   import {
     RUNS_SHOW_STEP,
     RUN_STATES,
@@ -236,7 +237,7 @@
         >
           <option value="">All states</option>
           {#each RUN_STATES as state (state)}
-            <option value={state}>{state}</option>
+            <option value={state}>{runStateLabel(state)}</option>
           {/each}
         </select>
       </label>
@@ -273,7 +274,12 @@
   {:else}
     {#if visibleRuns.length === 0}
       <p class="text-sm text-zinc-400">
-        No {data.filters.state} runs among the latest {data.runs.length}.
+        {#if data.filters.state === null}
+          No runs match the current filters.
+        {:else}
+          No {runStateLabel(data.filters.state).toLowerCase()} runs among the latest
+          {data.runs.length}.
+        {/if}
       </p>
     {:else}
       <DataTable caption="Runs" columns={runColumns} density="compact">
@@ -288,7 +294,7 @@
             </td>
             <td class="px-4 py-2.5">
               <span class={`rounded border px-2 py-0.5 font-mono text-xs ${stateTone(run.state)}`}>
-                {run.state}
+                {runStateLabel(run.state)}
               </span>
             </td>
             <td class="px-4 py-2.5 font-mono text-xs"
@@ -298,7 +304,9 @@
               {run.refName.replace(/^refs\/heads\//, "")}
             </td>
             <td class="px-4 py-2.5 font-mono text-xs text-zinc-400">{shortSha(run.headSha)}</td>
-            <td class="px-4 py-2.5 text-xs text-zinc-400">{run.trigger} · {run.actor}</td>
+            <td class="px-4 py-2.5 text-xs text-zinc-400">
+              {runTriggerLabel(run.trigger)} · {run.actor}
+            </td>
             <td class="px-4 py-2.5 text-xs text-zinc-400">{formatTime(run.createdAt)}</td>
             <td class="px-4 py-2.5 font-mono text-xs text-zinc-400">
               {formatDuration(run.startedAt, run.finishedAt, now)}

@@ -572,7 +572,7 @@ export async function whoAmI(token: string): Promise<WhoAmIResult> {
     if (info.isUnauthenticated) {
       return { status: "unauthenticated" };
     }
-    if (info.isPermissionDenied && info.message === MUST_CHANGE_PASSWORD_MESSAGE) {
+    if (info.isPermissionDenied && info.rawMessage === MUST_CHANGE_PASSWORD_MESSAGE) {
       return { status: "must_change_password" };
     }
     throw error;

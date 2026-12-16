@@ -11,4 +11,5 @@ migrations = [
   "2026-12-16-060000-0000_schedules_and_slots",
   "2026-12-16-111800-0000_trusted_github_actors",
   "2026-12-16-152400-0000_run_priority",
+  "2026-12-16-203400-0000_drop_github_push_coverage",
 ]

@@ -7,6 +7,7 @@ import {
   parseCommit,
   parseId,
   resolveCommit,
+  resolveGitHubRepoId,
   runActor,
 } from "$lib/server/ci";
 import { ProjectMode, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
@@ -141,6 +142,7 @@ type UpsertValues = {
   repo: string;
   repoId: string;
   installationId: string;
+  isPrivate: boolean;
 };
 
 function runFail(status: number, projectId: bigint | null, problem: string) {
@@ -148,12 +150,19 @@ function runFail(status: number, projectId: bigint | null, problem: string) {
     action: "run" as const,
     projectId: projectId === null ? null : projectId.toString(),
     values: null,
+    advancedNeeded: false,
     problem,
   });
 }
 
-function upsertFail(status: number, values: UpsertValues, problem: string) {
-  return fail(status, { action: "upsert" as const, projectId: null, values, problem });
+function upsertFail(status: number, values: UpsertValues, problem: string, advancedNeeded = false) {
+  return fail(status, {
+    action: "upsert" as const,
+    projectId: null,
+    values,
+    advancedNeeded,
+    problem,
+  });
 }
 
 function text(form: FormData, name: string): string {
@@ -166,22 +175,28 @@ export const actions: Actions = {
     const form = await request.formData();
     const projectId = parseId(text(form, "projectId"));
     if (projectId === null) {
-      return runFail(400, null, "Pick a project.");
+      return runFail(400, null, "Choose a project before starting a run.");
     }
     const branch = parseBranch(text(form, "branch"));
     if (branch === null) {
-      return runFail(400, projectId, "Not a branch name.");
+      return runFail(
+        400,
+        projectId,
+        "Enter a valid branch name (letters, numbers, dots, underscores, hyphens, " +
+          "or slashes, without '..' or leading/trailing slashes).",
+      );
     }
     const pasted = text(form, "sha").trim();
     let projects;
     try {
       projects = await listProjects();
     } catch (caught) {
+      console.error("ListProjects before TriggerRun failed:", caught);
       return runFail(502, projectId, grpcProblem(caught));
     }
     const project = projects.find((candidate) => candidate.id === projectId);
     if (project === undefined) {
-      return runFail(404, null, "No such project.");
+      return runFail(404, null, "That project could not be found. Refresh the page and try again.");
     }
     if (project.installationId === undefined || project.githubRepoId === undefined) {
       return runFail(
@@ -195,7 +210,12 @@ export const actions: Actions = {
     if (pasted.length > 0) {
       const parsed = parseCommit(pasted);
       if (parsed === null) {
-        return runFail(400, projectId, "A commit SHA is 40 hex digits.");
+        return runFail(
+          400,
+          projectId,
+          "Enter a full 40-character hexadecimal commit SHA, " +
+            "or leave the commit field blank to use the latest commit on the branch.",
+        );
       }
       headSha = parsed;
     } else {
@@ -227,7 +247,13 @@ export const actions: Actions = {
         ],
       });
       if (response.run === undefined) {
-        return runFail(502, projectId, "TriggerRun returned no run.");
+        console.error("TriggerRun returned no run in response");
+        return runFail(
+          502,
+          projectId,
+          "The run could not be started because the control plane returned " +
+            "an incomplete response. Please try again.",
+        );
       }
       runId = response.run.id.toString();
     } catch (caught) {
@@ -242,31 +268,97 @@ export const actions: Actions = {
     const slug = text(form, "slug").trim();
     const owner = text(form, "owner").trim();
     const repo = text(form, "repo").trim();
-    const repoId = parseId(text(form, "repoId").trim());
-    const installationId = parseId(text(form, "installationId").trim());
+    const repoIdRaw = text(form, "repoId").trim();
+    const installationIdRaw = text(form, "installationId").trim();
     const isPrivate = form.get("private") === "on";
     const values: UpsertValues = {
       slug,
       owner,
       repo,
-      repoId: text(form, "repoId"),
-      installationId: text(form, "installationId"),
+      repoId: repoIdRaw,
+      installationId: installationIdRaw,
+      isPrivate,
     };
     if (!SLUG_PATTERN.test(slug) || slug.length > 64) {
-      return upsertFail(400, values, "A slug is lowercase words joined by '-'.");
-    }
-    if (!LOGIN_PATTERN.test(owner) || owner.includes("--")) {
-      return upsertFail(400, values, "The owner is a GitHub login.");
-    }
-    if (!REPO_PATTERN.test(repo) || repo === "." || repo === "..") {
-      return upsertFail(400, values, "Not a GitHub repository name.");
-    }
-    if (repoId === null || installationId === null) {
       return upsertFail(
         400,
         values,
-        "The repository id and the GitHub App installation id are positive integers.",
+        "Use lowercase letters, numbers, and single hyphens for the project slug " +
+          "(for example, my-service).",
       );
+    }
+    if (!LOGIN_PATTERN.test(owner) || owner.includes("--")) {
+      return upsertFail(
+        400,
+        values,
+        "Enter a valid GitHub username or organization name " +
+          "(letters, numbers, and single hyphens, up to 39 characters).",
+      );
+    }
+    if (!REPO_PATTERN.test(repo) || repo === "." || repo === "..") {
+      return upsertFail(
+        400,
+        values,
+        "Enter a valid GitHub repository name (letters, numbers, dots, underscores, or hyphens).",
+      );
+    }
+
+    let repoId: bigint;
+    if (repoIdRaw.length > 0) {
+      const parsed = parseId(repoIdRaw);
+      if (parsed === null) {
+        return upsertFail(
+          400,
+          values,
+          "Enter a positive whole number for the repository ID, " +
+            "or leave it blank to look it up automatically from GitHub.",
+          true,
+        );
+      }
+      repoId = parsed;
+    } else {
+      const resolved = await resolveGitHubRepoId(owner, repo);
+      if (!resolved.ok) {
+        return upsertFail(400, values, resolved.problem, true);
+      }
+      repoId = resolved.repoId;
+    }
+
+    let installationId: bigint | null = null;
+    if (installationIdRaw.length > 0) {
+      installationId = parseId(installationIdRaw);
+      if (installationId === null) {
+        return upsertFail(
+          400,
+          values,
+          "Enter a positive whole number for the GitHub App installation ID.",
+          true,
+        );
+      }
+    } else {
+      try {
+        const existing = await listProjects();
+        const ownerLower = owner.toLowerCase();
+        const repoLower = repo.toLowerCase();
+        const match = existing.find(
+          (candidate) =>
+            candidate.githubRepoId === repoId &&
+            candidate.githubOwner.toLowerCase() === ownerLower &&
+            candidate.githubRepo.toLowerCase() === repoLower,
+        );
+        installationId = match?.installationId ?? null;
+      } catch (caught) {
+        return upsertFail(502, values, grpcProblem(caught), true);
+      }
+      if (installationId === null) {
+        return upsertFail(
+          400,
+          values,
+          "Could not determine the GitHub App installation ID automatically. " +
+            "Expand Advanced and enter the installation ID for this repository.",
+          true,
+        );
+      }
     }
     try {
       const client = control();

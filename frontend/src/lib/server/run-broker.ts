@@ -391,7 +391,9 @@ class SseSubscriber {
       }
       if (grpcCode(caught) !== GrpcStatus.CANCELLED) {
         console.error(`catch-up logs of job ${key} failed:`, caught);
-        this.sendEvent("problem", { message: `logs of job ${key}: ${grpcProblem(caught)}` });
+        this.sendEvent("problem", {
+          message: `Could not stream logs for job ${key}: ${grpcProblem(caught)}`,
+        });
       }
       this.close(true);
     });
@@ -493,7 +495,7 @@ class RunBroker {
     });
     watch.on("error", (caught: unknown) => {
       if (this.calls.delete(watch) && !this.closed) {
-        this.broadcastProblem("watching the run", caught);
+        this.broadcastProblem("Live run updates interrupted", caught);
         if (grpcCode(caught) === GrpcStatus.NOT_FOUND) {
           this.broadcast("end", {});
         }
@@ -630,7 +632,7 @@ class RunBroker {
     });
     call.on("error", (caught: unknown) => {
       if (this.calls.delete(call) && !this.closed) {
-        this.broadcastProblem(`logs of job ${key}`, caught);
+        this.broadcastProblem(`Could not stream logs for job ${key}`, caught);
         this.disconnect();
       }
     });
