@@ -431,6 +431,23 @@ describe("run detail live log and cancel controls state machine", () => {
     assert.throws(() => copyButtonAriaLabel(idle, "job-1", ""), /jobName must be non-empty/);
   });
 
+  it("bounds retries per stream and stops immediately on a closed source", () => {
+    const { createStreamRetryBudget, isAutoScrollPaused } = runDetailControls;
+    const onError = createStreamRetryBudget();
+    assert.equal(onError(false), "retrying");
+    assert.equal(onError(false), "retrying");
+    assert.equal(onError(false), "retrying");
+    assert.equal(onError(false), "disconnected");
+    const reloaded = createStreamRetryBudget();
+    assert.equal(reloaded(false), "retrying");
+    assert.equal(reloaded(true), "disconnected");
+    assert.equal(reloaded(false), "disconnected");
+    assert.equal(
+      isAutoScrollPaused("disconnected", { scrollHeight: 1000, scrollTop: 0, clientHeight: 400 }),
+      false,
+    );
+  });
+
   it("pauses auto-scroll only on active streams at or above the slack threshold", () => {
     const { SCROLL_SLACK_PX, isAutoScrollPaused } = runDetailControls;
 

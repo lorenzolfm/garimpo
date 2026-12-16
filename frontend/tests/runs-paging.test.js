@@ -269,3 +269,65 @@ describe("runs page rendering", () => {
     assert.match(multiple.body, /2 runs: that's all of them\./);
   });
 });
+
+describe("project drill-down", () => {
+  it("resolves slugs without widening an unknown filter or reinterpreting IDs", async (t) => {
+    const { load } = await vite.ssrLoadModule("/src/routes/runs/+page.server.ts");
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { Project } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    const projects = [
+      Project.create({ id: 1n, slug: "42" }),
+      Project.create({ id: 42n, slug: "garimpo" }),
+    ];
+    const client = control();
+    /**
+     * @template T
+     * @param {T} response
+     */
+    function respond(response) {
+      /**
+       * @param {unknown} _request
+       * @param {unknown} _metadata
+       * @param {unknown} _options
+       * @param {import("@grpc/grpc-js").requestCallback<T>} reply
+       */
+      return function (_request, _metadata, _options, reply) {
+        reply(null, response);
+      };
+    }
+    t.mock.method(client, "listProjects", respond({ projects }));
+    const rpc = t.mock.method(client, "listRuns", respond({ runs: [] }));
+    const locals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "01955555-5555-7555-8555-555555555555",
+        totpEnabled: false,
+      },
+    };
+    /** @param {string} project */
+    const visit = (project) =>
+      load({
+        depends() {},
+        locals,
+        url: new URL(`http://localhost/runs?project=${project}&state=failed`),
+      });
+    const unknown = await visit("missing");
+    assert.equal(unknown.unknownProjectSlug, "missing");
+    assert.equal(rpc.mock.callCount(), 0);
+    const { body } = render(runsPage, { props: { data: unknown } });
+    assert.match(body, /missing \(unknown\)/);
+    assert.match(body, /Project 'missing' not found/);
+
+    const bySlug = await visit("garimpo");
+    assert.deepEqual(bySlug.filters, { projectId: "42", state: "failed" });
+    assert.equal(rpc.mock.calls[0].arguments[0].projectId, 42n);
+    const byId = await visit("1");
+    assert.equal(byId.filters.projectId, "1");
+    assert.equal(rpc.mock.calls[1].arguments[0].projectId, 1n);
+    assert.match(
+      render(runsPage, { props: { data: byId } }).body,
+      /href="\/performance\?project=42"/,
+    );
+  });
+});

@@ -1,7 +1,22 @@
 export const SCROLL_SLACK_PX = 48;
 export const COPY_FEEDBACK_DURATION_MS = 2_000;
 
-export type StreamConnection = "connecting" | "live" | "retrying" | "paused" | "ended";
+export type StreamConnection =
+  "connecting" | "live" | "retrying" | "paused" | "ended" | "disconnected";
+
+const MAX_STREAM_RETRIES = 3;
+
+export function createStreamRetryBudget() {
+  let remaining = MAX_STREAM_RETRIES;
+  return (closed: boolean): "retrying" | "disconnected" => {
+    if (closed || remaining === 0) {
+      remaining = 0;
+      return "disconnected";
+    }
+    remaining -= 1;
+    return "retrying";
+  };
+}
 
 export type CancelFlowState = "idle" | "confirming" | "submitting";
 
@@ -115,6 +130,7 @@ export function isAutoScrollPaused(
     throw new Error("Invariant violation: scroll metrics must be finite numbers");
   }
   switch (connection) {
+    case "disconnected":
     case "ended":
     case "paused":
       return false;

@@ -25,6 +25,7 @@ service ControlService {
   rpc StreamJobLogs(StreamJobLogsRequest) returns (stream StreamJobLogsResponse);
   rpc GetProjectPerformance(GetProjectPerformanceRequest) returns (GetProjectPerformanceResponse);
   rpc ListInsights(ListInsightsRequest) returns (ListInsightsResponse);
+  rpc CreateInsight(CreateInsightRequest) returns (CreateInsightResponse);
 }
 
 message CreatePairingTokenRequest {
@@ -303,4 +304,21 @@ message ListInsightsRequest {
 
 message ListInsightsResponse {
   repeated Insight insights = 1;
+}
+
+message CreateInsightRequest {
+  string project_slug = 1;
+  InsightMetricInput metric = 2;
+  InsightScope scope = 3;
+  string title = 4;
+  string action = 5;
+  optional uint32 github_issue_number = 6;
+  optional uint32 baseline_days = 7;
+  optional double threshold_ratio = 8;
+  optional uint32 reflect_window_days = 9;
+  optional uint32 reflect_min_runs = 10;
+}
+
+message CreateInsightResponse {
+  Insight insight = 1;
 }

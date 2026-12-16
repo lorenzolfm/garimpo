@@ -1747,6 +1747,101 @@ async fn control_grpc_returns_project_performance_and_insights() {
         .into_inner();
     assert_eq!(listed.insights.len(), 0);
 
+    let created = control
+        .create_insight(bearer_request(
+            crate::proto::CreateInsightRequest {
+                project_slug: "garimpo".to_owned(),
+                metric: Some(crate::proto::InsightMetricInput {
+                    metric: Some(crate::proto::insight_metric_input::Metric::JobDurationP95(())),
+                }),
+                scope: Some(crate::proto::InsightScope {
+                    scope: Some(crate::proto::insight_scope::Scope::CheckName(
+                        "nix-flake-check".to_owned(),
+                    )),
+                }),
+                title: "Reduce nix-flake-check duration".to_owned(),
+                action: "Split flake checks into parallel jobs".to_owned(),
+                github_issue_number: Some(142),
+                baseline_days: Some(30),
+                threshold_ratio: Some(0.15),
+                reflect_window_days: Some(7),
+                reflect_min_runs: Some(25),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .insight
+        .unwrap();
+    assert_eq!(created.project_id, project.id);
+    assert_eq!(created.metric, i32::from(crate::proto::InsightMetric::JobDurationP95));
+    assert_eq!(created.title, "Reduce nix-flake-check duration");
+    assert_eq!(created.baseline_sample_count, 1);
+    assert_eq!(created.reflect_window_days, 7);
+    assert_eq!(created.reflect_min_runs, 25);
+
+    let listed_after = control
+        .list_insights(bearer_request(
+            crate::proto::ListInsightsRequest { project_id: Some(project.id), limit: Some(50) },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed_after.insights.len(), 1);
+    assert_eq!(listed_after.insights[0].id, created.id);
+
+    let incompatible = control
+        .create_insight(bearer_request(
+            crate::proto::CreateInsightRequest {
+                project_slug: "garimpo".to_owned(),
+                metric: Some(crate::proto::InsightMetricInput {
+                    metric: Some(crate::proto::insight_metric_input::Metric::WorkerUtilisation(())),
+                }),
+                scope: Some(crate::proto::InsightScope {
+                    scope: Some(crate::proto::insight_scope::Scope::CheckName(
+                        "nix-flake-check".to_owned(),
+                    )),
+                }),
+                title: "Invalid metric scope pair".to_owned(),
+                action: "Should fail validation".to_owned(),
+                github_issue_number: None,
+                baseline_days: None,
+                threshold_ratio: None,
+                reflect_window_days: None,
+                reflect_min_runs: None,
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(incompatible.code(), tonic::Code::InvalidArgument);
+
+    let unknown_project = control
+        .create_insight(bearer_request(
+            crate::proto::CreateInsightRequest {
+                project_slug: "nonexistent".to_owned(),
+                metric: Some(crate::proto::InsightMetricInput {
+                    metric: Some(crate::proto::insight_metric_input::Metric::RunDurationP95(())),
+                }),
+                scope: Some(crate::proto::InsightScope {
+                    scope: Some(crate::proto::insight_scope::Scope::Project(())),
+                }),
+                title: "Missing project".to_owned(),
+                action: "Should return not found".to_owned(),
+                github_issue_number: None,
+                baseline_days: None,
+                threshold_ratio: None,
+                reflect_window_days: None,
+                reflect_min_runs: None,
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown_project.code(), tonic::Code::NotFound);
+
     let missing = control
         .get_project_performance(bearer_request(
             crate::proto::GetProjectPerformanceRequest {

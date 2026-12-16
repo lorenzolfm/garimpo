@@ -76,7 +76,7 @@ export type SessionCookieState =
   { state: "absent" } | { state: "valid"; token: string } | { state: "malformed" };
 
 export type WhoAmIResult =
-  | { status: "authenticated"; publicId: string }
+  | { status: "authenticated"; publicId: string; totpEnabled: boolean }
   | { status: "must_change_password" }
   | { status: "unauthenticated" };
 
@@ -566,7 +566,11 @@ export async function whoAmI(token: string): Promise<WhoAmIResult> {
       { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
     );
     invariant(response.publicId.length > 0, "WhoAmI returned an empty public_id");
-    return { status: "authenticated", publicId: response.publicId };
+    return {
+      status: "authenticated",
+      publicId: response.publicId,
+      totpEnabled: response.totpEnabled,
+    };
   } catch (error) {
     const info = describeGrpcError(error);
     if (info.isUnauthenticated) {

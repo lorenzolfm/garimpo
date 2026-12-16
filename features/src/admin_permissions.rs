@@ -202,6 +202,9 @@ impl Permission {
     pub const CONTROL_LIST_INSIGHTS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ControlListInsights);
 
+    pub const CONTROL_CREATE_INSIGHT: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlCreateInsight);
+
     pub const PROJECTS_UPSERT_DOMAIN_PROJECT: Self = Self(
         database::queries::admin_user_permissions::PermissionMethod::ProjectsUpsertDomainProject,
     );
@@ -254,7 +257,7 @@ impl Permission {
     pub const RUNS_GET_CRASH_REPORT: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::RunsGetCrashReport);
 
-    pub const CONTROL_PLANE: [Self; 34] = [
+    pub const CONTROL_PLANE: [Self; 35] = [
         Self::CONTROL_CREATE_PAIRING_TOKEN,
         Self::CONTROL_LIST_WORKERS,
         Self::CONTROL_UPDATE_WORKER,
@@ -273,6 +276,7 @@ impl Permission {
         Self::CONTROL_STREAM_JOB_LOGS,
         Self::CONTROL_GET_PROJECT_PERFORMANCE,
         Self::CONTROL_LIST_INSIGHTS,
+        Self::CONTROL_CREATE_INSIGHT,
         Self::PROJECTS_UPSERT_DOMAIN_PROJECT,
         Self::PROJECTS_SYNC_PROJECT_CONFIG,
         Self::PROJECTS_LIST_DOMAIN_PROJECTS,

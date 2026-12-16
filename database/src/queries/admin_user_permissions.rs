@@ -56,6 +56,7 @@ pub enum PermissionMethod {
     ControlStreamJobLogs,
     ControlGetProjectPerformance,
     ControlListInsights,
+    ControlCreateInsight,
     ProjectsUpsertDomainProject,
     ProjectsSyncProjectConfig,
     ProjectsListDomainProjects,
@@ -75,7 +76,7 @@ pub enum PermissionMethod {
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 40] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -99,6 +100,7 @@ impl PermissionMethod {
         Self::ControlStreamJobLogs,
         Self::ControlGetProjectPerformance,
         Self::ControlListInsights,
+        Self::ControlCreateInsight,
         Self::ProjectsUpsertDomainProject,
         Self::ProjectsSyncProjectConfig,
         Self::ProjectsListDomainProjects,
@@ -143,6 +145,7 @@ impl PermissionMethod {
             Self::ControlStreamJobLogs => "ControlService/StreamJobLogs",
             Self::ControlGetProjectPerformance => "ControlService/GetProjectPerformance",
             Self::ControlListInsights => "ControlService/ListInsights",
+            Self::ControlCreateInsight => "ControlService/CreateInsight",
             Self::ProjectsUpsertDomainProject => "ProjectsService/UpsertDomainProject",
             Self::ProjectsSyncProjectConfig => "ProjectsService/SyncProjectConfig",
             Self::ProjectsListDomainProjects => "ProjectsService/ListDomainProjects",
@@ -190,6 +193,7 @@ impl PermissionMethod {
                 "/garimpo.v1.ControlService/GetProjectPerformance"
             },
             Self::ControlListInsights => "/garimpo.v1.ControlService/ListInsights",
+            Self::ControlCreateInsight => "/garimpo.v1.ControlService/CreateInsight",
             Self::ProjectsUpsertDomainProject => "/garimpo.v1.ProjectsService/UpsertDomainProject",
             Self::ProjectsSyncProjectConfig => "/garimpo.v1.ProjectsService/SyncProjectConfig",
             Self::ProjectsListDomainProjects => "/garimpo.v1.ProjectsService/ListDomainProjects",

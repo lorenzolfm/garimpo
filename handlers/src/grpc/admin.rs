@@ -909,6 +909,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         };
         Ok(tonic::Response::new(crate::proto::admin::WhoAmIResponse {
             public_id: session.public_id().to_string(),
+            totp_enabled: session.totp_enabled(),
         }))
     }
 

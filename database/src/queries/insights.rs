@@ -45,8 +45,8 @@ pub struct Insight {
 pub struct OpenInsightWithProject {
     pub insight_id: crate::types::InsightId,
     pub github_issue_number: crate::types::PositiveInteger,
-    pub github_owner: crate::types::ci::GithubLogin,
-    pub github_repo: crate::types::ci::GithubRepoName,
+    pub github_owner: crate::types::GithubLogin,
+    pub github_repo: crate::types::GithubRepoName,
     pub installation_id: Option<crate::types::PositiveBigint>,
 }
 
@@ -168,8 +168,8 @@ struct InsightRow {
 #[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
 struct ProjectRepoRow {
     id: crate::types::ProjectId,
-    github_owner: crate::types::ci::GithubLogin,
-    github_repo: crate::types::ci::GithubRepoName,
+    github_owner: crate::types::GithubLogin,
+    github_repo: crate::types::GithubRepoName,
     installation_id: Option<crate::types::PositiveBigint>,
 }
 

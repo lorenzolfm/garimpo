@@ -2126,7 +2126,7 @@ memory_mib = 1024
         let paired = crate::ci_workers::pair_worker(
             &harness.pool,
             &token.token,
-            database::types::ci::WorkerName::try_from("worker-sp".to_owned()).unwrap(),
+            database::types::WorkerName::try_from("worker-sp".to_owned()).unwrap(),
             database::types::ci::WorkerTarget::X86_64Linux,
             database::queries::ci_workers::WorkerHardware {
                 cpu_cores: database::types::PositiveInteger::try_from(4).unwrap(),
@@ -2558,7 +2558,7 @@ memory_mib = 1024
         let paired = crate::ci_workers::pair_worker(
             &harness.pool,
             &token.token,
-            database::types::ci::WorkerName::try_from("unit-mid".to_owned()).unwrap(),
+            database::types::WorkerName::try_from("unit-mid".to_owned()).unwrap(),
             database::types::ci::WorkerTarget::X86_64Linux,
             database::queries::ci_workers::WorkerHardware {
                 cpu_cores: database::types::PositiveInteger::try_from(4).unwrap(),

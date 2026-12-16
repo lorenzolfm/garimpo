@@ -301,8 +301,8 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::InsightAction, diese
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum InsightScope {
     Project,
-    Check(crate::types::ci::JobName),
-    Machine(crate::types::ci::WorkerName),
+    Check(crate::types::JobName),
+    Machine(crate::types::WorkerName),
 }
 
 impl InsightScope {
@@ -337,12 +337,12 @@ impl InsightScope {
         match (kind, value) {
             (InsightScopeKind::Project, None) => Ok(Self::Project),
             (InsightScopeKind::Check, Some(raw)) => {
-                let name = crate::types::ci::JobName::parse(raw.into_string())
+                let name = crate::types::JobName::try_from(raw.into_string())
                     .map_err(|_| InsightValueError("invalid check name in insight scope"))?;
                 Ok(Self::Check(name))
             },
             (InsightScopeKind::Machine, Some(raw)) => {
-                let name = crate::types::ci::WorkerName::parse(raw.into_string())
+                let name = crate::types::WorkerName::try_from(raw.into_string())
                     .map_err(|_| InsightValueError("invalid machine name in insight scope"))?;
                 Ok(Self::Machine(name))
             },
@@ -369,12 +369,12 @@ impl std::str::FromStr for InsightScope {
             return Ok(Self::Project);
         }
         if let Some(check) = text.strip_prefix("check:") {
-            let name = crate::types::ci::JobName::parse(check.to_owned())
+            let name = crate::types::JobName::try_from(check)
                 .map_err(|_| InsightValueError("invalid check name after 'check:'"))?;
             return Ok(Self::Check(name));
         }
         if let Some(machine) = text.strip_prefix("machine:") {
-            let name = crate::types::ci::WorkerName::parse(machine.to_owned())
+            let name = crate::types::WorkerName::try_from(machine)
                 .map_err(|_| InsightValueError("invalid machine name after 'machine:'"))?;
             return Ok(Self::Machine(name));
         }
