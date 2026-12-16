@@ -114,15 +114,20 @@
             pname = "garimpo";
             inherit version src;
             strictDeps = true;
-            cargoExtraArgs = "--locked --workspace";
             nativeBuildInputs = [ pkgs.protobuf ];
             nativeCheckInputs = [ pkgs.cargo-nextest ];
           };
 
+          ciServerArgs = "--package garimpo --bin garimpo";
+          ciWorkerArgs = "--package garimpo-worker --bin garimpo-worker";
+
           deps = craneLib.buildDepsOnly (
             common
             // {
-              buildPhaseCargoCommand = "cargoWithProfile build --locked --workspace";
+              buildPhaseCargoCommand = ''
+                cargoWithProfile build --locked ${ciServerArgs}
+                cargoWithProfile build --locked ${ciWorkerArgs}
+              '';
               doCheck = false;
             }
           );
@@ -215,7 +220,7 @@
             common
             // {
               cargoArtifacts = deps;
-              cargoExtraArgs = "--locked --package garimpo --bin garimpo";
+              cargoExtraArgs = "--locked ${ciServerArgs}";
               doCheck = false;
 
               meta = {
@@ -233,7 +238,7 @@
             // {
               pname = "garimpo-worker";
               cargoArtifacts = deps;
-              cargoExtraArgs = "--locked --package garimpo-worker --bin garimpo-worker";
+              cargoExtraArgs = "--locked ${ciWorkerArgs}";
               doCheck = false;
 
               meta = {
@@ -467,13 +472,15 @@
 
           gatedClippy = run: clippyGated "cargoWithProfile clippy --locked ${run} -- -D warnings";
 
+          testOnlyQueriesRun = "--workspace --lib --bins";
+
           checkedDeps = craneLib.buildDepsOnly (
             common
             // {
               pname = "garimpo-checked";
               buildPhaseCargoCommand = ''
                 ${eachClippyRun cargoCheck}
-                ${cargoCheck "--workspace --lib --bins"}
+                ${cargoCheck testOnlyQueriesRun}
               '';
               doCheck = false;
             }
@@ -500,7 +507,9 @@
               pnameSuffix = "-test-only-queries";
               cargoArtifacts = checkedDeps;
               nativeBuildInputs = common.nativeBuildInputs ++ [
-                (import ./nix/test-only-queries.nix { inherit pkgs; })
+                (import ./nix/test-only-queries.nix {
+                  inherit pkgs testOnlyQueriesRun;
+                })
               ];
               buildPhaseCargoCommand = "test-only-queries";
               doCheck = false;
