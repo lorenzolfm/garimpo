@@ -50,6 +50,148 @@ pub enum SyncProjectConfigOutcome {
     InvalidConfig(String),
 }
 
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncRepoConfigOutcome {
+    Synced { targets: usize, installation_updated: bool },
+    NotFound { installation_updated: bool },
+    ProjectNotFound,
+    ProjectDisabled { installation_updated: bool },
+    InvalidConfig { reason: String, installation_updated: bool },
+}
+
+struct PreparedTarget {
+    name: database::types::TargetName,
+    kind: database::types::JobKind,
+    image: Option<database::types::NonEmptyText>,
+    cpu_millicores: database::types::PositiveInteger,
+    memory_mib: database::types::PositiveInteger,
+    default_duration_seconds: database::types::PositiveInteger,
+}
+
+struct PreparedConfigSync {
+    slug: String,
+    config_toml: database::types::ConfigToml,
+    targets: Vec<PreparedTarget>,
+}
+
+fn prepare_config_sync(raw_toml: &str) -> Result<PreparedConfigSync, String> {
+    let parsed = project_config::parse(raw_toml).map_err(|error| error.to_string())?;
+    let config_toml = database::types::ConfigToml::try_from(raw_toml.to_owned())
+        .map_err(|error| error.to_string())?;
+    let total_targets = parsed.fuzz_targets().len() + parsed.mutation_targets().len();
+    assert!(total_targets >= 1);
+    assert!(total_targets <= usize::from(database::queries::projects::TARGETS_PER_PROJECT_MAX));
+
+    let mut targets = Vec::with_capacity(total_targets);
+    for fuzz in parsed.fuzz_targets() {
+        let name = database::types::TargetName::try_from(fuzz.name().to_owned())
+            .map_err(|error| error.to_string())?;
+        let image = Some(
+            database::types::NonEmptyText::try_from(fuzz.image().to_owned())
+                .map_err(|error| error.to_string())?,
+        );
+        let cpu = i32::try_from(fuzz.cpu_millicores())
+            .ok()
+            .and_then(|value| database::types::PositiveInteger::try_from(value).ok());
+        let mem = i32::try_from(fuzz.memory_mib())
+            .ok()
+            .and_then(|value| database::types::PositiveInteger::try_from(value).ok());
+        let duration = i32::try_from(fuzz.default_duration_seconds())
+            .ok()
+            .and_then(|value| database::types::PositiveInteger::try_from(value).ok());
+        let (Some(cpu_millicores), Some(memory_mib), Some(default_duration_seconds)) =
+            (cpu, mem, duration)
+        else {
+            return Err("fuzz target resource limits out of integer range".to_owned());
+        };
+        targets.push(PreparedTarget {
+            name,
+            kind: database::types::JobKind::Fuzz,
+            image,
+            cpu_millicores,
+            memory_mib,
+            default_duration_seconds,
+        });
+    }
+
+    for mutation in parsed.mutation_targets() {
+        let name = database::types::TargetName::try_from(mutation.name().to_owned())
+            .map_err(|error| error.to_string())?;
+        let image = Some(
+            database::types::NonEmptyText::try_from(mutation.image().to_owned())
+                .map_err(|error| error.to_string())?,
+        );
+        let cpu = i32::try_from(mutation.cpu_millicores())
+            .ok()
+            .and_then(|value| database::types::PositiveInteger::try_from(value).ok());
+        let mem = i32::try_from(mutation.memory_mib())
+            .ok()
+            .and_then(|value| database::types::PositiveInteger::try_from(value).ok());
+        let duration = i32::try_from(mutation.default_duration_seconds())
+            .ok()
+            .and_then(|value| database::types::PositiveInteger::try_from(value).ok());
+        let (Some(cpu_millicores), Some(memory_mib), Some(default_duration_seconds)) =
+            (cpu, mem, duration)
+        else {
+            return Err("mutation target resource limits out of integer range".to_owned());
+        };
+        targets.push(PreparedTarget {
+            name,
+            kind: database::types::JobKind::Mutation,
+            image,
+            cpu_millicores,
+            memory_mib,
+            default_duration_seconds,
+        });
+    }
+
+    assert_eq!(targets.len(), total_targets);
+    Ok(PreparedConfigSync { slug: parsed.project().slug().to_owned(), config_toml, targets })
+}
+
+async fn write_synced_config(
+    connection: &mut database::WriteConnection<'_>,
+    project_id: database::types::ProjectId,
+    prepared: &PreparedConfigSync,
+) -> Result<
+    (database::queries::projects::ProjectRow, Vec<database::queries::projects::TargetRow>),
+    database::Error,
+> {
+    assert!(!prepared.targets.is_empty());
+    let project = database::queries::projects::save_synced_config(
+        connection,
+        project_id,
+        &prepared.config_toml,
+    )
+    .await?;
+    assert_eq!(project.id, project_id);
+    let mut kept_names = Vec::with_capacity(prepared.targets.len());
+    for target in &prepared.targets {
+        kept_names.push(target.name.clone());
+        let upsert_target = database::queries::projects::UpsertTarget {
+            project_id: project.id,
+            name: target.name.clone(),
+            kind: target.kind,
+            image: target.image.clone(),
+            cpu_millicores: target.cpu_millicores,
+            memory_mib: target.memory_mib,
+            default_duration_seconds: target.default_duration_seconds,
+            enabled: true,
+        };
+        let upserted =
+            database::queries::projects::upsert_target(connection, &upsert_target).await?;
+        assert_eq!(upserted.project_id, project.id);
+    }
+    let disabled =
+        database::queries::projects::disable_removed_targets(connection, project.id, &kept_names)
+            .await?;
+    assert!(disabled <= usize::from(database::queries::projects::TARGETS_PER_PROJECT_MAX));
+    let targets =
+        database::queries::projects::list_targets_for_project(connection, project.id).await?;
+    Ok((project, targets))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectWithTargets {
     pub project: database::queries::projects::ProjectRow,
@@ -85,130 +227,80 @@ pub async fn sync_config(
     slug: database::types::ProjectSlug,
     raw_toml: &str,
 ) -> Result<SyncProjectConfigOutcome, database::Error> {
-    let parsed = match project_config::parse(raw_toml) {
-        Ok(config) => config,
-        Err(error) => return Ok(SyncProjectConfigOutcome::InvalidConfig(error.to_string())),
+    let prepared = match prepare_config_sync(raw_toml) {
+        Ok(prepared) => prepared,
+        Err(error) => return Ok(SyncProjectConfigOutcome::InvalidConfig(error)),
     };
-    if parsed.project().slug() != &*slug {
+    if prepared.slug != *slug {
         return Ok(SyncProjectConfigOutcome::InvalidConfig(format!(
             "config project.slug '{}' does not match target project slug '{}'",
-            parsed.project().slug(),
-            &*slug,
+            prepared.slug, &*slug,
         )));
     }
-    let config_toml = match database::types::ConfigToml::try_from(raw_toml.to_owned()) {
-        Ok(value) => value,
-        Err(error) => return Ok(SyncProjectConfigOutcome::InvalidConfig(error.to_string())),
-    };
-
-    let mut target_inputs = Vec::new();
-    for fuzz in parsed.fuzz_targets() {
-        let name = match database::types::TargetName::try_from(fuzz.name().to_owned()) {
-            Ok(name) => name,
-            Err(error) => return Ok(SyncProjectConfigOutcome::InvalidConfig(error.to_string())),
-        };
-        let image = match database::types::NonEmptyText::try_from(fuzz.image().to_owned()) {
-            Ok(image) => Some(image),
-            Err(error) => return Ok(SyncProjectConfigOutcome::InvalidConfig(error.to_string())),
-        };
-        let cpu = i32::try_from(fuzz.cpu_millicores())
-            .ok()
-            .and_then(|value| database::types::PositiveInteger::try_from(value).ok());
-        let mem = i32::try_from(fuzz.memory_mib())
-            .ok()
-            .and_then(|value| database::types::PositiveInteger::try_from(value).ok());
-        let duration = i32::try_from(fuzz.default_duration_seconds())
-            .ok()
-            .and_then(|value| database::types::PositiveInteger::try_from(value).ok());
-        let (Some(cpu_millicores), Some(memory_mib), Some(default_duration_seconds)) =
-            (cpu, mem, duration)
-        else {
-            return Ok(SyncProjectConfigOutcome::InvalidConfig(
-                "fuzz target resource limits out of integer range".to_owned(),
-            ));
-        };
-        target_inputs.push((
-            name,
-            database::types::JobKind::Fuzz,
-            image,
-            cpu_millicores,
-            memory_mib,
-            default_duration_seconds,
-        ));
-    }
-
-    for mutation in parsed.mutation_targets() {
-        let name = match database::types::TargetName::try_from(mutation.name().to_owned()) {
-            Ok(name) => name,
-            Err(error) => return Ok(SyncProjectConfigOutcome::InvalidConfig(error.to_string())),
-        };
-        let image = match database::types::NonEmptyText::try_from(mutation.image().to_owned()) {
-            Ok(image) => Some(image),
-            Err(error) => return Ok(SyncProjectConfigOutcome::InvalidConfig(error.to_string())),
-        };
-        let cpu = i32::try_from(mutation.cpu_millicores())
-            .ok()
-            .and_then(|value| database::types::PositiveInteger::try_from(value).ok());
-        let mem = i32::try_from(mutation.memory_mib())
-            .ok()
-            .and_then(|value| database::types::PositiveInteger::try_from(value).ok());
-        let duration = i32::try_from(mutation.default_duration_seconds())
-            .ok()
-            .and_then(|value| database::types::PositiveInteger::try_from(value).ok());
-        let (Some(cpu_millicores), Some(memory_mib), Some(default_duration_seconds)) =
-            (cpu, mem, duration)
-        else {
-            return Ok(SyncProjectConfigOutcome::InvalidConfig(
-                "mutation target resource limits out of integer range".to_owned(),
-            ));
-        };
-        target_inputs.push((
-            name,
-            database::types::JobKind::Mutation,
-            image,
-            cpu_millicores,
-            memory_mib,
-            default_duration_seconds,
-        ));
-    }
-
+    let prepared = std::sync::Arc::new(prepared);
     pool.write(async move |connection| {
         let Some(existing) = database::queries::projects::get_by_slug(connection, &slug).await?
         else {
             return Ok(SyncProjectConfigOutcome::NotFound);
         };
-        let project =
-            database::queries::projects::save_synced_config(connection, existing.id, &config_toml)
-                .await?;
-        let mut kept_names = Vec::with_capacity(target_inputs.len());
-        for (name, kind, image, cpu_millicores, memory_mib, default_duration_seconds) in
-            &target_inputs
-        {
-            kept_names.push(name.clone());
-            let upsert_target = database::queries::projects::UpsertTarget {
-                project_id: project.id,
-                name: name.clone(),
-                kind: *kind,
-                image: image.clone(),
-                cpu_millicores: *cpu_millicores,
-                memory_mib: *memory_mib,
-                default_duration_seconds: *default_duration_seconds,
-                enabled: true,
-            };
-            let upserted =
-                database::queries::projects::upsert_target(connection, &upsert_target).await?;
-            assert_eq!(upserted.project_id, project.id);
-        }
-        let disabled = database::queries::projects::disable_removed_targets(
-            connection,
-            project.id,
-            &kept_names,
-        )
-        .await?;
-        assert!(disabled <= usize::from(database::queries::projects::TARGETS_PER_PROJECT_MAX));
-        let targets =
-            database::queries::projects::list_targets_for_project(connection, project.id).await?;
+        let (project, targets) = write_synced_config(connection, existing.id, &prepared).await?;
         Ok(SyncProjectConfigOutcome::Synced { project: Box::new(project), targets })
+    })
+    .await
+}
+
+pub async fn sync_repo_config_by_id(
+    pool: &database::Pool,
+    project_id: database::types::ProjectId,
+    expected_installation_id: Option<database::types::PositiveBigint>,
+    refreshed_installation_id: Option<database::types::PositiveBigint>,
+    raw_toml: Option<&str>,
+) -> Result<SyncRepoConfigOutcome, database::Error> {
+    let next_installation_id =
+        refreshed_installation_id.filter(|&fresh_id| Some(fresh_id) != expected_installation_id);
+    let prepared = std::sync::Arc::new(raw_toml.map(prepare_config_sync));
+    pool.write(async move |connection| {
+        let installation_updated = if let Some(fresh_id) = next_installation_id {
+            let outcome = database::queries::ci_projects::update_project_installation_id(
+                connection,
+                project_id,
+                expected_installation_id,
+                Some(fresh_id),
+            )
+            .await?;
+            outcome == database::queries::ci_projects::UpdateInstallationIdOutcome::Updated
+        } else {
+            false
+        };
+        let Some(existing) = database::queries::projects::get_by_id(connection, project_id).await?
+        else {
+            return Ok(SyncRepoConfigOutcome::ProjectNotFound);
+        };
+        assert_eq!(existing.id, project_id);
+        if !existing.enabled {
+            return Ok(SyncRepoConfigOutcome::ProjectDisabled { installation_updated });
+        }
+        match prepared.as_ref() {
+            None => Ok(SyncRepoConfigOutcome::NotFound { installation_updated }),
+            Some(Err(reason)) => Ok(SyncRepoConfigOutcome::InvalidConfig {
+                reason: reason.clone(),
+                installation_updated,
+            }),
+            Some(Ok(prepared_config)) => {
+                if prepared_config.slug != *existing.slug {
+                    return Ok(SyncRepoConfigOutcome::InvalidConfig {
+                        reason: format!(
+                            "config project.slug '{}' does not match target project slug '{}'",
+                            prepared_config.slug, &*existing.slug,
+                        ),
+                        installation_updated,
+                    });
+                }
+                let (_, targets) =
+                    write_synced_config(connection, existing.id, prepared_config).await?;
+                Ok(SyncRepoConfigOutcome::Synced { targets: targets.len(), installation_updated })
+            },
+        }
     })
     .await
 }

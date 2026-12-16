@@ -5,6 +5,7 @@ extra_outputs = [
   "packages.{system}.image",
   "packages.{system}.workerImage",
   "packages.{system}.webImage",
+  "packages.{system}.fuzzImage",
 ]
 
 [[steps]]

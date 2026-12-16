@@ -1,0 +1,192 @@
+[project]
+slug = "garimpo"
+repo_url = "https://github.com/lorenzolfm/garimpo"
+default_branch = "main"
+description = "Self-hosted Rust + Nix CI, fuzzing, and binary cache platform"
+
+[triggers]
+on_push = false
+on_pull_request = false
+branches = ["main"]
+
+[[fuzz_targets]]
+name = "assertion"
+image = "ghcr.io/lorenzolfm/garimpo-fuzz:main"
+binary = "/targets/assertion"
+nix_flake_attr = "fuzzImage"
+seed_corpus_dir = "/corpus/assertion"
+max_len = 8192
+timeout_seconds = 10
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "cbor_differential"
+image = "ghcr.io/lorenzolfm/garimpo-fuzz:main"
+binary = "/targets/cbor_differential"
+nix_flake_attr = "fuzzImage"
+seed_corpus_dir = "/corpus/cbor_differential"
+max_len = 8192
+timeout_seconds = 10
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "cbor_reader"
+image = "ghcr.io/lorenzolfm/garimpo-fuzz:main"
+binary = "/targets/cbor_reader"
+nix_flake_attr = "fuzzImage"
+seed_corpus_dir = "/corpus/cbor_reader"
+max_len = 8192
+timeout_seconds = 10
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "cipher_keys"
+image = "ghcr.io/lorenzolfm/garimpo-fuzz:main"
+binary = "/targets/cipher_keys"
+nix_flake_attr = "fuzzImage"
+seed_corpus_dir = "/corpus/cipher_keys"
+max_len = 8192
+timeout_seconds = 10
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "cose_public_key"
+image = "ghcr.io/lorenzolfm/garimpo-fuzz:main"
+binary = "/targets/cose_public_key"
+nix_flake_attr = "fuzzImage"
+seed_corpus_dir = "/corpus/cose_public_key"
+max_len = 8192
+timeout_seconds = 10
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "forwarded"
+image = "ghcr.io/lorenzolfm/garimpo-fuzz:main"
+binary = "/targets/forwarded"
+nix_flake_attr = "fuzzImage"
+seed_corpus_dir = "/corpus/forwarded"
+max_len = 8192
+timeout_seconds = 10
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "handler_fields"
+image = "ghcr.io/lorenzolfm/garimpo-fuzz:main"
+binary = "/targets/handler_fields"
+nix_flake_attr = "fuzzImage"
+seed_corpus_dir = "/corpus/handler_fields"
+max_len = 8192
+timeout_seconds = 10
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "password_hash"
+image = "ghcr.io/lorenzolfm/garimpo-fuzz:main"
+binary = "/targets/password_hash"
+nix_flake_attr = "fuzzImage"
+seed_corpus_dir = "/corpus/password_hash"
+max_len = 8192
+timeout_seconds = 10
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "registration"
+image = "ghcr.io/lorenzolfm/garimpo-fuzz:main"
+binary = "/targets/registration"
+nix_flake_attr = "fuzzImage"
+seed_corpus_dir = "/corpus/registration"
+max_len = 8192
+timeout_seconds = 10
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "relying_party"
+image = "ghcr.io/lorenzolfm/garimpo-fuzz:main"
+binary = "/targets/relying_party"
+nix_flake_attr = "fuzzImage"
+seed_corpus_dir = "/corpus/relying_party"
+max_len = 8192
+timeout_seconds = 10
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "seal_open"
+image = "ghcr.io/lorenzolfm/garimpo-fuzz:main"
+binary = "/targets/seal_open"
+nix_flake_attr = "fuzzImage"
+seed_corpus_dir = "/corpus/seal_open"
+max_len = 8192
+timeout_seconds = 10
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "telemetry_requests"
+image = "ghcr.io/lorenzolfm/garimpo-fuzz:main"
+binary = "/targets/telemetry_requests"
+nix_flake_attr = "fuzzImage"
+seed_corpus_dir = "/corpus/telemetry_requests"
+max_len = 8192
+timeout_seconds = 10
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "totp_codes"
+image = "ghcr.io/lorenzolfm/garimpo-fuzz:main"
+binary = "/targets/totp_codes"
+nix_flake_attr = "fuzzImage"
+seed_corpus_dir = "/corpus/totp_codes"
+max_len = 8192
+timeout_seconds = 10
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
