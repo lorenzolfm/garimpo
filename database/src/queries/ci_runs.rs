@@ -1,4 +1,5 @@
 use crate::Run as _;
+use diesel::PgExpressionMethods as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
@@ -993,18 +994,21 @@ pub async fn create_run(
     Ok(CreateRunOutcome::Created(Box::new(RunWithJobs { run, jobs })))
 }
 
-pub async fn find_github_webhook_run_for_commit(
+pub async fn find_matching_webhook_run(
     connection: &mut crate::ReadConnection<'_>,
-    project_id: crate::types::ProjectId,
-    head_sha: &crate::types::ci::GitCommit,
+    input: &CreateRunInput,
 ) -> Result<Option<crate::types::RunId>, crate::Error> {
+    let event = input.trigger.event();
+    if !event.is_github_webhook() {
+        return Ok(None);
+    }
     let run_id: Option<crate::types::RunId> = crate::schema::runs::table
-        .filter(crate::schema::runs::project_id.eq(project_id))
-        .filter(crate::schema::runs::head_sha.eq(head_sha))
-        .filter(
-            crate::schema::runs::trigger_event
-                .eq_any(crate::types::ci::RunTriggerEvent::GITHUB_WEBHOOK),
-        )
+        .filter(crate::schema::runs::project_id.eq(input.project_id))
+        .filter(crate::schema::runs::head_sha.eq(&input.head_sha))
+        .filter(crate::schema::runs::trigger_event.eq(event))
+        .filter(crate::schema::runs::ref_name.eq(&input.ref_name))
+        .filter(crate::schema::runs::base_sha.is_not_distinct_from(input.trigger.base_sha()))
+        .filter(crate::schema::runs::pr_number.is_not_distinct_from(input.trigger.pr_number()))
         .select(crate::schema::runs::id)
         .order(crate::schema::runs::id.asc())
         .load_up_to(connection, std::num::NonZeroU16::MIN)
