@@ -10,5 +10,6 @@ migrations = [
   "2026-12-16-041500-0000_webhook_run_context_index",
   "2026-12-16-060000-0000_schedules_and_slots",
   "2026-12-16-111800-0000_trusted_github_actors",
-  "2026-12-16-120000-0000_control_plane_admin_permissions",
+  "2026-12-16-152400-0000_run_priority",
+  "2026-12-16-160000-0000_control_plane_admin_permissions",
 ]

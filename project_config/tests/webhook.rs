@@ -1320,3 +1320,124 @@ fn parses_push_before_sha_and_treats_zero_before_as_none() {
         Err(project_config::WebhookParseError::InvalidCommitSha { value: "not-a-sha".to_owned() }),
     );
 }
+
+#[test]
+fn parses_pull_request_lifecycle_and_branch_delete_state_changes() {
+    for (action, draft) in [
+        ("closed", false),
+        ("closed", true),
+        ("converted_to_draft", true),
+        ("converted_to_draft", false),
+        ("opened", true),
+        ("synchronize", true),
+        ("reopened", true),
+    ] {
+        let payload = serde_json::json!({
+            "action": action,
+            "number": 42,
+            "pull_request": {
+                "number": 42,
+                "draft": draft,
+                "head": { "sha": SAMPLE_SHA, "repo": null },
+                "base": { "ref": "main" },
+            },
+            "repository": {
+                "id": 99,
+                "html_url": "https://github.com/lorenzolfm/garimpo",
+            },
+        })
+        .to_string();
+        assert_eq!(
+            project_config::parse_github_webhook_state_change("pull_request", payload.as_bytes()),
+            Some(project_config::PullRequestStateChange::ClosedOrDraft {
+                repository_id: nonzero(99),
+                repo_url: "https://github.com/lorenzolfm/garimpo".to_owned(),
+                pr_number: nonzero(42),
+            }),
+            "action={action} draft={draft}"
+        );
+    }
+
+    let ready_payload = serde_json::json!({
+        "action": "ready_for_review",
+        "number": 43,
+        "pull_request": {
+            "number": 43,
+            "draft": false,
+            "user": { "login": "lorenzolfm" },
+            "head": {
+                "ref": "feat/ready",
+                "sha": SAMPLE_SHA,
+                "repo": { "id": 99, "owner": { "login": "lorenzolfm" } },
+            },
+            "base": {
+                "ref": "main",
+                "sha": SAMPLE_SHA,
+                "repo": { "id": 99, "owner": { "login": "lorenzolfm" } },
+            },
+        },
+        "repository": {
+            "id": 99,
+            "html_url": "https://github.com/lorenzolfm/garimpo",
+        },
+        "sender": { "login": "lorenzolfm" },
+    })
+    .to_string();
+    let Some(project_config::PullRequestStateChange::ReadyForReview(ready_pr)) =
+        project_config::parse_github_webhook_state_change("pull_request", ready_payload.as_bytes())
+    else {
+        panic!("expected ReadyForReview state change");
+    };
+    assert_eq!(ready_pr.repository_id(), nonzero(99));
+    assert_eq!(ready_pr.number(), nonzero(43));
+    assert_eq!(ready_pr.head_branch(), Some("feat/ready"));
+    assert!(ready_pr.is_same_repository());
+    assert_eq!(
+        ready_pr.evaluate_trust(&["lorenzolfm"], false),
+        project_config::TrustCheck::Trusted
+    );
+    assert_eq!(
+        ready_pr.evaluate_trust(&["other"], false),
+        project_config::TrustCheck::UntrustedSender { sender: "lorenzolfm".to_owned() }
+    );
+
+    let labeled = serde_json::json!({
+        "action": "labeled",
+        "number": 44,
+        "pull_request": { "number": 44, "draft": false },
+        "repository": { "id": 99, "html_url": "https://github.com/lorenzolfm/garimpo" },
+    })
+    .to_string();
+    assert_eq!(
+        project_config::parse_github_webhook_state_change("pull_request", labeled.as_bytes()),
+        None,
+    );
+
+    let deleted_branch = serde_json::json!({
+        "ref": "refs/heads/feat/gone",
+        "after": ZERO_SHA,
+        "deleted": true,
+        "repository": { "id": 99, "html_url": "https://github.com/lorenzolfm/garimpo" },
+    })
+    .to_string();
+    assert_eq!(
+        project_config::parse_github_webhook_state_change("push", deleted_branch.as_bytes()),
+        Some(project_config::PullRequestStateChange::BranchDeleted {
+            repository_id: nonzero(99),
+            repo_url: "https://github.com/lorenzolfm/garimpo".to_owned(),
+            branch: "feat/gone".to_owned(),
+        }),
+    );
+
+    let deleted_tag = serde_json::json!({
+        "ref": "refs/tags/v1.0.0",
+        "after": ZERO_SHA,
+        "deleted": true,
+        "repository": { "id": 99, "html_url": "https://github.com/lorenzolfm/garimpo" },
+    })
+    .to_string();
+    assert_eq!(
+        project_config::parse_github_webhook_state_change("push", deleted_tag.as_bytes()),
+        None,
+    );
+}

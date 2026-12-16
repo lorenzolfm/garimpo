@@ -1,4 +1,7 @@
-{ pkgs }:
+{ pkgs, testOnlyQueriesRun }:
+assert pkgs.lib.assertMsg (
+  builtins.isString testOnlyQueriesRun && testOnlyQueriesRun != ""
+) "nix/test-only-queries.nix: testOnlyQueriesRun must be a non-empty string";
 let
   seen = pkgs.writeText "test-only-queries-seen.jq" ''
     select(.reason == "compiler-message") | .message
@@ -129,7 +132,7 @@ pkgs.writeShellApplication {
         exit 1
       fi
       status=0
-      cargo check --locked --release --workspace --lib --bins --message-format=json \
+      cargo check --locked --release ${testOnlyQueriesRun} --message-format=json \
         > "$work/messages" || status=$?
       if [ "$status" -ne 0 ]; then
         jq --raw-output --from-file ${errors} "$work/messages" >&2
