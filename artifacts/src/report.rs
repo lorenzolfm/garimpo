@@ -476,6 +476,22 @@ pub fn format_reproducer_command(input: &CrashReportInput<'_>) -> ReproducerComm
     format_reproducer_command_with_limit(input, PreviewByteLimit::DEFAULT_PREVIEW)
 }
 
+pub fn format_run_command_for_path(
+    target: &str,
+    crash_path: &crate::layout::RelativePath,
+) -> Result<String, ReportError> {
+    if crate::layout::validate_component(target, "target").is_err() || target.ends_with('-') {
+        return Err(ReportError::InvalidTarget);
+    }
+    if crash_path.as_str().chars().any(is_unsafe_control_char) {
+        return Err(ReportError::InvalidCrashPath);
+    }
+    let quoted_target = posix_single_quote(target);
+    let crash_file = reproducer_crash_file(crash_path);
+    let quoted_file = posix_single_quote(&crash_file);
+    Ok(format!("cargo fuzz run {quoted_target} {quoted_file}"))
+}
+
 #[must_use]
 pub fn format_reproducer_command_with_limit(
     input: &CrashReportInput<'_>,
@@ -610,6 +626,37 @@ pub fn regression_test_name(input: &CrashReportInput<'_>) -> String {
 #[must_use]
 pub fn render_regression_test(input: &CrashReportInput<'_>) -> String {
     render_regression_test_with_limit(input, PreviewByteLimit::DEFAULT_INLINE_TEST)
+}
+
+pub fn render_regression_test_for_path(
+    target: &str,
+    kind: crate::libfuzzer::CrashKind,
+    sha256: &crate::layout::Sha256Hex,
+    crash_path: &crate::layout::RelativePath,
+) -> Result<String, ReportError> {
+    if crate::layout::validate_component(target, "target").is_err() || target.ends_with('-') {
+        return Err(ReportError::InvalidTarget);
+    }
+    if crash_path.as_str().chars().any(is_unsafe_control_char) {
+        return Err(ReportError::InvalidCrashPath);
+    }
+    let target_snake = to_snake_case_segment(target);
+    let sha_prefix = &sha256.as_str()[..SHA256_PREFIX_LEN];
+    let fn_name = format!("regression_{target_snake}_{}_{sha_prefix}", kind.as_str());
+    let target_call = target_call_ident(target);
+    let escaped_file = escape_rust_string_literal(crash_path.file_name());
+    let mut out = String::with_capacity(128);
+    out.push_str("#[test]\n");
+    fmt_into(&mut out, format_args!("fn {fn_name}() {{\n"));
+    fmt_into(
+        &mut out,
+        format_args!("    let input: &[u8] = include_bytes!(\"{escaped_file}\");\n"),
+    );
+    fmt_into(&mut out, format_args!("    {target_call}(input);\n"));
+    out.push_str("}\n");
+    assert!(out.starts_with("#[test]\nfn "));
+    assert!(out.ends_with("}\n"));
+    Ok(out)
 }
 
 #[must_use]

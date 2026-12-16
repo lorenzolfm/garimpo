@@ -162,10 +162,12 @@ export function stateTone(state: string): string {
     case "succeeded":
       return "border-emerald-500/40 bg-emerald-500/10 text-emerald-300";
     case "failed":
+    case "crashed":
     case "timed_out":
     case "worker_lost":
       return "border-rose-500/40 bg-rose-500/10 text-rose-300";
     case "cancelled":
+    case "preempted":
       return "border-zinc-600 bg-zinc-800 text-zinc-300";
     case "running":
     case "leased":

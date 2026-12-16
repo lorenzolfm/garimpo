@@ -5,6 +5,7 @@ use tracing::Instrument as _;
 const ARTIFACT_UPLOAD_CHUNK_BYTES: usize = 65_536;
 const ARTIFACT_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const FUZZ_SUMMARY_JSON_BYTES_MAX: usize = 65_536;
+const CRASH_METADATA_JSON_BYTES_MAX: usize = 32_768;
 const DEFAULT_FUZZ_CPU_MILLICORES: u32 = 1_000;
 const DEFAULT_FUZZ_MEMORY_MIB: u32 = 1_024;
 const DEFAULT_FUZZ_DURATION_SECONDS: u32 = 1_800;
@@ -1621,18 +1622,80 @@ async fn upload_job_artifact(
     unreachable!("upload_job_artifact loop terminates within COMPLETE_ATTEMPTS")
 }
 
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+fn build_crash_metadata_json(
+    target_name: &str,
+    crash: &crate::batch::CollectedCrash,
+    libfuzzer_report: Option<&artifacts::libfuzzer::LibFuzzerReport>,
+) -> String {
+    let error_summary = libfuzzer_report
+        .and_then(|parsed| parsed.error_summary.as_deref())
+        .map(|summary| truncate_utf8_bytes(summary, artifacts::libfuzzer::ERROR_LINE_BYTES_MAX));
+    let error_lines = libfuzzer_report.map_or(&[][..], |parsed| parsed.error_lines.as_slice());
+    let stack_frames = libfuzzer_report.map_or(&[][..], |parsed| parsed.stack_frames.as_slice());
+    let signature = artifacts::libfuzzer::crash_signature(
+        target_name,
+        crash.kind,
+        error_summary,
+        stack_frames,
+        &crash.sha256_hex,
+    );
+    let stack_lines =
+        artifacts::libfuzzer::format_stack_lines(error_summary, error_lines, stack_frames);
+
+    let mut meta = serde_json::Map::new();
+    meta.insert("target".to_owned(), serde_json::json!(target_name));
+    meta.insert("kind".to_owned(), serde_json::json!(crash.kind.as_str()));
+    meta.insert("filename".to_owned(), serde_json::json!(crash.filename));
+    meta.insert("sha256_hex".to_owned(), serde_json::json!(crash.sha256_hex));
+    meta.insert("signature".to_owned(), serde_json::json!(signature));
+    if let Some(summary) = error_summary {
+        meta.insert("error_summary".to_owned(), serde_json::json!(summary));
+    }
+    meta.insert("stack_lines".to_owned(), serde_json::Value::Array(Vec::new()));
+
+    let mut used_bytes = serde_json::Value::Object(meta.clone()).to_string().len();
+    let mut kept_lines = Vec::new();
+    for line in stack_lines {
+        let entry = serde_json::Value::String(line);
+        let extra = entry.to_string().len().saturating_add(1);
+        if used_bytes.saturating_add(extra) > CRASH_METADATA_JSON_BYTES_MAX {
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(extra);
+        kept_lines.push(entry);
+    }
+    meta.insert("stack_lines".to_owned(), serde_json::Value::Array(kept_lines));
+    let serialized = serde_json::Value::Object(meta).to_string();
+    assert!(
+        serialized.len() <= CRASH_METADATA_JSON_BYTES_MAX,
+        "crash metadata_json exceeded {} bytes: {}",
+        CRASH_METADATA_JSON_BYTES_MAX,
+        serialized.len(),
+    );
+    serialized
+}
+
 async fn upload_fuzz_artifacts(
     client: &crate::agent::Client,
     job_id: i64,
     lease_id: i64,
+    target_name: &str,
     report: &crate::batch::StreamedBatchReport,
 ) -> Result<(), String> {
     for crash in &report.crashes {
-        let crash_meta = serde_json::json!({
-            "kind": crash.kind.as_str(),
-            "filename": crash.filename,
-            "sha256_hex": crash.sha256_hex,
-        });
+        let crash_meta_json =
+            build_crash_metadata_json(target_name, crash, report.libfuzzer_report.as_ref());
         let metadata = crate::proto::UploadJobArtifactMetadata {
             job_id,
             lease_id,
@@ -1642,7 +1705,7 @@ async fn upload_fuzz_artifacts(
             relative_path: crash.relative_path.clone(),
             size_bytes: crash.size_bytes,
             sha256: crash.sha256.to_vec(),
-            metadata_json: crash_meta.to_string(),
+            metadata_json: crash_meta_json,
             has_payload: true,
         };
         upload_job_artifact(client, metadata, Some(&crash.payload))
@@ -1651,6 +1714,7 @@ async fn upload_fuzz_artifacts(
     }
 
     let mut corpus_meta = serde_json::Map::new();
+    corpus_meta.insert("target".to_owned(), serde_json::json!(target_name));
     corpus_meta.insert("files".to_owned(), serde_json::json!(report.corpus_files));
     corpus_meta.insert("total_bytes".to_owned(), serde_json::json!(report.corpus_total_bytes));
     corpus_meta.insert("corpus_dir".to_owned(), serde_json::json!(report.corpus_dir));
@@ -1658,6 +1722,7 @@ async fn upload_fuzz_artifacts(
         corpus_meta.insert("executions".to_owned(), serde_json::json!(stats.executions));
         corpus_meta.insert("execs_per_sec".to_owned(), serde_json::json!(stats.execs_per_sec));
         corpus_meta.insert("coverage_edges".to_owned(), serde_json::json!(stats.coverage_edges));
+        corpus_meta.insert("features".to_owned(), serde_json::json!(stats.features));
         corpus_meta.insert("peak_rss_mb".to_owned(), serde_json::json!(stats.rss_mb));
     }
     let corpus_meta_json = serde_json::Value::Object(corpus_meta).to_string();
@@ -1696,17 +1761,30 @@ fn build_fuzz_summary_json(
         summary.insert("executions".to_owned(), serde_json::json!(stats.executions));
         summary.insert("execs_per_sec".to_owned(), serde_json::json!(stats.execs_per_sec));
         summary.insert("coverage_edges".to_owned(), serde_json::json!(stats.coverage_edges));
+        summary.insert("features".to_owned(), serde_json::json!(stats.features));
         summary.insert("peak_rss_mb".to_owned(), serde_json::json!(stats.rss_mb));
     }
+    let error_summary =
+        report.libfuzzer_report.as_ref().and_then(|parsed| parsed.error_summary.as_deref());
+    let stack_frames =
+        report.libfuzzer_report.as_ref().map_or(&[][..], |parsed| parsed.stack_frames.as_slice());
     let mut used_bytes = serde_json::Value::Object(summary.clone()).to_string().len();
     let mut crashes = Vec::new();
     for crash in &report.crashes {
+        let signature = artifacts::libfuzzer::crash_signature(
+            target_name,
+            crash.kind,
+            error_summary,
+            stack_frames,
+            &crash.sha256_hex,
+        );
         let entry = serde_json::json!({
             "relative_path": crash.relative_path,
             "filename": crash.filename,
             "size_bytes": crash.size_bytes,
             "sha256_hex": crash.sha256_hex,
             "kind": crash.kind.as_str(),
+            "signature": signature,
         });
         let extra = entry.to_string().len().saturating_add(1);
         if used_bytes.saturating_add(extra) > FUZZ_SUMMARY_JSON_BYTES_MAX {
@@ -1798,7 +1876,8 @@ async fn execute_fuzz(
     if let Some(cause) = report.stopped_by {
         if cause == crate::process::StopCause::TimedOut {
             if let Err(error) =
-                upload_fuzz_artifacts(&context.client, job.id, lease_id, &report).await
+                upload_fuzz_artifacts(&context.client, job.id, lease_id, &spec.target_name, &report)
+                    .await
             {
                 tracing::warn!(%error, "failed to upload fuzz artifacts after timeout");
             }
@@ -1826,7 +1905,9 @@ async fn execute_fuzz(
         return (Ending::Abandon(cause), ExecutionStats::default());
     }
 
-    if let Err(error) = upload_fuzz_artifacts(&context.client, job.id, lease_id, &report).await {
+    if let Err(error) =
+        upload_fuzz_artifacts(&context.client, job.id, lease_id, &spec.target_name, &report).await
+    {
         stats.summary_json = None;
         return (infra_failed(format!("failed to upload fuzz artifacts: {error}")), stats);
     }
