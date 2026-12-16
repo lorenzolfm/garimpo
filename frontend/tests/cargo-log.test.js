@@ -93,3 +93,61 @@ it("limits the number of rendered commands per job", () => {
   assert.equal(parser.append({ stream: "stdout", text }).length, 256);
   assert.deepEqual(parser.append({ stream: "stdout", text }), []);
 });
+
+it("starts a new count at restoration and never warns for a dependency derivation", () => {
+  const text =
+    "garimpo-clippy> Checking old v1.0.0\n" +
+    restore +
+    `garimpo-clippy> ${finished}2s
+garimpo-deps> copying cargo artifacts from /nix/store/previous/target to target
+garimpo-deps> Checking dependency v1.0.0
+garimpo-deps> ${finished}3s
+`;
+  const [check, deps] = new CargoLog().append({ stream: "stderr", text });
+  assert.equal(check.external, 0);
+  assert.equal(check.rebuilt, false);
+  assert.equal(deps.external, 1);
+  assert.equal(deps.rebuilt, false);
+});
+
+it("drops failed command state before an untraced invocation in the same build", () => {
+  const text =
+    restore +
+    `garimpo-clippy> + cargo check
+garimpo-clippy> Checking old v1.0.0
+garimpo-clippy> error: could not compile \`old\` (lib) due to 1 previous error
+garimpo-clippy> Checking other v2.0.0
+garimpo-clippy> ${finished}1s
+`;
+  const [retry] = new CargoLog().append({ stream: "stderr", text });
+  assert.equal(retry.command, "cargo");
+  assert.equal(retry.external, 1);
+  assert.equal(retry.rebuilt, true);
+});
+
+it("uses the worker command and discards partial lines and cache state across attempts", () => {
+  const parser = new CargoLog();
+  parser.append({
+    stream: "stderr",
+    text: "copying cargo artifacts from target to target2\nChecking old v1.0.0\npartial",
+  });
+  parser.append({ stream: "system", text: "[garimpo-worker] running \`cargo check --locked\`\n" });
+  const [retry] = parser.append({ stream: "stderr", text: `Checking new v1.0.0\n${finished}2s\n` });
+  assert.equal(retry.command, "cargo check --locked");
+  assert.equal(retry.external, 1);
+  assert.equal(retry.rebuilt, false);
+});
+
+it("bounds active derivations and frees finished uncached builds", () => {
+  const parser = new CargoLog();
+  const commands = Array.from({ length: 65 }, (_, index) => `job-${index}> cargo check\n`);
+  const text = commands.join("") + `job-64> ${finished}1s\njob-0> ${finished}2s\n`;
+  const first = parser.append({ stream: "stderr", text });
+  assert.equal(first.length, 1);
+  assert.equal(first[0].derivation, "job-0");
+
+  const next = commands[64] + `job-64> ${finished}3s\n`;
+  const [last] = parser.append({ stream: "stderr", text: next });
+  assert.equal(last.derivation, "job-64");
+  assert.equal(last.command, "cargo check");
+});

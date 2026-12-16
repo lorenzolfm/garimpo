@@ -19,6 +19,7 @@ const MAX_LINE = 4096;
 const MAX_BUILDS = 64;
 const MAX_COMMANDS = 256;
 
+const WORKER_COMMAND = /^\[garimpo-worker\] running `(cargo [^`]+)`$/;
 const PREFIX = /^([\w.+-]{1,192})>\s*/;
 const RESTORE = /^(?:decompressing|copying) cargo artifacts from /;
 const COMMAND = /^(?:(?:\++(?: command)?|\$) )?(cargo (?:\+\S+ )?[a-z][\w-]*(?: .*)?)$/;
@@ -29,7 +30,7 @@ const FINISHED =
 export class CargoLog {
   #remaining = MAX_CHARS;
   #completed = 0;
-  #tails = new Map<string, string>();
+  #tails = new Map<LogSegment["stream"], string>();
   #builds = new Map<string, Build>();
 
   append({ stream, text }: LogSegment): CargoTiming[] {
@@ -41,11 +42,12 @@ export class CargoLog {
     this.#remaining -= chunk.length;
     const buffer = (this.#tails.get(stream) ?? "") + chunk;
     let start = 0;
-    while (this.#completed < MAX_COMMANDS) {
+    while (start < buffer.length && this.#completed < MAX_COMMANDS) {
       const end = buffer.indexOf("\n", start);
       if (end === -1) break;
       if (end - start <= MAX_LINE) {
         const timing = this.#line(
+          stream,
           buffer
             .slice(start, end)
             .replace(/\x1b\[[0-9;]*m/g, "")
@@ -62,7 +64,23 @@ export class CargoLog {
     return timings;
   }
 
-  #line(line: string): CargoTiming | undefined {
+  #line(stream: LogSegment["stream"], line: string): CargoTiming | undefined {
+    if (stream === "system") {
+      if (
+        line.startsWith("[garimpo-worker] running `") ||
+        line.startsWith("[garimpo-worker] building derivation `") ||
+        line.startsWith("[garimpo-worker] fetching ")
+      ) {
+        this.#builds.clear();
+        this.#tails.clear();
+        const command = WORKER_COMMAND.exec(line);
+        if (command) {
+          this.#builds.set("", { restored: false, command: command[1], external: 0 });
+        }
+      }
+      return;
+    }
+
     const prefix = PREFIX.exec(line);
     const derivation = prefix?.[1] ?? "";
     const body = line.slice(prefix?.[0].length ?? 0);
@@ -70,36 +88,48 @@ export class CargoLog {
       this.#builds.delete(derivation);
       return;
     }
-    const restore = RESTORE.test(body);
-    const command = COMMAND.exec(body);
-    const crate = CRATE.exec(body);
-    const finished = FINISHED.exec(body);
-    if (!restore && !command && !crate && !finished) return;
+    const build = this.#builds.get(derivation);
+    if (!build && this.#builds.size >= MAX_BUILDS) return;
 
-    let build = this.#builds.get(derivation);
-    if (!build) {
-      if (this.#builds.size >= MAX_BUILDS) return;
-      build = { restored: false, command: "", external: 0 };
-      this.#builds.set(derivation, build);
+    if (RESTORE.test(body)) {
+      const restored = !/(?:^|-)deps(?:-|$)/.test(derivation);
+      this.#builds.set(derivation, { restored, command: "cargo", external: 0 });
+      return;
     }
-    if (restore) {
-      build.restored = !/(?:^|-)deps(?:-|$)/.test(derivation);
-    } else if (command) {
-      build.command = command[1];
-      build.external = 0;
-    } else if (crate) {
-      if (!crate[1] || /^(?:https?|ssh|git):\/\//.test(crate[1])) build.external++;
-    } else if (finished) {
-      const timing = {
-        derivation,
-        command: build.command || "cargo",
-        seconds: Number(finished[1] ?? 0) * 60 + Number(finished[2]),
-        external: build.external,
-        rebuilt: build.restored && build.external > 0,
-      };
-      build.command = "";
-      build.external = 0;
-      return timing;
+
+    const restored = build?.restored ?? false;
+    const command = COMMAND.exec(body);
+    if (command) {
+      this.#builds.set(derivation, { restored, command: command[1], external: 0 });
+      return;
     }
+
+    const crate = CRATE.exec(body);
+    if (crate) {
+      if (!crate[1] || /^(?:https?|ssh|git):\/\//.test(crate[1])) {
+        if (build) build.external++;
+        else this.#builds.set(derivation, { restored, command: "cargo", external: 1 });
+      }
+      return;
+    }
+
+    const finished = FINISHED.exec(body);
+    if (!finished && !body.startsWith("error: could not compile ")) return;
+
+    if (restored) {
+      this.#builds.set(derivation, { restored, command: "cargo", external: 0 });
+    } else {
+      this.#builds.delete(derivation);
+    }
+    if (!finished) return;
+
+    const external = build?.external ?? 0;
+    return {
+      derivation,
+      command: build?.command ?? "cargo",
+      seconds: Number(finished[1] ?? 0) * 60 + Number(finished[2]),
+      external,
+      rebuilt: restored && external > 0,
+    };
   }
 }
