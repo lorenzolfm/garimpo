@@ -856,6 +856,7 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
                 podman: false,
                 docker: false,
                 attic: false,
+                fuzz: false,
             }),
             labels: vec!["nix".to_owned()],
             max_concurrency: 2,
@@ -959,6 +960,7 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
                     crate::proto::JobSucceededInput { summary_markdown: Some("ok".to_owned()) },
                 )),
                 stats: None,
+                summary_json: None,
             },
             &bearer,
         ))

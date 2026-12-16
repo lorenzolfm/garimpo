@@ -402,7 +402,8 @@ pub fn is_trusted_for_cache_push(
             | database::types::ci::TrustPolicy::AnyAuthor => false,
         },
         database::queries::ci_runs::RunTrigger::Manual { .. }
-        | database::queries::ci_runs::RunTrigger::Schedule { .. } => false,
+        | database::queries::ci_runs::RunTrigger::Schedule { .. }
+        | database::queries::ci_runs::RunTrigger::Idle { .. } => false,
     }
 }
 

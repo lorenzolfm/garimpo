@@ -1,0 +1,1260 @@
+use sha2::Digest as _;
+use std::os::unix::fs::PermissionsExt as _;
+
+type ControlClient =
+    crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>;
+type WorkerClient =
+    crate::proto::worker_service_client::WorkerServiceClient<tonic::transport::Channel>;
+type ProjectsClient =
+    crate::proto::projects_service_client::ProjectsServiceClient<tonic::transport::Channel>;
+type RunsClient = crate::proto::runs_service_client::RunsServiceClient<tonic::transport::Channel>;
+
+const FUZZ_PROJECT_TOML: &str = r#"
+[project]
+slug = "fuzzdemo"
+repo_url = "https://github.com/lorenzolfm/fuzzdemo"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "cbor_reader"
+image = "ghcr.io/lorenzolfm/fuzzdemo:latest"
+binary = "/usr/local/bin/fuzz_cbor_reader"
+seed_corpus_dir = "/seeds/cbor_reader"
+max_len = 4096
+timeout_seconds = 10
+default_duration_seconds = 30
+cpu_millicores = 1500
+memory_mib = 2048
+"#;
+
+const TEST_HEAD_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("garimpo-fuzz-e2e-{label}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.0));
+    }
+}
+
+fn write_executable(path: &std::path::Path, script: &str) {
+    std::fs::write(path, script).unwrap();
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms).unwrap();
+}
+
+fn create_local_bare_repo(root: &std::path::Path, owner: &str, repo: &str) -> String {
+    let author = root.join(format!("author-{owner}-{repo}"));
+    let bare = root.join(owner).join(format!("{repo}.git"));
+    std::fs::create_dir_all(&author).unwrap();
+    std::fs::create_dir_all(root.join(owner)).unwrap();
+    let run_git = |cwd: &std::path::Path, args: &[&str]| -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    run_git(&author, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(author.join("README.md"), "fuzzdemo\n").unwrap();
+    run_git(&author, &["add", "README.md"]);
+    run_git(&author, &["commit", "--quiet", "-m", "initial"]);
+    let head = run_git(&author, &["rev-parse", "HEAD"]);
+    run_git(
+        root,
+        &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
+    );
+    run_git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    head
+}
+
+fn bearer_request<T>(message: T, token: &str) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
+}
+
+async fn connect_control_plane(
+    served: &crate::testing::Served,
+) -> (ControlClient, ProjectsClient, RunsClient, String) {
+    let admin_channel = tonic::transport::Endpoint::from_shared(served.admin_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &features::admin_permissions::Permission::CONTROL_PLANE,
+    )
+    .await;
+    (
+        ControlClient::new(admin_channel.clone()),
+        ProjectsClient::new(admin_channel.clone()),
+        RunsClient::new(admin_channel),
+        token,
+    )
+}
+
+async fn setup_fuzz_project(
+    projects: &mut ProjectsClient,
+    admin_token: &str,
+) -> (crate::proto::DomainProject, crate::proto::Target) {
+    let upserted = projects
+        .upsert_domain_project(bearer_request(
+            crate::proto::UpsertDomainProjectRequest {
+                slug: "fuzzdemo".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "fuzzdemo".to_owned(),
+                github_repo_id: 90_253,
+                installation_id: 42,
+                default_branch: "main".to_owned(),
+                visibility: Some(crate::proto::ProjectVisibilityChoice {
+                    visibility: Some(crate::proto::project_visibility_choice::Visibility::Private(
+                        (),
+                    )),
+                }),
+                trust_policy: Some(crate::proto::TrustPolicyChoice {
+                    policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
+                }),
+                default_labels: vec!["homelab".to_owned()],
+                config_override_toml: None,
+                enabled: true,
+            },
+            admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+    let synced = projects
+        .sync_project_config(bearer_request(
+            crate::proto::SyncProjectConfigRequest {
+                slug: upserted.slug.clone(),
+                config_toml: FUZZ_PROJECT_TOML.to_owned(),
+            },
+            admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(synced.targets.len(), 1);
+    (synced.project.unwrap(), synced.targets.into_iter().next().unwrap())
+}
+
+async fn start_worker(
+    control: &mut ControlClient,
+    admin_token: &str,
+    grpc_url: &str,
+    name: &str,
+    state_dir: &std::path::Path,
+    git_root: &std::path::Path,
+    batch: Option<garimpo_worker::options::BatchConfig>,
+    lease_ttl: std::time::Duration,
+) -> (
+    tokio_util::sync::CancellationToken,
+    tokio::task::JoinHandle<Result<(), garimpo_worker::agent::Error>>,
+) {
+    let pairing = control
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: vec!["homelab".to_owned()],
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: Some(name.to_owned()),
+            },
+            admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    std::fs::create_dir_all(state_dir).unwrap();
+    let token_file = state_dir.join("pairing-token");
+    std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
+
+    let options = garimpo_worker::options::RunOptions {
+        server: grpc_url.to_owned(),
+        name: name.to_owned(),
+        state_dir: state_dir.to_path_buf(),
+        token_file: Some(token_file),
+        github_token_file: None,
+        max_concurrency: std::num::NonZeroU16::MIN,
+        labels: Vec::new(),
+        command: vec!["true".to_owned()],
+        git_base_url: format!("file://{}", git_root.display()),
+        lease_ttl,
+        job_timeout: std::time::Duration::from_secs(60),
+        nix_binary: "/nonexistent/garimpo-no-nix".to_owned(),
+        nix_eval_jobs_binary: "/nonexistent/garimpo-no-nix-eval-jobs".to_owned(),
+        memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        batch,
+    };
+    let runtime_env = garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let worker_shutdown = shutdown.clone();
+    let handle = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
+        options,
+        runtime_env,
+        std::time::Duration::from_millis(50),
+        worker_shutdown,
+    ));
+    (shutdown, handle)
+}
+
+async fn trigger_fuzz_run(
+    runs: &mut RunsClient,
+    admin_token: &str,
+    project_public_id: &str,
+    target_public_id: &str,
+    head_sha: &str,
+    spec_json: serde_json::Value,
+) -> (crate::proto::DomainRun, crate::proto::DomainJob) {
+    let response = runs
+        .trigger_run(bearer_request(
+            crate::proto::RunsServiceTriggerRunRequest {
+                project_public_id: project_public_id.to_owned(),
+                trigger_event: Some(crate::proto::RunTriggerEventChoice {
+                    event: Some(crate::proto::run_trigger_event_choice::Event::Manual(())),
+                }),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: head_sha.to_owned(),
+                base_sha: None,
+                pr_number: None,
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::TriggerJobInput {
+                    name: "fuzz:cbor_reader".to_owned(),
+                    kind: Some(crate::proto::JobKindChoice {
+                        kind: Some(crate::proto::job_kind_choice::Kind::Fuzz(())),
+                    }),
+                    target_public_id: Some(target_public_id.to_owned()),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchChoice {
+                        arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
+                    }),
+                    required_labels: vec!["homelab".to_owned()],
+                    spec_json: spec_json.to_string(),
+                    max_attempts: Some(1),
+                }],
+            },
+            admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.jobs.len(), 1);
+    (response.run.unwrap(), response.jobs.into_iter().next().unwrap())
+}
+
+async fn wait_for_run_terminal(
+    runs: &mut RunsClient,
+    admin_token: &str,
+    run_public_id: &str,
+    timeout: std::time::Duration,
+) -> crate::proto::RunsServiceGetRunResponse {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let got = runs
+            .get_run(bearer_request(
+                crate::proto::RunsServiceGetRunRequest { public_id: run_public_id.to_owned() },
+                admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let state = crate::proto::RunState::try_from(got.run.as_ref().unwrap().state).unwrap();
+        if matches!(
+            state,
+            crate::proto::RunState::Succeeded
+                | crate::proto::RunState::Failed
+                | crate::proto::RunState::Cancelled
+        ) {
+            return got;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for run {run_public_id} to reach terminal state (last={state:?})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_for_file(path: &std::path::Path, timeout: std::time::Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if path.exists() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for marker file {}",
+            path.display()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+async fn read_artifact_payload(
+    runs: &mut RunsClient,
+    admin_token: &str,
+    artifact_public_id: &str,
+) -> (crate::proto::JobArtifact, Vec<u8>) {
+    let mut stream = runs
+        .get_artifact_payload(bearer_request(
+            crate::proto::GetArtifactPayloadRequest {
+                artifact_public_id: artifact_public_id.to_owned(),
+            },
+            admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut artifact = None;
+    let mut payload = Vec::new();
+    while let Some(message) = stream.message().await.unwrap() {
+        match message.payload.unwrap() {
+            crate::proto::get_artifact_payload_response::Payload::Artifact(meta) => {
+                assert!(artifact.is_none());
+                artifact = Some(meta);
+            },
+            crate::proto::get_artifact_payload_response::Payload::Chunk(chunk) => {
+                payload.extend_from_slice(&chunk);
+            },
+        }
+    }
+    (artifact.expect("stream must start with artifact metadata"), payload)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fuzz_target_planted_crash_reads_back_and_second_run_reuses_corpus() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, mut projects, mut runs, admin_token) = connect_control_plane(&served).await;
+
+    let (project, target) = setup_fuzz_project(&mut projects, &admin_token).await;
+    let temp = TempDir::new("crash-and-corpus");
+    let git_root = temp.path().join("git");
+    std::fs::create_dir_all(&git_root).unwrap();
+    let state_dir = temp.path().join("worker-state");
+    let data_dir = temp.path().join("worker-data");
+
+    let planted_bytes: &[u8] = b"\xde\xad\xbe\xefplanted-crash\x00\xff";
+    let planted_sha256: [u8; 32] = sha2::Sha256::digest(planted_bytes).into();
+    let planted_hex = artifacts::layout::Sha256Hex::digest(planted_bytes).as_str().to_owned();
+    let planted_source = temp.path().join("planted-crash.bin");
+    std::fs::write(&planted_source, planted_bytes).unwrap();
+
+    let crash_script = temp.path().join("fuzz-crash.sh");
+    write_executable(
+        &crash_script,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             CORPUS=\"$GARIMPO_DATA_DIR/projects/$GARIMPO_PROJECT/corpus/$GARIMPO_TARGET\"\n\
+             CRASHES=\"$GARIMPO_DATA_DIR/projects/$GARIMPO_PROJECT/crashes/$GARIMPO_RUN_ID\"\n\
+             mkdir -p \"$CORPUS\" \"$CRASHES\"\n\
+             printf 'run1-corpus-entry' > \"$CORPUS/seed-from-run1.bin\"\n\
+             cp '{}' \"$CRASHES/cbor_reader-01234567-panic-{planted_hex}\"\n\
+             echo '#1024\tNEW    cov: 42 ft: 88 corp: 1/17b exec/s: 512 rss: 64Mb'\n\
+             echo 'thread panicked at planted crash'\n\
+             exit 77\n",
+            planted_source.display(),
+        ),
+    );
+
+    let (shutdown, worker_task) = start_worker(
+        &mut control,
+        &admin_token,
+        &served.grpc_url,
+        "fuzz-worker-1",
+        &state_dir,
+        &git_root,
+        Some(garimpo_worker::options::BatchConfig {
+            backend: garimpo_worker::batch::BatchBackend::Local,
+            data_dir: data_dir.clone(),
+        }),
+        std::time::Duration::from_secs(10),
+    )
+    .await;
+
+    let (first_run, job1) = trigger_fuzz_run(
+        &mut runs,
+        &admin_token,
+        &project.public_id,
+        &target.public_id,
+        TEST_HEAD_SHA,
+        serde_json::json!({
+            "command": [crash_script.to_string_lossy()],
+            "duration_seconds": 15,
+        }),
+    )
+    .await;
+    let enriched_spec: serde_json::Value = serde_json::from_str(&job1.spec_json).unwrap();
+    assert_eq!(enriched_spec["target"], "cbor_reader");
+    assert_eq!(enriched_spec["cpu_millicores"], 1500);
+    assert_eq!(enriched_spec["memory_mib"], 2048);
+    assert_eq!(enriched_spec["image"], "ghcr.io/lorenzolfm/fuzzdemo:latest");
+    assert_eq!(enriched_spec["seed_corpus_dir"], "/seeds/cbor_reader");
+
+    let first_run_final = wait_for_run_terminal(
+        &mut runs,
+        &admin_token,
+        &first_run.public_id,
+        std::time::Duration::from_secs(20),
+    )
+    .await;
+    assert_eq!(
+        first_run_final.run.as_ref().unwrap().state,
+        i32::from(crate::proto::RunState::Failed)
+    );
+    assert_eq!(first_run_final.jobs.len(), 1);
+    let final_job1 = &first_run_final.jobs[0];
+    assert_eq!(final_job1.state, i32::from(crate::proto::JobState::Crashed));
+    assert_eq!(final_job1.exit_code, Some(77));
+    let summary1: serde_json::Value = serde_json::from_str(&final_job1.summary_json).unwrap();
+    assert_eq!(summary1["crash_count"], 1);
+    assert_eq!(summary1["corpus_files"], 1);
+    assert_eq!(summary1["executions"], 1024);
+
+    let listed1 = runs
+        .list_artifacts(bearer_request(
+            crate::proto::ListArtifactsRequest {
+                run_public_id: first_run.public_id.clone(),
+                kind: None,
+                unacknowledged_only: false,
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .artifacts;
+    assert_eq!(listed1.len(), 2);
+    let crash_artifact = listed1
+        .iter()
+        .find(|item| item.kind == i32::from(crate::proto::ArtifactKind::Crash))
+        .expect("crash artifact must be stored");
+    assert_eq!(crash_artifact.sha256, planted_sha256);
+    assert_eq!(crash_artifact.size_bytes, i64::try_from(planted_bytes.len()).unwrap());
+    let corpus_artifact = listed1
+        .iter()
+        .find(|item| item.kind == i32::from(crate::proto::ArtifactKind::CorpusSummary))
+        .expect("corpus summary artifact must be stored");
+    let corpus_meta1: serde_json::Value =
+        serde_json::from_str(&corpus_artifact.metadata_json).unwrap();
+    assert_eq!(corpus_meta1["files"], 1);
+
+    let (read_meta, read_bytes) =
+        read_artifact_payload(&mut runs, &admin_token, &crash_artifact.public_id).await;
+    assert_eq!(read_meta.public_id, crash_artifact.public_id);
+    assert_eq!(read_bytes.as_slice(), planted_bytes);
+
+    let control_runs = control
+        .list_runs(bearer_request(
+            crate::proto::ListRunsRequest {
+                project_id: Some(project.id),
+                before_id: None,
+                limit: Some(10),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .runs;
+    let control_first_run = control
+        .get_run(bearer_request(
+            crate::proto::GetRunRequest { run_id: control_runs[0].id },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut log_stream = control
+        .stream_job_logs(bearer_request(
+            crate::proto::StreamJobLogsRequest {
+                job_id: control_first_run.jobs[0].id,
+                after_seq: None,
+                follow: true,
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut streamed_logs = Vec::new();
+    while let Some(event) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), log_stream.message())
+            .await
+            .expect("follow=true log stream must terminate on crashed fuzz job")
+            .unwrap()
+    {
+        if let Some(chunk) = event.chunk {
+            streamed_logs.extend_from_slice(&chunk.data);
+        }
+    }
+    let logs_text = String::from_utf8_lossy(&streamed_logs);
+    assert!(logs_text.contains("thread panicked at planted crash"), "logs: {logs_text}");
+
+    let corpus_check_script = temp.path().join("fuzz-reuse-corpus.sh");
+    write_executable(
+        &corpus_check_script,
+        "#!/bin/sh\n\
+         set -eu\n\
+         CORPUS=\"$GARIMPO_DATA_DIR/projects/$GARIMPO_PROJECT/corpus/$GARIMPO_TARGET\"\n\
+         PREV=\"$(cat \"$CORPUS/seed-from-run1.bin\")\"\n\
+         echo \"FOUND_PREVIOUS_CORPUS=$PREV\"\n\
+         printf 'run2-corpus-entry' > \"$CORPUS/seed-from-run2.bin\"\n\
+         echo '#2048\tDONE   cov: 55 ft: 99 corp: 2/34b exec/s: 1024 rss: 64Mb'\n\
+         exit 0\n",
+    );
+
+    let (second_run, _) = trigger_fuzz_run(
+        &mut runs,
+        &admin_token,
+        &project.public_id,
+        &target.public_id,
+        TEST_HEAD_SHA,
+        serde_json::json!({
+            "command": [corpus_check_script.to_string_lossy()],
+            "duration_seconds": 15,
+        }),
+    )
+    .await;
+    let second_run_final = wait_for_run_terminal(
+        &mut runs,
+        &admin_token,
+        &second_run.public_id,
+        std::time::Duration::from_secs(20),
+    )
+    .await;
+    assert_eq!(
+        second_run_final.run.as_ref().unwrap().state,
+        i32::from(crate::proto::RunState::Succeeded)
+    );
+    assert_eq!(second_run_final.jobs[0].state, i32::from(crate::proto::JobState::Succeeded));
+    let summary2: serde_json::Value =
+        serde_json::from_str(&second_run_final.jobs[0].summary_json).unwrap();
+    assert_eq!(summary2["corpus_files"], 2);
+    assert_eq!(summary2["crash_count"], 0);
+
+    let listed2 = runs
+        .list_artifacts(bearer_request(
+            crate::proto::ListArtifactsRequest {
+                run_public_id: second_run.public_id.clone(),
+                kind: Some(crate::proto::ArtifactKindChoice {
+                    kind: Some(crate::proto::artifact_kind_choice::Kind::CorpusSummary(())),
+                }),
+                unacknowledged_only: false,
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .artifacts;
+    assert_eq!(listed2.len(), 1);
+    let corpus_meta2: serde_json::Value = serde_json::from_str(&listed2[0].metadata_json).unwrap();
+    assert_eq!(corpus_meta2["files"], 2);
+
+    shutdown.cancel();
+    worker_task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_fuzz_run_stops_container_gracefully_and_keeps_corpus() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, mut projects, mut runs, admin_token) = connect_control_plane(&served).await;
+
+    let (project, target) = setup_fuzz_project(&mut projects, &admin_token).await;
+    let temp = TempDir::new("cancel-corpus");
+    let git_root = temp.path().join("git");
+    std::fs::create_dir_all(&git_root).unwrap();
+    let state_dir = temp.path().join("worker-state");
+    let data_dir = temp.path().join("worker-data");
+    let ready_file = temp.path().join("fuzz-ready");
+
+    let long_script = temp.path().join("fuzz-graceful.sh");
+    write_executable(
+        &long_script,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             CORPUS=\"$GARIMPO_DATA_DIR/projects/$GARIMPO_PROJECT/corpus/$GARIMPO_TARGET\"\n\
+             mkdir -p \"$CORPUS\"\n\
+             printf 'before-cancel' > \"$CORPUS/before-cancel.bin\"\n\
+             on_term() {{\n\
+               printf 'flushed-on-term' > \"$CORPUS/flushed-on-term.bin\"\n\
+               exit 0\n\
+             }}\n\
+             trap on_term TERM\n\
+             touch '{}'\n\
+             while true; do\n\
+               sleep 0.05\n\
+             done\n",
+            ready_file.display(),
+        ),
+    );
+
+    let (shutdown, worker_task) = start_worker(
+        &mut control,
+        &admin_token,
+        &served.grpc_url,
+        "fuzz-cancel-worker",
+        &state_dir,
+        &git_root,
+        Some(garimpo_worker::options::BatchConfig {
+            backend: garimpo_worker::batch::BatchBackend::Local,
+            data_dir: data_dir.clone(),
+        }),
+        std::time::Duration::from_secs(3),
+    )
+    .await;
+
+    let (run, _) = trigger_fuzz_run(
+        &mut runs,
+        &admin_token,
+        &project.public_id,
+        &target.public_id,
+        TEST_HEAD_SHA,
+        serde_json::json!({
+            "command": [long_script.to_string_lossy()],
+            "duration_seconds": 60,
+        }),
+    )
+    .await;
+
+    wait_for_file(&ready_file, std::time::Duration::from_secs(15)).await;
+
+    let cancelled = runs
+        .cancel_run(bearer_request(
+            crate::proto::RunsServiceCancelRunRequest {
+                public_id: run.public_id.clone(),
+                reason: Some(crate::proto::RunCancelReasonChoice {
+                    reason: Some(crate::proto::run_cancel_reason_choice::Reason::UserRequested(())),
+                }),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(cancelled.run.as_ref().unwrap().state, i32::from(crate::proto::RunState::Cancelled));
+    assert_eq!(cancelled.jobs[0].state, i32::from(crate::proto::JobState::Cancelled));
+
+    let corpus_dir = data_dir.join("projects/fuzzdemo/corpus/cbor_reader");
+    let flushed_file = corpus_dir.join("flushed-on-term.bin");
+    wait_for_file(&flushed_file, std::time::Duration::from_secs(15)).await;
+    assert_eq!(std::fs::read(corpus_dir.join("before-cancel.bin")).unwrap(), b"before-cancel");
+    assert_eq!(std::fs::read(&flushed_file).unwrap(), b"flushed-on-term");
+
+    shutdown.cancel();
+    worker_task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_shutdown_stops_fuzz_gracefully_keeps_corpus_and_requeues_job() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, mut projects, mut runs, admin_token) = connect_control_plane(&served).await;
+
+    let (project, target) = setup_fuzz_project(&mut projects, &admin_token).await;
+    let temp = TempDir::new("shutdown-corpus");
+    let git_root = temp.path().join("git");
+    std::fs::create_dir_all(&git_root).unwrap();
+    let state_dir = temp.path().join("worker-state");
+    let data_dir = temp.path().join("worker-data");
+    let ready_file = temp.path().join("shutdown-ready");
+
+    let long_script = temp.path().join("fuzz-shutdown.sh");
+    write_executable(
+        &long_script,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             CORPUS=\"$GARIMPO_DATA_DIR/projects/$GARIMPO_PROJECT/corpus/$GARIMPO_TARGET\"\n\
+             mkdir -p \"$CORPUS\"\n\
+             on_term() {{\n\
+               printf 'flushed-on-shutdown' > \"$CORPUS/flushed-on-shutdown.bin\"\n\
+               exit 0\n\
+             }}\n\
+             trap on_term TERM\n\
+             touch '{}'\n\
+             while true; do\n\
+               sleep 0.05\n\
+             done\n",
+            ready_file.display(),
+        ),
+    );
+
+    let (shutdown, worker_task) = start_worker(
+        &mut control,
+        &admin_token,
+        &served.grpc_url,
+        "fuzz-shutdown-worker",
+        &state_dir,
+        &git_root,
+        Some(garimpo_worker::options::BatchConfig {
+            backend: garimpo_worker::batch::BatchBackend::Local,
+            data_dir: data_dir.clone(),
+        }),
+        std::time::Duration::from_secs(10),
+    )
+    .await;
+
+    let (run, _) = trigger_fuzz_run(
+        &mut runs,
+        &admin_token,
+        &project.public_id,
+        &target.public_id,
+        TEST_HEAD_SHA,
+        serde_json::json!({
+            "command": [long_script.to_string_lossy()],
+            "duration_seconds": 60,
+        }),
+    )
+    .await;
+
+    wait_for_file(&ready_file, std::time::Duration::from_secs(15)).await;
+    shutdown.cancel();
+    worker_task.await.unwrap().unwrap();
+
+    let corpus_dir = data_dir.join("projects/fuzzdemo/corpus/cbor_reader");
+    assert_eq!(
+        std::fs::read(corpus_dir.join("flushed-on-shutdown.bin")).unwrap(),
+        b"flushed-on-shutdown"
+    );
+
+    let after = runs
+        .get_run(bearer_request(
+            crate::proto::RunsServiceGetRunRequest { public_id: run.public_id },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(after.jobs[0].state, i32::from(crate::proto::JobState::Queued));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, mut projects, mut runs, admin_token) = connect_control_plane(&served).await;
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut worker_client = WorkerClient::new(channel);
+
+    let (project, target) = setup_fuzz_project(&mut projects, &admin_token).await;
+    let temp = TempDir::new("ci-first-and-concurrent");
+    let git_root = temp.path().join("git");
+    std::fs::create_dir_all(&git_root).unwrap();
+    let head_sha = create_local_bare_repo(&git_root, "lorenzolfm", "fuzzdemo");
+
+    let ready_file = temp.path().join("concurrent-fuzz-ready");
+    let long_script = temp.path().join("fuzz-long.sh");
+    write_executable(
+        &long_script,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             trap 'exit 0' TERM\n\
+             touch '{}'\n\
+             while true; do\n\
+               sleep 0.05\n\
+             done\n",
+            ready_file.display(),
+        ),
+    );
+
+    let (fuzz_run, _) = trigger_fuzz_run(
+        &mut runs,
+        &admin_token,
+        &project.public_id,
+        &target.public_id,
+        &head_sha,
+        serde_json::json!({
+            "command": [long_script.to_string_lossy()],
+            "duration_seconds": 60,
+        }),
+    )
+    .await;
+
+    let no_batch_state = temp.path().join("no-batch-worker-state");
+    let (no_batch_shutdown, no_batch_task) = start_worker(
+        &mut control,
+        &admin_token,
+        &served.grpc_url,
+        "ci-only-worker",
+        &no_batch_state,
+        &git_root,
+        None,
+        std::time::Duration::from_secs(10),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    let workers = control
+        .list_workers(bearer_request(
+            crate::proto::ListWorkersRequest { limit: Some(10) },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .workers;
+    let ci_only = workers.iter().find(|w| w.name == "ci-only-worker").unwrap();
+    assert!(!ci_only.capabilities.as_ref().unwrap().fuzz);
+    let fuzz_still_queued = runs
+        .get_run(bearer_request(
+            crate::proto::RunsServiceGetRunRequest { public_id: fuzz_run.public_id.clone() },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(fuzz_still_queued.jobs[0].state, i32::from(crate::proto::JobState::Queued));
+    assert_eq!(fuzz_still_queued.jobs[0].attempt, 0);
+    no_batch_shutdown.cancel();
+    no_batch_task.await.unwrap().unwrap();
+
+    let priority_ci_run = control
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput { base_sha: None },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: head_sha.clone(),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![
+                    crate::proto::NewJobInput {
+                        name: "ci-priority-1".to_owned(),
+                        kind: Some(crate::proto::JobKindInput {
+                            kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                        }),
+                        depends_on: Vec::new(),
+                        required_arch: Some(crate::proto::WorkerArchInput {
+                            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                        }),
+                        required_labels: vec!["homelab".to_owned()],
+                        spec_json: "{}".to_owned(),
+                        max_attempts: Some(1),
+                    },
+                    crate::proto::NewJobInput {
+                        name: "ci-priority-2".to_owned(),
+                        kind: Some(crate::proto::JobKindInput {
+                            kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                        }),
+                        depends_on: Vec::new(),
+                        required_arch: Some(crate::proto::WorkerArchInput {
+                            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                        }),
+                        required_labels: vec!["homelab".to_owned()],
+                        spec_json: "{}".to_owned(),
+                        max_attempts: Some(1),
+                    },
+                ],
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(priority_ci_run.jobs.len(), 2);
+
+    let priority_token = control
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: vec!["homelab".to_owned()],
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: Some("priority-probe".to_owned()),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let paired_probe = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: priority_token.token,
+            name: "priority-probe".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8_192,
+                disk_free_mib: 10_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: false,
+                nix_eval_jobs: false,
+                podman: false,
+                docker: false,
+                attic: false,
+                fuzz: true,
+            }),
+            labels: Vec::new(),
+            max_concurrency: 1,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let probe_bearer = paired_probe.bearer_token;
+
+    let first_lease = worker_client
+        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &probe_bearer))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("CI job must lease ahead of older fuzz job");
+    assert_eq!(first_lease.job.as_ref().unwrap().name, "ci-priority-1");
+
+    let blocked_while_ci_queued = worker_client
+        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &probe_bearer))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment;
+    assert!(
+        blocked_while_ci_queued.is_none(),
+        "must not lease fuzz job while a CI job is still queued"
+    );
+
+    control
+        .cancel_run(bearer_request(
+            crate::proto::CancelRunRequest {
+                run_id: priority_ci_run.run.as_ref().unwrap().id,
+                reason: Some(crate::proto::cancel_run_request::Reason::UserRequested(())),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap();
+    control
+        .revoke_worker(bearer_request(
+            crate::proto::RevokeWorkerRequest { worker_id: paired_probe.worker.unwrap().id },
+            &admin_token,
+        ))
+        .await
+        .unwrap();
+
+    let live_state = temp.path().join("live-worker-state");
+    let live_data = temp.path().join("live-worker-data");
+    let (live_shutdown, live_task) = start_worker(
+        &mut control,
+        &admin_token,
+        &served.grpc_url,
+        "fuzz-and-ci-worker",
+        &live_state,
+        &git_root,
+        Some(garimpo_worker::options::BatchConfig {
+            backend: garimpo_worker::batch::BatchBackend::Local,
+            data_dir: live_data,
+        }),
+        std::time::Duration::from_secs(3),
+    )
+    .await;
+
+    wait_for_file(&ready_file, std::time::Duration::from_secs(15)).await;
+
+    let ci_during_fuzz = control
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput { base_sha: None },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha,
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "ci-while-fuzzing".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: vec!["homelab".to_owned()],
+                    spec_json: "{}".to_owned(),
+                    max_attempts: Some(1),
+                }],
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let ci_run_id = ci_during_fuzz.run.unwrap().id;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let got = control
+            .get_run(bearer_request(
+                crate::proto::GetRunRequest { run_id: ci_run_id },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let state = crate::proto::RunState::try_from(got.run.unwrap().state).unwrap();
+        if state == crate::proto::RunState::Succeeded {
+            break;
+        }
+        assert_ne!(state, crate::proto::RunState::Failed);
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "CI job failed to lease and finish while fuzz job was running (state={state:?})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let fuzz_still_running = runs
+        .get_run(bearer_request(
+            crate::proto::RunsServiceGetRunRequest { public_id: fuzz_run.public_id.clone() },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(fuzz_still_running.jobs[0].state, i32::from(crate::proto::JobState::Running));
+
+    runs.cancel_run(bearer_request(
+        crate::proto::RunsServiceCancelRunRequest {
+            public_id: fuzz_run.public_id,
+            reason: Some(crate::proto::RunCancelReasonChoice {
+                reason: Some(crate::proto::run_cancel_reason_choice::Reason::UserRequested(())),
+            }),
+        },
+        &admin_token,
+    ))
+    .await
+    .unwrap();
+
+    live_shutdown.cancel();
+    live_task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_artifact_and_complete_job_enforce_payload_idempotency_and_size_bounds() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, mut projects, mut runs, admin_token) = connect_control_plane(&served).await;
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut worker_client = WorkerClient::new(channel);
+
+    let (project, target) = setup_fuzz_project(&mut projects, &admin_token).await;
+    let (_run, triggered_job) = trigger_fuzz_run(
+        &mut runs,
+        &admin_token,
+        &project.public_id,
+        &target.public_id,
+        TEST_HEAD_SHA,
+        serde_json::json!({
+            "image": null,
+            "binary": null,
+            "duration_seconds": null,
+            "seed_corpus_dir": null,
+        }),
+    )
+    .await;
+    let enriched_nulls: serde_json::Value = serde_json::from_str(&triggered_job.spec_json).unwrap();
+    assert_eq!(enriched_nulls["image"], "ghcr.io/lorenzolfm/fuzzdemo:latest");
+    assert_eq!(enriched_nulls["binary"], "/usr/local/bin/fuzz_cbor_reader");
+    assert_eq!(enriched_nulls["duration_seconds"], 30);
+    assert_eq!(enriched_nulls["seed_corpus_dir"], "/seeds/cbor_reader");
+
+    let token = control
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: vec!["homelab".to_owned()],
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: Some("bounds-probe".to_owned()),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: token.token,
+            name: "bounds-probe".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8_192,
+                disk_free_mib: 10_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: false,
+                nix_eval_jobs: false,
+                podman: false,
+                docker: false,
+                attic: false,
+                fuzz: true,
+            }),
+            labels: Vec::new(),
+            max_concurrency: 1,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let leased = worker_client
+        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    let job_id = leased.job.as_ref().unwrap().id;
+    let lease_id = leased.lease_id;
+    worker_client
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id,
+                lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    let payload = b"crash-bytes".to_vec();
+    let digest: [u8; 32] = sha2::Sha256::digest(&payload).into();
+    let metadata = crate::proto::UploadJobArtifactMetadata {
+        job_id,
+        lease_id,
+        kind: Some(crate::proto::ArtifactKindInput {
+            kind: Some(crate::proto::artifact_kind_input::Kind::Crash(())),
+        }),
+        relative_path: "projects/fuzzdemo/crashes/r1/sample".to_owned(),
+        size_bytes: u64::try_from(payload.len()).unwrap(),
+        sha256: digest.to_vec(),
+        metadata_json: "{}".to_owned(),
+        has_payload: false,
+    };
+
+    let created = worker_client
+        .upload_job_artifact(bearer_request(
+            tokio_stream::iter(vec![crate::proto::UploadJobArtifactRequest {
+                payload: Some(crate::proto::upload_job_artifact_request::Payload::Metadata(
+                    metadata.clone(),
+                )),
+            }]),
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        created.outcome,
+        Some(crate::proto::upload_job_artifact_response::Outcome::Created(()))
+    ));
+
+    let mut with_payload_meta = metadata.clone();
+    with_payload_meta.has_payload = true;
+    let mismatch_err = worker_client
+        .upload_job_artifact(bearer_request(
+            tokio_stream::iter(vec![
+                crate::proto::UploadJobArtifactRequest {
+                    payload: Some(crate::proto::upload_job_artifact_request::Payload::Metadata(
+                        with_payload_meta,
+                    )),
+                },
+                crate::proto::UploadJobArtifactRequest {
+                    payload: Some(crate::proto::upload_job_artifact_request::Payload::Chunk(
+                        payload.clone(),
+                    )),
+                },
+            ]),
+            &bearer,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(mismatch_err.code(), tonic::Code::AlreadyExists);
+
+    let oversized_chunk_meta = crate::proto::UploadJobArtifactMetadata {
+        relative_path: "projects/fuzzdemo/crashes/r1/oversized-chunk".to_owned(),
+        size_bytes: 1,
+        has_payload: true,
+        ..metadata
+    };
+    let overflow_err = worker_client
+        .upload_job_artifact(bearer_request(
+            tokio_stream::iter(vec![
+                crate::proto::UploadJobArtifactRequest {
+                    payload: Some(crate::proto::upload_job_artifact_request::Payload::Metadata(
+                        oversized_chunk_meta,
+                    )),
+                },
+                crate::proto::UploadJobArtifactRequest {
+                    payload: Some(crate::proto::upload_job_artifact_request::Payload::Chunk(
+                        b"too-many-bytes".to_vec(),
+                    )),
+                },
+            ]),
+            &bearer,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(overflow_err.code(), tonic::Code::InvalidArgument);
+
+    let huge_summary = format!("{{\"pad\":\"{}\"}}", "x".repeat(70_000));
+    let summary_err = worker_client
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+                stats: None,
+                summary_json: Some(huge_summary),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(summary_err.code(), tonic::Code::InvalidArgument);
+}

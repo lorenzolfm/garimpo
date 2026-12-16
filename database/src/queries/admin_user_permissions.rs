@@ -68,10 +68,11 @@ pub enum PermissionMethod {
     RunsGetRun,
     RunsListArtifacts,
     RunsAcknowledgeCrash,
+    RunsGetArtifactPayload,
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 36] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -107,6 +108,7 @@ impl PermissionMethod {
         Self::RunsGetRun,
         Self::RunsListArtifacts,
         Self::RunsAcknowledgeCrash,
+        Self::RunsGetArtifactPayload,
     ];
 
     #[must_use]
@@ -147,6 +149,7 @@ impl PermissionMethod {
             Self::RunsGetRun => "RunsService/GetRun",
             Self::RunsListArtifacts => "RunsService/ListArtifacts",
             Self::RunsAcknowledgeCrash => "RunsService/AcknowledgeCrash",
+            Self::RunsGetArtifactPayload => "RunsService/GetArtifactPayload",
         }
     }
 
@@ -190,6 +193,7 @@ impl PermissionMethod {
             Self::RunsGetRun => "/garimpo.v1.RunsService/GetRun",
             Self::RunsListArtifacts => "/garimpo.v1.RunsService/ListArtifacts",
             Self::RunsAcknowledgeCrash => "/garimpo.v1.RunsService/AcknowledgeCrash",
+            Self::RunsGetArtifactPayload => "/garimpo.v1.RunsService/GetArtifactPayload",
         }
     }
 

@@ -242,7 +242,10 @@ impl Permission {
     pub const RUNS_ACKNOWLEDGE_CRASH: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::RunsAcknowledgeCrash);
 
-    pub const CONTROL_PLANE: [Self; 30] = [
+    pub const RUNS_GET_ARTIFACT_PAYLOAD: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::RunsGetArtifactPayload);
+
+    pub const CONTROL_PLANE: [Self; 31] = [
         Self::CONTROL_CREATE_PAIRING_TOKEN,
         Self::CONTROL_LIST_WORKERS,
         Self::CONTROL_UPDATE_WORKER,
@@ -273,6 +276,7 @@ impl Permission {
         Self::RUNS_GET_RUN,
         Self::RUNS_LIST_ARTIFACTS,
         Self::RUNS_ACKNOWLEDGE_CRASH,
+        Self::RUNS_GET_ARTIFACT_PAYLOAD,
     ];
 
     #[must_use]
