@@ -74,6 +74,17 @@ To trust a GitHub App, include its full login (for example, `github-actions[bot]
 `GITHUB_TRUSTED_SENDERS` and the project's `trusted_authors`. The login `github-actions` names a
 different account. Repository owners still use ordinary GitHub logins.
 
+Before rolling back to a version without App support, remove bot entries from
+`GITHUB_TRUSTED_SENDERS` and update all affected projects while the current version is running.
+Keep at least one approved ordinary login in each restricted list. Reconcile Git-managed projects
+and update API-managed projects. Disabling a project alone leaves its trust list in the database.
+The old constraint requires this query to return no rows, including for disabled projects.
+
+```sql
+SELECT slug FROM projects
+WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%[bot]');
+```
+
 | Section | Field | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
 | `[defaults]` | `installation_id` | No | Auto-resolved | Optional fallback GitHub App installation ID for all projects. When omitted (and not set per project), resolved via `GET /repos/{owner}/{repo}/installation`. |

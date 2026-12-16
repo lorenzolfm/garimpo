@@ -3695,6 +3695,53 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
 }
 
 #[tokio::test]
+async fn domain_project_accepts_bot_authors_but_requires_a_login_for_the_owner() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut projects = crate::proto::projects_service_client::ProjectsServiceClient::connect(
+        served.grpc_url.clone(),
+    )
+    .await
+    .unwrap();
+    let request = |owner: &str, author: &str| crate::proto::UpsertDomainProjectRequest {
+        slug: "garimpo".to_owned(),
+        github_owner: owner.to_owned(),
+        github_repo: "garimpo".to_owned(),
+        github_repo_id: REPO_ID,
+        installation_id: INSTALLATION_ID,
+        default_branch: "main".to_owned(),
+        visibility: Some(crate::proto::ProjectVisibilityChoice {
+            visibility: Some(crate::proto::project_visibility_choice::Visibility::Public(())),
+        }),
+        trust_policy: Some(crate::proto::TrustPolicyChoice {
+            policy: Some(crate::proto::trust_policy_choice::Policy::TrustedAuthorsOnly(
+                crate::proto::TrustedAuthorsPolicy {
+                    trusted_authors: vec![author.to_owned()],
+                    allow_forks: false,
+                },
+            )),
+        }),
+        enabled: true,
+        ..Default::default()
+    };
+    let bot = "github-actions[bot]";
+    let owner = "lorenzolfm";
+    for invalid in [request(bot, owner), request(owner, "app[bot][bot]")] {
+        let error = projects.upsert_domain_project(invalid).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    }
+    let project = projects
+        .upsert_domain_project(request(owner, bot))
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+    assert_eq!(project.trusted_authors, [bot]);
+    assert!(project.trusted_authors_only);
+    assert!(!project.allow_forks);
+}
+
+#[tokio::test]
 async fn trusted_bot_queues_push_and_same_repo_pr_but_cannot_trigger_fork_runs() {
     let bot = "google-labs-stitch[bot]";
     let senders = "google-labs-stitch[bot],github-actions".parse().unwrap();
