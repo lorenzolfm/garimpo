@@ -212,13 +212,13 @@ export function authMetadata(token: string): Metadata {
   return metadata;
 }
 
-export function isServiceError(error: unknown): error is ServiceError {
+export function isServiceError(error: unknown): error is { code: grpcStatus; details?: string } {
   return (
     typeof error === "object" &&
     error !== null &&
     "code" in error &&
-    typeof (error as { code: unknown }).code === "number" &&
-    (error instanceof Error || "details" in error)
+    typeof error.code === "number" &&
+    ("details" in error ? typeof error.details === "string" : error instanceof Error)
   );
 }
 
@@ -289,7 +289,7 @@ export function describeGrpcError(
   }
   if (isServiceError(error)) {
     const code = error.code;
-    const rawMessage = error.details || error.message || "";
+    const rawMessage = error.details ?? "";
     const message = sanitizeGrpcMessage(code, rawMessage, service);
     if (
       (!CLIENT_SAFE_STATUS_CODES.has(code) && !SAFE_UNAVAILABLE_MESSAGES.has(rawMessage)) ||

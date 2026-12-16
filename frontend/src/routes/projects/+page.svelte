@@ -392,8 +392,9 @@
       </div>
 
       <p class="text-xs text-fg-muted">
-        Repository ID is resolved automatically from GitHub for public repositories. Saved with the
-        trust policy "trusted authors only: the owner, no forks".
+        For new projects, enter the GitHub App installation ID under Advanced. Public repository IDs
+        are looked up automatically. Enter private repository IDs manually. Saved with the trust
+        policy "trusted authors only: the owner, no forks".
       </p>
 
       <details class="border-t border-zinc-800/80 pt-3" open={showAdvanced}>

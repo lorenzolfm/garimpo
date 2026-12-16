@@ -42,7 +42,7 @@ import {
   isServiceError,
   unary,
 } from "$lib/server/grpc";
-import { status as GrpcStatus, type ServiceError } from "@grpc/grpc-js";
+import { status as GrpcStatus } from "@grpc/grpc-js";
 
 export const MANUAL_JOB_NAME = "nix-eval";
 export const PROJECTS_LIMIT = 200;
@@ -146,12 +146,10 @@ export function parseId(raw: string | null | undefined): bigint | null {
   return value <= INT64_MAX ? value : null;
 }
 
-export function isGrpcError(caught: unknown): caught is ServiceError {
-  return isServiceError(caught);
-}
+export { isServiceError as isGrpcError };
 
 export function grpcCode(caught: unknown): GrpcStatus | null {
-  return isGrpcError(caught) ? caught.code : null;
+  return isServiceError(caught) ? caught.code : null;
 }
 
 export function grpcProblem(caught: unknown): string {
@@ -202,25 +200,25 @@ export function parseCommit(raw: string): string | null {
 export type ResolvedCommit = { ok: true; sha: string } | { ok: false; problem: string };
 export type ResolvedRepoId = { ok: true; repoId: bigint } | { ok: false; problem: string };
 
-function githubHeaders(accept: string): { headers: Record<string, string>; hasToken: boolean } {
-  const headers: Record<string, string> = {
+function githubHeaders(accept: string): Record<string, string> {
+  return {
     accept,
     "x-github-api-version": "2022-11-28",
     "user-agent": "garimpo-web",
   };
+}
+
+export async function resolveCommit(project: Project, branch: string): Promise<ResolvedCommit> {
+  const headers = githubHeaders("application/vnd.github.sha");
   const token = env.GARIMPO_GITHUB_TOKEN?.trim();
   const hasToken = token !== undefined && token.length > 0;
   if (hasToken) {
     headers.authorization = `Bearer ${token}`;
   }
-  return { headers, hasToken };
-}
 
-export async function resolveCommit(project: Project, branch: string): Promise<ResolvedCommit> {
   const url =
     `${GITHUB_API}/repos/${encodeURIComponent(project.githubOwner)}/` +
     `${encodeURIComponent(project.githubRepo)}/commits/${encodeURIComponent(branch)}`;
-  const { headers, hasToken } = githubHeaders("application/vnd.github.sha");
   let response: Response;
   try {
     response = await fetch(url, { headers, signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) });
@@ -264,7 +262,13 @@ export async function resolveCommit(project: Project, branch: string): Promise<R
         "Try again or paste a 40-character commit SHA.",
     };
   }
-  const sha = parseCommit(await response.text());
+  let sha: string | null;
+  try {
+    sha = parseCommit(await response.text());
+  } catch (caught) {
+    console.error("Reading the GitHub commit SHA failed:", caught);
+    sha = null;
+  }
   if (sha === null) {
     return {
       ok: false,
@@ -278,10 +282,14 @@ export async function resolveCommit(project: Project, branch: string): Promise<R
 
 export async function resolveGitHubRepoId(owner: string, repo: string): Promise<ResolvedRepoId> {
   const url = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
-  const { headers, hasToken } = githubHeaders("application/vnd.github+json");
+  const headers = githubHeaders("application/vnd.github+json");
   let response: Response;
   try {
-    response = await fetch(url, { headers, signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) });
+    response = await fetch(url, {
+      headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+    });
   } catch (caught) {
     console.error(`Looking up GitHub repository ${owner}/${repo} failed:`, caught);
     return {
@@ -292,10 +300,7 @@ export async function resolveGitHubRepoId(owner: string, repo: string): Promise<
     };
   }
   if (!response.ok) {
-    console.error(
-      `GitHub repo lookup answered ${response.status} for ${owner}/${repo} ` +
-        `(GARIMPO_GITHUB_TOKEN ${hasToken ? "configured" : "not configured"})`,
-    );
+    console.error(`GitHub repo lookup answered ${response.status} for ${owner}/${repo}`);
     return {
       ok: false,
       problem:
@@ -304,8 +309,15 @@ export async function resolveGitHubRepoId(owner: string, repo: string): Promise<
     };
   }
   try {
-    const body = (await response.json()) as { id?: unknown };
-    if (typeof body.id !== "number" || !Number.isSafeInteger(body.id) || body.id <= 0) {
+    const body: unknown = await response.json();
+    if (
+      typeof body !== "object" ||
+      body === null ||
+      !("id" in body) ||
+      typeof body.id !== "number" ||
+      !Number.isSafeInteger(body.id) ||
+      body.id <= 0
+    ) {
       return {
         ok: false,
         problem:

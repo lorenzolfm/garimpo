@@ -339,14 +339,16 @@ export const actions: Actions = {
       try {
         const existing = await listProjects();
         const ownerLower = owner.toLowerCase();
+        const repoLower = repo.toLowerCase();
         const match = existing.find(
           (candidate) =>
-            candidate.installationId !== undefined &&
-            (candidate.slug === slug || candidate.githubOwner.toLowerCase() === ownerLower),
+            candidate.githubRepoId === repoId &&
+            candidate.githubOwner.toLowerCase() === ownerLower &&
+            candidate.githubRepo.toLowerCase() === repoLower,
         );
         installationId = match?.installationId ?? null;
       } catch (caught) {
-        console.error("ListProjects while inferring installationId failed:", caught);
+        return upsertFail(502, values, grpcProblem(caught), true);
       }
       if (installationId === null) {
         return upsertFail(

@@ -11,8 +11,6 @@ let render;
 let grpc;
 /** @type {typeof import("../src/lib/server/ci")} */
 let ci;
-/** @type {Record<string, string | undefined>} */
-let privateEnv;
 /** @type {typeof import("../src/lib/labels")} */
 let labels;
 /** @type {typeof import("../src/lib/runs")} */
@@ -27,6 +25,10 @@ let runDetailPage;
 let adminPage;
 
 before(async () => {
+  process.env.NODE_ENV = "production";
+  delete process.env.GARIMPO_RUN_ACTOR;
+  process.env.GARIMPO_GITHUB_TOKEN = "test-token";
+  process.env.GARIMPO_GRPC_URL = "127.0.0.1:50051";
   vite = await createServer({
     logLevel: "error",
     server: { middlewareMode: true, hmr: false },
@@ -35,7 +37,6 @@ before(async () => {
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   grpc = /** @type {typeof grpc} */ (await vite.ssrLoadModule("/src/lib/server/grpc.ts"));
   ci = /** @type {typeof ci} */ (await vite.ssrLoadModule("/src/lib/server/ci.ts"));
-  ({ env: privateEnv } = await vite.ssrLoadModule("$env/dynamic/private"));
   labels = /** @type {typeof labels} */ (await vite.ssrLoadModule("/src/lib/labels.ts"));
   runsLib = /** @type {typeof runsLib} */ (await vite.ssrLoadModule("/src/lib/runs.ts"));
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
@@ -72,6 +73,14 @@ describe("unified gRPC error sanitization", () => {
     assert.equal(ci.grpcProblem(unexpected), "An unexpected error occurred. Please try again.");
   });
 
+  it("rejects malformed details and never substitutes an exception message", () => {
+    const code = grpcStatus.INVALID_ARGUMENT;
+    const fallback = "An unexpected error occurred. Please try again.";
+    assert.equal(ci.grpcProblem({ code, details: { internal: true } }), fallback);
+    assert.equal(ci.grpcProblem(Object.assign(new Error("internal"), { code })), fallback);
+    assert.equal(ci.grpcProblem({ code, details: "", message: "internal" }), fallback);
+  });
+
   it("uses control-plane phrasing for UNAVAILABLE and DEADLINE_EXCEEDED in grpcProblem", () => {
     const unavailable = Object.assign(new Error("14 UNAVAILABLE: connect ECONNREFUSED"), {
       code: grpcStatus.UNAVAILABLE,
@@ -90,54 +99,61 @@ describe("unified gRPC error sanitization", () => {
   });
 
   it("never exposes GARIMPO_RUN_ACTOR or NODE_ENV when runActor fails in production", () => {
-    const prevNodeEnv = privateEnv.NODE_ENV;
-    const prevActor = privateEnv.GARIMPO_RUN_ACTOR;
-    try {
-      privateEnv.NODE_ENV = "production";
-      delete privateEnv.GARIMPO_RUN_ACTOR;
-      assert.throws(
-        () => ci.runActor(),
-        (caught) => {
-          const userMessage = ci.grpcProblem(caught);
-          assert.doesNotMatch(userMessage, /GARIMPO_RUN_ACTOR|NODE_ENV/);
-          assert.match(userMessage, /server configuration/i);
-          return true;
-        },
-      );
-    } finally {
-      if (prevNodeEnv === undefined) {
-        delete privateEnv.NODE_ENV;
-      } else {
-        privateEnv.NODE_ENV = prevNodeEnv;
-      }
-      if (prevActor !== undefined) {
-        privateEnv.GARIMPO_RUN_ACTOR = prevActor;
-      }
+    assert.throws(
+      () => ci.runActor(),
+      (caught) => {
+        const userMessage = ci.grpcProblem(caught);
+        assert.doesNotMatch(userMessage, /GARIMPO_RUN_ACTOR|NODE_ENV/);
+        assert.match(userMessage, /server configuration/i);
+        return true;
+      },
+    );
+  });
+
+  it("omits GARIMPO_GITHUB_TOKEN on GitHub 404 in resolveCommit", async (t) => {
+    const request = t.mock.method(
+      globalThis,
+      "fetch",
+      async () => new Response("Not Found", { status: 404 }),
+    );
+    const { Project } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    const project = Project.create({ githubOwner: "owner", githubRepo: "repo" });
+    const result = await ci.resolveCommit(project, "release");
+    const headers = new Headers(request.mock.calls[0].arguments[1]?.headers);
+    assert.equal(headers.get("authorization"), "Bearer test-token");
+    assert.equal(result.ok, false);
+    if (!result.ok) {
+      assert.doesNotMatch(result.problem, /GARIMPO_GITHUB_TOKEN|test-token/);
+      assert.match(result.problem, /Could not find branch 'release' on GitHub/);
+      assert.match(result.problem, /40-character commit SHA/);
     }
   });
 
-  it("omits GARIMPO_GITHUB_TOKEN on GitHub 404 in resolveCommit", async () => {
-    const originalFetch = globalThis.fetch;
-    const prevToken = privateEnv.GARIMPO_GITHUB_TOKEN;
-    try {
-      delete privateEnv.GARIMPO_GITHUB_TOKEN;
-      globalThis.fetch = async () => new Response("Not Found", { status: 404 });
-      const result = await ci.resolveCommit(
-        /** @type {any} */ ({ githubOwner: "lorenzolfm", githubRepo: "garimpo-docs" }),
-        "release",
-      );
-      assert.equal(result.ok, false);
-      if (!result.ok) {
-        assert.doesNotMatch(result.problem, /GARIMPO_GITHUB_TOKEN/);
-        assert.match(result.problem, /Could not find branch 'release' on GitHub/);
-        assert.match(result.problem, /40-character commit SHA/);
-      }
-    } finally {
-      globalThis.fetch = originalFetch;
-      if (prevToken !== undefined) {
-        privateEnv.GARIMPO_GITHUB_TOKEN = prevToken;
-      }
+  it("handles interrupted GitHub response bodies with commit recovery guidance", async (t) => {
+    const response = new Response("unreadable");
+    t.mock.method(response, "text", async () => {
+      throw new Error("connection lost");
+    });
+    t.mock.method(globalThis, "fetch", async () => response);
+    const { Project } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    const project = Project.create({ githubOwner: "owner", githubRepo: "repo" });
+    const result = await ci.resolveCommit(project, "main");
+    assert.equal(result.ok, false);
+    if (!result.ok) {
+      assert.match(result.problem, /40-character commit SHA/);
+      assert.doesNotMatch(result.problem, /connection lost/);
     }
+  });
+
+  it("keeps public ID lookups anonymous and rejects unsafe IDs", async (t) => {
+    const request = t.mock.method(globalThis, "fetch", async () =>
+      Response.json({ id: Number.MAX_SAFE_INTEGER + 1 }),
+    );
+    const result = await ci.resolveGitHubRepoId("owner", "repo");
+    assert.equal(result.ok, false);
+    const options = request.mock.calls[0].arguments[1];
+    assert.equal(options?.redirect, "error");
+    assert.equal(new Headers(options?.headers).has("authorization"), false);
   });
 
   it("resolves public GitHub repository IDs automatically and fails safely on 404", async () => {
@@ -164,6 +180,61 @@ describe("unified gRPC error sanitization", () => {
   });
 });
 
+describe("project installation selection", () => {
+  it("only reuses the installation of the same repository", async (t) => {
+    const { actions } = await vite.ssrLoadModule("/src/routes/projects/+page.server.ts");
+    const client = grpc.control();
+    const project = {
+      slug: "example",
+      githubOwner: "Owner",
+      githubRepo: "Repo",
+      githubRepoId: 100n,
+      installationId: 42n,
+    };
+    /** @param {unknown[]} args */
+    function list(...args) {
+      const reply = args.at(-1);
+      assert.ok(typeof reply === "function");
+      reply(null, { projects: [project] });
+    }
+    t.mock.method(client, "listProjects", list);
+    /**
+     * @param {import("../src/lib/proto/garimpo/v1/control").UpsertProjectRequest} _request
+     * @param {unknown[]} args
+     */
+    function save(_request, ...args) {
+      const reply = args.at(-1);
+      assert.ok(typeof reply === "function");
+      reply(null, { project });
+    }
+    const write = t.mock.method(client, "upsertProject", save);
+    const fields = new URLSearchParams({
+      slug: "example",
+      owner: "other",
+      repo: "repo",
+      repoId: "100",
+    });
+    const submit = () =>
+      actions.upsert({
+        request: new Request("http://localhost/projects", { method: "POST", body: fields }),
+      });
+    const transfer = await submit();
+    assert.equal(transfer.status, 400);
+    assert.equal(transfer.data.advancedNeeded, true);
+    fields.set("owner", "owner");
+    fields.set("repoId", "101");
+    const replaced = await submit();
+    assert.equal(replaced.status, 400);
+    assert.equal(write.mock.callCount(), 0);
+    fields.set("repoId", "100");
+    await assert.rejects(submit(), { status: 303, location: "/projects" });
+    assert.equal(write.mock.calls[0].arguments[0].installationId, 42n);
+    fields.set("installationId", "55");
+    await assert.rejects(submit(), { status: 303, location: "/projects" });
+    assert.equal(write.mock.calls[1].arguments[0].installationId, 55n);
+  });
+});
+
 describe("display-label and permission-label catalog", () => {
   it("maps all run, job, trigger, cancel, os, and arch enums to readable labels", () => {
     assert.equal(labels.runStateLabel("pending"), "Pending");
@@ -180,6 +251,9 @@ describe("display-label and permission-label catalog", () => {
 
   it("falls back safely for unknown(N) and future enum values", () => {
     assert.equal(labels.jobStateLabel("unknown(99)"), "Unknown");
+    assert.equal(labels.jobStateLabel("unknown(-1)"), "Unknown");
+    assert.equal(labels.runStateLabel("constructor"), "Constructor");
+    assert.equal(labels.permissionLabel("constructor"), "Constructor");
     assert.equal(labels.runStateLabel("awaiting_approval"), "Awaiting approval");
     assert.equal(labels.workerOsLabel("unknown(7)"), "Unknown");
   });

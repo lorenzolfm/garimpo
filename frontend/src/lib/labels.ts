@@ -1,4 +1,16 @@
-const RUN_STATE_LABELS: Record<string, string> = {
+import { isPermissionedAdminMethod, type PermissionedAdminMethod } from "./permissions";
+import type {
+  JobState,
+  RunCancelReason,
+  RunState,
+  RunTriggerEvent,
+  WorkerArch,
+  WorkerOs,
+} from "./proto/garimpo/v1/types";
+
+type EnumLabels<T> = Record<Lowercase<keyof T & string>, string>;
+
+const RUN_STATE_LABELS: EnumLabels<typeof RunState> = {
   unspecified: "Unknown",
   pending: "Pending",
   running: "Running",
@@ -7,7 +19,7 @@ const RUN_STATE_LABELS: Record<string, string> = {
   cancelled: "Cancelled",
 };
 
-const JOB_STATE_LABELS: Record<string, string> = {
+const JOB_STATE_LABELS: EnumLabels<typeof JobState> = {
   unspecified: "Unknown",
   queued: "Queued",
   leased: "Leased",
@@ -23,7 +35,7 @@ const JOB_STATE_LABELS: Record<string, string> = {
   preempted: "Preempted",
 };
 
-const RUN_TRIGGER_LABELS: Record<string, string> = {
+const RUN_TRIGGER_LABELS: EnumLabels<typeof RunTriggerEvent> = {
   unspecified: "Unknown",
   push: "Push",
   pull_request: "Pull request",
@@ -32,7 +44,7 @@ const RUN_TRIGGER_LABELS: Record<string, string> = {
   idle: "Idle",
 };
 
-const RUN_CANCEL_REASON_LABELS: Record<string, string> = {
+const RUN_CANCEL_REASON_LABELS: EnumLabels<typeof RunCancelReason> = {
   unspecified: "Unspecified",
   user_requested: "User requested",
   superseded: "Superseded",
@@ -40,20 +52,20 @@ const RUN_CANCEL_REASON_LABELS: Record<string, string> = {
   untrusted: "Untrusted author",
 };
 
-const WORKER_OS_LABELS: Record<string, string> = {
+const WORKER_OS_LABELS: EnumLabels<typeof WorkerOs> = {
   unspecified: "Unknown",
   linux: "Linux",
   darwin: "macOS",
 };
 
-const WORKER_ARCH_LABELS: Record<string, string> = {
+const WORKER_ARCH_LABELS: EnumLabels<typeof WorkerArch> = {
   unspecified: "Unknown",
   x86_64: "x86-64",
   aarch64: "ARM64",
   i686: "x86",
 };
 
-const PERMISSION_LABELS: Record<string, string> = {
+const PERMISSION_LABELS: Record<PermissionedAdminMethod, string> = {
   "/garimpo.admin.v1.AdminService/SetCronEnabled": "Toggle background crons",
   "/garimpo.admin.v1.AdminService/ListCrons": "View background crons",
   "/garimpo.admin.v1.AdminService/ListPermissions": "View admin permissions",
@@ -61,7 +73,7 @@ const PERMISSION_LABELS: Record<string, string> = {
   "/garimpo.admin.v1.AdminService/RevokePermission": "Revoke admin permissions",
 };
 
-const UNKNOWN_ENUM_PATTERN = /^unknown\(\d+\)$/i;
+const UNKNOWN_ENUM_PATTERN = /^unknown\(-?\d+\)$/i;
 
 function sentenceCaseWords(raw: string): string {
   const words = raw
@@ -89,7 +101,7 @@ function lookupEnumLabel(table: Record<string, string>, raw: string): string {
   if (key.length === 0 || UNKNOWN_ENUM_PATTERN.test(key)) {
     return "Unknown";
   }
-  return table[key] ?? sentenceCaseWords(key);
+  return Object.hasOwn(table, key) ? table[key] : sentenceCaseWords(key);
 }
 
 export function runStateLabel(state: string): string {
@@ -121,9 +133,8 @@ export function permissionLabel(method: string): string {
   if (trimmed.length === 0) {
     return "Unknown permission";
   }
-  const known = PERMISSION_LABELS[trimmed];
-  if (known !== undefined) {
-    return known;
+  if (isPermissionedAdminMethod(trimmed)) {
+    return PERMISSION_LABELS[trimmed];
   }
   const segment =
     trimmed
