@@ -369,7 +369,7 @@
         bind:value={lookupInput}
         placeholder={data.selfPublicId}
         class="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs
-               text-zinc-100 placeholder:text-fg-muted focus:border-amber-400/60 focus:outline-none
+               text-zinc-100 placeholder:text-fg-muted focus:border-amber-400/60
                sm:w-96"
       />
       <button
@@ -633,7 +633,7 @@
           id="rpc-method"
           bind:value={selectedMethod}
           class="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs
-                 text-zinc-100 focus:border-amber-400/60 focus:outline-none"
+                 text-zinc-100 focus:border-amber-400/60"
         >
           {#each PERMISSIONED_ADMIN_METHODS as method (method)}
             <option value={method}>{shortRpcName(method)} &mdash; AdminService</option>
@@ -674,7 +674,7 @@
                 nowTick = Date.now();
               }}
               class="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono
-                     text-xs text-zinc-100 focus:border-amber-400/60 focus:outline-none"
+                     text-xs text-zinc-100 focus:border-amber-400/60"
             />
           </div>
         {/if}

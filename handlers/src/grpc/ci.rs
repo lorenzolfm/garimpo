@@ -1397,11 +1397,6 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 } => Ok(tonic::Response::new(crate::proto::ReportEvalJobsResponse {
                     jobs: jobs.iter().map(proto_job).collect(),
                 })),
-                database::queries::ci_runs::ReportEvalJobsOutcome::Superseded { .. } => {
-                    Ok(tonic::Response::new(crate::proto::ReportEvalJobsResponse {
-                        jobs: Vec::new(),
-                    }))
-                },
                 database::queries::ci_runs::ReportEvalJobsOutcome::StaleLease => {
                     Err(tonic::Status::failed_precondition("stale or inactive eval job lease"))
                 },

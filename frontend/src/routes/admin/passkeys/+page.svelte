@@ -1,7 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { invalidateAll } from "$app/navigation";
-  import { AlertBanner } from "$lib/components/ui";
+  import { AlertBanner, FormField, SelectField, TextInput } from "$lib/components/ui";
   import { formatTimestamp, shortId } from "$lib/format";
   import {
     createPasskeyCredential,
@@ -267,63 +267,54 @@
               >
                 <input type="hidden" name="credentialId" value={passkey.credentialId} />
 
-                <div class="space-y-1">
-                  <label
-                    for={`rm-pwd-${passkey.credentialId}`}
-                    class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-                  >
-                    Current Password
-                  </label>
-                  <input
+                <FormField
+                  for={`rm-pwd-${passkey.credentialId}`}
+                  label="Current Password"
+                  density="sm"
+                >
+                  <TextInput
                     id={`rm-pwd-${passkey.credentialId}`}
                     name="password"
                     type="password"
+                    size="sm"
                     required
                     autocomplete="current-password"
-                    class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm
-                           text-zinc-100 focus:border-amber-400 focus:outline-none"
                   />
-                </div>
+                </FormField>
 
                 <div class="grid gap-3 sm:grid-cols-2">
-                  <div class="space-y-1">
-                    <label
-                      for={`rm-sf-kind-${passkey.credentialId}`}
-                      class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-                    >
-                      Second Factor
-                    </label>
-                    <select
+                  <FormField
+                    for={`rm-sf-kind-${passkey.credentialId}`}
+                    label="Second Factor"
+                    density="sm"
+                  >
+                    <SelectField
                       id={`rm-sf-kind-${passkey.credentialId}`}
                       name="secondFactorKind"
+                      size="sm"
                       bind:value={removeSecondFactorKind}
-                      class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm
-                             text-zinc-100 focus:border-amber-400 focus:outline-none"
                     >
                       <option value="none">None</option>
                       <option value="totp">Authenticator code (TOTP)</option>
                       <option value="recovery">One-time recovery code</option>
-                    </select>
-                  </div>
+                    </SelectField>
+                  </FormField>
 
                   {#if removeSecondFactorKind !== "none"}
-                    <div class="space-y-1">
-                      <label
-                        for={`rm-sf-code-${passkey.credentialId}`}
-                        class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-                      >
-                        {removeSecondFactorKind === "totp" ? "TOTP code" : "Recovery code"}
-                      </label>
-                      <input
+                    <FormField
+                      for={`rm-sf-code-${passkey.credentialId}`}
+                      label={removeSecondFactorKind === "totp" ? "TOTP code" : "Recovery code"}
+                      density="sm"
+                    >
+                      <TextInput
                         id={`rm-sf-code-${passkey.credentialId}`}
                         name="secondFactorCode"
                         type="text"
+                        size="sm"
+                        mono
                         required
-                        class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-1.5
-                               font-mono text-sm text-zinc-100 focus:border-amber-400
-                               focus:outline-none"
                       />
-                    </div>
+                    </FormField>
                   {/if}
                 </div>
 
@@ -377,104 +368,60 @@
       {/if}
 
       <form onsubmit={handleAddPasskey} class="space-y-4">
-        <div class="space-y-1.5">
-          <label
-            for="passkeyName"
-            class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-          >
-            Passkey Name
-          </label>
-          <input
+        <FormField for="passkeyName" label="Passkey Name">
+          <TextInput
             id="passkeyName"
             type="text"
             required
-            maxlength="64"
+            maxlength={64}
             bind:value={passkeyName}
             placeholder="YubiKey 5C / Laptop"
-            class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm
-                   text-zinc-100 placeholder:text-fg-muted focus:border-amber-400
-                   focus:outline-none"
           />
-        </div>
+        </FormField>
 
         {#if data.passkeys.ok && data.passkeys.items.length > 0}
-          <div class="space-y-1.5">
-            <label
-              for="stepUpKind"
-              class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-            >
-              Confirm With
-            </label>
-            <select
-              id="stepUpKind"
-              bind:value={stepUpKind}
-              class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm
-                     text-zinc-100 focus:border-amber-400 focus:outline-none"
-            >
+          <FormField for="stepUpKind" label="Confirm With">
+            <SelectField id="stepUpKind" bind:value={stepUpKind}>
               <option value="password">Password (and TOTP if enabled)</option>
               <option value="passkey">Existing passkey</option>
-            </select>
-          </div>
+            </SelectField>
+          </FormField>
         {/if}
 
         {#if stepUpKind === "password"}
-          <div class="space-y-1.5">
-            <label
-              for="addPassword"
-              class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-            >
-              Current Password
-            </label>
-            <input
+          <FormField for="addPassword" label="Current Password">
+            <TextInput
               id="addPassword"
               type="password"
               required
               autocomplete="current-password"
               bind:value={addPassword}
-              class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm
-                     text-zinc-100 focus:border-amber-400 focus:outline-none"
             />
-          </div>
+          </FormField>
 
           <div class="grid gap-4 sm:grid-cols-2">
-            <div class="space-y-1.5">
-              <label
-                for="addSecondFactorKind"
-                class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-              >
-                Second Factor
-              </label>
-              <select
-                id="addSecondFactorKind"
-                bind:value={addSecondFactorKind}
-                class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm
-                       text-zinc-100 focus:border-amber-400 focus:outline-none"
-              >
+            <FormField for="addSecondFactorKind" label="Second Factor">
+              <SelectField id="addSecondFactorKind" bind:value={addSecondFactorKind}>
                 <option value="none">None</option>
                 <option value="totp">Authenticator code (TOTP)</option>
                 <option value="recovery">One-time recovery code</option>
-              </select>
-            </div>
+              </SelectField>
+            </FormField>
 
             {#if addSecondFactorKind !== "none"}
-              <div class="space-y-1.5">
-                <label
-                  for="addSecondFactorCode"
-                  class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-                >
-                  {addSecondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
-                </label>
-                <input
+              <FormField
+                for="addSecondFactorCode"
+                label={addSecondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
+              >
+                <TextInput
                   id="addSecondFactorCode"
                   type="text"
                   required
+                  mono
                   bind:value={addSecondFactorCode}
                   placeholder={addSecondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
-                  class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono
-                         text-sm text-zinc-100 placeholder:text-fg-muted focus:border-amber-400
-                         focus:outline-none"
                 />
-              </div>
+              </FormField>
             {/if}
           </div>
         {/if}
