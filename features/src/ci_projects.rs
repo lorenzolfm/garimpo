@@ -652,7 +652,15 @@ pub async fn upsert_project(
 ) -> Result<database::queries::ci_projects::UpsertProjectOutcome, database::Error> {
     let input = input.clone();
     pool.write(async move |connection| {
-        database::queries::ci_projects::upsert_project(connection, &input).await
+        let outcome = database::queries::ci_projects::upsert_project(connection, &input).await?;
+        if let database::queries::ci_projects::UpsertProjectOutcome::Upserted(ref project) = outcome
+            && project.enabled
+            && project.installation_id.is_some()
+            && !database::queries::projects::has_synced_config(connection, project.id).await?
+        {
+            crate::github::enqueue_project_config_sync_if_absent(connection, project.id).await?;
+        }
+        Ok(outcome)
     })
     .await
 }

@@ -6,6 +6,7 @@ use diesel::query_dsl::QueryDsl as _;
 
 pub const LIST_LIMIT_MAX: u16 = 100;
 pub const TARGETS_PER_PROJECT_MAX: u16 = 128;
+pub const CONFIG_SYNC_SCAN_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(256).unwrap();
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
@@ -266,6 +267,32 @@ pub async fn get_by_slug(
         .filter(crate::schema::projects::slug.eq(slug))
         .select(ProjectRow::as_select())
         .load_at_most_one(connection)
+        .await
+}
+
+pub async fn has_synced_config(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+) -> Result<bool, crate::Error> {
+    let found: Option<crate::types::ProjectId> = crate::schema::projects::table
+        .filter(crate::schema::projects::id.eq(project_id))
+        .filter(crate::schema::projects::synced_config_toml.is_not_null())
+        .select(crate::schema::projects::id)
+        .load_at_most_one(connection)
+        .await?;
+    Ok(found.is_some())
+}
+
+pub async fn list_projects_needing_config_sync(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<crate::Page<crate::types::ProjectId>, crate::Error> {
+    crate::schema::projects::table
+        .filter(crate::schema::projects::enabled.eq(true))
+        .filter(crate::schema::projects::installation_id.is_not_null())
+        .filter(crate::schema::projects::synced_config_toml.is_null())
+        .select(crate::schema::projects::id)
+        .order(crate::schema::projects::id.asc())
+        .load_page(connection, CONFIG_SYNC_SCAN_MAX)
         .await
 }
 
