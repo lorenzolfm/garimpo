@@ -54,7 +54,7 @@
   let timings = $state<Record<string, JobTestTimings>>({});
   let logs = $state<Record<string, JobLog>>({});
   let connection = $state<StreamConnection>("connecting");
-  let problems = $state<string[]>([]);
+  let streamProblem = $state<string | null>(null);
   let now = $state(new Date());
   let paused = $state(false);
   let refreshing = false;
@@ -152,7 +152,7 @@
       logs = {};
       timings = {};
       unfollowed = {};
-      problems = [];
+      streamProblem = null;
       decoder.clear();
       lastSeq.clear();
       discardPending();
@@ -196,13 +196,14 @@
       unfollowed = {};
       decoder.clear();
       lastSeq.clear();
-      problems = [];
+      streamProblem = null;
     });
     source.addEventListener("run", (event) => {
       if (!active) {
         return;
       }
       const snapshot = JSON.parse((event as MessageEvent<string>).data) as RunSnapshot;
+      streamProblem = null;
       live = snapshot;
       liveVersion += 1;
     });
@@ -226,7 +227,7 @@
         return;
       }
       const { message } = JSON.parse((event as MessageEvent<string>).data) as { message: string };
-      problems = [...problems, message];
+      streamProblem = message;
     });
     source.addEventListener("end", () => {
       if (!active) {
@@ -509,9 +510,9 @@
   {#if form?.problem}
     <AlertBanner tone="error">{form.problem}</AlertBanner>
   {/if}
-  {#each problems as message, index (index)}
-    <AlertBanner tone="error">{message}</AlertBanner>
-  {/each}
+  {#if streamProblem}
+    <AlertBanner tone="error">{streamProblem}</AlertBanner>
+  {/if}
 
   {#each jobs as job (job.id)}
     {@const log = logs[job.id]}

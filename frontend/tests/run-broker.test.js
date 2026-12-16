@@ -198,7 +198,6 @@ class SseCollector {
       while (true) {
         const { value, done } = await this.reader.read();
         if (done) {
-          this.done = true;
           break;
         }
         this.buffer += this.decoder.decode(value, { stream: true });
@@ -210,7 +209,7 @@ class SseCollector {
           boundary = this.buffer.indexOf("\n\n");
         }
       }
-    } catch {
+    } finally {
       this.done = true;
     }
   }
@@ -734,5 +733,183 @@ describe("Test timings multiplexing", () => {
     ac2.abort();
     await Promise.all([col1.close(), col2.close()]);
     assert.equal(registry.brokerCount, 0);
+  });
+});
+
+describe("Run stream recovery", () => {
+  /** @param {import("../src/lib/server/run-broker").RunBrokerOptions} [options] */
+  function setup(options = {}) {
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0, ...options });
+    const client = new MockControlClient();
+    /** @param {string} [cursor] */
+    function connect(cursor) {
+      const headers = cursor ? { "last-event-id": cursor } : undefined;
+      const request = new Request("http://localhost/runs/1/events", { headers });
+      return new SseCollector(registry.openEventStream(1n, request, client));
+    }
+    const first = connect();
+    const watch = client.watchCalls[0].stream;
+    const job = makeJob(7, protoTypes.JobState.RUNNING);
+    const run = makeRun(1, protoTypes.RunState.RUNNING);
+    watch.pushData({ run, jobs: [job] });
+    const logs = client.logCalls[0].stream;
+    return { registry, client, first, connect, watch, job, run, logs };
+  }
+
+  it("reclaims registry capacity on disconnect and asks excess clients to retry", async () => {
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const client = new MockControlClient();
+    const connect = () =>
+      registry.openEventStream(1n, new Request("http://localhost/runs/1/events"), client);
+    const streams = Array.from({ length: 1024 }, connect);
+    assert.equal(registry.subscriberCount(1n), 1024);
+    assert.equal(await connect().text(), ": busy\n\n");
+    assert.equal(client.watchCalls.length, 1);
+    await streams.pop()?.body?.cancel();
+    streams.push(connect());
+    assert.equal(registry.subscriberCount(1n), 1024);
+    await Promise.all(streams.map((stream) => stream.body?.cancel()));
+    assert.equal(registry.brokerCount, 0);
+  });
+
+  it("terminates an aborted request without waiting for an upstream event", async () => {
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const client = new MockControlClient();
+    const request = new Request("http://localhost/runs/1/events", { signal: AbortSignal.abort() });
+    const reader = new SseCollector(registry.openEventStream(1n, request, client));
+    await reader.pumpPromise;
+    assert.equal(client.watchCalls.length, 0);
+    assert.equal(registry.brokerCount, 0);
+  });
+
+  it("drains the tail when a log watch expires before the terminal snapshot", async () => {
+    const { first, watch, job, logs, client } = setup();
+    logs.pushData({ chunk: makeChunk(7, 0) });
+    logs.finish();
+    watch.pushData({
+      run: makeRun(1, protoTypes.RunState.SUCCEEDED),
+      jobs: [{ ...job, state: protoTypes.JobState.SUCCEEDED }],
+    });
+    watch.finish();
+    const drain = client.drainLogCalls[0];
+    assert.equal(drain.request.afterSeq, 0n);
+    drain.stream.pushData({ chunk: makeChunk(7, 1) });
+    drain.stream.finish();
+    await first.pumpPromise;
+    assert.equal(first.events.at(-2)?.id, "7:1");
+    assert.equal(first.events.at(-1)?.event, "end");
+  });
+
+  it("paces cached replay through a small queue and orders live data before end", async () => {
+    const { first, connect, watch, logs, client } = setup({ maxPendingEvents: 4 });
+    for (let seq = 0; seq < 12; seq++) {
+      logs.pushData({ chunk: makeChunk(7, seq) });
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const late = connect("7:0");
+    logs.pushData({ chunk: makeChunk(7, 12) });
+    watch.pushData({
+      run: makeRun(1, protoTypes.RunState.SUCCEEDED),
+      jobs: [makeJob(7, protoTypes.JobState.SUCCEEDED)],
+    });
+    logs.finish();
+    watch.finish();
+    await Promise.all([first.pumpPromise, late.pumpPromise]);
+    assert.equal(client.logCalls.length, 1);
+    assert.deepEqual(
+      late.events.filter((event) => event.event === "log").map((event) => event.id),
+      Array.from({ length: 12 }, (_, i) => `7:${i + 1}`),
+    );
+    assert.equal(late.events.at(-1)?.event, "end");
+  });
+
+  it("never checkpoints live data across a failed catch-up", async () => {
+    const { first, connect, logs, client, registry } = setup({ ringBufferMaxChunks: 1 });
+    for (let seq = 0; seq < 4; seq++) {
+      logs.pushData({ chunk: makeChunk(7, seq) });
+    }
+    const late = connect("7:0");
+    const drain = client.drainLogCalls[0].stream;
+    drain.pushData({ chunk: makeChunk(7, 1) });
+    logs.pushData({ chunk: makeChunk(7, 4) });
+    drain.fail({ code: 1, details: "cancelled" });
+    drain.emit("end");
+    await late.pumpPromise;
+    assert.deepEqual(
+      late.events.map((event) => event.event),
+      ["run", "log"],
+    );
+    assert.equal(late.events.at(-1)?.id, "7:1");
+    assert.equal(registry.subscriberCount(1n), 1);
+    const retry = connect("7:1");
+    assert.equal(client.drainLogCalls[1].request.afterSeq, 1n);
+    await Promise.all([first.close(), retry.close()]);
+    assert.equal(registry.brokerCount, 0);
+  });
+
+  it("restarts a rerun after its prior drain finishes, including coalesced attempts", async () => {
+    const { first, watch, run, logs, client, job } = setup();
+    logs.pushData({ chunk: makeChunk(7, 0) });
+    const failed = { ...job, state: protoTypes.JobState.FAILED };
+    watch.pushData({ run, jobs: [failed] });
+    watch.pushData({ run, jobs: [{ ...job, attempt: 2 }] });
+    assert.equal(client.logCalls.length, 1);
+    logs.finish();
+    assert.deepEqual(client.logCalls[1].request, { jobId: 7n, afterSeq: 0n, follow: true });
+    client.logCalls[1].stream.pushData({ chunk: makeChunk(7, 1) });
+    client.logCalls[1].stream.finish();
+    watch.pushData({ run, jobs: [{ ...failed, attempt: 3 }] });
+    assert.deepEqual(client.logCalls[2].request, { jobId: 7n, afterSeq: 1n, follow: false });
+    await first.close();
+  });
+
+  it("lets EventSource reconnect when the run watch expires or a shared log fails", async () => {
+    for (const idle of [true, false]) {
+      const { first, watch, logs, registry } = setup();
+      logs.pushData({ chunk: makeChunk(7, 0) });
+      if (idle) {
+        watch.finish();
+      } else {
+        logs.fail({ code: 1, details: "cancelled" });
+      }
+      await first.pumpPromise;
+      assert.equal(first.events.at(-1)?.id, "7:0");
+      assert.equal(registry.brokerCount, 0);
+      assert.equal(idle ? logs.cancelled : watch.cancelled, true);
+    }
+  });
+
+  it("does not let a future cursor suppress a second subscriber's logs", async () => {
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const client = new MockControlClient();
+    const url = "http://localhost/runs/1/events";
+    const ahead = new Request(url, { headers: { "last-event-id": "7:999" } });
+    const first = new SseCollector(registry.openEventStream(1n, ahead, client));
+    client.watchCalls[0].stream.pushData({
+      run: makeRun(1, protoTypes.RunState.RUNNING),
+      jobs: [makeJob(7, protoTypes.JobState.RUNNING)],
+    });
+    const second = new SseCollector(registry.openEventStream(1n, new Request(url), client));
+    assert.equal(client.logCalls[0].stream.cancelled, true);
+    assert.deepEqual(client.logCalls[1].request, { jobId: 7n, follow: true });
+    client.logCalls[1].stream.pushData({ chunk: makeChunk(7, 0) });
+    await second.waitFor((events) => events.some((event) => event.id === "7:0"));
+    assert.equal(registry.activeCallCount(1n), 2);
+    assert.equal(
+      first.events.some((event) => event.event === "log"),
+      false,
+    );
+    await Promise.all([first.close(), second.close()]);
+  });
+
+  it("bounds cached payload bytes even before reaching the chunk limit", async () => {
+    const { first, logs, connect, client } = setup();
+    for (let seq = 0; seq < 4; seq++) {
+      logs.pushData({ chunk: makeChunk(7, seq, "a".repeat(65_536)) });
+    }
+    const second = connect("7:0");
+    assert.equal(client.drainLogCalls.length, 1);
+    assert.equal(client.drainLogCalls[0].request.afterSeq, 0n);
+    await Promise.all([first.close(), second.close()]);
   });
 });

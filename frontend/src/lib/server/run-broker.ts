@@ -8,13 +8,21 @@ import type {
   WatchRunResponse,
 } from "$lib/proto/garimpo/v1/control";
 import { JobState } from "$lib/proto/garimpo/v1/types";
-import type { LogChunkView, RunSnapshot } from "$lib/runs";
+import { isTerminalRun, type LogChunkView, type RunSnapshot } from "$lib/runs";
 import { grpcCode, grpcProblem, jobView, logChunkView, parseId, runView } from "$lib/server/ci";
+import { invariant } from "$lib/server/grpc";
 import { status as GrpcStatus, type ClientReadableStream } from "@grpc/grpc-js";
 
+const SUBSCRIBERS_MAX = 1_024;
+const EVENT_HEADERS = {
+  "content-type": "text/event-stream; charset=utf-8",
+  "cache-control": "no-store",
+  "x-accel-buffering": "no",
+};
 const DEFAULT_PING_MS = 15_000;
 const DEFAULT_JOBS_FOLLOWED_MAX = 64;
 const DEFAULT_RING_BUFFER_MAX_CHUNKS = 512;
+const RING_BASE64_BYTES_MAX = 256 * 1024;
 const DEFAULT_MAX_PENDING_EVENTS = 256;
 const MAX_CURSOR_ENTRIES = 128;
 const SEQ_PATTERN = /^(0|[1-9][0-9]{0,18})$/;
@@ -49,12 +57,21 @@ export interface RunBrokerOptions {
 type ResolvedOptions = Required<RunBrokerOptions>;
 
 function resolveOptions(options?: RunBrokerOptions): ResolvedOptions {
-  return {
+  const resolved = {
     pingMs: options?.pingMs ?? DEFAULT_PING_MS,
     jobsFollowedMax: options?.jobsFollowedMax ?? DEFAULT_JOBS_FOLLOWED_MAX,
     ringBufferMaxChunks: options?.ringBufferMaxChunks ?? DEFAULT_RING_BUFFER_MAX_CHUNKS,
     maxPendingEvents: options?.maxPendingEvents ?? DEFAULT_MAX_PENDING_EVENTS,
   };
+  for (const [name, value] of Object.entries(resolved)) {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new RangeError(`Invalid run broker option: ${name}`);
+    }
+  }
+  if (resolved.maxPendingEvents === 0 || resolved.jobsFollowedMax > MAX_CURSOR_ENTRIES) {
+    throw new RangeError("Invalid run broker queue or cursor capacity");
+  }
+  return resolved;
 }
 
 export function isActiveJobState(state: JobState): boolean {
@@ -85,7 +102,7 @@ export function parseLastEventId(header: string | null | undefined): Map<string,
   if (trimmed.length === 0) {
     return null;
   }
-  const parts = trimmed.split(",");
+  const parts = trimmed.split(",", MAX_CURSOR_ENTRIES + 1);
   if (parts.length > MAX_CURSOR_ENTRIES) {
     return null;
   }
@@ -120,21 +137,29 @@ export function serializeCursors(cursors: ReadonlyMap<string, bigint>): string {
 }
 
 class JobLogBuffer {
-  readonly chunks: LogChunkView[] = [];
+  private readonly chunks: LogChunkView[] = [];
+  private bytes = 0;
   /**
    * Highest sequence number known to be missing from the front of `chunks`,
    * either because it was evicted from the ring buffer or because the upstream
    * stream was opened with `afterSeq = evictedMaxSeq`.
    * When null, `chunks` contains every chunk from the start of the job.
    */
-  evictedMaxSeq: bigint | null;
-  latestSeq: bigint | null;
+  private evictedMaxSeq: bigint | null;
+  private receivedSeq: bigint | null = null;
   private readonly maxChunks: number;
 
   constructor(maxChunks: number, startAfterSeq: bigint | undefined) {
     this.maxChunks = maxChunks;
     this.evictedMaxSeq = startAfterSeq ?? null;
-    this.latestSeq = startAfterSeq ?? null;
+  }
+
+  get latestSeq(): bigint | null {
+    return this.receivedSeq ?? this.evictedMaxSeq;
+  }
+
+  get awaitingFirstChunk(): boolean {
+    return this.receivedSeq === null;
   }
 
   push(chunk: LogChunkView): void {
@@ -142,21 +167,15 @@ class JobLogBuffer {
     if (this.latestSeq !== null && seq <= this.latestSeq) {
       return;
     }
-    this.latestSeq = seq;
-    if (this.maxChunks <= 0) {
-      this.evictedMaxSeq = seq;
-      return;
-    }
-    if (this.chunks.length >= this.maxChunks) {
-      const evicted = this.chunks.shift();
-      if (evicted !== undefined) {
-        const evictedSeq = BigInt(evicted.seq);
-        if (this.evictedMaxSeq === null || evictedSeq > this.evictedMaxSeq) {
-          this.evictedMaxSeq = evictedSeq;
-        }
-      }
-    }
+    this.receivedSeq = seq;
+    this.bytes += chunk.data.length;
     this.chunks.push(chunk);
+    while (this.chunks.length > this.maxChunks || this.bytes > RING_BASE64_BYTES_MAX) {
+      const evicted = this.chunks.shift();
+      invariant(evicted !== undefined, "only a nonempty buffer can exceed its limits");
+      this.bytes -= evicted.data.length;
+      this.evictedMaxSeq = BigInt(evicted.seq);
+    }
   }
 
   covers(afterSeq: bigint | undefined): boolean {
@@ -166,33 +185,43 @@ class JobLogBuffer {
     return afterSeq !== undefined && afterSeq >= this.evictedMaxSeq;
   }
 
-  chunksAfter(afterSeq: bigint | undefined): LogChunkView[] {
+  nextAfter(afterSeq: bigint | undefined): LogChunkView | undefined {
     if (afterSeq === undefined) {
-      return this.chunks.slice();
+      return this.chunks[0];
     }
-    return this.chunks.filter((chunk) => BigInt(chunk.seq) > afterSeq);
+    if (this.latestSeq === null || afterSeq >= this.latestSeq) {
+      return undefined;
+    }
+    // Postgres enforces contiguous job sequences starting at zero.
+    const chunk = this.chunks[this.chunks.length - Number(this.latestSeq - afterSeq)];
+    invariant(chunk !== undefined, "a covered cursor must have its successor in the buffer");
+    invariant(BigInt(chunk.seq) === afterSeq + 1n, "log replay must advance contiguously");
+    return chunk;
   }
 }
 
 interface TrackedJob {
   jobId: bigint;
   buffer: JobLogBuffer;
-  settled: boolean;
-  following: boolean;
+  attempt: number;
+  follow: boolean;
+  stream: ClientReadableStream<StreamJobLogsResponse> | undefined;
 }
 
 class SseSubscriber {
   readonly cursors: Map<string, bigint>;
   readonly resume: boolean;
   private readonly encoder = new TextEncoder();
-  private readonly catchUpCalls = new Set<ClientReadableStream<unknown>>();
-  private readonly pendingLiveByJob = new Map<string, LogChunkView[]>();
-  private readonly catchingUpJobs = new Set<string>();
+  private readonly catchUps = new Map<
+    string,
+    { call: ClientReadableStream<StreamJobLogsResponse>; pending: LogChunkView[] }
+  >();
+  private readonly timingReplay = new Map<string, JobTestTimings>();
+  private readonly replay = new Map<string, JobLogBuffer>();
   private readonly maxPendingEvents: number;
   private readonly onClose: (subscriber: SseSubscriber) => void;
   private controller: ReadableStreamDefaultController<Uint8Array> | undefined;
   private ping: ReturnType<typeof setInterval> | undefined;
-  private open = true;
   private pendingLiveCount = 0;
 
   constructor(
@@ -201,23 +230,58 @@ class SseSubscriber {
     onClose: (subscriber: SseSubscriber) => void,
   ) {
     this.resume = resumeCursors !== null;
-    this.cursors = resumeCursors !== null ? new Map(resumeCursors) : new Map();
+    this.cursors = resumeCursors ?? new Map();
     this.maxPendingEvents = maxPendingEvents;
     this.onClose = onClose;
   }
 
   get isOpen(): boolean {
-    return this.open;
+    return this.controller !== undefined;
   }
 
-  get catchUpsOpen(): number {
-    return this.catchingUpJobs.size;
+  get replayPending(): boolean {
+    return this.catchUps.size > 0 || this.replay.size > 0 || this.timingReplay.size > 0;
+  }
+
+  replayFrom(key: string, buffer: JobLogBuffer): void {
+    if (buffer.nextAfter(this.cursors.get(key)) !== undefined) {
+      this.replay.set(key, buffer);
+    }
+  }
+
+  replayTiming(key: string, report: JobTestTimings): void {
+    this.timingReplay.set(key, report);
+  }
+
+  sendTiming(jobId: string, report: JobTestTimings): void {
+    this.timingReplay.delete(jobId);
+    this.sendEvent("test-timings", { jobId, report });
+  }
+
+  pull(): void {
+    for (const [key, report] of this.timingReplay) {
+      this.sendTiming(key, report);
+      return;
+    }
+    for (const [key, buffer] of this.replay) {
+      const cursor = this.cursors.get(key);
+      if (!buffer.covers(cursor)) {
+        this.close(true);
+        return;
+      }
+      const chunk = buffer.nextAfter(cursor);
+      if (chunk !== undefined) {
+        this.sendLogChunk(chunk);
+        return;
+      }
+      this.replay.delete(key);
+    }
   }
 
   attachController(controller: ReadableStreamDefaultController<Uint8Array>, pingMs: number): void {
     this.controller = controller;
     if (!this.resume) {
-      this.sendEvent("reset", {});
+      this.sendEvent("reset", {}, "");
     }
     if (pingMs > 0) {
       this.ping = setInterval(() => {
@@ -228,7 +292,7 @@ class SseSubscriber {
   }
 
   private enqueueFrame(frame: string): boolean {
-    if (!this.open || this.controller === undefined) {
+    if (this.controller === undefined) {
       return false;
     }
     if (this.controller.desiredSize !== null && this.controller.desiredSize <= 0) {
@@ -249,12 +313,12 @@ class SseSubscriber {
   }
 
   sendEvent(event: string, data: unknown, id?: string): void {
-    const prefix = id !== undefined && id.length > 0 ? `id: ${id}\n` : "";
+    const prefix = id !== undefined ? `id: ${id}\n` : "";
     this.enqueueFrame(`${prefix}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   }
 
   sendLogChunk(chunk: LogChunkView): void {
-    if (!this.open) {
+    if (!this.isOpen) {
       return;
     }
     const seq = BigInt(chunk.seq);
@@ -262,21 +326,25 @@ class SseSubscriber {
     if (prev !== undefined && seq <= prev) {
       return;
     }
+    if (prev === undefined && this.cursors.size === MAX_CURSOR_ENTRIES) {
+      const oldest = this.cursors.keys().next();
+      invariant(!oldest.done, "a full cursor map has an oldest entry");
+      this.cursors.delete(oldest.value);
+    }
     this.cursors.set(chunk.jobId, seq);
     this.sendEvent("log", chunk, serializeCursors(this.cursors));
   }
 
   receiveLiveChunk(chunk: LogChunkView): void {
-    if (!this.open) {
+    if (!this.isOpen) {
       return;
     }
-    if (this.catchingUpJobs.has(chunk.jobId)) {
-      let queue = this.pendingLiveByJob.get(chunk.jobId);
-      if (queue === undefined) {
-        queue = [];
-        this.pendingLiveByJob.set(chunk.jobId, queue);
-      }
-      queue.push(chunk);
+    if (this.replay.has(chunk.jobId)) {
+      return;
+    }
+    const catchUp = this.catchUps.get(chunk.jobId);
+    if (catchUp !== undefined) {
+      catchUp.pending.push(chunk);
       this.pendingLiveCount += 1;
       if (this.pendingLiveCount > this.maxPendingEvents) {
         this.close(true);
@@ -293,69 +361,64 @@ class SseSubscriber {
     onDone: () => void,
   ): void {
     const key = jobId.toString();
-    if (!this.open || this.catchingUpJobs.has(key)) {
+    if (!this.isOpen || this.catchUps.has(key)) {
       return;
     }
-    this.catchingUpJobs.add(key);
     const request: StreamJobLogsRequest =
       afterSeq === undefined ? { jobId, follow: false } : { jobId, afterSeq, follow: false };
     const call = client.streamJobLogs(request);
-    this.catchUpCalls.add(call);
-    let settled = false;
-    const settle = () => {
-      if (settled) {
+    const pending: LogChunkView[] = [];
+    this.catchUps.set(key, { call, pending });
+    call.on("end", () => {
+      if (!this.catchUps.delete(key) || !this.isOpen) {
         return;
       }
-      settled = true;
-      this.catchUpCalls.delete(call);
-      this.catchingUpJobs.delete(key);
-      const pending = this.pendingLiveByJob.get(key);
-      if (pending !== undefined) {
-        this.pendingLiveByJob.delete(key);
-        this.pendingLiveCount -= pending.length;
-        for (const chunk of pending) {
-          this.sendLogChunk(chunk);
-        }
+      invariant(this.pendingLiveCount >= pending.length, "pending count must cover this job");
+      this.pendingLiveCount -= pending.length;
+      for (const chunk of pending) {
+        this.sendLogChunk(chunk);
       }
       onDone();
-    };
+    });
     call.on("data", (response: StreamJobLogsResponse) => {
       if (response.chunk !== undefined) {
         this.sendLogChunk(logChunkView(response.chunk));
       }
     });
     call.on("error", (caught: unknown) => {
+      if (!this.catchUps.delete(key) || !this.isOpen) {
+        return;
+      }
       if (grpcCode(caught) !== GrpcStatus.CANCELLED) {
         console.error(`catch-up logs of job ${key} failed:`, caught);
         this.sendEvent("problem", { message: `logs of job ${key}: ${grpcProblem(caught)}` });
       }
-      settle();
+      this.close(true);
     });
-    call.on("end", settle);
   }
 
   close(closeController: boolean): void {
-    if (!this.open) {
+    const controller = this.controller;
+    if (!controller) {
       return;
     }
-    this.open = false;
+    this.controller = undefined;
     clearInterval(this.ping);
     this.ping = undefined;
-    for (const call of this.catchUpCalls) {
+    for (const { call } of this.catchUps.values()) {
       call.cancel();
     }
-    this.catchUpCalls.clear();
-    this.catchingUpJobs.clear();
-    this.pendingLiveByJob.clear();
+    this.catchUps.clear();
+    this.replay.clear();
+    this.timingReplay.clear();
     this.pendingLiveCount = 0;
-    if (closeController && this.controller !== undefined) {
+    if (closeController) {
       try {
-        this.controller.close();
+        controller.close();
       } catch {
         // Stream was already closed or cancelled by the consumer.
       }
     }
-    this.controller = undefined;
     this.onClose(this);
   }
 }
@@ -373,8 +436,6 @@ class RunBroker {
   private timingsQueue: Promise<void> = Promise.resolve();
   private timingsOpen = 0;
   private latestSnapshot: RunSnapshot | null = null;
-  private runEnded = false;
-  private logsOpen = 0;
   private closed = false;
 
   constructor(
@@ -400,16 +461,16 @@ class RunBroker {
   private startWatch(): void {
     const watch = this.client.watchRun({ runId: this.runId });
     this.calls.add(watch);
-    let settled = false;
-    const settleWatch = () => {
-      if (settled) {
+    watch.on("end", () => {
+      if (!this.calls.delete(watch) || this.closed) {
         return;
       }
-      settled = true;
-      this.calls.delete(watch);
-      this.runEnded = true;
+      if (!this.latestSnapshot || !isTerminalRun(this.latestSnapshot.run.state)) {
+        this.disconnect();
+        return;
+      }
       this.endIfDone();
-    };
+    });
     watch.on("data", (response: WatchRunResponse) => {
       if (this.closed || response.run === undefined) {
         return;
@@ -421,17 +482,24 @@ class RunBroker {
       this.latestSnapshot = snapshot;
       this.broadcast("run", snapshot);
       for (const job of response.jobs) {
-        this.handleJobState(job.id, job.state);
+        if (this.closed) {
+          return;
+        }
+        this.handleJobState(job.id, job.state, job.attempt);
         if (job.finishedAt !== undefined && job.attempt > 0) {
           this.readTimings(job.id, job.attempt);
         }
       }
     });
     watch.on("error", (caught: unknown) => {
-      this.broadcastProblem("watching the run", caught);
-      settleWatch();
+      if (this.calls.delete(watch) && !this.closed) {
+        this.broadcastProblem("watching the run", caught);
+        if (grpcCode(caught) === GrpcStatus.NOT_FOUND) {
+          this.broadcast("end", {});
+        }
+        this.disconnect();
+      }
     });
-    watch.on("end", settleWatch);
   }
 
   addSubscriber(subscriber: SseSubscriber): void {
@@ -448,14 +516,23 @@ class RunBroker {
       subscriber.sendEvent("run", this.latestSnapshot);
     }
     for (const [jobId, report] of this.latestTimings) {
-      subscriber.sendEvent("test-timings", { jobId, report });
+      subscriber.replayTiming(jobId, report);
     }
     for (const [key, tracked] of this.jobs) {
       const afterSeq = subscriber.cursors.get(key);
       if (tracked.buffer.covers(afterSeq)) {
-        for (const chunk of tracked.buffer.chunksAfter(afterSeq)) {
-          subscriber.sendLogChunk(chunk);
+        subscriber.replayFrom(key, tracked.buffer);
+      } else if (tracked.buffer.awaitingFirstChunk) {
+        // Until gRPC sends a chunk, the initial cursor is only a client claim.
+        // A lower cursor must be followed even if that claim is ahead of the log.
+        if (tracked.stream) {
+          const previous = tracked.stream;
+          tracked.stream = undefined;
+          this.calls.delete(previous);
+          previous.cancel();
         }
+        tracked.buffer = new JobLogBuffer(this.options.ringBufferMaxChunks, afterSeq);
+        this.openJobLogStream(tracked);
       } else {
         subscriber.startCatchUp(this.client, tracked.jobId, afterSeq, () => {
           this.endSubscriberIfDone(subscriber);
@@ -473,9 +550,6 @@ class RunBroker {
   }
 
   private sharedAfterSeqFor(jobKey: string): bigint | undefined {
-    if (this.subscribers.size === 0) {
-      return undefined;
-    }
     let minSeq: bigint | undefined;
     for (const subscriber of this.subscribers) {
       const seq = subscriber.cursors.get(jobKey);
@@ -489,10 +563,7 @@ class RunBroker {
     return minSeq;
   }
 
-  private handleJobState(jobId: bigint, state: JobState): void {
-    if (this.closed) {
-      return;
-    }
+  private handleJobState(jobId: bigint, state: JobState, attempt: number): void {
     const active = isActiveJobState(state);
     const terminal = isTerminalJobState(state);
     if (!active && !terminal) {
@@ -502,9 +573,11 @@ class RunBroker {
     const key = jobId.toString();
     const existing = this.jobs.get(key);
     if (existing !== undefined) {
-      // If a previously terminal job was rerun and is active again, resume following it.
-      if (existing.settled && active) {
-        this.openJobLogStream(existing, existing.buffer.latestSeq ?? undefined, true);
+      const needsStream = active || existing.follow || attempt !== existing.attempt;
+      existing.attempt = attempt;
+      existing.follow = active;
+      if (!existing.stream && needsStream) {
+        this.openJobLogStream(existing);
       }
       return;
     }
@@ -515,55 +588,52 @@ class RunBroker {
     const tracked: TrackedJob = {
       jobId,
       buffer: new JobLogBuffer(this.options.ringBufferMaxChunks, startAfterSeq),
-      settled: false,
-      following: active,
+      attempt,
+      follow: active,
+      stream: undefined,
     };
     this.jobs.set(key, tracked);
-    this.openJobLogStream(tracked, startAfterSeq, active);
+    this.openJobLogStream(tracked);
   }
 
-  private openJobLogStream(
-    tracked: TrackedJob,
-    afterSeq: bigint | undefined,
-    follow: boolean,
-  ): void {
+  private openJobLogStream(tracked: TrackedJob): void {
     const key = tracked.jobId.toString();
-    tracked.settled = false;
-    tracked.following = follow;
-    this.logsOpen += 1;
+    invariant(!tracked.stream, "a job can have only one shared log stream");
+    const { attempt, follow } = tracked;
+    const afterSeq = tracked.buffer.latestSeq ?? undefined;
     const request: StreamJobLogsRequest =
       afterSeq === undefined
         ? { jobId: tracked.jobId, follow }
         : { jobId: tracked.jobId, afterSeq, follow };
     const call = this.client.streamJobLogs(request);
+    tracked.stream = call;
     this.calls.add(call);
-    let settled = false;
-    const settle = () => {
-      if (settled) {
+    call.on("end", () => {
+      if (!this.calls.delete(call) || this.closed) {
         return;
       }
-      settled = true;
-      this.calls.delete(call);
-      tracked.settled = true;
-      tracked.following = false;
-      this.logsOpen -= 1;
+      tracked.stream = undefined;
+      if (tracked.attempt !== attempt) {
+        this.openJobLogStream(tracked);
+      }
       this.endIfDone();
-    };
+    });
     call.on("data", (response: StreamJobLogsResponse) => {
-      if (this.closed || response.chunk === undefined) {
+      if (this.closed || tracked.stream !== call || response.chunk === undefined) {
         return;
       }
       const chunk = logChunkView(response.chunk);
       tracked.buffer.push(chunk);
-      for (const subscriber of Array.from(this.subscribers)) {
+      for (const subscriber of this.subscribers) {
         subscriber.receiveLiveChunk(chunk);
       }
     });
     call.on("error", (caught: unknown) => {
-      this.broadcastProblem(`logs of job ${key}`, caught);
-      settle();
+      if (this.calls.delete(call) && !this.closed) {
+        this.broadcastProblem(`logs of job ${key}`, caught);
+        this.disconnect();
+      }
     });
-    call.on("end", settle);
   }
 
   private readTimings(jobId: bigint, attempt: number): void {
@@ -584,7 +654,9 @@ class RunBroker {
           ) {
             const key = jobId.toString();
             this.latestTimings.set(key, report);
-            this.broadcast("test-timings", { jobId: key, report });
+            for (const subscriber of this.subscribers) {
+              subscriber.sendTiming(key, report);
+            }
           }
         }
       } catch (caught) {
@@ -599,7 +671,7 @@ class RunBroker {
   }
 
   private broadcast(event: string, data: unknown): void {
-    for (const subscriber of Array.from(this.subscribers)) {
+    for (const subscriber of this.subscribers) {
       subscriber.sendEvent(event, data);
     }
   }
@@ -612,12 +684,18 @@ class RunBroker {
     this.broadcast("problem", { message: `${what}: ${grpcProblem(caught)}` });
   }
 
-  private isUpstreamDone(): boolean {
-    return this.runEnded && this.logsOpen === 0 && this.timingsOpen === 0;
+  private disconnect(): void {
+    for (const subscriber of this.subscribers) {
+      subscriber.close(true);
+    }
   }
 
-  private endSubscriberIfDone(subscriber: SseSubscriber): void {
-    if (!this.isUpstreamDone() || !subscriber.isOpen || subscriber.catchUpsOpen > 0) {
+  private isUpstreamDone(): boolean {
+    return this.calls.size === 0 && this.timingsOpen === 0;
+  }
+
+  endSubscriberIfDone(subscriber: SseSubscriber): void {
+    if (!this.isUpstreamDone() || !subscriber.isOpen || subscriber.replayPending) {
       return;
     }
     subscriber.sendEvent("end", {});
@@ -628,7 +706,7 @@ class RunBroker {
     if (!this.isUpstreamDone()) {
       return;
     }
-    for (const subscriber of Array.from(this.subscribers)) {
+    for (const subscriber of this.subscribers) {
       this.endSubscriberIfDone(subscriber);
     }
   }
@@ -652,6 +730,7 @@ class RunBroker {
 
 export class RunBrokerRegistry {
   private readonly brokers = new Map<string, RunBroker>();
+  private subscribers = 0;
   private readonly options: ResolvedOptions;
 
   constructor(options?: RunBrokerOptions) {
@@ -671,6 +750,9 @@ export class RunBrokerRegistry {
   }
 
   openEventStream(runId: bigint, request: Request, client: RunStreamClient): Response {
+    if (this.subscribers >= SUBSCRIBERS_MAX) {
+      return new Response(": busy\n\n", { headers: EVENT_HEADERS });
+    }
     const key = runId.toString();
     const resumeCursors = parseLastEventId(request.headers.get("last-event-id"));
     let broker = this.brokers.get(key);
@@ -683,37 +765,41 @@ export class RunBrokerRegistry {
       this.brokers.set(key, broker);
     }
     const activeBroker = broker;
+    this.subscribers += 1;
     const subscriber = new SseSubscriber(resumeCursors, this.options.maxPendingEvents, (sub) => {
+      invariant(this.subscribers > 0, "closing a subscriber requires a registry slot");
+      this.subscribers -= 1;
+      request.signal.removeEventListener("abort", onAbort);
       activeBroker.removeSubscriber(sub);
     });
-    const onAbort = () => subscriber.close(false);
+    const onAbort = () => subscriber.close(true);
 
     const stream = new ReadableStream<Uint8Array>(
       {
         start: (controller) => {
           subscriber.attachController(controller, this.options.pingMs);
           if (request.signal.aborted) {
-            subscriber.close(false);
+            subscriber.close(true);
             return;
           }
           request.signal.addEventListener("abort", onAbort, { once: true });
-          activeBroker.addSubscriber(subscriber);
+          try {
+            activeBroker.addSubscriber(subscriber);
+          } catch (caught) {
+            subscriber.close(true);
+            throw caught;
+          }
         },
-        cancel: () => {
-          request.signal.removeEventListener("abort", onAbort);
-          subscriber.close(false);
+        pull: () => {
+          subscriber.pull();
+          activeBroker.endSubscriberIfDone(subscriber);
         },
+        cancel: () => subscriber.close(false),
       },
       new CountQueuingStrategy({ highWaterMark: this.options.maxPendingEvents }),
     );
 
-    return new Response(stream, {
-      headers: {
-        "content-type": "text/event-stream; charset=utf-8",
-        "cache-control": "no-store",
-        "x-accel-buffering": "no",
-      },
-    });
+    return new Response(stream, { headers: EVENT_HEADERS });
   }
 }
 
