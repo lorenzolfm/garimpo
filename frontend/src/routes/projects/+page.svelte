@@ -1,7 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { tick } from "svelte";
-  import { AlertBanner } from "$lib/components/ui";
+  import { AlertBanner, FormField, TextInput } from "$lib/components/ui";
   import {
     INITIAL_COPY_FEEDBACK,
     copyAnnouncement,
@@ -37,7 +37,6 @@
   function copySnippet(repository: string, snippet: string) {
     void copyController.copy(repository, snippet);
   }
-
   const upsertValues = $derived(form?.action === "upsert" ? form.values : null);
   const showAdvanced = $derived(
     form?.action === "upsert" &&
@@ -47,10 +46,6 @@
         (form.values?.installationId && form.values.installationId.length > 0),
       ),
   );
-
-  const inputClass =
-    "w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs " +
-    "text-zinc-100 placeholder:text-fg-muted focus:border-amber-400 focus:outline-none";
 </script>
 
 <section class="space-y-6">
@@ -196,19 +191,38 @@
               <input type="hidden" name="projectId" value={project.id} />
               <fieldset class="flex min-w-0 flex-wrap items-end gap-2 border-0 p-0">
                 <legend class="sr-only">Run {project.slug}</legend>
-                <label class="flex flex-col gap-1 text-[11px] text-fg-secondary">
-                  Branch
-                  <input name="branch" value="main" required class={`${inputClass} w-32`} />
-                </label>
-                <label class="flex flex-col gap-1 text-[11px] text-fg-secondary">
-                  Commit (optional)
-                  <input
+                <FormField
+                  for={`run-branch-${project.id}`}
+                  label="Branch"
+                  density="sm"
+                  labelStyle="compact"
+                  class="w-32"
+                >
+                  <TextInput
+                    id={`run-branch-${project.id}`}
+                    name="branch"
+                    value="main"
+                    required
+                    size="sm"
+                    mono
+                  />
+                </FormField>
+                <FormField
+                  for={`run-sha-${project.id}`}
+                  label="Commit (optional)"
+                  density="sm"
+                  labelStyle="compact"
+                  class="w-44"
+                >
+                  <TextInput
+                    id={`run-sha-${project.id}`}
                     name="sha"
                     placeholder="Latest on branch"
                     pattern={"[0-9a-fA-F]{40}"}
-                    class={`${inputClass} w-44`}
+                    size="sm"
+                    mono
                   />
-                </label>
+                </FormField>
                 <button
                   type="submit"
                   disabled={pending !== null || !project.enabled || !project.appVisible}
@@ -333,36 +347,39 @@
     </p>
     <form method="POST" action="?/upsert" class="mt-4 space-y-4">
       <div class="grid gap-3 sm:grid-cols-2">
-        <label class="flex flex-col gap-1 text-xs text-zinc-300">
-          Project slug
-          <input
+        <FormField for="project-slug" label="Project slug" density="sm" labelStyle="compact">
+          <TextInput
+            id="project-slug"
             name="slug"
             required
             placeholder="my-service"
             value={upsertValues?.slug ?? ""}
-            class={inputClass}
+            size="sm"
+            mono
           />
-        </label>
-        <label class="flex flex-col gap-1 text-xs text-zinc-300">
-          GitHub owner
-          <input
+        </FormField>
+        <FormField for="project-owner" label="GitHub owner" density="sm" labelStyle="compact">
+          <TextInput
+            id="project-owner"
             name="owner"
             required
             placeholder="lorenzolfm"
             value={upsertValues?.owner ?? ""}
-            class={inputClass}
+            size="sm"
+            mono
           />
-        </label>
-        <label class="flex flex-col gap-1 text-xs text-zinc-300">
-          Repository name
-          <input
+        </FormField>
+        <FormField for="project-repo" label="Repository name" density="sm" labelStyle="compact">
+          <TextInput
+            id="project-repo"
             name="repo"
             required
             placeholder="garimpo-docs"
             value={upsertValues?.repo ?? ""}
-            class={inputClass}
+            size="sm"
+            mono
           />
-        </label>
+        </FormField>
         <label class="flex items-center gap-2 self-end pb-1.5 text-xs text-zinc-300">
           <input
             type="checkbox"
@@ -384,26 +401,33 @@
           Advanced: enter repository and installation IDs manually
         </summary>
         <div class="mt-3 grid gap-3 sm:grid-cols-2">
-          <label class="flex flex-col gap-1 text-xs text-zinc-400">
-            Repository ID
-            <input
+          <FormField for="project-repo-id" label="Repository ID" density="sm" labelStyle="compact">
+            <TextInput
+              id="project-repo-id"
               name="repoId"
               inputmode="numeric"
               placeholder="e.g. 849201924"
               value={upsertValues?.repoId ?? ""}
-              class={inputClass}
+              size="sm"
+              mono
             />
-          </label>
-          <label class="flex flex-col gap-1 text-xs text-zinc-400">
-            Installation ID
-            <input
+          </FormField>
+          <FormField
+            for="project-installation-id"
+            label="Installation ID"
+            density="sm"
+            labelStyle="compact"
+          >
+            <TextInput
+              id="project-installation-id"
               name="installationId"
               inputmode="numeric"
               placeholder="e.g. 51209481"
               value={upsertValues?.installationId ?? ""}
-              class={inputClass}
+              size="sm"
+              mono
             />
-          </label>
+          </FormField>
         </div>
       </details>
 

@@ -428,6 +428,71 @@ impl crate::outbox::Outside for features::github::SyncProjectConfig {
     }
 }
 
+async fn earlier_stage_in_flight(
+    connection: &mut database::ReadConnection<'_>,
+    target: features::github::CheckRunTarget,
+    stage: features::github::CheckRunStage,
+) -> Result<bool, database::Error> {
+    let earlier: &[&str] = match stage {
+        features::github::CheckRunStage::Queued => return Ok(false),
+        features::github::CheckRunStage::InProgress => {
+            &[features::github::CheckRunStage::Queued.as_str()]
+        },
+        features::github::CheckRunStage::Completed => &[
+            features::github::CheckRunStage::Queued.as_str(),
+            features::github::CheckRunStage::InProgress.as_str(),
+        ],
+    };
+    has_check_run_report(
+        connection,
+        target,
+        database::queries::outbox::LiveMessages::Claimed,
+        earlier,
+    )
+    .await
+}
+
+async fn has_check_run_report(
+    connection: &mut database::ReadConnection<'_>,
+    target: features::github::CheckRunTarget,
+    messages: database::queries::outbox::LiveMessages,
+    stages: &[&str],
+) -> Result<bool, database::Error> {
+    let (field, value) = match target {
+        features::github::CheckRunTarget::Job(id) => ("job_id", *id),
+        features::github::CheckRunTarget::Run(id) => ("run_id", *id),
+    };
+    database::queries::outbox::has_live_matching(
+        connection,
+        <features::github::ReportCheckRun as features::outbox::Message>::ADDRESS,
+        messages,
+        field,
+        &[value.to_string()],
+        "stage",
+        stages,
+    )
+    .await
+}
+
+async fn completion_pending(
+    connection: &mut database::ReadConnection<'_>,
+    target: features::github::CheckRunTarget,
+) -> Result<bool, database::Error> {
+    has_check_run_report(
+        connection,
+        target,
+        database::queries::outbox::LiveMessages::All,
+        &[features::github::CheckRunStage::Completed.as_str()],
+    )
+    .await
+}
+
+enum CheckRunLoad<T> {
+    Missing,
+    Deferred(&'static str),
+    Ready(T),
+}
+
 async fn handle_job_check_run(
     pool: &database::Pool,
     github: &crate::github::Client,
@@ -441,8 +506,17 @@ async fn handle_job_check_run(
             let Some(check_context) =
                 database::queries::ci_runs::get_job_check_context(connection, job_id).await?
             else {
-                return Ok(None);
+                return Ok(CheckRunLoad::Missing);
             };
+            if earlier_stage_in_flight(
+                connection,
+                features::github::CheckRunTarget::Job(job_id),
+                stage,
+            )
+            .await?
+            {
+                return Ok(CheckRunLoad::Deferred("waiting for an earlier job check run update"));
+            }
             let log_tail = if need_logs {
                 Some(
                     database::queries::ci_runs::read_log_tail(
@@ -455,7 +529,7 @@ async fn handle_job_check_run(
             } else {
                 None
             };
-            Ok(Some((check_context, log_tail)))
+            Ok(CheckRunLoad::Ready((check_context, log_tail)))
         })
         .await
     {
@@ -465,9 +539,17 @@ async fn handle_job_check_run(
             return Err(error.into());
         },
     };
-    let Some((check_context, log_tail)) = loaded else {
-        tracing::warn!(outbox_id = *id, job_id = *job_id, "job vanished before check run report");
-        return Ok(());
+    let (check_context, log_tail) = match loaded {
+        CheckRunLoad::Missing => {
+            tracing::warn!(
+                outbox_id = *id,
+                job_id = *job_id,
+                "job vanished before check run report"
+            );
+            return Ok(());
+        },
+        CheckRunLoad::Deferred(reason) => return Err(reason.into()),
+        CheckRunLoad::Ready(ready) => ready,
     };
     let span = tracing::Span::current();
     span.record("run_id", *check_context.run.id);
@@ -501,25 +583,42 @@ async fn handle_run_check_run(
             let Some(check_context) =
                 database::queries::ci_runs::get_run_check_context(connection, run_id).await?
             else {
-                return Ok(None);
+                return Ok(CheckRunLoad::Missing);
             };
-            let has_pending_job_completions =
-                if wait_for_jobs && terminal_run_info(&check_context.run.lifecycle).is_some() {
-                    let job_ids: Vec<String> =
-                        check_context.jobs.iter().map(|job| (*job.id).to_string()).collect();
-                    database::queries::outbox::has_live_matching(
-                        connection,
-                        <features::github::ReportCheckRun as features::outbox::Message>::ADDRESS,
-                        "job_id",
-                        &job_ids,
-                        "stage",
-                        features::github::CheckRunStage::Completed.as_str(),
-                    )
-                    .await?
-                } else {
-                    false
-                };
-            Ok(Some((check_context, has_pending_job_completions)))
+            if earlier_stage_in_flight(
+                connection,
+                features::github::CheckRunTarget::Run(run_id),
+                stage,
+            )
+            .await?
+            {
+                return Ok(CheckRunLoad::Deferred(
+                    "waiting for an earlier aggregate check run update",
+                ));
+            }
+            if wait_for_jobs && check_context.run.lifecycle.is_terminal() {
+                let job_ids: Vec<String> =
+                    check_context.jobs.iter().map(|job| (*job.id).to_string()).collect();
+                if database::queries::outbox::has_live_matching(
+                    connection,
+                    <features::github::ReportCheckRun as features::outbox::Message>::ADDRESS,
+                    database::queries::outbox::LiveMessages::All,
+                    "job_id",
+                    &job_ids,
+                    "stage",
+                    &[features::github::CheckRunStage::Completed.as_str()],
+                )
+                .await?
+                {
+                    tracing::debug!(
+                        outbox_id = *id,
+                        run_id = *run_id,
+                        "deferring aggregate completed check run until per-job check runs finish"
+                    );
+                    return Ok(CheckRunLoad::Deferred("waiting for per-job check runs to finish"));
+                }
+            }
+            Ok(CheckRunLoad::Ready(check_context))
         })
         .await
     {
@@ -529,22 +628,18 @@ async fn handle_run_check_run(
             return Err(error.into());
         },
     };
-    let Some((check_context, has_pending_job_completions)) = loaded else {
-        tracing::warn!(
-            outbox_id = *id,
-            run_id = *run_id,
-            "run vanished before aggregate check run report"
-        );
-        return Ok(());
+    let check_context = match loaded {
+        CheckRunLoad::Missing => {
+            tracing::warn!(
+                outbox_id = *id,
+                run_id = *run_id,
+                "run vanished before aggregate check run report"
+            );
+            return Ok(());
+        },
+        CheckRunLoad::Deferred(reason) => return Err(reason.into()),
+        CheckRunLoad::Ready(ready) => ready,
     };
-    if has_pending_job_completions {
-        tracing::debug!(
-            outbox_id = *id,
-            run_id = *run_id,
-            "deferring aggregate completed check run until per-job check runs finish"
-        );
-        return Err("waiting for per-job check runs to finish".into());
-    }
 
     tracing::Span::current().record("project", check_context.project.slug.as_str());
 
@@ -614,7 +709,11 @@ async fn report_job_check_run_inner(
         features::github::CheckRunStage::Queued => {
             if check_context.covered_by_pull_request
                 || check_context.job.github_check_run_id.is_some()
-                || check_context.job.lifecycle.is_terminal()
+                || !matches!(
+                    check_context.job.lifecycle,
+                    database::queries::ci_runs::JobLifecycle::Queued { .. }
+                        | database::queries::ci_runs::JobLifecycle::Leased { .. }
+                )
             {
                 return Ok(());
             }
@@ -767,6 +866,11 @@ async fn report_job_check_run_inner(
                     && check_outcome
                         == Some(database::queries::ci_runs::SetCheckRunIdOutcome::Updated)
                     && database::queries::ci_runs::is_job_terminal(connection, job_id).await?
+                    && !completion_pending(
+                        connection,
+                        features::github::CheckRunTarget::Job(job_id),
+                    )
+                    .await?
                 {
                     features::github::enqueue_job_check_run_completed(connection, job_id).await?;
                 }
@@ -831,7 +935,7 @@ async fn report_run_check_run_inner(
         features::github::CheckRunStage::Queued => {
             if check_context.covered_by_pull_request
                 || check_context.run.github_check_run_id.is_some()
-                || terminal_run_info(&check_context.run.lifecycle).is_some()
+                || check_context.run.lifecycle != database::queries::ci_runs::RunLifecycle::Pending
             {
                 return Ok(());
             }
@@ -1000,6 +1104,11 @@ async fn report_run_check_run_inner(
                     && check_outcome
                         == Some(database::queries::ci_runs::SetCheckRunIdOutcome::Updated)
                     && database::queries::ci_runs::is_run_terminal(connection, run_id).await?
+                    && !completion_pending(
+                        connection,
+                        features::github::CheckRunTarget::Run(run_id),
+                    )
+                    .await?
                 {
                     features::github::enqueue_run_check_run_completed(connection, run_id).await?;
                 }

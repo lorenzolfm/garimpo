@@ -1876,18 +1876,25 @@ pub async fn count_by_state(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveMessages {
+    All,
+    Claimed,
+}
+
 pub async fn has_live_matching(
     connection: &mut crate::ReadConnection<'_>,
     address: Address,
+    messages: LiveMessages,
     match_field: &str,
     match_values: &[String],
     tag_field: &str,
-    tag_value: &str,
+    tag_values: &[&str],
 ) -> Result<bool, crate::Error> {
-    if match_values.is_empty() {
+    if match_values.is_empty() || tag_values.is_empty() {
         return Ok(false);
     }
-    let found: Vec<MessageId> = crate::schema::outbox::table
+    let mut query = crate::schema::outbox::table
         .select(crate::schema::outbox::id)
         .filter(live())
         .filter(crate::schema::outbox::address.eq(address))
@@ -1903,10 +1910,13 @@ pub async fn has_live_matching(
                 crate::schema::outbox::payload,
                 tag_field,
             )
-            .eq(tag_value),
+            .eq_any(tag_values),
         )
-        .load_up_to(connection, std::num::NonZeroU16::MIN)
-        .await?;
+        .into_boxed();
+    if messages == LiveMessages::Claimed {
+        query = query.filter(crate::schema::outbox::claim.is_not_null());
+    }
+    let found: Vec<MessageId> = query.load_up_to(connection, std::num::NonZeroU16::MIN).await?;
     Ok(!found.is_empty())
 }
 
