@@ -39,6 +39,7 @@
     copyButtonText,
     copyFeedbackCopied,
     copyFeedbackFailed,
+    createStreamRetryBudget,
     transitionCancelFlow,
     type CancelFlowState,
     type CopyFeedback,
@@ -46,7 +47,6 @@
   } from "$lib/run-detail-controls";
   import type { ActionData, PageData } from "./$types";
 
-  const MAX_SSE_RETRIES = 3;
   const PENDING_CHUNKS_MAX = 256;
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
@@ -58,7 +58,7 @@
   let timings = $state<Record<string, JobTestTimings>>({});
   type LiveLog = JobLog & { cargo: CargoLog; commands: CargoTiming[] };
   let logs = $state<Record<string, LiveLog>>({});
-  let connection = $state<StreamConnection | "disconnected">("connecting");
+  let connection = $state<StreamConnection>("connecting");
   let streamProblem = $state<string | null>(null);
   let now = $state(new Date());
   let paused = $state(false);
@@ -182,7 +182,7 @@
     connection = "connecting";
     now = new Date();
     let active = true;
-    let retries = 0;
+    const onStreamError = createStreamRetryBudget();
     const source = new EventSource(`/runs/${currentRunId}/events`);
     const timer = setInterval(() => {
       now = new Date();
@@ -191,7 +191,6 @@
       if (!active) {
         return;
       }
-      retries = 0;
       connection = "live";
     });
     source.addEventListener("reset", () => {
@@ -258,16 +257,16 @@
       if (!active) {
         return;
       }
-      retries += 1;
-      if (source.readyState === EventSource.CLOSED || retries > MAX_SSE_RETRIES) {
+      connection = onStreamError(source.readyState === EventSource.CLOSED);
+      if (connection === "disconnected") {
+        if (pending.length > 0) {
+          flush();
+        }
         active = false;
         source.close();
         clearInterval(timer);
-        connection = "disconnected";
         unfollowed = {};
         statusAnnouncement = "Stream disconnected.";
-      } else {
-        connection = "retrying";
       }
     });
     return () => {
@@ -470,7 +469,7 @@
           <button
             type="button"
             onclick={() => {
-              connection = "connecting";
+              statusAnnouncement = "Reloading stream.";
               streamGeneration += 1;
             }}
             class="inline-flex min-h-9 items-center rounded border border-zinc-700 bg-zinc-900
@@ -679,7 +678,7 @@
         {job}
         {log}
         {flushed}
-        connection={connection === "disconnected" ? "ended" : connection}
+        {connection}
         unfollowed={unfollowed[job.id] === true}
         onUnfollowedChange={(value) => setUnfollowed(job, value)}
       />

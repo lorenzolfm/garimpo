@@ -9,15 +9,6 @@
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let persistedEnrollment = $state<EnrollmentData | null>(null);
-  const enrollment = $derived.by((): EnrollmentData | null => {
-    if (form?.enrollment) {
-      return form.enrollment;
-    }
-    if (form?.recoveryCodes || form?.removed || form?.alreadyEnabled) {
-      return null;
-    }
-    return persistedEnrollment;
-  });
   let removeSecondFactorKind = $state<"totp" | "recovery">("totp");
   let enrolling = $state(false);
   let confirming = $state(false);
@@ -31,9 +22,7 @@
         : Boolean(data?.totpEnabled),
   );
   const activeEnrollment = $derived(
-    form?.recoveryCodes || form?.removed || form?.alreadyEnabled
-      ? null
-      : (enrollment ?? form?.enrollment ?? null),
+    totpEnabled || form?.removed ? null : (form?.enrollment ?? persistedEnrollment),
   );
   const qr = $derived.by(() => {
     if (!activeEnrollment?.otpauthUri) {
@@ -47,10 +36,10 @@
   });
 
   $effect(() => {
-    if (form?.enrollment) {
-      persistedEnrollment = form.enrollment;
-    } else if (form?.recoveryCodes || form?.removed || form?.alreadyEnabled) {
+    if (totpEnabled || form?.removed) {
       persistedEnrollment = null;
+    } else if (form?.enrollment) {
+      persistedEnrollment = form.enrollment;
     }
     if (form?.removeSecondFactorKind) {
       removeSecondFactorKind = form.removeSecondFactorKind;
@@ -208,12 +197,13 @@
               <span class="block text-xs font-medium uppercase tracking-wider text-zinc-400">
                 Scan QR Code
               </span>
-              <div class="inline-block rounded-lg bg-white p-3">
+              <div class="inline-block max-w-full rounded-lg bg-white p-3">
                 <svg
                   role="img"
                   aria-label="Authenticator app QR code"
                   viewBox={`0 0 ${qr.size} ${qr.size}`}
-                  class="h-44 w-44"
+                  width={Math.max(176, qr.size * 3)}
+                  class="h-auto max-w-full"
                   shape-rendering="crispEdges"
                 >
                   <rect width={qr.size} height={qr.size} fill="#ffffff" />
@@ -221,6 +211,10 @@
                 </svg>
               </div>
             </div>
+          {:else}
+            <p role="alert" class="text-sm text-amber-300">
+              Could not generate a QR code. Use the setup details below.
+            </p>
           {/if}
 
           {#if activeEnrollment.secret}

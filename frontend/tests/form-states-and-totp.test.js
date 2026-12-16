@@ -142,6 +142,38 @@ describe("TOTP status and QR rendering", () => {
     assert.match(body, /TOTP enabled/);
   });
 
+  it("hides stale setup details when the session reports an enabled factor", () => {
+    const { body } = render(totpPage, {
+      props: {
+        data: { totpEnabled: true },
+        form: { enrollment: { secret: "STALE", otpauthUri: "otpauth://totp/test" } },
+      },
+    });
+    assert.match(body, /TOTP enabled/);
+    assert.doesNotMatch(body, /STALE|Authenticator app QR code|Confirm &amp; Enable/);
+  });
+
+  it("encodes the longest escaped account and enforces byte capacity at every version", () => {
+    const uri =
+      "otpauth://totp/garimpo:" +
+      "%2B".repeat(254) +
+      "?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=garimpo&algorithm=SHA1&digits=6&period=30";
+    assert.equal(encodeQrSvg(uri).size, 121);
+    const capacities = [
+      14, 26, 42, 62, 84, 106, 122, 152, 180, 213, 251, 287, 331, 362, 412, 450, 504, 560, 624, 666,
+      711, 779, 857, 911,
+    ];
+    for (const [index, capacity] of capacities.entries()) {
+      const size = 29 + index * 4;
+      assert.equal(encodeQrSvg("x".repeat(capacity)).size, size);
+      if (index + 1 < capacities.length) {
+        assert.equal(encodeQrSvg("x".repeat(capacity + 1)).size, size + 4);
+      }
+    }
+    assert.throws(() => encodeQrSvg("é".repeat(456)), /capacity/);
+    assert.throws(() => encodeQrSvg("x".repeat(912)), /capacity/);
+  });
+
   it("renders an inline SVG QR code when enrollment data is present", () => {
     const uri = "otpauth://totp/garimpo:admin%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=garimpo";
     const qr = encodeQrSvg(uri);
@@ -214,6 +246,22 @@ describe("projects form state preservation", () => {
     assert.match(body, /value="garimpo-web"/);
     assert.match(body, /type="checkbox"[^>]*name="private"[^>]*checked/);
     assert.match(body, /role="alert"[^>]*>[\s\S]*A slug is lowercase words joined by '-'./);
+  });
+
+  it("returns the raw run inputs together only for an identified project", async () => {
+    const { actions } = await vite.ssrLoadModule("/src/routes/projects/+page.server.ts");
+    const values = { branch: " feat//mobile ", sha: " not-a-sha " };
+    for (const projectId of ["7", "invalid"]) {
+      const request = new Request(origin + "/projects?/run", {
+        method: "POST",
+        body: new URLSearchParams({ projectId, ...values }),
+      });
+      const result = await actions.run({ request });
+      assert.equal(result.status, 400);
+      assert.equal(result.data.action, "run");
+      assert.equal(result.data.projectId, projectId === "7" ? "7" : null);
+      assert.deepEqual(result.data.values, projectId === "7" ? values : null);
+    }
   });
 
   it("preserves submitted branch and sha for the failed project on run failure", () => {

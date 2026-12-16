@@ -6,105 +6,37 @@ export interface QrSvg {
 interface VersionSpec {
   version: number;
   ecPerBlock: number;
-  group1Blocks: number;
-  group1Data: number;
-  group2Blocks: number;
-  group2Data: number;
+  blocks: number;
+  totalData: number;
   alignment: readonly number[];
 }
 
-// ISO/IEC 18004 parameters for ECC Level M, versions 1-10 (up to 213 UTF-8 bytes).
+// Level M through version 24 covers even a fully escaped 254-byte account with issuer garimpo.
 const VERSIONS: readonly VersionSpec[] = [
-  {
-    version: 1,
-    ecPerBlock: 10,
-    group1Blocks: 1,
-    group1Data: 16,
-    group2Blocks: 0,
-    group2Data: 0,
-    alignment: [],
-  },
-  {
-    version: 2,
-    ecPerBlock: 16,
-    group1Blocks: 1,
-    group1Data: 28,
-    group2Blocks: 0,
-    group2Data: 0,
-    alignment: [6, 18],
-  },
-  {
-    version: 3,
-    ecPerBlock: 26,
-    group1Blocks: 1,
-    group1Data: 44,
-    group2Blocks: 0,
-    group2Data: 0,
-    alignment: [6, 22],
-  },
-  {
-    version: 4,
-    ecPerBlock: 18,
-    group1Blocks: 2,
-    group1Data: 32,
-    group2Blocks: 0,
-    group2Data: 0,
-    alignment: [6, 26],
-  },
-  {
-    version: 5,
-    ecPerBlock: 24,
-    group1Blocks: 2,
-    group1Data: 43,
-    group2Blocks: 0,
-    group2Data: 0,
-    alignment: [6, 30],
-  },
-  {
-    version: 6,
-    ecPerBlock: 16,
-    group1Blocks: 4,
-    group1Data: 27,
-    group2Blocks: 0,
-    group2Data: 0,
-    alignment: [6, 34],
-  },
-  {
-    version: 7,
-    ecPerBlock: 18,
-    group1Blocks: 4,
-    group1Data: 31,
-    group2Blocks: 0,
-    group2Data: 0,
-    alignment: [6, 22, 38],
-  },
-  {
-    version: 8,
-    ecPerBlock: 22,
-    group1Blocks: 2,
-    group1Data: 38,
-    group2Blocks: 2,
-    group2Data: 39,
-    alignment: [6, 24, 42],
-  },
-  {
-    version: 9,
-    ecPerBlock: 22,
-    group1Blocks: 3,
-    group1Data: 36,
-    group2Blocks: 2,
-    group2Data: 37,
-    alignment: [6, 26, 46],
-  },
-  {
-    version: 10,
-    ecPerBlock: 26,
-    group1Blocks: 4,
-    group1Data: 43,
-    group2Blocks: 1,
-    group2Data: 44,
-    alignment: [6, 28, 50],
-  },
+  { version: 1, totalData: 16, blocks: 1, ecPerBlock: 10, alignment: [] },
+  { version: 2, totalData: 28, blocks: 1, ecPerBlock: 16, alignment: [6, 18] },
+  { version: 3, totalData: 44, blocks: 1, ecPerBlock: 26, alignment: [6, 22] },
+  { version: 4, totalData: 64, blocks: 2, ecPerBlock: 18, alignment: [6, 26] },
+  { version: 5, totalData: 86, blocks: 2, ecPerBlock: 24, alignment: [6, 30] },
+  { version: 6, totalData: 108, blocks: 4, ecPerBlock: 16, alignment: [6, 34] },
+  { version: 7, totalData: 124, blocks: 4, ecPerBlock: 18, alignment: [6, 22, 38] },
+  { version: 8, totalData: 154, blocks: 4, ecPerBlock: 22, alignment: [6, 24, 42] },
+  { version: 9, totalData: 182, blocks: 5, ecPerBlock: 22, alignment: [6, 26, 46] },
+  { version: 10, totalData: 216, blocks: 5, ecPerBlock: 26, alignment: [6, 28, 50] },
+  { version: 11, totalData: 254, blocks: 5, ecPerBlock: 30, alignment: [6, 30, 54] },
+  { version: 12, totalData: 290, blocks: 8, ecPerBlock: 22, alignment: [6, 32, 58] },
+  { version: 13, totalData: 334, blocks: 9, ecPerBlock: 22, alignment: [6, 34, 62] },
+  { version: 14, totalData: 365, blocks: 9, ecPerBlock: 24, alignment: [6, 26, 46, 66] },
+  { version: 15, totalData: 415, blocks: 10, ecPerBlock: 24, alignment: [6, 26, 48, 70] },
+  { version: 16, totalData: 453, blocks: 10, ecPerBlock: 28, alignment: [6, 26, 50, 74] },
+  { version: 17, totalData: 507, blocks: 11, ecPerBlock: 28, alignment: [6, 30, 54, 78] },
+  { version: 18, totalData: 563, blocks: 13, ecPerBlock: 26, alignment: [6, 30, 56, 82] },
+  { version: 19, totalData: 627, blocks: 14, ecPerBlock: 26, alignment: [6, 30, 58, 86] },
+  { version: 20, totalData: 669, blocks: 16, ecPerBlock: 26, alignment: [6, 34, 62, 90] },
+  { version: 21, totalData: 714, blocks: 17, ecPerBlock: 26, alignment: [6, 28, 50, 72, 94] },
+  { version: 22, totalData: 782, blocks: 17, ecPerBlock: 28, alignment: [6, 26, 50, 74, 98] },
+  { version: 23, totalData: 860, blocks: 18, ecPerBlock: 28, alignment: [6, 30, 54, 78, 102] },
+  { version: 24, totalData: 914, blocks: 20, ecPerBlock: 28, alignment: [6, 28, 54, 80, 106] },
 ];
 
 const QUIET_ZONE = 4;
@@ -165,17 +97,17 @@ function rsEncode(data: Uint8Array, ecCount: number): Uint8Array {
 
 function selectVersion(byteLength: number): VersionSpec {
   for (const spec of VERSIONS) {
-    const totalData = spec.group1Blocks * spec.group1Data + spec.group2Blocks * spec.group2Data;
+    const { totalData } = spec;
     const headerBits = 4 + (spec.version < 10 ? 8 : 16);
     if (headerBits + byteLength * 8 <= totalData * 8) {
       return spec;
     }
   }
-  throw new Error("QR payload exceeds supported version 10 capacity.");
+  throw new Error("QR payload exceeds supported version 24 capacity.");
 }
 
 function encodeCodewords(bytes: Uint8Array, spec: VersionSpec): Uint8Array {
-  const totalData = spec.group1Blocks * spec.group1Data + spec.group2Blocks * spec.group2Data;
+  const { totalData } = spec;
   const bits: number[] = [];
   const pushBits = (value: number, count: number) => {
     for (let i = count - 1; i >= 0; i--) {
@@ -211,22 +143,20 @@ function encodeCodewords(bytes: Uint8Array, spec: VersionSpec): Uint8Array {
 
   const dataBlocks: Uint8Array[] = [];
   const ecBlocks: Uint8Array[] = [];
+  const totalBlocks = spec.blocks;
+  const shortLength = Math.floor(totalData / totalBlocks);
+  const shortBlocks = totalBlocks - (totalData % totalBlocks);
   let offset = 0;
-  for (let i = 0; i < spec.group1Blocks; i++) {
-    const block = data.subarray(offset, offset + spec.group1Data);
-    offset += spec.group1Data;
+  for (let i = 0; i < totalBlocks; i++) {
+    const length = i < shortBlocks ? shortLength : shortLength + 1;
+    const block = data.subarray(offset, offset + length);
+    offset += length;
     dataBlocks.push(block);
     ecBlocks.push(rsEncode(block, spec.ecPerBlock));
   }
-  for (let i = 0; i < spec.group2Blocks; i++) {
-    const block = data.subarray(offset, offset + spec.group2Data);
-    offset += spec.group2Data;
-    dataBlocks.push(block);
-    ecBlocks.push(rsEncode(block, spec.ecPerBlock));
-  }
+  if (offset !== totalData) throw new Error("QR blocks must consume all data bytes");
 
-  const maxDataLen = Math.max(spec.group1Data, spec.group2Data);
-  const totalBlocks = spec.group1Blocks + spec.group2Blocks;
+  const maxDataLen = Math.ceil(totalData / totalBlocks);
   const result = new Uint8Array(totalData + totalBlocks * spec.ecPerBlock);
   let pos = 0;
   for (let col = 0; col < maxDataLen; col++) {
@@ -241,6 +171,7 @@ function encodeCodewords(bytes: Uint8Array, spec: VersionSpec): Uint8Array {
       result[pos++] = block[col];
     }
   }
+  if (pos !== result.length) throw new Error("QR interleaving must fill every codeword");
   return result;
 }
 
@@ -286,33 +217,32 @@ function maskBit(mask: number, row: number, col: number): boolean {
   }
 }
 
+function linePenalty(matrix: Uint8Array, size: number, start: number, stride: number): number {
+  let score = 0;
+  let run = 0;
+  let pattern = 0;
+  for (let i = 0; i < size; i++) {
+    const index = start + i * stride;
+    run = i > 0 && matrix[index] === matrix[index - stride] ? run + 1 : 1;
+    if (run === 5) score += 3;
+    if (run > 5) score++;
+
+    // Penalize finder-like patterns with four light modules on either side.
+    pattern = ((pattern << 1) | matrix[index]) & 0x7ff;
+    if (i >= 10 && (pattern === 0b10111010000 || pattern === 0b00001011101)) {
+      score += 40;
+    }
+  }
+  return score;
+}
+
 function penalty(matrix: Uint8Array, size: number): number {
   let score = 0;
   const at = (r: number, c: number) => matrix[r * size + c];
 
-  for (let r = 0; r < size; r++) {
-    let run = 1;
-    for (let c = 1; c < size; c++) {
-      if (at(r, c) === at(r, c - 1)) {
-        run++;
-      } else {
-        if (run >= 5) score += 3 + (run - 5);
-        run = 1;
-      }
-    }
-    if (run >= 5) score += 3 + (run - 5);
-  }
-  for (let c = 0; c < size; c++) {
-    let run = 1;
-    for (let r = 1; r < size; r++) {
-      if (at(r, c) === at(r - 1, c)) {
-        run++;
-      } else {
-        if (run >= 5) score += 3 + (run - 5);
-        run = 1;
-      }
-    }
-    if (run >= 5) score += 3 + (run - 5);
+  for (let i = 0; i < size; i++) {
+    score += linePenalty(matrix, size, i * size, 1);
+    score += linePenalty(matrix, size, i, size);
   }
 
   for (let r = 0; r < size - 1; r++) {
@@ -425,7 +355,10 @@ function buildMatrix(
     }
   }
 
-  let bestMask = 0;
+  if (bitIndex < totalBits || bitIndex >= totalBits + 8) {
+    throw new Error("QR matrix must fit all codewords with fewer than eight remainder bits");
+  }
+
   let bestScore = Number.POSITIVE_INFINITY;
   let bestMatrix = base;
 
@@ -459,16 +392,17 @@ function buildMatrix(
     const score = penalty(candidate, size);
     if (score < bestScore) {
       bestScore = score;
-      bestMask = mask;
       bestMatrix = candidate;
     }
   }
-  void bestMask;
 
   return { size, matrix: bestMatrix };
 }
 
 export function encodeQrSvg(text: string): QrSvg {
+  if (text.length > VERSIONS[VERSIONS.length - 1].totalData) {
+    throw new Error("QR payload exceeds supported version 24 capacity.");
+  }
   const bytes = new TextEncoder().encode(text);
   const spec = selectVersion(bytes.length);
   const codewords = encodeCodewords(bytes, spec);

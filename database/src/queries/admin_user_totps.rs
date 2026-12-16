@@ -183,6 +183,16 @@ fn stored(step: totp::Step) -> crate::types::NonNegativeBigint {
         .unwrap_or_else(|_| unreachable!("{step}: a step from an unsigned one"))
 }
 
+pub async fn is_enabled(
+    connection: &mut crate::ReadConnection<'_>,
+    admin_user_id: crate::types::AdminUserId,
+) -> Result<bool, crate::Error> {
+    let enabled = crate::schema::admin_user_totps::table
+        .filter(crate::schema::admin_user_totps::admin_user_id.eq(admin_user_id))
+        .filter(on());
+    diesel::select(diesel::dsl::exists(enabled)).load_one(connection).await
+}
+
 pub async fn find_on(
     connection: &mut crate::ReadConnection<'_>,
     admin_user_id: Option<crate::types::AdminUserId>,

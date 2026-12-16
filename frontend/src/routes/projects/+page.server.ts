@@ -150,16 +150,12 @@ type RunValues = {
   sha: string;
 };
 
-function runFail(
-  status: number,
-  projectId: bigint | null,
-  problem: string,
-  values: RunValues | null = null,
-) {
+type RunSubmission = { projectId: string; values: RunValues };
+
+function runFail(status: number, submission: RunSubmission | null, problem: string) {
   return fail(status, {
     action: "run" as const,
-    projectId: projectId === null ? null : projectId.toString(),
-    values,
+    ...(submission ?? { projectId: null, values: null }),
     advancedNeeded: false,
     problem,
   });
@@ -183,30 +179,30 @@ function text(form: FormData, name: string): string {
 export const actions: Actions = {
   run: async ({ request }) => {
     const form = await request.formData();
-    const rawBranch = text(form, "branch");
-    const rawSha = text(form, "sha");
-    const values: RunValues = { branch: rawBranch, sha: rawSha };
     const projectId = parseId(text(form, "projectId"));
     if (projectId === null) {
       return runFail(400, null, "Choose a project before starting a run.");
     }
-    const branch = parseBranch(rawBranch);
+    const submission: RunSubmission = {
+      projectId: projectId.toString(),
+      values: { branch: text(form, "branch"), sha: text(form, "sha") },
+    };
+    const branch = parseBranch(submission.values.branch);
     if (branch === null) {
       return runFail(
         400,
-        projectId,
+        submission,
         "Enter a valid branch name (letters, numbers, dots, underscores, hyphens, " +
           "or slashes, without '..' or leading/trailing slashes).",
-        values,
       );
     }
-    const pasted = rawSha.trim();
+    const pasted = submission.values.sha.trim();
     let projects;
     try {
       projects = await listProjects();
     } catch (caught) {
       console.error("ListProjects before TriggerRun failed:", caught);
-      return runFail(502, projectId, grpcProblem(caught), values);
+      return runFail(502, submission, grpcProblem(caught));
     }
     const project = projects.find((candidate) => candidate.id === projectId);
     if (project === undefined) {
@@ -215,10 +211,9 @@ export const actions: Actions = {
     if (project.installationId === undefined || project.githubRepoId === undefined) {
       return runFail(
         400,
-        projectId,
+        submission,
         `GitHub App cannot see ${project.githubOwner}/${project.githubRepo}; ` +
           "grant App access to run builds.",
-        values,
       );
     }
     let headSha: string;
@@ -227,17 +222,16 @@ export const actions: Actions = {
       if (parsed === null) {
         return runFail(
           400,
-          projectId,
+          submission,
           "Enter a full 40-character hexadecimal commit SHA, " +
             "or leave the commit field blank to use the latest commit on the branch.",
-          values,
         );
       }
       headSha = parsed;
     } else {
       const resolved = await resolveCommit(project, branch);
       if (!resolved.ok) {
-        return runFail(502, projectId, resolved.problem, values);
+        return runFail(502, submission, resolved.problem);
       }
       headSha = resolved.sha;
     }
@@ -266,16 +260,15 @@ export const actions: Actions = {
         console.error("TriggerRun returned no run in response");
         return runFail(
           502,
-          projectId,
+          submission,
           "The run could not be started because the control plane returned " +
             "an incomplete response. Please try again.",
-          values,
         );
       }
       runId = response.run.id.toString();
     } catch (caught) {
       console.error("TriggerRun failed:", caught);
-      return runFail(502, projectId, grpcProblem(caught), values);
+      return runFail(502, submission, grpcProblem(caught));
     }
     redirect(303, `/runs/${runId}`);
   },

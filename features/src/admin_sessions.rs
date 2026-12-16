@@ -408,9 +408,9 @@ impl AuthenticateOutcome {
         if password_must_change(admin.password()) {
             return Ok(Self::MustChangePassword);
         }
-        let totp =
-            database::queries::admin_user_totps::find_on(connection, Some(admin.id())).await?;
-        Ok(Self::Full(FullSession { public_id: admin.public_id(), totp_enabled: totp.is_some() }))
+        let totp_enabled =
+            database::queries::admin_user_totps::is_enabled(connection, admin.id()).await?;
+        Ok(Self::Full(FullSession { public_id: admin.public_id(), totp_enabled }))
     }
 }
 
