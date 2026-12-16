@@ -437,6 +437,7 @@ impl CacheGrpcHarness {
             accessible_repo_lister: None,
             nar_writer,
             cache_upload_limiter: std::sync::Arc::new(limiter),
+            grafana_webhook_secret: None,
             sentinel_config: None,
             sentinel_sweeper: None,
         };

@@ -6,6 +6,8 @@ use diesel::expression_methods::ExpressionMethods as _;
 use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
+pair_not_equal!(crate::schema::outbox::table, crate::schema::sentinel_actions::table);
+
 pub const TRACKED_FINDINGS_MAX: u16 = 5_000;
 pub const LIST_LIMIT_DEFAULT: u16 = 100;
 pub const LIST_LIMIT_MAX: u16 = 256;
@@ -166,7 +168,6 @@ pub struct UpsertObservedFinding {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncGithubIssue {
-    pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub issue: IssueLink,
     pub state: GithubIssueState,
 }
@@ -313,6 +314,43 @@ pub async fn get_finding_for_update(
         .await
 }
 
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::sentinel_sightings, check_for_backend(diesel::pg::Pg))]
+pub struct LatestSighting {
+    pub fingerprint: crate::types::sentinel::SentinelFingerprint,
+    pub id: crate::types::SentinelSightingId,
+}
+
+pub async fn latest_sightings(
+    connection: &mut crate::ReadConnection<'_>,
+    fingerprints: &[crate::types::sentinel::SentinelFingerprint],
+    limit: std::num::NonZeroU16,
+) -> Result<Vec<LatestSighting>, crate::Error> {
+    crate::schema::sentinel_sightings::table
+        .filter(crate::schema::sentinel_sightings::fingerprint.eq_any(fingerprints))
+        .distinct_on(crate::schema::sentinel_sightings::fingerprint)
+        .order((
+            crate::schema::sentinel_sightings::fingerprint.asc(),
+            crate::schema::sentinel_sightings::id.desc(),
+        ))
+        .select(LatestSighting::as_select())
+        .load_up_to(connection, limit)
+        .await
+}
+
+pub async fn findings_by_fingerprint(
+    connection: &mut crate::ReadConnection<'_>,
+    fingerprints: &[crate::types::sentinel::SentinelFingerprint],
+    limit: std::num::NonZeroU16,
+) -> Result<Vec<SentinelFinding>, crate::Error> {
+    crate::schema::sentinel_findings::table
+        .filter(crate::schema::sentinel_findings::fingerprint.eq_any(fingerprints))
+        .order(crate::schema::sentinel_findings::fingerprint.asc())
+        .select(SentinelFinding::as_select())
+        .load_up_to(connection, limit)
+        .await
+}
+
 pub async fn list_sightings_for_finding(
     connection: &mut crate::ReadConnection<'_>,
     fingerprint: &crate::types::sentinel::SentinelFingerprint,
@@ -345,6 +383,54 @@ pub async fn list_actions_for_finding(
         .select(SentinelAction::as_select())
         .load_up_to(connection, limit)
         .await
+}
+
+pub async fn reserved_openings(
+    connection: &mut crate::ReadConnection<'_>,
+    listed: &[crate::types::sentinel::SentinelFingerprint],
+    since: time::OffsetDateTime,
+    address: crate::queries::outbox::Address,
+    limit: std::num::NonZeroU16,
+) -> Result<u32, crate::Error> {
+    let live_delivery = crate::schema::outbox::table
+        .filter(crate::queries::outbox::live())
+        .filter(crate::schema::outbox::address.eq(address))
+        .filter(
+            crate::queries::sql_functions::jsonb_extract_path_text(
+                crate::schema::outbox::payload,
+                "action_id",
+            )
+            .eq(crate::schema::sentinel_actions::id.cast::<diesel::sql_types::Text>().nullable()),
+        );
+    let pending = crate::schema::sentinel_actions::status
+        .eq(crate::types::sentinel::SentinelActionStatus::Enqueued)
+        .and(diesel::dsl::exists(live_delivery));
+    let recent = crate::schema::sentinel_actions::status
+        .eq(crate::types::sentinel::SentinelActionStatus::Succeeded)
+        .and(crate::schema::sentinel_actions::completed_at.gt(since));
+    let manual_operation = crate::queries::sql_functions::jsonb_extract_path_text(
+        crate::schema::sentinel_actions::payload_json.assume_not_null(),
+        "op",
+    );
+    let opening = crate::schema::sentinel_actions::kind
+        .eq(crate::types::sentinel::SentinelActionKind::Open)
+        .or(crate::schema::sentinel_actions::kind
+            .eq(crate::types::sentinel::SentinelActionKind::FileIssue)
+            .and(manual_operation.eq("open")));
+    let reopening = crate::schema::sentinel_actions::kind
+        .eq(crate::types::sentinel::SentinelActionKind::Reopen)
+        .or(crate::schema::sentinel_actions::kind
+            .eq(crate::types::sentinel::SentinelActionKind::FileIssue)
+            .and(manual_operation.eq("reopen")));
+    let reserved = crate::schema::sentinel_actions::table
+        .filter(
+            reopening.or(opening.and(crate::schema::sentinel_actions::fingerprint.ne_all(listed))),
+        )
+        .filter(pending.or(recent))
+        .select(crate::schema::sentinel_actions::id)
+        .load_up_to::<crate::types::SentinelActionId>(connection, limit)
+        .await?;
+    Ok(u32::try_from(reserved.len()).unwrap_or_else(|_| unreachable!("limited to u16 rows")))
 }
 
 pub async fn filing_action(
@@ -382,12 +468,10 @@ pub async fn filing_action(
 
 pub async fn sync_github_issue(
     connection: &mut crate::WriteConnection<'_>,
+    existing: SentinelFinding,
     sync: &SyncGithubIssue,
     now: time::OffsetDateTime,
-) -> Result<Option<SentinelFinding>, crate::Error> {
-    let Some(existing) = get_finding_for_update(connection, &sync.fingerprint).await? else {
-        return Ok(None);
-    };
+) -> Result<SentinelFinding, crate::Error> {
     let next_state = if existing.state == crate::types::sentinel::SentinelFindingState::Muted {
         crate::types::sentinel::SentinelFindingState::Muted
     } else {
@@ -430,11 +514,11 @@ pub async fn sync_github_issue(
         && existing.hold_reason == next_hold_reason
         && existing.quiet_notified_at == next_quiet_notified_at;
     if unchanged {
-        return Ok(Some(existing));
+        return Ok(existing);
     }
-    let updated = diesel::update(
+    diesel::update(
         crate::schema::sentinel_findings::table
-            .filter(crate::schema::sentinel_findings::fingerprint.eq(&sync.fingerprint)),
+            .filter(crate::schema::sentinel_findings::fingerprint.eq(&existing.fingerprint)),
     )
     .set((
         crate::schema::sentinel_findings::state.eq(next_state),
@@ -449,8 +533,7 @@ pub async fn sync_github_issue(
     ))
     .returning(SentinelFinding::as_returning())
     .get_one(connection)
-    .await?;
-    Ok(Some(updated))
+    .await
 }
 
 pub async fn upsert_observed_finding(
@@ -459,14 +542,71 @@ pub async fn upsert_observed_finding(
 ) -> Result<SentinelFinding, crate::Error> {
     let zero = crate::types::NonNegativeInteger::try_from(0)
         .unwrap_or_else(|_| unreachable!("0 is non-negative"));
-    let no_quiet: Option<time::OffsetDateTime> = None;
+    upsert_finding(connection, observed, zero, None).await
+}
+
+pub async fn update_alert_observation(
+    connection: &mut crate::WriteConnection<'_>,
+    row: &SentinelFinding,
+    evidence: &serde_json::Value,
+    last_seen: time::OffsetDateTime,
+) -> Result<SentinelFinding, crate::Error> {
+    diesel::update(crate::schema::sentinel_findings::table.find(&row.fingerprint))
+        .set((
+            crate::schema::sentinel_findings::evidence_json.eq(evidence),
+            crate::schema::sentinel_findings::last_seen.eq(last_seen.max(row.last_seen)),
+            crate::schema::sentinel_findings::updated_at.eq(connection.now().get()),
+        ))
+        .returning(SentinelFinding::as_returning())
+        .get_one(connection)
+        .await
+}
+
+pub async fn mark_alert_absent(
+    connection: &mut crate::WriteConnection<'_>,
+    row: SentinelFinding,
+) -> Result<SentinelFinding, crate::Error> {
+    if *row.absent_sweeps > 0 {
+        return Ok(row);
+    }
+    let one = crate::types::NonNegativeInteger::try_from(1)
+        .unwrap_or_else(|_| unreachable!("1 is non-negative"));
+    diesel::update(crate::schema::sentinel_findings::table.find(&row.fingerprint))
+        .set((
+            crate::schema::sentinel_findings::absent_sweeps.eq(one),
+            crate::schema::sentinel_findings::updated_at.eq(connection.now().get()),
+        ))
+        .returning(SentinelFinding::as_returning())
+        .get_one(connection)
+        .await
+}
+
+pub async fn upsert_resolved_finding(
+    connection: &mut crate::WriteConnection<'_>,
+    observed: &UpsertObservedFinding,
+    previous: Option<&SentinelFinding>,
+) -> Result<SentinelFinding, crate::Error> {
+    let one = crate::types::NonNegativeInteger::try_from(1)
+        .unwrap_or_else(|_| unreachable!("1 is non-negative"));
+    let absent = previous.map_or(one, |row| row.absent_sweeps.max(one));
+    let quiet_notified_at = previous.and_then(|row| row.quiet_notified_at);
+    upsert_finding(connection, observed, absent, quiet_notified_at).await
+}
+
+async fn upsert_finding(
+    connection: &mut crate::WriteConnection<'_>,
+    observed: &UpsertObservedFinding,
+    absent: crate::types::NonNegativeInteger,
+    quiet_notified_at: Option<time::OffsetDateTime>,
+) -> Result<SentinelFinding, crate::Error> {
+    let updated_at = connection.now().get();
     let issue_repo = observed.issue.as_ref().map(|link| &link.reference.repo);
     let issue_number = observed.issue.as_ref().map(|link| link.reference.number);
     let issue_url = observed.issue.as_ref().map(|link| &link.reference.url);
     let issue_created_at = observed.issue.as_ref().map(|link| link.created_at);
     let issue_updated_at = observed.issue.as_ref().map(|link| link.updated_at);
     let monotonic_last_seen = crate::queries::sql_functions::greatest_timestamptz(
-        crate::schema::sentinel_findings::first_seen,
+        crate::schema::sentinel_findings::last_seen,
         observed.seen_at,
     );
     diesel::insert_into(crate::schema::sentinel_findings::table)
@@ -489,9 +629,9 @@ pub async fn upsert_observed_finding(
             crate::schema::sentinel_findings::evidence_json.eq(&observed.evidence_json),
             crate::schema::sentinel_findings::first_seen.eq(observed.seen_at),
             crate::schema::sentinel_findings::last_seen.eq(observed.seen_at),
-            crate::schema::sentinel_findings::absent_sweeps.eq(zero),
-            crate::schema::sentinel_findings::quiet_notified_at.eq(no_quiet),
-            crate::schema::sentinel_findings::updated_at.eq(observed.seen_at),
+            crate::schema::sentinel_findings::absent_sweeps.eq(absent),
+            crate::schema::sentinel_findings::quiet_notified_at.eq(quiet_notified_at),
+            crate::schema::sentinel_findings::updated_at.eq(updated_at),
         ))
         .on_conflict(crate::schema::sentinel_findings::fingerprint)
         .do_update()
@@ -512,9 +652,9 @@ pub async fn upsert_observed_finding(
             crate::schema::sentinel_findings::runbook.eq(observed.runbook.as_ref()),
             crate::schema::sentinel_findings::evidence_json.eq(&observed.evidence_json),
             crate::schema::sentinel_findings::last_seen.eq(monotonic_last_seen),
-            crate::schema::sentinel_findings::absent_sweeps.eq(zero),
-            crate::schema::sentinel_findings::quiet_notified_at.eq(no_quiet),
-            crate::schema::sentinel_findings::updated_at.eq(observed.seen_at),
+            crate::schema::sentinel_findings::absent_sweeps.eq(absent),
+            crate::schema::sentinel_findings::quiet_notified_at.eq(quiet_notified_at),
+            crate::schema::sentinel_findings::updated_at.eq(updated_at),
         ))
         .returning(SentinelFinding::as_returning())
         .get_one(connection)
@@ -525,7 +665,7 @@ pub async fn increment_absent_sweeps(
     connection: &mut crate::WriteConnection<'_>,
     seen_fingerprints: &[crate::types::sentinel::SentinelFingerprint],
     failed_probes: &[crate::types::sentinel::SentinelProbeName],
-    now: time::OffsetDateTime,
+    started_at: time::OffsetDateTime,
 ) -> Result<usize, crate::Error> {
     let limit = std::num::NonZeroU16::new(TRACKED_FINDINGS_MAX)
         .unwrap_or_else(|| unreachable!("TRACKED_FINDINGS_MAX is positive"));
@@ -540,6 +680,7 @@ pub async fn increment_absent_sweeps(
         .filter(
             crate::schema::sentinel_findings::state
                 .eq_any(active_states)
+                .and(crate::schema::sentinel_findings::last_seen.le(started_at))
                 .and(crate::schema::sentinel_findings::absent_sweeps.lt(max_sweeps))
                 .and(crate::schema::sentinel_findings::fingerprint.ne_all(seen_fingerprints))
                 .and(crate::schema::sentinel_findings::probe.ne_all(failed_probes)),
@@ -566,7 +707,7 @@ pub async fn increment_absent_sweeps(
     )
     .set((
         crate::schema::sentinel_findings::absent_sweeps.eq(incremented),
-        crate::schema::sentinel_findings::updated_at.eq(now),
+        crate::schema::sentinel_findings::updated_at.eq(connection.now().get()),
     ))
     .execute_at_most(connection, usize::from(TRACKED_FINDINGS_MAX))
     .await?;
@@ -887,6 +1028,10 @@ pub async fn apply_github_quiet(
     if existing.issue_repo.is_none() {
         return Ok(None);
     }
+    if *existing.absent_sweeps == 0 && !closed {
+        return apply_github_comment(connection, fingerprint, now).await;
+    }
+    let quiet_at = (*existing.absent_sweeps > 0).then_some(now);
     let next_state = match existing.state {
         crate::types::sentinel::SentinelFindingState::Muted => {
             crate::types::sentinel::SentinelFindingState::Muted
@@ -913,7 +1058,7 @@ pub async fn apply_github_quiet(
         crate::schema::sentinel_findings::state.eq(next_state),
         crate::schema::sentinel_findings::hold_reason
             .eq(Option::<crate::types::NonEmptyText>::None),
-        crate::schema::sentinel_findings::quiet_notified_at.eq(Some(now)),
+        crate::schema::sentinel_findings::quiet_notified_at.eq(quiet_at),
         crate::schema::sentinel_findings::issue_updated_at.eq(Some(now)),
         crate::schema::sentinel_findings::updated_at.eq(now),
     ))
@@ -1131,12 +1276,14 @@ mod tests {
                 };
                 drop(crate::queries::sentinel::upsert_observed_finding(connection, &row).await?);
                 let reason = crate::types::NonEmptyText::try_from("silenced".to_owned()).unwrap();
-                drop(crate::queries::sentinel::mute_finding(connection, &fp, &reason, now).await?);
+                let muted = crate::queries::sentinel::mute_finding(connection, &fp, &reason, now)
+                    .await?
+                    .unwrap();
 
                 let synced = crate::queries::sentinel::sync_github_issue(
                     connection,
+                    muted,
                     &crate::queries::sentinel::SyncGithubIssue {
-                        fingerprint: fp.clone(),
                         issue: crate::queries::sentinel::IssueLink {
                             reference: issue_ref(7),
                             created_at: now,
@@ -1146,8 +1293,7 @@ mod tests {
                     },
                     now + time::Duration::seconds(10),
                 )
-                .await?
-                .unwrap();
+                .await?;
                 assert_eq!(synced.state, crate::types::sentinel::SentinelFindingState::Muted);
                 assert_eq!(synced.issue_number, Some(issue_ref(7).number));
 

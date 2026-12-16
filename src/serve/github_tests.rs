@@ -1,5 +1,4 @@
 use base64::Engine as _;
-use hmac::Mac as _;
 use http_body_util::BodyExt as _;
 
 type ControlClient =
@@ -60,17 +59,7 @@ fn test_private_key() -> garimpo::github::AppPrivateKey {
 }
 
 fn sign_webhook(secret: &str, body: &[u8]) -> String {
-    let mut mac =
-        <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
-    mac.update(body);
-    let digest = mac.finalize().into_bytes();
-    let mut hex = String::with_capacity("sha256=".len() + digest.len() * 2);
-    hex.push_str("sha256=");
-    for byte in digest {
-        use std::fmt::Write as _;
-        write!(&mut hex, "{byte:02x}").unwrap();
-    }
-    hex
+    format!("sha256={}", crate::testing::hmac_sha256_hex(secret, body))
 }
 
 fn bearer_request<T>(message: T, token: &str) -> tonic::Request<T> {
@@ -497,6 +486,7 @@ impl WalkingHarness {
             accessible_repo_lister: Some(lister),
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
+            grafana_webhook_secret: None,
             sentinel_config: None,
             sentinel_sweeper: None,
         };

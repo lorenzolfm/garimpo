@@ -36,6 +36,7 @@ pub(crate) struct Settings {
     pub(crate) admin_grpc_socket: std::net::SocketAddr,
     pub(crate) cache: Option<CacheSettings>,
     pub(crate) webhook: Option<WebhookSettings>,
+    pub(crate) grafana_webhook_secret: Option<Secret<features::github::WebhookSecret>>,
     pub(crate) github_app: Option<GithubAppSettings>,
     pub(crate) projects_file: Option<std::path::PathBuf>,
     pub(crate) sentinel: Option<Box<SentinelSettings>>,
@@ -76,7 +77,12 @@ impl Settings {
         let github_app = sources.github_app(relying_party.origin())?;
         let projects_file = sources.projects_file()?;
         let sentinel = sources.sentinel()?;
+        let grafana_webhook_secret = sources.maybe_secret("GRAFANA_WEBHOOK_SECRET")?;
+        if grafana_webhook_secret.is_some() && sentinel.is_none() {
+            return Err("GRAFANA_WEBHOOK_SECRET requires SENTINEL_CONFIG".to_owned());
+        }
         let settings = Self {
+            grafana_webhook_secret,
             grpc_socket,
             rest_socket,
             mcp_socket,
@@ -355,6 +361,7 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
             admin_grpc_socket: _,
             cache: _,
             webhook: _,
+            grafana_webhook_secret,
             github_app: _,
             projects_file: _,
             sentinel: _,
@@ -392,6 +399,9 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
         wipes(cipher);
         wipes(indexes);
         wipes(value);
+        if let Some(secret) = grafana_webhook_secret {
+            wipes(secret);
+        }
         wipes(webhook_secret);
     };
 
@@ -1644,6 +1654,19 @@ D=postgres://host/db?options=-c%20x=y
             })
             .unwrap();
         assert!(default_settings.sentinel.is_none());
+        assert!(default_settings.grafana_webhook_secret.is_none());
+
+        let secret_only = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: base_files(),
+            process: process(&[
+                ("DATABASE_URL", "postgres://localhost/garimpo"),
+                ("GRAFANA_WEBHOOK_SECRET", "test-key"),
+            ]),
+        });
+        assert_eq!(
+            secret_only.err().as_deref(),
+            Some("GRAFANA_WEBHOOK_SECRET requires SENTINEL_CONFIG")
+        );
 
         let partial = crate::environment::Settings::from_sources(crate::environment::Sources {
             files: base_files(),
@@ -1659,6 +1682,7 @@ D=postgres://host/db?options=-c%20x=y
             process: process(&[
                 ("DATABASE_URL", "postgres://localhost/garimpo"),
                 ("SENTINEL_CONFIG", "/etc/garimpo/sentinel.toml"),
+                ("GRAFANA_WEBHOOK_SECRET", "test-key"),
                 ("GRAFANA_URL", "https://grafana.example"),
                 ("GRAFANA_TOKEN_FILE", "/run/secrets/grafana"),
                 ("GITHUB_TOKEN_FILE", "/run/secrets/github"),
@@ -1666,5 +1690,6 @@ D=postgres://host/db?options=-c%20x=y
         })
         .unwrap();
         assert!(complete.sentinel.is_some());
+        assert_eq!(complete.grafana_webhook_secret.unwrap().expose().expose(), b"test-key");
     }
 }

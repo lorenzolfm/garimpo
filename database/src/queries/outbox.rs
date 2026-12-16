@@ -969,7 +969,7 @@ impl Rooms {
     }
 }
 
-fn live() -> diesel::dsl::And<
+pub(super) fn live() -> diesel::dsl::And<
     diesel::dsl::IsNull<crate::schema::outbox::dead_at>,
     diesel::dsl::IsNull<crate::schema::outbox::expired_at>,
 > {
