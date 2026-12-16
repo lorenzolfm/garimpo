@@ -3296,11 +3296,11 @@ async fn a_preexisting_shared_run_stays_queued_until_both_branches_move() {
     let one = "refs/heads/one";
     let two = "refs/heads/two";
     let shared = create_triggered_run(pool, project.id, push.clone(), one, 1).await.unwrap();
-    assert!(supersede(pool, shared.run.id, one, None).await.unwrap().is_empty());
-    assert!(supersede(pool, shared.run.id, two, None).await.unwrap().is_empty());
+    assert_eq!(supersede(pool, shared.run.id, one, None).await.unwrap(), []);
+    assert_eq!(supersede(pool, shared.run.id, two, None).await.unwrap(), []);
 
     let next_one = create_triggered_run(pool, project.id, push.clone(), one, 2).await.unwrap();
-    assert!(supersede(pool, next_one.run.id, one, None).await.unwrap().is_empty());
+    assert_eq!(supersede(pool, next_one.run.id, one, None).await.unwrap(), []);
     let next_two = create_triggered_run(pool, project.id, push, two, 2).await.unwrap();
     let cancelled = supersede(pool, next_two.run.id, two, None).await.unwrap();
     let [previous] = &cancelled[..] else { panic!("expected one superseded run") };
