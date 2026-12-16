@@ -377,12 +377,18 @@ pub(crate) fn hash_cancelled(error: crate::admins::Cancelled) -> Error {
 #[derive(Debug)]
 pub struct FullSession {
     public_id: database::types::Uuidv7,
+    totp_enabled: bool,
 }
 
 impl FullSession {
     #[must_use]
     pub const fn public_id(&self) -> database::types::Uuidv7 {
         self.public_id
+    }
+
+    #[must_use]
+    pub const fn totp_enabled(&self) -> bool {
+        self.totp_enabled
     }
 }
 
@@ -395,12 +401,16 @@ pub enum AuthenticateOutcome {
 }
 
 impl AuthenticateOutcome {
-    pub(crate) fn from_admin(admin: &database::queries::admin_users::ActiveAdmin) -> Self {
+    pub(crate) async fn from_admin(
+        connection: &mut database::ReadConnection<'_>,
+        admin: &database::queries::admin_users::ActiveAdmin,
+    ) -> Result<Self, database::Error> {
         if password_must_change(admin.password()) {
-            Self::MustChangePassword
-        } else {
-            Self::Full(FullSession { public_id: admin.public_id() })
+            return Ok(Self::MustChangePassword);
         }
+        let totp_enabled =
+            database::queries::admin_user_totps::is_enabled(connection, admin.id()).await?;
+        Ok(Self::Full(FullSession { public_id: admin.public_id(), totp_enabled }))
     }
 }
 
@@ -564,7 +574,7 @@ pub async fn authenticate(
                 if open.last_seen_due() {
                     Answer::Write
                 } else {
-                    Answer::Read(AuthenticateOutcome::from_admin(open.admin()))
+                    Answer::Read(AuthenticateOutcome::from_admin(connection, open.admin()).await?)
                 }
             },
         };
@@ -578,7 +588,7 @@ pub async fn authenticate(
                 let Some(admin) = authenticated(connection, &digest).await? else {
                     return Ok(AuthenticateOutcome::NoSession);
                 };
-                Ok(AuthenticateOutcome::from_admin(&admin))
+                AuthenticateOutcome::from_admin(connection, &admin).await
             });
             Ok(written.await?)
         },

@@ -12,11 +12,32 @@
     projectStatus,
     type CopyFeedback,
   } from "$lib/projects";
-  import type { ActionData, PageData } from "./$types";
+  import type { ActionData, PageData, SubmitFunction } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
-  let pending = $state<string | null>(null);
+  type Pending = { action: "run"; projectId: string } | { action: "upsert" };
+  let pending = $state<Pending | null>(null);
+  const queuingProject = $derived(pending?.action === "run" ? pending.projectId : null);
+
+  function submit(operation: Pending): SubmitFunction {
+    return ({ cancel }) => {
+      if (pending) {
+        cancel();
+        return;
+      }
+      pending = operation;
+      return async ({ update }) => {
+        try {
+          await update({ navigate: false });
+        } finally {
+          pending = null;
+        }
+      };
+    };
+  }
+
+  let upsertOpen = $derived(form?.action === "upsert" && Boolean(form.problem));
   let copyFeedback = $state<CopyFeedback>(INITIAL_COPY_FEEDBACK);
   let invisibleDeclared = $derived(
     data.projects.filter((project) => project.enabled && !project.appVisible),
@@ -180,13 +201,7 @@
             <form
               method="POST"
               action="?/run"
-              use:enhance={() => {
-                pending = project.id;
-                return async ({ update }) => {
-                  await update();
-                  pending = null;
-                };
-              }}
+              use:enhance={submit({ action: "run", projectId: project.id })}
             >
               <input type="hidden" name="projectId" value={project.id} />
               <fieldset class="flex min-w-0 flex-wrap items-end gap-2 border-0 p-0">
@@ -201,7 +216,9 @@
                   <TextInput
                     id={`run-branch-${project.id}`}
                     name="branch"
-                    value="main"
+                    defaultValue={form?.action === "run" && form.projectId === project.id
+                      ? (form.values?.branch ?? "main")
+                      : "main"}
                     required
                     size="sm"
                     mono
@@ -217,6 +234,9 @@
                   <TextInput
                     id={`run-sha-${project.id}`}
                     name="sha"
+                    defaultValue={form?.action === "run" && form.projectId === project.id
+                      ? (form.values?.sha ?? "")
+                      : ""}
                     placeholder="Latest on branch"
                     pattern={"[0-9a-fA-F]{40}"}
                     size="sm"
@@ -226,14 +246,14 @@
                 <button
                   type="submit"
                   disabled={pending !== null || !project.enabled || !project.appVisible}
-                  aria-label={pending === project.id
+                  aria-label={queuingProject === project.id
                     ? `Queuing… ${project.slug}`
                     : `Run now for ${project.slug}`}
                   class="rounded bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950
                          transition-colors hover:bg-amber-300 disabled:cursor-not-allowed
                          disabled:opacity-50"
                 >
-                  {pending === project.id ? "Queuing…" : "Run now"}
+                  {queuingProject === project.id ? "Queuing…" : "Run now"}
                 </button>
               </fieldset>
             </form>
@@ -336,8 +356,8 @@
   </div>
 
   <details
+    bind:open={upsertOpen}
     class="rounded-lg border border-zinc-800 bg-zinc-900/30 px-5 py-4"
-    open={form?.action === "upsert"}
   >
     <summary class="cursor-pointer text-sm font-medium text-zinc-200"
       >Add or update a local project</summary
@@ -345,7 +365,12 @@
     <p class="mt-3 text-xs text-zinc-400">
       Projects marked <span class="font-mono text-sky-300">managed in git</span> are read-only.
     </p>
-    <form method="POST" action="?/upsert" class="mt-4 space-y-4">
+    <form
+      method="POST"
+      action="?/upsert"
+      class="mt-4 space-y-4"
+      use:enhance={submit({ action: "upsert" })}
+    >
       <div class="grid gap-3 sm:grid-cols-2">
         <FormField for="project-slug" label="Project slug" density="sm" labelStyle="compact">
           <TextInput
@@ -439,10 +464,12 @@
       <div>
         <button
           type="submit"
+          disabled={pending !== null}
           class="rounded bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950
-                 transition-colors hover:bg-amber-300"
+                 transition-colors hover:bg-amber-300 disabled:cursor-not-allowed
+                 disabled:opacity-50"
         >
-          Save project
+          {pending?.action === "upsert" ? "Saving…" : "Save project"}
         </button>
       </div>
     </form>

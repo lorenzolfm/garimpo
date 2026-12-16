@@ -13,8 +13,10 @@ import { fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
 export const load: PageServerLoad = async ({ locals }) => {
-  requireAuthenticatedSession(locals);
-  return {};
+  const session = requireAuthenticatedSession(locals);
+  return {
+    totpEnabled: session.totpEnabled,
+  };
 };
 
 export const actions: Actions = {
