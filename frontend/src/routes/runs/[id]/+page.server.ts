@@ -1,5 +1,13 @@
-import { grpcCode, grpcProblem, jobView, listProjects, parseId, runView } from "$lib/server/ci";
-import { control, unary } from "$lib/server/grpc";
+import {
+  grpcCode,
+  grpcProblem,
+  jobView,
+  listProjects,
+  listWorkers,
+  parseId,
+  runView,
+} from "$lib/server/ci";
+import { control, invariant, unary } from "$lib/server/grpc";
 import { status as GrpcStatus } from "@grpc/grpc-js";
 import { error, fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
@@ -11,18 +19,27 @@ export const load: PageServerLoad = async ({ params }) => {
   }
   try {
     const client = control();
-    const [response, projects] = await Promise.all([
+    const [response, projects, workers] = await Promise.all([
       unary(client, client.getRun, { runId }),
       listProjects(),
+      listWorkers().catch((caught) => {
+        console.error("ListWorkers failed:", caught);
+        return [];
+      }),
     ]);
     if (response.run === undefined) {
       error(502, "GetRun returned no run.");
     }
     const project = projects.find((candidate) => candidate.id === response.run?.projectId);
+    const workerNames: Record<string, string> = {};
+    for (const worker of workers) {
+      workerNames[worker.id.toString()] = worker.name;
+    }
     return {
       pageTitle: `Run #${response.run.id}`,
       run: runView(response.run),
       jobs: response.jobs.map(jobView),
+      workerNames,
       project:
         project === undefined
           ? null
@@ -57,5 +74,59 @@ export const actions: Actions = {
       return fail(502, { problem: grpcProblem(caught) });
     }
     return { cancelled: true };
+  },
+  rerun: async ({ params, request }) => {
+    const runId = parseId(params.id);
+    if (runId === null) {
+      return fail(404, { problem: "No such run." });
+    }
+    const formData = await request.formData();
+    const rawJobId = formData.get("jobId");
+    const jobId = typeof rawJobId === "string" ? parseId(rawJobId) : null;
+    if (jobId === null) {
+      return fail(400, { problem: "Invalid job ID." });
+    }
+    try {
+      const client = control();
+      const current = await unary(client, client.getRun, { runId });
+      if (current.run === undefined) {
+        return fail(502, { problem: "GetRun returned no run.", rerunJobId: jobId.toString() });
+      }
+      if (!current.jobs.some((job) => job.id === jobId)) {
+        return fail(404, {
+          problem: "Job not found in this run.",
+          rerunJobId: jobId.toString(),
+        });
+      }
+      const response = await unary(client, client.rerunJob, { jobId });
+      if (response.run !== undefined) {
+        invariant(
+          response.run.id === runId,
+          `RerunJob returned run #${response.run.id}, expected #${runId}`,
+        );
+      }
+      if (response.job !== undefined) {
+        invariant(
+          response.job.id === jobId,
+          `RerunJob returned job #${response.job.id}, expected #${jobId}`,
+        );
+      }
+      return {
+        rerun: true,
+        rerunJobId: jobId.toString(),
+        run: response.run === undefined ? null : runView(response.run),
+        job: response.job === undefined ? null : jobView(response.job),
+      };
+    } catch (caught) {
+      const code = grpcCode(caught);
+      if (code === GrpcStatus.FAILED_PRECONDITION) {
+        return fail(409, { problem: grpcProblem(caught), rerunJobId: jobId.toString() });
+      }
+      if (code === GrpcStatus.NOT_FOUND) {
+        return fail(404, { problem: grpcProblem(caught), rerunJobId: jobId.toString() });
+      }
+      console.error("RerunJob failed:", caught);
+      return fail(502, { problem: grpcProblem(caught), rerunJobId: jobId.toString() });
+    }
   },
 };

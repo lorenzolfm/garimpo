@@ -45,6 +45,11 @@ impl Stopper {
         assert!(self.deadline <= previous);
     }
 
+    #[must_use]
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.is_cancelled() || self.cause == Some(StopCause::Shutdown)
+    }
+
     pub async fn wait(&mut self) -> StopCause {
         if let Some(cause) = self.cause {
             return cause;
@@ -261,13 +266,17 @@ pub async fn run(step: &Step<'_>, logs: &crate::upload::Sender, stopper: &mut St
         ))
     });
     let raw_end = tokio::select! {
-        waited = child.wait() => match waited {
-            Ok(status) => Ok(status),
-            Err(error) => Err(StepEnd::WaitFailed(error)),
-        },
+        biased;
         cause = stopper.wait() => {
             terminate(group, &mut child).await;
             Err(StepEnd::Stopped(cause))
+        },
+        waited = child.wait() => match waited {
+            Ok(status) if !status.success() && stopper.is_shutdown() => {
+                Err(StepEnd::Stopped(StopCause::Shutdown))
+            },
+            Ok(status) => Ok(status),
+            Err(error) => Err(StepEnd::WaitFailed(error)),
         },
     };
     signal_group(group, rustix::process::Signal::KILL);
@@ -276,6 +285,58 @@ pub async fn run(step: &Step<'_>, logs: &crate::upload::Sender, stopper: &mut St
         Ok(status) => StepEnd::Exited { status, stderr_tail },
         Err(end) => end,
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct PipedChild {
+    pub(crate) child: tokio::process::Child,
+    pub(crate) stdout: tokio::process::ChildStdout,
+    pub(crate) stderr: tokio::process::ChildStderr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcessGroup {
+    Inherit,
+    New,
+}
+
+pub(crate) fn spawn_scrubbed_piped<I, S>(
+    program: &str,
+    args: I,
+    current_dir: Option<&std::path::Path>,
+    env: &crate::secrets::ScrubbedEnv,
+    process_group: ProcessGroup,
+) -> Result<PipedChild, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    assert!(env.vars().contains_key("PATH"), "scrubbed env must define PATH");
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(dir) = current_dir {
+        command.current_dir(dir);
+    }
+    if process_group == ProcessGroup::New {
+        command.process_group(0);
+    }
+    env.apply_to_tokio_command(&mut command);
+
+    let mut child =
+        command.spawn().map_err(|error| format!("failed to spawn {program}: {error}"))?;
+    assert!(child.id().is_some(), "newly spawned child must have a pid");
+    let Some(stdout) = child.stdout.take() else {
+        unreachable!("spawn_scrubbed_piped configured piped stdout");
+    };
+    let Some(stderr) = child.stderr.take() else {
+        unreachable!("spawn_scrubbed_piped configured piped stderr");
+    };
+    Ok(PipedChild { child, stdout, stderr })
 }
 
 #[cfg(test)]
@@ -316,6 +377,86 @@ mod tests {
         assert_eq!(String::from_utf8(log).unwrap(), "token [REDACTED] done\n");
     }
 
+    #[tokio::test]
+    async fn spawn_scrubbed_piped_runs_with_scrubbed_env_and_formats_spawn_error() {
+        use tokio::io::AsyncReadExt as _;
+
+        let runtime = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let scrubbed = crate::secrets::ScrubbedEnv::build(
+            &runtime,
+            std::path::Path::new("/tmp"),
+            std::path::Path::new("/tmp"),
+            &std::collections::BTreeMap::new(),
+            &[],
+            false,
+        );
+        let crate::process::PipedChild { mut child, mut stdout, mut stderr } =
+            crate::process::spawn_scrubbed_piped(
+                "sh",
+                ["-c", "printf 'ok:%s' \"$GARIMPO\"; printf 'err' >&2"],
+                Some(std::path::Path::new("/")),
+                &scrubbed,
+                crate::process::ProcessGroup::Inherit,
+            )
+            .unwrap();
+        let mut out = String::new();
+        let mut err = String::new();
+        stdout.read_to_string(&mut out).await.unwrap();
+        stderr.read_to_string(&mut err).await.unwrap();
+        let status = child.wait().await.unwrap();
+        assert!(status.success());
+        assert_eq!(out, "ok:true");
+        assert_eq!(err, "err");
+
+        let spawn_err = crate::process::spawn_scrubbed_piped(
+            "/nonexistent/garimpo-binary",
+            std::iter::empty::<&str>(),
+            None,
+            &scrubbed,
+            crate::process::ProcessGroup::Inherit,
+        )
+        .unwrap_err();
+        assert!(
+            spawn_err.starts_with("failed to spawn /nonexistent/garimpo-binary: "),
+            "unexpected error: {spawn_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_scrubbed_piped_places_child_in_new_process_group_when_requested() {
+        use tokio::io::AsyncReadExt as _;
+
+        let runtime = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let scrubbed = crate::secrets::ScrubbedEnv::build(
+            &runtime,
+            std::path::Path::new("/tmp"),
+            std::path::Path::new("/tmp"),
+            &std::collections::BTreeMap::new(),
+            &[],
+            false,
+        );
+        let crate::process::PipedChild { mut child, mut stdout, stderr: _ } =
+            crate::process::spawn_scrubbed_piped(
+                "sh",
+                ["-c", "printf ready; exec sleep 60"],
+                None,
+                &scrubbed,
+                crate::process::ProcessGroup::New,
+            )
+            .unwrap();
+        let mut ready = [0_u8; 5];
+        stdout.read_exact(&mut ready).await.unwrap();
+        assert_eq!(&ready, b"ready");
+        let child_pid_raw = i32::try_from(child.id().unwrap()).unwrap();
+        let child_pid = rustix::process::Pid::from_raw(child_pid_raw).unwrap();
+        let child_group = rustix::process::getpgid(Some(child_pid)).unwrap();
+        let parent_group = rustix::process::getpgid(None).unwrap();
+        assert_eq!(child_group, child_pid);
+        assert_ne!(child_group, parent_group);
+        child.kill().await.unwrap();
+        let _ = child.wait().await.unwrap();
+    }
+
     #[test]
     fn push_bounded_tail_keeps_most_recent_bytes_within_cap() {
         let cap = std::num::NonZeroUsize::new(8).unwrap();
@@ -354,5 +495,32 @@ mod tests {
                 .is_err(),
             "stuck stdout reader task must be aborted on timeout"
         );
+    }
+
+    #[tokio::test]
+    async fn run_reports_shutdown_instead_of_exit_when_shutdown_is_already_cancelled() {
+        let masker = std::sync::Arc::new(crate::secrets::SecretMasker::empty());
+        let argv = ["false".to_owned()];
+        let step = crate::process::Step {
+            argv: &argv,
+            cwd: std::path::Path::new("/"),
+            env: &[("PATH".to_owned(), crate::secrets::WorkerRuntimeEnv::from_host_minimal().path)],
+            stdout: crate::upload::Stream::Stdout,
+            stderr: crate::upload::Stream::Stderr,
+            masker: &masker,
+        };
+        let (logs, _receiver) = crate::upload::channel();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
+        let mut stopper = crate::process::Stopper::new(
+            shutdown,
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let end = crate::process::run(&step, &logs, &mut stopper).await;
+        assert!(matches!(
+            end,
+            crate::process::StepEnd::Stopped(crate::process::StopCause::Shutdown)
+        ));
     }
 }

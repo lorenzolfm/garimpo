@@ -9,6 +9,8 @@ pub const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 pub const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
+const NIX_PROBE_FLAG: &str = "--version";
+const NIX_EVAL_JOBS_PROBE_FLAG: &str = "--help";
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 pub const CREDENTIAL_FILE: &str = "credential";
 pub const JOBS_DIR: &str = "jobs";
@@ -407,13 +409,18 @@ async fn hardware(
     })
 }
 
-async fn has_tool(binary: &str, capability: &str, home: &std::path::Path) -> bool {
+async fn has_tool(
+    binary: &str,
+    probe_flag: &str,
+    capability: &str,
+    home: &std::path::Path,
+) -> bool {
     assert!(home.is_absolute(), "tool probe HOME must be an absolute path: {}", home.display());
     assert!(home.is_dir(), "tool probe HOME must be an existing directory: {}", home.display());
     let probed = tokio::time::timeout(
         PROBE_TIMEOUT,
         tokio::process::Command::new(binary)
-            .arg("--version")
+            .arg(probe_flag)
             .env("HOME", home)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -428,8 +435,9 @@ async fn has_tool(binary: &str, capability: &str, home: &std::path::Path) -> boo
             tracing::warn!(
                 %status,
                 binary,
+                probe_flag,
                 capability,
-                "tool --version failed; pairing without capability"
+                "tool probe failed; pairing without capability"
             );
             false
         },
@@ -443,7 +451,12 @@ async fn has_tool(binary: &str, capability: &str, home: &std::path::Path) -> boo
             false
         },
         Err(_) => {
-            tracing::warn!(binary, capability, "tool --version hung; pairing without capability");
+            tracing::warn!(
+                binary,
+                probe_flag,
+                capability,
+                "tool probe hung; pairing without capability"
+            );
             false
         },
     }
@@ -709,7 +722,7 @@ fn signals(shutdown: tokio_util::sync::CancellationToken) -> Result<(), Error> {
         };
         tracing::info!(
             signal = name,
-            "stopping: running jobs are killed and left to expire into worker_lost"
+            "stopping: taking no new jobs and releasing interrupted jobs back to the queue"
         );
         shutdown.cancel();
     });
@@ -732,9 +745,15 @@ pub async fn serve_with_runtime(
     assert!(!poll_every.is_zero(), "worker poll_every must be positive");
     let host = crate::HostInfo::detect().map_err(Error::Detect)?;
     let jobs_dir = prepare_state_dir(&options.state_dir)?;
-    let nix = has_tool(&options.nix_binary, "nix", &jobs_dir).await;
-    let nix_eval_jobs =
-        nix && has_tool(&options.nix_eval_jobs_binary, "nix_eval_jobs", &jobs_dir).await;
+    let nix = has_tool(&options.nix_binary, NIX_PROBE_FLAG, "nix", &jobs_dir).await;
+    let nix_eval_jobs = nix
+        && has_tool(
+            &options.nix_eval_jobs_binary,
+            NIX_EVAL_JOBS_PROBE_FLAG,
+            "nix_eval_jobs",
+            &jobs_dir,
+        )
+        .await;
     let probe = Probe { host, nix, nix_eval_jobs };
     let nix_daemon =
         crate::nix_daemon::DaemonSocket::for_worker(probe.nix, runtime_env.nix_remote.as_deref());
@@ -803,13 +822,19 @@ pub async fn serve_with_runtime(
     for index in 0..context.options.max_concurrency.get() {
         slots.spawn(slot(std::sync::Arc::clone(&context), index));
     }
-    let beating = tokio::spawn(heartbeats(std::sync::Arc::clone(&context), probe));
+    let mut beating = tokio::task::JoinSet::new();
+    beating.spawn(heartbeats(std::sync::Arc::clone(&context), probe));
     while let Some(joined) = slots.join_next().await {
         joined.map_err(Error::Task)?;
     }
     context.shutdown.cancel();
     context.flake_probes.drain().await;
-    beating.await.map_err(Error::Task)??;
+    assert_eq!(beating.len(), 1, "beating JoinSet must hold the heartbeat task");
+    let Some(joined) = beating.join_next().await else {
+        unreachable!("beating JoinSet holds one heartbeat task");
+    };
+    joined.map_err(Error::Task)??;
+    assert!(beating.is_empty());
     tracing::info!("garimpo-worker stopped");
     Ok(())
 }
@@ -824,6 +849,23 @@ mod tests {
         assert_eq!(crate::agent::parse_token("two words"), None);
         assert_eq!(crate::agent::parse_token(&"x".repeat(257)), None);
         assert_eq!(crate::agent::parse_token("caf\u{e9}"), None);
+    }
+
+    #[tokio::test]
+    async fn detects_nix_eval_jobs_which_rejects_the_version_flag() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("garimpo-worker-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = dir.join("nix-eval-jobs");
+        std::fs::write(&tool, "#!/bin/sh\n[ \"$1\" = --help ]\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let binary = tool.to_str().unwrap();
+
+        let flag = crate::agent::NIX_EVAL_JOBS_PROBE_FLAG;
+        assert!(crate::agent::has_tool(binary, flag, "nix_eval_jobs", &dir).await);
+        assert!(!crate::agent::has_tool(binary, "--version", "nix_eval_jobs", &dir).await);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

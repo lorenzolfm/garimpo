@@ -28,7 +28,6 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 toml = { workspace = true }
 totp = { workspace = true }
 tracing = { workspace = true }
-uuid = { workspace = true, features = ["serde"] }
 webauthn = { workspace = true }
 zeroize = { workspace = true }
 
@@ -37,6 +36,7 @@ argon2 = { workspace = true }
 blind_index = { workspace = true, features = ["testing"] }
 database = { workspace = true, features = ["testing"] }
 diesel = { workspace = true }
+doctest_macros = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 proptest = { workspace = true }
 seal = { workspace = true, features = ["testing"] }
@@ -44,13 +44,11 @@ sha2 = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
 tokio-postgres = { workspace = true }
 totp = { workspace = true, features = ["testing"] }
-tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
 webauthn = { workspace = true, features = ["testing"] }
 
 [build-dependencies]
-prost = { workspace = true }
-prost-types = { workspace = true }
-tonic-prost-build = { workspace = true }
+proto_build = { workspace = true }
 
 [lints]
 workspace = true

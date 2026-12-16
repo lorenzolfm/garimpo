@@ -11,6 +11,7 @@ service WorkerService {
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
   rpc LeaseJob(LeaseJobRequest) returns (LeaseJobResponse);
   rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
+  rpc ReleaseLease(ReleaseLeaseRequest) returns (ReleaseLeaseResponse);
   rpc StreamLogs(stream StreamLogsRequest) returns (StreamLogsResponse);
   rpc ReportEvalJobs(ReportEvalJobsRequest) returns (ReportEvalJobsResponse);
   rpc CompleteJob(CompleteJobRequest) returns (CompleteJobResponse);
@@ -81,6 +82,16 @@ message RenewLeaseRequest {
 message RenewLeaseResponse {
   google.protobuf.Timestamp lease_expires_at = 1;
   bool cancel_requested = 2;
+}
+
+message ReleaseLeaseRequest {
+  int64 job_id = 1;
+  int64 lease_id = 2;
+}
+
+message ReleaseLeaseResponse {
+  Job job = 1;
+  Run run = 2;
 }
 
 message StreamLogsRequest {
