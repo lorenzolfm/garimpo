@@ -353,18 +353,6 @@ const SET_CRON_ENABLED: &str = "/garimpo.admin.v1.AdminService/SetCronEnabled";
 
 const ENROLMENTS: &str = "expire-totp-enrolments";
 
-const ENROLMENTS_INTERVAL: std::time::Duration = std::time::Duration::from_mins(1);
-
-const SWITCHES_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(
-    2 * ENROLMENTS_INTERVAL.as_secs() + crate::WAIT_MAX.as_secs() / 2,
-);
-
-const NEXTEST_KILLED_AFTER: std::time::Duration = std::time::Duration::from_mins(3);
-
-const _: () = assert!(
-    SWITCHES_WAIT_MAX.as_secs() + crate::WAIT_MAX.as_secs() < NEXTEST_KILLED_AFTER.as_secs()
-);
-
 pub(crate) async fn token_after_password_change(
     client: &mut AdminClient,
     email: &str,
@@ -444,7 +432,10 @@ async fn an_admin_the_cli_made_switches_a_cron_over_the_socket_and_the_leader_ru
     assert!(switcher.status.success(), "{switcher:?}");
     let granter = String::from_utf8(granter.stdout).unwrap();
     let switcher = String::from_utf8(switcher.stdout).unwrap();
-    let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
+    let environment = [
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()),
+        ("GARIMPO_TEST_FAST_ENROLMENTS", "true"),
+    ];
     let booted = crate::booted::Booted::start(name, test_database.url(), &environment).await;
     let mut admin = AdminClient::connect(format!("http://{}", booted.admin_address)).await.unwrap();
     let granter_token =
@@ -465,7 +456,7 @@ async fn an_admin_the_cli_made_switches_a_cron_over_the_socket_and_the_leader_ru
     };
     admin.grant_permission(with_token(grant, &granter_token)).await.unwrap();
     let look = client(test_database.url()).await;
-    let deadline = tokio::time::Instant::now() + SWITCHES_WAIT_MAX;
+    let deadline = tokio::time::Instant::now() + crate::WAIT_MAX;
 
     switch(&mut admin, &switcher_token, ENROLMENTS, true).await;
     let on_at_us = changed_at_us(&look, ENROLMENTS).await;
@@ -485,8 +476,8 @@ async fn an_admin_the_cli_made_switches_a_cron_over_the_socket_and_the_leader_ru
     assert!(started_at_us < off_at_us, "{started_at_us} {off_at_us}");
     assert!(off_at_us < skipped_at_us, "{off_at_us} {skipped_at_us}");
     assert_eq!(finished_runs(&look, ENROLMENTS).await, [(started_at_us, outcome)]);
-    let runs = "SELECT key::text FROM cron_runs ORDER BY key";
-    let keys = look.query(runs, &[]).await.unwrap();
-    let keys: Vec<String> = keys.iter().map(|row| row.get(0)).collect();
-    assert_eq!(keys, [ENROLMENTS]);
+    let select = "SELECT key::text, interval_ms::integer FROM cron_runs";
+    let run = look.query_one(select, &[]).await.unwrap();
+    assert_eq!(run.get::<_, &str>(0), ENROLMENTS);
+    assert_eq!(run.get::<_, i32>(1), 2000);
 }
