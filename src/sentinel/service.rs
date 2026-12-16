@@ -79,26 +79,88 @@ impl SentinelRuntime {
         let (_, repo_ledgers) = ledger_result
             .map_err(|error| features::sentinel::SweepError::Ledger(error.to_string()))?;
 
-        let mut ledger = Vec::new();
-        for repo_ledger in repo_ledgers {
-            ledger.extend(repo_ledger.entries);
+        let findings_observed = u32::try_from(observed.findings.len()).unwrap_or(u32::MAX);
+        let probe_failures = u32::try_from(observed.failures.len()).unwrap_or(u32::MAX);
+        let failed_probes = observed.failures.into_iter().map(|(probe, _)| probe).collect();
+        let input = self
+            .prepare_plan(
+                now,
+                &observed.findings,
+                &tracked,
+                repo_ledgers,
+                features::sentinel::Coverage::Sweep { failed_probes, started_at: now },
+            )
+            .await;
+        let features::sentinel::CommittedPlan { actions, tally } = pool
+            .write(async move |connection| {
+                features::sentinel::commit_plan(connection, &input).await
+            })
+            .await
+            .map_err(features::sentinel::SweepError::Database)?;
+        Ok(features::sentinel::SweepSummary { findings_observed, probe_failures, tally, actions })
+    }
+
+    pub(crate) async fn prepare_notification(
+        &self,
+        pool: &database::Pool,
+        notification: features::sentinel::webhook::TriageNotification,
+    ) -> Result<Option<features::sentinel::CommitSweepInput>, crate::outbox::Error> {
+        let refresh = notification.findings_to_refresh();
+        let observed_at = pool.now().get();
+        let current = if refresh.is_empty() {
+            std::collections::BTreeMap::new()
+        } else {
+            let alerts = self.grafana.alerts().await?;
+            sentinel::detect::active_alerts_for(&self.config, &alerts, &refresh, observed_at)
+        };
+        let features::sentinel::webhook::NotificationFindings { active, tracked, confirmed } =
+            features::sentinel::webhook::load(pool, notification, current, observed_at).await?;
+        if tracked.is_empty() {
+            return Ok(None);
         }
+        let ledger_started_at = pool.now().get();
+        let (_, ledger) =
+            crate::sentinel::sweep::fetch_ledger(&self.config, &self.github, self.login.as_deref())
+                .await?;
+        Ok(Some(
+            self.prepare_plan(
+                ledger_started_at,
+                &active,
+                &tracked,
+                ledger,
+                features::sentinel::Coverage::Notification(confirmed),
+            )
+            .await,
+        ))
+    }
 
-        let failed_probes: Vec<sentinel::config::ProbeName> =
-            observed.failures.iter().map(|(probe, _)| probe.clone()).collect();
-
+    async fn prepare_plan(
+        &self,
+        now: time::OffsetDateTime,
+        findings: &[sentinel::finding::Finding],
+        tracked: &[sentinel::triage::TrackedFinding],
+        repo_ledgers: Vec<crate::sentinel::sweep::RepoLedger>,
+        coverage: features::sentinel::Coverage,
+    ) -> features::sentinel::CommitSweepInput {
+        let ledger: Vec<_> = repo_ledgers.into_iter().flat_map(|repo| repo.entries).collect();
+        let failed_probes: &[_] = match &coverage {
+            features::sentinel::Coverage::Sweep { failed_probes, .. } => failed_probes,
+            features::sentinel::Coverage::Notification(_) => &[],
+        };
         let plan = sentinel::triage::plan_with_history(
-            &observed.findings,
-            &tracked,
-            &failed_probes,
+            findings,
+            tracked,
+            failed_probes,
             &ledger,
             &self.config,
             now,
         );
-        let tally = plan.tally();
         let best_ledger = sentinel::ledger::index_best(&ledger);
 
-        let explanations = self.explain_writes(&plan, now).await;
+        let explanations = match &coverage {
+            features::sentinel::Coverage::Sweep { .. } => self.explain_writes(&plan, now).await,
+            features::sentinel::Coverage::Notification(_) => Vec::new(),
+        };
 
         let mut active_items = Vec::with_capacity(plan.items().len());
         let mut explanation_iter = explanations.into_iter();
@@ -212,24 +274,19 @@ impl SentinelRuntime {
             };
             quiet_items.push(features::sentinel::PlannedQuietItem {
                 fingerprint: quiet.tracked.fingerprint,
+                last_seen: quiet.tracked.last_seen,
                 decision,
             });
         }
 
-        let findings_observed = u32::try_from(observed.findings.len()).unwrap_or(u32::MAX);
-        let probe_failures = u32::try_from(observed.failures.len()).unwrap_or(u32::MAX);
-
-        let input = features::sentinel::CommitSweepInput {
+        features::sentinel::CommitSweepInput {
             ledger,
             active_items,
             quiet_items,
-            failed_probes,
-        };
-        let actions = features::sentinel::commit_sweep(pool, input)
-            .await
-            .map_err(features::sentinel::SweepError::Database)?;
-
-        Ok(features::sentinel::SweepSummary { findings_observed, probe_failures, tally, actions })
+            coverage,
+            ledger_started_at: now,
+            max_opened_per_day: self.config.policy().max_opened_per_day(),
+        }
     }
 
     async fn explain_writes(

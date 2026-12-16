@@ -130,6 +130,7 @@ async fn serve(
         admin_grpc_socket,
         cache,
         webhook,
+        grafana_webhook_secret,
         github_app,
         projects_file,
         sentinel,
@@ -234,6 +235,8 @@ async fn serve(
         accessible_repo_lister,
         nar_writer,
         cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
+        grafana_webhook_secret: grafana_webhook_secret
+            .map(|secret| std::sync::Arc::new(secret.into_exposed())),
         sentinel_config,
         sentinel_sweeper,
     };

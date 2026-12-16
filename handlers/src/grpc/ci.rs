@@ -794,6 +794,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     );
     const REPORT_EVAL_JOBS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const COMPLETE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const REPORT_RUN_FLAKE_CHECKS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const QUERY_MISSING_PATHS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const UPLOAD_NAR_TRANSACTIONS: database::Budget = database::Budget::of(3);
 
@@ -1409,6 +1410,33 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         }
         .instrument(span)
         .await
+    }
+
+    async fn report_run_flake_checks(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ReportRunFlakeChecksRequest>,
+    ) -> Result<tonic::Response<crate::proto::ReportRunFlakeChecksResponse>, tonic::Status> {
+        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let request = request.into_inner();
+        let job_id = database::types::JobId::try_from(request.job_id)
+            .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
+        let lease_id = database::types::LeaseId::try_from(request.lease_id)
+            .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
+        let observed = request.root_flake_has_x86_64_linux_checks.ok_or_else(|| {
+            tonic::Status::invalid_argument("root_flake_has_x86_64_linux_checks is required")
+        })?;
+        let outcome = features::ci_runs::report_run_flake_checks(
+            &self.state.database,
+            worker.id,
+            job_id,
+            lease_id,
+            observed,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        let updated =
+            matches!(outcome, database::queries::ci_runs::ReportRunFlakeChecksOutcome::Updated);
+        Ok(tonic::Response::new(crate::proto::ReportRunFlakeChecksResponse { updated }))
     }
 
     async fn query_missing_paths(

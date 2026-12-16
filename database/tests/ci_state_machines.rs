@@ -3477,6 +3477,185 @@ async fn supersede_racing_a_lease_either_cancels_the_run_or_leaves_it_leased() {
 }
 
 #[tokio::test]
+async fn report_run_flake_checks_requires_completed_lease_and_survives_later_completion() {
+    let setup = Setup::new().await;
+    let project = create_sample_project(&setup.database).await.unwrap();
+    let (worker, _) =
+        pair_named_worker(&setup.database, "flake-async-worker", vec!["nix".to_owned()], 2)
+            .await
+            .unwrap();
+    let run_input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+        head_sha: database::types::ci::GitCommit::parse("c".repeat(40)).unwrap(),
+        actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+        jobs: vec![
+            job_spec("first", database::types::ci::JobKind::Step, vec![], 2).unwrap(),
+            job_spec("last", database::types::ci::JobKind::Step, vec!["first"], 2).unwrap(),
+        ],
+    };
+    let created = match setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await
+        .unwrap()
+    {
+        database::queries::ci_runs::CreateRunOutcome::Created(created) => created,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    let run_id = created.run.id;
+
+    let lease_ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60)).unwrap();
+    let leased = match setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
+        })
+        .await
+        .unwrap()
+    {
+        database::queries::ci_runs::LeaseJobOutcome::Leased(leased) => leased,
+        other => panic!("expected Leased, got {other:?}"),
+    };
+    let renewed = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                worker.id,
+                leased.job.id,
+                leased.lease_id,
+                lease_ttl,
+                true,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(renewed, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+
+    let job_id = leased.job.id;
+    let lease_id = leased.lease_id;
+    let report = async |worker_id, lease_id, observed| {
+        setup
+            .database
+            .write(async move |connection| {
+                database::queries::ci_runs::report_run_flake_checks(
+                    connection, worker_id, job_id, lease_id, observed,
+                )
+                .await
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        report(worker.id, lease_id, true).await,
+        database::queries::ci_runs::ReportRunFlakeChecksOutcome::Unchanged
+    );
+
+    let completed = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                leased.job.id,
+                leased.lease_id,
+                &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+                None,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(completed, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+
+    let (other, _) = pair_named_worker(&setup.database, "other", Vec::new(), 1).await.unwrap();
+    assert_eq!(
+        report(other.id, lease_id, false).await,
+        database::queries::ci_runs::ReportRunFlakeChecksOutcome::Unchanged
+    );
+    assert_eq!(
+        report(worker.id, lease_id.next().unwrap(), false).await,
+        database::queries::ci_runs::ReportRunFlakeChecksOutcome::Unchanged
+    );
+    let (first, second) =
+        tokio::join!(report(worker.id, lease_id, true), report(worker.id, lease_id, true));
+    assert_ne!(first, second, "exactly one concurrent report updates the run");
+    assert_eq!(
+        report(worker.id, lease_id, false).await,
+        database::queries::ci_runs::ReportRunFlakeChecksOutcome::Unchanged
+    );
+
+    let retained: Option<bool> = setup
+        .database
+        .write(async |connection| {
+            use database::Run as _;
+            use diesel::expression_methods::ExpressionMethods as _;
+            use diesel::query_dsl::QueryDsl as _;
+
+            diesel::update(
+                database::schema::runs::table.filter(database::schema::runs::id.eq(run_id)),
+            )
+            .set(database::schema::runs::root_flake_has_x86_64_linux_checks.eq(Some(false)))
+            .returning(database::schema::runs::root_flake_has_x86_64_linux_checks)
+            .get_one(connection)
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(retained, Some(true), "preserve an observation across a legacy writer");
+    let last = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(last) = last else {
+        panic!("expected second lease");
+    };
+    assert_eq!(last.run.id, run_id);
+    let finished = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                last.job.id,
+                last.lease_id,
+                &database::queries::ci_runs::JobCompletion::Failed {
+                    exit_code: None,
+                    summary_markdown: None,
+                },
+                Some(false),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::CompleteJobOutcome::Completed { run, .. } = finished else {
+        panic!("expected second completion");
+    };
+    assert_eq!(run.root_flake_has_x86_64_linux_checks, Some(true));
+
+    let limit = std::num::NonZeroU16::new(10).unwrap();
+    let projects = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_projects::list_projects(connection, limit).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].last_run_has_x86_64_linux_checks, Some(true));
+}
+
+#[tokio::test]
 async fn list_runs_pages_newest_first_by_id_until_the_oldest_run() {
     let setup = Setup::new().await;
     let project = create_sample_project(&setup.database).await.unwrap();

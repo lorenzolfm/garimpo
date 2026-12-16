@@ -1211,6 +1211,268 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
 }
 
 #[tokio::test]
+async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects() {
+    let test_database = database::testing::test_database().await;
+    let name = "report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects";
+    let granter =
+        crate::admin::run(name, test_database.url(), crate::admin::KEYS, "granter@example.com\n")
+            .await;
+    let operator =
+        crate::admin::run(name, test_database.url(), crate::admin::KEYS, "operator@example.com\n")
+            .await;
+    assert!(granter.status.success(), "{granter:?}");
+    assert!(operator.status.success(), "{operator:?}");
+    let granter = String::from_utf8(granter.stdout).unwrap();
+    let operator = String::from_utf8(operator.stdout).unwrap();
+    let mut booted = crate::booted::Booted::start(name, test_database.url(), &[]).await;
+
+    let admin_channel =
+        tonic::transport::Endpoint::from_shared(format!("http://{}", booted.admin_address))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+    let mut admin =
+        crate::admin_proto::admin_service_client::AdminServiceClient::new(admin_channel.clone());
+    let granter_token =
+        crate::admin::token_after_password_change(&mut admin, "granter@example.com", &granter)
+            .await;
+    let admin_token =
+        crate::admin::token_after_password_change(&mut admin, "operator@example.com", &operator)
+            .await;
+    let operator_public_id = crate::admin::shown(&operator, "public id").to_owned();
+    for method in [
+        "/garimpo.v1.ControlService/CreatePairingToken",
+        "/garimpo.v1.ControlService/UpsertProject",
+        "/garimpo.v1.ControlService/TriggerRun",
+        "/garimpo.v1.ControlService/ListProjects",
+        "/garimpo.v1.ControlService/GetRun",
+    ] {
+        let proof = crate::admin_proto::PasswordProof {
+            password: crate::admin::CHANGED_PASSWORD.to_owned(),
+            second_factor: Some(crate::admin_proto::password_proof::SecondFactor::None(())),
+        };
+        let grant = crate::admin_proto::GrantPermissionRequest {
+            public_id: operator_public_id.clone(),
+            method: method.to_owned(),
+            expiry: Some(crate::admin_proto::grant_permission_request::Expiry::Never(())),
+            proof: Some(crate::admin_proto::StepUpProof {
+                by: Some(crate::admin_proto::step_up_proof::By::Password(proof)),
+            }),
+        };
+        admin.grant_permission(bearer_rpc(grant, &granter_token)).await.unwrap();
+    }
+
+    let channel = booted.channel().await;
+    let mut control =
+        crate::proto::control_service_client::ControlServiceClient::new(admin_channel);
+    let mut worker_client = crate::proto::worker_service_client::WorkerServiceClient::new(channel);
+
+    let issued = control
+        .create_pairing_token(bearer_rpc(
+            crate::proto::CreatePairingTokenRequest {
+                labels: Vec::new(),
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: None,
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: issued.token,
+            name: "flake-worker-1".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8_192,
+                disk_free_mib: 50_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: false,
+                podman: false,
+                docker: false,
+                attic: false,
+            }),
+            labels: vec!["nix".to_owned()],
+            max_concurrency: 2,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let project = control
+        .upsert_project(bearer_rpc(
+            crate::proto::UpsertProjectRequest {
+                slug: "flake-rpc".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "flake-rpc".to_owned(),
+                github_repo_id: 207_001,
+                installation_id: 207_002,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                ),
+                default_labels: vec!["nix".to_owned()],
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let triggered = control
+        .trigger_run(bearer_rpc(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput { base_sha: None },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "flake-check".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: vec!["nix".to_owned()],
+                    spec_json: "{}".to_owned(),
+                    max_attempts: Some(1),
+                }],
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let run_id = triggered.run.unwrap().id;
+
+    let leased = worker_client
+        .lease_job(bearer_rpc(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    let job_id = leased.job.unwrap().id;
+    worker_client
+        .renew_lease(bearer_rpc(
+            crate::proto::RenewLeaseRequest {
+                job_id,
+                lease_id: leased.lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+    let completed = worker_client
+        .complete_job(bearer_rpc(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id: leased.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+                stats: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .run
+        .unwrap();
+
+    let missing = worker_client
+        .report_run_flake_checks(bearer_rpc(
+            crate::proto::ReportRunFlakeChecksRequest {
+                job_id,
+                lease_id: leased.lease_id,
+                root_flake_has_x86_64_linux_checks: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), tonic::Code::InvalidArgument);
+
+    let first_report = worker_client
+        .report_run_flake_checks(bearer_rpc(
+            crate::proto::ReportRunFlakeChecksRequest {
+                job_id,
+                lease_id: leased.lease_id,
+                root_flake_has_x86_64_linux_checks: Some(false),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(first_report.updated);
+
+    let duplicate_report = worker_client
+        .report_run_flake_checks(bearer_rpc(
+            crate::proto::ReportRunFlakeChecksRequest {
+                job_id,
+                lease_id: leased.lease_id,
+                root_flake_has_x86_64_linux_checks: Some(true),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!duplicate_report.updated);
+
+    let listed = control
+        .list_projects(bearer_rpc(
+            crate::proto::ListProjectsRequest { limit: Some(10) },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let found = listed.projects.into_iter().find(|item| item.id == project.id).unwrap();
+    assert_eq!(found.last_run_has_x86_64_linux_checks, Some(false));
+
+    let fetched = control
+        .get_run(bearer_rpc(crate::proto::GetRunRequest { run_id }, &admin_token))
+        .await
+        .unwrap()
+        .into_inner()
+        .run
+        .unwrap();
+    assert_eq!(fetched.version, completed.version + 1);
+    assert_eq!(fetched.root_flake_has_x86_64_linux_checks, Some(false));
+
+    booted.terminate().await.well();
+}
+
+#[tokio::test]
 async fn json_log_format_writes_structured_lines_and_ci_spans_carry_run_job_project() {
     let collector = crate::collector::Collector::start().await;
     let endpoint = collector.endpoint();
