@@ -777,7 +777,8 @@
                     <td class="px-4 py-2.5 font-mono font-semibold text-fg-primary">
                       <a
                         href="/machines"
-                        class="underline-offset-4 transition-colors hover:text-accent hover:underline"
+                        class="underline-offset-4 transition-colors
+                               hover:text-accent hover:underline"
                       >
                         {worker.workerName}
                       </a>
