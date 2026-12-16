@@ -40,16 +40,16 @@ struct ResolutionSummary {
 }
 
 fn repo_key(
-    owner: &database::types::ci::GithubLogin,
-    repo: &database::types::ci::GithubRepoName,
+    owner: &database::types::GithubLogin,
+    repo: &database::types::GithubRepoName,
 ) -> (String, String) {
     (owner.as_str().to_ascii_lowercase(), repo.as_str().to_ascii_lowercase())
 }
 
 struct DeclaredProjectInput {
-    slug: database::types::ci::CiSlug,
-    owner: database::types::ci::GithubLogin,
-    repo: database::types::ci::GithubRepoName,
+    slug: database::types::ProjectSlug,
+    owner: database::types::GithubLogin,
+    repo: database::types::GithubRepoName,
     explicit_installation_id: Option<database::types::PositiveBigint>,
     explicit_repo_id: Option<database::types::PositiveBigint>,
 }
@@ -1047,20 +1047,20 @@ mode = \"shadow\"
         assert_eq!(ci.mode, database::types::ProjectMode::Gate);
         let elo =
             &projects.iter().find(|entry| entry.project.slug.as_str() == "elo").unwrap().project;
-        assert_eq!(elo.visibility, database::types::ci::ProjectVisibility::Private);
+        assert_eq!(elo.visibility, database::types::ProjectVisibility::Private);
         assert_eq!(elo.mode, database::types::ProjectMode::Shadow);
 
         let run_input = database::queries::ci_runs::CreateRunInput {
             project_id: elo.id,
             trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
-            ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
-            head_sha: database::types::ci::GitCommit::parse("a".repeat(40)).unwrap(),
-            actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+            ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+            head_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
+            actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
             jobs: vec![database::queries::ci_runs::NewJobSpec {
-                name: database::types::ci::JobName::parse("flake-check").unwrap(),
-                kind: database::types::ci::JobKind::Step,
+                name: database::types::JobName::try_from("flake-check").unwrap(),
+                kind: database::types::JobKind::Step,
                 depends_on: database::types::ci::JobDependencies::empty(),
-                required_arch: database::types::ci::WorkerArch::X86_64,
+                required_arch: database::types::WorkerArch::X86_64,
                 required_labels: database::types::ci::Labels::empty(),
                 spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
                 max_attempts: database::types::ci::MaxAttempts::DEFAULT,

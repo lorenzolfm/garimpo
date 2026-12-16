@@ -11,6 +11,7 @@
   import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
   import {
     AlertBanner,
+    Button,
     LiveRefreshControl,
     PageHeader,
     SectionHeading,
@@ -46,6 +47,7 @@
     copyButtonText,
     copyFeedbackCopied,
     copyFeedbackFailed,
+    createStreamRetryBudget,
     transitionCancelFlow,
     type CancelFlowState,
     type CopyFeedback,
@@ -188,6 +190,7 @@
     connection = "connecting";
     now = new Date();
     let active = true;
+    const onStreamError = createStreamRetryBudget();
     const source = new EventSource(`/runs/${currentRunId}/events`);
     const timer = setInterval(() => {
       now = new Date();
@@ -262,7 +265,17 @@
       if (!active) {
         return;
       }
-      connection = "retrying";
+      connection = onStreamError(source.readyState === EventSource.CLOSED);
+      if (connection === "disconnected") {
+        if (pending.length > 0) {
+          flush();
+        }
+        active = false;
+        source.close();
+        clearInterval(timer);
+        unfollowed = {};
+        statusAnnouncement = "Stream disconnected.";
+      }
     });
     return () => {
       active = false;
@@ -273,7 +286,7 @@
   });
 
   function togglePause() {
-    if (connection === "ended") {
+    if (connection === "ended" || connection === "disconnected") {
       return;
     }
     paused = !paused;
@@ -447,6 +460,30 @@
         <StatusBadge tone={stateTone(run.state)} label={runStateLabel(run.state)} />
         {#if connection === "ended"}
           <span class="font-mono text-xs text-fg-muted">stream ended</span>
+        {:else if connection === "disconnected"}
+          <StatusBadge tone="error" label="disconnected" size="sm" live={true} />
+          <div class="flex items-center gap-2">
+            <Button
+              href={`/login?next=${encodeURIComponent(`/runs/${data.run.id}`)}`}
+              variant="secondary"
+              size="sm"
+              class="min-h-9 hover:border-accent/60 hover:text-accent"
+            >
+              Sign in again
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              class="min-h-9"
+              onclick={() => {
+                statusAnnouncement = "Reloading stream.";
+                streamGeneration += 1;
+              }}
+            >
+              Reload stream
+            </Button>
+          </div>
         {:else}
           <LiveRefreshControl
             paused={connection === "paused"}

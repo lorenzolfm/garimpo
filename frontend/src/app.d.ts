@@ -6,6 +6,7 @@ declare global {
       | {
           status: "authenticated";
           publicId: string;
+          totpEnabled: boolean;
           token: string;
         }
       | {

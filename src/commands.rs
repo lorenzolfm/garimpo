@@ -56,7 +56,7 @@ pub(crate) enum SentinelCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PairingTokenCreateArgs {
-    pub(crate) machine: database::types::ci::WorkerName,
+    pub(crate) machine: database::types::WorkerName,
     pub(crate) ttl: database::queries::ci_workers::PairingTokenTtl,
     pub(crate) labels: database::types::ci::Labels,
 }
@@ -68,20 +68,20 @@ pub(crate) enum PairingTokenCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorkerUpdateArgs {
-    pub(crate) machine: database::types::ci::WorkerName,
+    pub(crate) machine: database::types::WorkerName,
     pub(crate) patch: database::queries::ci_workers::WorkerUpdate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WorkerCommand {
     List,
-    Revoke { machine: database::types::ci::WorkerName },
+    Revoke { machine: database::types::WorkerName },
     Update(WorkerUpdateArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InsightCreateArgs {
-    pub(crate) project: database::types::ci::CiSlug,
+    pub(crate) project: database::types::ProjectSlug,
     pub(crate) target: database::types::insights::InsightTarget,
     pub(crate) title: database::types::insights::InsightTitle,
     pub(crate) action: database::types::insights::InsightAction,
@@ -95,7 +95,7 @@ pub(crate) struct InsightCreateArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InsightCommand {
     Create(InsightCreateArgs),
-    List { project: Option<database::types::ci::CiSlug> },
+    List { project: Option<database::types::ProjectSlug> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -458,7 +458,7 @@ fn parse_pairing_token_create(args: &[&str]) -> Result<PairingTokenCreateArgs, U
     }
     let machine_raw =
         machine.ok_or(UsageError::InvalidPairingTokenArgs("--machine <name> is required"))?;
-    let machine = database::types::ci::WorkerName::parse(machine_raw.to_owned()).map_err(|_| {
+    let machine = database::types::WorkerName::try_from(machine_raw.to_owned()).map_err(|_| {
         UsageError::InvalidPairingTokenArgs(
             "--machine must be lowercase alphanumeric words joined by '-', at most 64 bytes",
         )
@@ -478,7 +478,7 @@ fn parse_pairing_token_create(args: &[&str]) -> Result<PairingTokenCreateArgs, U
     Ok(PairingTokenCreateArgs { machine, ttl, labels })
 }
 
-fn parse_worker_revoke(args: &[&str]) -> Result<database::types::ci::WorkerName, UsageError> {
+fn parse_worker_revoke(args: &[&str]) -> Result<database::types::WorkerName, UsageError> {
     let mut machine: Option<&str> = None;
     let mut index = 0;
     while index < args.len() {
@@ -497,7 +497,7 @@ fn parse_worker_revoke(args: &[&str]) -> Result<database::types::ci::WorkerName,
     }
     let machine_raw =
         machine.ok_or(UsageError::InvalidWorkerArgs("--machine <name> is required"))?;
-    database::types::ci::WorkerName::parse(machine_raw.to_owned()).map_err(|_| {
+    database::types::WorkerName::try_from(machine_raw.to_owned()).map_err(|_| {
         UsageError::InvalidWorkerArgs(
             "--machine must be lowercase alphanumeric words joined by '-', at most 64 bytes",
         )
@@ -575,7 +575,7 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
     }
     let machine_raw =
         machine.ok_or(UsageError::InvalidWorkerArgs("--machine <name> is required"))?;
-    let machine = database::types::ci::WorkerName::parse(machine_raw.to_owned()).map_err(|_| {
+    let machine = database::types::WorkerName::try_from(machine_raw).map_err(|_| {
         UsageError::InvalidWorkerArgs(
             "--machine must be lowercase alphanumeric words joined by '-', at most 64 bytes",
         )
@@ -642,7 +642,7 @@ fn parse_insight_create(args: &[&str]) -> Result<InsightCreateArgs, UsageError> 
     let project = project_raw
         .ok_or(UsageError::InvalidInsightArgs("--project <slug> is required"))
         .and_then(|raw| {
-            database::types::ci::CiSlug::parse(raw.to_owned()).map_err(|_| {
+            database::types::ProjectSlug::try_from(raw).map_err(|_| {
                 UsageError::InvalidInsightArgs(
                     "--project must be lowercase alphanumeric words joined by '-'",
                 )
@@ -748,7 +748,7 @@ fn parse_insight_create(args: &[&str]) -> Result<InsightCreateArgs, UsageError> 
     })
 }
 
-fn parse_insight_list(args: &[&str]) -> Result<Option<database::types::ci::CiSlug>, UsageError> {
+fn parse_insight_list(args: &[&str]) -> Result<Option<database::types::ProjectSlug>, UsageError> {
     let mut project_raw: Option<&str> = None;
     let mut index = 0;
     while index < args.len() {
@@ -766,7 +766,7 @@ fn parse_insight_list(args: &[&str]) -> Result<Option<database::types::ci::CiSlu
         index += 1;
     }
     match project_raw {
-        Some(raw) => database::types::ci::CiSlug::parse(raw.to_owned()).map(Some).map_err(|_| {
+        Some(raw) => database::types::ProjectSlug::try_from(raw).map(Some).map_err(|_| {
             UsageError::InvalidInsightArgs(
                 "--project must be lowercase alphanumeric words joined by '-'",
             )
@@ -1451,9 +1451,9 @@ async fn worker_list(
             "{}\t{}\t{}\t{}/{}\t{}",
             *worker.id,
             worker.name.as_str(),
-            worker.lifecycle.status().label(),
-            worker.target.os().label(),
-            worker.target.arch().label(),
+            worker.lifecycle.status().as_str(),
+            worker.target.os().as_str(),
+            worker.target.arch().as_str(),
             worker.last_heartbeat_at
         )
         .map_err(|error| format!("admin worker list: {error}"))?;
@@ -1463,7 +1463,7 @@ async fn worker_list(
 
 pub(crate) async fn admin_worker_revoke(
     settings: crate::environment::Settings,
-    machine: database::types::ci::WorkerName,
+    machine: database::types::WorkerName,
 ) -> Result<(), String> {
     let crate::environment::Settings { database_url, .. } = settings;
     let (database, close_pool) =
@@ -1480,7 +1480,7 @@ pub(crate) async fn admin_worker_revoke(
 async fn worker_revoke(
     database: &database_runtime::Database,
     sessions: &database_runtime::Sessions,
-    machine: &database::types::ci::WorkerName,
+    machine: &database::types::WorkerName,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
     let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
@@ -1557,7 +1557,7 @@ async fn worker_update(
                 "updated worker {} (id {}, status={}, paused={}, max_concurrency={}, labels={})",
                 worker.name.as_str(),
                 *worker.id,
-                worker.lifecycle.status().label(),
+                worker.lifecycle.status().as_str(),
                 worker.lifecycle.paused(),
                 worker.max_concurrency.get(),
                 labels.join(","),
@@ -1655,7 +1655,7 @@ async fn insight_create(
 async fn insight_list(
     database: &database_runtime::Database,
     sessions: &database_runtime::Sessions,
-    project: Option<&database::types::ci::CiSlug>,
+    project: Option<&database::types::ProjectSlug>,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
     let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
@@ -2547,7 +2547,7 @@ mod tests {
             crate::commands::Command::Admin(crate::commands::AdminCommand::PairingToken(
                 crate::commands::PairingTokenCommand::Create(
                     crate::commands::PairingTokenCreateArgs {
-                        machine: database::types::ci::WorkerName::parse("homelab-2").unwrap(),
+                        machine: database::types::WorkerName::try_from("homelab-2").unwrap(),
                         ttl: database::queries::ci_workers::PairingTokenTtl::try_new(
                             std::time::Duration::from_hours(24),
                         )
@@ -2569,7 +2569,7 @@ mod tests {
             crate::commands::Command::Admin(crate::commands::AdminCommand::PairingToken(
                 crate::commands::PairingTokenCommand::Create(
                     crate::commands::PairingTokenCreateArgs {
-                        machine: database::types::ci::WorkerName::parse("desktop").unwrap(),
+                        machine: database::types::WorkerName::try_from("desktop").unwrap(),
                         ttl: database::queries::ci_workers::PairingTokenTtl::try_new(
                             features::ci_workers::PAIRING_TOKEN_TTL_DEFAULT,
                         )
@@ -2590,7 +2590,7 @@ mod tests {
             parse(&["admin", "worker", "revoke", "--machine", "homelab-2"]),
             Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
                 crate::commands::WorkerCommand::Revoke {
-                    machine: database::types::ci::WorkerName::parse("homelab-2").unwrap(),
+                    machine: database::types::WorkerName::try_from("homelab-2").unwrap(),
                 }
             )))
         );
@@ -2611,7 +2611,7 @@ mod tests {
             ]),
             Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
                 crate::commands::WorkerCommand::Update(crate::commands::WorkerUpdateArgs {
-                    machine: database::types::ci::WorkerName::parse("nixos").unwrap(),
+                    machine: database::types::WorkerName::try_from("nixos").unwrap(),
                     patch: database::queries::ci_workers::WorkerUpdate {
                         paused: Some(true),
                         max_concurrency: Some(
@@ -2633,7 +2633,7 @@ mod tests {
             parse(&["admin", "worker", "update", "--machine=nixos", "--resume"]),
             Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
                 crate::commands::WorkerCommand::Update(crate::commands::WorkerUpdateArgs {
-                    machine: database::types::ci::WorkerName::parse("nixos").unwrap(),
+                    machine: database::types::WorkerName::try_from("nixos").unwrap(),
                     patch: database::queries::ci_workers::WorkerUpdate {
                         paused: Some(false),
                         max_concurrency: None,
@@ -2696,7 +2696,7 @@ mod tests {
     #[tokio::test]
     async fn pairing_token_create_binds_machine_and_worker_revoke_allows_repair() {
         let (_test_database, database, sessions, _client) = setup().await;
-        let machine = database::types::ci::WorkerName::parse("homelab-2").unwrap();
+        let machine = database::types::WorkerName::try_from("homelab-2").unwrap();
         let args = crate::commands::PairingTokenCreateArgs {
             machine: machine.clone(),
             ttl: database::queries::ci_workers::PairingTokenTtl::try_new(
@@ -2744,7 +2744,7 @@ mod tests {
             features::ci_workers::pair_worker(
                 &pool,
                 &token,
-                database::types::ci::WorkerName::parse("other-box").unwrap(),
+                database::types::WorkerName::try_from("other-box").unwrap(),
                 database::types::ci::WorkerTarget::X86_64Linux,
                 hardware,
                 capabilities,
@@ -2826,8 +2826,8 @@ mod tests {
     #[tokio::test]
     async fn worker_update_updates_active_worker_and_rejects_unknown_or_revoked() {
         let (_test_database, database, sessions, _client) = setup().await;
-        let machine = database::types::ci::WorkerName::parse("nixos").unwrap();
-        let unknown = database::types::ci::WorkerName::parse("missing-box").unwrap();
+        let machine = database::types::WorkerName::try_from("nixos").unwrap();
+        let unknown = database::types::WorkerName::try_from("missing-box").unwrap();
 
         let unknown_err = crate::commands::worker_update(
             &database,

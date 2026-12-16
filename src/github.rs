@@ -422,17 +422,15 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
             return Ok(SyncProjectConfigPlan(SyncProjectConfigAction::NoOp));
         }
 
-        let owner = database::types::ci::GithubLogin::parse((*project.github_owner).to_owned())
-            .map_err(|error| format!("invalid project github_owner: {error}"))?;
-        let repo = database::types::ci::GithubRepoName::parse((*project.github_repo).to_owned())
-            .map_err(|error| format!("invalid project github_repo: {error}"))?;
+        let owner = &project.github_owner;
+        let repo = &project.github_repo;
         let repo_full_name = format!("{}/{}", owner.as_str(), repo.as_str());
         let expected_installation_id = project.installation_id;
 
         let fetched = match github
             .fetch_repo_file(
-                &owner,
-                &repo,
+                owner,
+                repo,
                 expected_installation_id,
                 features::github::REPO_CONFIG_PATH,
                 &project.default_branch,
@@ -899,7 +897,7 @@ async fn handle_app_not_installed(
     pool: &database::Pool,
     id: database::queries::outbox::MessageId,
     project: &database::queries::ci_projects::Project,
-    check_name: &database::types::ci::JobName,
+    check_name: &database::types::JobName,
     stage: features::github::CheckRunStage,
     owner: &str,
     repo: &str,

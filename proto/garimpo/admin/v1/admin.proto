@@ -63,6 +63,7 @@ message WhoAmIRequest {}
 
 message WhoAmIResponse {
   string public_id = 1;
+  bool totp_enabled = 2;
 }
 
 message EnrolTotpRequest {}

@@ -59,9 +59,13 @@
     return () => clearTimeout(timer);
   });
 
+  const canFollow = $derived(
+    connection !== "paused" && connection !== "ended" && connection !== "disconnected",
+  );
+
   $effect(() => {
     void flushed;
-    if (connection !== "paused" && connection !== "ended" && pane !== undefined && !unfollowed) {
+    if (canFollow && pane !== undefined && !unfollowed) {
       pane.scrollTop = pane.scrollHeight;
     }
   });
@@ -97,7 +101,7 @@
   }
 
   function follow() {
-    if (connection === "paused" || connection === "ended") {
+    if (!canFollow) {
       return;
     }
     onUnfollowedChange(false);

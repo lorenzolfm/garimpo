@@ -8,35 +8,49 @@
     PageHeader,
     SectionHeading,
     SelectInput,
+    StatusBadge,
     SurfaceCard,
     TextInput,
   } from "$lib/components/ui";
-  import type { ActionData } from "./$types";
+  import { encodeQrSvg } from "$lib/qr";
+  import type { ActionData, PageData } from "./$types";
 
   type EnrollmentData = NonNullable<NonNullable<ActionData>["enrollment"]>;
 
-  let { form }: { form: ActionData } = $props();
+  let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let persistedEnrollment = $state<EnrollmentData | null>(null);
-  const enrollment = $derived.by((): EnrollmentData | null => {
-    if (form?.enrollment) {
-      return form.enrollment;
-    }
-    if (form?.recoveryCodes || form?.removed || form?.alreadyEnabled) {
-      return null;
-    }
-    return persistedEnrollment;
-  });
   let removeSecondFactorKind = $state<"totp" | "recovery">("totp");
   let enrolling = $state(false);
   let confirming = $state(false);
   let removing = $state(false);
 
+  const totpEnabled = $derived(
+    form?.removed
+      ? false
+      : form?.recoveryCodes || form?.alreadyEnabled
+        ? true
+        : Boolean(data?.totpEnabled),
+  );
+  const activeEnrollment = $derived(
+    totpEnabled || form?.removed ? null : (form?.enrollment ?? persistedEnrollment),
+  );
+  const qr = $derived.by(() => {
+    if (!activeEnrollment?.otpauthUri) {
+      return null;
+    }
+    try {
+      return encodeQrSvg(activeEnrollment.otpauthUri);
+    } catch {
+      return null;
+    }
+  });
+
   $effect(() => {
-    if (form?.enrollment) {
-      persistedEnrollment = form.enrollment;
-    } else if (form?.recoveryCodes || form?.removed || form?.alreadyEnabled) {
+    if (totpEnabled || form?.removed) {
       persistedEnrollment = null;
+    } else if (form?.enrollment) {
+      persistedEnrollment = form.enrollment;
     }
     if (form?.removeSecondFactorKind) {
       removeSecondFactorKind = form.removeSecondFactorKind;
@@ -48,7 +62,15 @@
   <PageHeader title="Two-Factor Authentication (TOTP)">
     Protect password sign-ins and sensitive actions with an authenticator app.
     {#snippet status()}
-      <AdminSubNav current="/admin/totp" />
+      <div class="flex flex-col items-start gap-2.5 sm:items-end">
+        <StatusBadge
+          tone={totpEnabled ? "ok" : "neutral"}
+          label={totpEnabled ? "TOTP enabled" : "TOTP not enabled"}
+          size="sm"
+          live={false}
+        />
+        <AdminSubNav current="/admin/totp" />
+      </div>
     {/snippet}
   </PageHeader>
 
@@ -113,23 +135,50 @@
       <Button type="submit" variant="primary" disabled={enrolling}>
         {enrolling
           ? "Starting enrollment..."
-          : enrollment
+          : activeEnrollment
             ? "Generate a new secret"
             : "Start TOTP enrollment"}
       </Button>
     </form>
 
-    {#if enrollment}
+    {#if activeEnrollment}
       <div class="space-y-4 border-t border-border-subtle pt-5">
         <div class="space-y-3">
-          {#if enrollment.secret}
+          {#if qr}
+            <div class="space-y-2">
+              <span
+                class="block text-[11px] font-semibold uppercase tracking-wider text-fg-secondary"
+              >
+                Scan QR Code
+              </span>
+              <div class="inline-block max-w-full rounded-lg bg-white p-3">
+                <svg
+                  role="img"
+                  aria-label="Authenticator app QR code"
+                  viewBox={`0 0 ${qr.size} ${qr.size}`}
+                  width={Math.max(176, qr.size * 3)}
+                  class="h-auto max-w-full"
+                  shape-rendering="crispEdges"
+                >
+                  <rect width={qr.size} height={qr.size} fill="#ffffff" />
+                  <path d={qr.path} fill="#000000" />
+                </svg>
+              </div>
+            </div>
+          {:else}
+            <AlertBanner tone="warning" role="alert">
+              Could not generate a QR code. Use the setup details below.
+            </AlertBanner>
+          {/if}
+
+          {#if activeEnrollment.secret}
             <div class="space-y-1.5">
               <div class="flex items-center justify-between gap-2">
                 <span class="text-[11px] font-semibold uppercase tracking-wider text-fg-secondary">
                   Secret Key (Base32)
                 </span>
                 <CopyButton
-                  value={enrollment.secret}
+                  value={activeEnrollment.secret}
                   label="Copy secret"
                   statusMessage="Secret key copied"
                   errorMessage="Could not copy secret key"
@@ -142,7 +191,7 @@
                 class="break-all rounded-control border border-border-subtle bg-canvas px-3 py-2
                        font-mono text-sm tracking-widest text-accent-hover"
               >
-                {enrollment.secret}
+                {activeEnrollment.secret}
               </div>
             </div>
           {/if}
@@ -153,7 +202,7 @@
                 otpauth URI
               </span>
               <CopyButton
-                value={enrollment.otpauthUri}
+                value={activeEnrollment.otpauthUri}
                 label="Copy URI"
                 statusMessage="otpauth URI copied"
                 errorMessage="Could not copy otpauth URI"
@@ -166,7 +215,7 @@
               class="break-all rounded-control border border-border-subtle bg-canvas px-3 py-2
                      font-mono text-xs text-fg-secondary"
             >
-              {enrollment.otpauthUri}
+              {activeEnrollment.otpauthUri}
             </div>
           </div>
         </div>

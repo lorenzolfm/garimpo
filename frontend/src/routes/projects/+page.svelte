@@ -22,11 +22,32 @@
     type CopyFeedback,
     type ProjectStatusKind,
   } from "$lib/projects";
-  import type { ActionData, PageData } from "./$types";
+  import type { ActionData, PageData, SubmitFunction } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
-  let pending = $state<string | null>(null);
+  type Pending = { action: "run"; projectId: string } | { action: "upsert" };
+  let pending = $state<Pending | null>(null);
+  const queuingProject = $derived(pending?.action === "run" ? pending.projectId : null);
+
+  function submit(operation: Pending): SubmitFunction {
+    return ({ cancel }) => {
+      if (pending) {
+        cancel();
+        return;
+      }
+      pending = operation;
+      return async ({ update }) => {
+        try {
+          await update({ navigate: false });
+        } finally {
+          pending = null;
+        }
+      };
+    };
+  }
+
+  let upsertOpen = $derived(form?.action === "upsert" && Boolean(form.problem));
   let copyFeedback = $state<CopyFeedback>(INITIAL_COPY_FEEDBACK);
   let invisibleDeclared = $derived(
     data.projects.filter((project) => project.enabled && !project.appVisible),
@@ -214,13 +235,7 @@
               <form
                 method="POST"
                 action="?/run"
-                use:enhance={() => {
-                  pending = project.id;
-                  return async ({ update }) => {
-                    await update();
-                    pending = null;
-                  };
-                }}
+                use:enhance={submit({ action: "run", projectId: project.id })}
               >
                 <input type="hidden" name="projectId" value={project.id} />
                 <fieldset class="flex min-w-0 flex-wrap items-end gap-2 border-0 p-0">
@@ -229,7 +244,9 @@
                     id={`run-branch-${project.id}`}
                     name="branch"
                     label="Branch"
-                    value="main"
+                    defaultValue={form?.action === "run" && form.projectId === project.id
+                      ? (form.values?.branch ?? "main")
+                      : "main"}
                     required
                     size="sm"
                     mono
@@ -239,6 +256,9 @@
                     id={`run-sha-${project.id}`}
                     name="sha"
                     label="Commit (optional)"
+                    defaultValue={form?.action === "run" && form.projectId === project.id
+                      ? (form.values?.sha ?? "")
+                      : ""}
                     placeholder="Latest on branch"
                     pattern={"[0-9a-fA-F]{40}"}
                     size="sm"
@@ -250,11 +270,11 @@
                     variant="primary"
                     size="sm"
                     disabled={pending !== null || !project.enabled || !project.appVisible}
-                    aria-label={pending === project.id
+                    aria-label={queuingProject === project.id
                       ? `Queuing… ${project.slug}`
                       : `Run now for ${project.slug}`}
                   >
-                    {pending === project.id ? "Queuing…" : "Run now"}
+                    {queuingProject === project.id ? "Queuing…" : "Run now"}
                   </Button>
                 </fieldset>
               </form>
@@ -346,7 +366,7 @@
   </div>
 
   <SurfaceCard as="section" padding="sm">
-    <details open={form?.action === "upsert"}>
+    <details bind:open={upsertOpen}>
       <summary class="cursor-pointer text-sm font-medium text-fg-primary">
         Add or update a local project
       </summary>
@@ -354,7 +374,12 @@
         Projects marked
         <span class="font-mono text-status-info-text">managed in git</span> are read-only.
       </p>
-      <form method="POST" action="?/upsert" class="mt-4 space-y-4">
+      <form
+        method="POST"
+        action="?/upsert"
+        class="mt-4 space-y-4"
+        use:enhance={submit({ action: "upsert" })}
+      >
         <div class="grid gap-3 sm:grid-cols-2">
           <TextInput
             id="project-slug"
@@ -438,7 +463,9 @@
         {/if}
 
         <div>
-          <Button type="submit" variant="primary" size="sm">Save project</Button>
+          <Button type="submit" variant="primary" size="sm" disabled={pending !== null}>
+            {pending?.action === "upsert" ? "Saving…" : "Save project"}
+          </Button>
         </div>
       </form>
     </details>

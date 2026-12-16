@@ -106,17 +106,17 @@ impl WebhookResult {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobQueueWait<'a> {
-    pub project_slug: &'a database::types::ci::CiSlug,
-    pub check_name: &'a database::types::ci::JobName,
-    pub worker_name: &'a database::types::ci::WorkerName,
+    pub project_slug: &'a database::types::ProjectSlug,
+    pub check_name: &'a database::types::JobName,
+    pub worker_name: &'a database::types::WorkerName,
     pub queued_at: time::OffsetDateTime,
     pub leased_at: time::OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckRunTarget<'a> {
-    pub project_slug: &'a database::types::ci::CiSlug,
-    pub check_name: &'a database::types::ci::JobName,
+    pub project_slug: &'a database::types::ProjectSlug,
+    pub check_name: &'a database::types::JobName,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -478,12 +478,6 @@ fn duration_seconds(start: time::OffsetDateTime, end: time::OffsetDateTime) -> f
     raw
 }
 
-#[must_use]
-pub(crate) fn job_name_from_ci(name: &database::types::ci::JobName) -> database::types::JobName {
-    database::types::JobName::try_from(name.as_str().to_owned())
-        .unwrap_or_else(|error| unreachable!("ci::JobName satisfies job_name domain: {error}"))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OwnedWorkerExecution {
     pub(crate) worker_name: database::types::WorkerName,
@@ -652,7 +646,7 @@ pub(crate) async fn resolve_terminated_events(
             (
                 job.run_id,
                 TerminalJobLookup {
-                    check_name: job_name_from_ci(&job.job_name),
+                    check_name: job.job_name.clone(),
                     state: job.state,
                     worker: job.worker,
                     finished_at: job.finished_at,
@@ -698,7 +692,7 @@ pub fn record_job_terminal(job: TerminalJob<'_>) {
 
 pub fn record_webhook_delivery(
     result: WebhookResult,
-    project_slug: Option<&database::types::ci::CiSlug>,
+    project_slug: Option<&database::types::ProjectSlug>,
 ) {
     let mut attributes = Vec::with_capacity(2);
     attributes.push(opentelemetry::KeyValue::new(ATTR_WEBHOOK_RESULT, result.as_str()));

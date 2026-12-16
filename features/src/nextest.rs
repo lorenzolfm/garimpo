@@ -50,13 +50,13 @@ async fn scan(
             let take = bytes.len().min(remaining);
             remaining -= take;
             match chunk.stream {
-                database::types::ci::JobLogStream::Stdout => {
+                database::types::JobLogStream::Stdout => {
                     stdout.feed(&bytes[..take], chunk.created_at, samples);
                 },
-                database::types::ci::JobLogStream::Stderr => {
+                database::types::JobLogStream::Stderr => {
                     stderr.feed(&bytes[..take], chunk.created_at, samples);
                 },
-                database::types::ci::JobLogStream::System => {},
+                database::types::JobLogStream::System => {},
             }
             if remaining == 0 {
                 break;
