@@ -336,6 +336,7 @@ mod tests {
             memory_mib: std::num::NonZeroU32::new(3_072).unwrap(),
             deadline_seconds: std::num::NonZeroU32::new(14_400).unwrap(),
             data_mount_path: "/data".to_owned(),
+            seed_corpus_dir: None,
         }
     }
 

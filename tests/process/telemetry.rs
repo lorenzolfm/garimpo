@@ -910,6 +910,7 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
                 podman: false,
                 docker: false,
                 attic: true,
+                fuzz: false,
             }),
             labels: vec!["nix".to_owned()],
             max_concurrency: 2,
@@ -1025,6 +1026,7 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
                     crate::proto::JobSucceededInput { summary_markdown: None },
                 )),
                 stats: Some(stats),
+                summary_json: None,
             },
             &bearer,
         ))
@@ -1065,6 +1067,7 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
                     crate::proto::JobSucceededInput { summary_markdown: None },
                 )),
                 stats: None,
+                summary_json: None,
             },
             &bearer,
         ))
@@ -1196,6 +1199,7 @@ async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects
                 podman: false,
                 docker: false,
                 attic: false,
+                fuzz: false,
             }),
             labels: vec!["nix".to_owned()],
             max_concurrency: 2,
@@ -1288,6 +1292,7 @@ async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects
                     crate::proto::JobSucceededInput { summary_markdown: None },
                 )),
                 stats: None,
+                summary_json: None,
             },
             &bearer,
         ))
@@ -1403,6 +1408,7 @@ async fn json_log_format_writes_structured_lines_and_ci_spans_carry_run_job_proj
                 podman: false,
                 docker: false,
                 attic: false,
+                fuzz: false,
             }),
             labels: vec!["nix".to_owned()],
             max_concurrency: 1,
@@ -1502,6 +1508,7 @@ async fn json_log_format_writes_structured_lines_and_ci_spans_carry_run_job_proj
                     crate::proto::JobSucceededInput { summary_markdown: None },
                 )),
                 stats: None,
+                summary_json: None,
             },
             &bearer,
         ))
