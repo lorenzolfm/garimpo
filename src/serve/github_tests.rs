@@ -447,6 +447,17 @@ struct WalkingHarness {
 
 impl WalkingHarness {
     async fn start(fail_first_check_create: bool) -> Self {
+        Self::start_with_senders(
+            fail_first_check_create,
+            features::github::TrustedSenders::default_owner(),
+        )
+        .await
+    }
+
+    async fn start_with_senders(
+        fail_first_check_create: bool,
+        trusted_senders: features::github::TrustedSenders,
+    ) -> Self {
         let test_database = database::testing::test_database().await;
         let wait = database::WaitTimeout::new(WAIT_MAX).unwrap();
         let (public_db, _close_public) = database_runtime::Database::build(
@@ -524,7 +535,7 @@ impl WalkingHarness {
         let webhook_state = handlers::rest::webhook::WebhookState {
             database: public_db.pool(),
             secret: std::sync::Arc::new(WEBHOOK_SECRET.parse().unwrap()),
-            trusted_senders: std::sync::Arc::new(features::github::TrustedSenders::default_owner()),
+            trusted_senders: std::sync::Arc::new(trusted_senders),
         };
 
         let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3730,16 +3741,133 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
     assert_eq!(harness.count_runs(&mut control, project_id).await, runs_before_concurrent + 5);
 }
 
+#[tokio::test]
+async fn domain_project_accepts_bot_authors_but_requires_a_login_for_the_owner() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &[features::admin_permissions::Permission::PROJECTS_UPSERT_DOMAIN_PROJECT],
+    )
+    .await;
+    let mut projects = crate::proto::projects_service_client::ProjectsServiceClient::connect(
+        served.admin_url.clone(),
+    )
+    .await
+    .unwrap();
+    let request = |owner: &str, author: &str| crate::proto::UpsertDomainProjectRequest {
+        slug: "garimpo".to_owned(),
+        github_owner: owner.to_owned(),
+        github_repo: "garimpo".to_owned(),
+        github_repo_id: REPO_ID,
+        installation_id: INSTALLATION_ID,
+        default_branch: "main".to_owned(),
+        visibility: Some(crate::proto::ProjectVisibilityChoice {
+            visibility: Some(crate::proto::project_visibility_choice::Visibility::Public(())),
+        }),
+        trust_policy: Some(crate::proto::TrustPolicyChoice {
+            policy: Some(crate::proto::trust_policy_choice::Policy::TrustedAuthorsOnly(
+                crate::proto::TrustedAuthorsPolicy {
+                    trusted_authors: vec![author.to_owned()],
+                    allow_forks: false,
+                },
+            )),
+        }),
+        enabled: true,
+        ..Default::default()
+    };
+    let bot = "github-actions[bot]";
+    let owner = "lorenzolfm";
+    for invalid in [request(bot, owner), request(owner, "app[bot][bot]")] {
+        let error =
+            projects.upsert_domain_project(bearer_request(invalid, &token)).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    }
+    let project = projects
+        .upsert_domain_project(bearer_request(request(owner, bot), &token))
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+    assert_eq!(project.trusted_authors, [bot]);
+    assert!(project.trusted_authors_only);
+    assert!(!project.allow_forks);
+}
+
+#[tokio::test]
+async fn trusted_bot_queues_push_and_same_repo_pr_but_cannot_trigger_fork_runs() {
+    let bot = "google-labs-stitch[bot]";
+    let senders = "google-labs-stitch[bot],github-actions".parse().unwrap();
+    let harness = WalkingHarness::start_with_senders(false, senders).await;
+    let projects = format!(
+        r#"
+[defaults]
+trusted_authors = ["{bot}", "github-actions[bot]"]
+
+[[projects]]
+repo = "lorenzolfm/garimpo"
+github_repo_id = {REPO_ID}
+installation_id = {INSTALLATION_ID}
+default_labels = ["homelab-2"]
+"#
+    );
+    let outcome = database::within(
+        database::Budget::of(1),
+        features::ci_projects::reconcile_projects_toml(&harness.public_db.pool(), &projects),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome, features::ci_projects::ReconcileProjectsOutcome::Reconciled(_)));
+
+    let mut control = harness.control_client().await;
+    let pr = |head_id| {
+        pr_payload(
+            REPO_ID,
+            &serde_json::json!({ "id": head_id, "owner": { "login": "lorenzolfm" } }),
+            bot,
+            bot,
+            42,
+            &"2".repeat(40),
+            &"3".repeat(40),
+        )
+    };
+    let (status, _) = post_webhook(&harness, "pull_request", pr(999_999)).await;
+    assert_eq!(status, http::StatusCode::FORBIDDEN);
+    for sender in ["google-labs-stitch", "github-actions", "github-actions[bot]"] {
+        let push = push_payload(REPO_ID, sender, "main", &"1".repeat(40));
+        let (status, _) = post_webhook(&harness, "push", push).await;
+        assert_eq!(status, http::StatusCode::FORBIDDEN, "{sender}");
+    }
+
+    let push = push_payload(REPO_ID, bot, "main", &"1".repeat(40));
+    for (event, body) in [("push", push), ("pull_request", pr(REPO_ID))] {
+        let run_id = accepted_run_id(&deliver_webhook(&harness, event, body).await);
+        let run = assert_run_queued(&mut control, run_id).await;
+        assert_eq!(run.actor, bot);
+    }
+}
+
 async fn deliver_webhook(
     harness: &WalkingHarness,
     event: &str,
     body: Vec<u8>,
 ) -> serde_json::Value {
+    let (status, response) = post_webhook(harness, event, body).await;
+    assert!(status.is_success(), "{event} returned {status}");
+    serde_json::from_slice(&response).unwrap()
+}
+
+async fn post_webhook(
+    harness: &WalkingHarness,
+    event: &str,
+    body: Vec<u8>,
+) -> (http::StatusCode, Vec<u8>) {
     static DELIVERIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let sequence = DELIVERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let delivery_id = format!("delivery-{sequence}");
     let signature = sign_webhook(WEBHOOK_SECRET, &body);
-    let (status, response) = send_http(
+    send_http(
         harness.webhook_addr,
         http::Method::POST,
         "/webhooks/github",
@@ -3750,9 +3878,7 @@ async fn deliver_webhook(
         ],
         body,
     )
-    .await;
-    assert!(status.is_success(), "{delivery_id} returned {status}");
-    serde_json::from_slice(&response).unwrap()
+    .await
 }
 
 async fn push_commit(harness: &WalkingHarness, branch: &str, head_sha: &str) -> serde_json::Value {
@@ -3797,7 +3923,7 @@ fn assert_deduplicated(response: &serde_json::Value, run_id: i64) {
     assert_eq!(response["run_id"], run_id);
 }
 
-async fn assert_run_queued(control: &mut ControlClient, run_id: i64) {
+async fn assert_run_queued(control: &mut ControlClient, run_id: i64) -> crate::proto::Run {
     let response =
         control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
     let run = response.run.unwrap();
@@ -3806,6 +3932,7 @@ async fn assert_run_queued(control: &mut ControlClient, run_id: i64) {
     for job in &response.jobs {
         assert_eq!(job.state(), crate::proto::JobState::Queued, "run {run_id}");
     }
+    run
 }
 
 async fn assert_run_superseded(control: &mut ControlClient, run_id: i64) {

@@ -1972,9 +1972,7 @@ mod tests {
                     default_branch: database::types::NonEmptyText::try_from("main".to_owned())
                         .unwrap(),
                     visibility: database::types::ProjectVisibility::Public,
-                    trusted_authors_only: false,
-                    trusted_authors: Vec::new(),
-                    allow_forks: false,
+                    trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
                     default_labels: Vec::new(),
                     config_override_toml: None,
                     enabled: true,

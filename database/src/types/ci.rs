@@ -1079,7 +1079,7 @@ impl Labels {
 text_array_sql!(Labels, "labels", Labels::parse);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrustedAuthors(Vec<GithubLogin>);
+pub struct TrustedAuthors(Vec<GithubActor>);
 
 impl TrustedAuthors {
     pub fn parse(items: Vec<String>) -> Result<Self, InvalidValue> {
@@ -1091,13 +1091,13 @@ impl TrustedAuthors {
             TRUSTED_AUTHORS_COUNT_MAX,
             "at most 64 trusted authors are allowed",
             "duplicate trusted author",
-            GithubLogin::parse,
+            GithubActor::parse,
         )
         .map(Self)
     }
 
     #[must_use]
-    pub fn as_slice(&self) -> &[GithubLogin] {
+    pub fn as_slice(&self) -> &[GithubActor] {
         &self.0
     }
 
