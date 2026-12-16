@@ -27,21 +27,29 @@ const _: () = assert!(
 
 pub(crate) struct WorkerGrpc {
     state: crate::state::AppState,
+    timings: features::nextest::Reports,
 }
 
 impl WorkerGrpc {
-    pub(crate) const fn new(state: crate::state::AppState) -> Self {
-        Self { state }
+    pub(crate) const fn new(
+        state: crate::state::AppState,
+        timings: features::nextest::Reports,
+    ) -> Self {
+        Self { state, timings }
     }
 }
 
 pub(crate) struct ControlGrpc {
     state: crate::state::AppState,
+    timings: features::nextest::Reports,
 }
 
 impl ControlGrpc {
-    pub(crate) const fn new(state: crate::state::AppState) -> Self {
-        Self { state }
+    pub(crate) const fn new(
+        state: crate::state::AppState,
+        timings: features::nextest::Reports,
+    ) -> Self {
+        Self { state, timings }
     }
 }
 
@@ -1398,6 +1406,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             {
                 database::queries::ci_runs::CompleteJobOutcome::Completed { job, run, .. }
                 | database::queries::ci_runs::CompleteJobOutcome::Requeued { job, run } => {
+                    if job.lifecycle.is_terminal() {
+                        self.timings.job_finished(job.id, *job.attempt);
+                    }
                     Ok(tonic::Response::new(crate::proto::CompleteJobResponse {
                         job: Some(proto_job(&job)),
                         run: Some(proto_run(&run)),
@@ -1816,6 +1827,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const RERUN_JOB_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const WATCH_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const STREAM_JOB_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const GET_JOB_TEST_TIMINGS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const GET_PROJECT_PERFORMANCE_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_INSIGHTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
 
@@ -2506,6 +2518,43 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         }
         .instrument(span)
         .await
+    }
+
+    async fn get_job_test_timings(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetJobTestTimingsRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetJobTestTimingsResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let job_id = database::types::JobId::try_from(request.job_id)
+            .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
+        let attempt = i16::try_from(request.attempt)
+            .map_err(|_| tonic::Status::invalid_argument("attempt is out of range"))?;
+        let suites = self.timings.for_job(&self.state.database, job_id, attempt).await;
+        let report =
+            suites.filter(|suites| !suites.is_empty()).map(|suites| crate::proto::JobTestTimings {
+                attempt: request.attempt,
+                suites: suites
+                    .iter()
+                    .map(|suite| crate::proto::NextestSuite {
+                        test_count: suite.test_count,
+                        total_ms: suite.total_ms,
+                        slowest: suite
+                            .slowest
+                            .iter()
+                            .map(|test| crate::proto::SlowTest {
+                                name: test.name.clone(),
+                                ms: test.ms,
+                                main_ms: test.main_ms,
+                            })
+                            .collect(),
+                        last: suite.last.as_ref().map(|test| crate::proto::FinalTest {
+                            name: test.name.clone(),
+                            alone_ms: test.alone_ms,
+                        }),
+                    })
+                    .collect(),
+            });
+        Ok(tonic::Response::new(crate::proto::GetJobTestTimingsResponse { report }))
     }
 
     async fn stream_job_logs(

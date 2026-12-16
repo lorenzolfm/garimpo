@@ -3389,25 +3389,28 @@ pub async fn read_log_chunks(
     after_seq: Option<crate::types::NonNegativeBigint>,
     limit: std::num::NonZeroU16,
 ) -> Result<Vec<JobLogChunk>, crate::Error> {
-    let rows: Vec<JobLogChunkRow> = match after_seq {
-        Some(after_seq) => {
-            crate::schema::job_log_chunks::table
-                .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
-                .filter(crate::schema::job_log_chunks::seq.gt(after_seq))
-                .select(JobLogChunkRow::as_select())
-                .order(crate::schema::job_log_chunks::seq.asc())
-                .load_up_to(connection, limit)
-                .await?
-        },
-        None => {
-            crate::schema::job_log_chunks::table
-                .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
-                .select(JobLogChunkRow::as_select())
-                .order(crate::schema::job_log_chunks::seq.asc())
-                .load_up_to(connection, limit)
-                .await?
-        },
-    };
+    read_log_chunks_in_window(connection, job_id, after_seq, limit, None).await
+}
+
+pub async fn read_log_chunks_in_window(
+    connection: &mut crate::ReadConnection<'_>,
+    job_id: crate::types::JobId,
+    after_seq: Option<crate::types::NonNegativeBigint>,
+    limit: std::num::NonZeroU16,
+    window: Option<(time::OffsetDateTime, time::OffsetDateTime)>,
+) -> Result<Vec<JobLogChunk>, crate::Error> {
+    let mut query = crate::schema::job_log_chunks::table
+        .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
+        .order(crate::schema::job_log_chunks::seq.asc())
+        .select(JobLogChunkRow::as_select())
+        .into_boxed();
+    if let Some(seq) = after_seq {
+        query = query.filter(crate::schema::job_log_chunks::seq.gt(seq));
+    }
+    if let Some((start, end)) = window {
+        query = query.filter(crate::schema::job_log_chunks::created_at.between(start, end));
+    }
+    let rows = query.load_up_to(connection, limit).await?;
     Ok(rows.into_iter().map(JobLogChunk::from).collect())
 }
 
@@ -3693,4 +3696,65 @@ pub async fn read_log_tail(
     }
     assert!(bytes.len() <= max_bytes);
     Ok(LogTail { bytes, truncated })
+}
+
+#[derive(Clone, Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+pub struct FinishedTestJob {
+    pub id: crate::types::JobId,
+    pub attempt: crate::types::NonNegativeSmallint,
+    pub run_id: crate::types::RunId,
+    #[diesel(select_expression = crate::schema::runs::project_id)]
+    #[diesel(select_expression_type = crate::schema::runs::project_id)]
+    pub project_id: crate::types::ProjectId,
+    pub name: crate::types::ci::JobName,
+    kind: crate::types::ci::JobKind,
+    required_arch: crate::types::ci::WorkerArch,
+    #[diesel(select_expression = crate::schema::jobs::started_at.assume_not_null())]
+    #[diesel(select_expression_type = diesel::dsl::AssumeNotNull<crate::schema::jobs::started_at>)]
+    pub started_at: time::OffsetDateTime,
+    #[diesel(select_expression = crate::schema::jobs::finished_at.assume_not_null())]
+    #[diesel(select_expression_type = diesel::dsl::AssumeNotNull<crate::schema::jobs::finished_at>)]
+    pub finished_at: time::OffsetDateTime,
+}
+
+pub async fn finished_test_job(
+    connection: &mut crate::ReadConnection<'_>,
+    job_id: crate::types::JobId,
+) -> Result<Option<FinishedTestJob>, crate::Error> {
+    crate::schema::jobs::table
+        .inner_join(
+            crate::schema::runs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
+        )
+        .filter(crate::schema::jobs::id.eq(job_id))
+        .filter(crate::schema::jobs::started_at.is_not_null())
+        .filter(crate::schema::jobs::finished_at.is_not_null())
+        .select(FinishedTestJob::as_select())
+        .load_at_most_one(connection)
+        .await
+}
+
+pub async fn earlier_main_test_jobs(
+    connection: &mut crate::ReadConnection<'_>,
+    job: &FinishedTestJob,
+) -> Result<Vec<FinishedTestJob>, crate::Error> {
+    let main = crate::types::ci::GitRefName::parse("refs/heads/main")
+        .unwrap_or_else(|_| unreachable!("main is a valid branch ref"));
+    crate::schema::runs::table
+        .inner_join(
+            crate::schema::jobs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
+        )
+        .filter(crate::schema::runs::project_id.eq(job.project_id))
+        .filter(crate::schema::runs::ref_name.eq(main))
+        .filter(crate::schema::runs::id.lt(job.run_id))
+        .filter(crate::schema::jobs::name.eq(&job.name))
+        .filter(crate::schema::jobs::kind.eq(job.kind))
+        .filter(crate::schema::jobs::required_arch.eq(job.required_arch))
+        .filter(crate::schema::jobs::state.eq(crate::types::ci::JobState::Succeeded))
+        .filter(crate::schema::jobs::started_at.is_not_null())
+        .filter(crate::schema::jobs::finished_at.le(job.started_at))
+        .order(crate::schema::runs::id.desc())
+        .select(FinishedTestJob::as_select())
+        .load_up_to(connection, std::num::NonZeroU16::new(3).unwrap_or_else(|| unreachable!()))
+        .await
 }

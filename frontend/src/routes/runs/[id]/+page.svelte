@@ -2,6 +2,8 @@
   import { enhance } from "$app/forms";
   import { invalidateAll } from "$app/navigation";
   import { onDestroy, tick } from "svelte";
+  import TestTimings from "$lib/components/TestTimings.svelte";
+  import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";
   import JobLogViewer from "$lib/components/JobLogViewer.svelte";
   import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
   import { AlertBanner, LiveRefreshControl } from "$lib/components/ui";
@@ -48,6 +50,7 @@
   let liveVersion = 0;
   const run = $derived<RunView>(live?.run ?? data.run);
   const jobs = $derived<JobView[]>(live?.jobs ?? data.jobs);
+  let timings = $state<Record<string, JobTestTimings>>({});
   let logs = $state<Record<string, JobLog>>({});
   let connection = $state<StreamConnection>("connecting");
   let problems = $state<string[]>([]);
@@ -139,6 +142,7 @@
       live = null;
       liveVersion += 1;
       logs = {};
+      timings = {};
       unfollowed = {};
       problems = [];
       decoder.clear();
@@ -179,6 +183,7 @@
       }
       discardPending();
       logs = {};
+      timings = {};
       unfollowed = {};
       decoder.clear();
       problems = [];
@@ -196,6 +201,15 @@
         return;
       }
       enqueue(JSON.parse((event as MessageEvent<string>).data) as LogChunkView);
+    });
+    source.addEventListener("test-timings", (event) => {
+      if (active) {
+        const { jobId, report } = JSON.parse((event as MessageEvent<string>).data) as {
+          jobId: string;
+          report: JobTestTimings;
+        };
+        timings[jobId] = report;
+      }
     });
     source.addEventListener("problem", (event) => {
       if (!active) {
@@ -480,6 +494,7 @@
 
   {#each jobs as job (job.id)}
     {@const log = logs[job.id]}
+    {@const report = timings[job.id]}
     {@const hasOutput = hasJobLogOutput(log)}
     {@const workerLabel = formatWorkerLabel(job.workerId, data.workerNames)}
     <article class="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900/40">
@@ -578,6 +593,9 @@
       </header>
       {#if job.summary}
         <MarkdownSummary content={job.summary} />
+      {/if}
+      {#if job.finishedAt && report?.attempt === job.attempt}
+        <TestTimings suites={report.suites} />
       {/if}
       <JobLogViewer
         runId={run.id}
