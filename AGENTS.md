@@ -107,10 +107,12 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
 - Flake assertions: `nix flake check` (`mutants.toml` vs `nextest.toml` timeout
   invariants)
 - CI `dev deny`: `dev deny` (RustSec advisories, banned crates, allowed sources)
-- CI `dev lint`: `dev lint` (`statix`, `deadnix`, `shellcheck`, `actionlint`, `buf`,
-  `ast-grep`, comments, layers; CI runs `dev lint --against <base>`, using
-  `GARIMPO_BASE_SHA` for the PR target or the previous tip on a push. When no base is
-  available, `dev lint --without-base` runs the rules that need only the checkout)
+- CI runs `dev lint` for `statix`, `deadnix`, `shellcheck`, `actionlint`, `buf`,
+  `ast-grep`, comments and layers. Garimpo checks out the PR head, so `lint` runs
+  `dev lint --against "$(git merge-base HEAD "$GARIMPO_BASE_SHA")"` to exclude changes
+  made only on the target branch. Other events run `lint-branch` against the supplied
+  base (the previous tip on a push). When no base exists, as on a first push,
+  `dev lint --without-base` runs the rules that need only the checkout.
 - Scheduled `dev vulnix`: `dev vulnix` (runtime closure NVD vulnerability scan)
 - The weekly `properties` sweep uses 2048 base cases. To replay a failure in the dev shell,
   copy the logged `PROPTEST_RNG_SEED=… PROPTEST_CASES=… dev test --profile sweep` command.
