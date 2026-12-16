@@ -127,7 +127,7 @@ fn missing_or_null(object: &serde_json::Map<String, serde_json::Value>, key: &st
     object.get(key).is_none_or(serde_json::Value::is_null)
 }
 
-fn enrich_fuzz_spec(
+pub(crate) fn enrich_fuzz_spec(
     base_spec: &serde_json::Value,
     target: &database::queries::projects::TargetRow,
     fuzz_config: Option<&project_config::FuzzTarget>,

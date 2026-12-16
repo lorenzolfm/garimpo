@@ -7,9 +7,19 @@ pub struct PruneOutcome {
 
 pub const BATCH_GRACE_SECONDS: u32 = 30;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchTickSummary {
+    pub materialized: usize,
+    pub slots_started: usize,
+    pub slots_completed: usize,
+    pub slots_missed: usize,
+    pub moved_to_stopping: usize,
+    pub preempted: usize,
+}
+
 pub async fn tick_batch_scheduler(
     pool: &database::Pool,
-) -> Result<database::queries::runs::BatchTickSummary, database::Error> {
+) -> Result<BatchTickSummary, database::Error> {
     let grace_period = scheduler::GracePeriod::from_seconds(BATCH_GRACE_SECONDS)
         .unwrap_or_else(|_| unreachable!("30s is within GRACE_PERIOD_MAX"));
     let grace_secs = u64::try_from(grace_period.as_duration().whole_seconds())
@@ -17,27 +27,41 @@ pub async fn tick_batch_scheduler(
     let grace = std::time::Duration::from_secs(grace_secs);
     let (summary, events) = pool
         .write(async move |connection| {
-            let summary =
+            let schedule_outcome =
+                crate::schedules::tick_schedules_in_tx(connection, grace_period).await?;
+            let expired_summary =
                 database::queries::runs::tick_expired_batch_jobs(connection, grace).await?;
-            let lookups: Vec<(database::types::RunId, crate::metrics::TerminalJobLookup)> = summary
-                .preempted_jobs
-                .iter()
-                .map(|job| {
-                    (
-                        job.run_id,
-                        crate::metrics::TerminalJobLookup {
-                            check_name: job.name.clone(),
-                            state: database::types::TerminalJobState::Preempted,
-                            worker: Some(database::queries::ci_runs::TerminatedJobWorker {
-                                worker_id: job.worker_id,
-                                started_at: Some(job.started_at),
-                            }),
-                            finished_at: job.finished_at,
-                        },
-                    )
-                })
-                .collect();
+            let mut all_preempted = schedule_outcome.preempted_jobs;
+            all_preempted.extend(expired_summary.preempted_jobs);
+            let lookups: Vec<(database::types::RunId, crate::metrics::TerminalJobLookup)> =
+                all_preempted
+                    .iter()
+                    .map(|job| {
+                        (
+                            job.run_id,
+                            crate::metrics::TerminalJobLookup {
+                                check_name: job.name.clone(),
+                                state: database::types::TerminalJobState::Preempted,
+                                worker: Some(database::queries::ci_runs::TerminatedJobWorker {
+                                    worker_id: job.worker_id,
+                                    started_at: Some(job.started_at),
+                                }),
+                                finished_at: job.finished_at,
+                            },
+                        )
+                    })
+                    .collect();
             let events = crate::metrics::resolve_run_terminal_events(connection, &lookups).await?;
+            let summary = BatchTickSummary {
+                materialized: schedule_outcome.materialized,
+                slots_started: schedule_outcome.slots_started,
+                slots_completed: schedule_outcome.slots_completed,
+                slots_missed: schedule_outcome.slots_missed,
+                moved_to_stopping: schedule_outcome
+                    .moved_to_stopping
+                    .saturating_add(expired_summary.moved_to_stopping),
+                preempted: schedule_outcome.preempted.saturating_add(expired_summary.preempted),
+            };
             Ok((summary, events))
         })
         .await?;

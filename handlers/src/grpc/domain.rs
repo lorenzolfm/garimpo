@@ -64,7 +64,7 @@ fn proto_trigger_event(value: database::types::RunTriggerEvent) -> i32 {
     }
 }
 
-fn proto_run_state(value: database::types::RunState) -> i32 {
+pub(super) fn proto_run_state(value: database::types::RunState) -> i32 {
     match value {
         database::types::RunState::Pending => crate::proto::RunState::Pending.into(),
         database::types::RunState::Running => crate::proto::RunState::Running.into(),
@@ -162,7 +162,7 @@ fn proto_target(
     }
 }
 
-fn proto_run(
+pub(super) fn proto_run(
     project_public_id: database::types::Uuidv7,
     row: &database::queries::runs::RunRow,
 ) -> crate::proto::DomainRun {
@@ -188,7 +188,7 @@ fn proto_run(
     }
 }
 
-fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::DomainJob {
+pub(super) fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::DomainJob {
     crate::proto::DomainJob {
         public_id: row.public_id.to_string(),
         name: row.name.clone().into_string(),
@@ -230,12 +230,18 @@ fn proto_artifact(
     }
 }
 
-fn parse_uuid(field: &'static str, raw: &str) -> Result<database::types::Uuidv7, tonic::Status> {
+pub(super) fn parse_uuid(
+    field: &'static str,
+    raw: &str,
+) -> Result<database::types::Uuidv7, tonic::Status> {
     raw.parse::<database::types::Uuidv7>()
         .map_err(|error| tonic::Status::invalid_argument(format!("{field}: {error}")))
 }
 
-fn parse_limit(raw: Option<u32>, max: u16) -> Result<std::num::NonZeroU16, tonic::Status> {
+pub(super) fn parse_limit(
+    raw: Option<u32>,
+    max: u16,
+) -> Result<std::num::NonZeroU16, tonic::Status> {
     let value = match raw {
         None => max,
         Some(0) => return Err(tonic::Status::invalid_argument("limit must be at least 1")),

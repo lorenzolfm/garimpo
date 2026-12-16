@@ -434,7 +434,7 @@ const _: () =
 const _: () =
     assert!(database::queries::cron_runs::TIMEOUT_MAX.as_secs() <= i64::MAX.unsigned_abs());
 
-fn log_error(error: features::admin_logs::Error) -> tonic::Status {
+pub(super) fn log_error(error: features::admin_logs::Error) -> tonic::Status {
     match error {
         features::admin_logs::Error::Database(error) => crate::grpc::database_status(&error),
         features::admin_logs::Error::Seal(_) => {
@@ -505,7 +505,7 @@ impl<S: features::cron::Schedule> Admin<S> {
     }
 }
 
-const fn logged_code(code: tonic::Code) -> database::queries::admin_logs::Code {
+pub(super) const fn logged_code(code: tonic::Code) -> database::queries::admin_logs::Code {
     match code {
         tonic::Code::Ok => database::queries::admin_logs::Code::Ok,
         tonic::Code::Cancelled => database::queries::admin_logs::Code::Cancelled,

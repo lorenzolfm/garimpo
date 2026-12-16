@@ -28,6 +28,7 @@ pub mod performance;
 pub mod ping;
 pub mod projects;
 pub mod runs;
+pub mod schedules;
 pub mod sentinel;
 pub mod watch;
 

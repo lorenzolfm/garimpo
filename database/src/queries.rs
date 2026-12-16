@@ -30,6 +30,7 @@ pub mod outbox;
 pub mod performance;
 pub mod projects;
 pub mod runs;
+pub mod schedules;
 pub mod sentinel;
 
 pub(crate) mod sql_functions {
@@ -79,6 +80,30 @@ pub(crate) mod sql_functions {
             left: diesel::sql_types::Timestamptz,
             right: diesel::sql_types::Timestamptz,
         ) -> diesel::sql_types::Timestamptz;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "is_valid_iana_time_zone"]
+        fn is_valid_iana_time_zone(
+            tz: diesel::sql_types::Text,
+        ) -> diesel::sql_types::Bool;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "local_date_in_time_zone"]
+        fn local_date_in_time_zone(
+            at: diesel::sql_types::Timestamptz,
+            time_zone: crate::schema::sql_types::IanaTimeZone,
+        ) -> diesel::sql_types::Date;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "schedule_starts_for_dates"]
+        fn schedule_starts_for_dates(
+            dates: diesel::sql_types::Array<diesel::sql_types::Date>,
+            start_minute: crate::schema::sql_types::MinuteOfDay,
+            time_zone: crate::schema::sql_types::IanaTimeZone,
+        ) -> diesel::sql_types::Array<diesel::sql_types::Timestamptz>;
     }
 }
 
