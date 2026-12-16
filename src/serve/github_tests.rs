@@ -117,6 +117,7 @@ struct MockGithubRepo {
 }
 
 struct MockGithubState {
+    queued_response: tokio::sync::Mutex<()>,
     in_progress_response: tokio::sync::Mutex<()>,
     requests: tokio::sync::Mutex<Vec<RecordedRequest>>,
     installations: tokio::sync::Mutex<std::collections::BTreeMap<String, i64>>,
@@ -143,6 +144,7 @@ impl MockGithubState {
             pub_der,
         );
         std::sync::Arc::new(Self {
+            queued_response: tokio::sync::Mutex::new(()),
             in_progress_response: tokio::sync::Mutex::new(()),
             requests: tokio::sync::Mutex::new(Vec::new()),
             installations: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -421,6 +423,9 @@ async fn mock_github_handler(
             )
                 .into_response();
         }
+        if parsed["status"] == "queued" {
+            drop(tokio::time::timeout(WAIT_MAX, state.queued_response.lock()).await.unwrap());
+        }
         let id = state.next_check_run_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         return (axum::http::StatusCode::CREATED, axum::Json(serde_json::json!({ "id": id })))
             .into_response();
@@ -436,7 +441,7 @@ async fn mock_github_handler(
             assert_eq!(auth, "Bearer ghs_installation_checks_write_token");
         }
         if parsed["status"] == "in_progress" && parsed["name"] == "garimpo (push) / nix-eval" {
-            drop(state.in_progress_response.lock().await);
+            drop(tokio::time::timeout(WAIT_MAX, state.in_progress_response.lock()).await.unwrap());
         }
         if parsed.get("status").and_then(serde_json::Value::as_str) == Some("in_progress")
             && state.fail_first_in_progress.swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -1123,10 +1128,98 @@ async fn succeed_push_job(
     assert_eq!(completed_rpc.run.unwrap().state, i32::from(crate::proto::RunState::Succeeded));
 }
 
-#[tokio::test]
-async fn fast_job_completion_waits_for_an_in_progress_patch_from_another_reporter() {
+async fn deliver_from_another_reporter(
+    harness: &WalkingHarness,
+    message: features::github::ReportCheckRun,
+) -> Result<(), garimpo::outbox::Error> {
     use garimpo::outbox::Outside as _;
 
+    let other = garimpo::outbox::Context {
+        database: harness.public_db.clone(),
+        github: Some(mock_client(harness.mock_addr)),
+        sentinel: None,
+    };
+    let id = garimpo::outbox::MessageId::try_from(1).unwrap();
+    Box::pin(database::within(
+        features::github::ReportCheckRun::TRANSACTIONS,
+        features::github::ReportCheckRun::handle(other, id, message),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn late_check_ids_reuse_pending_job_and_run_completions() {
+    use features::outbox::Message as _;
+
+    let harness = WalkingHarness::start(false).await;
+    let (_control, mut worker, bearer) = setup_push_worker(&harness).await;
+    let blocked = harness.mock_state.queued_response.lock().await;
+    let accepted = push_commit(&harness, "main", &"a".repeat(40)).await;
+    let run = database::types::RunId::try_from(accepted_run_id(&accepted)).unwrap();
+    let job = database::types::JobId::try_from(accepted["job_id"].as_i64().unwrap()).unwrap();
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let requests = harness.mock_state.recorded().await;
+            if requests.iter().filter(|req| req.body["status"] == "queued").count() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("both queued check creates started");
+
+    let leased = lease_push_job(&mut worker, &bearer).await;
+    start_push_job(&mut worker, &bearer, *job, leased.lease_id).await;
+    deliver_from_another_reporter(&harness, features::github::ReportCheckRun::queued(job))
+        .await
+        .unwrap();
+    deliver_from_another_reporter(&harness, features::github::ReportCheckRun::run_queued(run))
+        .await
+        .unwrap();
+    succeed_push_job(&mut worker, &bearer, *job, leased.lease_id, None).await;
+    drop(blocked);
+
+    let pool = harness.public_db.pool();
+    tokio::time::timeout(WAIT_MAX * 2, async {
+        loop {
+            let counts = database::within(
+                database::Budget::of(1),
+                pool.read(async |connection| {
+                    database::queries::outbox::count_by_state(
+                        connection,
+                        &[features::github::ReportCheckRun::ADDRESS],
+                    )
+                    .await
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(counts.dead, []);
+            if counts.waiting.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("check reports drained");
+
+    let requests = harness.mock_state.recorded().await;
+    assert_eq!(requests.iter().filter(|req| req.path.ends_with("/check-runs")).count(), 2);
+    let updates: Vec<_> = requests
+        .iter()
+        .filter(|req| req.path.contains("/check-runs/"))
+        .map(|req| (req.body["name"].as_str().unwrap(), req.body["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        updates,
+        [("garimpo (push) / nix-eval", "completed"), ("garimpo (push) / all", "completed"),]
+    );
+}
+
+#[tokio::test]
+async fn fast_job_completion_waits_for_an_in_progress_patch_from_another_reporter() {
     let harness = WalkingHarness::start(false).await;
     let (mut control, mut worker, bearer) = setup_push_worker(&harness).await;
     let accepted = push_commit(&harness, "main", &"a".repeat(40)).await;
@@ -1141,20 +1234,8 @@ async fn fast_job_completion_waits_for_an_in_progress_patch_from_another_reporte
     wait_for_check_event(&harness.mock_state, "PATCH", "in_progress", &path).await;
     succeed_push_job(&mut worker, &bearer, job_id, leased.lease_id, None).await;
 
-    let other = garimpo::outbox::Context {
-        database: harness.public_db.clone(),
-        github: Some(mock_client(harness.mock_addr)),
-        sentinel: None,
-    };
     let job = database::types::JobId::try_from(job_id).unwrap();
-    let id = garimpo::outbox::MessageId::try_from(1).unwrap();
-    let deliver = async |message| {
-        Box::pin(database::within(
-            features::github::ReportCheckRun::TRANSACTIONS,
-            features::github::ReportCheckRun::handle(other.clone(), id, message),
-        ))
-        .await
-    };
+    let deliver = |message| deliver_from_another_reporter(&harness, message);
     let deferred = deliver(features::github::ReportCheckRun::completed(job)).await.unwrap_err();
     assert_eq!(deferred.to_string(), "waiting for an earlier job check run update");
     drop(blocked);
@@ -4710,6 +4791,32 @@ async fn push_and_pr_on_open_pr_branch_run_only_pr_in_both_delivery_orders() {
     assert_eq!(c3_runs[0].ref_name, "refs/pull/271/head");
 }
 
+async fn wait_for_push_check_ids(harness: &WalkingHarness, run_id: i64) {
+    let pool = harness.public_db.pool();
+    let run_id = database::types::RunId::try_from(run_id).unwrap();
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let push = database::within(
+                database::Budget::of(1),
+                pool.read(async |connection| {
+                    database::queries::ci_runs::get_run(connection, run_id).await
+                }),
+            )
+            .await
+            .unwrap()
+            .expect("accepted push run");
+            if push.run.github_check_run_id.is_some()
+                && push.jobs.iter().all(|job| job.github_check_run_id.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("push job and aggregate checks created before PR opened");
+}
+
 #[tokio::test]
 async fn opening_pr_while_push_run_is_going_cancels_queued_jobs_without_failing_pr() {
     let harness = WalkingHarness::start(false).await;
@@ -4763,7 +4870,7 @@ async fn opening_pr_while_push_run_is_going_cancels_queued_jobs_without_failing_
     let sha_pending = "271a000000000000000000000000000000000001";
     let push_pending =
         accepted_run_id(&push_commit(&harness, "feat/pending-push", sha_pending).await);
-    wait_for_job_check_run_id(&mut control, push_pending).await;
+    wait_for_push_check_ids(&harness, push_pending).await;
     let pr_pending = accepted_run_id(
         &pull_request_webhook(
             &harness,
@@ -4976,22 +5083,7 @@ async fn opening_pr_while_push_run_is_going_cancels_queued_jobs_without_failing_
             .await
             .unwrap(),
     );
-    tokio::time::timeout(WAIT_MAX, async {
-        loop {
-            let run = control
-                .get_run(crate::proto::GetRunRequest { run_id: push_running })
-                .await
-                .unwrap()
-                .into_inner();
-            let all_have_ids = run.jobs.iter().all(|job| job.github_check_run_id.is_some());
-            if all_have_ids {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("push jobs created GitHub check runs before PR opened");
+    wait_for_push_check_ids(&harness, push_running).await;
 
     let pr_running = accepted_run_id(
         &pull_request_webhook(
@@ -5214,7 +5306,7 @@ async fn opening_pr_while_push_run_is_going_cancels_queued_jobs_without_failing_
     let sha_in_flight_fail = "271d000000000000000000000000000000000004";
     let push_fail =
         accepted_run_id(&push_commit(&harness, "feat/in-flight-fail", sha_in_flight_fail).await);
-    wait_for_job_check_run_id(&mut control, push_fail).await;
+    wait_for_push_check_ids(&harness, push_fail).await;
     let leased_fail = loop {
         let assignment = worker
             .lease_job(bearer_request(
