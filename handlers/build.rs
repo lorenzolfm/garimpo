@@ -14,8 +14,12 @@ const CONTROL_SERVICES: &[&str] = &["ControlService", "ProjectsService", "RunsSe
 const CONTROL_PROTO_FILES: &[&str] =
     &["garimpo/v1/control.proto", "garimpo/v1/projects.proto", "garimpo/v1/runs.proto"];
 
-const PUBLIC_PROTO_FILES: &[&str] =
-    &["garimpo/v1/garimpo.proto", "garimpo/v1/worker.proto", "garimpo/v1/sentinel.proto"];
+const PUBLIC_PROTO_FILES: &[&str] = &[
+    "garimpo/v1/garimpo.proto",
+    "garimpo/v1/worker.proto",
+    "garimpo/v1/schedules.proto",
+    "garimpo/v1/sentinel.proto",
+];
 
 const ADMIN_STEP_UP_PROOF: &str = ".garimpo.admin.v1.StepUpProof";
 
@@ -68,12 +72,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         whole_package(&mut whole, package, &descriptors)?;
         if package.package == proto_build::Package::GarimpoV1 {
             let set = prost_types::FileDescriptorSet::decode(&*descriptors)?;
+            let public_deps: std::collections::BTreeSet<&str> = set
+                .file
+                .iter()
+                .filter(|file| !CONTROL_PROTO_FILES.contains(&file.name()))
+                .flat_map(|file| file.dependency.iter().map(String::as_str))
+                .collect();
             let public_set = prost_types::FileDescriptorSet {
                 file: set
                     .file
                     .iter()
-                    .filter(|file| !CONTROL_PROTO_FILES.contains(&file.name()))
-                    .cloned()
+                    .filter_map(|file| {
+                        if !CONTROL_PROTO_FILES.contains(&file.name()) {
+                            Some(file.clone())
+                        } else if public_deps.contains(file.name()) {
+                            let mut stripped = file.clone();
+                            stripped.service.clear();
+                            Some(stripped)
+                        } else {
+                            None
+                        }
+                    })
                     .collect(),
             };
             let control_set = prost_types::FileDescriptorSet {

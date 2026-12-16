@@ -5,11 +5,31 @@ pub type BodyClass = seal::AdminLog;
 
 pub const SERVICE: &str = "garimpo.admin.v1.AdminService";
 
+pub const SCHEDULES_SERVICE: &str = "garimpo.v1.SchedulesService";
+
 pub const METHOD_NAME_BYTES_MAX: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Service {
+    Admin,
+    Schedules,
+}
+
+impl Service {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => SERVICE,
+            Self::Schedules => SCHEDULES_SERVICE,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
 #[diesel(sql_type = crate::schema::sql_types::AdminMethod)]
-pub struct Method(&'static str);
+pub struct Method {
+    service: Service,
+    name: &'static str,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotAMethod {
@@ -20,7 +40,12 @@ pub enum NotAMethod {
 impl std::fmt::Display for NotAMethod {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::OtherService => write!(formatter, "a method of a service other than {SERVICE}"),
+            Self::OtherService => {
+                write!(
+                    formatter,
+                    "a method of a service other than {SERVICE} or {SCHEDULES_SERVICE}"
+                )
+            },
             Self::Name => write!(
                 formatter,
                 "a method's name is an ASCII capital and up to {} more ASCII letters and digits",
@@ -33,17 +58,23 @@ impl std::fmt::Display for NotAMethod {
 impl std::error::Error for NotAMethod {}
 
 const SERVICE_BYTES: &[u8] = SERVICE.as_bytes();
+const SCHEDULES_SERVICE_BYTES: &[u8] = SCHEDULES_SERVICE.as_bytes();
 
 impl Method {
     pub const fn new(service: &str, name: &'static str) -> Result<Self, NotAMethod> {
+        let parsed = match service.as_bytes() {
+            SERVICE_BYTES => Service::Admin,
+            SCHEDULES_SERVICE_BYTES => Service::Schedules,
+            _ => return Err(NotAMethod::OtherService),
+        };
         match Self::check(service, name) {
-            Ok(()) => Ok(Self(name)),
+            Ok(()) => Ok(Self { service: parsed, name }),
             Err(error) => Err(error),
         }
     }
 
     pub const fn check(service: &str, name: &str) -> Result<(), NotAMethod> {
-        if !matches!(service.as_bytes(), SERVICE_BYTES) {
+        if !matches!(service.as_bytes(), SERVICE_BYTES | SCHEDULES_SERVICE_BYTES) {
             return Err(NotAMethod::OtherService);
         }
         if name.len() > METHOD_NAME_BYTES_MAX {
@@ -66,8 +97,13 @@ impl Method {
     }
 
     #[must_use]
+    pub const fn service(&self) -> &'static str {
+        self.service.as_str()
+    }
+
+    #[must_use]
     pub const fn name(&self) -> &'static str {
-        self.0
+        self.name
     }
 }
 
@@ -81,8 +117,7 @@ impl Method {
 
 impl std::fmt::Display for Method {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self(name) = self;
-        write!(formatter, "/{SERVICE}/{name}")
+        write!(formatter, "/{}/{}", self.service.as_str(), self.name)
     }
 }
 

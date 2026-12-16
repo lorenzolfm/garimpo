@@ -42,9 +42,13 @@ pub const BATCH_SCHEDULER_TICK: crate::cron::Cron = crate::cron::Cron::new(
         Box::pin(async move {
             let summary = features::batch::tick_batch_scheduler(&context.database.pool()).await?;
             tracing::info!(
+                materialized = summary.materialized,
+                slots_started = summary.slots_started,
+                slots_completed = summary.slots_completed,
+                slots_missed = summary.slots_missed,
                 moved_to_stopping = summary.moved_to_stopping,
                 preempted = summary.preempted,
-                "ticked expired batch jobs"
+                "ticked batch scheduler"
             );
             Ok(crate::cron::JobEnd::Finished)
         })
