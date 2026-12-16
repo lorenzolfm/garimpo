@@ -8,4 +8,5 @@ migrations = [
   "2026-12-16-023000-0000_runs_succeeded_flake_checks_backfill",
   "2026-12-16-033000-0000_job_attempt_logs",
   "2026-12-16-041500-0000_webhook_run_context_index",
+  "2026-12-16-060000-0000_schedules_and_slots",
 ]

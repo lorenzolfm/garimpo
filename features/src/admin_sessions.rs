@@ -395,7 +395,7 @@ pub enum AuthenticateOutcome {
 }
 
 impl AuthenticateOutcome {
-    fn from_admin(admin: &database::queries::admin_users::ActiveAdmin) -> Self {
+    pub(crate) fn from_admin(admin: &database::queries::admin_users::ActiveAdmin) -> Self {
         if password_must_change(admin.password()) {
             Self::MustChangePassword
         } else {

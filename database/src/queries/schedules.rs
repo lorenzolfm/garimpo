@@ -1,0 +1,1089 @@
+use crate::Run as _;
+use diesel::expression::SelectableHelper as _;
+use diesel::expression_methods::BoolExpressionMethods as _;
+use diesel::expression_methods::ExpressionMethods as _;
+use diesel::query_dsl::QueryDsl as _;
+
+pub const SCHEDULES_LIMIT_MAX: u16 = 256;
+pub const SLOTS_LIST_LIMIT_MAX: u16 = 500;
+pub const SLOT_TICK_LIMIT_MAX: u16 = 255;
+pub const MATERIALIZE_DATES_MAX: usize = 64;
+pub const DELETE_SCHEDULE_SLOTS_MAX: u16 = 256;
+
+const _: () = assert!(SCHEDULES_LIMIT_MAX > 0);
+const _: () = assert!(SLOTS_LIST_LIMIT_MAX > 0);
+const _: () = assert!(SLOT_TICK_LIMIT_MAX > 0);
+const _: () = assert!(SLOT_TICK_LIMIT_MAX <= SLOTS_LIST_LIMIT_MAX);
+const _: () =
+    assert!(SLOT_TICK_LIMIT_MAX.checked_mul(crate::queries::runs::JOBS_PER_RUN_MAX).is_some());
+const _: () = assert!(MATERIALIZE_DATES_MAX > 0);
+const _: () = assert!(DELETE_SCHEDULE_SLOTS_MAX > 0);
+
+const fn nonzero_u16(value: u16) -> std::num::NonZeroU16 {
+    match std::num::NonZeroU16::new(value) {
+        Some(non_zero) => non_zero,
+        None => unreachable!(),
+    }
+}
+
+const SCHEDULES_LIMIT_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(SCHEDULES_LIMIT_MAX);
+const SLOT_TICK_LIMIT_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(SLOT_TICK_LIMIT_MAX);
+const DELETE_SCHEDULE_SLOTS_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(DELETE_SCHEDULE_SLOTS_MAX);
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::schedules, check_for_backend(diesel::pg::Pg))]
+pub struct ScheduleRow {
+    pub id: crate::types::ScheduleId,
+    pub public_id: crate::types::Uuidv7,
+    pub project_id: crate::types::ProjectId,
+    pub kind: crate::types::BatchKind,
+    pub capacity_unit: crate::types::CapacityUnitId,
+    pub days_of_week: crate::types::DaysOfWeekMask,
+    pub start_minute_of_day: crate::types::MinuteOfDay,
+    pub time_zone: crate::types::IanaTimeZone,
+    pub duration_seconds: crate::types::PositiveInteger,
+    pub enabled: bool,
+    pub created_at: time::OffsetDateTime,
+    pub updated_at: time::OffsetDateTime,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::slots, check_for_backend(diesel::pg::Pg))]
+pub struct SlotRow {
+    pub id: crate::types::SlotId,
+    pub public_id: crate::types::Uuidv7,
+    pub schedule_id: Option<crate::types::ScheduleId>,
+    pub schedule_date: Option<time::Date>,
+    pub project_id: crate::types::ProjectId,
+    pub kind: crate::types::BatchKind,
+    pub capacity_unit: crate::types::CapacityUnitId,
+    pub starts_at: time::OffsetDateTime,
+    pub ends_at: time::OffsetDateTime,
+    pub status: crate::types::SlotStatus,
+    pub run_id: Option<crate::types::RunId>,
+    pub created_at: time::OffsetDateTime,
+    pub updated_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewSchedule {
+    pub project_id: crate::types::ProjectId,
+    pub kind: crate::types::BatchKind,
+    pub capacity_unit: crate::types::CapacityUnitId,
+    pub days_of_week: crate::types::DaysOfWeekMask,
+    pub start_minute_of_day: crate::types::MinuteOfDay,
+    pub time_zone: crate::types::IanaTimeZone,
+    pub duration_seconds: crate::types::PositiveInteger,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateScheduleInput {
+    pub kind: crate::types::BatchKind,
+    pub capacity_unit: crate::types::CapacityUnitId,
+    pub days_of_week: crate::types::DaysOfWeekMask,
+    pub start_minute_of_day: crate::types::MinuteOfDay,
+    pub time_zone: crate::types::IanaTimeZone,
+    pub duration_seconds: crate::types::PositiveInteger,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewSlot {
+    pub schedule_id: Option<crate::types::ScheduleId>,
+    pub schedule_date: Option<time::Date>,
+    pub project_id: crate::types::ProjectId,
+    pub kind: crate::types::BatchKind,
+    pub capacity_unit: crate::types::CapacityUnitId,
+    pub starts_at: time::OffsetDateTime,
+    pub ends_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateSlotInput {
+    pub kind: crate::types::BatchKind,
+    pub capacity_unit: crate::types::CapacityUnitId,
+    pub starts_at: time::OffsetDateTime,
+    pub ends_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GracefulStopOutcome {
+    pub moved_to_stopping: usize,
+    pub cancelled: usize,
+    pub any_stopping: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForceKillOutcome {
+    pub cancelled: usize,
+    pub preempted_count: usize,
+    pub preempted_jobs: Vec<crate::queries::runs::PreemptedJob>,
+}
+
+#[must_use]
+pub fn is_slots_no_overlap(error: &crate::Error) -> bool {
+    matches!(
+        error,
+        crate::Error::Query(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::ExclusionViolation,
+            info,
+        )) if info.constraint_name() == Some("slots_no_overlap")
+    )
+}
+
+pub async fn is_valid_time_zone(
+    connection: &mut crate::ReadConnection<'_>,
+    time_zone: &crate::types::IanaTimeZone,
+) -> Result<bool, crate::Error> {
+    diesel::select(crate::queries::sql_functions::is_valid_iana_time_zone(time_zone.as_str()))
+        .load_one(connection)
+        .await
+}
+
+pub async fn local_date_in_time_zone(
+    connection: &mut crate::ReadConnection<'_>,
+    at: time::OffsetDateTime,
+    time_zone: &crate::types::IanaTimeZone,
+) -> Result<time::Date, crate::Error> {
+    diesel::select(crate::queries::sql_functions::local_date_in_time_zone(at, time_zone))
+        .load_one(connection)
+        .await
+}
+
+pub async fn schedule_starts_for_dates(
+    connection: &mut crate::ReadConnection<'_>,
+    dates: &[time::Date],
+    start_minute: crate::types::MinuteOfDay,
+    time_zone: &crate::types::IanaTimeZone,
+) -> Result<Vec<time::OffsetDateTime>, crate::Error> {
+    if dates.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(dates.len() <= MATERIALIZE_DATES_MAX);
+    let result: Vec<time::OffsetDateTime> = diesel::select(
+        crate::queries::sql_functions::schedule_starts_for_dates(dates, start_minute, time_zone),
+    )
+    .load_one(connection)
+    .await?;
+    assert_eq!(result.len(), dates.len());
+    Ok(result)
+}
+
+pub async fn insert_schedule(
+    connection: &mut crate::WriteConnection<'_>,
+    input: &NewSchedule,
+) -> Result<ScheduleRow, crate::Error> {
+    assert!(*input.duration_seconds <= crate::types::SCHEDULE_DURATION_SECONDS_MAX);
+    let now = connection.now();
+    let public_id = crate::types::Uuidv7::new(now);
+    diesel::insert_into(crate::schema::schedules::table)
+        .values((
+            crate::schema::schedules::public_id.eq(public_id),
+            crate::schema::schedules::project_id.eq(input.project_id),
+            crate::schema::schedules::kind.eq(input.kind),
+            crate::schema::schedules::capacity_unit.eq(&input.capacity_unit),
+            crate::schema::schedules::days_of_week.eq(input.days_of_week),
+            crate::schema::schedules::start_minute_of_day.eq(input.start_minute_of_day),
+            crate::schema::schedules::time_zone.eq(&input.time_zone),
+            crate::schema::schedules::duration_seconds.eq(input.duration_seconds),
+            crate::schema::schedules::enabled.eq(input.enabled),
+            crate::schema::schedules::created_at.eq(now),
+            crate::schema::schedules::updated_at.eq(now),
+        ))
+        .returning(ScheduleRow::as_returning())
+        .get_one(connection)
+        .await
+}
+
+pub async fn update_schedule(
+    connection: &mut crate::WriteConnection<'_>,
+    schedule_id: crate::types::ScheduleId,
+    input: &UpdateScheduleInput,
+) -> Result<ScheduleRow, crate::Error> {
+    assert!(*input.duration_seconds <= crate::types::SCHEDULE_DURATION_SECONDS_MAX);
+    let now = connection.now();
+    diesel::update(crate::schema::schedules::table.find(schedule_id))
+        .set((
+            crate::schema::schedules::kind.eq(input.kind),
+            crate::schema::schedules::capacity_unit.eq(&input.capacity_unit),
+            crate::schema::schedules::days_of_week.eq(input.days_of_week),
+            crate::schema::schedules::start_minute_of_day.eq(input.start_minute_of_day),
+            crate::schema::schedules::time_zone.eq(&input.time_zone),
+            crate::schema::schedules::duration_seconds.eq(input.duration_seconds),
+            crate::schema::schedules::enabled.eq(input.enabled),
+            crate::schema::schedules::updated_at.eq(now),
+        ))
+        .returning(ScheduleRow::as_returning())
+        .get_one(connection)
+        .await
+}
+
+pub async fn set_schedule_enabled(
+    connection: &mut crate::WriteConnection<'_>,
+    schedule_id: crate::types::ScheduleId,
+    enabled: bool,
+) -> Result<ScheduleRow, crate::Error> {
+    let now = connection.now();
+    diesel::update(crate::schema::schedules::table.find(schedule_id))
+        .set((
+            crate::schema::schedules::enabled.eq(enabled),
+            crate::schema::schedules::updated_at.eq(now),
+        ))
+        .returning(ScheduleRow::as_returning())
+        .get_one(connection)
+        .await
+}
+
+pub async fn get_schedule_by_public_id(
+    connection: &mut crate::ReadConnection<'_>,
+    public_id: crate::types::Uuidv7,
+) -> Result<Option<ScheduleRow>, crate::Error> {
+    crate::schema::schedules::table
+        .filter(crate::schema::schedules::public_id.eq(public_id))
+        .select(ScheduleRow::as_select())
+        .load_at_most_one(connection)
+        .await
+}
+
+pub async fn get_schedule_by_id(
+    connection: &mut crate::ReadConnection<'_>,
+    schedule_id: crate::types::ScheduleId,
+) -> Result<Option<ScheduleRow>, crate::Error> {
+    crate::schema::schedules::table
+        .find(schedule_id)
+        .select(ScheduleRow::as_select())
+        .load_at_most_one(connection)
+        .await
+}
+
+pub async fn list_schedules(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: Option<crate::types::ProjectId>,
+    include_disabled: bool,
+    limit: std::num::NonZeroU16,
+) -> Result<Vec<ScheduleRow>, crate::Error> {
+    let capped = std::num::NonZeroU16::new(limit.get().min(SCHEDULES_LIMIT_MAX))
+        .unwrap_or_else(|| unreachable!("min of two positive values is positive"));
+    let mut query = crate::schema::schedules::table
+        .select(ScheduleRow::as_select())
+        .order(crate::schema::schedules::id.asc())
+        .into_boxed();
+    if let Some(pid) = project_id {
+        query = query.filter(crate::schema::schedules::project_id.eq(pid));
+    }
+    if !include_disabled {
+        query = query.filter(crate::schema::schedules::enabled.eq(true));
+    }
+    query.load_up_to(connection, capped).await
+}
+
+pub async fn list_enabled_schedules(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<ScheduleRow>, crate::Error> {
+    crate::schema::schedules::table
+        .filter(crate::schema::schedules::enabled.eq(true))
+        .order(crate::schema::schedules::id.asc())
+        .select(ScheduleRow::as_select())
+        .load_up_to(connection, SCHEDULES_LIMIT_MAX_NZ)
+        .await
+}
+
+pub async fn list_schedules_by_ids(
+    connection: &mut crate::ReadConnection<'_>,
+    ids: &[crate::types::ScheduleId],
+) -> Result<Vec<ScheduleRow>, crate::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(ids.len() <= usize::from(SLOTS_LIST_LIMIT_MAX));
+    let count = u16::try_from(ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by SLOTS_LIST_LIMIT_MAX"));
+    crate::schema::schedules::table
+        .filter(crate::schema::schedules::id.eq_any(ids))
+        .select(ScheduleRow::as_select())
+        .load_at_most(connection, count)
+        .await
+}
+
+pub async fn delete_untouched_future_schedule_slots(
+    connection: &mut crate::WriteConnection<'_>,
+    schedule_id: crate::types::ScheduleId,
+    after: time::OffsetDateTime,
+) -> Result<usize, crate::Error> {
+    let ids: Vec<crate::types::SlotId> = crate::schema::slots::table
+        .filter(
+            crate::schema::slots::schedule_id
+                .eq(Some(schedule_id))
+                .and(crate::schema::slots::status.eq(crate::types::SlotStatus::Scheduled))
+                .and(crate::schema::slots::starts_at.gt(after)),
+        )
+        .order((crate::schema::slots::starts_at.asc(), crate::schema::slots::id.asc()))
+        .select(crate::schema::slots::id)
+        .load_up_to(connection, DELETE_SCHEDULE_SLOTS_MAX_NZ)
+        .await?;
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    diesel::delete(
+        crate::schema::slots::table.filter(
+            crate::schema::slots::id
+                .eq_any(&ids)
+                .and(crate::schema::slots::status.eq(crate::types::SlotStatus::Scheduled)),
+        ),
+    )
+    .execute_at_most(connection, ids.len())
+    .await
+}
+
+pub async fn insert_slot(
+    connection: &mut crate::WriteConnection<'_>,
+    input: &NewSlot,
+) -> Result<SlotRow, crate::Error> {
+    assert_eq!(input.schedule_id.is_some(), input.schedule_date.is_some());
+    assert!(input.ends_at > input.starts_at);
+    let now = connection.now();
+    let public_id = crate::types::Uuidv7::new(now);
+    diesel::insert_into(crate::schema::slots::table)
+        .values((
+            crate::schema::slots::public_id.eq(public_id),
+            crate::schema::slots::schedule_id.eq(input.schedule_id),
+            crate::schema::slots::schedule_date.eq(input.schedule_date),
+            crate::schema::slots::project_id.eq(input.project_id),
+            crate::schema::slots::kind.eq(input.kind),
+            crate::schema::slots::capacity_unit.eq(&input.capacity_unit),
+            crate::schema::slots::starts_at.eq(input.starts_at),
+            crate::schema::slots::ends_at.eq(input.ends_at),
+            crate::schema::slots::status.eq(crate::types::SlotStatus::Scheduled),
+            crate::schema::slots::run_id.eq(Option::<crate::types::RunId>::None),
+            crate::schema::slots::created_at.eq(now),
+            crate::schema::slots::updated_at.eq(now),
+        ))
+        .returning(SlotRow::as_returning())
+        .get_one(connection)
+        .await
+}
+
+pub async fn get_slot_by_public_id(
+    connection: &mut crate::ReadConnection<'_>,
+    public_id: crate::types::Uuidv7,
+) -> Result<Option<SlotRow>, crate::Error> {
+    crate::schema::slots::table
+        .filter(crate::schema::slots::public_id.eq(public_id))
+        .select(SlotRow::as_select())
+        .load_at_most_one(connection)
+        .await
+}
+
+pub async fn list_slots_in_range(
+    connection: &mut crate::ReadConnection<'_>,
+    range_start: time::OffsetDateTime,
+    range_end: time::OffsetDateTime,
+    project_id: Option<crate::types::ProjectId>,
+    capacity_unit: Option<&crate::types::CapacityUnitId>,
+    exclude_cancelled: bool,
+    limit: std::num::NonZeroU16,
+) -> Result<Vec<SlotRow>, crate::Error> {
+    assert!(range_end > range_start);
+    let capped = std::num::NonZeroU16::new(limit.get().min(SLOTS_LIST_LIMIT_MAX))
+        .unwrap_or_else(|| unreachable!("min of two positive values is positive"));
+    let mut query = crate::schema::slots::table
+        .filter(
+            crate::schema::slots::starts_at
+                .lt(range_end)
+                .and(crate::schema::slots::ends_at.gt(range_start)),
+        )
+        .order((
+            crate::schema::slots::starts_at.asc(),
+            crate::schema::slots::ends_at.asc(),
+            crate::schema::slots::capacity_unit.asc(),
+            crate::schema::slots::id.asc(),
+        ))
+        .select(SlotRow::as_select())
+        .into_boxed();
+    if let Some(pid) = project_id {
+        query = query.filter(crate::schema::slots::project_id.eq(pid));
+    }
+    if let Some(unit) = capacity_unit {
+        query = query.filter(crate::schema::slots::capacity_unit.eq(unit));
+    }
+    if exclude_cancelled {
+        query = query.filter(crate::schema::slots::status.ne(crate::types::SlotStatus::Cancelled));
+    }
+    query.load_up_to(connection, capped).await
+}
+
+pub async fn list_existing_schedule_dates(
+    connection: &mut crate::ReadConnection<'_>,
+    schedule_id: crate::types::ScheduleId,
+    dates: &[time::Date],
+) -> Result<std::collections::BTreeSet<time::Date>, crate::Error> {
+    if dates.is_empty() {
+        return Ok(std::collections::BTreeSet::new());
+    }
+    assert!(dates.len() <= MATERIALIZE_DATES_MAX);
+    let count = u16::try_from(dates.len())
+        .unwrap_or_else(|_| unreachable!("bounded by MATERIALIZE_DATES_MAX"));
+    let date_opts: Vec<Option<time::Date>> = dates.iter().copied().map(Some).collect();
+    let rows: Vec<Option<time::Date>> = crate::schema::slots::table
+        .filter(
+            crate::schema::slots::schedule_id
+                .eq(Some(schedule_id))
+                .and(crate::schema::slots::schedule_date.eq_any(date_opts)),
+        )
+        .select(crate::schema::slots::schedule_date)
+        .load_at_most(connection, count)
+        .await?;
+    Ok(rows.into_iter().flatten().collect())
+}
+
+pub async fn list_non_deletable_schedule_dates(
+    connection: &mut crate::ReadConnection<'_>,
+    schedule_id: crate::types::ScheduleId,
+    dates: &[time::Date],
+    after: time::OffsetDateTime,
+) -> Result<std::collections::BTreeSet<time::Date>, crate::Error> {
+    if dates.is_empty() {
+        return Ok(std::collections::BTreeSet::new());
+    }
+    assert!(dates.len() <= MATERIALIZE_DATES_MAX);
+    let count = u16::try_from(dates.len())
+        .unwrap_or_else(|_| unreachable!("bounded by MATERIALIZE_DATES_MAX"));
+    let date_opts: Vec<Option<time::Date>> = dates.iter().copied().map(Some).collect();
+    let rows: Vec<Option<time::Date>> = crate::schema::slots::table
+        .filter(
+            crate::schema::slots::schedule_id
+                .eq(Some(schedule_id))
+                .and(crate::schema::slots::schedule_date.eq_any(date_opts))
+                .and(
+                    crate::schema::slots::status
+                        .ne(crate::types::SlotStatus::Scheduled)
+                        .or(crate::schema::slots::starts_at.le(after)),
+                ),
+        )
+        .select(crate::schema::slots::schedule_date)
+        .load_at_most(connection, count)
+        .await?;
+    Ok(rows.into_iter().flatten().collect())
+}
+
+pub async fn find_first_overlapping_holding_slot(
+    connection: &mut crate::ReadConnection<'_>,
+    capacity_unit: &crate::types::CapacityUnitId,
+    starts_at: time::OffsetDateTime,
+    ends_at: time::OffsetDateTime,
+    exclude_slot_id: Option<crate::types::SlotId>,
+    exclude_deletable_schedule: Option<(crate::types::ScheduleId, time::OffsetDateTime)>,
+) -> Result<Option<SlotRow>, crate::Error> {
+    assert!(ends_at > starts_at);
+    let holding = [
+        crate::types::SlotStatus::Scheduled,
+        crate::types::SlotStatus::Active,
+        crate::types::SlotStatus::Completed,
+    ];
+    let mut query = crate::schema::slots::table
+        .filter(
+            crate::schema::slots::capacity_unit
+                .eq(capacity_unit)
+                .and(crate::schema::slots::status.eq_any(holding))
+                .and(crate::schema::slots::starts_at.lt(ends_at))
+                .and(crate::schema::slots::ends_at.gt(starts_at)),
+        )
+        .order((
+            crate::schema::slots::starts_at.asc(),
+            crate::schema::slots::ends_at.asc(),
+            crate::schema::slots::id.asc(),
+        ))
+        .select(SlotRow::as_select())
+        .into_boxed();
+    if let Some(slot_id) = exclude_slot_id {
+        query = query.filter(crate::schema::slots::id.ne(slot_id));
+    }
+    if let Some((schedule_id, after)) = exclude_deletable_schedule {
+        query = query.filter(
+            crate::schema::slots::schedule_id
+                .is_null()
+                .or(crate::schema::slots::schedule_id.ne(Some(schedule_id)))
+                .or(crate::schema::slots::status.ne(crate::types::SlotStatus::Scheduled))
+                .or(crate::schema::slots::starts_at.le(after)),
+        );
+    }
+    Ok(query.load_up_to(connection, nonzero_u16(1)).await?.into_iter().next())
+}
+
+pub async fn list_active_slots(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<SlotRow>, crate::Error> {
+    crate::schema::slots::table
+        .filter(crate::schema::slots::status.eq(crate::types::SlotStatus::Active))
+        .order((crate::schema::slots::starts_at.asc(), crate::schema::slots::id.asc()))
+        .select(SlotRow::as_select())
+        .load_up_to(connection, SLOT_TICK_LIMIT_MAX_NZ)
+        .await
+}
+
+pub async fn list_due_and_active_slots(
+    connection: &mut crate::ReadConnection<'_>,
+    due_before: time::OffsetDateTime,
+) -> Result<Vec<SlotRow>, crate::Error> {
+    crate::schema::slots::table
+        .filter(
+            crate::schema::slots::status.eq(crate::types::SlotStatus::Active).or(
+                crate::schema::slots::status
+                    .eq(crate::types::SlotStatus::Scheduled)
+                    .and(crate::schema::slots::starts_at.le(due_before)),
+            ),
+        )
+        .order((crate::schema::slots::starts_at.asc(), crate::schema::slots::id.asc()))
+        .select(SlotRow::as_select())
+        .load_up_to(connection, SLOT_TICK_LIMIT_MAX_NZ)
+        .await
+}
+
+pub async fn mark_expired_scheduled_slots_missed(
+    connection: &mut crate::WriteConnection<'_>,
+) -> Result<usize, crate::Error> {
+    let now = connection.now();
+    let ids: Vec<crate::types::SlotId> = crate::schema::slots::table
+        .filter(
+            crate::schema::slots::status
+                .eq(crate::types::SlotStatus::Scheduled)
+                .and(crate::schema::slots::ends_at.le(now)),
+        )
+        .order((crate::schema::slots::ends_at.asc(), crate::schema::slots::id.asc()))
+        .select(crate::schema::slots::id)
+        .load_up_to(connection, SLOT_TICK_LIMIT_MAX_NZ)
+        .await?;
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    diesel::update(
+        crate::schema::slots::table.filter(
+            crate::schema::slots::id
+                .eq_any(&ids)
+                .and(crate::schema::slots::status.eq(crate::types::SlotStatus::Scheduled)),
+        ),
+    )
+    .set((
+        crate::schema::slots::status.eq(crate::types::SlotStatus::Missed),
+        crate::schema::slots::updated_at.eq(now),
+    ))
+    .execute_at_most(connection, ids.len())
+    .await
+}
+
+pub async fn update_scheduled_slot(
+    connection: &mut crate::WriteConnection<'_>,
+    slot_id: crate::types::SlotId,
+    input: &UpdateSlotInput,
+) -> Result<Option<SlotRow>, crate::Error> {
+    assert!(input.ends_at > input.starts_at);
+    let now = connection.now();
+    diesel::update(
+        crate::schema::slots::table.filter(
+            crate::schema::slots::id
+                .eq(slot_id)
+                .and(crate::schema::slots::status.eq(crate::types::SlotStatus::Scheduled)),
+        ),
+    )
+    .set((
+        crate::schema::slots::kind.eq(input.kind),
+        crate::schema::slots::capacity_unit.eq(&input.capacity_unit),
+        crate::schema::slots::starts_at.eq(input.starts_at),
+        crate::schema::slots::ends_at.eq(input.ends_at),
+        crate::schema::slots::updated_at.eq(now),
+    ))
+    .returning(SlotRow::as_returning())
+    .get_at_most_one(connection)
+    .await
+}
+
+pub async fn activate_slot(
+    connection: &mut crate::WriteConnection<'_>,
+    slot_id: crate::types::SlotId,
+    run_id: crate::types::RunId,
+    starts_at: time::OffsetDateTime,
+    ends_at: time::OffsetDateTime,
+) -> Result<SlotRow, crate::Error> {
+    assert!(ends_at > starts_at);
+    let now = connection.now();
+    diesel::update(
+        crate::schema::slots::table.filter(
+            crate::schema::slots::id
+                .eq(slot_id)
+                .and(crate::schema::slots::status.eq(crate::types::SlotStatus::Scheduled)),
+        ),
+    )
+    .set((
+        crate::schema::slots::starts_at.eq(starts_at),
+        crate::schema::slots::ends_at.eq(ends_at),
+        crate::schema::slots::status.eq(crate::types::SlotStatus::Active),
+        crate::schema::slots::run_id.eq(Some(run_id)),
+        crate::schema::slots::updated_at.eq(now),
+    ))
+    .returning(SlotRow::as_returning())
+    .get_one(connection)
+    .await
+}
+
+pub async fn complete_slot(
+    connection: &mut crate::WriteConnection<'_>,
+    slot_id: crate::types::SlotId,
+) -> Result<Option<SlotRow>, crate::Error> {
+    let now = connection.now();
+    diesel::update(
+        crate::schema::slots::table.filter(
+            crate::schema::slots::id
+                .eq(slot_id)
+                .and(crate::schema::slots::status.eq(crate::types::SlotStatus::Active)),
+        ),
+    )
+    .set((
+        crate::schema::slots::status.eq(crate::types::SlotStatus::Completed),
+        crate::schema::slots::updated_at.eq(now),
+    ))
+    .returning(SlotRow::as_returning())
+    .get_at_most_one(connection)
+    .await
+}
+
+pub async fn cancel_slot(
+    connection: &mut crate::WriteConnection<'_>,
+    slot_id: crate::types::SlotId,
+) -> Result<Option<SlotRow>, crate::Error> {
+    let now = connection.now();
+    let cancellable = [crate::types::SlotStatus::Scheduled, crate::types::SlotStatus::Active];
+    diesel::update(crate::schema::slots::table.filter(
+        crate::schema::slots::id.eq(slot_id).and(crate::schema::slots::status.eq_any(cancellable)),
+    ))
+    .set((
+        crate::schema::slots::status.eq(crate::types::SlotStatus::Cancelled),
+        crate::schema::slots::updated_at.eq(now),
+    ))
+    .returning(SlotRow::as_returning())
+    .get_at_most_one(connection)
+    .await
+}
+
+pub async fn mark_slot_missed(
+    connection: &mut crate::WriteConnection<'_>,
+    slot_id: crate::types::SlotId,
+) -> Result<Option<SlotRow>, crate::Error> {
+    let now = connection.now();
+    diesel::update(
+        crate::schema::slots::table.filter(
+            crate::schema::slots::id
+                .eq(slot_id)
+                .and(crate::schema::slots::status.eq(crate::types::SlotStatus::Scheduled)),
+        ),
+    )
+    .set((
+        crate::schema::slots::status.eq(crate::types::SlotStatus::Missed),
+        crate::schema::slots::updated_at.eq(now),
+    ))
+    .returning(SlotRow::as_returning())
+    .get_at_most_one(connection)
+    .await
+}
+
+pub async fn resolve_project_head_sha(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    ref_name: &crate::types::GitRefName,
+) -> Result<Option<crate::types::Commit>, crate::Error> {
+    let ref_head: Option<Option<crate::types::Commit>> = crate::schema::github_ref_heads::table
+        .filter(
+            crate::schema::github_ref_heads::project_id
+                .eq(project_id)
+                .and(crate::schema::github_ref_heads::ref_name.eq(&**ref_name)),
+        )
+        .select(crate::schema::github_ref_heads::head_sha)
+        .load_at_most_one(connection)
+        .await?;
+    if let Some(Some(sha)) = ref_head {
+        return Ok(Some(sha));
+    }
+    let recent_for_ref: Option<crate::types::Commit> = crate::schema::runs::table
+        .filter(
+            crate::schema::runs::project_id
+                .eq(project_id)
+                .and(crate::schema::runs::ref_name.eq(ref_name)),
+        )
+        .order(crate::schema::runs::id.desc())
+        .select(crate::schema::runs::head_sha)
+        .load_up_to(connection, nonzero_u16(1))
+        .await?
+        .into_iter()
+        .next();
+    if let Some(sha) = recent_for_ref {
+        return Ok(Some(sha));
+    }
+    Ok(crate::schema::runs::table
+        .filter(crate::schema::runs::project_id.eq(project_id))
+        .order(crate::schema::runs::id.desc())
+        .select(crate::schema::runs::head_sha)
+        .load_up_to(connection, nonzero_u16(1))
+        .await?
+        .into_iter()
+        .next())
+}
+
+pub async fn find_worker_arch_by_name(
+    connection: &mut crate::ReadConnection<'_>,
+    capacity_unit: &crate::types::CapacityUnitId,
+) -> Result<Option<crate::types::WorkerArch>, crate::Error> {
+    let Ok(worker_name) = capacity_unit.as_str().parse::<crate::types::WorkerName>() else {
+        return Ok(None);
+    };
+    crate::schema::workers::table
+        .filter(
+            crate::schema::workers::name
+                .eq(&worker_name)
+                .and(crate::schema::workers::status.ne(crate::types::WorkerStatus::Revoked)),
+        )
+        .order(crate::schema::workers::id.desc())
+        .select(crate::schema::workers::arch)
+        .load_up_to(connection, nonzero_u16(1))
+        .await
+        .map(|rows| rows.into_iter().next())
+}
+
+pub async fn list_runs_by_ids(
+    connection: &mut crate::ReadConnection<'_>,
+    run_ids: &[crate::types::RunId],
+) -> Result<Vec<crate::queries::runs::RunRow>, crate::Error> {
+    if run_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(run_ids.len() <= usize::from(SLOTS_LIST_LIMIT_MAX));
+    let count = u16::try_from(run_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by SLOTS_LIST_LIMIT_MAX"));
+    crate::schema::runs::table
+        .filter(crate::schema::runs::id.eq_any(run_ids))
+        .select(crate::queries::runs::RunRow::as_select())
+        .load_at_most(connection, count)
+        .await
+}
+
+pub async fn list_crashed_run_ids(
+    connection: &mut crate::ReadConnection<'_>,
+    run_ids: &[crate::types::RunId],
+) -> Result<std::collections::BTreeSet<crate::types::RunId>, crate::Error> {
+    if run_ids.is_empty() {
+        return Ok(std::collections::BTreeSet::new());
+    }
+    assert!(run_ids.len() <= usize::from(SLOTS_LIST_LIMIT_MAX));
+    let count = u16::try_from(run_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by SLOTS_LIST_LIMIT_MAX"));
+    let crashed: Vec<crate::types::RunId> = crate::schema::jobs::table
+        .filter(
+            crate::schema::jobs::run_id
+                .eq_any(run_ids)
+                .and(crate::schema::jobs::state.eq(crate::types::JobState::Crashed)),
+        )
+        .select(crate::schema::jobs::run_id)
+        .distinct()
+        .load_at_most(connection, count)
+        .await?;
+    Ok(crashed.into_iter().collect())
+}
+
+pub async fn list_active_jobs_for_runs(
+    connection: &mut crate::ReadConnection<'_>,
+    run_ids: &[crate::types::RunId],
+) -> Result<Vec<crate::queries::runs::JobRow>, crate::Error> {
+    if run_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(run_ids.len() <= usize::from(SLOT_TICK_LIMIT_MAX));
+    let active_states = [
+        crate::types::JobState::Queued,
+        crate::types::JobState::Leased,
+        crate::types::JobState::Running,
+        crate::types::JobState::Stopping,
+    ];
+    let limit = u16::try_from(run_ids.len() * usize::from(crate::queries::runs::JOBS_PER_RUN_MAX))
+        .unwrap_or_else(|_| {
+            unreachable!("compile-time assertion bounds SLOT_TICK_LIMIT_MAX * JOBS_PER_RUN_MAX")
+        });
+    crate::schema::jobs::table
+        .filter(
+            crate::schema::jobs::run_id
+                .eq_any(run_ids)
+                .and(crate::schema::jobs::state.eq_any(active_states)),
+        )
+        .order(crate::schema::jobs::id.asc())
+        .select(crate::queries::runs::JobRow::as_select())
+        .load_at_most(connection, limit)
+        .await
+}
+
+pub async fn notify_run_changed(
+    connection: &mut crate::WriteConnection<'_>,
+    run_id: crate::types::RunId,
+) -> Result<(), crate::Error> {
+    let payload = format!("run {}", *run_id);
+    crate::listen::notify(connection, crate::listen::Channel::Watch, &payload).await
+}
+
+pub async fn request_graceful_stop_for_run(
+    connection: &mut crate::WriteConnection<'_>,
+    run_id: crate::types::RunId,
+    grace_period: std::time::Duration,
+) -> Result<GracefulStopOutcome, crate::Error> {
+    assert!(!grace_period.is_zero(), "grace_period must be positive");
+    let grace = time::Duration::try_from(grace_period)
+        .unwrap_or_else(|_| unreachable!("bounded grace_period fits in time::Duration"));
+    let now = connection.now();
+    let jobs = crate::schema::jobs::table
+        .filter(crate::schema::jobs::run_id.eq(run_id))
+        .order(crate::schema::jobs::id.asc())
+        .select(crate::queries::runs::JobRow::as_select())
+        .load_at_most(connection, crate::queries::runs::JOBS_PER_RUN_MAX)
+        .await?;
+
+    let mut cancelled = 0_usize;
+    let mut moved_to_stopping = 0_usize;
+    let mut any_stopping = false;
+
+    for job in jobs {
+        match job.state {
+            crate::types::JobState::Queued | crate::types::JobState::Leased => {
+                let updated = diesel::update(
+                    crate::schema::jobs::table.filter(
+                        crate::schema::jobs::id
+                            .eq(job.id)
+                            .and(crate::schema::jobs::lease_id.eq(job.lease_id))
+                            .and(crate::schema::jobs::state.eq(job.state)),
+                    ),
+                )
+                .set((
+                    crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
+                    crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
+                    crate::schema::jobs::finished_at.eq(Some(now)),
+                    crate::schema::jobs::updated_at.eq(now),
+                ))
+                .execute_at_most(connection, 1)
+                .await?;
+                cancelled = cancelled.saturating_add(updated);
+            },
+            crate::types::JobState::Running => {
+                let min_expiry = now
+                    .get()
+                    .checked_add(grace)
+                    .unwrap_or_else(|| unreachable!("transaction timestamp + grace fits"));
+                let next_expiry =
+                    job.lease_expires_at.map_or(min_expiry, |existing| existing.max(min_expiry));
+                let updated = diesel::update(
+                    crate::schema::jobs::table.filter(
+                        crate::schema::jobs::id
+                            .eq(job.id)
+                            .and(crate::schema::jobs::lease_id.eq(job.lease_id))
+                            .and(crate::schema::jobs::state.eq(crate::types::JobState::Running)),
+                    ),
+                )
+                .set((
+                    crate::schema::jobs::state.eq(crate::types::JobState::Stopping),
+                    crate::schema::jobs::stopping_at.eq(Some(now)),
+                    crate::schema::jobs::lease_expires_at.eq(Some(next_expiry)),
+                    crate::schema::jobs::updated_at.eq(now),
+                ))
+                .execute_at_most(connection, 1)
+                .await?;
+                moved_to_stopping = moved_to_stopping.saturating_add(updated);
+                if updated > 0 {
+                    any_stopping = true;
+                }
+            },
+            crate::types::JobState::Stopping => {
+                any_stopping = true;
+            },
+            crate::types::JobState::Succeeded
+            | crate::types::JobState::Failed
+            | crate::types::JobState::Cancelled
+            | crate::types::JobState::TimedOut
+            | crate::types::JobState::WorkerLost
+            | crate::types::JobState::Crashed
+            | crate::types::JobState::Incomplete
+            | crate::types::JobState::Preempted => {},
+        }
+    }
+
+    if !any_stopping {
+        reconcile_terminal_run(connection, run_id, crate::types::RunCancelReason::Timeout).await?;
+    } else if moved_to_stopping > 0 || cancelled > 0 {
+        notify_run_changed(connection, run_id).await?;
+    }
+
+    Ok(GracefulStopOutcome { moved_to_stopping, cancelled, any_stopping })
+}
+
+pub async fn force_kill_run_for_slot(
+    connection: &mut crate::WriteConnection<'_>,
+    run_id: crate::types::RunId,
+) -> Result<ForceKillOutcome, crate::Error> {
+    let now = connection.now();
+    let jobs = crate::schema::jobs::table
+        .filter(crate::schema::jobs::run_id.eq(run_id))
+        .order(crate::schema::jobs::id.asc())
+        .select(crate::queries::runs::JobRow::as_select())
+        .load_at_most(connection, crate::queries::runs::JOBS_PER_RUN_MAX)
+        .await?;
+
+    let mut cancelled = 0_usize;
+    let mut preempted_count = 0_usize;
+    let mut preempted_jobs = Vec::new();
+
+    for job in jobs {
+        match job.state {
+            crate::types::JobState::Queued => {
+                let updated = diesel::update(
+                    crate::schema::jobs::table.filter(
+                        crate::schema::jobs::id
+                            .eq(job.id)
+                            .and(crate::schema::jobs::lease_id.eq(job.lease_id))
+                            .and(crate::schema::jobs::state.eq(crate::types::JobState::Queued)),
+                    ),
+                )
+                .set((
+                    crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
+                    crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
+                    crate::schema::jobs::finished_at.eq(Some(now)),
+                    crate::schema::jobs::updated_at.eq(now),
+                ))
+                .execute_at_most(connection, 1)
+                .await?;
+                cancelled = cancelled.saturating_add(updated);
+            },
+            crate::types::JobState::Leased
+            | crate::types::JobState::Running
+            | crate::types::JobState::Stopping => {
+                let updated = diesel::update(
+                    crate::schema::jobs::table.filter(
+                        crate::schema::jobs::id
+                            .eq(job.id)
+                            .and(crate::schema::jobs::lease_id.eq(job.lease_id))
+                            .and(crate::schema::jobs::state.eq(job.state)),
+                    ),
+                )
+                .set((
+                    crate::schema::jobs::state.eq(crate::types::JobState::Preempted),
+                    crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
+                    crate::schema::jobs::finished_at.eq(Some(now)),
+                    crate::schema::jobs::updated_at.eq(now),
+                ))
+                .execute_at_most(connection, 1)
+                .await?;
+                if updated > 0 {
+                    preempted_count = preempted_count.saturating_add(updated);
+                    if let (Some(worker_id), Some(started_at)) = (job.worker_id, job.started_at) {
+                        preempted_jobs.push(crate::queries::runs::PreemptedJob {
+                            run_id: job.run_id,
+                            name: job.name,
+                            worker_id,
+                            started_at,
+                            finished_at: now.get(),
+                        });
+                    }
+                }
+            },
+            crate::types::JobState::Succeeded
+            | crate::types::JobState::Failed
+            | crate::types::JobState::Cancelled
+            | crate::types::JobState::TimedOut
+            | crate::types::JobState::WorkerLost
+            | crate::types::JobState::Crashed
+            | crate::types::JobState::Incomplete
+            | crate::types::JobState::Preempted => {},
+        }
+    }
+
+    reconcile_terminal_run(connection, run_id, crate::types::RunCancelReason::Timeout).await?;
+    Ok(ForceKillOutcome { cancelled, preempted_count, preempted_jobs })
+}
+
+async fn reconcile_terminal_run(
+    connection: &mut crate::WriteConnection<'_>,
+    run_id: crate::types::RunId,
+    pending_cancel_reason: crate::types::RunCancelReason,
+) -> Result<(), crate::Error> {
+    let now = connection.now();
+    let Some(run) = crate::schema::runs::table
+        .find(run_id)
+        .select(crate::queries::runs::RunRow::as_select())
+        .load_at_most_one(connection)
+        .await?
+    else {
+        return Ok(());
+    };
+    let next_raw = (*run.version)
+        .checked_add(1)
+        .unwrap_or_else(|| unreachable!("run version will not overflow i64::MAX"));
+    let next_version = crate::types::PositiveBigint::try_from(next_raw)
+        .unwrap_or_else(|_| unreachable!("positive + 1 is positive"));
+
+    match run.state {
+        crate::types::RunState::Pending => {
+            diesel::update(
+                crate::schema::runs::table.filter(
+                    crate::schema::runs::id
+                        .eq(run.id)
+                        .and(crate::schema::runs::state.eq(crate::types::RunState::Pending))
+                        .and(crate::schema::runs::version.eq(run.version)),
+                ),
+            )
+            .set((
+                crate::schema::runs::state.eq(crate::types::RunState::Cancelled),
+                crate::schema::runs::cancel_reason.eq(Some(pending_cancel_reason)),
+                crate::schema::runs::version.eq(next_version),
+                crate::schema::runs::finished_at.eq(Some(now)),
+                crate::schema::runs::updated_at.eq(now),
+            ))
+            .execute_at_most(connection, 1)
+            .await?;
+            notify_run_changed(connection, run.id).await?;
+        },
+        crate::types::RunState::Running => {
+            let job_states: Vec<crate::types::JobState> = crate::schema::jobs::table
+                .filter(crate::schema::jobs::run_id.eq(run.id))
+                .select(crate::schema::jobs::state)
+                .load_at_most(connection, crate::queries::runs::JOBS_PER_RUN_MAX)
+                .await?;
+            if job_states.iter().any(|state| !state.is_terminal()) {
+                return Ok(());
+            }
+            let final_state = if !job_states.is_empty()
+                && job_states.iter().all(|state| *state == crate::types::JobState::Succeeded)
+            {
+                crate::types::RunState::Succeeded
+            } else {
+                crate::types::RunState::Failed
+            };
+            diesel::update(
+                crate::schema::runs::table.filter(
+                    crate::schema::runs::id
+                        .eq(run.id)
+                        .and(crate::schema::runs::state.eq(crate::types::RunState::Running))
+                        .and(crate::schema::runs::version.eq(run.version)),
+                ),
+            )
+            .set((
+                crate::schema::runs::state.eq(final_state),
+                crate::schema::runs::version.eq(next_version),
+                crate::schema::runs::finished_at.eq(Some(now)),
+                crate::schema::runs::updated_at.eq(now),
+            ))
+            .execute_at_most(connection, 1)
+            .await?;
+            notify_run_changed(connection, run.id).await?;
+        },
+        crate::types::RunState::Succeeded
+        | crate::types::RunState::Failed
+        | crate::types::RunState::Cancelled => {},
+    }
+    Ok(())
+}

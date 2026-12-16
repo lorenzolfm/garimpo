@@ -12,5 +12,6 @@ exec protoc \
   ../proto/garimpo/v1/control.proto \
   ../proto/garimpo/v1/projects.proto \
   ../proto/garimpo/v1/runs.proto \
+  ../proto/garimpo/v1/schedules.proto \
   ../proto/garimpo/v1/sentinel.proto \
   ../proto/garimpo/admin/v1/admin.proto

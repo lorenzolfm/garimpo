@@ -1,0 +1,215 @@
+syntax = "proto3";
+package garimpo.v1;
+
+import "garimpo/v1/runs.proto";
+import "garimpo/v1/types.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+service SchedulesService {
+  rpc ListSchedules(ListSchedulesRequest) returns (ListSchedulesResponse);
+  rpc GetSchedule(GetScheduleRequest) returns (GetScheduleResponse);
+  rpc CreateSchedule(CreateScheduleRequest) returns (CreateScheduleResponse);
+  rpc UpdateSchedule(UpdateScheduleRequest) returns (UpdateScheduleResponse);
+  rpc SetScheduleEnabled(SetScheduleEnabledRequest) returns (SetScheduleEnabledResponse);
+  rpc ListSlots(ListSlotsRequest) returns (ListSlotsResponse);
+  rpc GetSlot(GetSlotRequest) returns (GetSlotResponse);
+  rpc BookSlot(BookSlotRequest) returns (BookSlotResponse);
+  rpc UpdateSlot(UpdateSlotRequest) returns (UpdateSlotResponse);
+  rpc CancelSlot(CancelSlotRequest) returns (CancelSlotResponse);
+  rpc StartSlotNow(StartSlotNowRequest) returns (StartSlotNowResponse);
+}
+
+enum BatchKind {
+  BATCH_KIND_UNSPECIFIED = 0;
+  BATCH_KIND_FUZZ = 1;
+  BATCH_KIND_MUTATION = 2;
+}
+
+enum SlotStatus {
+  SLOT_STATUS_UNSPECIFIED = 0;
+  SLOT_STATUS_SCHEDULED = 1;
+  SLOT_STATUS_ACTIVE = 2;
+  SLOT_STATUS_COMPLETED = 3;
+  SLOT_STATUS_CANCELLED = 4;
+  SLOT_STATUS_MISSED = 5;
+}
+
+message BatchKindChoice {
+  oneof kind {
+    google.protobuf.Empty fuzz = 1;
+    google.protobuf.Empty mutation = 2;
+  }
+}
+
+message DaysOfWeek {
+  bool monday = 1;
+  bool tuesday = 2;
+  bool wednesday = 3;
+  bool thursday = 4;
+  bool friday = 5;
+  bool saturday = 6;
+  bool sunday = 7;
+}
+
+message ListSchedulesRequest {
+  optional string project_public_id = 1;
+  bool include_disabled = 2;
+  optional uint32 limit = 3;
+}
+
+message ListSchedulesResponse {
+  repeated Schedule schedules = 1;
+}
+
+message GetScheduleRequest {
+  string public_id = 1;
+}
+
+message GetScheduleResponse {
+  Schedule schedule = 1;
+}
+
+message CreateScheduleRequest {
+  string project_public_id = 1;
+  BatchKindChoice kind = 2;
+  string capacity_unit = 3;
+  DaysOfWeek days_of_week = 4;
+  uint32 start_minute_of_day = 5;
+  string time_zone = 6;
+  uint32 duration_seconds = 7;
+  bool enabled = 8;
+}
+
+message CreateScheduleResponse {
+  Schedule schedule = 1;
+  repeated Slot materialized_slots = 2;
+}
+
+message UpdateScheduleRequest {
+  string public_id = 1;
+  BatchKindChoice kind = 2;
+  string capacity_unit = 3;
+  DaysOfWeek days_of_week = 4;
+  uint32 start_minute_of_day = 5;
+  string time_zone = 6;
+  uint32 duration_seconds = 7;
+  bool enabled = 8;
+}
+
+message UpdateScheduleResponse {
+  Schedule schedule = 1;
+  repeated Slot materialized_slots = 2;
+}
+
+message SetScheduleEnabledRequest {
+  string public_id = 1;
+  oneof switch {
+    google.protobuf.Empty on = 2;
+    google.protobuf.Empty off = 3;
+  }
+}
+
+message SetScheduleEnabledResponse {
+  Schedule schedule = 1;
+}
+
+message ListSlotsRequest {
+  google.protobuf.Timestamp range_start = 1;
+  google.protobuf.Timestamp range_end = 2;
+  optional string project_public_id = 3;
+  optional string capacity_unit = 4;
+  bool exclude_cancelled = 5;
+  optional uint32 limit = 6;
+}
+
+message ListSlotsResponse {
+  repeated Slot slots = 1;
+}
+
+message GetSlotRequest {
+  string public_id = 1;
+}
+
+message GetSlotResponse {
+  Slot slot = 1;
+  optional Schedule schedule = 2;
+  optional DomainRun run = 3;
+  repeated DomainJob jobs = 4;
+}
+
+message BookSlotRequest {
+  string project_public_id = 1;
+  BatchKindChoice kind = 2;
+  string capacity_unit = 3;
+  google.protobuf.Timestamp starts_at = 4;
+  google.protobuf.Timestamp ends_at = 5;
+}
+
+message BookSlotResponse {
+  Slot slot = 1;
+}
+
+message UpdateSlotRequest {
+  string public_id = 1;
+  BatchKindChoice kind = 2;
+  string capacity_unit = 3;
+  google.protobuf.Timestamp starts_at = 4;
+  google.protobuf.Timestamp ends_at = 5;
+}
+
+message UpdateSlotResponse {
+  Slot slot = 1;
+}
+
+message CancelSlotRequest {
+  string public_id = 1;
+}
+
+message CancelSlotResponse {
+  Slot slot = 1;
+}
+
+message StartSlotNowRequest {
+  string public_id = 1;
+}
+
+message StartSlotNowResponse {
+  Slot slot = 1;
+  DomainRun run = 2;
+  repeated DomainJob jobs = 3;
+}
+
+message Schedule {
+  string public_id = 1;
+  string project_public_id = 2;
+  string project_slug = 3;
+  BatchKind kind = 4;
+  string capacity_unit = 5;
+  DaysOfWeek days_of_week = 6;
+  uint32 start_minute_of_day = 7;
+  string time_zone = 8;
+  uint32 duration_seconds = 9;
+  bool enabled = 10;
+  google.protobuf.Timestamp created_at = 11;
+  google.protobuf.Timestamp updated_at = 12;
+}
+
+message Slot {
+  string public_id = 1;
+  string project_public_id = 2;
+  string project_slug = 3;
+  optional string schedule_public_id = 4;
+  optional string schedule_date = 5;
+  optional string schedule_time_zone = 6;
+  BatchKind kind = 7;
+  string capacity_unit = 8;
+  google.protobuf.Timestamp starts_at = 9;
+  google.protobuf.Timestamp ends_at = 10;
+  SlotStatus status = 11;
+  optional string run_public_id = 12;
+  optional RunState run_state = 13;
+  bool has_crashed_job = 14;
+  google.protobuf.Timestamp created_at = 15;
+  google.protobuf.Timestamp updated_at = 16;
+}

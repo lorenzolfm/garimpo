@@ -62,8 +62,16 @@ pub mod sql_types {
     pub struct ArtifactRelativePath;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "batch_kind"))]
+    pub struct BatchKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "branch_pattern"))]
     pub struct BranchPattern;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "capacity_unit_id"))]
+    pub struct CapacityUnitId;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "ci_config_toml"))]
@@ -98,6 +106,10 @@ pub mod sql_types {
     pub struct CronOutcome;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "days_of_week_mask"))]
+    pub struct DaysOfWeekMask;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "ed25519_public_key"))]
     pub struct Ed25519PublicKey;
 
@@ -128,6 +140,10 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "hostname"))]
     pub struct Hostname;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "iana_time_zone"))]
+    pub struct IanaTimeZone;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "insight_action"))]
@@ -180,6 +196,10 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "mcp_token_scope"))]
     pub struct McpTokenScope;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "minute_of_day"))]
+    pub struct MinuteOfDay;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "nix_ca"))]
@@ -332,6 +352,10 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "sha256"))]
     pub struct Sha256;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "slot_status"))]
+    pub struct SlotStatus;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "target_name"))]
@@ -1014,6 +1038,32 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::BatchKind;
+    use super::sql_types::CapacityUnitId;
+    use super::sql_types::DaysOfWeekMask;
+    use super::sql_types::MinuteOfDay;
+    use super::sql_types::IanaTimeZone;
+    use super::sql_types::PositiveInteger;
+
+    schedules (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        project_id -> Int8,
+        kind -> BatchKind,
+        capacity_unit -> CapacityUnitId,
+        days_of_week -> DaysOfWeekMask,
+        start_minute_of_day -> MinuteOfDay,
+        time_zone -> IanaTimeZone,
+        duration_seconds -> PositiveInteger,
+        enabled -> Bool,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::SentinelFingerprint;
     use super::sql_types::SentinelActionKind;
     use super::sql_types::SentinelActionStatus;
@@ -1089,6 +1139,30 @@ diesel::table! {
         severity -> SentinelSeverity,
         title -> SentinelTitle,
         evidence_json -> Jsonb,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::BatchKind;
+    use super::sql_types::CapacityUnitId;
+    use super::sql_types::SlotStatus;
+
+    slots (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        schedule_id -> Nullable<Int8>,
+        schedule_date -> Nullable<Date>,
+        project_id -> Int8,
+        kind -> BatchKind,
+        capacity_unit -> CapacityUnitId,
+        starts_at -> Timestamptz,
+        ends_at -> Timestamptz,
+        status -> SlotStatus,
+        run_id -> Nullable<Int8>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
     }
 }
 
@@ -1182,6 +1256,10 @@ diesel::joinable!(nix_cache_narinfos -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_narinfos -> nix_caches (cache_id));
 diesel::joinable!(project_secrets -> projects (project_id));
 diesel::joinable!(runs -> projects (project_id));
+diesel::joinable!(schedules -> projects (project_id));
 diesel::joinable!(sentinel_actions -> sentinel_findings (fingerprint));
 diesel::joinable!(sentinel_sightings -> sentinel_findings (fingerprint));
+diesel::joinable!(slots -> projects (project_id));
+diesel::joinable!(slots -> runs (run_id));
+diesel::joinable!(slots -> schedules (schedule_id));
 diesel::joinable!(targets -> projects (project_id));

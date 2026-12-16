@@ -75,6 +75,16 @@ pub struct ProjectPublicIdRow {
     pub public_id: crate::types::Uuidv7,
 }
 
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+pub struct ProjectSummaryRow {
+    pub id: crate::types::ProjectId,
+    pub public_id: crate::types::Uuidv7,
+    pub slug: crate::types::ProjectSlug,
+}
+
 #[derive(Debug, Clone)]
 pub struct UpsertProject {
     pub slug: crate::types::ProjectSlug,
@@ -206,6 +216,34 @@ pub async fn get_public_ids_by_ids(
     crate::schema::projects::table
         .filter(crate::schema::projects::id.eq_any(project_ids))
         .select(ProjectPublicIdRow::as_select())
+        .load_at_most(connection, count)
+        .await
+}
+
+pub async fn get_by_id(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+) -> Result<Option<ProjectRow>, crate::Error> {
+    crate::schema::projects::table
+        .find(project_id)
+        .select(ProjectRow::as_select())
+        .load_at_most_one(connection)
+        .await
+}
+
+pub async fn get_summaries_by_ids(
+    connection: &mut crate::ReadConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
+) -> Result<Vec<ProjectSummaryRow>, crate::Error> {
+    if project_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(project_ids.len() <= usize::from(crate::queries::schedules::SLOTS_LIST_LIMIT_MAX));
+    let count = u16::try_from(project_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by SLOTS_LIST_LIMIT_MAX"));
+    crate::schema::projects::table
+        .filter(crate::schema::projects::id.eq_any(project_ids))
+        .select(ProjectSummaryRow::as_select())
         .load_at_most(connection, count)
         .await
 }
