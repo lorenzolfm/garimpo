@@ -155,3 +155,19 @@ pub static CRONS: &[crate::cron::Cron] = &crons(EXPIRE_ENROLMENTS);
 #[cfg(feature = "testing")]
 pub static FAST_ENROLMENTS: &[crate::cron::Cron] =
     &crons(expire_enrolments(std::time::Duration::from_secs(2)));
+
+#[cfg(feature = "testing")]
+#[test]
+fn only_the_enrolment_period_changes_in_the_fast_schedule() {
+    assert_eq!(CRONS.len(), FAST_ENROLMENTS.len());
+    for (normal, fast) in CRONS.iter().zip(FAST_ENROLMENTS) {
+        assert_eq!(normal.key(), fast.key());
+        assert_eq!(normal.timeout(), fast.timeout());
+        if normal.key().get() == "expire-totp-enrolments" {
+            assert_eq!(normal.interval().get(), std::time::Duration::from_mins(1));
+            assert_eq!(fast.interval().get(), std::time::Duration::from_secs(2));
+        } else {
+            assert_eq!(normal.interval(), fast.interval());
+        }
+    }
+}

@@ -47,7 +47,8 @@ pub(crate) struct Settings {
     pub(crate) database_url: Secret<database_runtime::Url>,
     pub(crate) cipher: seal::Cipher,
     pub(crate) indexes: blind_index::Indexes,
-    pub(crate) crons: &'static [garimpo::cron::Cron],
+    #[cfg(feature = "testing")]
+    pub(crate) fast_enrolments: bool,
     pub(crate) drain_window: crate::shutdown::DrainWindow,
     pub(crate) migrate_wait: crate::migrate::MigrateWait,
     pub(crate) telemetry: telemetry::Settings,
@@ -82,15 +83,9 @@ impl Settings {
         if grafana_webhook_secret.is_some() && sentinel.is_none() {
             return Err("GRAFANA_WEBHOOK_SECRET requires SENTINEL_CONFIG".to_owned());
         }
-        let crons = garimpo::crons::CRONS;
-        #[cfg(feature = "testing")]
-        let crons = if sources.maybe_parse("GARIMPO_TEST_FAST_ENROLMENTS")?.unwrap_or(false) {
-            garimpo::crons::FAST_ENROLMENTS
-        } else {
-            crons
-        };
         let settings = Self {
-            crons,
+            #[cfg(feature = "testing")]
+            fast_enrolments: sources.maybe_parse("GARIMPO_TEST_FAST_ENROLMENTS")?.unwrap_or(false),
             grafana_webhook_secret,
             grpc_socket,
             rest_socket,
@@ -383,7 +378,8 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
             database_url,
             cipher,
             indexes,
-            crons: _,
+            #[cfg(feature = "testing")]
+                fast_enrolments: _,
             drain_window: _,
             migrate_wait: _,
             telemetry:
@@ -895,9 +891,8 @@ mod tests {
         assert_eq!(settings.trusted_proxies, features::forwarded::TrustedProxies::none());
         assert_eq!(settings.relying_party.id(), "localhost");
         assert_eq!(settings.relying_party.origin(), "http://localhost");
-        let enrolments =
-            settings.crons.iter().find(|cron| cron.key().get() == "expire-totp-enrolments");
-        assert_eq!(enrolments.unwrap().interval().get(), std::time::Duration::from_mins(1));
+        #[cfg(feature = "testing")]
+        assert!(!settings.fast_enrolments);
     }
 
     #[test]
