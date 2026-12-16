@@ -185,6 +185,7 @@ pub(super) fn proto_run(
         started_at: row.started_at.map(crate::grpc::timestamp),
         finished_at: row.finished_at.map(crate::grpc::timestamp),
         updated_at: Some(crate::grpc::timestamp(row.updated_at)),
+        id: *row.id,
     }
 }
 
@@ -210,6 +211,7 @@ pub(super) fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::
         stopping_at: row.stopping_at.map(crate::grpc::timestamp),
         finished_at: row.finished_at.map(crate::grpc::timestamp),
         updated_at: Some(crate::grpc::timestamp(row.updated_at)),
+        id: *row.id,
     }
 }
 
