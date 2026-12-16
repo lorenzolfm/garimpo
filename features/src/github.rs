@@ -2286,6 +2286,7 @@ mod tests {
                     ref_name: database::types::GitRefName::try_from("refs/heads/main".to_owned())
                         .unwrap(),
                     head_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
+                    priority: database::types::ci::RunPriority::High,
                     actor: database::types::GithubActor::try_from("lorenzolfm".to_owned()).unwrap(),
                     lifecycle: database::queries::ci_runs::RunLifecycle::Running {
                         started_at: now,
@@ -2487,6 +2488,7 @@ mod tests {
             trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
             ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
             head_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
+            priority: database::types::ci::RunPriority::High,
             actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
             lifecycle: database::queries::ci_runs::RunLifecycle::Failed {
                 started_at: now,

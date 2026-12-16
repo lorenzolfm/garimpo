@@ -88,6 +88,14 @@ macro_rules! sql_enum {
 
 pub(crate) use sql_enum;
 
+sql_enum! {
+    pub RunPriority as crate::schema::sql_types::RunPriority, "run_priority" {
+        High => "high",
+        Normal => "normal",
+        Low => "low",
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkerTarget {
     X86_64Linux,

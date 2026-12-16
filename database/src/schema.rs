@@ -282,6 +282,10 @@ pub mod sql_types {
     pub struct RunCancelReason;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "run_priority"))]
+    pub struct RunPriority;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "run_state"))]
     pub struct RunState;
 
@@ -1035,6 +1039,7 @@ diesel::table! {
     use super::sql_types::RunState;
     use super::sql_types::RunCancelReason;
     use super::sql_types::PositiveBigint;
+    use super::sql_types::RunPriority;
 
     runs (id) {
         id -> Int8,
@@ -1055,6 +1060,7 @@ diesel::table! {
         updated_at -> Timestamptz,
         root_flake_has_x86_64_linux_checks -> Nullable<Bool>,
         github_check_run_id -> Nullable<PositiveBigint>,
+        priority -> RunPriority,
     }
 }
 

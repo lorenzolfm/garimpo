@@ -259,6 +259,25 @@ describe("performance helpers", () => {
     assert.doesNotMatch(body, /role="slider"/);
   });
 
+  it("assigns distinct non-color encodings to every insight state", () => {
+    const states = perfLib.INSIGHT_STATES;
+    assert.equal(states.length, 5);
+    const encodings = states.map((state) => perfLib.annotationEncoding(state));
+    const dashPatterns = new Set(encodings.map((encoding) => encoding.dashArray));
+    const prefixes = new Set(encodings.map((encoding) => encoding.prefix));
+    assert.equal(dashPatterns.size, states.length);
+    assert.equal(prefixes.size, states.length);
+    for (let i = 0; i < states.length; i += 1) {
+      assert.equal(perfLib.annotationStroke(states[i]), encodings[i].stroke);
+      assert.equal(encodings[i].label, perfLib.insightStateLabel(states[i]));
+      assert.ok(Object.isFrozen(encodings[i]));
+    }
+    assert.throws(
+      () => perfLib.annotationEncoding(/** @type {any} */ ("unexpected")),
+      /unexpected insight state/,
+    );
+  });
+
   it("rejects malformed insight responses at the gRPC boundary", () => {
     assert.throws(
       () =>
@@ -496,6 +515,67 @@ describe("performance page", () => {
     assert.match(body, /data-x-axis/);
     assert.match(body, /data-chart-readout/);
     assert.match(body, /aria-expanded="false"[^>]*>\s*Table\s*<\/button>/);
+    assert.match(body, /IMP #74/);
+    assert.match(body, /IMP improved/);
+    assert.match(body, /stroke-dasharray="6 2"/);
+  });
+
+  it("renders distinct non-color annotation encodings for multiple insight states", () => {
+    const { body } = render(trendChart, {
+      props: {
+        title: "Queue wait (p50 / p95)",
+        subtitle: "Daily queue wait",
+        dates: ["2026-12-12", "2026-12-13"],
+        unit: "seconds",
+        series: [
+          {
+            label: "p50",
+            color: "#34d399",
+            values: [5, null],
+            dashPattern: "solid",
+            markerShape: "circle",
+          },
+          {
+            label: "p95",
+            color: "#f59e0b",
+            values: [20, 15],
+            dashPattern: "dashed",
+            markerShape: "diamond",
+          },
+        ],
+        annotations: [
+          {
+            insightId: "1",
+            date: "2026-12-12",
+            xRatio: 0,
+            label: "#10",
+            title: "Add warm runner pool",
+            before: "20s",
+            state: "improved",
+            evaluation: { after: "15s", delta: "-25.0%" },
+          },
+          {
+            insightId: "2",
+            date: "2026-12-13",
+            xRatio: 1,
+            label: "#11",
+            title: "Increase concurrency",
+            before: "5.0s",
+            state: "tracking",
+            evaluation: null,
+          },
+        ],
+      },
+    });
+
+    assert.match(body, /IMP #10/);
+    assert.match(body, /TRK #11/);
+    assert.match(body, /<span class="sr-only">\(improved\)<\/span>/);
+    assert.match(body, /<span class="sr-only">\(tracking\)<\/span>/);
+    assert.match(body, /IMP improved/);
+    assert.match(body, /TRK tracking/);
+    assert.match(body, /stroke-dasharray="6 2"/);
+    assert.match(body, /stroke-dasharray="6 2 2 2"/);
   });
 
   it("renders all checks beyond 8 in the selector and activates selectedCheck on SSR", () => {

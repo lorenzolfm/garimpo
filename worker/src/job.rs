@@ -4943,6 +4943,7 @@ mod tests {
                 public_id: None,
             }),
             run: Some(crate::proto::Run {
+                priority: i32::from(crate::proto::RunPriority::High),
                 id: run_id,
                 project_id: 1,
                 trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
@@ -5267,6 +5268,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             updated_at: None,
+            priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
         };
         let job = crate::proto::Job {
@@ -5568,6 +5570,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             updated_at: None,
+            priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
         };
         let job = crate::proto::Job {
@@ -5681,6 +5684,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             updated_at: None,
+            priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
         };
         assert!(crate::job::run_context_from_proto(&bad_run).is_err());
@@ -6182,6 +6186,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             updated_at: None,
+            priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
         };
         let job = crate::proto::Job {
