@@ -202,9 +202,19 @@ the full homelab and routes each service to its repository (`garimpo`, `elo`, `s
   When rolling back the application after step-up verification has been used, keep the expanded
   `admin_auth_kind` enum. Earlier binaries can run with it, and the append-only audit log retains
   the verification attempts and any recovery-code references to them.
-- **Grafana webhook push.** A Grafana contact point posting to `garimpo` (HMAC-verified, like
-  GitHub webhooks in `project_config`) so alerts become findings within seconds, not at the next
-  sweep.
+- **Grafana webhook push (#211).** Set `GRAFANA_WEBHOOK_SECRET` on the Sentinel-enabled server.
+  Configure a Grafana Webhook contact point to POST the default JSON payload to
+  `/webhooks/grafana` on `REST_SOCKET`. Set the same HMAC secret, keep the default
+  `X-Grafana-Alerting-Signature` header, leave the timestamp header empty, and enable resolved
+  notifications. The receiver accepts up to 64 KiB and 100 distinct matched findings per request.
+  Configure the contact point's Max Alerts and notification grouping to fit these bounds.
+  Each alert uses the configured alert probes, minimum active duration and sweep fingerprint.
+  A 202 acknowledges the database commit. The outbox applies the triage policy and delivers the
+  GitHub writes. A resolution advances only its finding's last-seen time and starts the
+  `quiet_after_hours` wait from the last observation or resolution, whichever is later. A later
+  sweep can deliver the Quiet comment when that wait expires. The server reserves a serial outbox
+  slot for webhook triage and checks for 73 usable Postgres connections across two pods and a
+  command.
 - **Test signals.** Fuzz crashes (deduplicated by crash signature, rendered by
   `artifacts::report`), surviving mutants per function, and repeatedly failing runs become
   findings through the same planner, ledger and budgets.

@@ -298,6 +298,12 @@ pub struct AlertEvidence {
     pub(crate) generator_url: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub(crate) starts_at: time::OffsetDateTime,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub(crate) ends_at: Option<time::OffsetDateTime>,
 }
 
 impl AlertEvidence {
@@ -329,6 +335,11 @@ impl AlertEvidence {
     #[must_use]
     pub const fn starts_at(&self) -> time::OffsetDateTime {
         self.starts_at
+    }
+
+    #[must_use]
+    pub const fn ends_at(&self) -> Option<time::OffsetDateTime> {
+        self.ends_at
     }
 }
 

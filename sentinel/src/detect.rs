@@ -266,59 +266,14 @@ pub fn alerts(
     alerts: &[crate::sources::Alert],
     now: time::OffsetDateTime,
 ) -> Vec<crate::finding::Finding> {
-    let min_active = time::Duration::minutes(i64::from(probe.min_active_minutes));
     let mut findings = Vec::new();
     for alert in alerts {
         if alert.state != crate::sources::AlertState::Active {
             continue;
         }
-        let matches = probe
-            .matchers
-            .iter()
-            .all(|(name, value)| alert.labels.get(name.as_str()) == Some(value));
-        if !matches || now - alert.starts_at < min_active {
-            continue;
+        if let Some(finding) = alert_finding(probe, alert, now, None) {
+            findings.push(finding);
         }
-        let subject_value = probe
-            .subject_labels
-            .iter()
-            .find_map(|name| alert.labels.get(name.as_str()).filter(|value| !value.is_empty()));
-        let subject = crate::finding::Subject::from_label(subject_value.map(String::as_str));
-        let alertname = alert.labels.get("alertname").map_or("unnamed alert", String::as_str);
-        let severity = alert
-            .labels
-            .get("severity")
-            .and_then(|value| crate::finding::Severity::from_label(value))
-            .unwrap_or(probe.default_severity);
-        let identity = identity(&alert.labels, &probe.identity_labels);
-        let fingerprint = crate::fingerprint::Fingerprint::of(
-            crate::finding::ProbeKind::Alert,
-            &probe.name,
-            &subject,
-            &identity,
-        );
-        let runbook = alert
-            .annotations
-            .get("runbook")
-            .or_else(|| alert.annotations.get("runbook_url"))
-            .map(|text| crate::finding::bounded_text(text, crate::config::RUNBOOK_MAX_CHARS));
-        findings.push(crate::finding::Finding {
-            fingerprint,
-            probe: probe.name.clone(),
-            kind: crate::finding::ProbeKind::Alert,
-            subject,
-            severity,
-            title: crate::finding::one_line(alertname, crate::finding::TITLE_MAX_CHARS),
-            runbook,
-            evidence: crate::finding::Evidence::Alert(crate::finding::AlertEvidence {
-                alertname: crate::finding::one_line(alertname, crate::finding::TITLE_MAX_CHARS),
-                labels: evidence_labels(&alert.labels),
-                summary: alert.annotations.get("summary").cloned(),
-                description: alert.annotations.get("description").cloned(),
-                generator_url: alert.generator_url.clone(),
-                starts_at: alert.starts_at,
-            }),
-        });
         if findings.len() >= FINDINGS_PER_PROBE_MAX * 2 {
             break;
         }
@@ -327,4 +282,59 @@ pub fn alerts(
     keep_unique(&mut findings);
     assert!(findings.len() <= FINDINGS_PER_PROBE_MAX);
     findings
+}
+
+pub(crate) fn alert_finding(
+    probe: &crate::config::AlertProbe,
+    alert: &crate::sources::Alert,
+    now: time::OffsetDateTime,
+    ends_at: Option<time::OffsetDateTime>,
+) -> Option<crate::finding::Finding> {
+    let min_active = time::Duration::minutes(i64::from(probe.min_active_minutes));
+    let matches =
+        probe.matchers.iter().all(|(name, value)| alert.labels.get(name.as_str()) == Some(value));
+    if !matches || ends_at.unwrap_or(now).min(now) - alert.starts_at < min_active {
+        return None;
+    }
+    let subject_value = probe
+        .subject_labels
+        .iter()
+        .find_map(|name| alert.labels.get(name.as_str()).filter(|value| !value.is_empty()));
+    let subject = crate::finding::Subject::from_label(subject_value.map(String::as_str));
+    let alertname = alert.labels.get("alertname").map_or("unnamed alert", String::as_str);
+    let severity = alert
+        .labels
+        .get("severity")
+        .and_then(|value| crate::finding::Severity::from_label(value))
+        .unwrap_or(probe.default_severity);
+    let identity = identity(&alert.labels, &probe.identity_labels);
+    let fingerprint = crate::fingerprint::Fingerprint::of(
+        crate::finding::ProbeKind::Alert,
+        &probe.name,
+        &subject,
+        &identity,
+    );
+    let runbook = alert
+        .annotations
+        .get("runbook")
+        .or_else(|| alert.annotations.get("runbook_url"))
+        .map(|text| crate::finding::bounded_text(text, crate::config::RUNBOOK_MAX_CHARS));
+    Some(crate::finding::Finding {
+        fingerprint,
+        probe: probe.name.clone(),
+        kind: crate::finding::ProbeKind::Alert,
+        subject,
+        severity,
+        title: crate::finding::one_line(alertname, crate::finding::TITLE_MAX_CHARS),
+        runbook,
+        evidence: crate::finding::Evidence::Alert(crate::finding::AlertEvidence {
+            alertname: crate::finding::one_line(alertname, crate::finding::TITLE_MAX_CHARS),
+            labels: evidence_labels(&alert.labels),
+            summary: alert.annotations.get("summary").cloned(),
+            description: alert.annotations.get("description").cloned(),
+            generator_url: alert.generator_url.clone(),
+            starts_at: alert.starts_at,
+            ends_at,
+        }),
+    })
 }

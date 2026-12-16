@@ -227,6 +227,7 @@ async fn write_http(stream: &mut tokio::net::TcpStream, status: u16, body: &str)
 }
 
 struct SentinelHarness {
+    router: axum::Router,
     client: crate::proto::sentinel_service_client::SentinelServiceClient<tonic::transport::Channel>,
     mocks: MockServers,
     test_db: database::testing::TestDatabase,
@@ -295,6 +296,7 @@ impl SentinelHarness {
             accessible_repo_lister: None,
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
+            grafana_webhook_secret: Some(std::sync::Arc::new("grafana-key".parse().unwrap())),
             sentinel_config: Some(config),
             sentinel_sweeper: Some(sweeper),
         };
@@ -310,6 +312,7 @@ impl SentinelHarness {
 
         let mut tasks = stop::Tasks::new();
         let (draining, drain) = stop::Draining::within(&tasks);
+        let router = handlers::rest::router(app_state.clone(), draining.clone());
         tasks.spawn("outbox", |stop| garimpo::outbox::run(outbox, outbox_context, sessions, stop));
         tasks.spawn("gRPC", |stop| {
             crate::serve::grpc(grpc_listener, app_state, draining, stop.closed())
@@ -324,6 +327,7 @@ impl SentinelHarness {
         let pool = public_db.pool();
 
         Self {
+            router,
             client,
             mocks,
             test_db,
@@ -814,5 +818,201 @@ min_active_minutes = 0
     );
 
     drop(harness.pool.clone());
+    harness.stop().await;
+}
+
+async fn post_notification(
+    router: &axum::Router,
+    body: &[u8],
+    signatures: &[&str],
+) -> axum::http::StatusCode {
+    use tower::ServiceExt as _;
+
+    let mut request = axum::http::Request::post("/webhooks/grafana");
+    for signature in signatures {
+        request = request.header("x-grafana-alerting-signature", *signature);
+    }
+    let request = request.body(axum::body::Body::from(body.to_vec())).unwrap();
+    router.clone().oneshot(request).await.unwrap().status()
+}
+
+fn signature(body: &[u8]) -> String {
+    crate::testing::hmac_sha256_hex("grafana-key", body)
+}
+
+#[tokio::test]
+async fn grafana_webhook_files_and_quiets_only_the_signed_alerts() {
+    let config = r#"
+[sentinel]
+default_repo = "acme/ops"
+quiet_after_hours = 1
+
+[[alert_probe]]
+name = "alerts"
+min_active_minutes = 0
+"#;
+    let mut harness = SentinelHarness::start(config, "[]".to_owned()).await;
+    let mut alerts: Vec<serde_json::Value> = serde_json::from_str(&alerts_json(&[
+        ("DiskFull", "db", "critical"),
+        ("Noise", "worker", "info"),
+    ]))
+    .unwrap();
+    for alert in &mut alerts {
+        alert["status"] = "firing".into();
+    }
+    let body = serde_json::to_vec(&serde_json::json!({"alerts": alerts})).unwrap();
+    let sig = signature(&body);
+    for signatures in [vec![], vec!["bad"], vec![sig.as_str(), sig.as_str()]] {
+        assert_eq!(
+            post_notification(&harness.router, &body, &signatures).await,
+            axum::http::StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        post_notification(&harness.router, b"invalid", &[&sig]).await,
+        axum::http::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post_notification(&harness.router, b"invalid", &[&signature(b"invalid")]).await,
+        axum::http::StatusCode::BAD_REQUEST
+    );
+    let oversized = vec![b' '; sentinel::webhook::PAYLOAD_BYTES_MAX + 1];
+    assert_eq!(
+        post_notification(&harness.router, &oversized, &[&signature(&oversized)]).await,
+        axum::http::StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let list = crate::proto::ListFindingsRequest::default();
+    let initial = harness.client.list_findings(list.clone()).await.unwrap().into_inner();
+    assert_eq!(initial.findings, []);
+
+    let (db, connection) =
+        tokio_postgres::connect(harness.test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    db.batch_execute(
+        "ALTER TABLE outbox ADD CONSTRAINT fail_triage_enqueue
+         CHECK (address <> 'sentinel-webhook-triage')",
+    )
+    .await
+    .unwrap();
+    assert!(post_notification(&harness.router, &body, &[&sig]).await.is_server_error());
+    let rolled_back = harness.client.list_findings(list.clone()).await.unwrap().into_inner();
+    assert_eq!(rolled_back.findings, []);
+    db.batch_execute("ALTER TABLE outbox DROP CONSTRAINT fail_triage_enqueue").await.unwrap();
+
+    assert_eq!(
+        post_notification(&harness.router, &body, &[&sig]).await,
+        axum::http::StatusCode::ACCEPTED
+    );
+    let findings = harness.client.list_findings(list.clone()).await.unwrap().into_inner().findings;
+    assert_eq!(findings.len(), 2);
+    let fp = &findings.iter().find(|row| row.title == "DiskFull").unwrap().fingerprint;
+    let opened = harness.wait_for_state(fp, crate::proto::SentinelFindingState::Open).await;
+    assert_eq!(opened.sightings.len(), 1);
+    assert_eq!(opened.finding.unwrap().issue_repo.as_deref(), Some("acme/ops"));
+
+    db.execute(
+        "UPDATE sentinel_findings SET first_seen = NOW() - INTERVAL '4 hours', \
+         last_seen = NOW() - INTERVAL '3 hours' WHERE fingerprint = $1",
+        &[fp],
+    )
+    .await
+    .unwrap();
+    let ended = (harness.pool.now().get() - time::Duration::hours(2))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    alerts[0]["status"] = "resolved".into();
+    alerts[0]["endsAt"] = ended.clone().into();
+    let resolved = serde_json::to_vec(&serde_json::json!({"alerts": [alerts[0]]})).unwrap();
+    assert_eq!(
+        post_notification(&harness.router, &resolved, &[&signature(&resolved)]).await,
+        axum::http::StatusCode::ACCEPTED
+    );
+    let quiet = harness.wait_for_state(fp, crate::proto::SentinelFindingState::Quiet).await;
+    assert_eq!(quiet.sightings.len(), 2);
+    assert_eq!(quiet.finding.unwrap().absent_sweeps, 1);
+    assert_eq!(
+        post_notification(&harness.router, &resolved, &[&signature(&resolved)]).await,
+        axum::http::StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        post_notification(&harness.router, &body, &[&sig]).await,
+        axum::http::StatusCode::ACCEPTED
+    );
+    let quiet = harness
+        .client
+        .get_finding(crate::proto::GetFindingRequest { fingerprint: fp.clone() })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(quiet.sightings.len(), 2);
+    let last_seen = quiet.finding.unwrap().last_seen.unwrap();
+    let ended = time::OffsetDateTime::parse(&ended, &time::format_description::well_known::Rfc3339)
+        .unwrap();
+    assert_eq!(last_seen.seconds, ended.unix_timestamp());
+    let noise = harness
+        .client
+        .list_findings(list)
+        .await
+        .unwrap()
+        .into_inner()
+        .findings
+        .into_iter()
+        .find(|row| row.title == "Noise")
+        .unwrap();
+    assert_eq!(noise.absent_sweeps, 0);
+    assert_eq!(noise.state, i32::from(crate::proto::SentinelFindingState::Held));
+    assert_eq!(harness.mocks.github_requests().iter().filter(|request|
+        request.method == "POST" && request.target == "/repos/acme/ops/issues").count(), 1);
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn grafana_webhook_bursts_respect_openings_still_waiting_for_github() {
+    let config = r#"
+[sentinel]
+default_repo = "acme/ops"
+max_opened_per_day = 1
+
+[[alert_probe]]
+name = "alerts"
+min_active_minutes = 0
+"#;
+    let mut harness = SentinelHarness::start(config, "[]".to_owned()).await;
+    harness.mocks.set_reject_open_status(Some(503));
+    for name in ["First", "Second"] {
+        let mut alerts: Vec<serde_json::Value> =
+            serde_json::from_str(&alerts_json(&[(name, "db", "critical")])).unwrap();
+        alerts[0]["status"] = "firing".into();
+        let body = serde_json::to_vec(&serde_json::json!({ "alerts": alerts })).unwrap();
+        let status = post_notification(&harness.router, &body, &[&signature(&body)]).await;
+        assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let response = harness
+            .client
+            .list_findings(crate::proto::ListFindingsRequest::default())
+            .await
+            .unwrap()
+            .into_inner();
+        if response
+            .findings
+            .iter()
+            .any(|row| row.hold_reason.as_deref() == Some("max_opened_per_day reached"))
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no finding held: {response:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let (db, connection) =
+        tokio_postgres::connect(harness.test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let count: i64 = db
+        .query_one("SELECT count(*) FROM sentinel_actions WHERE kind = 'open'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 1);
     harness.stop().await;
 }

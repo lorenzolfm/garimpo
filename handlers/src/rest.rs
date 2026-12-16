@@ -1,6 +1,7 @@
 use axum::extract::FromRequest as _;
 
 pub mod cache;
+mod grafana;
 pub mod webhook;
 
 const BODY_MAX: usize = 64 * 1024;
@@ -87,7 +88,10 @@ impl<C: InService + Clone> Served<C> {
     }
 }
 
-fn app_routes(draining: stop::Draining) -> budgeted::BudgetedRouter<crate::state::AppState> {
+fn app_routes(
+    draining: stop::Draining,
+    grafana_enabled: bool,
+) -> budgeted::BudgetedRouter<crate::state::AppState> {
     let readyz = move || {
         std::future::ready(if draining.has_begun() {
             Err(Refusal::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "the server is stopping"))
@@ -95,12 +99,13 @@ fn app_routes(draining: stop::Draining) -> budgeted::BudgetedRouter<crate::state
             Ok(axum::http::StatusCode::OK)
         })
     };
-    budgeted::BudgetedRouter::new(
+    let routes = budgeted::BudgetedRouter::new(
         database::Budget::of(0),
         axum::Router::new()
             .route("/healthz", axum::routing::get(healthz))
             .route("/readyz", axum::routing::get(readyz)),
-    )
+    );
+    if grafana_enabled { routes.merge(grafana::routes()) } else { routes }
 }
 
 fn with_fallbacks<S: Clone + Send + Sync + 'static>(
@@ -128,7 +133,7 @@ fn outer_layers_with_limit<S: Clone + Send + Sync + 'static>(
 }
 
 pub fn router(state: crate::state::AppState, draining: stop::Draining) -> axum::Router {
-    router_from(app_routes(draining), state)
+    router_from(app_routes(draining, state.grafana_webhook_secret.is_some()), state)
 }
 
 pub(crate) fn router_from<S: Clone + Send + Sync + 'static>(
@@ -143,7 +148,7 @@ pub fn router_with<C: InService + Clone>(
     state: crate::state::AppState,
     draining: stop::Draining,
 ) -> Served<C> {
-    served::<_, C>(app_routes(draining)).with_state(state)
+    served::<_, C>(app_routes(draining, state.grafana_webhook_secret.is_some())).with_state(state)
 }
 
 pub fn served<S: Clone + Send + Sync + 'static, C: InService + Clone>(
@@ -384,6 +389,7 @@ mod tests {
             accessible_repo_lister: None,
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
+            grafana_webhook_secret: None,
             sentinel_config: None,
             sentinel_sweeper: None,
         };

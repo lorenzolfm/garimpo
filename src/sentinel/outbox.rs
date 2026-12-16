@@ -107,6 +107,20 @@ impl crate::outbox::Outside for features::sentinel::SentinelGithubWrite {
             },
         };
 
+        if matches!(
+            action.kind,
+            database::types::sentinel::SentinelActionKind::Open
+                | database::types::sentinel::SentinelActionKind::Reopen
+                | database::types::sentinel::SentinelActionKind::Comment
+        ) && *finding.absent_sweeps > 0
+            && let Ok(sentinel::finding::Evidence::Alert(alert)) =
+                serde_json::from_value(finding.evidence_json.clone())
+            && alert.ends_at().is_some()
+        {
+            return fail_permanently(&pool, action_id, "alert resolved before delivery".to_owned())
+                .await;
+        }
+
         let github = runtime.github().with_timeout(OUTBOX_GITHUB_REQUEST_TIMEOUT);
         let fingerprint = action.fingerprint;
         match *payload {
@@ -337,5 +351,18 @@ impl crate::outbox::Outside for features::sentinel::SentinelGithubWrite {
             },
         }
         Ok(())
+    }
+}
+
+impl crate::outbox::Outside for features::sentinel::webhook::TriageNotification {
+    const TRANSACTIONS: database::Budget = database::Budget::of(2);
+
+    async fn handle(
+        context: crate::outbox::Context,
+        _id: database::queries::outbox::MessageId,
+        message: Self,
+    ) -> Result<(), crate::outbox::Error> {
+        let runtime = context.sentinel.ok_or("Sentinel is not configured")?;
+        runtime.triage_notification(&context.database.pool(), message).await
     }
 }

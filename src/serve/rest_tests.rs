@@ -36,6 +36,7 @@ async fn a_path_or_a_method_that_no_route_takes_is_a_refusal() {
         (axum::http::StatusCode::METHOD_NOT_ALLOWED, "the route doesn't take that method");
     let cases = [
         (axum::http::Method::GET, "/nope".to_owned(), no_route, None),
+        (axum::http::Method::POST, "/webhooks/grafana".to_owned(), no_route, None),
         (axum::http::Method::POST, "/healthz/".to_owned(), no_route, None),
         (axum::http::Method::POST, "/healthz".to_owned(), no_method, Some(vec!["GET", "HEAD"])),
         (axum::http::Method::POST, "/readyz".to_owned(), no_method, Some(vec!["GET", "HEAD"])),

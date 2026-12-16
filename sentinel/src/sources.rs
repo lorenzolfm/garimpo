@@ -170,6 +170,15 @@ struct StreamItem {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawAlert {
+    #[serde(flatten)]
+    fields: AlertFields,
+    #[serde(default)]
+    status: Option<RawAlertStatus>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AlertFields {
     #[serde(default)]
     labels: std::collections::BTreeMap<String, String>,
     #[serde(default)]
@@ -177,8 +186,6 @@ struct RawAlert {
     starts_at: String,
     #[serde(default, rename = "generatorURL")]
     generator_url: Option<String>,
-    #[serde(default)]
-    status: Option<RawAlertStatus>,
 }
 
 #[derive(serde::Deserialize)]
@@ -311,33 +318,40 @@ pub fn parse_alerts(body: &[u8]) -> Result<Vec<Alert>, SourceError> {
     }
     let mut alerts = Vec::with_capacity(raw.len());
     for alert in raw {
-        check_labels(&alert.labels)?;
-        let starts_at = time::OffsetDateTime::parse(
-            &alert.starts_at,
-            &time::format_description::well_known::Rfc3339,
-        )
-        .map_err(|_| SourceError::InvalidTime { value: alert.starts_at.clone() })?;
         let state = match alert.status.and_then(|status| status.state).as_deref() {
             Some("active") => AlertState::Active,
             Some("suppressed") => AlertState::Suppressed,
             Some("unprocessed") => AlertState::Unprocessed,
             _ => AlertState::Unknown,
         };
-        let annotations = alert
+        alerts.push(alert.fields.into_alert(state)?);
+    }
+    assert!(alerts.len() <= ALERTS_MAX);
+    Ok(alerts)
+}
+
+impl AlertFields {
+    pub(crate) fn into_alert(self, state: AlertState) -> Result<Alert, SourceError> {
+        check_labels(&self.labels)?;
+        let starts_at = time::OffsetDateTime::parse(
+            &self.starts_at,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .map_err(|_| SourceError::InvalidTime { value: self.starts_at.clone() })?;
+        let annotations = self
             .annotations
             .into_iter()
             .map(|(key, value)| (key, crate::finding::bounded_text(&value, ANNOTATION_MAX_CHARS)))
             .collect();
-        alerts.push(Alert {
-            labels: alert.labels,
+        Ok(Alert {
+            labels: self.labels,
             annotations,
             starts_at,
-            generator_url: alert
-                .generator_url
-                .filter(|url| url.starts_with("https://") || url.starts_with("http://")),
+            generator_url: self.generator_url.filter(|url| {
+                (url.starts_with("https://") || url.starts_with("http://"))
+                    && !url.chars().any(char::is_control)
+            }),
             state,
-        });
+        })
     }
-    assert!(alerts.len() <= ALERTS_MAX);
-    Ok(alerts)
 }

@@ -1,3 +1,5 @@
+pub mod webhook;
+
 pub const LIST_LIMIT_DEFAULT: u16 = database::queries::sentinel::LIST_LIMIT_DEFAULT;
 pub const LIST_LIMIT_MAX: u16 = database::queries::sentinel::LIST_LIMIT_MAX;
 
@@ -173,16 +175,25 @@ pub enum PlannedQuietDecision {
 
 #[derive(Debug, Clone)]
 pub struct PlannedQuietItem {
+    pub last_seen: time::OffsetDateTime,
     pub fingerprint: sentinel::fingerprint::Fingerprint,
     pub decision: PlannedQuietDecision,
 }
 
 #[derive(Debug, Clone)]
 pub struct CommitSweepInput {
+    pub openings_left_today: u32,
+    pub tally: sentinel::triage::Tally,
     pub ledger: Vec<sentinel::ledger::LedgerEntry>,
     pub active_items: Vec<PlannedActiveItem>,
     pub quiet_items: Vec<PlannedQuietItem>,
-    pub failed_probes: Vec<sentinel::config::ProbeName>,
+    pub coverage: Coverage,
+}
+
+#[derive(Debug, Clone)]
+pub enum Coverage {
+    Sweep { started_at: time::OffsetDateTime, failed_probes: Vec<sentinel::config::ProbeName> },
+    Notification(webhook::TriageNotification),
 }
 
 #[must_use]
@@ -714,10 +725,57 @@ pub async fn file_issue(
     .await
 }
 
+fn observed_finding(
+    finding: &sentinel::finding::Finding,
+    seen_at: time::OffsetDateTime,
+    state: database::types::sentinel::SentinelFindingState,
+    issue: Option<database::queries::sentinel::IssueLink>,
+    hold_reason: Option<database::types::NonEmptyText>,
+    mute_reason: Option<database::types::NonEmptyText>,
+) -> database::queries::sentinel::UpsertObservedFinding {
+    database::queries::sentinel::UpsertObservedFinding {
+        fingerprint: db_fingerprint(finding.fingerprint()),
+        probe: db_probe_name(finding.probe()),
+        kind: to_db_kind(finding.kind()),
+        subject: db_subject(finding.subject()),
+        severity: to_db_severity(finding.severity()),
+        title: db_title(finding.title()),
+        state,
+        issue,
+        hold_reason,
+        mute_reason,
+        runbook: finding.runbook().and_then(non_empty),
+        evidence_json: serde_json::to_value(finding.evidence())
+            .unwrap_or_else(|error| unreachable!("Evidence always serializes: {error}")),
+        seen_at,
+    }
+}
+
+async fn insert_sighting(
+    connection: &mut database::WriteConnection<'_>,
+    observed: &database::queries::sentinel::UpsertObservedFinding,
+) -> Result<(), database::Error> {
+    database::queries::sentinel::insert_sighting_bounded(
+        connection,
+        &observed.fingerprint,
+        observed.seen_at,
+        observed.severity,
+        &observed.title,
+        &observed.evidence_json,
+    )
+    .await?;
+    Ok(())
+}
+
+pub struct CommittedPlan {
+    pub tally: sentinel::triage::Tally,
+    pub actions: Vec<database::queries::sentinel::SentinelAction>,
+}
+
 pub async fn commit_sweep(
     pool: &database::Pool,
     input: CommitSweepInput,
-) -> Result<Vec<database::queries::sentinel::SentinelAction>, database::Error> {
+) -> Result<CommittedPlan, database::Error> {
     pool.write(async move |connection| {
         let now = connection.now().get();
         let best_ledger = sentinel::ledger::index_best(&input.ledger);
@@ -725,6 +783,11 @@ pub async fn commit_sweep(
             best_ledger.values().copied().collect();
         sorted_ledger.sort_by_key(|entry| entry.fingerprint());
         for entry in sorted_ledger {
+            if let Coverage::Notification(notification) = &input.coverage
+                && !notification.contains(entry.fingerprint())
+            {
+                continue;
+            }
             let Some(issue) = issue_link_from_ledger(entry) else {
                 continue;
             };
@@ -747,6 +810,30 @@ pub async fn commit_sweep(
             drop(database::queries::sentinel::sync_github_issue(connection, &sync, now).await?);
         }
 
+        let mut tally = input.tally;
+        let mut openings_left = input.openings_left_today;
+        let mut reserved = std::collections::BTreeSet::new();
+        if (tally.opened > 0 || tally.reopened > 0) && openings_left > 0 {
+            let listed: Vec<_> = input
+                .ledger
+                .iter()
+                .filter(|entry| entry.created_at() > now - time::Duration::DAY)
+                .map(|entry| db_fingerprint(entry.fingerprint()))
+                .collect();
+            let limit = std::num::NonZeroU16::new(u16::try_from(openings_left).unwrap_or(u16::MAX))
+                .unwrap_or(std::num::NonZeroU16::MIN);
+            reserved.extend(
+                database::queries::sentinel::unlisted_openings(
+                    connection,
+                    &listed,
+                    now - time::Duration::DAY,
+                    limit,
+                )
+                .await?,
+            );
+            openings_left =
+                openings_left.saturating_sub(u32::try_from(reserved.len()).unwrap_or(u32::MAX));
+        }
         let mut seen_fingerprints = Vec::with_capacity(input.active_items.len());
         let mut actions = Vec::with_capacity(input.active_items.len() + input.quiet_items.len());
         for item in &input.active_items {
@@ -754,12 +841,50 @@ pub async fn commit_sweep(
             seen_fingerprints.push(fp.clone());
             let existing =
                 database::queries::sentinel::get_finding_for_update(connection, &fp).await?;
+            let seen_at = match &input.coverage {
+                Coverage::Sweep { started_at, .. } => {
+                    if existing.as_ref().is_some_and(|row| {
+                        row.last_seen > *started_at || webhook::superseded(&item.finding, row)
+                    }) {
+                        continue;
+                    }
+                    *started_at
+                },
+                Coverage::Notification(notification) => {
+                    let Some(row) = existing.as_ref() else { continue };
+                    if !notification.matches(item.finding.fingerprint(), row, false) {
+                        continue;
+                    }
+                    row.last_seen
+                },
+            };
             let ledger_entry = best_ledger.get(&item.finding.fingerprint()).copied();
             let ledger_issue = ledger_entry.and_then(issue_link_from_ledger);
             let existing_issue = existing
                 .as_ref()
                 .and_then(database::queries::sentinel::SentinelFinding::issue_link);
             let issue = ledger_issue.clone().or_else(|| existing_issue.clone());
+            let held_for_day = PlannedActiveDecision::Held {
+                hold: sentinel::triage::Hold::DayBudget,
+                entry: ledger_entry.cloned(),
+            };
+            let decision = if openings_left == 0 && !reserved.contains(&fp) {
+                match &item.decision {
+                    PlannedActiveDecision::Open { .. } if issue.is_none() => {
+                        tally.opened -= 1;
+                        tally.held += 1;
+                        &held_for_day
+                    },
+                    PlannedActiveDecision::Reopen { .. } => {
+                        tally.reopened -= 1;
+                        tally.held += 1;
+                        &held_for_day
+                    },
+                    other => other,
+                }
+            } else {
+                &item.decision
+            };
             let existing_mute_reason = existing.as_ref().and_then(|row| row.mute_reason.clone());
             let existing_is_muted = existing.as_ref().is_some_and(|row| {
                 row.state == database::types::sentinel::SentinelFindingState::Muted
@@ -781,7 +906,7 @@ pub async fn commit_sweep(
                     ),
                     Some(sentinel::ledger::IssueState::ClosedCompleted) => (
                         database::types::sentinel::SentinelFindingState::ClosedCompleted,
-                        match &item.decision {
+                        match decision {
                             PlannedActiveDecision::Held { hold, .. } => {
                                 non_empty(&hold.to_string())
                             },
@@ -816,7 +941,7 @@ pub async fn commit_sweep(
                 let next_hold = if preserved_state
                     == database::types::sentinel::SentinelFindingState::ClosedCompleted
                 {
-                    match &item.decision {
+                    match decision {
                         PlannedActiveDecision::Held { hold, .. } => non_empty(&hold.to_string()),
                         _ => None,
                     }
@@ -825,43 +950,26 @@ pub async fn commit_sweep(
                 };
                 (preserved_state, next_hold, None)
             } else {
-                let hold_text = match &item.decision {
+                let hold_text = match decision {
                     PlannedActiveDecision::Held { hold, .. } => non_empty(&hold.to_string()),
                     _ => None,
                 };
                 (database::types::sentinel::SentinelFindingState::Held, hold_text, None)
             };
-            let evidence_json = serde_json::to_value(item.finding.evidence())
-                .unwrap_or_else(|error| unreachable!("Evidence always serializes: {error}"));
-            let title = db_title(item.finding.title());
-            let severity = to_db_severity(item.finding.severity());
-            let upsert = database::queries::sentinel::UpsertObservedFinding {
-                fingerprint: fp.clone(),
-                probe: db_probe_name(item.finding.probe()),
-                kind: to_db_kind(item.finding.kind()),
-                subject: db_subject(item.finding.subject()),
-                severity,
-                title: title.clone(),
+            let observed = observed_finding(
+                &item.finding,
+                seen_at,
                 state,
-                issue: issue.clone(),
+                issue.clone(),
                 hold_reason,
-                mute_reason: mute_reason.clone(),
-                runbook: item.finding.runbook().and_then(non_empty),
-                evidence_json: evidence_json.clone(),
-                seen_at: now,
-            };
-            drop(database::queries::sentinel::upsert_observed_finding(connection, &upsert).await?);
-            drop(
-                database::queries::sentinel::insert_sighting_bounded(
-                    connection,
-                    &fp,
-                    now,
-                    severity,
-                    &title,
-                    &evidence_json,
-                )
-                .await?,
+                mute_reason.clone(),
             );
+            drop(
+                database::queries::sentinel::upsert_observed_finding(connection, &observed).await?,
+            );
+            if matches!(input.coverage, Coverage::Sweep { .. }) {
+                insert_sighting(connection, &observed).await?;
+            }
 
             let is_not_planned =
                 state == database::types::sentinel::SentinelFindingState::ClosedNotPlanned;
@@ -883,7 +991,7 @@ pub async fn commit_sweep(
                 )
                 .await?
             } else {
-                match &item.decision {
+                match decision {
                     PlannedActiveDecision::Open { payload } => {
                         if let Some(ref existing_link) = issue {
                             let (kind, reason) = if is_not_planned {
@@ -908,6 +1016,7 @@ pub async fn commit_sweep(
                         {
                             pending
                         } else {
+                            openings_left = openings_left.saturating_sub(1);
                             enqueue_github_action(
                                 connection,
                                 &fp,
@@ -942,6 +1051,7 @@ pub async fn commit_sweep(
                         {
                             pending
                         } else {
+                            openings_left = openings_left.saturating_sub(1);
                             enqueue_github_action(
                                 connection,
                                 &fp,
@@ -992,16 +1102,16 @@ pub async fn commit_sweep(
             actions.push(action);
         }
 
-        let failed_probes: Vec<database::types::sentinel::SentinelProbeName> =
-            input.failed_probes.iter().map(db_probe_name).collect();
-        let absent_updated = database::queries::sentinel::increment_absent_sweeps(
-            connection,
-            &seen_fingerprints,
-            &failed_probes,
-            now,
-        )
-        .await?;
-        assert!(absent_updated <= usize::from(database::queries::sentinel::TRACKED_FINDINGS_MAX));
+        if let Coverage::Sweep { failed_probes, started_at } = &input.coverage {
+            let failed_probes: Vec<_> = failed_probes.iter().map(db_probe_name).collect();
+            database::queries::sentinel::increment_absent_sweeps(
+                connection,
+                &seen_fingerprints,
+                &failed_probes,
+                *started_at,
+            )
+            .await?;
+        }
 
         for quiet in &input.quiet_items {
             let fp = db_fingerprint(quiet.fingerprint);
@@ -1012,6 +1122,12 @@ pub async fn commit_sweep(
             };
             if existing.state != database::types::sentinel::SentinelFindingState::Open
                 || existing.quiet_notified_at.is_some()
+                || existing.last_seen != quiet.last_seen
+            {
+                continue;
+            }
+            if let Coverage::Notification(notification) = &input.coverage
+                && !notification.matches(quiet.fingerprint, &existing, true)
             {
                 continue;
             }
@@ -1053,7 +1169,7 @@ pub async fn commit_sweep(
             actions.push(action);
         }
 
-        Ok(actions)
+        Ok(CommittedPlan { tally, actions })
     })
     .await
 }
