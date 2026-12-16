@@ -511,6 +511,11 @@ impl JobState {
     }
 
     #[must_use]
+    pub(crate) const fn ended_without_success(self) -> bool {
+        self.is_terminal() && !matches!(self, Self::Succeeded)
+    }
+
+    #[must_use]
     pub const fn as_terminal(self) -> Option<TerminalJobState> {
         match self {
             Self::Queued | Self::Leased | Self::Running | Self::Stopping => None,
@@ -695,5 +700,19 @@ mod tests {
         assert!(crate::types::enums::JobState::Crashed.is_terminal());
         assert!(crate::types::enums::JobState::Incomplete.is_terminal());
         assert!(crate::types::enums::JobState::Preempted.is_terminal());
+    }
+
+    #[test]
+    fn terminal_states_distinguish_active_runs_and_unsuccessful_jobs() {
+        assert!(!crate::types::RunState::Pending.is_terminal());
+        assert!(!crate::types::RunState::Running.is_terminal());
+        assert!(crate::types::RunState::Succeeded.is_terminal());
+        assert!(crate::types::RunState::Failed.is_terminal());
+        assert!(crate::types::RunState::Cancelled.is_terminal());
+
+        assert!(!crate::types::JobState::Stopping.ended_without_success());
+        assert!(!crate::types::JobState::Succeeded.ended_without_success());
+        assert!(crate::types::JobState::Cancelled.ended_without_success());
+        assert!(crate::types::JobState::Preempted.ended_without_success());
     }
 }

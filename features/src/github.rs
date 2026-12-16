@@ -898,13 +898,7 @@ pub fn run_check_run_output(
                     summary_markdown, ..
                 } => ("preempted", summary_markdown.as_ref().map_or("", |text| text.as_str())),
             };
-            let kind_label = match job.kind {
-                database::types::JobKind::NixEval => "nix_eval",
-                database::types::JobKind::NixBuild => "nix_build",
-                database::types::JobKind::Step => "step",
-                database::types::JobKind::Fuzz => "fuzz",
-                database::types::JobKind::Mutation => "mutation",
-            };
+            let kind_label = job.kind.as_str();
             let stripped = strip_ansi(job_summary).replace(['\r', '\n'], " ").replace('|', "\\|");
             let clean_cell = truncate_prefix_utf8(&stripped, AGGREGATE_CELL_SUMMARY_BYTES_MAX);
             let line = format!(
@@ -1955,7 +1949,7 @@ fn build_create_run_input(
         event.sender_login().ok_or_else(|| "webhook payload is missing sender.login".to_owned())?;
     let actor = database::types::GithubActor::try_from(sender.to_owned())
         .map_err(|error| format!("invalid actor: {error}"))?;
-    let head_sha = database::types::Commit::try_from(event.commit_sha().to_owned())
+    let head_sha = database::types::Commit::try_from(event.commit_sha())
         .map_err(|error| format!("invalid head_sha: {error}"))?;
 
     let (trigger, ref_name) = match event {
@@ -1965,7 +1959,7 @@ fn build_create_run_input(
                     .map_err(|error| format!("invalid ref_name: {error}"))?;
             let base_sha = match push.before_sha() {
                 Some(raw_base) => Some(
-                    database::types::Commit::try_from(raw_base.to_owned())
+                    database::types::Commit::try_from(raw_base)
                         .map_err(|error| format!("invalid base_sha: {error}"))?,
                 ),
                 None => None,
@@ -1976,7 +1970,7 @@ fn build_create_run_input(
             let raw_base_sha = pull_request.base_sha().ok_or_else(|| {
                 "pull_request payload is missing pull_request.base.sha".to_owned()
             })?;
-            let base_sha = database::types::Commit::try_from(raw_base_sha.to_owned())
+            let base_sha = database::types::Commit::try_from(raw_base_sha)
                 .map_err(|error| format!("invalid base_sha: {error}"))?;
             let raw_number = i32::try_from(pull_request.number().get())
                 .map_err(|_| "pull_request number exceeds positive integer range".to_owned())?;

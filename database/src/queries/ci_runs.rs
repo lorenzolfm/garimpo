@@ -124,7 +124,7 @@ impl RunLifecycle {
 
     #[must_use]
     pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Succeeded { .. } | Self::Failed { .. } | Self::Cancelled { .. })
+        self.state().is_terminal()
     }
 }
 
@@ -3106,7 +3106,7 @@ pub async fn rerun_job(
     let Some(row) = row else {
         return Ok(RerunJobOutcome::NotFound);
     };
-    if !row.state.is_terminal() || row.state == crate::types::JobState::Succeeded {
+    if !row.state.ended_without_success() {
         return Ok(RerunJobOutcome::NotRerunnable);
     }
     assert_ne!(
@@ -3122,9 +3122,7 @@ pub async fn rerun_job(
             .load_at_most(connection, RUN_JOBS_MAX)
             .await?;
         let any_dead_dep = dep_states.len() != row.depends_on.as_slice().len()
-            || dep_states
-                .iter()
-                .any(|state| state.is_terminal() && *state != crate::types::JobState::Succeeded);
+            || dep_states.iter().any(|state| state.ended_without_success());
         if any_dead_dep {
             return Ok(RerunJobOutcome::BlockedByDependency);
         }
@@ -3240,7 +3238,7 @@ async fn reconcile_run_state_locked(
     assert!(!jobs.is_empty(), "run {} has no jobs to reconcile", *run_id);
     let mut dead_names: std::collections::BTreeSet<String> = jobs
         .iter()
-        .filter(|job| job.state.is_terminal() && job.state != crate::types::JobState::Succeeded)
+        .filter(|job| job.state.ended_without_success())
         .map(|job| job.name.as_str().to_owned())
         .collect();
     let mut blocked_ids: Vec<crate::types::JobId> = Vec::new();

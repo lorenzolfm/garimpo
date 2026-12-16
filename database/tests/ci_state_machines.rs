@@ -1185,6 +1185,39 @@ fn declared_project(
 }
 
 #[tokio::test]
+async fn maximum_size_config_override_round_trips_through_project_reconciliation() {
+    let setup = Setup::new().await;
+    let mut project = declared_project("ci", "lorenzolfm", "ci", 1001).unwrap();
+    let raw = format!("#{}", "x".repeat(database::types::CONFIG_TOML_BYTES_MAX - 1));
+    let config = database::types::ConfigToml::try_from(raw).unwrap();
+    project.config_override_toml = Some(config.clone());
+    let declared =
+        database::queries::ci_projects::DeclaredProjects::try_new(vec![project]).unwrap();
+    let database::queries::ci_projects::ReconcileGitProjectsOutcome::Reconciled {
+        upserted, ..
+    } = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::reconcile_git_projects(connection, &declared).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reconciled");
+    };
+    assert_eq!(upserted.len(), 1);
+    assert_eq!(upserted[0].config_override_toml.as_ref(), Some(&config));
+    let stored = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_projects::get_project(connection, upserted[0].id).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(stored.config_override_toml, Some(config));
+}
+
+#[tokio::test]
 async fn reconcile_git_projects_refuses_to_rebind_existing_slug_to_different_github_repo_id() {
     let setup = Setup::new().await;
     let initial = database::queries::ci_projects::DeclaredProjects::try_new(vec![
