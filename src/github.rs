@@ -397,7 +397,10 @@ async fn report_job_check_run_inner(
     let owner = &check_context.project.github_owner;
     let repo = &check_context.project.github_repo;
     let installation_id = check_context.project.installation_id;
-    let check_name = features::github::check_run_name(&check_context.job.name);
+    let check_name = features::github::check_run_name(
+        check_context.run.trigger.event(),
+        check_context.job.name.as_str(),
+    );
     let details_url =
         features::github::details_url(github.details_base_url().as_str(), check_context.run.id);
     let external_id = (*check_context.job.id).to_string();
@@ -413,8 +416,7 @@ async fn report_job_check_run_inner(
             let (title, summary) = features::github::queued_check_run_output_header(
                 mode,
                 &check_context.job.name,
-                check_context.run.id,
-                &check_context.run.ref_name,
+                &check_context.run,
             );
             let check_state = check_run_state_for_mode(
                 mode,
@@ -584,7 +586,10 @@ async fn report_run_check_run_inner(
     let owner = &check_context.project.github_owner;
     let repo = &check_context.project.github_repo;
     let installation_id = check_context.project.installation_id;
-    let check_name = features::github::AGGREGATE_CHECK_RUN_NAME.to_owned();
+    let check_name = features::github::check_run_name(
+        check_context.run.trigger.event(),
+        features::github::AGGREGATE_JOB_NAME,
+    );
     let details_url =
         features::github::details_url(github.details_base_url().as_str(), check_context.run.id);
     let external_id = format!("run-{}", *check_context.run.id);
@@ -597,11 +602,8 @@ async fn report_run_check_run_inner(
             {
                 return Ok(());
             }
-            let (title, summary) = features::github::queued_run_check_run_output_header(
-                mode,
-                check_context.run.id,
-                &check_context.run.ref_name,
-            );
+            let (title, summary) =
+                features::github::queued_run_check_run_output_header(mode, &check_context.run);
             let check_state = check_run_state_for_mode(
                 mode,
                 RawCheckRunState::Queued { created_at: check_context.run.created_at },

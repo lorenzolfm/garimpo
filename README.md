@@ -29,6 +29,11 @@ Adding a repository to `garimpo` takes two steps — and configuration always st
    - copy the exact ready-to-paste `[[projects]]` block for any repository visible to the App that is not yet declared, and
    - verify per project whether its root flake exposed `checks.x86_64-linux` on the last run.
 
+Pull requests report the aggregate check `garimpo / all`. Pushes report `garimpo (push) / all`.
+Use the PR check for pull request rules and the push check for automation that follows a push.
+Both events can build the same commit. History steps receive the PR target SHA or the push's
+previous tip in `GARIMPO_BASE_SHA`. A new branch has no previous tip.
+
 See the [GitOps Runbook](docs/gitops-runbook.md) for the full `projects.toml` reference and machine enrollment commands.
 
 ## Documents

@@ -3032,7 +3032,7 @@ async fn null_project_mode_resolves_to_gate_and_prioritizes_ahead_of_shadow() {
 }
 
 #[tokio::test]
-async fn find_github_webhook_run_for_commit_matches_only_webhook_runs_in_same_project() {
+async fn webhook_run_lookup_matches_project_head_ref_event_and_base() {
     let setup = Setup::new().await;
     let declared = database::queries::ci_projects::DeclaredProjects::try_new(vec![
         declared_project("proj-a", "lorenzolfm", "proj-a", 4101).unwrap(),
@@ -3057,55 +3057,25 @@ async fn find_github_webhook_run_for_commit_matches_only_webhook_runs_in_same_pr
     let sha_one = database::types::ci::GitCommit::parse("1".repeat(40)).unwrap();
     let sha_two = database::types::ci::GitCommit::parse("2".repeat(40)).unwrap();
     let base_sha = database::types::ci::GitCommit::parse("9".repeat(40)).unwrap();
-    let make_job = || {
-        vec![database::queries::ci_runs::NewJobSpec {
-            name: database::types::ci::JobName::parse("flake-check").unwrap(),
-            kind: database::types::ci::JobKind::Step,
-            depends_on: database::types::ci::JobDependencies::empty(),
-            required_arch: database::types::ci::WorkerArch::X86_64,
-            required_labels: database::types::ci::Labels::empty(),
-            spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
-            max_attempts: database::types::ci::MaxAttempts::DEFAULT,
-        }]
+    let push = database::queries::ci_runs::CreateRunInput {
+        project_id: project_a,
+        trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+        ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
+        head_sha: sha_one,
+        actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+        jobs: vec![job_spec("check", database::types::ci::JobKind::Step, vec![], 1).unwrap()],
+    };
+    let pr_number = database::types::PositiveInteger::try_from(118).unwrap();
+    let pr = database::queries::ci_runs::CreateRunInput {
+        trigger: database::queries::ci_runs::RunTrigger::PullRequest {
+            pr_number,
+            base_sha: base_sha.clone(),
+        },
+        ref_name: database::types::ci::GitRefName::parse("refs/pull/118/head").unwrap(),
+        ..push.clone()
     };
 
-    let manual_input = database::queries::ci_runs::CreateRunInput {
-        project_id: project_a,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
-        ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
-        head_sha: sha_one.clone(),
-        actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
-        jobs: make_job(),
-    };
-    let schedule_input = database::queries::ci_runs::CreateRunInput {
-        project_id: project_a,
-        trigger: database::queries::ci_runs::RunTrigger::Schedule { base_sha: None },
-        ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
-        head_sha: sha_one.clone(),
-        actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
-        jobs: make_job(),
-    };
-    let other_project_push = database::queries::ci_runs::CreateRunInput {
-        project_id: project_b,
-        trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
-        ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
-        head_sha: sha_one.clone(),
-        actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
-        jobs: make_job(),
-    };
-    let other_sha_push = database::queries::ci_runs::CreateRunInput {
-        project_id: project_a,
-        trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
-        ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
-        head_sha: sha_two.clone(),
-        actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
-        jobs: make_job(),
-    };
-    let mut other_sha_push_id = None;
-    for (index, input) in [&manual_input, &schedule_input, &other_project_push, &other_sha_push]
-        .into_iter()
-        .enumerate()
-    {
+    let create = async |input: &database::queries::ci_runs::CreateRunInput| {
         let created = setup
             .database
             .write(async |connection| {
@@ -3113,108 +3083,65 @@ async fn find_github_webhook_run_for_commit_matches_only_webhook_runs_in_same_pr
             })
             .await
             .unwrap();
-        let database::queries::ci_runs::CreateRunOutcome::Created(created) = created else {
+        let database::queries::ci_runs::CreateRunOutcome::Created(run) = created else {
             panic!("expected Created");
         };
-        if index == 3 {
-            other_sha_push_id = Some(created.run.id);
-        }
-    }
-    let other_sha_push_id = other_sha_push_id.expect("other_sha_push run must be created");
-
-    let before_webhook = setup
-        .database
-        .read(async |connection| {
-            database::queries::ci_runs::find_github_webhook_run_for_commit(
-                connection, project_a, &sha_one,
-            )
+        run.run.id
+    };
+    let lookup = async |input: &database::queries::ci_runs::CreateRunInput| {
+        setup
+            .database
+            .read(async |connection| {
+                database::queries::ci_runs::find_matching_webhook_run(connection, input).await
+            })
             .await
-        })
-        .await
-        .unwrap();
-    assert_eq!(before_webhook, None);
+            .unwrap()
+    };
 
-    let pr_input = database::queries::ci_runs::CreateRunInput {
-        project_id: project_a,
-        trigger: database::queries::ci_runs::RunTrigger::PullRequest {
-            pr_number: database::types::PositiveInteger::try_from(118).unwrap(),
-            base_sha,
+    for input in [
+        database::queries::ci_runs::CreateRunInput { project_id: project_b, ..push.clone() },
+        database::queries::ci_runs::CreateRunInput { head_sha: sha_two.clone(), ..push.clone() },
+        database::queries::ci_runs::CreateRunInput {
+            ref_name: database::types::ci::GitRefName::parse("refs/heads/topic").unwrap(),
+            ..push.clone()
         },
-        ref_name: database::types::ci::GitRefName::parse("refs/pull/118/head").unwrap(),
-        head_sha: sha_one.clone(),
-        actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
-        jobs: make_job(),
-    };
-    let database::queries::ci_runs::CreateRunOutcome::Created(pr_run) = setup
-        .database
-        .write(async |connection| {
-            database::queries::ci_runs::create_run(connection, &pr_input).await
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("expected Created for pull_request run");
-    };
-
-    let found_pr = setup
-        .database
-        .read(async |connection| {
-            database::queries::ci_runs::find_github_webhook_run_for_commit(
-                connection, project_a, &sha_one,
-            )
-            .await
-        })
-        .await
-        .unwrap();
-    assert_eq!(found_pr, Some(pr_run.run.id));
-
-    let found_push = setup
-        .database
-        .read(async |connection| {
-            database::queries::ci_runs::find_github_webhook_run_for_commit(
-                connection, project_a, &sha_two,
-            )
-            .await
-        })
-        .await
-        .unwrap();
-    assert_eq!(found_push, Some(other_sha_push_id));
-
-    let second_webhook_for_sha_one = database::queries::ci_runs::CreateRunInput {
-        project_id: project_a,
-        trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
-        ref_name: database::types::ci::GitRefName::parse("refs/heads/feat/pr-118").unwrap(),
-        head_sha: sha_one.clone(),
-        actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
-        jobs: make_job(),
-    };
-    let database::queries::ci_runs::CreateRunOutcome::Created(second_run) = setup
-        .database
-        .write(async |connection| {
-            database::queries::ci_runs::create_run(connection, &second_webhook_for_sha_one).await
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("expected Created for historical duplicate push run");
-    };
-    assert!(second_run.run.id > pr_run.run.id);
-
-    let earliest_of_duplicates = setup
-        .database
-        .read(async |connection| {
-            database::queries::ci_runs::find_github_webhook_run_for_commit(
-                connection, project_a, &sha_one,
-            )
-            .await
-        })
-        .await
-        .unwrap();
-    assert_eq!(earliest_of_duplicates, Some(pr_run.run.id));
+        database::queries::ci_runs::CreateRunInput {
+            trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            ..push.clone()
+        },
+        database::queries::ci_runs::CreateRunInput {
+            trigger: database::queries::ci_runs::RunTrigger::Schedule { base_sha: None },
+            ..push.clone()
+        },
+        database::queries::ci_runs::CreateRunInput {
+            trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: Some(base_sha) },
+            ..push.clone()
+        },
+        database::queries::ci_runs::CreateRunInput {
+            trigger: database::queries::ci_runs::RunTrigger::PullRequest {
+                pr_number,
+                base_sha: sha_two,
+            },
+            ..pr.clone()
+        },
+    ] {
+        let id = create(&input).await;
+        assert_eq!(lookup(&input).await, input.trigger.event().is_github_webhook().then_some(id));
+        assert_eq!(lookup(&push).await, None);
+        assert_eq!(lookup(&pr).await, None);
+    }
+    let pr_id = create(&pr).await;
+    assert_eq!(lookup(&pr).await, Some(pr_id));
+    assert_eq!(lookup(&push).await, None);
+    let push_id = create(&push).await;
+    assert_eq!(lookup(&push).await, Some(push_id));
+    let duplicate = create(&pr).await;
+    assert!(duplicate > pr_id);
+    assert_eq!(lookup(&pr).await, Some(pr_id));
 }
 
 #[tokio::test]
-async fn find_github_webhook_run_for_commit_uses_covering_index() {
+async fn webhook_run_lookup_uses_covering_index() {
     let setup = Setup::new().await;
     let declared = database::queries::ci_projects::DeclaredProjects::try_new(vec![
         declared_project("proj-plan-a", "lorenzolfm", "proj-plan-a", 4201).unwrap(),
@@ -3267,7 +3194,8 @@ async fn find_github_webhook_run_for_commit_uses_covering_index() {
             "EXPLAIN SELECT id FROM runs
              WHERE project_id = $1
                AND head_sha = $2
-               AND trigger_event = ANY(ARRAY['push', 'pull_request']::run_trigger_event[])
+               AND trigger_event = 'push' AND ref_name = 'refs/heads/main'
+               AND base_sha IS NOT DISTINCT FROM NULL AND pr_number IS NOT DISTINCT FROM NULL
              ORDER BY id ASC
              LIMIT 1",
             &[&*project_a, &target_sha],
@@ -3276,8 +3204,8 @@ async fn find_github_webhook_run_for_commit_uses_covering_index() {
         .unwrap();
     let plan: Vec<String> = plan.iter().map(|row| row.get(0)).collect();
     assert!(
-        plan.iter().any(|line| line.contains("Index Only Scan using runs_by_project_head_sha")),
-        "expected Index Only Scan using runs_by_project_head_sha in:\n{}",
+        plan.iter().any(|line| line.contains("Index Only Scan using runs_by_webhook_context")),
+        "expected Index Only Scan using runs_by_webhook_context in:\n{}",
         plan.join("\n")
     );
 
@@ -3286,7 +3214,9 @@ async fn find_github_webhook_run_for_commit_uses_covering_index() {
             "EXPLAIN (GENERIC_PLAN) SELECT id FROM runs
              WHERE project_id = $1::bigint
                AND head_sha = $2::git_commit
-               AND trigger_event = ANY($3::run_trigger_event[])
+               AND trigger_event = $3::run_trigger_event AND ref_name = $4::git_ref_name
+               AND base_sha IS NOT DISTINCT FROM $5::git_commit
+               AND pr_number IS NOT DISTINCT FROM $6::positive_integer
              ORDER BY id ASC
              LIMIT 1",
         )
@@ -3301,8 +3231,8 @@ async fn find_github_webhook_run_for_commit_uses_covering_index() {
     assert!(
         generic_plan
             .iter()
-            .any(|line| line.contains("Index Only Scan using runs_by_project_head_sha")),
-        "expected Index Only Scan using runs_by_project_head_sha in generic plan:\n{}",
+            .any(|line| line.contains("Index Only Scan using runs_by_webhook_context")),
+        "expected Index Only Scan using runs_by_webhook_context in generic plan:\n{}",
         generic_plan.join("\n")
     );
 }
@@ -3355,6 +3285,26 @@ async fn supersede(
 
 const fn push_trigger() -> database::queries::ci_runs::RunTrigger {
     database::queries::ci_runs::RunTrigger::Push { base_sha: None }
+}
+
+#[tokio::test]
+async fn a_preexisting_shared_run_stays_queued_until_both_branches_move() {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await.unwrap();
+    let push = database::queries::ci_runs::RunTrigger::Push { base_sha: None };
+    let one = "refs/heads/one";
+    let two = "refs/heads/two";
+    let shared = create_triggered_run(pool, project.id, push.clone(), one, 1).await.unwrap();
+    assert!(supersede(pool, shared.run.id, one, None).await.unwrap().is_empty());
+    assert!(supersede(pool, shared.run.id, two, None).await.unwrap().is_empty());
+
+    let next_one = create_triggered_run(pool, project.id, push.clone(), one, 2).await.unwrap();
+    assert!(supersede(pool, next_one.run.id, one, None).await.unwrap().is_empty());
+    let next_two = create_triggered_run(pool, project.id, push, two, 2).await.unwrap();
+    let cancelled = supersede(pool, next_two.run.id, two, None).await.unwrap();
+    let [previous] = &cancelled[..] else { panic!("expected one superseded run") };
+    assert_eq!(previous.run.run.id, shared.run.id);
 }
 
 #[tokio::test]
