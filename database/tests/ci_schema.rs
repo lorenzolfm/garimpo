@@ -346,6 +346,11 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
+        "run priority overwritten after assignment",
+        "UPDATE runs SET priority = 'low'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
         "run skipping directly from pending to succeeded",
         "UPDATE runs SET state = 'succeeded', started_at = created_at, finished_at = created_at",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,

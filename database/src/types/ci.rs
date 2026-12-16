@@ -176,6 +176,14 @@ const _: () = {
 };
 
 sql_enum! {
+    pub RunPriority as crate::schema::sql_types::RunPriority, "run_priority" {
+        High => "high",
+        Normal => "normal",
+        Low => "low",
+    }
+}
+
+sql_enum! {
     pub RunState as crate::schema::sql_types::RunState, "run_state" {
         Pending => "pending",
         Running => "running",

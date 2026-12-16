@@ -269,6 +269,7 @@ describe("run detail page", () => {
     id: "142",
     projectId: "1",
     trigger: "push",
+    priority: "high",
     refName: "refs/heads/main",
     headSha: "a1b2c3d4e5f60000000000000000000000000000",
     actor: "lorenzolfm",
@@ -330,6 +331,7 @@ describe("run detail page", () => {
       },
     });
 
+    assert.match(body, /high priority/);
     assert.match(body, /homelab-nix-01/);
     assert.match(body, /worker #99/);
     assert.match(body, /Rerun job/);

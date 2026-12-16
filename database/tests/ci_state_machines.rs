@@ -2066,7 +2066,7 @@ async fn lease_next_job_batches_run_state_and_dependency_checks_on_blocked_queue
 }
 
 #[tokio::test]
-async fn lease_next_job_fast_path_skips_dependency_query_and_stops_at_first_unblocked() {
+async fn lease_next_job_selects_first_unblocked_without_extra_dependency_queries() {
     let setup = Setup::new().await;
     let project = create_sample_project(&setup.database).await.unwrap();
     let (worker, _) =
@@ -2165,10 +2165,7 @@ async fn lease_next_job_fast_path_skips_dependency_query_and_stops_at_first_unbl
     };
     assert_eq!(middle_leased.job.name.as_str(), "middle-free");
     let middle_summary = recorded.last_write_transaction().unwrap();
-    assert_eq!(
-        middle_summary.select_count, 6,
-        "stopping at first dependency-free candidate should avoid querying trailing 66 runs",
-    );
+    assert_eq!(middle_summary.select_count, 5, "dependency checks belong in the candidate query");
 }
 
 #[tokio::test]
@@ -2349,7 +2346,7 @@ async fn lease_next_job_filters_by_worker_capabilities_and_labels() {
 }
 
 #[tokio::test]
-async fn lease_next_job_chunks_dependency_lookups_across_more_than_64_runs() {
+async fn lease_next_job_finds_ready_work_beyond_a_full_batch_of_blocked_jobs() {
     let setup = Setup::new().await;
     let project = create_sample_project(&setup.database).await.unwrap();
     let (worker, _) = pair_named_worker(&setup.database, "chunk-worker", vec!["nix".to_owned()], 4)
@@ -2358,28 +2355,49 @@ async fn lease_next_job_chunks_dependency_lookups_across_more_than_64_runs() {
     let lease_ttl =
         database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30)).unwrap();
 
-    for run_idx in 0usize..66 {
-        create_run_with_jobs(
-            &setup.database,
-            project.id,
-            run_idx + 1,
-            vec![
-                custom_job_spec(
-                    "gate",
+    let bot = create_triggered_run_as(
+        &setup.database,
+        project.id,
+        push_trigger(),
+        "refs/heads/topic",
+        100,
+        "google-labs-stitch[bot]",
+    )
+    .await
+    .unwrap();
+    assert_eq!(bot.run.priority, database::types::ci::RunPriority::Low);
+    setup.advance(std::time::Duration::from_secs(1));
+    let runs = 66;
+    let blocked_per_run = 8;
+    assert!(runs * blocked_per_run > usize::from(database::queries::ci_runs::RUN_JOBS_MAX));
+    for run_idx in 0..runs {
+        let mut jobs = vec![
+            custom_job_spec(
+                "gate",
+                database::types::ci::JobKind::Step,
+                vec![],
+                database::types::ci::WorkerArch::Aarch64,
+                vec!["nix".to_owned()],
+            )
+            .unwrap(),
+        ];
+        for index in 0..blocked_per_run {
+            jobs.push(
+                job_spec(
+                    &format!("blocked-{index}"),
                     database::types::ci::JobKind::Step,
-                    vec![],
-                    database::types::ci::WorkerArch::Aarch64,
-                    vec!["nix".to_owned()],
+                    vec!["gate"],
+                    1,
                 )
                 .unwrap(),
-                job_spec("blocked", database::types::ci::JobKind::Step, vec!["gate"], 1).unwrap(),
-            ],
-        )
-        .await
-        .unwrap();
+            );
+        }
+        create_run_with_jobs(&setup.database, project.id, run_idx + 1, jobs).await.unwrap();
     }
 
     setup.advance(std::time::Duration::from_secs(1));
+    let bot_lease = lease_ready_job(&setup.database, worker.id, lease_ttl).await.unwrap();
+    assert_eq!(bot_lease.run.id, bot.run.id);
     let tail_run = create_run_with_jobs(
         &setup.database,
         project.id,
@@ -2426,10 +2444,7 @@ async fn lease_next_job_chunks_dependency_lookups_across_more_than_64_runs() {
     };
     assert_eq!(leased.job.name.as_str(), "tail-ready");
     let summary = recorded.last_write_transaction().unwrap();
-    assert_eq!(
-        summary.select_count, 7,
-        "67 distinct runs should chunk into 2 dependency SELECTs (7 SELECTs total)",
-    );
+    assert_eq!(summary.select_count, 5, "no extra SELECTs for blocked jobs");
 }
 
 #[tokio::test]
@@ -3244,12 +3259,23 @@ async fn create_triggered_run(
     ref_name: &str,
     sha_seed: usize,
 ) -> Result<database::queries::ci_runs::RunWithJobs, Box<dyn std::error::Error>> {
+    create_triggered_run_as(pool, project_id, trigger, ref_name, sha_seed, "lorenzolfm").await
+}
+
+async fn create_triggered_run_as(
+    pool: &database::Pool,
+    project_id: database::types::ProjectId,
+    trigger: database::queries::ci_runs::RunTrigger,
+    ref_name: &str,
+    sha_seed: usize,
+    actor: &str,
+) -> Result<database::queries::ci_runs::RunWithJobs, Box<dyn std::error::Error>> {
     let run_input = database::queries::ci_runs::CreateRunInput {
         project_id,
         trigger,
         ref_name: database::types::ci::GitRefName::parse(ref_name)?,
         head_sha: database::types::ci::GitCommit::parse(format!("{sha_seed:040x}"))?,
-        actor: database::types::ci::GithubActor::parse("lorenzolfm")?,
+        actor: database::types::ci::GithubActor::parse(actor)?,
         jobs: vec![job_spec("check", database::types::ci::JobKind::Step, vec![], 1)?],
     };
     let created = pool
@@ -3261,6 +3287,123 @@ async fn create_triggered_run(
         return Err(format!("expected Created, got {created:?}").into());
     };
     Ok(*run)
+}
+
+async fn lease_ready_job(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    ttl: database::queries::ci_runs::LeaseTtl,
+) -> Result<Box<database::queries::ci_runs::LeasedJob>, Box<dyn std::error::Error>> {
+    let outcome = pool
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker_id, ttl).await
+        })
+        .await?;
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = outcome else {
+        return Err(format!("expected a lease, got {outcome:?}").into());
+    };
+    assert_eq!(leased.job.run_id, leased.run.id);
+    assert!(leased.queued_at >= leased.job.created_at);
+    Ok(leased)
+}
+
+#[tokio::test]
+async fn priority_aging_starts_when_dependencies_finish_or_a_job_requeues()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "aging-worker", vec!["nix".to_owned()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+    let lease = || lease_ready_job(pool, worker.id, ttl);
+    let step = database::types::ci::JobKind::Step;
+    create_run_with_jobs(
+        pool,
+        project.id,
+        1,
+        vec![
+            job_spec("gate", step, vec![], 1)?,
+            job_spec("retry", step, vec![], 2)?,
+            job_spec("dependent", step, vec!["gate"], 1)?,
+        ],
+    )
+    .await?;
+    setup.advance(std::time::Duration::from_secs(3601));
+    let gate = lease().await?;
+    let retry = lease().await?;
+    assert_eq!(gate.job.name.as_str(), "gate");
+    assert_eq!(retry.job.name.as_str(), "retry");
+    succeed_leased_job(pool, worker.id, gate.job.id, gate.lease_id, ttl).await?;
+    let released = pool
+        .write(async |connection| {
+            database::queries::ci_runs::release_lease(
+                connection,
+                worker.id,
+                retry.job.id,
+                retry.lease_id,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(released, database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { .. }));
+    let ready_at = *setup.clock.lock().unwrap();
+    let main = create_triggered_run(pool, project.id, push_trigger(), "refs/heads/main", 2).await?;
+    assert_eq!(lease().await?.job.run_id, main.run.id);
+    for name in ["retry", "dependent"] {
+        let leased = lease().await?;
+        assert_eq!(leased.job.name.as_str(), name);
+        assert_eq!(leased.queued_at, ready_at);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lease_next_job_orders_by_priority_then_age_and_promotes_after_one_hour()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "priority-worker", vec!["nix".to_owned()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+    let lease = || lease_ready_job(pool, worker.id, ttl);
+    let pr = |number| database::queries::ci_runs::RunTrigger::PullRequest {
+        pr_number: database::types::PositiveInteger::try_from(number).unwrap(),
+        base_sha: database::types::ci::GitCommit::parse("a".repeat(40)).unwrap(),
+    };
+    let mut bots = Vec::new();
+    for number in 1..=10 {
+        let bot = create_triggered_run_as(
+            pool,
+            project.id,
+            pr(number),
+            &format!("refs/pull/{number}/head"),
+            usize::try_from(number)?,
+            "google-labs-stitch[bot]",
+        )
+        .await?;
+        assert_eq!(bot.run.priority, database::types::ci::RunPriority::Low);
+        bots.push(bot.run.id);
+    }
+    setup.advance(std::time::Duration::from_secs(1));
+    let push =
+        create_triggered_run(pool, project.id, push_trigger(), "refs/heads/topic", 11).await?;
+    assert_eq!(push.run.priority, database::types::ci::RunPriority::Normal);
+    setup.advance(std::time::Duration::from_secs(1));
+    let ship = create_triggered_run(pool, project.id, pr(12), "refs/pull/12/head", 12).await?;
+    assert_eq!(ship.run.priority, database::types::ci::RunPriority::High);
+    setup.advance(std::time::Duration::from_secs(3598));
+    assert_eq!(lease().await?.job.run_id, ship.run.id);
+    assert_eq!(lease().await?.job.run_id, push.run.id);
+
+    let main =
+        create_triggered_run(pool, project.id, push_trigger(), "refs/heads/main", 13).await?;
+    assert_eq!(main.run.priority, database::types::ci::RunPriority::High);
+    setup.advance(std::time::Duration::from_secs(1));
+    let promoted = lease().await?;
+    assert_eq!(promoted.job.run_id, bots[0]);
+    assert_eq!(promoted.run.priority, database::types::ci::RunPriority::Low);
+    assert_eq!(lease().await?.job.run_id, bots[1]);
+    Ok(())
 }
 
 async fn supersede(

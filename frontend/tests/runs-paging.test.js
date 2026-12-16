@@ -32,6 +32,7 @@ function protoRun(id) {
     id,
     projectId: 1n,
     triggerEvent: 1,
+    priority: 1,
     refName: "refs/heads/main",
     headSha: "a".repeat(40),
     actor: "lorenzolfm",
@@ -49,6 +50,7 @@ function sampleRunView(id) {
     id,
     projectId: "1",
     trigger: "push",
+    priority: "high",
     refName: "refs/heads/main",
     headSha: "a".repeat(40),
     actor: "lorenzolfm",
@@ -103,6 +105,17 @@ describe("parseRunsShow and runsPaging", () => {
       nextShow: RUNS_SHOW_MAX,
     });
     assert.deepEqual(runsPaging(RUNS_SHOW_MAX, true), { state: "capped" });
+  });
+});
+
+describe("runView", () => {
+  it("keeps known priorities and omits unspecified or unfamiliar values", async () => {
+    const { runView } = await vite.ssrLoadModule("/src/lib/server/ci.ts");
+    const priorities = [1, 2, 3, 0, 99];
+    assert.deepEqual(
+      priorities.map((priority) => runView({ ...protoRun(1n), priority }).priority),
+      ["high", "normal", "low", null, null],
+    );
   });
 });
 
