@@ -153,6 +153,7 @@ jobs:
             --extra-output packages.x86_64-linux.image
             --extra-output packages.x86_64-linux.workerImage
             --extra-output packages.x86_64-linux.webImage
+            --extra-output packages.x86_64-linux.fuzzImage
           )
           if [[ -n "$ATTIC_CACHE" ]]; then
             args+=(--attic-cache "$ATTIC_CACHE")
@@ -187,14 +188,16 @@ jobs:
           set -euo pipefail
           refs="$(nix run --no-update-lock-file .#dev -- publish)"
           printf '%s\n' "$refs"
-          for name in garimpo garimpo-web garimpo-worker; do
+          for name in garimpo garimpo-web garimpo-worker garimpo-fuzz; do
             image="ghcr.io/lorenzolfm/$name"
             digest="$(sed -nE "s|^$image:$GITHUB_SHA@(sha256:[0-9a-f]{64})\$|\1|p" <<< "$refs")"
             if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
               echo "dev publish printed no digest for $image:$GITHUB_SHA" >&2
               exit 1
             fi
-            echo "$name=$image@$digest" >> "$GITHUB_OUTPUT"
+            if [[ "$name" != "garimpo-fuzz" ]]; then
+              echo "$name=$image@$digest" >> "$GITHUB_OUTPUT"
+            fi
           done
 
   deploy:

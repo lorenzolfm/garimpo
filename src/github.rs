@@ -10,6 +10,8 @@ pub use crate::github::client::CreatedCheckRun;
 pub use crate::github::client::DEFAULT_API_BASE_URL;
 pub use crate::github::client::DetailsBaseUrl;
 pub use crate::github::client::GithubError;
+pub use crate::github::client::RepoFileFetch;
+pub use crate::github::client::RepoFileLookup;
 pub use crate::github::client::RepoIdLookup;
 pub use crate::github::client::RepoInstallation;
 pub use crate::github::client::UpdateCheckRunRequest;
@@ -193,6 +195,239 @@ impl crate::outbox::Outside for features::github::ReportCheckRun {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoConfigSyncOutcome {
+    Synced { targets: usize },
+    NotFound,
+    ProjectNotFound,
+    ProjectDisabled,
+    InvalidConfig(String),
+}
+
+pub async fn fetch_project_repo_config(
+    github: &crate::github::client::Client,
+    project: &database::queries::ci_projects::Project,
+) -> Result<crate::github::client::RepoFileFetch, crate::github::client::GithubError> {
+    github
+        .fetch_repo_file(
+            &project.github_owner,
+            &project.github_repo,
+            project.installation_id,
+            features::github::REPO_CONFIG_PATH,
+            &project.default_branch,
+            features::github::REPO_CONFIG_BYTES_MAX,
+        )
+        .await
+}
+
+pub async fn clear_uninstalled_installation_id(
+    pool: &database::Pool,
+    project_id: database::types::ProjectId,
+    expected_id: database::types::PositiveBigint,
+) {
+    let cleared = pool
+        .write(async move |connection| {
+            database::queries::ci_projects::update_project_installation_id(
+                connection,
+                project_id,
+                Some(expected_id),
+                None,
+            )
+            .await
+        })
+        .await;
+    match cleared {
+        Ok(database::queries::ci_projects::UpdateInstallationIdOutcome::Updated) => {
+            tracing::info!(
+                project_id = *project_id,
+                "cleared installation ID for uninstalled GitHub App"
+            );
+        },
+        Ok(database::queries::ci_projects::UpdateInstallationIdOutcome::Unchanged) => {
+            tracing::debug!(
+                project_id = *project_id,
+                "skipped clearing installation ID because project changed concurrently"
+            );
+        },
+        Err(error) => {
+            tracing::warn!(
+                project_id = *project_id,
+                %error,
+                "failed to clear installation ID for uninstalled GitHub App"
+            );
+        },
+    }
+}
+
+pub async fn apply_fetched_project_repo_config(
+    pool: &database::Pool,
+    project: &database::queries::ci_projects::Project,
+    fetched: crate::github::client::RepoFileFetch,
+) -> Result<RepoConfigSyncOutcome, database::Error> {
+    let raw_toml = match &fetched.file {
+        crate::github::client::RepoFileLookup::Found(contents) => Some(contents.as_str()),
+        crate::github::client::RepoFileLookup::NotFound => None,
+    };
+    let synced = features::projects::sync_repo_config_by_id(
+        pool,
+        project.id,
+        project.installation_id,
+        fetched.refreshed_installation_id,
+        raw_toml,
+    )
+    .await?;
+    let (outcome, installation_updated) = match synced {
+        features::projects::SyncRepoConfigOutcome::Synced { targets, installation_updated } => {
+            (RepoConfigSyncOutcome::Synced { targets }, installation_updated)
+        },
+        features::projects::SyncRepoConfigOutcome::NotFound { installation_updated } => {
+            (RepoConfigSyncOutcome::NotFound, installation_updated)
+        },
+        features::projects::SyncRepoConfigOutcome::ProjectNotFound => {
+            (RepoConfigSyncOutcome::ProjectNotFound, false)
+        },
+        features::projects::SyncRepoConfigOutcome::ProjectDisabled { installation_updated } => {
+            (RepoConfigSyncOutcome::ProjectDisabled, installation_updated)
+        },
+        features::projects::SyncRepoConfigOutcome::InvalidConfig {
+            reason,
+            installation_updated,
+        } => (RepoConfigSyncOutcome::InvalidConfig(reason), installation_updated),
+    };
+    if installation_updated {
+        let Some(fresh_installation_id) = fetched.refreshed_installation_id else {
+            unreachable!("installation_updated requires a refreshed installation_id");
+        };
+        tracing::info!(
+            project_id = *project.id,
+            slug = project.slug.as_str(),
+            installation_id = *fresh_installation_id,
+            "updated refreshed GitHub App installation ID after fetching garimpo.toml"
+        );
+    }
+    Ok(outcome)
+}
+
+impl crate::outbox::Outside for features::github::SyncProjectConfig {
+    const TRANSACTIONS: database::Budget = database::Budget::of(2);
+
+    async fn handle(
+        context: crate::outbox::Context,
+        id: database::queries::outbox::MessageId,
+        message: Self,
+    ) -> Result<(), crate::outbox::Error> {
+        let project_id = message.project_id();
+        let Some(github) = context.github else {
+            tracing::warn!(
+                outbox_id = *id,
+                project_id = *project_id,
+                "skipping garimpo.toml sync because GitHub App is not configured"
+            );
+            return Ok(());
+        };
+        let pool = context.database.pool();
+        let Some(project) = pool
+            .read(async move |connection| {
+                database::queries::ci_projects::find_project_by_id(connection, project_id).await
+            })
+            .await?
+        else {
+            tracing::debug!(
+                outbox_id = *id,
+                project_id = *project_id,
+                "skipping garimpo.toml sync for deleted project"
+            );
+            return Ok(());
+        };
+        assert_eq!(project.id, project_id);
+        if !project.enabled {
+            tracing::debug!(
+                outbox_id = *id,
+                project_id = *project.id,
+                slug = project.slug.as_str(),
+                "skipping garimpo.toml sync for disabled project"
+            );
+            return Ok(());
+        }
+        let fetched = match fetch_project_repo_config(&github, &project).await {
+            Ok(fetched) => fetched,
+            Err(crate::github::client::GithubError::AppNotInstalled { owner, repo }) => {
+                tracing::warn!(
+                    outbox_id = *id,
+                    project_id = *project.id,
+                    slug = project.slug.as_str(),
+                    owner = owner.as_str(),
+                    repo = repo.as_str(),
+                    "skipping garimpo.toml sync because GitHub App is not installed"
+                );
+                if let Some(expected_id) = project.installation_id {
+                    clear_uninstalled_installation_id(&pool, project.id, expected_id).await;
+                }
+                return Ok(());
+            },
+            Err(crate::github::client::GithubError::InvalidResponse(reason)) => {
+                tracing::warn!(
+                    outbox_id = *id,
+                    project_id = *project.id,
+                    slug = project.slug.as_str(),
+                    %reason,
+                    "ignoring unreadable garimpo.toml response from GitHub"
+                );
+                return Ok(());
+            },
+            Err(error) => return Err(error.into()),
+        };
+        match apply_fetched_project_repo_config(&pool, &project, fetched).await? {
+            RepoConfigSyncOutcome::Synced { targets } => {
+                tracing::info!(
+                    outbox_id = *id,
+                    project_id = *project.id,
+                    slug = project.slug.as_str(),
+                    branch = &*project.default_branch,
+                    targets,
+                    "synced garimpo.toml from GitHub"
+                );
+            },
+            RepoConfigSyncOutcome::NotFound => {
+                tracing::debug!(
+                    outbox_id = *id,
+                    project_id = *project.id,
+                    slug = project.slug.as_str(),
+                    branch = &*project.default_branch,
+                    "no garimpo.toml found on default branch"
+                );
+            },
+            RepoConfigSyncOutcome::ProjectNotFound => {
+                tracing::debug!(
+                    outbox_id = *id,
+                    project_id = *project.id,
+                    slug = project.slug.as_str(),
+                    "project disappeared before garimpo.toml sync completed"
+                );
+            },
+            RepoConfigSyncOutcome::ProjectDisabled => {
+                tracing::debug!(
+                    outbox_id = *id,
+                    project_id = *project.id,
+                    slug = project.slug.as_str(),
+                    "project was disabled before garimpo.toml sync completed"
+                );
+            },
+            RepoConfigSyncOutcome::InvalidConfig(reason) => {
+                tracing::warn!(
+                    outbox_id = *id,
+                    project_id = *project.id,
+                    slug = project.slug.as_str(),
+                    branch = &*project.default_branch,
+                    %reason,
+                    "ignored invalid garimpo.toml from GitHub"
+                );
+            },
+        }
+        Ok(())
+    }
+}
+
 async fn handle_job_check_run(
     pool: &database::Pool,
     github: &crate::github::Client,
@@ -350,40 +585,7 @@ async fn handle_app_not_installed(
         stage,
     );
     if let Some(expected_id) = project.installation_id {
-        let cleared = pool
-            .write(async move |connection| {
-                database::queries::ci_projects::update_project_installation_id(
-                    connection,
-                    project_id,
-                    Some(expected_id),
-                    None,
-                )
-                .await
-            })
-            .await;
-        match cleared {
-            Ok(database::queries::ci_projects::UpdateInstallationIdOutcome::Updated) => {
-                tracing::info!(
-                    outbox_id = *id,
-                    project_id = *project_id,
-                    "cleared installation ID for uninstalled GitHub App"
-                );
-            },
-            Ok(database::queries::ci_projects::UpdateInstallationIdOutcome::Unchanged) => {
-                tracing::debug!(
-                    outbox_id = *id,
-                    project_id = *project_id,
-                    "skipped clearing installation ID because project changed concurrently"
-                );
-            },
-            Err(error) => {
-                tracing::warn!(
-                    project_id = *project_id,
-                    %error,
-                    "failed to clear installation ID for uninstalled GitHub App"
-                );
-            },
-        }
+        clear_uninstalled_installation_id(pool, project_id, expected_id).await;
     }
 }
 

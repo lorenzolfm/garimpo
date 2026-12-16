@@ -417,6 +417,149 @@ async fn resolve_declared_github_metadata(
     }
 }
 
+async fn sync_declared_repo_configs(
+    pool: &database::Pool,
+    client: &garimpo::github::Client,
+    filter_ids: Option<Vec<database::types::ProjectId>>,
+) {
+    let candidates = match database::within(
+        database::Budget::of(1),
+        features::ci_projects::list_enabled_git_projects_for_config_sync(pool, filter_ids),
+    )
+    .await
+    {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            tracing::warn!(%error, "failed to list projects before syncing garimpo.toml");
+            return;
+        },
+    };
+    let candidate_count = candidates.len();
+    assert!(candidate_count <= usize::from(features::ci_projects::DECLARED_PROJECTS_MAX));
+    if candidates.is_empty() {
+        return;
+    }
+
+    let fetched = run_bounded_indexed(candidates, GITHUB_RESOLUTION_CONCURRENCY_MAX, |project| {
+        let client = client.clone();
+        async move {
+            let result = garimpo::github::fetch_project_repo_config(&client, &project).await;
+            (project, result)
+        }
+    })
+    .await;
+    assert_eq!(fetched.len(), candidate_count);
+
+    let mut synced: usize = 0;
+    let mut not_found: usize = 0;
+    let mut invalid: usize = 0;
+    let mut skipped: usize = 0;
+    let mut errors: usize = 0;
+
+    for (project, fetch_result) in fetched {
+        let fetched = match fetch_result {
+            Ok(fetched) => fetched,
+            Err(garimpo::github::GithubError::AppNotInstalled { owner, repo }) => {
+                errors += 1;
+                tracing::warn!(
+                    project_id = *project.id,
+                    slug = project.slug.as_str(),
+                    owner = owner.as_str(),
+                    repo = repo.as_str(),
+                    "skipping garimpo.toml sync because GitHub App is not installed"
+                );
+                if let Some(expected_id) = project.installation_id {
+                    database::within(
+                        database::Budget::of(1),
+                        garimpo::github::clear_uninstalled_installation_id(
+                            pool,
+                            project.id,
+                            expected_id,
+                        ),
+                    )
+                    .await;
+                }
+                continue;
+            },
+            Err(error) => {
+                errors += 1;
+                tracing::warn!(
+                    project_id = *project.id,
+                    slug = project.slug.as_str(),
+                    repo = format!(
+                        "{}/{}",
+                        project.github_owner.as_str(),
+                        project.github_repo.as_str()
+                    )
+                    .as_str(),
+                    %error,
+                    "failed to fetch garimpo.toml from GitHub"
+                );
+                continue;
+            },
+        };
+        let outcome = match database::within(
+            database::Budget::of(1),
+            garimpo::github::apply_fetched_project_repo_config(pool, &project, fetched),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                errors += 1;
+                tracing::warn!(
+                    project_id = *project.id,
+                    slug = project.slug.as_str(),
+                    %error,
+                    "failed to persist synced garimpo.toml"
+                );
+                continue;
+            },
+        };
+        match outcome {
+            garimpo::github::RepoConfigSyncOutcome::Synced { targets } => {
+                synced += 1;
+                tracing::info!(
+                    project_id = *project.id,
+                    slug = project.slug.as_str(),
+                    branch = &*project.default_branch,
+                    targets,
+                    "synced garimpo.toml from GitHub"
+                );
+            },
+            garimpo::github::RepoConfigSyncOutcome::NotFound => {
+                not_found += 1;
+            },
+            garimpo::github::RepoConfigSyncOutcome::ProjectNotFound
+            | garimpo::github::RepoConfigSyncOutcome::ProjectDisabled => {
+                skipped += 1;
+            },
+            garimpo::github::RepoConfigSyncOutcome::InvalidConfig(reason) => {
+                invalid += 1;
+                tracing::warn!(
+                    project_id = *project.id,
+                    slug = project.slug.as_str(),
+                    branch = &*project.default_branch,
+                    %reason,
+                    "ignored invalid garimpo.toml from GitHub"
+                );
+            },
+        }
+    }
+
+    assert_eq!(synced + not_found + invalid + skipped + errors, candidate_count);
+    if synced > 0 || invalid > 0 || errors > 0 {
+        tracing::info!(
+            synced,
+            not_found,
+            invalid,
+            skipped,
+            errors,
+            "finished syncing repository garimpo.toml files"
+        );
+    }
+}
+
 fn read_bounded(path: &std::path::Path) -> Result<String, String> {
     let handle =
         std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -468,6 +611,9 @@ pub(crate) async fn sync_boot(
                 repo_id_errors = resolution.repo_id_errors,
                 "reconciled projects from projects.toml"
             );
+            if let Some(client) = github {
+                sync_declared_repo_configs(&pool, client, None).await;
+            }
             Ok(InitialProjects {
                 contents,
                 auto_resolve_installations: resolution.auto_resolve_installations,
@@ -692,14 +838,15 @@ async fn retry_missing_github_metadata(
     )
     .await
     {
-        Ok(persisted_count) => {
-            if persisted_count > 0 {
+        Ok(persisted_ids) => {
+            if !persisted_ids.is_empty() {
                 client.clear_accessible_repos_cache().await;
                 tracing::info!(
                     path = %path.display(),
-                    resolved_projects = persisted_count,
+                    resolved_projects = persisted_ids.len(),
                     "persisted newly resolved GitHub metadata"
                 );
+                sync_declared_repo_configs(&pool, client, Some(persisted_ids)).await;
             }
         },
         Err(error) => {
@@ -789,6 +936,9 @@ pub(crate) async fn watch_tick(
                 repo_id_errors = resolution.repo_id_errors,
                 "reloaded projects from projects.toml"
             );
+            if let Some(client) = github {
+                sync_declared_repo_configs(&pool, client, None).await;
+            }
         },
         Ok(features::ci_projects::ReconcileDeclaredOutcome::Conflict { slug }) => {
             state.last_failed = Some(read);

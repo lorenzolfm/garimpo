@@ -441,20 +441,33 @@ pub async fn list_git_projects_needing_github_resolution(
     .await
 }
 
+pub async fn list_enabled_git_projects_for_config_sync(
+    pool: &database::Pool,
+    filter_ids: Option<Vec<database::types::ProjectId>>,
+) -> Result<Vec<database::queries::ci_projects::Project>, database::Error> {
+    let filter_ids = filter_ids.map(std::sync::Arc::new);
+    pool.read(async move |connection| {
+        let ids = filter_ids.as_deref().map(Vec::as_slice);
+        database::queries::ci_projects::list_enabled_git_projects_for_config_sync(connection, ids)
+            .await
+    })
+    .await
+}
+
 pub async fn persist_resolved_github_ids(
     pool: &database::Pool,
     updates: Vec<ResolvedGithubIdsUpdate>,
-) -> Result<usize, database::Error> {
+) -> Result<Vec<database::types::ProjectId>, database::Error> {
     assert!(
         updates.len() <= usize::from(DECLARED_PROJECTS_MAX),
         "persist_resolved_github_ids exceeded DECLARED_PROJECTS_MAX"
     );
     if updates.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let updates = std::sync::Arc::new(updates);
     pool.write(async move |connection| {
-        let mut persisted_count: usize = 0;
+        let mut persisted_ids = Vec::with_capacity(updates.len());
         for &update in updates.as_slice() {
             let mut updated_any = false;
             if let Some((expected_installation_id, next_installation_id)) =
@@ -494,11 +507,11 @@ pub async fn persist_resolved_github_ids(
                 }
             }
             if updated_any {
-                persisted_count += 1;
+                persisted_ids.push(update.project_id);
             }
         }
-        assert!(persisted_count <= updates.len());
-        Ok(persisted_count)
+        assert!(persisted_ids.len() <= updates.len());
+        Ok(persisted_ids)
     })
     .await
 }
