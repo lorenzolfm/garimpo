@@ -53,7 +53,6 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     );
     const paging: RunsPaging = runsPaging(show, hasOlder);
     return {
-      pageTitle: "Runs",
       runs: runs.map(runView),
       slugs,
       projects,
@@ -67,7 +66,6 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     const slugs: Record<string, string> = {};
     const projects: ProjectOption[] = [];
     return {
-      pageTitle: "Runs",
       runs: [],
       slugs,
       projects,

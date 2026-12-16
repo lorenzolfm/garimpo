@@ -202,7 +202,6 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
     ]);
 
     return {
-      pageTitle: "Schedule",
       problem: null as string | null,
       loadedAt: now.toISOString(),
       weekStart,
@@ -218,7 +217,6 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
     console.error("Loading schedule page failed:", caught);
     const { message } = scheduleProblem(caught);
     return {
-      pageTitle: "Schedule",
       problem: message,
       loadedAt: now.toISOString(),
       weekStart,
