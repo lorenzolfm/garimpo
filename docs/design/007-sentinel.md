@@ -194,8 +194,11 @@ the full homelab and routes each service to its repository (`garimpo`, `elo`, `s
   sweeps) and actions in Postgres; the sweep becomes a `garimpo::cron::Cron` and each GitHub write
   an outbox `Outside` message, so a crash mid-sweep never half-files an issue. With `last_seen`
   Sentinel can comment "quiet for 24 h" and offer to close.
-- **Sentinel UI.** A findings inbox in the SvelteKit app: every held finding with a ▶ button that
-  files it now (spending budget on purpose), mute, and "sweep now".
+- **Sentinel UI (#210, implemented).** The `/sentinel` inbox filters findings by state and minimum
+  severity. Expand a finding’s evidence to see its observations and Grafana links. **▶ File issue**
+  asks the signed-in admin to verify with a passkey or their password and configured second factor.
+  The finding shows the queued write, then links to the GitHub issue when the outbox delivers it.
+  **Mute** records a reason. **Sweep now** runs a sweep and displays its tally and actions.
 - **Grafana webhook push.** A Grafana contact point posting to `garimpo` (HMAC-verified, like
   GitHub webhooks in `project_config`) so alerts become findings within seconds, not at the next
   sweep.
