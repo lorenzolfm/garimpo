@@ -114,12 +114,23 @@
             pname = "garimpo";
             inherit version src;
             strictDeps = true;
-            cargoExtraArgs = "--locked --workspace";
             nativeBuildInputs = [ pkgs.protobuf ];
             nativeCheckInputs = [ pkgs.cargo-nextest ];
           };
 
-          deps = craneLib.buildDepsOnly common;
+          ciServerArgs = "--package garimpo --bin garimpo";
+          ciWorkerArgs = "--package garimpo-worker --bin garimpo-worker";
+
+          deps = craneLib.buildDepsOnly (
+            common
+            // {
+              buildPhaseCargoCommand = ''
+                cargoWithProfile build --locked ${ciServerArgs}
+                cargoWithProfile build --locked ${ciWorkerArgs}
+              '';
+              doCheck = false;
+            }
+          );
 
           testProfile = {
             CARGO_PROFILE = "";
@@ -131,6 +142,8 @@
             // testProfile
             // {
               pname = "garimpo-test";
+              buildPhaseCargoCommand = "cargoWithProfile test --no-run --locked ${testRun}";
+              doCheck = false;
             }
           );
 
@@ -207,7 +220,7 @@
             common
             // {
               cargoArtifacts = deps;
-              cargoExtraArgs = "--locked --package garimpo --bin garimpo";
+              cargoExtraArgs = "--locked ${ciServerArgs}";
               doCheck = false;
 
               meta = {
@@ -225,7 +238,7 @@
             // {
               pname = "garimpo-worker";
               cargoArtifacts = deps;
-              cargoExtraArgs = "--locked --package garimpo-worker --bin garimpo-worker";
+              cargoExtraArgs = "--locked ${ciWorkerArgs}";
               doCheck = false;
 
               meta = {
@@ -447,20 +460,40 @@
             rm -f "$clippy_log"
           '';
 
+          eachClippyRun = command: ''
+            ${command clippyRun}
+            ${command clippyFuzzRun}
+            for crate in ${pkgs.lib.escapeShellArgs isolatedCrates}; do
+              ${command ''-p "$crate" --lib''}
+            done
+          '';
+
+          cargoCheck = run: "cargoWithProfile check --locked ${run}";
+
+          gatedClippy = run: clippyGated "cargoWithProfile clippy --locked ${run} -- -D warnings";
+
+          testOnlyQueriesRun = "--workspace --lib --bins";
+
+          checkedDeps = craneLib.buildDepsOnly (
+            common
+            // {
+              pname = "garimpo-checked";
+              buildPhaseCargoCommand = ''
+                ${eachClippyRun cargoCheck}
+                ${cargoCheck testOnlyQueriesRun}
+              '';
+              doCheck = false;
+            }
+          );
+
           clippy = craneLib.cargoClippy (
             common
             // {
               src = lintSrc;
-              cargoArtifacts = deps;
+              cargoArtifacts = checkedDeps;
               buildPhase = ''
                 runHook preBuild
-                ${clippyGated "cargoWithProfile clippy --locked ${clippyRun} -- -D warnings"}
-                ${clippyGated "cargoWithProfile clippy --locked ${clippyFuzzRun} -- -D warnings"}
-                for crate in ${pkgs.lib.escapeShellArgs isolatedCrates}; do
-                  ${clippyGated ''
-                    cargoWithProfile clippy --locked -p "$crate" --lib -- -D warnings
-                  ''}
-                done
+                ${eachClippyRun gatedClippy}
                 runHook postBuild
               '';
               doCheck = false;
@@ -472,9 +505,11 @@
             common
             // {
               pnameSuffix = "-test-only-queries";
-              cargoArtifacts = deps;
+              cargoArtifacts = checkedDeps;
               nativeBuildInputs = common.nativeBuildInputs ++ [
-                (import ./nix/test-only-queries.nix { inherit pkgs; })
+                (import ./nix/test-only-queries.nix {
+                  inherit pkgs testOnlyQueriesRun;
+                })
               ];
               buildPhaseCargoCommand = "test-only-queries";
               doCheck = false;

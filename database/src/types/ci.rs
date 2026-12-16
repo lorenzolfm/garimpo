@@ -176,12 +176,30 @@ const _: () = {
 };
 
 sql_enum! {
+    pub RunPriority as crate::schema::sql_types::RunPriority, "run_priority" {
+        High => "high",
+        Normal => "normal",
+        Low => "low",
+    }
+}
+
+sql_enum! {
     pub RunState as crate::schema::sql_types::RunState, "run_state" {
         Pending => "pending",
         Running => "running",
         Succeeded => "succeeded",
         Failed => "failed",
         Cancelled => "cancelled",
+    }
+}
+
+impl RunState {
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        match self {
+            Self::Pending | Self::Running => false,
+            Self::Succeeded | Self::Failed | Self::Cancelled => true,
+        }
     }
 }
 
