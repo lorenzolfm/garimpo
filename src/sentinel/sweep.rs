@@ -75,16 +75,16 @@ pub struct Clients<'c> {
     pub model: Option<&'c crate::sentinel::model::Model>,
 }
 
-struct Observed {
-    findings: Vec<sentinel::finding::Finding>,
-    failures: Vec<(String, String)>,
+pub(crate) struct Observed {
+    pub(crate) findings: Vec<sentinel::finding::Finding>,
+    pub(crate) failures: Vec<(sentinel::config::ProbeName, String)>,
 }
 
 async fn acquire_permit(limit: &tokio::sync::Semaphore) -> tokio::sync::SemaphorePermit<'_> {
     limit.acquire().await.unwrap_or_else(|_| unreachable!("concurrency semaphore is never closed"))
 }
 
-async fn run_bounded<T, Fut, R>(
+pub(crate) async fn run_bounded<T, Fut, R>(
     items: Vec<T>,
     concurrency_max: usize,
     mut make_future: impl FnMut(T) -> Fut,
@@ -166,14 +166,14 @@ async fn observe_metric_probe(
     grafana: crate::sentinel::grafana::Grafana,
     limit: std::sync::Arc<tokio::sync::Semaphore>,
     now: time::OffsetDateTime,
-) -> Result<Vec<sentinel::finding::Finding>, (String, String)> {
+) -> Result<Vec<sentinel::finding::Finding>, (sentinel::config::ProbeName, String)> {
     let permit = acquire_permit(&limit).await;
     let result =
         grafana.prometheus_instant(probe.datasource_uid(), probe.promql().as_str(), now).await;
     drop(permit);
     match result {
         Ok(samples) => Ok(sentinel::detect::metric(&probe, &samples)),
-        Err(error) => Err((probe.name().to_string(), error.to_string())),
+        Err(error) => Err((probe.name().clone(), error.to_string())),
     }
 }
 
@@ -182,14 +182,14 @@ async fn observe_log_probe(
     grafana: crate::sentinel::grafana::Grafana,
     limit: std::sync::Arc<tokio::sync::Semaphore>,
     now: time::OffsetDateTime,
-) -> Result<Vec<sentinel::finding::Finding>, (String, String)> {
+) -> Result<Vec<sentinel::finding::Finding>, (sentinel::config::ProbeName, String)> {
     match observe_logs(&probe, &grafana, &limit, now).await {
         Ok(found) => Ok(found),
-        Err(error) => Err((probe.name().to_string(), error.to_string())),
+        Err(error) => Err((probe.name().clone(), error.to_string())),
     }
 }
 
-async fn observe(
+pub(crate) async fn observe(
     config: &sentinel::config::Config,
     grafana: &crate::sentinel::grafana::Grafana,
     now: time::OffsetDateTime,
@@ -240,7 +240,7 @@ async fn observe(
             },
             Err(error) => {
                 for probe in config.alert_probes() {
-                    observed.failures.push((probe.name().to_string(), error.to_string()));
+                    observed.failures.push((probe.name().clone(), error.to_string()));
                 }
             },
         }
@@ -317,10 +317,10 @@ async fn observe_logs(
     Ok(findings)
 }
 
-struct RepoLedger {
-    repo: sentinel::config::Repo,
-    entries: Vec<sentinel::ledger::LedgerEntry>,
-    skips: crate::sentinel::github::Skips,
+pub(crate) struct RepoLedger {
+    pub(crate) repo: sentinel::config::Repo,
+    pub(crate) entries: Vec<sentinel::ledger::LedgerEntry>,
+    pub(crate) skips: crate::sentinel::github::Skips,
 }
 
 async fn fetch_repo_ledger(
@@ -332,7 +332,7 @@ async fn fetch_repo_ledger(
     Ok(RepoLedger { repo, entries, skips })
 }
 
-async fn fetch_ledger(
+pub(crate) async fn fetch_ledger(
     config: &sentinel::config::Config,
     github: &crate::sentinel::github::GitHub,
     configured_login: Option<&str>,

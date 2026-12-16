@@ -427,3 +427,142 @@ fn triage_index_matches_ledger_best_across_duplicates_and_ties() {
         }
     }
 }
+
+#[test]
+fn quiet_comments_once_when_absent_past_quiet_after_and_respects_close_and_failed_probes() {
+    let config = sentinel::config::parse(
+        r#"
+[sentinel]
+default_repo = "acme/ops"
+quiet_after_hours = 12
+close_on_quiet = true
+max_comments_per_sweep = 1
+
+[[alert_probe]]
+name = "alerts"
+"#,
+    )
+    .unwrap();
+    let first = alert(&config, "first").unwrap();
+    let second = alert(&config, "second").unwrap();
+    let already_notified = alert(&config, "already-notified").unwrap();
+    let recent = alert(&config, "recent").unwrap();
+
+    let created = now() - time::Duration::days(3);
+    let ledger = vec![
+        Issue::open(created, now() - time::Duration::hours(2)).entry(&first, 1).unwrap(),
+        Issue::open(created, now() - time::Duration::hours(2)).entry(&second, 2).unwrap(),
+        Issue::open(created, now() - time::Duration::hours(2)).entry(&already_notified, 3).unwrap(),
+        Issue::open(created, now() - time::Duration::hours(2)).entry(&recent, 4).unwrap(),
+    ];
+    let make_tracked = |finding: &sentinel::finding::Finding,
+                        last_seen: time::OffsetDateTime,
+                        quiet_notified_at: Option<time::OffsetDateTime>,
+                        mute_reason: Option<&str>| {
+        sentinel::triage::TrackedFinding {
+            fingerprint: finding.fingerprint(),
+            probe: finding.probe().clone(),
+            subject: finding.subject().clone(),
+            severity: finding.severity(),
+            title: finding.title().to_owned(),
+            last_seen,
+            absent_sweeps: 3,
+            quiet_notified_at,
+            mute_reason: mute_reason.map(str::to_owned),
+        }
+    };
+    let old = now() - time::Duration::hours(13);
+    let tracked = vec![
+        make_tracked(&first, old, None, None),
+        make_tracked(&second, old, None, None),
+        make_tracked(&already_notified, old, Some(now() - time::Duration::hours(1)), None),
+        make_tracked(&recent, now() - time::Duration::hours(11), None, None),
+    ];
+
+    let plan = sentinel::triage::plan_with_history(&[], &tracked, &[], &ledger, &config, now());
+    assert_eq!(plan.quiet_items().len(), 2);
+    assert_eq!(plan.tally().quieted, 1);
+    assert_eq!(plan.tally().held, 1);
+    assert!(matches!(
+        plan.quiet_items()[0].decision,
+        sentinel::triage::QuietDecision::Quiet { close: true, .. }
+    ));
+    assert_eq!(
+        plan.quiet_items()[1].decision,
+        sentinel::triage::QuietDecision::Held(sentinel::triage::Hold::CommentBudget)
+    );
+
+    let failed = [first.probe().clone()];
+    let skipped =
+        sentinel::triage::plan_with_history(&[], &tracked, &failed, &ledger, &config, now());
+    assert_eq!(skipped.quiet_items(), []);
+
+    let comment = sentinel::render::quiet_comment(first.fingerprint(), old, true, now());
+    assert!(comment.contains("Not seen for 13 hours"));
+    assert!(comment.contains("Closing as completed"));
+    let open_comment = sentinel::render::quiet_comment(first.fingerprint(), old, false, now());
+    assert!(open_comment.contains("Close this issue as completed"));
+}
+
+#[test]
+fn ledger_mute_holds_active_findings_and_skips_quiet() {
+    let config = sentinel::config::parse(
+        r#"
+[sentinel]
+default_repo = "acme/ops"
+quiet_after_hours = 1
+
+[[alert_probe]]
+name = "alerts"
+"#,
+    )
+    .unwrap();
+    let active = alert(&config, "muted-active").unwrap();
+    let absent = alert(&config, "muted-absent").unwrap();
+    let created = now() - time::Duration::days(2);
+    let ledger = vec![Issue::open(created, created).entry(&absent, 9).unwrap()];
+    let tracked = vec![
+        sentinel::triage::TrackedFinding {
+            fingerprint: active.fingerprint(),
+            probe: active.probe().clone(),
+            subject: active.subject().clone(),
+            severity: active.severity(),
+            title: active.title().to_owned(),
+            last_seen: now() - time::Duration::hours(2),
+            absent_sweeps: 0,
+            quiet_notified_at: None,
+            mute_reason: Some("known noise".to_owned()),
+        },
+        sentinel::triage::TrackedFinding {
+            fingerprint: absent.fingerprint(),
+            probe: absent.probe().clone(),
+            subject: absent.subject().clone(),
+            severity: absent.severity(),
+            title: absent.title().to_owned(),
+            last_seen: now() - time::Duration::hours(2),
+            absent_sweeps: 2,
+            quiet_notified_at: None,
+            mute_reason: Some("silenced by operator".to_owned()),
+        },
+    ];
+    let plan = sentinel::triage::plan_with_history(
+        std::slice::from_ref(&active),
+        &tracked,
+        &[],
+        &ledger,
+        &config,
+        now(),
+    );
+    assert_eq!(plan.items().len(), 1);
+    assert_eq!(
+        plan.items()[0].decision,
+        sentinel::triage::Decision::Held(sentinel::triage::Hold::MutedInLedger {
+            reason: "known noise".to_owned(),
+        })
+    );
+    assert_eq!(plan.quiet_items(), []);
+
+    let encoded = serde_json::to_value(active.evidence()).unwrap();
+    let decoded: sentinel::finding::Evidence = serde_json::from_value(encoded).unwrap();
+    assert_eq!(&decoded, active.evidence());
+}

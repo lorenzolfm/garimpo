@@ -497,6 +497,8 @@ impl WalkingHarness {
             accessible_repo_lister: Some(lister),
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
+            sentinel_config: None,
+            sentinel_sweeper: None,
         };
         let webhook_state = handlers::rest::webhook::WebhookState {
             database: public_db.pool(),
@@ -515,6 +517,7 @@ impl WalkingHarness {
         let outbox_context = garimpo::outbox::Context {
             database: outbox_db,
             github: Some(std::sync::Arc::clone(&github_client)),
+            sentinel: None,
         };
 
         let mut tasks = stop::Tasks::new();
