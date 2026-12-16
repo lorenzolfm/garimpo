@@ -171,7 +171,7 @@
 
     <a
       href={closeHref}
-      data-sveltekit-noscroll
+      data-sveltekit-reset="false"
       aria-label="Close slot details"
       class="inline-flex min-h-9 items-center rounded-control border border-border-default
              bg-surface-subtle px-3 text-xs font-medium text-fg-secondary transition-colors

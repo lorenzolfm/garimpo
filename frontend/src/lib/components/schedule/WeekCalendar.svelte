@@ -140,7 +140,7 @@
               segment.slot.scheduleTimeZone !== null}
             <a
               href={slotHref(segment.slot.publicId)}
-              data-sveltekit-noscroll
+              data-sveltekit-reset="false"
               aria-current={selected ? "true" : undefined}
               aria-label={blockAriaLabel(segment)}
               style={segmentStyle(segment)}
@@ -253,7 +253,7 @@
               <li>
                 <a
                   href={slotHref(segment.slot.publicId)}
-                  data-sveltekit-noscroll
+                  data-sveltekit-reset="false"
                   aria-current={selected ? "true" : undefined}
                   aria-label={blockAriaLabel(segment)}
                   class={[
