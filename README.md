@@ -36,10 +36,13 @@ commit with different comparison bases. If two PRs share a head commit, the link
 the PR ref, and its `GetRun` response includes the base SHA. History steps receive the PR target
 SHA or the push's previous tip in `GARIMPO_BASE_SHA`. A new branch has no previous tip.
 
-Garimpo evaluates non-draft PRs when they open, reopen, or receive a new head commit. After
-marking a draft ready or changing its target branch, reopen the PR or push a new commit to get
-a check against the current target. This also refreshes an open PR whose last check came from
-a push before the naming change.
+Garimpo evaluates non-draft PRs when they open, reopen, or receive a new head commit. Pushes to
+non-default branches with an open same-repo PR start no push run because the PR event covers the
+commit; opening a PR while a push run on that commit is still active cancels the push run's queued
+jobs without failing the PR. Pushes to branches without an open PR and pushes to the default branch
+still run. After marking a draft ready or changing its target branch, reopen the PR or push a new
+commit to get a check against the current target. This also refreshes an open PR whose last check
+came from a push before the naming change.
 
 See the [GitOps Runbook](docs/gitops-runbook.md) for the full `projects.toml` reference and machine enrollment commands.
 

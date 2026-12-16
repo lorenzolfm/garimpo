@@ -36,6 +36,19 @@ pub mod sentinel;
 
 pub(crate) mod sql_functions {
     diesel::define_sql_function! {
+        fn job_queued_at(
+            run_id: diesel::sql_types::BigInt,
+            dependencies: diesel::sql_types::Array<
+                diesel::sql_types::Nullable<diesel::sql_types::Text>,
+            >,
+            attempts: crate::schema::sql_types::NonNegativeSmallint,
+            check_id: diesel::sql_types::Nullable<crate::schema::sql_types::PositiveBigint>,
+            created: diesel::sql_types::Timestamptz,
+            updated: diesel::sql_types::Timestamptz,
+        ) -> diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>;
+    }
+
+    diesel::define_sql_function! {
         #[sql_name = "octet_length"]
         fn chunk_octet_length(
             data: crate::schema::sql_types::JobLogChunkData,

@@ -3744,12 +3744,12 @@ async fn domain_project_accepts_bot_authors_but_requires_a_login_for_the_owner()
 #[tokio::test]
 async fn trusted_bot_queues_push_and_same_repo_pr_but_cannot_trigger_fork_runs() {
     let bot = "google-labs-stitch[bot]";
-    let senders = "google-labs-stitch[bot],github-actions".parse().unwrap();
+    let senders = "google-labs-stitch[bot],github-actions,lorenzolfm".parse().unwrap();
     let harness = WalkingHarness::start_with_senders(false, senders).await;
     let projects = format!(
         r#"
 [defaults]
-trusted_authors = ["{bot}", "github-actions[bot]"]
+trusted_authors = ["{bot}", "github-actions[bot]", "lorenzolfm"]
 
 [[projects]]
 repo = "lorenzolfm/garimpo"
@@ -3787,11 +3787,25 @@ default_labels = ["homelab-2"]
     }
 
     let push = push_payload(REPO_ID, bot, "main", &"1".repeat(40));
-    for (event, body) in [("push", push), ("pull_request", pr(REPO_ID))] {
+    for (event, body, priority) in [
+        ("push", push, crate::proto::RunPriority::High),
+        ("pull_request", pr(REPO_ID), crate::proto::RunPriority::Low),
+    ] {
         let run_id = accepted_run_id(&deliver_webhook(&harness, event, body).await);
         let run = assert_run_queued(&mut control, run_id).await;
         assert_eq!(run.actor, bot);
+        assert_eq!(run.priority(), priority);
     }
+
+    let mut sync: serde_json::Value = serde_json::from_slice(&pr(REPO_ID)).unwrap();
+    sync["action"] = serde_json::json!("synchronize");
+    sync["sender"]["login"] = serde_json::json!("lorenzolfm");
+    sync["pull_request"]["head"]["sha"] = serde_json::json!("4".repeat(40));
+    let body = serde_json::to_vec(&sync).unwrap();
+    let run_id = accepted_run_id(&deliver_webhook(&harness, "pull_request", body).await);
+    let run = assert_run_queued(&mut control, run_id).await;
+    assert_eq!(run.actor, "lorenzolfm");
+    assert_eq!(run.priority(), crate::proto::RunPriority::High);
 }
 
 async fn deliver_webhook(
@@ -3855,6 +3869,43 @@ async fn synchronize_pull_request(
     }
     let body = serde_json::to_vec(&payload).unwrap();
     deliver_webhook(harness, "pull_request", body).await
+}
+
+async fn pull_request_webhook(
+    harness: &WalkingHarness,
+    action: &str,
+    number: u64,
+    head_branch: Option<&str>,
+    head_sha: &str,
+    draft: bool,
+) -> serde_json::Value {
+    let head_repo = serde_json::json!({ "id": REPO_ID, "owner": { "login": "lorenzolfm" } });
+    let body = pr_payload(
+        REPO_ID,
+        &head_repo,
+        "lorenzolfm",
+        "lorenzolfm",
+        number,
+        head_sha,
+        "0000000000000000000000000000000000000001",
+    );
+    let mut payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    payload["action"] = serde_json::json!(action);
+    payload["pull_request"]["draft"] = serde_json::json!(draft);
+    if let Some(branch) = head_branch {
+        payload["pull_request"]["head"]["ref"] = serde_json::json!(branch);
+    }
+    let body = serde_json::to_vec(&payload).unwrap();
+    deliver_webhook(harness, "pull_request", body).await
+}
+
+async fn close_pull_request(harness: &WalkingHarness, number: u64) -> serde_json::Value {
+    pull_request_webhook(harness, "closed", number, None, &"1".repeat(40), false).await
+}
+
+#[track_caller]
+fn assert_ignored(response: &serde_json::Value) {
+    assert_eq!(response["status"], "ignored", "{response}");
 }
 
 #[track_caller]
@@ -3929,29 +3980,25 @@ async fn newer_commit_supersedes_queued_run_recorded_as_push_or_pull_request() {
         &synchronize_pull_request(&harness, 5, Some("feat/pr-5"), &commits[0]).await,
     );
     assert_ne!(pr_run, push_run);
-    for queued in [push_run, pr_run] {
-        assert_run_queued(&mut control, queued).await;
-    }
+    assert_run_superseded(&mut control, push_run).await;
+    assert_run_queued(&mut control, pr_run).await;
 
     let next_pr = accepted_run_id(
         &synchronize_pull_request(&harness, 5, Some("feat/pr-5"), &commits[1]).await,
     );
-    for previous in [push_run, pr_run] {
-        assert_run_superseded(&mut control, previous).await;
-        wait_for_superseded_check(&harness, previous, next_pr).await;
-    }
-    let next_push = accepted_run_id(&push_commit(&harness, "feat/pr-5", &commits[1]).await);
+    assert_run_superseded(&mut control, pr_run).await;
+    wait_for_superseded_check(&harness, pr_run, next_pr).await;
+    assert_ignored(&push_commit(&harness, "feat/pr-5", &commits[1]).await);
     assert_run_queued(&mut control, next_pr).await;
 
+    assert_ignored(&close_pull_request(&harness, 5).await);
     let newest = accepted_run_id(&push_commit(&harness, "feat/pr-5", &commits[2]).await);
-    for previous in [next_pr, next_push] {
-        assert_run_superseded(&mut control, previous).await;
-        wait_for_superseded_check(&harness, previous, newest).await;
-    }
+    assert_run_superseded(&mut control, next_pr).await;
+    wait_for_superseded_check(&harness, next_pr, newest).await;
     for queued in [newest, other_branch, other_pull_request] {
         assert_run_queued(&mut control, queued).await;
     }
-    assert_eq!(harness.count_runs(&mut control, project_id).await, 7);
+    assert_eq!(harness.count_runs(&mut control, project_id).await, 6);
 }
 
 #[tokio::test]
@@ -3986,10 +4033,10 @@ async fn a_pull_request_remembers_its_source_branch_across_deliveries() {
 
     let pr = synchronize_pull_request(&harness, 5, Some("feat/pr-5"), &first).await;
     let original = accepted_run_id(&pr);
-    let branch = accepted_run_id(&push_commit(&harness, "feat/pr-5", &first).await);
+    assert_ignored(&push_commit(&harness, "feat/pr-5", &first).await);
     let moved = accepted_run_id(&synchronize_pull_request(&harness, 5, None, &second).await);
     assert_run_superseded(&mut control, original).await;
-    assert_run_superseded(&mut control, branch).await;
+    assert_ignored(&close_pull_request(&harness, 5).await);
     let next = accepted_run_id(&push_commit(&harness, "feat/pr-5", &"3".repeat(40)).await);
     assert_run_superseded(&mut control, moved).await;
 
@@ -3997,7 +4044,6 @@ async fn a_pull_request_remembers_its_source_branch_across_deliveries() {
     assert_deduplicated(&restored, original);
     assert_run_queued(&mut control, original).await;
     assert_run_queued(&mut control, next).await;
-    assert_run_superseded(&mut control, branch).await;
 }
 
 #[tokio::test]
@@ -4360,13 +4406,17 @@ event = ["pull_request"]
     let mut pr: serde_json::Value = serde_json::from_slice(&pr).unwrap();
     pr["pull_request"]["head"]["ref"] = serde_json::json!("topic");
     let pr = deliver_webhook(&harness, "pull_request", serde_json::to_vec(&pr).unwrap());
-    let (pr, topic) = if pr_first {
+    let (pr, cancelled_topic_push) = if pr_first {
         let pr = pr.await;
-        (pr, push("topic", &before).await)
+        assert_ignored(&push("topic", &before).await);
+        (pr, None)
     } else {
-        let topic = push("topic", &before).await;
-        (pr.await, topic)
+        let topic_push_id = accepted_run_id(&push("topic", &before).await);
+        let pr = pr.await;
+        assert_run_superseded(&mut control, topic_push_id).await;
+        (pr, Some(topic_push_id))
     };
+    let standalone = push("standalone", &before).await;
     let main = push("main", &target).await;
     let socket = temp.join("s");
     let (daemon_stop, daemon_task) = spawn_fake_nix_daemon(&socket);
@@ -4385,7 +4435,7 @@ event = ["pull_request"]
 
     for (response, base, ref_name, history_state) in [
         (pr, &target, "refs/pull/265/head", crate::proto::JobState::Failed),
-        (topic, &before, "refs/heads/topic", crate::proto::JobState::Succeeded),
+        (standalone, &before, "refs/heads/standalone", crate::proto::JobState::Succeeded),
         (main, &target, "refs/heads/main", crate::proto::JobState::Failed),
     ] {
         let run_id = accepted_run_id(&response);
@@ -4417,12 +4467,1012 @@ event = ["pull_request"]
             ref_name == "refs/pull/265/head"
         );
     }
+    if let Some(topic_push_id) = cancelled_topic_push {
+        assert_run_superseded(&mut control, topic_push_id).await;
+    }
 
     worker_stop.cancel();
     worker_task.await.unwrap().unwrap();
     daemon_stop.cancel();
     daemon_task.await.unwrap();
     std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[tokio::test]
+async fn push_and_pr_on_open_pr_branch_run_only_pr_in_both_delivery_orders() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let project_id = harness.register_garimpo_project(&mut control).await;
+
+    let c1 = "2710000000000000000000000000000000000001";
+    let c2 = "2710000000000000000000000000000000000002";
+    let c3 = "2710000000000000000000000000000000000003";
+    let c4 = "2710000000000000000000000000000000000004";
+    let c5 = "2710000000000000000000000000000000000005";
+    let c6 = "2710000000000000000000000000000000000006";
+    let c7 = "2710000000000000000000000000000000000007";
+
+    let open_pr =
+        pull_request_webhook(&harness, "opened", 271, Some("feat/open-pr"), c1, false).await;
+    let pr_run_1 = accepted_run_id(&open_pr);
+    assert_run_queued(&mut control, pr_run_1).await;
+
+    let pr_run_2 = accepted_run_id(
+        &pull_request_webhook(&harness, "synchronize", 271, Some("feat/open-pr"), c2, false).await,
+    );
+    assert_ignored(&push_commit(&harness, "feat/open-pr", c2).await);
+
+    assert_ignored(&push_commit(&harness, "feat/open-pr", c3).await);
+    let pr_run_3 = accepted_run_id(
+        &pull_request_webhook(&harness, "synchronize", 271, Some("feat/open-pr"), c3, false).await,
+    );
+
+    let no_pr_push = accepted_run_id(&push_commit(&harness, "feat/no-pr", c4).await);
+    assert_run_queued(&mut control, no_pr_push).await;
+
+    let main_pr = pull_request_webhook(&harness, "opened", 272, Some("main"), c5, false).await;
+    let main_pr_run = accepted_run_id(&main_pr);
+    let main_push_run = accepted_run_id(&push_commit(&harness, "main", c5).await);
+    assert_ne!(main_pr_run, main_push_run);
+    assert_run_queued(&mut control, main_push_run).await;
+
+    assert_ignored(
+        &pull_request_webhook(&harness, "opened", 273, Some("feat/draft"), c6, true).await,
+    );
+    let draft_branch_push = accepted_run_id(&push_commit(&harness, "feat/draft", c6).await);
+    assert_run_queued(&mut control, draft_branch_push).await;
+
+    assert_ignored(
+        &pull_request_webhook(&harness, "ready_for_review", 273, Some("feat/draft"), c6, false)
+            .await,
+    );
+    assert_ignored(&push_commit(&harness, "feat/draft", c7).await);
+
+    assert_ignored(
+        &pull_request_webhook(&harness, "converted_to_draft", 273, Some("feat/draft"), c7, true)
+            .await,
+    );
+    let back_to_draft_push = accepted_run_id(&push_commit(&harness, "feat/draft", c7).await);
+    assert_run_queued(&mut control, back_to_draft_push).await;
+
+    assert_ignored(&close_pull_request(&harness, 271).await);
+    let after_close_push = accepted_run_id(&push_commit(&harness, "feat/open-pr", c4).await);
+    assert_run_queued(&mut control, after_close_push).await;
+
+    let reopen_pr =
+        pull_request_webhook(&harness, "reopened", 271, Some("feat/open-pr"), c1, false).await;
+    assert_deduplicated(&reopen_pr, pr_run_1);
+    assert_run_queued(&mut control, pr_run_1).await;
+    assert_ignored(&push_commit(&harness, "feat/open-pr", c6).await);
+    let deleted_branch = serde_json::to_vec(&serde_json::json!({
+        "ref": "refs/heads/feat/open-pr",
+        "after": "0000000000000000000000000000000000000000",
+        "deleted": true,
+        "repository": {
+            "id": REPO_ID,
+            "html_url": "https://github.com/lorenzolfm/garimpo",
+            "clone_url": "https://github.com/lorenzolfm/garimpo.git"
+        },
+        "sender": { "login": "lorenzolfm" }
+    }))
+    .unwrap();
+    assert_ignored(&deliver_webhook(&harness, "push", deleted_branch).await);
+    let after_delete_push = accepted_run_id(&push_commit(&harness, "feat/open-pr", c6).await);
+    assert_run_queued(&mut control, after_delete_push).await;
+
+    let runs = control
+        .list_runs(crate::proto::ListRunsRequest {
+            project_id: Some(project_id),
+            limit: Some(50),
+            before_id: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .runs;
+    let c2_runs: Vec<_> = runs.iter().filter(|run| run.head_sha == c2).collect();
+    let c3_runs: Vec<_> = runs.iter().filter(|run| run.head_sha == c3).collect();
+    assert_eq!(c2_runs.len(), 1);
+    assert_eq!(c2_runs[0].id, pr_run_2);
+    assert_eq!(c2_runs[0].ref_name, "refs/pull/271/head");
+    assert_eq!(c3_runs.len(), 1);
+    assert_eq!(c3_runs[0].id, pr_run_3);
+    assert_eq!(c3_runs[0].ref_name, "refs/pull/271/head");
+}
+
+#[tokio::test]
+async fn opening_pr_while_push_run_is_going_cancels_queued_jobs_without_failing_pr() {
+    let harness = WalkingHarness::start(false).await;
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker = WorkerClient::new(channel);
+    assert!(harness.register_garimpo_project(&mut control).await > 0);
+
+    let pairing = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["homelab-2".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = worker
+        .pair(crate::proto::PairRequest {
+            pairing_token: pairing.token,
+            name: "pr-cancel-worker".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 8,
+                memory_mib: 16_384,
+                disk_free_mib: 100_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: true,
+                podman: false,
+                docker: false,
+                attic: false,
+                fuzz: false,
+            }),
+            labels: vec!["homelab-2".to_owned()],
+            max_concurrency: 4,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .bearer_token;
+
+    let sha_pending = "271a000000000000000000000000000000000001";
+    let push_pending =
+        accepted_run_id(&push_commit(&harness, "feat/pending-push", sha_pending).await);
+    wait_for_job_check_run_id(&mut control, push_pending).await;
+    let pr_pending = accepted_run_id(
+        &pull_request_webhook(
+            &harness,
+            "opened",
+            301,
+            Some("feat/pending-push"),
+            sha_pending,
+            false,
+        )
+        .await,
+    );
+    assert_run_superseded(&mut control, push_pending).await;
+
+    let leased_pr_1 = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("PR run job must be leased after pending push was cancelled");
+    assert_eq!(leased_pr_1.run.as_ref().unwrap().id, pr_pending);
+    let pr_1_job_id = leased_pr_1.job.as_ref().unwrap().id;
+    drop(
+        worker
+            .renew_lease(bearer_request(
+                crate::proto::RenewLeaseRequest {
+                    job_id: pr_1_job_id,
+                    lease_id: leased_pr_1.lease_id,
+                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                    mark_running: true,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    drop(
+        worker
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: pr_1_job_id,
+                    lease_id: leased_pr_1.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                        crate::proto::JobSucceededInput { summary_markdown: Some("ok".to_owned()) },
+                    )),
+                    stats: None,
+                    summary_json: None,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+
+    let pending_checks = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let log = harness.mock_state.recorded().await;
+            let pr_all_done = log.iter().any(|req| {
+                req.body["status"] == "completed"
+                    && req.body["name"] == "garimpo / all"
+                    && req.body["details_url"] == format!("{DETAILS_BASE}/runs/{pr_pending}")
+            });
+            let push_all_done = log.iter().any(|req| {
+                req.body["status"] == "completed"
+                    && req.body["name"] == "garimpo (push) / all"
+                    && req.body["details_url"] == format!("{DETAILS_BASE}/runs/{push_pending}")
+            });
+            let push_eval_done = log.iter().any(|req| {
+                req.body["status"] == "completed"
+                    && req.body["name"] == "garimpo (push) / nix-eval"
+                    && req.body["details_url"] == format!("{DETAILS_BASE}/runs/{push_pending}")
+            });
+            if pr_all_done && push_all_done && push_eval_done {
+                return log;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("pending push and PR check runs must all complete");
+    for req in &pending_checks {
+        if req.body["status"] != "completed" {
+            continue;
+        }
+        if req.body["details_url"] == format!("{DETAILS_BASE}/runs/{push_pending}") {
+            assert_eq!(req.body["conclusion"], "neutral", "{req:?}");
+        }
+        if req.body["details_url"] == format!("{DETAILS_BASE}/runs/{pr_pending}") {
+            assert_eq!(req.body["conclusion"], "success", "{req:?}");
+        }
+    }
+
+    let sha_running = "271b000000000000000000000000000000000002";
+    let push_running =
+        accepted_run_id(&push_commit(&harness, "feat/running-push", sha_running).await);
+    let leased_eval = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("leased push eval job");
+    assert_eq!(leased_eval.run.as_ref().unwrap().id, push_running);
+    let eval_job_id = leased_eval.job.as_ref().unwrap().id;
+    drop(
+        worker
+            .renew_lease(bearer_request(
+                crate::proto::RenewLeaseRequest {
+                    job_id: eval_job_id,
+                    lease_id: leased_eval.lease_id,
+                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                    mark_running: true,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    drop(
+        worker
+            .report_eval_jobs(bearer_request(
+                crate::proto::ReportEvalJobsRequest {
+                    eval_job_id,
+                    lease_id: leased_eval.lease_id,
+                    jobs: vec![
+                        crate::proto::NewJobInput {
+                            name: "fast-step".to_owned(),
+                            kind: Some(crate::proto::JobKindInput {
+                                kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                            }),
+                            depends_on: Vec::new(),
+                            required_arch: Some(crate::proto::WorkerArchInput {
+                                arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                            }),
+                            required_labels: vec!["homelab-2".to_owned()],
+                            spec_json: "{}".to_owned(),
+                            max_attempts: Some(1),
+                        },
+                        crate::proto::NewJobInput {
+                            name: "slow-step".to_owned(),
+                            kind: Some(crate::proto::JobKindInput {
+                                kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                            }),
+                            depends_on: Vec::new(),
+                            required_arch: Some(crate::proto::WorkerArchInput {
+                                arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                            }),
+                            required_labels: vec!["homelab-2".to_owned()],
+                            spec_json: "{}".to_owned(),
+                            max_attempts: Some(1),
+                        },
+                    ],
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    drop(
+        worker
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: eval_job_id,
+                    lease_id: leased_eval.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                        crate::proto::JobSucceededInput { summary_markdown: Some("ok".to_owned()) },
+                    )),
+                    stats: None,
+                    summary_json: None,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    let leased_fast = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("leased first fanned-out job");
+    let fast_job_id = leased_fast.job.as_ref().unwrap().id;
+    drop(
+        worker
+            .renew_lease(bearer_request(
+                crate::proto::RenewLeaseRequest {
+                    job_id: fast_job_id,
+                    lease_id: leased_fast.lease_id,
+                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                    mark_running: true,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let run = control
+                .get_run(crate::proto::GetRunRequest { run_id: push_running })
+                .await
+                .unwrap()
+                .into_inner();
+            let all_have_ids = run.jobs.iter().all(|job| job.github_check_run_id.is_some());
+            if all_have_ids {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("push jobs created GitHub check runs before PR opened");
+
+    let pr_running = accepted_run_id(
+        &pull_request_webhook(
+            &harness,
+            "opened",
+            302,
+            Some("feat/running-push"),
+            sha_running,
+            false,
+        )
+        .await,
+    );
+    let mid_push = control
+        .get_run(crate::proto::GetRunRequest { run_id: push_running })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(mid_push.run.as_ref().unwrap().state(), crate::proto::RunState::Running);
+    let slow_job = mid_push.jobs.iter().find(|job| job.name == "slow-step").unwrap();
+    assert_eq!(slow_job.state(), crate::proto::JobState::Cancelled);
+    let fast_job = mid_push.jobs.iter().find(|job| job.name == "fast-step").unwrap();
+    assert_eq!(fast_job.state(), crate::proto::JobState::Running);
+
+    drop(
+        worker
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: fast_job_id,
+                    lease_id: leased_fast.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                        crate::proto::JobSucceededInput { summary_markdown: Some("ok".to_owned()) },
+                    )),
+                    stats: None,
+                    summary_json: None,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    let finished_push = control
+        .get_run(crate::proto::GetRunRequest { run_id: push_running })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(finished_push.run.as_ref().unwrap().state(), crate::proto::RunState::Cancelled);
+    assert_eq!(
+        finished_push.run.as_ref().unwrap().cancel_reason(),
+        crate::proto::RunCancelReason::Superseded
+    );
+
+    let leased_pr_2 = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("PR run job must be leased");
+    assert_eq!(leased_pr_2.run.as_ref().unwrap().id, pr_running);
+    let pr_2_job_id = leased_pr_2.job.as_ref().unwrap().id;
+    drop(
+        worker
+            .renew_lease(bearer_request(
+                crate::proto::RenewLeaseRequest {
+                    job_id: pr_2_job_id,
+                    lease_id: leased_pr_2.lease_id,
+                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                    mark_running: true,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    drop(
+        worker
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: pr_2_job_id,
+                    lease_id: leased_pr_2.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                        crate::proto::JobSucceededInput { summary_markdown: Some("ok".to_owned()) },
+                    )),
+                    stats: None,
+                    summary_json: None,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+
+    let all_recorded = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let log = harness.mock_state.recorded().await;
+            let pr_all_done = log.iter().any(|req| {
+                req.body["status"] == "completed"
+                    && req.body["name"] == "garimpo / all"
+                    && req.body["details_url"] == format!("{DETAILS_BASE}/runs/{pr_running}")
+            });
+            let push_all_done = log.iter().any(|req| {
+                req.body["status"] == "completed"
+                    && req.body["name"] == "garimpo (push) / all"
+                    && req.body["details_url"] == format!("{DETAILS_BASE}/runs/{push_running}")
+            });
+            let push_slow_done = log.iter().any(|req| {
+                req.body["status"] == "completed"
+                    && req.body["name"] == "garimpo (push) / slow-step"
+                    && req.body["details_url"] == format!("{DETAILS_BASE}/runs/{push_running}")
+            });
+            if pr_all_done && push_all_done && push_slow_done {
+                return log;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("running push and PR check runs must all complete");
+    for req in &all_recorded {
+        if req.body["status"] != "completed" {
+            continue;
+        }
+        let conclusion = req.body["conclusion"].as_str().unwrap();
+        assert!(
+            matches!(conclusion, "success" | "neutral"),
+            "PR with green garimpo / all must have no failed/cancelled push check: {req:?}"
+        );
+    }
+
+    let sha_eval = "271c000000000000000000000000000000000003";
+    let push_eval = accepted_run_id(&push_commit(&harness, "feat/eval-push", sha_eval).await);
+    let leased_eval_3 = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("leased push eval job 3");
+    assert_eq!(leased_eval_3.run.as_ref().unwrap().id, push_eval);
+    let eval_3_job_id = leased_eval_3.job.as_ref().unwrap().id;
+    drop(
+        worker
+            .renew_lease(bearer_request(
+                crate::proto::RenewLeaseRequest {
+                    job_id: eval_3_job_id,
+                    lease_id: leased_eval_3.lease_id,
+                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                    mark_running: true,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    let pr_eval = accepted_run_id(
+        &pull_request_webhook(&harness, "opened", 303, Some("feat/eval-push"), sha_eval, false)
+            .await,
+    );
+    let fanout = worker
+        .report_eval_jobs(bearer_request(
+            crate::proto::ReportEvalJobsRequest {
+                eval_job_id: eval_3_job_id,
+                lease_id: leased_eval_3.lease_id,
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "skipped-after-pr".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: vec!["homelab-2".to_owned()],
+                    spec_json: "{}".to_owned(),
+                    max_attempts: Some(1),
+                }],
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(fanout.jobs.is_empty(), "superseded push eval must not queue new jobs: {fanout:?}");
+    drop(
+        worker
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: eval_3_job_id,
+                    lease_id: leased_eval_3.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                        crate::proto::JobSucceededInput { summary_markdown: Some("ok".to_owned()) },
+                    )),
+                    stats: None,
+                    summary_json: None,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    let finished_eval_push = control
+        .get_run(crate::proto::GetRunRequest { run_id: push_eval })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(finished_eval_push.run.as_ref().unwrap().state(), crate::proto::RunState::Cancelled);
+    assert_eq!(finished_eval_push.jobs.len(), 1);
+    assert_run_queued(&mut control, pr_eval).await;
+
+    let sha_in_flight_fail = "271d000000000000000000000000000000000004";
+    let push_fail =
+        accepted_run_id(&push_commit(&harness, "feat/in-flight-fail", sha_in_flight_fail).await);
+    wait_for_job_check_run_id(&mut control, push_fail).await;
+    let leased_fail = loop {
+        let assignment = worker
+            .lease_job(bearer_request(
+                crate::proto::LeaseJobRequest {
+                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .assignment
+            .expect("leased job");
+        if assignment.run.as_ref().unwrap().id == push_fail {
+            break assignment;
+        }
+        let other_job = assignment.job.as_ref().unwrap().id;
+        drop(
+            worker
+                .renew_lease(bearer_request(
+                    crate::proto::RenewLeaseRequest {
+                        job_id: other_job,
+                        lease_id: assignment.lease_id,
+                        lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                        mark_running: true,
+                    },
+                    &bearer,
+                ))
+                .await
+                .unwrap(),
+        );
+        drop(
+            worker
+                .complete_job(bearer_request(
+                    crate::proto::CompleteJobRequest {
+                        job_id: other_job,
+                        lease_id: assignment.lease_id,
+                        outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                            crate::proto::JobSucceededInput {
+                                summary_markdown: Some("ok".to_owned()),
+                            },
+                        )),
+                        stats: None,
+                        summary_json: None,
+                    },
+                    &bearer,
+                ))
+                .await
+                .unwrap(),
+        );
+    };
+    let fail_job_id = leased_fail.job.as_ref().unwrap().id;
+    drop(
+        worker
+            .renew_lease(bearer_request(
+                crate::proto::RenewLeaseRequest {
+                    job_id: fail_job_id,
+                    lease_id: leased_fail.lease_id,
+                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                    mark_running: true,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    let pr_green = accepted_run_id(
+        &pull_request_webhook(
+            &harness,
+            "opened",
+            304,
+            Some("feat/in-flight-fail"),
+            sha_in_flight_fail,
+            false,
+        )
+        .await,
+    );
+    drop(
+        worker
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: fail_job_id,
+                    lease_id: leased_fail.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Failed(
+                        crate::proto::JobFailedInput {
+                            exit_code: Some(1),
+                            summary_markdown: Some("network outage".to_owned()),
+                        },
+                    )),
+                    stats: None,
+                    summary_json: None,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    let leased_pr_green = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("leased green PR job");
+    assert_eq!(leased_pr_green.run.as_ref().unwrap().id, pr_green);
+    let pr_green_job = leased_pr_green.job.as_ref().unwrap().id;
+    drop(
+        worker
+            .renew_lease(bearer_request(
+                crate::proto::RenewLeaseRequest {
+                    job_id: pr_green_job,
+                    lease_id: leased_pr_green.lease_id,
+                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                    mark_running: true,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    drop(
+        worker
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: pr_green_job,
+                    lease_id: leased_pr_green.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                        crate::proto::JobSucceededInput { summary_markdown: Some("ok".to_owned()) },
+                    )),
+                    stats: None,
+                    summary_json: None,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    let final_checks = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let log = harness.mock_state.recorded().await;
+            let pr_done = log.iter().any(|req| {
+                req.body["status"] == "completed"
+                    && req.body["name"] == "garimpo / all"
+                    && req.body["details_url"] == format!("{DETAILS_BASE}/runs/{pr_green}")
+            });
+            let push_done = log.iter().any(|req| {
+                req.body["status"] == "completed"
+                    && req.body["name"] == "garimpo (push) / all"
+                    && req.body["details_url"] == format!("{DETAILS_BASE}/runs/{push_fail}")
+            });
+            if pr_done && push_done {
+                return log;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("green PR and neutralized failed push checks must complete");
+    for req in &final_checks {
+        if req.body["status"] != "completed" {
+            continue;
+        }
+        if req.body["details_url"] == format!("{DETAILS_BASE}/runs/{push_fail}") {
+            assert_eq!(req.body["conclusion"], "neutral", "{req:?}");
+        }
+        if req.body["details_url"] == format!("{DETAILS_BASE}/runs/{pr_green}") {
+            assert_eq!(req.body["conclusion"], "success", "{req:?}");
+        }
+    }
+
+    let sha_pre_failed = "271e000000000000000000000000000000000005";
+    let push_pre_failed =
+        accepted_run_id(&push_commit(&harness, "feat/pre-failed-job", sha_pre_failed).await);
+    let leased_eval_5 = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("leased push eval job 5");
+    assert_eq!(leased_eval_5.run.as_ref().unwrap().id, push_pre_failed);
+    let eval_5_job_id = leased_eval_5.job.as_ref().unwrap().id;
+    drop(
+        worker
+            .renew_lease(bearer_request(
+                crate::proto::RenewLeaseRequest {
+                    job_id: eval_5_job_id,
+                    lease_id: leased_eval_5.lease_id,
+                    lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                    mark_running: true,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    drop(
+        worker
+            .report_eval_jobs(bearer_request(
+                crate::proto::ReportEvalJobsRequest {
+                    eval_job_id: eval_5_job_id,
+                    lease_id: leased_eval_5.lease_id,
+                    jobs: vec![
+                        crate::proto::NewJobInput {
+                            name: "failed-early".to_owned(),
+                            kind: Some(crate::proto::JobKindInput {
+                                kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                            }),
+                            depends_on: Vec::new(),
+                            required_arch: Some(crate::proto::WorkerArchInput {
+                                arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                            }),
+                            required_labels: vec!["homelab-2".to_owned()],
+                            spec_json: "{}".to_owned(),
+                            max_attempts: Some(1),
+                        },
+                        crate::proto::NewJobInput {
+                            name: "still-running".to_owned(),
+                            kind: Some(crate::proto::JobKindInput {
+                                kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                            }),
+                            depends_on: Vec::new(),
+                            required_arch: Some(crate::proto::WorkerArchInput {
+                                arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                            }),
+                            required_labels: vec!["homelab-2".to_owned()],
+                            spec_json: "{}".to_owned(),
+                            max_attempts: Some(1),
+                        },
+                    ],
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    drop(
+        worker
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: eval_5_job_id,
+                    lease_id: leased_eval_5.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                        crate::proto::JobSucceededInput { summary_markdown: Some("ok".to_owned()) },
+                    )),
+                    stats: None,
+                    summary_json: None,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    let leased_early = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("leased failed-early");
+    let leased_running_5 = worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("leased still-running");
+    let early_job_id = leased_early.job.as_ref().unwrap().id;
+    assert_eq!(leased_early.job.as_ref().unwrap().name, "failed-early");
+    let running_5_job_id = leased_running_5.job.as_ref().unwrap().id;
+    assert_eq!(leased_running_5.job.as_ref().unwrap().name, "still-running");
+    for (job_id, lease_id) in
+        [(early_job_id, leased_early.lease_id), (running_5_job_id, leased_running_5.lease_id)]
+    {
+        drop(
+            worker
+                .renew_lease(bearer_request(
+                    crate::proto::RenewLeaseRequest {
+                        job_id,
+                        lease_id,
+                        lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                        mark_running: true,
+                    },
+                    &bearer,
+                ))
+                .await
+                .unwrap(),
+        );
+    }
+    drop(
+        worker
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: early_job_id,
+                    lease_id: leased_early.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Failed(
+                        crate::proto::JobFailedInput {
+                            exit_code: Some(1),
+                            summary_markdown: Some("failed before PR".to_owned()),
+                        },
+                    )),
+                    stats: None,
+                    summary_json: None,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let log = harness.mock_state.recorded().await;
+            let posted_failure = log.iter().any(|req| {
+                req.body["status"] == "completed"
+                    && req.body["conclusion"] == "failure"
+                    && req.body["name"] == "garimpo (push) / failed-early"
+                    && req.body["details_url"] == format!("{DETAILS_BASE}/runs/{push_pre_failed}")
+            });
+            if posted_failure {
+                let run = control
+                    .get_run(crate::proto::GetRunRequest { run_id: push_pre_failed })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                let persisted = run
+                    .jobs
+                    .iter()
+                    .any(|job| job.name == "failed-early" && job.github_check_run_id.is_some());
+                if persisted {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("early failed job must post failure check run before PR opens");
+
+    let pr_pre_failed = accepted_run_id(
+        &pull_request_webhook(
+            &harness,
+            "opened",
+            305,
+            Some("feat/pre-failed-job"),
+            sha_pre_failed,
+            false,
+        )
+        .await,
+    );
+    assert!(pr_pre_failed > 0);
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let log = harness.mock_state.recorded().await;
+            let neutralized = log.iter().any(|req| {
+                req.method == "PATCH"
+                    && req.body["status"] == "completed"
+                    && req.body["conclusion"] == "neutral"
+                    && req.body["name"] == "garimpo (push) / failed-early"
+                    && req.body["details_url"] == format!("{DETAILS_BASE}/runs/{push_pre_failed}")
+            });
+            if neutralized {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("opening PR must immediately neutralize already-failed job in active push run");
 }
 
 #[tokio::test(flavor = "multi_thread")]

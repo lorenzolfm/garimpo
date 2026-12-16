@@ -282,6 +282,10 @@ pub mod sql_types {
     pub struct RunCancelReason;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "run_priority"))]
+    pub struct RunPriority;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "run_state"))]
     pub struct RunState;
 
@@ -638,6 +642,24 @@ diesel::table! {
         enabled -> Bool,
         changed_at -> Timestamptz,
         changed_by_admin_user_id -> Int4,
+    }
+}
+
+diesel::table! {
+    github_covered_push_runs (push_run_id) {
+        push_run_id -> Int8,
+        pr_run_id -> Int8,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::PositiveInteger;
+
+    github_open_pull_requests (project_id, pr_number) {
+        project_id -> Int8,
+        pr_number -> PositiveInteger,
+        head_ref -> Text,
     }
 }
 
@@ -1017,6 +1039,7 @@ diesel::table! {
     use super::sql_types::RunState;
     use super::sql_types::RunCancelReason;
     use super::sql_types::PositiveBigint;
+    use super::sql_types::RunPriority;
 
     runs (id) {
         id -> Int8,
@@ -1037,6 +1060,7 @@ diesel::table! {
         updated_at -> Timestamptz,
         root_flake_has_x86_64_linux_checks -> Nullable<Bool>,
         github_check_run_id -> Nullable<PositiveBigint>,
+        priority -> RunPriority,
     }
 }
 
@@ -1247,6 +1271,7 @@ diesel::joinable!(admin_user_totps -> admin_user_totp_enrolments (enrolment_id))
 diesel::joinable!(admin_user_totps -> admin_users (admin_user_id));
 diesel::joinable!(cron_runs -> crons (key));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
+diesel::joinable!(github_open_pull_requests -> projects (project_id));
 diesel::joinable!(github_ref_heads -> projects (project_id));
 diesel::joinable!(github_run_refs -> runs (run_id));
 diesel::joinable!(insights -> projects (project_id));
