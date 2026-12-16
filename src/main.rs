@@ -98,6 +98,13 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 .await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
+            crate::commands::WorkerCommand::Update(args),
+        )) => {
+            crate::commands::admin_worker_update(crate::environment::Settings::read()?, args)
+                .await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
         crate::commands::Command::Admin(crate::commands::AdminCommand::Insight(command)) => {
             crate::commands::admin_insight(crate::environment::Settings::read()?, command).await?;
             Ok(std::process::ExitCode::SUCCESS)
