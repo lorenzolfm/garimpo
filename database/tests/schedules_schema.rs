@@ -459,3 +459,175 @@ async fn admin_logs_accepts_schedules_service_methods_and_refuses_other_public_s
         )),
     );
 }
+
+#[tokio::test]
+async fn store_enforces_single_active_per_unit_cross_project_agreement_and_finite_timestamps() {
+    let (_db, client) = setup().await.unwrap();
+    client.batch_execute(RUN_SQL).await.unwrap();
+    client
+        .batch_execute(
+            "INSERT INTO projects (
+               public_id, slug, github_owner, github_repo, default_branch, visibility,
+               trusted_authors_only, trusted_authors, allow_forks, default_labels,
+               enabled, created_at, updated_at
+             ) VALUES (
+               '019a0000-0000-7000-8000-000000000091', 'other-demo', 'lorenzolfm', 'other-demo',
+               'main', 'public', FALSE, ARRAY[]::TEXT[], FALSE, ARRAY[]::TEXT[],
+               TRUE, '2026-12-16 00:00:00+00', '2026-12-16 00:00:00+00'
+             );
+             INSERT INTO runs (
+               public_id, project_id, trigger_event, ref_name, head_sha, actor, state,
+               version, created_at, started_at, updated_at
+             ) VALUES (
+               '019a0000-0000-7000-8000-000000000092',
+               (SELECT id FROM projects WHERE slug = 'sched-demo'),
+               'schedule', 'refs/heads/main', '0123456789abcdef0123456789abcdef01234567',
+               'garimpo[bot]', 'running', 1,
+               '2026-12-16 08:00:00+00', '2026-12-16 08:00:00+00', '2026-12-16 08:00:00+00'
+             );
+             INSERT INTO runs (
+               public_id, project_id, trigger_event, ref_name, head_sha, actor, state,
+               version, created_at, started_at, updated_at
+             ) VALUES (
+               '019a0000-0000-7000-8000-000000000093',
+               (SELECT id FROM projects WHERE slug = 'other-demo'),
+               'schedule', 'refs/heads/main', '0123456789abcdef0123456789abcdef01234567',
+               'garimpo[bot]', 'running', 1,
+               '2026-12-16 08:00:00+00', '2026-12-16 08:00:00+00', '2026-12-16 08:00:00+00'
+             );
+             INSERT INTO schedules (
+               public_id, project_id, kind, capacity_unit, days_of_week,
+               start_minute_of_day, time_zone, duration_seconds, enabled, created_at, updated_at
+             ) VALUES (
+               '019a0000-0000-7000-8000-000000000094',
+               (SELECT id FROM projects WHERE slug = 'sched-demo'),
+               'fuzz', 'unit-strict', 127, 60, 'UTC', 3600, TRUE,
+               '2026-12-16 00:00:00+00', '2026-12-16 00:00:00+00'
+             );",
+        )
+        .await
+        .unwrap();
+
+    let bad_duration = client
+        .batch_execute("SELECT 86401::schedule_duration_seconds")
+        .await
+        .map_err(|error| error.as_db_error().map(|db| db.code().clone()));
+    assert_eq!(bad_duration, Err(Some(tokio_postgres::error::SqlState::CHECK_VIOLATION)));
+
+    let infinite_ts = client
+        .batch_execute(
+            "INSERT INTO schedules (
+               public_id, project_id, kind, capacity_unit, days_of_week,
+               start_minute_of_day, time_zone, duration_seconds, enabled, created_at, updated_at
+             ) VALUES (
+               '019a0000-0000-7000-8000-000000000095',
+               (SELECT id FROM projects WHERE slug = 'sched-demo'),
+               'fuzz', 'unit-strict', 127, 60, 'UTC', 3600, TRUE,
+               '2026-12-16 00:00:00+00', 'infinity'
+             )",
+        )
+        .await;
+    assert_eq!(
+        db_error(&infinite_ts),
+        Some((
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("schedules_timestamps_ordered".to_owned()),
+        )),
+    );
+
+    let wrong_schedule_project = client
+        .batch_execute(
+            "INSERT INTO slots (
+               public_id, schedule_id, schedule_date, project_id, kind, capacity_unit,
+               starts_at, ends_at, status, created_at, updated_at
+             ) VALUES (
+               '019a0000-0000-7000-8000-000000000096',
+               (SELECT id FROM schedules WHERE public_id = '019a0000-0000-7000-8000-000000000094'),
+               DATE '2026-12-17',
+               (SELECT id FROM projects WHERE slug = 'other-demo'),
+               'fuzz', 'unit-strict',
+               '2026-12-17 01:00:00+00', '2026-12-17 02:00:00+00',
+               'scheduled', '2026-12-16 00:00:00+00', '2026-12-16 00:00:00+00'
+             )",
+        )
+        .await;
+    assert_eq!(
+        db_error(&wrong_schedule_project),
+        Some((
+            tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
+            Some("slots_schedule_same_project".to_owned()),
+        )),
+    );
+
+    client
+        .batch_execute(
+            "INSERT INTO slots (
+               public_id, project_id, kind, capacity_unit,
+               starts_at, ends_at, status, created_at, updated_at
+             ) VALUES
+             (
+               '019a0000-0000-7000-8000-000000000097',
+               (SELECT id FROM projects WHERE slug = 'sched-demo'),
+               'fuzz', 'unit-strict',
+               '2026-12-17 04:00:00+00', '2026-12-17 08:00:00+00',
+               'scheduled', '2026-12-16 00:00:00+00', '2026-12-16 00:00:00+00'
+             ),
+             (
+               '019a0000-0000-7000-8000-000000000098',
+               (SELECT id FROM projects WHERE slug = 'sched-demo'),
+               'fuzz', 'unit-strict',
+               '2026-12-17 08:00:00+00', '2026-12-17 12:00:00+00',
+               'scheduled', '2026-12-16 00:00:00+00', '2026-12-16 00:00:00+00'
+             );",
+        )
+        .await
+        .unwrap();
+
+    let wrong_run_project = client
+        .batch_execute(
+            "UPDATE slots
+             SET status = 'active',
+                 run_id = (SELECT id FROM runs
+                           WHERE public_id = '019a0000-0000-7000-8000-000000000093'),
+                 updated_at = '2026-12-17 04:00:00+00'
+             WHERE public_id = '019a0000-0000-7000-8000-000000000097'",
+        )
+        .await;
+    assert_eq!(
+        db_error(&wrong_run_project),
+        Some((
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("slots_run_matches_project".to_owned()),
+        )),
+    );
+
+    client
+        .batch_execute(
+            "UPDATE slots
+             SET status = 'active',
+                 run_id = (SELECT id FROM runs
+                           WHERE public_id = '019a0000-0000-7000-8000-000000000002'),
+                 updated_at = '2026-12-17 04:00:00+00'
+             WHERE public_id = '019a0000-0000-7000-8000-000000000097'",
+        )
+        .await
+        .unwrap();
+
+    let second_active = client
+        .batch_execute(
+            "UPDATE slots
+             SET status = 'active',
+                 run_id = (SELECT id FROM runs
+                           WHERE public_id = '019a0000-0000-7000-8000-000000000092'),
+                 updated_at = '2026-12-17 08:00:00+00'
+             WHERE public_id = '019a0000-0000-7000-8000-000000000098'",
+        )
+        .await;
+    assert_eq!(
+        db_error(&second_active),
+        Some((
+            tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+            Some("slots_one_active_per_capacity_unit".to_owned()),
+        )),
+    );
+}

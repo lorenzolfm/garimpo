@@ -290,6 +290,10 @@ pub mod sql_types {
     pub struct RunTriggerEvent;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "schedule_duration_seconds"))]
+    pub struct ScheduleDurationSeconds;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "sealed_admin_log"))]
     pub struct SealedAdminLog;
 
@@ -1044,7 +1048,7 @@ diesel::table! {
     use super::sql_types::DaysOfWeekMask;
     use super::sql_types::MinuteOfDay;
     use super::sql_types::IanaTimeZone;
-    use super::sql_types::PositiveInteger;
+    use super::sql_types::ScheduleDurationSeconds;
 
     schedules (id) {
         id -> Int8,
@@ -1055,7 +1059,7 @@ diesel::table! {
         days_of_week -> DaysOfWeekMask,
         start_minute_of_day -> MinuteOfDay,
         time_zone -> IanaTimeZone,
-        duration_seconds -> PositiveInteger,
+        duration_seconds -> ScheduleDurationSeconds,
         enabled -> Bool,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
@@ -1261,5 +1265,4 @@ diesel::joinable!(sentinel_actions -> sentinel_findings (fingerprint));
 diesel::joinable!(sentinel_sightings -> sentinel_findings (fingerprint));
 diesel::joinable!(slots -> projects (project_id));
 diesel::joinable!(slots -> runs (run_id));
-diesel::joinable!(slots -> schedules (schedule_id));
 diesel::joinable!(targets -> projects (project_id));

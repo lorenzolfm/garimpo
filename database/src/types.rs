@@ -100,6 +100,8 @@ pub use self::schedules::MINUTE_OF_DAY_MAX;
 pub use self::schedules::MINUTE_OF_DAY_MIN;
 pub use self::schedules::MinuteOfDay;
 pub use self::schedules::SCHEDULE_DURATION_SECONDS_MAX;
+pub use self::schedules::SCHEDULE_DURATION_SECONDS_MIN;
+pub use self::schedules::ScheduleDurationSeconds;
 pub use self::schedules::ScheduleValueError;
 pub use self::schedules::SlotStatus;
 pub use self::slug::ProjectSlug;

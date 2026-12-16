@@ -3,6 +3,12 @@ pub(crate) struct Schedules {
 }
 
 const NANOS_PER_SECOND: i32 = 1_000_000_000;
+const NANOS_PER_MICROSECOND: i32 = 1_000;
+const PROTO_TIMESTAMP_SECONDS_MIN: i64 = -62_135_596_800;
+const PROTO_TIMESTAMP_SECONDS_MAX: i64 = 253_402_300_799;
+
+const _: () = assert!(NANOS_PER_SECOND % NANOS_PER_MICROSECOND == 0);
+const _: () = assert!(PROTO_TIMESTAMP_SECONDS_MIN < PROTO_TIMESTAMP_SECONDS_MAX);
 
 fn proto_batch_kind(kind: database::types::BatchKind) -> i32 {
     match kind {
@@ -36,8 +42,8 @@ const fn proto_days_of_week(mask: database::types::DaysOfWeekMask) -> crate::pro
 fn proto_schedule(view: &features::schedules::ScheduleView) -> crate::proto::Schedule {
     let start_minute_of_day = u32::try_from(view.schedule.start_minute_of_day.get())
         .unwrap_or_else(|_| unreachable!("MinuteOfDay is non-negative and fits in u32"));
-    let duration_seconds = u32::try_from(*view.schedule.duration_seconds)
-        .unwrap_or_else(|_| unreachable!("PositiveInteger is positive and fits in u32"));
+    let duration_seconds = u32::try_from(view.schedule.duration_seconds.get())
+        .unwrap_or_else(|_| unreachable!("ScheduleDurationSeconds is positive and fits in u32"));
     crate::proto::Schedule {
         public_id: view.schedule.public_id.to_string(),
         project_public_id: view.project_public_id.to_string(),
@@ -125,11 +131,13 @@ fn parse_minute_of_day(raw: u32) -> Result<database::types::MinuteOfDay, tonic::
         .map_err(|error| tonic::Status::invalid_argument(format!("start_minute_of_day: {error}")))
 }
 
-fn parse_duration_seconds(raw: u32) -> Result<database::types::PositiveInteger, tonic::Status> {
+fn parse_duration_seconds(
+    raw: u32,
+) -> Result<database::types::ScheduleDurationSeconds, tonic::Status> {
     let narrow = i32::try_from(raw).map_err(|_| {
-        tonic::Status::invalid_argument("duration_seconds: exceeds maximum allowed duration")
+        tonic::Status::invalid_argument("duration_seconds: exceeds 24 hours maximum for a schedule")
     })?;
-    database::types::PositiveInteger::try_from(narrow)
+    database::types::ScheduleDurationSeconds::new(narrow)
         .map_err(|error| tonic::Status::invalid_argument(format!("duration_seconds: {error}")))
 }
 
@@ -147,12 +155,18 @@ fn parse_timestamp(
     field: &'static str,
     timestamp: prost_types::Timestamp,
 ) -> Result<time::OffsetDateTime, tonic::Status> {
+    if timestamp.seconds < PROTO_TIMESTAMP_SECONDS_MIN
+        || timestamp.seconds > PROTO_TIMESTAMP_SECONDS_MAX
+    {
+        return Err(tonic::Status::invalid_argument(format!("{field}: timestamp out of range")));
+    }
     if timestamp.nanos < 0 || timestamp.nanos >= NANOS_PER_SECOND {
         return Err(tonic::Status::invalid_argument(format!("{field}: nanoseconds out of range")));
     }
+    let truncated_nanos = timestamp.nanos - (timestamp.nanos % NANOS_PER_MICROSECOND);
     let total_nanos = i128::from(timestamp.seconds)
         .checked_mul(i128::from(NANOS_PER_SECOND))
-        .and_then(|seconds| seconds.checked_add(i128::from(timestamp.nanos)))
+        .and_then(|seconds| seconds.checked_add(i128::from(truncated_nanos)))
         .ok_or_else(|| tonic::Status::invalid_argument(format!("{field}: timestamp overflow")))?;
     time::OffsetDateTime::from_unix_timestamp_nanos(total_nanos)
         .map_err(|_| tonic::Status::invalid_argument(format!("{field}: timestamp out of range")))
@@ -185,11 +199,19 @@ fn schedule_method(rpc_name: &'static str) -> database::queries::admin_logs::Met
 }
 
 fn serialize_audit_body(value: &serde_json::Value) -> Vec<u8> {
-    let mut bytes = serde_json::to_vec(value).unwrap_or_default();
-    if bytes.len() > features::admin_logs::BODY_BYTES_MAX {
-        bytes.truncate(features::admin_logs::BODY_BYTES_MAX);
+    let bytes = serde_json::to_vec(value)
+        .unwrap_or_else(|error| unreachable!("serde_json::Value serialization failed: {error}"));
+    if bytes.len() <= features::admin_logs::BODY_BYTES_MAX {
+        return bytes;
     }
-    bytes
+    let summary = serde_json::json!({
+        "truncated": true,
+        "original_bytes": bytes.len(),
+    });
+    let summary_bytes = serde_json::to_vec(&summary)
+        .unwrap_or_else(|error| unreachable!("truncated summary JSON failed: {error}"));
+    assert!(summary_bytes.len() <= features::admin_logs::BODY_BYTES_MAX);
+    summary_bytes
 }
 
 impl Schedules {
@@ -380,11 +402,6 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
                 features::schedules::CreateScheduleOutcome::InvalidTimeZone => {
                     Err(tonic::Status::invalid_argument("time_zone: unknown IANA time zone"))
                 },
-                features::schedules::CreateScheduleOutcome::DurationTooLong => {
-                    Err(tonic::Status::invalid_argument(
-                        "duration_seconds: exceeds 24 hours maximum for a schedule",
-                    ))
-                },
                 features::schedules::CreateScheduleOutcome::Conflict(conflict) => {
                     Err(conflict_status(&conflict))
                 },
@@ -450,13 +467,11 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
                 features::schedules::UpdateScheduleOutcome::NotFound => {
                     Err(tonic::Status::not_found("schedule not found"))
                 },
+                features::schedules::UpdateScheduleOutcome::ProjectDisabled => {
+                    Err(tonic::Status::failed_precondition("project is disabled"))
+                },
                 features::schedules::UpdateScheduleOutcome::InvalidTimeZone => {
                     Err(tonic::Status::invalid_argument("time_zone: unknown IANA time zone"))
-                },
-                features::schedules::UpdateScheduleOutcome::DurationTooLong => {
-                    Err(tonic::Status::invalid_argument(
-                        "duration_seconds: exceeds 24 hours maximum for a schedule",
-                    ))
                 },
                 features::schedules::UpdateScheduleOutcome::Conflict(conflict) => {
                     Err(conflict_status(&conflict))
@@ -494,6 +509,9 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
                 features::schedules::SetScheduleEnabledOutcome::NotFound => {
                     Err(tonic::Status::not_found("schedule not found"))
                 },
+                features::schedules::SetScheduleEnabledOutcome::ProjectDisabled => {
+                    Err(tonic::Status::failed_precondition("project is disabled"))
+                },
                 features::schedules::SetScheduleEnabledOutcome::Conflict(conflict) => {
                     Err(conflict_status(&conflict))
                 },
@@ -509,16 +527,8 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         let req = request.into_inner();
         let range_start = parse_timestamp("range_start", req.range_start)?;
         let range_end = parse_timestamp("range_end", req.range_end)?;
-        if range_end <= range_start {
-            return Err(tonic::Status::invalid_argument(
-                "range_end: must be strictly after range_start",
-            ));
-        }
-        if range_end - range_start > features::schedules::LIST_SLOTS_RANGE_MAX {
-            return Err(tonic::Status::invalid_argument(
-                "range_end: date range must not exceed 90 days",
-            ));
-        }
+        let range = features::schedules::SlotRange::new(range_start, range_end)
+            .map_err(|error| tonic::Status::invalid_argument(format!("range_end: {error}")))?;
         let project_public_id = req
             .project_public_id
             .as_deref()
@@ -532,8 +542,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         let outcome = features::schedules::list_slots(
             &self.state.database,
             features::schedules::ListSlotsRequest {
-                range_start,
-                range_end,
+                range,
                 project_public_id,
                 capacity_unit,
                 exclude_cancelled: req.exclude_cancelled,

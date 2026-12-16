@@ -373,3 +373,43 @@ async fn concurrent_overlapping_book_slot_rpcs_refuse_the_loser() {
         .count();
     assert_eq!((ok_count, conflict_count), (1, 1), "unexpected race outcomes: {outcomes:?}");
 }
+
+#[tokio::test]
+async fn sub_microsecond_window_and_out_of_range_timestamps_return_invalid_argument() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let project = setup_project(&served.grpc_url).await;
+    let (_ended, admin_token) = create_admin_session(&served).await;
+    let mut client = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
+
+    let look = served.look().await.unwrap();
+    let now_secs: i64 =
+        look.query_one("SELECT extract(epoch FROM now())::bigint", &[]).await.unwrap().get(0);
+
+    let sub_micro = client
+        .book_slot(with_bearer(
+            crate::proto::BookSlotRequest {
+                project_public_id: project.public_id.clone(),
+                kind: Some(fuzz_choice()),
+                capacity_unit: "worker-submicro".to_owned(),
+                starts_at: Some(prost_types::Timestamp { seconds: now_secs + 3600, nanos: 0 }),
+                ends_at: Some(prost_types::Timestamp { seconds: now_secs + 3600, nanos: 100 }),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(sub_micro.code(), tonic::Code::InvalidArgument);
+
+    let out_of_range = client
+        .list_slots(crate::proto::ListSlotsRequest {
+            range_start: Some(prost_types::Timestamp { seconds: -200_000_000_000, nanos: 0 }),
+            range_end: Some(prost_types::Timestamp { seconds: -199_999_996_400, nanos: 0 }),
+            project_public_id: None,
+            capacity_unit: None,
+            exclude_cancelled: false,
+            limit: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(out_of_range.code(), tonic::Code::InvalidArgument);
+}

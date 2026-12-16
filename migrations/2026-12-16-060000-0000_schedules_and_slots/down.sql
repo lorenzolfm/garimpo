@@ -1,7 +1,11 @@
 DROP INDEX slots_status_starts_idx;
+DROP INDEX slots_one_active_per_capacity_unit;
 DROP INDEX slots_active_unit_window_idx;
 DROP INDEX slots_project_window_idx;
 DROP INDEX slots_window_idx;
+
+DROP TRIGGER slots_run_matches_project ON slots;
+DROP FUNCTION slots_run_matches_project();
 
 DROP TRIGGER slots_no_truncate ON slots;
 DROP TRIGGER slots_delete_only_scheduled_from_schedule ON slots;
@@ -38,6 +42,7 @@ ALTER DOMAIN admin_method
     VALUE ~ '^/garimpo\.admin\.v1\.AdminService/[A-Z][A-Za-z0-9]{0,63}$'
   );
 
+DROP DOMAIN schedule_duration_seconds;
 DROP DOMAIN minute_of_day;
 DROP DOMAIN days_of_week_mask;
 DROP DOMAIN iana_time_zone;

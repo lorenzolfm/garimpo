@@ -4,6 +4,8 @@ use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
+pair_not_equal!(crate::schema::schedules::table, crate::schema::projects::table);
+
 pub const SCHEDULES_LIMIT_MAX: u16 = 256;
 pub const SLOTS_LIST_LIMIT_MAX: u16 = 500;
 pub const SLOT_TICK_LIMIT_MAX: u16 = 255;
@@ -18,6 +20,7 @@ const _: () =
     assert!(SLOT_TICK_LIMIT_MAX.checked_mul(crate::queries::runs::JOBS_PER_RUN_MAX).is_some());
 const _: () = assert!(MATERIALIZE_DATES_MAX > 0);
 const _: () = assert!(DELETE_SCHEDULE_SLOTS_MAX > 0);
+const _: () = assert!(MATERIALIZE_DATES_MAX <= 256 && DELETE_SCHEDULE_SLOTS_MAX == 256);
 
 const fn nonzero_u16(value: u16) -> std::num::NonZeroU16 {
     match std::num::NonZeroU16::new(value) {
@@ -43,7 +46,7 @@ pub struct ScheduleRow {
     pub days_of_week: crate::types::DaysOfWeekMask,
     pub start_minute_of_day: crate::types::MinuteOfDay,
     pub time_zone: crate::types::IanaTimeZone,
-    pub duration_seconds: crate::types::PositiveInteger,
+    pub duration_seconds: crate::types::ScheduleDurationSeconds,
     pub enabled: bool,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
@@ -77,7 +80,7 @@ pub struct NewSchedule {
     pub days_of_week: crate::types::DaysOfWeekMask,
     pub start_minute_of_day: crate::types::MinuteOfDay,
     pub time_zone: crate::types::IanaTimeZone,
-    pub duration_seconds: crate::types::PositiveInteger,
+    pub duration_seconds: crate::types::ScheduleDurationSeconds,
     pub enabled: bool,
 }
 
@@ -88,14 +91,19 @@ pub struct UpdateScheduleInput {
     pub days_of_week: crate::types::DaysOfWeekMask,
     pub start_minute_of_day: crate::types::MinuteOfDay,
     pub time_zone: crate::types::IanaTimeZone,
-    pub duration_seconds: crate::types::PositiveInteger,
+    pub duration_seconds: crate::types::ScheduleDurationSeconds,
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotOrigin {
+    AdHoc,
+    Schedule { schedule_id: crate::types::ScheduleId, schedule_date: time::Date },
 }
 
 #[derive(Debug, Clone)]
 pub struct NewSlot {
-    pub schedule_id: Option<crate::types::ScheduleId>,
-    pub schedule_date: Option<time::Date>,
+    pub origin: SlotOrigin,
     pub project_id: crate::types::ProjectId,
     pub kind: crate::types::BatchKind,
     pub capacity_unit: crate::types::CapacityUnitId,
@@ -126,13 +134,19 @@ pub struct ForceKillOutcome {
 }
 
 #[must_use]
-pub fn is_slots_no_overlap(error: &crate::Error) -> bool {
+pub fn is_slots_conflict(error: &crate::Error) -> bool {
     matches!(
         error,
         crate::Error::Query(diesel::result::Error::DatabaseError(
             diesel::result::DatabaseErrorKind::ExclusionViolation,
             info,
         )) if info.constraint_name() == Some("slots_no_overlap")
+    ) || matches!(
+        error,
+        crate::Error::Query(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::UniqueViolation,
+            info,
+        )) if info.constraint_name() == Some("slots_one_active_per_capacity_unit")
     )
 }
 
@@ -178,7 +192,6 @@ pub async fn insert_schedule(
     connection: &mut crate::WriteConnection<'_>,
     input: &NewSchedule,
 ) -> Result<ScheduleRow, crate::Error> {
-    assert!(*input.duration_seconds <= crate::types::SCHEDULE_DURATION_SECONDS_MAX);
     let now = connection.now();
     let public_id = crate::types::Uuidv7::new(now);
     diesel::insert_into(crate::schema::schedules::table)
@@ -205,7 +218,6 @@ pub async fn update_schedule(
     schedule_id: crate::types::ScheduleId,
     input: &UpdateScheduleInput,
 ) -> Result<ScheduleRow, crate::Error> {
-    assert!(*input.duration_seconds <= crate::types::SCHEDULE_DURATION_SECONDS_MAX);
     let now = connection.now();
     diesel::update(crate::schema::schedules::table.find(schedule_id))
         .set((
@@ -286,7 +298,12 @@ pub async fn list_enabled_schedules(
     connection: &mut crate::ReadConnection<'_>,
 ) -> Result<Vec<ScheduleRow>, crate::Error> {
     crate::schema::schedules::table
-        .filter(crate::schema::schedules::enabled.eq(true))
+        .inner_join(crate::schema::projects::table)
+        .filter(
+            crate::schema::schedules::enabled
+                .eq(true)
+                .and(crate::schema::projects::enabled.eq(true)),
+        )
         .order(crate::schema::schedules::id.asc())
         .select(ScheduleRow::as_select())
         .load_up_to(connection, SCHEDULES_LIMIT_MAX_NZ)
@@ -344,15 +361,20 @@ pub async fn insert_slot(
     connection: &mut crate::WriteConnection<'_>,
     input: &NewSlot,
 ) -> Result<SlotRow, crate::Error> {
-    assert_eq!(input.schedule_id.is_some(), input.schedule_date.is_some());
     assert!(input.ends_at > input.starts_at);
+    let (schedule_id, schedule_date) = match input.origin {
+        SlotOrigin::AdHoc => (None, None),
+        SlotOrigin::Schedule { schedule_id, schedule_date } => {
+            (Some(schedule_id), Some(schedule_date))
+        },
+    };
     let now = connection.now();
     let public_id = crate::types::Uuidv7::new(now);
     diesel::insert_into(crate::schema::slots::table)
         .values((
             crate::schema::slots::public_id.eq(public_id),
-            crate::schema::slots::schedule_id.eq(input.schedule_id),
-            crate::schema::slots::schedule_date.eq(input.schedule_date),
+            crate::schema::slots::schedule_id.eq(schedule_id),
+            crate::schema::slots::schedule_date.eq(schedule_date),
             crate::schema::slots::project_id.eq(input.project_id),
             crate::schema::slots::kind.eq(input.kind),
             crate::schema::slots::capacity_unit.eq(&input.capacity_unit),
@@ -523,6 +545,21 @@ pub async fn list_active_slots(
         .order((crate::schema::slots::starts_at.asc(), crate::schema::slots::id.asc()))
         .select(SlotRow::as_select())
         .load_up_to(connection, SLOT_TICK_LIMIT_MAX_NZ)
+        .await
+}
+
+pub async fn get_active_slot_for_unit(
+    connection: &mut crate::ReadConnection<'_>,
+    capacity_unit: &crate::types::CapacityUnitId,
+) -> Result<Option<SlotRow>, crate::Error> {
+    crate::schema::slots::table
+        .filter(
+            crate::schema::slots::status
+                .eq(crate::types::SlotStatus::Active)
+                .and(crate::schema::slots::capacity_unit.eq(capacity_unit)),
+        )
+        .select(SlotRow::as_select())
+        .load_at_most_one(connection)
         .await
 }
 
@@ -1028,7 +1065,7 @@ async fn reconcile_terminal_run(
 
     match run.state {
         crate::types::RunState::Pending => {
-            diesel::update(
+            let updated = diesel::update(
                 crate::schema::runs::table.filter(
                     crate::schema::runs::id
                         .eq(run.id)
@@ -1045,7 +1082,9 @@ async fn reconcile_terminal_run(
             ))
             .execute_at_most(connection, 1)
             .await?;
-            notify_run_changed(connection, run.id).await?;
+            if updated > 0 {
+                notify_run_changed(connection, run.id).await?;
+            }
         },
         crate::types::RunState::Running => {
             let job_states: Vec<crate::types::JobState> = crate::schema::jobs::table
@@ -1063,7 +1102,7 @@ async fn reconcile_terminal_run(
             } else {
                 crate::types::RunState::Failed
             };
-            diesel::update(
+            let updated = diesel::update(
                 crate::schema::runs::table.filter(
                     crate::schema::runs::id
                         .eq(run.id)
@@ -1079,7 +1118,9 @@ async fn reconcile_terminal_run(
             ))
             .execute_at_most(connection, 1)
             .await?;
-            notify_run_changed(connection, run.id).await?;
+            if updated > 0 {
+                notify_run_changed(connection, run.id).await?;
+            }
         },
         crate::types::RunState::Succeeded
         | crate::types::RunState::Failed

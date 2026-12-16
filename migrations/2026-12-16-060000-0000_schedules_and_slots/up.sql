@@ -26,6 +26,9 @@ CREATE DOMAIN days_of_week_mask AS SMALLINT
 CREATE DOMAIN minute_of_day AS SMALLINT
   CONSTRAINT minute_of_day_range CHECK (VALUE BETWEEN 0 AND 1439);
 
+CREATE DOMAIN schedule_duration_seconds AS INTEGER
+  CONSTRAINT schedule_duration_seconds_range CHECK (VALUE BETWEEN 1 AND 86400);
+
 ALTER DOMAIN admin_method
   DROP CONSTRAINT admin_method_of_the_admin_service;
 
@@ -71,18 +74,22 @@ $$;
 CREATE TABLE schedules (
   id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   public_id uuidv7 NOT NULL UNIQUE,
-  project_id BIGINT NOT NULL REFERENCES projects (id),
+  project_id BIGINT NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
   kind batch_kind NOT NULL,
   capacity_unit capacity_unit_id NOT NULL,
   days_of_week days_of_week_mask NOT NULL,
   start_minute_of_day minute_of_day NOT NULL,
   time_zone iana_time_zone NOT NULL,
-  duration_seconds positive_integer NOT NULL,
+  duration_seconds schedule_duration_seconds NOT NULL,
   enabled BOOLEAN NOT NULL,
   created_at TIMESTAMPTZ NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL,
-  CONSTRAINT schedules_duration_at_most_one_day CHECK (duration_seconds <= 86400),
-  CONSTRAINT schedules_updated_at_after_created_at CHECK (updated_at >= created_at)
+  CONSTRAINT schedules_id_project_unique UNIQUE (id, project_id),
+  CONSTRAINT schedules_timestamps_ordered CHECK (
+    isfinite(created_at)
+    AND isfinite(updated_at)
+    AND updated_at >= created_at
+  )
 );
 
 CREATE FUNCTION schedules_validate_time_zone() RETURNS TRIGGER LANGUAGE plpgsql AS $$
@@ -101,7 +108,8 @@ CREATE TRIGGER schedules_validate_time_zone
 
 CREATE FUNCTION schedules_immutable_identity() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
-  IF NEW.public_id <> OLD.public_id
+  IF NEW.id <> OLD.id
+     OR NEW.public_id <> OLD.public_id
      OR NEW.project_id <> OLD.project_id
      OR NEW.created_at <> OLD.created_at THEN
     RAISE EXCEPTION 'a schedule identity field is immutable'
@@ -126,30 +134,43 @@ CREATE INDEX schedules_enabled_idx ON schedules (id) WHERE enabled;
 CREATE TABLE slots (
   id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   public_id uuidv7 NOT NULL UNIQUE,
-  schedule_id BIGINT REFERENCES schedules (id),
+  schedule_id BIGINT,
   schedule_date DATE,
-  project_id BIGINT NOT NULL REFERENCES projects (id),
+  project_id BIGINT NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
   kind batch_kind NOT NULL,
   capacity_unit capacity_unit_id NOT NULL,
   starts_at TIMESTAMPTZ NOT NULL,
   ends_at TIMESTAMPTZ NOT NULL,
   status slot_status NOT NULL,
-  run_id BIGINT UNIQUE REFERENCES runs (id),
+  run_id BIGINT UNIQUE REFERENCES runs (id) ON DELETE RESTRICT,
   created_at TIMESTAMPTZ NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL,
+  CONSTRAINT slots_schedule_same_project
+    FOREIGN KEY (schedule_id, project_id) REFERENCES schedules (id, project_id) ON DELETE RESTRICT,
   CONSTRAINT slots_schedule_date_matches_schedule CHECK (
     (schedule_id IS NULL) = (schedule_date IS NULL)
   ),
   CONSTRAINT slots_one_per_schedule_date UNIQUE (schedule_id, schedule_date),
   CONSTRAINT slots_window_positive CHECK (ends_at > starts_at),
   CONSTRAINT slots_window_bounded CHECK (ends_at <= starts_at + INTERVAL '30 days'),
-  CONSTRAINT slots_active_or_completed_has_run CHECK (
-    status NOT IN ('active', 'completed') OR run_id IS NOT NULL
+  CONSTRAINT slots_state CHECK (
+    CASE status
+      WHEN 'scheduled' THEN run_id IS NULL
+      WHEN 'active' THEN run_id IS NOT NULL
+      WHEN 'completed' THEN run_id IS NOT NULL
+      WHEN 'cancelled' THEN TRUE
+      WHEN 'missed' THEN run_id IS NULL
+      ELSE FALSE
+    END
   ),
-  CONSTRAINT slots_scheduled_and_missed_have_no_run CHECK (
-    status NOT IN ('scheduled', 'missed') OR run_id IS NULL
-  ),
-  CONSTRAINT slots_updated_at_after_created_at CHECK (updated_at >= created_at)
+  CONSTRAINT slots_timestamps_ordered CHECK (
+    isfinite(starts_at)
+    AND isfinite(ends_at)
+    AND isfinite(created_at)
+    AND isfinite(updated_at)
+    AND (schedule_date IS NULL OR isfinite(schedule_date))
+    AND updated_at >= created_at
+  )
 );
 
 CREATE FUNCTION slots_no_overlap() RETURNS TRIGGER LANGUAGE plpgsql AS $$
@@ -180,7 +201,8 @@ CREATE TRIGGER slots_no_overlap
 
 CREATE FUNCTION slots_state_transition() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
-  IF NEW.public_id <> OLD.public_id
+  IF NEW.id <> OLD.id
+     OR NEW.public_id <> OLD.public_id
      OR NEW.schedule_id IS DISTINCT FROM OLD.schedule_id
      OR NEW.schedule_date IS DISTINCT FROM OLD.schedule_date
      OR NEW.project_id <> OLD.project_id
@@ -268,6 +290,27 @@ CREATE TRIGGER slots_no_truncate
   BEFORE TRUNCATE ON slots
   FOR EACH STATEMENT EXECUTE FUNCTION slots_delete_only_scheduled_from_schedule();
 
+CREATE FUNCTION slots_run_matches_project() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+  run_project_id BIGINT;
+BEGIN
+  IF NEW.run_id IS NULL THEN
+    RETURN NULL;
+  END IF;
+  SELECT project_id INTO run_project_id FROM runs WHERE id = NEW.run_id FOR KEY SHARE;
+  IF run_project_id <> NEW.project_id THEN
+    RAISE EXCEPTION 'a slot run must belong to the same project'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'slots_run_matches_project';
+  END IF;
+  RETURN NULL;
+END
+$$;
+
+CREATE CONSTRAINT TRIGGER slots_run_matches_project
+  AFTER INSERT OR UPDATE OF run_id, project_id ON slots
+  DEFERRABLE INITIALLY IMMEDIATE
+  FOR EACH ROW EXECUTE FUNCTION slots_run_matches_project();
+
 CREATE INDEX slots_window_idx ON slots (starts_at, ends_at, capacity_unit, id);
 
 CREATE INDEX slots_project_window_idx ON slots (project_id, starts_at, ends_at, id);
@@ -275,6 +318,10 @@ CREATE INDEX slots_project_window_idx ON slots (project_id, starts_at, ends_at, 
 CREATE INDEX slots_active_unit_window_idx
   ON slots (capacity_unit, starts_at, ends_at)
   WHERE status NOT IN ('cancelled', 'missed');
+
+CREATE UNIQUE INDEX slots_one_active_per_capacity_unit
+  ON slots (capacity_unit)
+  WHERE status = 'active';
 
 CREATE INDEX slots_status_starts_idx ON slots (status, starts_at, id)
   WHERE status IN ('scheduled', 'active');

@@ -37,11 +37,67 @@ pub struct SlotDetail {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictingSlot {
+    pub public_id: Option<database::types::Uuidv7>,
+    pub window: scheduler::TimeWindow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotConflict {
     pub capacity_unit: Option<database::types::CapacityUnitId>,
-    pub conflicting_slot_public_id: Option<database::types::Uuidv7>,
-    pub conflicting_starts_at: Option<time::OffsetDateTime>,
-    pub conflicting_ends_at: Option<time::OffsetDateTime>,
+    pub conflicting_slot: Option<ConflictingSlot>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotRangeError {
+    NonPositive,
+    ExceedsMax,
+}
+
+impl std::fmt::Display for SlotRangeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonPositive => {
+                formatter.write_str("range_end must be strictly after range_start")
+            },
+            Self::ExceedsMax => formatter.write_str("date range must not exceed 90 days"),
+        }
+    }
+}
+
+impl std::error::Error for SlotRangeError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotRange {
+    start: time::OffsetDateTime,
+    end: time::OffsetDateTime,
+}
+
+impl SlotRange {
+    pub fn new(
+        start: time::OffsetDateTime,
+        end: time::OffsetDateTime,
+    ) -> Result<Self, SlotRangeError> {
+        if end <= start {
+            return Err(SlotRangeError::NonPositive);
+        }
+        if end - start > LIST_SLOTS_RANGE_MAX {
+            return Err(SlotRangeError::ExceedsMax);
+        }
+        assert!(end > start);
+        assert!(end - start <= LIST_SLOTS_RANGE_MAX);
+        Ok(Self { start, end })
+    }
+
+    #[must_use]
+    pub const fn start(self) -> time::OffsetDateTime {
+        self.start
+    }
+
+    #[must_use]
+    pub const fn end(self) -> time::OffsetDateTime {
+        self.end
+    }
 }
 
 impl std::fmt::Display for SlotConflict {
@@ -64,7 +120,7 @@ pub struct CreateScheduleRequest {
     pub days_of_week: database::types::DaysOfWeekMask,
     pub start_minute_of_day: database::types::MinuteOfDay,
     pub time_zone: database::types::IanaTimeZone,
-    pub duration_seconds: database::types::PositiveInteger,
+    pub duration_seconds: database::types::ScheduleDurationSeconds,
     pub enabled: bool,
 }
 
@@ -75,7 +131,6 @@ pub enum CreateScheduleOutcome {
     ProjectNotFound,
     ProjectDisabled,
     InvalidTimeZone,
-    DurationTooLong,
     Conflict(SlotConflict),
 }
 
@@ -87,7 +142,7 @@ pub struct UpdateScheduleRequest {
     pub days_of_week: database::types::DaysOfWeekMask,
     pub start_minute_of_day: database::types::MinuteOfDay,
     pub time_zone: database::types::IanaTimeZone,
-    pub duration_seconds: database::types::PositiveInteger,
+    pub duration_seconds: database::types::ScheduleDurationSeconds,
     pub enabled: bool,
 }
 
@@ -96,8 +151,8 @@ pub struct UpdateScheduleRequest {
 pub enum UpdateScheduleOutcome {
     Updated { schedule: ScheduleView, materialized_slots: Vec<SlotView> },
     NotFound,
+    ProjectDisabled,
     InvalidTimeZone,
-    DurationTooLong,
     Conflict(SlotConflict),
 }
 
@@ -106,6 +161,7 @@ pub enum UpdateScheduleOutcome {
 pub enum SetScheduleEnabledOutcome {
     Updated(ScheduleView),
     NotFound,
+    ProjectDisabled,
     Conflict(SlotConflict),
 }
 
@@ -125,8 +181,7 @@ pub enum GetScheduleOutcome {
 
 #[derive(Debug, Clone)]
 pub struct ListSlotsRequest {
-    pub range_start: time::OffsetDateTime,
-    pub range_end: time::OffsetDateTime,
+    pub range: SlotRange,
     pub project_public_id: Option<database::types::Uuidv7>,
     pub capacity_unit: Option<database::types::CapacityUnitId>,
     pub exclude_cancelled: bool,
@@ -263,21 +318,17 @@ fn conflict_from_scheduler(
     let matched = rows.iter().find(|row| *row.id == conflict.conflicting_slot_id.get());
     SlotConflict {
         capacity_unit: Some(capacity_unit.clone()),
-        conflicting_slot_public_id: matched.map(|row| row.public_id),
-        conflicting_starts_at: Some(conflict.conflicting_window.starts_at()),
-        conflicting_ends_at: Some(conflict.conflicting_window.ends_at()),
+        conflicting_slot: Some(ConflictingSlot {
+            public_id: matched.map(|row| row.public_id),
+            window: conflict.conflicting_window,
+        }),
     }
 }
 
 fn conflict_without_details(
     capacity_unit: Option<&database::types::CapacityUnitId>,
 ) -> SlotConflict {
-    SlotConflict {
-        capacity_unit: capacity_unit.cloned(),
-        conflicting_slot_public_id: None,
-        conflicting_starts_at: None,
-        conflicting_ends_at: None,
-    }
+    SlotConflict { capacity_unit: capacity_unit.cloned(), conflicting_slot: None }
 }
 
 fn build_candidate_dates(
@@ -307,20 +358,18 @@ struct PlannedOccurrence {
     ends_at: time::OffsetDateTime,
 }
 
-async fn plan_schedule_occurrences(
+async fn plan_schedule_occurrences_for_dates(
     connection: &mut database::ReadConnection<'_>,
     now: time::OffsetDateTime,
-    days_of_week: database::types::DaysOfWeekMask,
+    candidate_dates: &[time::Date],
     start_minute_of_day: database::types::MinuteOfDay,
     time_zone: &database::types::IanaTimeZone,
-    duration_seconds: database::types::PositiveInteger,
+    duration_seconds: database::types::ScheduleDurationSeconds,
     existing_dates: &std::collections::BTreeSet<time::Date>,
 ) -> Result<Vec<PlannedOccurrence>, database::Error> {
-    let today =
-        database::queries::schedules::local_date_in_time_zone(connection, now, time_zone).await?;
-    let candidates = build_candidate_dates(today, days_of_week, MATERIALIZE_HORIZON_DAYS);
+    assert!(candidate_dates.len() <= database::queries::schedules::MATERIALIZE_DATES_MAX);
     let missing_dates: Vec<time::Date> =
-        candidates.into_iter().filter(|date| !existing_dates.contains(date)).collect();
+        candidate_dates.iter().copied().filter(|date| !existing_dates.contains(date)).collect();
     if missing_dates.is_empty() {
         return Ok(Vec::new());
     }
@@ -332,7 +381,7 @@ async fn plan_schedule_occurrences(
     )
     .await?;
     assert_eq!(starts.len(), missing_dates.len());
-    let duration = time::Duration::seconds(i64::from(*duration_seconds));
+    let duration = duration_seconds.as_duration();
     let mut planned = Vec::with_capacity(missing_dates.len());
     for (schedule_date, starts_at) in missing_dates.into_iter().zip(starts) {
         let ends_at = starts_at + duration;
@@ -349,6 +398,7 @@ async fn check_planned_occurrences_conflicts(
     planned: &[PlannedOccurrence],
     exclude_deletable_schedule: Option<(database::types::ScheduleId, time::OffsetDateTime)>,
 ) -> Result<Result<(), SlotConflict>, database::Error> {
+    assert!(planned.len() <= database::queries::schedules::MATERIALIZE_DATES_MAX);
     let mut booked: Vec<scheduler::BookedSlot> = Vec::with_capacity(planned.len() + 1);
     let sched_unit = to_scheduler_unit(capacity_unit);
     for (index, item) in planned.iter().enumerate() {
@@ -371,10 +421,9 @@ async fn check_planned_occurrences_conflicts(
         if let Err(conflict) = scheduler::can_book(&check_slots, &candidate) {
             return Ok(Err(conflict_from_scheduler(capacity_unit, &conflict, &existing_rows)));
         }
-        let synthetic_id = i64::try_from(index)
-            .unwrap_or(i64::MAX)
-            .checked_add(1)
-            .map_or(i64::MIN, i64::wrapping_neg);
+        let synthetic_id = -(i64::try_from(index)
+            .unwrap_or_else(|_| unreachable!("bounded by MATERIALIZE_DATES_MAX"))
+            + 1);
         booked.push(scheduler::BookedSlot {
             id: scheduler::SlotId::new(synthetic_id),
             capacity_unit_id: sched_unit.clone(),
@@ -563,9 +612,6 @@ pub async fn create_schedule(
     pool: &database::Pool,
     request: CreateScheduleRequest,
 ) -> Result<CreateScheduleOutcome, database::Error> {
-    if *request.duration_seconds > database::types::SCHEDULE_DURATION_SECONDS_MAX {
-        return Ok(CreateScheduleOutcome::DurationTooLong);
-    }
     let capacity_unit_for_err = request.capacity_unit.clone();
     let result = pool
         .write(async move |connection| {
@@ -588,11 +634,19 @@ pub async fn create_schedule(
             }
 
             let planned = if request.enabled {
-                let empty_dates = std::collections::BTreeSet::new();
-                let planned = plan_schedule_occurrences(
+                let today = database::queries::schedules::local_date_in_time_zone(
                     connection,
                     now,
-                    request.days_of_week,
+                    &request.time_zone,
+                )
+                .await?;
+                let candidate_dates =
+                    build_candidate_dates(today, request.days_of_week, MATERIALIZE_HORIZON_DAYS);
+                let empty_dates = std::collections::BTreeSet::new();
+                let planned = plan_schedule_occurrences_for_dates(
+                    connection,
+                    now,
+                    &candidate_dates,
                     request.start_minute_of_day,
                     &request.time_zone,
                     request.duration_seconds,
@@ -631,8 +685,10 @@ pub async fn create_schedule(
                 let slot = database::queries::schedules::insert_slot(
                     connection,
                     &database::queries::schedules::NewSlot {
-                        schedule_id: Some(schedule.id),
-                        schedule_date: Some(occurrence.schedule_date),
+                        origin: database::queries::schedules::SlotOrigin::Schedule {
+                            schedule_id: schedule.id,
+                            schedule_date: occurrence.schedule_date,
+                        },
                         project_id: project.id,
                         kind: schedule.kind,
                         capacity_unit: schedule.capacity_unit.clone(),
@@ -656,7 +712,7 @@ pub async fn create_schedule(
         .await;
     match result {
         Ok(outcome) => Ok(outcome),
-        Err(error) if database::queries::schedules::is_slots_no_overlap(&error) => Ok(
+        Err(error) if database::queries::schedules::is_slots_conflict(&error) => Ok(
             CreateScheduleOutcome::Conflict(conflict_without_details(Some(&capacity_unit_for_err))),
         ),
         Err(error) => Err(error),
@@ -667,9 +723,6 @@ pub async fn update_schedule(
     pool: &database::Pool,
     request: UpdateScheduleRequest,
 ) -> Result<UpdateScheduleOutcome, database::Error> {
-    if *request.duration_seconds > database::types::SCHEDULE_DURATION_SECONDS_MAX {
-        return Ok(UpdateScheduleOutcome::DurationTooLong);
-    }
     let capacity_unit_for_err = request.capacity_unit.clone();
     let result = pool
         .write(async move |connection| {
@@ -694,17 +747,19 @@ pub async fn update_schedule(
             else {
                 unreachable!("schedules.project_id references an existing project");
             };
-
-            let today = database::queries::schedules::local_date_in_time_zone(
-                connection,
-                now,
-                &request.time_zone,
-            )
-            .await?;
-            let candidate_dates =
-                build_candidate_dates(today, request.days_of_week, MATERIALIZE_HORIZON_DAYS);
+            if request.enabled && !project.enabled {
+                return Ok(UpdateScheduleOutcome::ProjectDisabled);
+            }
 
             let planned = if request.enabled {
+                let today = database::queries::schedules::local_date_in_time_zone(
+                    connection,
+                    now,
+                    &request.time_zone,
+                )
+                .await?;
+                let candidate_dates =
+                    build_candidate_dates(today, request.days_of_week, MATERIALIZE_HORIZON_DAYS);
                 let kept_dates = database::queries::schedules::list_non_deletable_schedule_dates(
                     connection,
                     existing_schedule.id,
@@ -712,10 +767,10 @@ pub async fn update_schedule(
                     now,
                 )
                 .await?;
-                let planned = plan_schedule_occurrences(
+                let planned = plan_schedule_occurrences_for_dates(
                     connection,
                     now,
-                    request.days_of_week,
+                    &candidate_dates,
                     request.start_minute_of_day,
                     &request.time_zone,
                     request.duration_seconds,
@@ -769,8 +824,10 @@ pub async fn update_schedule(
                 let slot = database::queries::schedules::insert_slot(
                     connection,
                     &database::queries::schedules::NewSlot {
-                        schedule_id: Some(updated_schedule.id),
-                        schedule_date: Some(occurrence.schedule_date),
+                        origin: database::queries::schedules::SlotOrigin::Schedule {
+                            schedule_id: updated_schedule.id,
+                            schedule_date: occurrence.schedule_date,
+                        },
                         project_id: project.id,
                         kind: updated_schedule.kind,
                         capacity_unit: updated_schedule.capacity_unit.clone(),
@@ -794,7 +851,7 @@ pub async fn update_schedule(
         .await;
     match result {
         Ok(outcome) => Ok(outcome),
-        Err(error) if database::queries::schedules::is_slots_no_overlap(&error) => Ok(
+        Err(error) if database::queries::schedules::is_slots_conflict(&error) => Ok(
             UpdateScheduleOutcome::Conflict(conflict_without_details(Some(&capacity_unit_for_err))),
         ),
         Err(error) => Err(error),
@@ -820,6 +877,9 @@ pub async fn set_schedule_enabled(
             else {
                 unreachable!("schedules.project_id references an existing project");
             };
+            if enabled && !project.enabled {
+                return Ok(SetScheduleEnabledOutcome::ProjectDisabled);
+            }
 
             let planned = if enabled {
                 let today = database::queries::schedules::local_date_in_time_zone(
@@ -836,10 +896,10 @@ pub async fn set_schedule_enabled(
                     &candidate_dates,
                 )
                 .await?;
-                let planned = plan_schedule_occurrences(
+                let planned = plan_schedule_occurrences_for_dates(
                     connection,
                     now,
-                    existing.days_of_week,
+                    &candidate_dates,
                     existing.start_minute_of_day,
                     &existing.time_zone,
                     existing.duration_seconds,
@@ -885,8 +945,10 @@ pub async fn set_schedule_enabled(
                     database::queries::schedules::insert_slot(
                         connection,
                         &database::queries::schedules::NewSlot {
-                            schedule_id: Some(updated.id),
-                            schedule_date: Some(occurrence.schedule_date),
+                            origin: database::queries::schedules::SlotOrigin::Schedule {
+                                schedule_id: updated.id,
+                                schedule_date: occurrence.schedule_date,
+                            },
                             project_id: project.id,
                             kind: updated.kind,
                             capacity_unit: updated.capacity_unit.clone(),
@@ -906,7 +968,7 @@ pub async fn set_schedule_enabled(
         .await;
     match result {
         Ok(outcome) => Ok(outcome),
-        Err(error) if database::queries::schedules::is_slots_no_overlap(&error) => {
+        Err(error) if database::queries::schedules::is_slots_conflict(&error) => {
             Ok(SetScheduleEnabledOutcome::Conflict(conflict_without_details(None)))
         },
         Err(error) => Err(error),
@@ -917,8 +979,6 @@ pub async fn list_slots(
     pool: &database::Pool,
     request: ListSlotsRequest,
 ) -> Result<ListSlotsOutcome, database::Error> {
-    assert!(request.range_end > request.range_start);
-    assert!(request.range_end - request.range_start <= LIST_SLOTS_RANGE_MAX);
     pool.read(async move |connection| {
         let filter_project = match request.project_public_id {
             None => None,
@@ -933,8 +993,8 @@ pub async fn list_slots(
         };
         let rows = database::queries::schedules::list_slots_in_range(
             connection,
-            request.range_start,
-            request.range_end,
+            request.range.start(),
+            request.range.end(),
             filter_project.as_ref().map(|project| project.id),
             request.capacity_unit.as_ref(),
             request.exclude_cancelled,
@@ -1038,8 +1098,7 @@ pub async fn book_slot(
             let slot = database::queries::schedules::insert_slot(
                 connection,
                 &database::queries::schedules::NewSlot {
-                    schedule_id: None,
-                    schedule_date: None,
+                    origin: database::queries::schedules::SlotOrigin::AdHoc,
                     project_id: project.id,
                     kind: request.kind,
                     capacity_unit: request.capacity_unit.clone(),
@@ -1055,7 +1114,7 @@ pub async fn book_slot(
         .await;
     match result {
         Ok(outcome) => Ok(outcome),
-        Err(error) if database::queries::schedules::is_slots_no_overlap(&error) => {
+        Err(error) if database::queries::schedules::is_slots_conflict(&error) => {
             Ok(BookSlotOutcome::Conflict(conflict_without_details(Some(&capacity_unit_for_err))))
         },
         Err(error) => Err(error),
@@ -1121,7 +1180,7 @@ pub async fn update_slot(
             )
             .await?
             else {
-                return Ok(UpdateSlotOutcome::NotScheduled(existing_slot.status));
+                unreachable!("scheduled slot read in serializable write always updates");
             };
             let mut views = enrich_slot_views(connection, vec![updated]).await?;
             let view = views.pop().unwrap_or_else(|| unreachable!("one slot produces one view"));
@@ -1130,7 +1189,7 @@ pub async fn update_slot(
         .await;
     match result {
         Ok(outcome) => Ok(outcome),
-        Err(error) if database::queries::schedules::is_slots_no_overlap(&error) => {
+        Err(error) if database::queries::schedules::is_slots_conflict(&error) => {
             Ok(UpdateSlotOutcome::Conflict(conflict_without_details(Some(&capacity_unit_for_err))))
         },
         Err(error) => Err(error),
@@ -1233,6 +1292,7 @@ pub async fn cancel_slot(
                             }
                         })
                         .collect();
+                    database::queries::schedules::notify_run_changed(connection, run.id).await?;
                     events = crate::metrics::resolve_project_terminal_events(
                         connection,
                         run.project_id,
@@ -1283,7 +1343,13 @@ fn resolve_ref_name(
     } else {
         format!("refs/heads/{}", &*project.default_branch)
     };
-    raw.parse::<database::types::GitRefName>().unwrap_or_else(|_| {
+    raw.parse::<database::types::GitRefName>().unwrap_or_else(|error| {
+        tracing::warn!(
+            project = %*project.slug,
+            default_branch = &*project.default_branch,
+            %error,
+            "project default_branch is not a valid git ref; falling back to refs/heads/main",
+        );
         "refs/heads/main"
             .parse::<database::types::GitRefName>()
             .unwrap_or_else(|_| unreachable!("refs/heads/main is a valid git ref"))
@@ -1331,6 +1397,7 @@ async fn start_slot_run_in_tx(
     if enabled_targets.is_empty() {
         return Ok(StartSlotTxOutcome::NoEnabledTargets);
     }
+    assert!(enabled_targets.len() <= usize::from(database::queries::runs::JOBS_PER_RUN_MAX));
 
     let target_by_id: std::collections::BTreeMap<
         scheduler::TargetId,
@@ -1399,11 +1466,9 @@ async fn start_slot_run_in_tx(
         };
         let duration_seconds = slice_seconds.max(1);
         let raw_name = format!("{}:{}", slot.kind.as_str(), &*target.name);
-        let name = raw_name.parse::<database::types::JobName>().unwrap_or_else(|_| {
-            (*target.name)
-                .parse::<database::types::JobName>()
-                .unwrap_or_else(|_| unreachable!("target_name is always a valid job_name"))
-        });
+        let name = raw_name
+            .parse::<database::types::JobName>()
+            .unwrap_or_else(|_| unreachable!("kind:target_name is always a valid job_name"));
         let spec_json = match slot.kind {
             database::types::BatchKind::Fuzz => {
                 let base = serde_json::json!({ "duration_seconds": duration_seconds });
@@ -1460,35 +1525,42 @@ pub async fn start_slot_now(
                 return Ok(StartSlotNowOutcome::WindowEnded);
             }
 
-            let active_slots = database::queries::schedules::list_active_slots(connection).await?;
-            for active in active_slots {
-                if active.capacity_unit != slot.capacity_unit {
-                    continue;
-                }
-                let run_terminal = match active.run_id {
-                    Some(run_id) => {
-                        let runs =
-                            database::queries::schedules::list_runs_by_ids(connection, &[run_id])
-                                .await?;
-                        runs.first().is_some_and(|run| {
-                            matches!(
-                                run.state,
-                                database::types::RunState::Succeeded
-                                    | database::types::RunState::Failed
-                                    | database::types::RunState::Cancelled
-                            )
-                        })
-                    },
-                    None => false,
+            if let Some(active) = database::queries::schedules::get_active_slot_for_unit(
+                connection,
+                &slot.capacity_unit,
+            )
+            .await?
+            {
+                let Some(run_id) = active.run_id else {
+                    unreachable!("active slot always has run_id");
                 };
+                let runs =
+                    database::queries::schedules::list_runs_by_ids(connection, &[run_id]).await?;
+                let Some(run) = runs.first() else {
+                    unreachable!("slots.run_id references an existing run");
+                };
+                let run_terminal = matches!(
+                    run.state,
+                    database::types::RunState::Succeeded
+                        | database::types::RunState::Failed
+                        | database::types::RunState::Cancelled
+                );
                 if run_terminal {
-                    drop(database::queries::schedules::complete_slot(connection, active.id).await?);
+                    let completed =
+                        database::queries::schedules::complete_slot(connection, active.id).await?;
+                    assert!(completed.is_some());
                 } else {
+                    let active_window =
+                        scheduler::TimeWindow::new(active.starts_at, active.ends_at)
+                            .unwrap_or_else(|error| {
+                                unreachable!("stored slot window is valid: {error}")
+                            });
                     return Ok(StartSlotNowOutcome::Conflict(SlotConflict {
                         capacity_unit: Some(slot.capacity_unit.clone()),
-                        conflicting_slot_public_id: Some(active.public_id),
-                        conflicting_starts_at: Some(active.starts_at),
-                        conflicting_ends_at: Some(active.ends_at),
+                        conflicting_slot: Some(ConflictingSlot {
+                            public_id: Some(active.public_id),
+                            window: active_window,
+                        }),
                     }));
                 }
             }
@@ -1541,7 +1613,7 @@ pub async fn start_slot_now(
         .await;
     match result {
         Ok(outcome) => Ok(outcome),
-        Err(error) if database::queries::schedules::is_slots_no_overlap(&error) => {
+        Err(error) if database::queries::schedules::is_slots_conflict(&error) => {
             Ok(StartSlotNowOutcome::Conflict(conflict_without_details(None)))
         },
         Err(error) => Err(error),
@@ -1569,10 +1641,10 @@ async fn materialize_enabled_schedules_in_tx(
             &candidate_dates,
         )
         .await?;
-        let planned = plan_schedule_occurrences(
+        let planned = plan_schedule_occurrences_for_dates(
             connection,
             now,
-            schedule.days_of_week,
+            &candidate_dates,
             schedule.start_minute_of_day,
             &schedule.time_zone,
             schedule.duration_seconds,
@@ -1610,8 +1682,10 @@ async fn materialize_enabled_schedules_in_tx(
             let inserted = database::queries::schedules::insert_slot(
                 connection,
                 &database::queries::schedules::NewSlot {
-                    schedule_id: Some(schedule.id),
-                    schedule_date: Some(occurrence.schedule_date),
+                    origin: database::queries::schedules::SlotOrigin::Schedule {
+                        schedule_id: schedule.id,
+                        schedule_date: occurrence.schedule_date,
+                    },
                     project_id: schedule.project_id,
                     kind: schedule.kind,
                     capacity_unit: schedule.capacity_unit.clone(),
@@ -1721,24 +1795,19 @@ pub(crate) async fn tick_schedules_in_tx(
     let mut seen_units = std::collections::BTreeSet::new();
     for run_id in still_active_run_ids {
         let Some(&slot_id) = slot_by_run_id.get(&run_id) else {
-            continue;
+            unreachable!("every still_active_run_id was recorded in slot_by_run_id");
         };
         let Some(slot) = slots_by_id.get(&slot_id) else {
-            continue;
+            unreachable!("every slot_id in slot_by_run_id exists in slots_by_id");
         };
         let Some(run) = still_active_runs.get(&run_id) else {
-            continue;
+            unreachable!("slots.run_id references an existing run");
         };
         let unit = to_scheduler_unit(&slot.capacity_unit);
-        if !seen_units.insert(unit.clone()) {
-            tracing::warn!(
-                slot_id = *slot.id,
-                run_id = *run_id,
-                capacity_unit = slot.capacity_unit.as_str(),
-                "skipping duplicate active run on same capacity unit during tick",
-            );
-            continue;
-        }
+        assert!(
+            seen_units.insert(unit.clone()),
+            "slots_one_active_per_capacity_unit forbids two active slots on the same unit",
+        );
         let window = scheduler::TimeWindow::new(slot.starts_at, slot.ends_at)
             .unwrap_or_else(|error| unreachable!("stored slot window is valid: {error}"));
         let all_active_stopping = jobs_by_run.get(&run_id).is_some_and(|jobs| {
@@ -1781,11 +1850,10 @@ pub(crate) async fn tick_schedules_in_tx(
     for action in actions {
         match action {
             scheduler::ScheduleAction::StartSlot(sched_slot_id) => {
-                let Ok(slot_id) = database::types::SlotId::try_from(sched_slot_id.get()) else {
-                    continue;
-                };
+                let slot_id = database::types::SlotId::try_from(sched_slot_id.get())
+                    .unwrap_or_else(|_| unreachable!("plan_tick returns input SlotIds"));
                 let Some(slot) = slots_by_id.get(&slot_id) else {
-                    continue;
+                    unreachable!("plan_tick returns only slots present in booked_slots");
                 };
                 match start_slot_run_in_tx(connection, slot, slot.starts_at, slot.ends_at).await? {
                     StartSlotTxOutcome::Started { .. } => {
@@ -1811,37 +1879,38 @@ pub(crate) async fn tick_schedules_in_tx(
                 }
             },
             scheduler::ScheduleAction::RequestGracefulStop { run_id: sched_run_id, .. } => {
-                let Ok(run_id) = database::types::RunId::try_from(sched_run_id.get()) else {
-                    continue;
-                };
+                let run_id = database::types::RunId::try_from(sched_run_id.get())
+                    .unwrap_or_else(|_| unreachable!("plan_tick returns input RunIds"));
                 let outcome = database::queries::schedules::request_graceful_stop_for_run(
                     connection, run_id, grace_std,
                 )
                 .await?;
                 summary.moved_to_stopping =
                     summary.moved_to_stopping.saturating_add(outcome.moved_to_stopping);
-                if !outcome.any_stopping
-                    && let Some(&slot_id) = slot_by_run_id.get(&run_id)
-                    && database::queries::schedules::complete_slot(connection, slot_id)
+                if !outcome.any_stopping {
+                    let Some(&slot_id) = slot_by_run_id.get(&run_id) else {
+                        unreachable!("plan_tick returns only runs present in slot_by_run_id");
+                    };
+                    if database::queries::schedules::complete_slot(connection, slot_id)
                         .await?
                         .is_some()
-                {
-                    summary.slots_completed = summary.slots_completed.saturating_add(1);
+                    {
+                        summary.slots_completed = summary.slots_completed.saturating_add(1);
+                    }
                 }
             },
             scheduler::ScheduleAction::ForceKill { run_id: sched_run_id, .. } => {
-                let Ok(run_id) = database::types::RunId::try_from(sched_run_id.get()) else {
-                    continue;
-                };
+                let run_id = database::types::RunId::try_from(sched_run_id.get())
+                    .unwrap_or_else(|_| unreachable!("plan_tick returns input RunIds"));
                 let outcome =
                     database::queries::schedules::force_kill_run_for_slot(connection, run_id)
                         .await?;
                 summary.preempted = summary.preempted.saturating_add(outcome.preempted_count);
                 summary.preempted_jobs.extend(outcome.preempted_jobs);
-                if let Some(&slot_id) = slot_by_run_id.get(&run_id)
-                    && database::queries::schedules::complete_slot(connection, slot_id)
-                        .await?
-                        .is_some()
+                let Some(&slot_id) = slot_by_run_id.get(&run_id) else {
+                    unreachable!("plan_tick returns only runs present in slot_by_run_id");
+                };
+                if database::queries::schedules::complete_slot(connection, slot_id).await?.is_some()
                 {
                     summary.slots_completed = summary.slots_completed.saturating_add(1);
                 }
@@ -1998,7 +2067,7 @@ memory_mib = 1024
                 days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
                 start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(1, 0).unwrap(),
                 time_zone: "America/Sao_Paulo".parse().unwrap(),
-                duration_seconds: database::types::PositiveInteger::try_from(14_400).unwrap(),
+                duration_seconds: database::types::ScheduleDurationSeconds::new(14_400).unwrap(),
                 enabled: true,
             },
         )
@@ -2223,7 +2292,7 @@ memory_mib = 1024
                 days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
                 start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(1, 0).unwrap(),
                 time_zone: "America/Sao_Paulo".parse().unwrap(),
-                duration_seconds: database::types::PositiveInteger::try_from(14_400).unwrap(),
+                duration_seconds: database::types::ScheduleDurationSeconds::new(14_400).unwrap(),
                 enabled: true,
             },
         )
@@ -2248,8 +2317,11 @@ memory_mib = 1024
         let listed = crate::schedules::list_slots(
             &harness.pool,
             crate::schedules::ListSlotsRequest {
-                range_start: utc(2026, time::Month::December, 17, 0, 0, 0),
-                range_end: utc(2026, time::Month::December, 20, 0, 0, 0),
+                range: crate::schedules::SlotRange::new(
+                    utc(2026, time::Month::December, 17, 0, 0, 0),
+                    utc(2026, time::Month::December, 20, 0, 0, 0),
+                )
+                .unwrap(),
                 project_public_id: Some(harness.project_public_id),
                 capacity_unit: Some("unit-cancel".parse().unwrap()),
                 exclude_cancelled: false,
@@ -2290,8 +2362,11 @@ memory_mib = 1024
         let after_resume = crate::schedules::list_slots(
             &harness.pool,
             crate::schedules::ListSlotsRequest {
-                range_start: utc(2026, time::Month::December, 17, 0, 0, 0),
-                range_end: utc(2026, time::Month::December, 20, 0, 0, 0),
+                range: crate::schedules::SlotRange::new(
+                    utc(2026, time::Month::December, 17, 0, 0, 0),
+                    utc(2026, time::Month::December, 20, 0, 0, 0),
+                )
+                .unwrap(),
                 project_public_id: Some(harness.project_public_id),
                 capacity_unit: Some("unit-cancel".parse().unwrap()),
                 exclude_cancelled: false,
@@ -2660,7 +2735,7 @@ memory_mib = 4096
                 days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
                 start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(3, 0).unwrap(),
                 time_zone: "UTC".parse().unwrap(),
-                duration_seconds: database::types::PositiveInteger::try_from(3600).unwrap(),
+                duration_seconds: database::types::ScheduleDurationSeconds::new(3600).unwrap(),
                 enabled: true,
             },
         )
@@ -2684,7 +2759,7 @@ memory_mib = 4096
                 days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
                 start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(4, 0).unwrap(),
                 time_zone: "UTC".parse().unwrap(),
-                duration_seconds: database::types::PositiveInteger::try_from(3600).unwrap(),
+                duration_seconds: database::types::ScheduleDurationSeconds::new(3600).unwrap(),
                 enabled: true,
             },
         )
@@ -2713,5 +2788,74 @@ memory_mib = 4096
         assert_eq!(&*detail.jobs[0].name, "mutation:mut-core");
         assert_eq!(detail.jobs[0].spec_json["duration_seconds"], 3600);
         assert_eq!(detail.jobs[0].spec_json["package"], "core");
+    }
+
+    #[tokio::test]
+    async fn disabled_project_blocks_enabling_schedule_and_skips_tick_materialization() {
+        let harness = Harness::new(utc(2026, time::Month::December, 17, 2, 0, 0)).await;
+        let created = crate::schedules::create_schedule(
+            &harness.pool,
+            crate::schedules::CreateScheduleRequest {
+                project_public_id: harness.project_public_id,
+                kind: database::types::BatchKind::Fuzz,
+                capacity_unit: "unit-disabled".parse().unwrap(),
+                days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
+                start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(5, 0).unwrap(),
+                time_zone: "UTC".parse().unwrap(),
+                duration_seconds: database::types::ScheduleDurationSeconds::new(3600).unwrap(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::CreateScheduleOutcome::Created { schedule, .. } = created else {
+            panic!("expected schedule created");
+        };
+
+        let disabled_project =
+            crate::projects::set_project_enabled(&harness.pool, harness.project_public_id, false)
+                .await
+                .unwrap();
+        assert!(matches!(disabled_project, crate::projects::SetProjectEnabledOutcome::Updated(_)));
+
+        let paused = crate::schedules::set_schedule_enabled(
+            &harness.pool,
+            schedule.schedule.public_id,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(paused, crate::schedules::SetScheduleEnabledOutcome::Updated(_)));
+
+        let reenable = crate::schedules::set_schedule_enabled(
+            &harness.pool,
+            schedule.schedule.public_id,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reenable, crate::schedules::SetScheduleEnabledOutcome::ProjectDisabled);
+
+        let update_enabled = crate::schedules::update_schedule(
+            &harness.pool,
+            crate::schedules::UpdateScheduleRequest {
+                public_id: schedule.schedule.public_id,
+                kind: database::types::BatchKind::Fuzz,
+                capacity_unit: "unit-disabled".parse().unwrap(),
+                days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
+                start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(6, 0).unwrap(),
+                time_zone: "UTC".parse().unwrap(),
+                duration_seconds: database::types::ScheduleDurationSeconds::new(3600).unwrap(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(update_enabled, crate::schedules::UpdateScheduleOutcome::ProjectDisabled);
+
+        harness.client.batch_execute("UPDATE schedules SET enabled = TRUE").await.unwrap();
+        harness.set_now(utc(2026, time::Month::December, 20, 2, 0, 0));
+        let ticked = harness.tick().await;
+        assert_eq!(ticked.materialized, 0);
     }
 }

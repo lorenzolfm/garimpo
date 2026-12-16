@@ -4,6 +4,7 @@ pub const DAYS_OF_WEEK_MASK_MIN: i16 = 1;
 pub const DAYS_OF_WEEK_MASK_MAX: i16 = 127;
 pub const MINUTE_OF_DAY_MIN: i16 = 0;
 pub const MINUTE_OF_DAY_MAX: i16 = 1_439;
+pub const SCHEDULE_DURATION_SECONDS_MIN: i32 = 1;
 pub const SCHEDULE_DURATION_SECONDS_MAX: i32 = 86_400;
 
 const _: () = assert!(CAPACITY_UNIT_ID_BYTES_MAX > 0);
@@ -12,6 +13,7 @@ const _: () = assert!(DAYS_OF_WEEK_MASK_MIN == 1);
 const _: () = assert!(DAYS_OF_WEEK_MASK_MAX == 127);
 const _: () = assert!(MINUTE_OF_DAY_MIN == 0);
 const _: () = assert!(MINUTE_OF_DAY_MAX == 24 * 60 - 1);
+const _: () = assert!(SCHEDULE_DURATION_SECONDS_MIN == 1);
 const _: () = assert!(SCHEDULE_DURATION_SECONDS_MAX == 24 * 60 * 60);
 
 #[derive(
@@ -544,6 +546,77 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::MinuteOfDay, diesel:
     fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
         let raw: i16 =
             diesel::deserialize::FromSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::from_sql(
+                bytes,
+            )?;
+        Self::try_from(raw).map_err(Into::into)
+    }
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::ScheduleDurationSeconds)]
+pub struct ScheduleDurationSeconds(i32);
+
+impl ScheduleDurationSeconds {
+    pub const fn new(seconds: i32) -> Result<Self, ScheduleValueError> {
+        if seconds < SCHEDULE_DURATION_SECONDS_MIN {
+            return Err(ScheduleValueError("duration_seconds must be at least 1"));
+        }
+        if seconds > SCHEDULE_DURATION_SECONDS_MAX {
+            return Err(ScheduleValueError("duration_seconds exceeds 24 hours maximum"));
+        }
+        Ok(Self(seconds))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> i32 {
+        self.0
+    }
+
+    #[must_use]
+    pub fn as_duration(self) -> time::Duration {
+        time::Duration::seconds(i64::from(self.0))
+    }
+}
+
+impl TryFrom<i32> for ScheduleDurationSeconds {
+    type Error = ScheduleValueError;
+
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl diesel::serialize::ToSql<crate::schema::sql_types::ScheduleDurationSeconds, diesel::pg::Pg>
+    for ScheduleDurationSeconds
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::Integer, diesel::pg::Pg>::to_sql(
+            &self.0,
+            &mut out.reborrow(),
+        )
+    }
+}
+
+impl diesel::deserialize::FromSql<crate::schema::sql_types::ScheduleDurationSeconds, diesel::pg::Pg>
+    for ScheduleDurationSeconds
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let raw: i32 =
+            diesel::deserialize::FromSql::<diesel::sql_types::Integer, diesel::pg::Pg>::from_sql(
                 bytes,
             )?;
         Self::try_from(raw).map_err(Into::into)
