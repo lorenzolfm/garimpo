@@ -723,6 +723,26 @@ pub async fn complete_job(
     Ok(outcome)
 }
 
+pub async fn report_run_flake_checks(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    job_id: database::types::JobId,
+    lease_id: database::types::LeaseId,
+    root_flake_has_x86_64_linux_checks: bool,
+) -> Result<database::queries::ci_runs::ReportRunFlakeChecksOutcome, database::Error> {
+    pool.write(async move |connection| {
+        database::queries::ci_runs::report_run_flake_checks(
+            connection,
+            worker_id,
+            job_id,
+            lease_id,
+            root_flake_has_x86_64_linux_checks,
+        )
+        .await
+    })
+    .await
+}
+
 pub async fn release_lease(
     pool: &database::Pool,
     worker_id: database::types::WorkerId,
