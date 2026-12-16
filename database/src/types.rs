@@ -30,6 +30,8 @@ pub use self::commit::NotACommit;
 pub use self::domain_text::CONFIG_TOML_BYTES_MAX;
 pub use self::domain_text::ConfigToml;
 pub use self::domain_text::DomainTextError;
+pub use self::domain_text::GITHUB_LOGIN_MAX_LEN;
+pub use self::domain_text::GITHUB_REPO_NAME_MAX_LEN;
 pub use self::domain_text::GitRefName;
 pub use self::domain_text::GithubActor;
 pub use self::domain_text::GithubLogin;

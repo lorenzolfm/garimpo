@@ -144,6 +144,34 @@ describe("stream badges", () => {
 });
 
 describe("run log viewer", () => {
+  it("shows each Cargo time and warns only about builds after a cache restore", async () => {
+    assert.ok(vite);
+    const component = (await vite.ssrLoadModule("/src/lib/components/CargoTimings.svelte")).default;
+    const deps = {
+      command: "cargo check",
+      derivation: "project-deps",
+      external: 500,
+      seconds: 120,
+      rebuilt: false,
+    };
+    const check = { ...deps, derivation: "project-clippy", command: "cargo clippy", external: 0 };
+    const normal = render(component, { props: { timings: [deps, check] } }).body;
+    assert.doesNotMatch(normal, /cache miss/);
+    const timings = [
+      deps,
+      { ...check, seconds: 20.5, external: 95, rebuilt: true },
+      { ...check, seconds: 185.5, external: 200, rebuilt: true },
+    ];
+    const { body } = render(component, { props: { timings } });
+    assert.match(body, /cache miss/);
+    assert.match(body, /295 external crates/);
+    assert.match(body, /206s in total/);
+    assert.match(body, /cargo clippy/);
+    assert.match(body, /20\.5s/);
+    assert.match(body, /185\.5s/);
+    assert.match(body, /120s/);
+  });
+
   it("renders the final test and the slowdown from main", async () => {
     assert.ok(vite);
     const component = (await vite.ssrLoadModule("/src/lib/components/TestTimings.svelte")).default;

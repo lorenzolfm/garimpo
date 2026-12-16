@@ -219,7 +219,7 @@
               <fieldset class="flex min-w-0 flex-wrap items-end gap-2 border-0 p-0">
                 <legend class="sr-only">Run {project.slug}</legend>
                 <TextInput
-                  id={`branch-${project.id}`}
+                  id={`run-branch-${project.id}`}
                   name="branch"
                   label="branch"
                   value="main"
@@ -229,7 +229,7 @@
                   class="w-32"
                 />
                 <TextInput
-                  id={`sha-${project.id}`}
+                  id={`run-sha-${project.id}`}
                   name="sha"
                   label="commit (optional)"
                   placeholder="branch head"
@@ -375,7 +375,7 @@
           mono
         />
         <TextInput
-          id="project-repoId"
+          id="project-repo-id"
           name="repoId"
           required
           inputmode="numeric"
@@ -388,7 +388,7 @@
           {/snippet}
         </TextInput>
         <TextInput
-          id="project-installationId"
+          id="project-installation-id"
           name="installationId"
           label="GitHub App installation id"
           required

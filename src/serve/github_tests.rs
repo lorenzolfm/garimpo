@@ -117,9 +117,12 @@ struct MockGithubRepo {
 }
 
 struct MockGithubState {
+    queued_response: tokio::sync::Mutex<()>,
+    in_progress_response: tokio::sync::Mutex<()>,
     requests: tokio::sync::Mutex<Vec<RecordedRequest>>,
     installations: tokio::sync::Mutex<std::collections::BTreeMap<String, i64>>,
     repos: tokio::sync::Mutex<std::collections::BTreeMap<String, MockGithubRepo>>,
+    files: tokio::sync::Mutex<std::collections::BTreeMap<(String, String, String), String>>,
     stale_installations:
         tokio::sync::Mutex<std::collections::BTreeMap<i64, axum::http::StatusCode>>,
     fail_installation_lookup: std::sync::atomic::AtomicBool,
@@ -141,9 +144,12 @@ impl MockGithubState {
             pub_der,
         );
         std::sync::Arc::new(Self {
+            queued_response: tokio::sync::Mutex::new(()),
+            in_progress_response: tokio::sync::Mutex::new(()),
             requests: tokio::sync::Mutex::new(Vec::new()),
             installations: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             repos: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
+            files: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             stale_installations: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             fail_installation_lookup: std::sync::atomic::AtomicBool::new(false),
             rate_limit_repo_lookup: std::sync::atomic::AtomicBool::new(false),
@@ -188,7 +194,9 @@ async fn mock_github_handler(
     uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
-) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+
     let path = uri.path().to_owned();
     let auth = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -203,6 +211,23 @@ async fn mock_github_handler(
         body: parsed.clone(),
     });
 
+    if method == axum::http::Method::GET
+        && let Some(rest) = path.strip_prefix("/repos/")
+        && let Some((repo_part, file_path)) = rest.split_once("/contents/")
+    {
+        let git_ref =
+            uri.query().and_then(|query| query.strip_prefix("ref=")).unwrap_or("main").to_owned();
+        let key = (repo_part.to_ascii_lowercase(), file_path.to_owned(), git_ref);
+        return match state.files.lock().await.get(&key).cloned() {
+            Some(contents) => (axum::http::StatusCode::OK, contents).into_response(),
+            None => (
+                axum::http::StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({ "message": "Not Found" })),
+            )
+                .into_response(),
+        };
+    }
+
     if method == axum::http::Method::GET && path == "/app/installations" {
         state.verify_jwt(&auth);
         let mut ids = std::collections::BTreeSet::new();
@@ -214,7 +239,8 @@ async fn mock_github_handler(
         }
         let body: Vec<serde_json::Value> =
             ids.into_iter().map(|id| serde_json::json!({ "id": id })).collect();
-        return (axum::http::StatusCode::OK, axum::Json(serde_json::Value::Array(body)));
+        return (axum::http::StatusCode::OK, axum::Json(serde_json::Value::Array(body)))
+            .into_response();
     }
 
     if method == axum::http::Method::GET && path == "/installation/repositories" {
@@ -224,7 +250,8 @@ async fn mock_github_handler(
             return (
                 axum::http::StatusCode::UNAUTHORIZED,
                 axum::Json(serde_json::json!({ "message": "expected metadata token" })),
-            );
+            )
+                .into_response();
         };
         let matching: Vec<serde_json::Value> = state
             .repos
@@ -249,7 +276,8 @@ async fn mock_github_handler(
                 "total_count": matching.len(),
                 "repositories": matching,
             })),
-        );
+        )
+            .into_response();
     }
 
     if method == axum::http::Method::GET
@@ -261,7 +289,8 @@ async fn mock_github_handler(
             return (
                 axum::http::StatusCode::BAD_GATEWAY,
                 axum::Json(serde_json::json!({ "message": "transient GitHub 502" })),
-            );
+            )
+                .into_response();
         }
         let key = repo_path.to_ascii_lowercase();
         let found = match state.installations.lock().await.get(&key).copied() {
@@ -269,11 +298,13 @@ async fn mock_github_handler(
             None => state.repos.lock().await.get(&key).map(|repo| repo.installation_id),
         };
         return match found {
-            Some(id) => (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "id": id }))),
+            Some(id) => (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "id": id })))
+                .into_response(),
             None => (
                 axum::http::StatusCode::NOT_FOUND,
                 axum::Json(serde_json::json!({ "message": "Not Found" })),
-            ),
+            )
+                .into_response(),
         };
     }
 
@@ -287,13 +318,15 @@ async fn mock_github_handler(
             return (
                 axum::http::StatusCode::UNAUTHORIZED,
                 axum::Json(serde_json::json!({ "message": "expected metadata token" })),
-            );
+            )
+                .into_response();
         };
         if state.rate_limit_repo_lookup.load(std::sync::atomic::Ordering::SeqCst) {
             return (
                 axum::http::StatusCode::FORBIDDEN,
                 axum::Json(serde_json::json!({ "message": "API rate limit exceeded" })),
-            );
+            )
+                .into_response();
         }
         let key = repo_path.to_ascii_lowercase();
         let found = state
@@ -314,11 +347,13 @@ async fn mock_github_handler(
                     "default_branch": repo.default_branch,
                     "archived": repo.archived,
                 })),
-            ),
+            )
+                .into_response(),
             None => (
                 axum::http::StatusCode::NOT_FOUND,
                 axum::Json(serde_json::json!({ "message": "Not Found" })),
-            ),
+            )
+                .into_response(),
         };
     }
 
@@ -334,7 +369,8 @@ async fn mock_github_handler(
             return (
                 stale_status,
                 axum::Json(serde_json::json!({ "message": "stale installation" })),
-            );
+            )
+                .into_response();
         }
         if parsed.get("repositories").is_some()
             && state.fail_first_clone_token.swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -342,7 +378,8 @@ async fn mock_github_handler(
             return (
                 axum::http::StatusCode::BAD_GATEWAY,
                 axum::Json(serde_json::json!({ "message": "transient clone token 502" })),
-            );
+            )
+                .into_response();
         }
         let is_metadata = parsed
             .get("permissions")
@@ -366,7 +403,8 @@ async fn mock_github_handler(
         return (
             axum::http::StatusCode::CREATED,
             axum::Json(serde_json::json!({ "token": token })),
-        );
+        )
+            .into_response();
     }
 
     if method == axum::http::Method::POST && path.ends_with("/check-runs") {
@@ -382,10 +420,15 @@ async fn mock_github_handler(
             return (
                 axum::http::StatusCode::BAD_GATEWAY,
                 axum::Json(serde_json::json!({ "message": "transient upstream 502" })),
-            );
+            )
+                .into_response();
+        }
+        if parsed["status"] == "queued" {
+            drop(tokio::time::timeout(WAIT_MAX, state.queued_response.lock()).await.unwrap());
         }
         let id = state.next_check_run_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        return (axum::http::StatusCode::CREATED, axum::Json(serde_json::json!({ "id": id })));
+        return (axum::http::StatusCode::CREATED, axum::Json(serde_json::json!({ "id": id })))
+            .into_response();
     }
 
     if method == axum::http::Method::PATCH && path.contains("/check-runs/") {
@@ -397,21 +440,40 @@ async fn mock_github_handler(
         } else {
             assert_eq!(auth, "Bearer ghs_installation_checks_write_token");
         }
+        if parsed["status"] == "in_progress" && parsed["name"] == "garimpo (push) / nix-eval" {
+            drop(tokio::time::timeout(WAIT_MAX, state.in_progress_response.lock()).await.unwrap());
+        }
         if parsed.get("status").and_then(serde_json::Value::as_str) == Some("in_progress")
             && state.fail_first_in_progress.swap(false, std::sync::atomic::Ordering::SeqCst)
         {
             return (
                 axum::http::StatusCode::BAD_GATEWAY,
                 axum::Json(serde_json::json!({ "message": "transient in_progress 502" })),
-            );
+            )
+                .into_response();
         }
         let id: i64 = path.rsplit('/').next().unwrap().parse().unwrap();
-        return (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "id": id })));
+        return (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "id": id })))
+            .into_response();
     }
 
     (
         axum::http::StatusCode::NOT_FOUND,
         axum::Json(serde_json::json!({ "message": "unexpected mock route" })),
+    )
+        .into_response()
+}
+
+fn mock_client(mock_addr: std::net::SocketAddr) -> std::sync::Arc<garimpo::github::Client> {
+    std::sync::Arc::new(
+        garimpo::github::Client::new(
+            database::types::PositiveBigint::try_from(APP_ID).unwrap(),
+            test_private_key(),
+            format!("http://{mock_addr}").parse().unwrap(),
+            DETAILS_BASE.parse().unwrap(),
+            None,
+        )
+        .unwrap(),
     )
 }
 
@@ -419,6 +481,7 @@ struct WalkingHarness {
     _test_database: database::testing::TestDatabase,
     public_db: database_runtime::Database,
     github_client: std::sync::Arc<garimpo::github::Client>,
+    mock_addr: std::net::SocketAddr,
     webhook_addr: std::net::SocketAddr,
     grpc_url: String,
     mock_state: std::sync::Arc<MockGithubState>,
@@ -464,16 +527,7 @@ impl WalkingHarness {
         let mock_state = MockGithubState::new(fail_first_check_create);
         let (mock_addr, mock_handle) = start_mock_github(std::sync::Arc::clone(&mock_state)).await;
 
-        let github_client = std::sync::Arc::new(
-            garimpo::github::Client::new(
-                database::types::PositiveBigint::try_from(APP_ID).unwrap(),
-                test_private_key(),
-                format!("http://{mock_addr}").parse().unwrap(),
-                DETAILS_BASE.parse().unwrap(),
-                None,
-            )
-            .unwrap(),
-        );
+        let github_client = mock_client(mock_addr);
 
         let cipher = std::sync::Arc::new(seal::testing::cipher());
         let indexes = std::sync::Arc::new(blind_index::testing::indexes());
@@ -538,6 +592,7 @@ impl WalkingHarness {
             _test_database: test_database,
             public_db,
             github_client,
+            mock_addr,
             webhook_addr,
             grpc_url: format!("http://{grpc_addr}"),
             mock_state,
@@ -947,24 +1002,22 @@ async fn wait_for_check_event(
     })
 }
 
-async fn wait_for_job_check_run_id(control: &mut ControlClient, run_id: i64) {
+async fn wait_for_job_check_run_id(control: &mut ControlClient, run_id: i64) -> i64 {
     tokio::time::timeout(WAIT_MAX, async {
         loop {
             let run =
                 control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
-            if run.jobs.first().is_some_and(|job| job.github_check_run_id.is_some()) {
-                break;
+            if let Some(id) = run.jobs.first().and_then(|job| job.github_check_run_id) {
+                break id;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("timed out waiting for run {run_id} to store github_check_run_id"));
+    .unwrap_or_else(|_| panic!("timed out waiting for run {run_id} to store github_check_run_id"))
 }
 
-#[tokio::test]
-async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_ansi_tail() {
-    let harness = WalkingHarness::start(true).await;
+async fn setup_push_worker(harness: &WalkingHarness) -> (ControlClient, WorkerClient, String) {
     let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
         .unwrap()
         .connect()
@@ -1011,7 +1064,200 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
         .await
         .unwrap()
         .into_inner();
-    let bearer = paired.bearer_token;
+    (control, worker, paired.bearer_token)
+}
+
+async fn lease_push_job(
+    worker: &mut WorkerClient,
+    bearer: &str,
+) -> crate::proto::LeasedJobAssignment {
+    worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("leased job assignment")
+}
+
+async fn start_push_job(worker: &mut WorkerClient, bearer: &str, job_id: i64, lease_id: i64) {
+    let renewed = worker
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id,
+                lease_id,
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                mark_running: true,
+            },
+            bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!renewed.cancel_requested);
+}
+
+async fn succeed_push_job(
+    worker: &mut WorkerClient,
+    bearer: &str,
+    job_id: i64,
+    lease_id: i64,
+    summary_markdown: Option<String>,
+) {
+    let completed_rpc = worker
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown },
+                )),
+                stats: None,
+                summary_json: None,
+            },
+            bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(completed_rpc.run.unwrap().state, i32::from(crate::proto::RunState::Succeeded));
+}
+
+async fn deliver_from_another_reporter(
+    harness: &WalkingHarness,
+    message: features::github::ReportCheckRun,
+) -> Result<(), garimpo::outbox::Error> {
+    use garimpo::outbox::Outside as _;
+
+    let other = garimpo::outbox::Context {
+        database: harness.public_db.clone(),
+        github: Some(mock_client(harness.mock_addr)),
+        sentinel: None,
+    };
+    let id = garimpo::outbox::MessageId::try_from(1).unwrap();
+    Box::pin(database::within(
+        features::github::ReportCheckRun::TRANSACTIONS,
+        features::github::ReportCheckRun::handle(other, id, message),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn late_check_ids_reuse_pending_job_and_run_completions() {
+    use features::outbox::Message as _;
+
+    let harness = WalkingHarness::start(false).await;
+    let (_control, mut worker, bearer) = setup_push_worker(&harness).await;
+    let blocked = harness.mock_state.queued_response.lock().await;
+    let accepted = push_commit(&harness, "main", &"a".repeat(40)).await;
+    let run = database::types::RunId::try_from(accepted_run_id(&accepted)).unwrap();
+    let job = database::types::JobId::try_from(accepted["job_id"].as_i64().unwrap()).unwrap();
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let requests = harness.mock_state.recorded().await;
+            if requests.iter().filter(|req| req.body["status"] == "queued").count() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("both queued check creates started");
+
+    let leased = lease_push_job(&mut worker, &bearer).await;
+    start_push_job(&mut worker, &bearer, *job, leased.lease_id).await;
+    deliver_from_another_reporter(&harness, features::github::ReportCheckRun::queued(job))
+        .await
+        .unwrap();
+    deliver_from_another_reporter(&harness, features::github::ReportCheckRun::run_queued(run))
+        .await
+        .unwrap();
+    succeed_push_job(&mut worker, &bearer, *job, leased.lease_id, None).await;
+    drop(blocked);
+
+    let pool = harness.public_db.pool();
+    tokio::time::timeout(WAIT_MAX * 2, async {
+        loop {
+            let counts = database::within(
+                database::Budget::of(1),
+                pool.read(async |connection| {
+                    database::queries::outbox::count_by_state(
+                        connection,
+                        &[features::github::ReportCheckRun::ADDRESS],
+                    )
+                    .await
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(counts.dead, []);
+            if counts.waiting.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("check reports drained");
+
+    let requests = harness.mock_state.recorded().await;
+    assert_eq!(requests.iter().filter(|req| req.path.ends_with("/check-runs")).count(), 2);
+    let updates: Vec<_> = requests
+        .iter()
+        .filter(|req| req.path.contains("/check-runs/"))
+        .map(|req| (req.body["name"].as_str().unwrap(), req.body["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        updates,
+        [("garimpo (push) / nix-eval", "completed"), ("garimpo (push) / all", "completed"),]
+    );
+}
+
+#[tokio::test]
+async fn fast_job_completion_waits_for_an_in_progress_patch_from_another_reporter() {
+    let harness = WalkingHarness::start(false).await;
+    let (mut control, mut worker, bearer) = setup_push_worker(&harness).await;
+    let accepted = push_commit(&harness, "main", &"a".repeat(40)).await;
+    let run_id = accepted_run_id(&accepted);
+    let job_id = accepted["job_id"].as_i64().unwrap();
+    let check_id = wait_for_job_check_run_id(&mut control, run_id).await;
+    let path = format!("/repos/lorenzolfm/garimpo/check-runs/{check_id}");
+    let leased = lease_push_job(&mut worker, &bearer).await;
+    let blocked = harness.mock_state.in_progress_response.lock().await;
+    start_push_job(&mut worker, &bearer, job_id, leased.lease_id).await;
+
+    wait_for_check_event(&harness.mock_state, "PATCH", "in_progress", &path).await;
+    succeed_push_job(&mut worker, &bearer, job_id, leased.lease_id, None).await;
+
+    let job = database::types::JobId::try_from(job_id).unwrap();
+    let deliver = |message| deliver_from_another_reporter(&harness, message);
+    let deferred = deliver(features::github::ReportCheckRun::completed(job)).await.unwrap_err();
+    assert_eq!(deferred.to_string(), "waiting for an earlier job check run update");
+    drop(blocked);
+
+    let completed = wait_for_check_event(&harness.mock_state, "PATCH", "completed", &path).await;
+    assert_eq!(completed.body["conclusion"], "success");
+    deliver(features::github::ReportCheckRun::in_progress(job)).await.unwrap();
+    let statuses: Vec<_> = harness
+        .mock_state
+        .recorded()
+        .await
+        .into_iter()
+        .filter(|req| req.path == path)
+        .map(|req| req.body["status"].clone())
+        .collect();
+    assert_eq!(statuses, ["in_progress", "completed"]);
+}
+
+#[tokio::test]
+async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_ansi_tail() {
+    let harness = WalkingHarness::start(true).await;
+    let (mut control, mut worker, bearer) = setup_push_worker(&harness).await;
 
     let head_sha = "abcdef0123456789abcdef0123456789abcdef01";
     let body = push_payload(REPO_ID, "lorenzolfm", "main", head_sha);
@@ -1074,18 +1320,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
         assert_eq!(req.body["details_url"], expected_details_url);
     }
 
-    let leased = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("leased job assignment");
+    let leased = lease_push_job(&mut worker, &bearer).await;
     assert_eq!(leased.job.as_ref().unwrap().id, job_id);
     assert_eq!(leased.run.as_ref().unwrap().head_sha, head_sha);
     assert_eq!(leased.project.as_ref().unwrap().github_owner, "lorenzolfm");
@@ -1105,20 +1340,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
     assert_eq!(clone_token_request.body["repositories"], serde_json::json!(["garimpo"]));
     assert_eq!(clone_token_request.body["permissions"], serde_json::json!({ "contents": "read" }));
 
-    let renewed = worker
-        .renew_lease(bearer_request(
-            crate::proto::RenewLeaseRequest {
-                job_id,
-                lease_id: leased.lease_id,
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-                mark_running: true,
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(!renewed.cancel_requested);
+    start_push_job(&mut worker, &bearer, job_id, leased.lease_id).await;
 
     let in_progress =
         wait_for_check_event(&harness.mock_state, "PATCH", "in_progress", &job_check_path).await;
@@ -1156,25 +1378,14 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
     assert_eq!(streamed.chunks_accepted, 3);
     assert!(streamed.total_bytes > 65_535);
 
-    let completed_rpc = worker
-        .complete_job(bearer_request(
-            crate::proto::CompleteJobRequest {
-                job_id,
-                lease_id: leased.lease_id,
-                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
-                    crate::proto::JobSucceededInput {
-                        summary_markdown: Some("`nix flake check -L` passed in 12.3s.".to_owned()),
-                    },
-                )),
-                stats: None,
-                summary_json: None,
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(completed_rpc.run.unwrap().state, i32::from(crate::proto::RunState::Succeeded));
+    succeed_push_job(
+        &mut worker,
+        &bearer,
+        job_id,
+        leased.lease_id,
+        Some("`nix flake check -L` passed in 12.3s.".to_owned()),
+    )
+    .await;
 
     let completed_check =
         wait_for_check_event(&harness.mock_state, "PATCH", "completed", &job_check_path).await;
@@ -4580,6 +4791,32 @@ async fn push_and_pr_on_open_pr_branch_run_only_pr_in_both_delivery_orders() {
     assert_eq!(c3_runs[0].ref_name, "refs/pull/271/head");
 }
 
+async fn wait_for_push_check_ids(harness: &WalkingHarness, run_id: i64) {
+    let pool = harness.public_db.pool();
+    let run_id = database::types::RunId::try_from(run_id).unwrap();
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let push = database::within(
+                database::Budget::of(1),
+                pool.read(async |connection| {
+                    database::queries::ci_runs::get_run(connection, run_id).await
+                }),
+            )
+            .await
+            .unwrap()
+            .expect("accepted push run");
+            if push.run.github_check_run_id.is_some()
+                && push.jobs.iter().all(|job| job.github_check_run_id.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("push job and aggregate checks created before PR opened");
+}
+
 #[tokio::test]
 async fn opening_pr_while_push_run_is_going_cancels_queued_jobs_without_failing_pr() {
     let harness = WalkingHarness::start(false).await;
@@ -4633,7 +4870,7 @@ async fn opening_pr_while_push_run_is_going_cancels_queued_jobs_without_failing_
     let sha_pending = "271a000000000000000000000000000000000001";
     let push_pending =
         accepted_run_id(&push_commit(&harness, "feat/pending-push", sha_pending).await);
-    wait_for_job_check_run_id(&mut control, push_pending).await;
+    wait_for_push_check_ids(&harness, push_pending).await;
     let pr_pending = accepted_run_id(
         &pull_request_webhook(
             &harness,
@@ -4846,22 +5083,7 @@ async fn opening_pr_while_push_run_is_going_cancels_queued_jobs_without_failing_
             .await
             .unwrap(),
     );
-    tokio::time::timeout(WAIT_MAX, async {
-        loop {
-            let run = control
-                .get_run(crate::proto::GetRunRequest { run_id: push_running })
-                .await
-                .unwrap()
-                .into_inner();
-            let all_have_ids = run.jobs.iter().all(|job| job.github_check_run_id.is_some());
-            if all_have_ids {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("push jobs created GitHub check runs before PR opened");
+    wait_for_push_check_ids(&harness, push_running).await;
 
     let pr_running = accepted_run_id(
         &pull_request_webhook(
@@ -5084,7 +5306,7 @@ async fn opening_pr_while_push_run_is_going_cancels_queued_jobs_without_failing_
     let sha_in_flight_fail = "271d000000000000000000000000000000000004";
     let push_fail =
         accepted_run_id(&push_commit(&harness, "feat/in-flight-fail", sha_in_flight_fail).await);
-    wait_for_job_check_run_id(&mut control, push_fail).await;
+    wait_for_push_check_ids(&harness, push_fail).await;
     let leased_fail = loop {
         let assignment = worker
             .lease_job(bearer_request(
@@ -6474,4 +6696,401 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
         .assignment
         .expect("leased push eval job");
     assert_eq!(leased_push.run.as_ref().unwrap().base_sha.as_deref(), Some(before_sha));
+}
+
+#[tokio::test]
+async fn projects_file_sync_boot_syncs_garimpo_toml_targets_and_skips_missing_or_invalid() {
+    let harness = WalkingHarness::start(false).await;
+    let elo_toml = r#"
+[project]
+slug = "elo"
+repo_url = "https://github.com/lorenzolfm/elo"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "frame"
+image = "ghcr.io/lorenzolfm/elo-fuzz:main"
+binary = "/targets/frame"
+seed_corpus_dir = "/corpus/frame"
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+
+[[fuzz_targets]]
+name = "block"
+image = "ghcr.io/lorenzolfm/elo-fuzz:main"
+binary = "/targets/block"
+seed_corpus_dir = "/corpus/block"
+default_duration_seconds = 3600
+cpu_millicores = 1000
+memory_mib = 1024
+"#;
+    {
+        let mut files = harness.mock_state.files.lock().await;
+        files.insert(
+            ("lorenzolfm/elo".to_owned(), "garimpo.toml".to_owned(), "main".to_owned()),
+            elo_toml.to_owned(),
+        );
+        files.insert(
+            ("lorenzolfm/broken".to_owned(), "garimpo.toml".to_owned(), "main".to_owned()),
+            "not valid toml = [".to_owned(),
+        );
+    }
+
+    let path = temp_projects_toml_path("sync-garimpo-toml");
+    let projects_toml = format!(
+        "\
+[defaults]
+installation_id = {INSTALLATION_ID}
+trusted_authors = [\"lorenzolfm\"]
+
+[[projects]]
+slug = \"elo\"
+repo = \"lorenzolfm/elo\"
+github_repo_id = 7001
+
+[[projects]]
+slug = \"lune\"
+repo = \"lorenzolfm/lune\"
+github_repo_id = 7002
+
+[[projects]]
+slug = \"broken\"
+repo = \"lorenzolfm/broken\"
+github_repo_id = 7003
+"
+    );
+    std::fs::write(&path, projects_toml).unwrap();
+
+    crate::projects_file::sync_boot(&harness.public_db, &path, Some(&harness.github_client))
+        .await
+        .unwrap();
+    drop(std::fs::remove_file(&path));
+
+    let pool = harness.public_db.pool();
+    let elo = database::within(
+        database::Budget::of(1),
+        features::projects::get_by_slug(&pool, "elo".parse().unwrap()),
+    )
+    .await
+    .unwrap();
+    let features::projects::GetProjectOutcome::Found { targets: elo_targets, .. } = elo else {
+        panic!("expected elo project");
+    };
+    let elo_names: std::collections::BTreeSet<&str> =
+        elo_targets.iter().filter(|t| t.enabled).map(|t| &*t.name).collect();
+    assert_eq!(elo_names, std::collections::BTreeSet::from(["block", "frame"]));
+
+    for slug in ["lune", "broken"] {
+        let found = database::within(
+            database::Budget::of(1),
+            features::projects::get_by_slug(&pool, slug.parse().unwrap()),
+        )
+        .await
+        .unwrap();
+        let features::projects::GetProjectOutcome::Found { targets, .. } = found else {
+            panic!("expected {slug} project");
+        };
+        assert!(targets.is_empty(), "{slug} should have no targets, got {targets:?}");
+    }
+}
+
+#[tokio::test]
+async fn default_branch_push_webhook_syncs_garimpo_toml_via_outbox_and_ignores_feature_branch() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let project_id = harness.register_garimpo_project(&mut control).await;
+    assert!(project_id > 0);
+
+    let first_toml = r#"
+[project]
+slug = "garimpo"
+repo_url = "https://github.com/lorenzolfm/garimpo"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "cbor_reader"
+image = "ghcr.io/lorenzolfm/garimpo-fuzz:main"
+binary = "/targets/cbor_reader"
+seed_corpus_dir = "/corpus/cbor_reader"
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+"#;
+    harness.mock_state.files.lock().await.insert(
+        ("lorenzolfm/garimpo".to_owned(), "garimpo.toml".to_owned(), "main".to_owned()),
+        first_toml.to_owned(),
+    );
+
+    let feature_push = serde_json::to_vec(&serde_json::json!({
+        "ref": "refs/heads/feat/no-sync",
+        "before": "0000000000000000000000000000000000000000",
+        "after": "1111111111111111111111111111111111111111",
+        "deleted": false,
+        "repository": {
+            "id": REPO_ID,
+            "html_url": "https://github.com/lorenzolfm/garimpo",
+            "clone_url": "https://github.com/lorenzolfm/garimpo.git"
+        },
+        "sender": { "login": "lorenzolfm" }
+    }))
+    .unwrap();
+    let (status, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-feature-push-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &feature_push)),
+        ],
+        feature_push,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+
+    let pool = harness.public_db.pool();
+    let deadline = tokio::time::Instant::now() + WAIT_MAX;
+    loop {
+        let recorded = harness.mock_state.recorded().await;
+        if recorded.iter().any(|req| req.path.ends_with("/check-runs")) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for check run");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let after_feature = database::within(
+        database::Budget::of(1),
+        features::projects::get_by_slug(&pool, "garimpo".parse().unwrap()),
+    )
+    .await
+    .unwrap();
+    let features::projects::GetProjectOutcome::Found { targets: feature_targets, .. } =
+        after_feature
+    else {
+        panic!("expected garimpo project");
+    };
+    assert!(feature_targets.is_empty(), "feature branch push must not sync garimpo.toml");
+
+    let main_push = serde_json::to_vec(&serde_json::json!({
+        "ref": "refs/heads/main",
+        "before": "1111111111111111111111111111111111111111",
+        "after": "2222222222222222222222222222222222222222",
+        "deleted": false,
+        "repository": {
+            "id": REPO_ID,
+            "html_url": "https://github.com/lorenzolfm/garimpo",
+            "clone_url": "https://github.com/lorenzolfm/garimpo.git"
+        },
+        "sender": { "login": "lorenzolfm" }
+    }))
+    .unwrap();
+    let (status, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-main-push-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &main_push)),
+        ],
+        main_push,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+
+    let deadline = tokio::time::Instant::now() + WAIT_MAX;
+    loop {
+        let found = database::within(
+            database::Budget::of(1),
+            features::projects::get_by_slug(&pool, "garimpo".parse().unwrap()),
+        )
+        .await
+        .unwrap();
+        if let features::projects::GetProjectOutcome::Found { targets, .. } = found
+            && targets.iter().any(|t| t.enabled && &*t.name == "cbor_reader")
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for garimpo.toml sync");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let second_toml = r#"
+[project]
+slug = "garimpo"
+repo_url = "https://github.com/lorenzolfm/garimpo"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "seal_open"
+image = "ghcr.io/lorenzolfm/garimpo-fuzz:main"
+binary = "/targets/seal_open"
+seed_corpus_dir = "/corpus/seal_open"
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+"#;
+    harness.mock_state.files.lock().await.insert(
+        ("lorenzolfm/garimpo".to_owned(), "garimpo.toml".to_owned(), "main".to_owned()),
+        second_toml.to_owned(),
+    );
+
+    let second_push = serde_json::to_vec(&serde_json::json!({
+        "ref": "refs/heads/main",
+        "before": "2222222222222222222222222222222222222222",
+        "after": "3333333333333333333333333333333333333333",
+        "deleted": false,
+        "repository": {
+            "id": REPO_ID,
+            "html_url": "https://github.com/lorenzolfm/garimpo",
+            "clone_url": "https://github.com/lorenzolfm/garimpo.git"
+        },
+        "sender": { "login": "lorenzolfm" }
+    }))
+    .unwrap();
+    let (status, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-main-push-2"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &second_push)),
+        ],
+        second_push,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+
+    let deadline = tokio::time::Instant::now() + WAIT_MAX;
+    loop {
+        let found = database::within(
+            database::Budget::of(1),
+            features::projects::get_by_slug(&pool, "garimpo".parse().unwrap()),
+        )
+        .await
+        .unwrap();
+        if let features::projects::GetProjectOutcome::Found { targets, .. } = found {
+            let seal_enabled = targets.iter().any(|t| t.enabled && &*t.name == "seal_open");
+            let cbor_disabled = targets.iter().any(|t| !t.enabled && &*t.name == "cbor_reader");
+            if seal_enabled && cbor_disabled {
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for second sync");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn apply_repo_config_skips_disabled_project_and_tolerates_same_installation_id() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let project_id_raw = harness.register_garimpo_project(&mut control).await;
+    let project_id = database::types::ProjectId::try_from(project_id_raw).unwrap();
+    let pool = harness.public_db.pool();
+
+    let project = database::within(database::Budget::of(1), async {
+        pool.read(async move |connection| {
+            database::queries::ci_projects::find_project_by_id(connection, project_id).await
+        })
+        .await
+    })
+    .await
+    .unwrap()
+    .expect("registered garimpo project");
+
+    let toml = r#"
+[project]
+slug = "garimpo"
+repo_url = "https://github.com/lorenzolfm/garimpo"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "cbor_reader"
+image = "ghcr.io/lorenzolfm/garimpo-fuzz:main"
+binary = "/targets/cbor_reader"
+seed_corpus_dir = "/corpus/cbor_reader"
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+"#;
+
+    let same_install_outcome = database::within(
+        database::Budget::of(1),
+        garimpo::github::apply_fetched_project_repo_config(
+            &pool,
+            &project,
+            garimpo::github::RepoFileFetch {
+                file: garimpo::github::RepoFileLookup::Found(toml.to_owned()),
+                refreshed_installation_id: project.installation_id,
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(same_install_outcome, garimpo::github::RepoConfigSyncOutcome::Synced { targets: 1 });
+
+    let found_before_disable = database::within(
+        database::Budget::of(1),
+        features::projects::get_by_slug(&pool, "garimpo".parse().unwrap()),
+    )
+    .await
+    .unwrap();
+    let features::projects::GetProjectOutcome::Found { project: row_before, .. } =
+        found_before_disable
+    else {
+        panic!("expected garimpo project");
+    };
+    let disabled = database::within(
+        database::Budget::of(1),
+        features::projects::set_project_enabled(&pool, row_before.public_id, false),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(disabled, features::projects::SetProjectEnabledOutcome::Updated(_)));
+
+    let replacement_toml = r#"
+[project]
+slug = "garimpo"
+repo_url = "https://github.com/lorenzolfm/garimpo"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "seal_open"
+image = "ghcr.io/lorenzolfm/garimpo-fuzz:main"
+binary = "/targets/seal_open"
+seed_corpus_dir = "/corpus/seal_open"
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+"#;
+    let disabled_outcome = database::within(
+        database::Budget::of(1),
+        garimpo::github::apply_fetched_project_repo_config(
+            &pool,
+            &project,
+            garimpo::github::RepoFileFetch {
+                file: garimpo::github::RepoFileLookup::Found(replacement_toml.to_owned()),
+                refreshed_installation_id: None,
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(disabled_outcome, garimpo::github::RepoConfigSyncOutcome::ProjectDisabled);
+
+    let after_disabled = database::within(
+        database::Budget::of(1),
+        features::projects::get_by_slug(&pool, "garimpo".parse().unwrap()),
+    )
+    .await
+    .unwrap();
+    let features::projects::GetProjectOutcome::Found { targets: after_targets, .. } =
+        after_disabled
+    else {
+        panic!("expected garimpo project");
+    };
+    assert!(!after_targets.iter().any(|t| &*t.name == "seal_open"));
 }

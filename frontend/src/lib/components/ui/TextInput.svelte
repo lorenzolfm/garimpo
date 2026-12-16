@@ -5,6 +5,8 @@
   interface Props extends Omit<HTMLInputAttributes, "size" | "class" | "value"> {
     label?: string;
     labelContent?: Snippet;
+    type?: HTMLInputAttributes["type"];
+    defaultValue?: string;
     value?: string;
     size?: "sm" | "md";
     mono?: boolean;
@@ -16,7 +18,9 @@
     id,
     label,
     labelContent,
-    value = $bindable(),
+    type = "text",
+    defaultValue,
+    value = $bindable(defaultValue),
     size = "md",
     mono = false,
     class: className = "",
@@ -35,18 +39,11 @@
   } as const;
 </script>
 
-<div class={["space-y-1.5", wrapperClass]}>
-  {#if labelContent}
-    <label for={id} class={labelClasses[size]}>
-      {@render labelContent()}
-    </label>
-  {:else if label}
-    <label for={id} class={labelClasses[size]}>
-      {label}
-    </label>
-  {/if}
+{#snippet inputControl()}
   <input
     {id}
+    {type}
+    {defaultValue}
     bind:value
     class={[
       "w-full rounded-control border border-border-default bg-canvas text-fg-primary",
@@ -58,4 +55,21 @@
     ]}
     {...rest}
   />
-</div>
+{/snippet}
+
+{#if labelContent || label || wrapperClass}
+  <div class={["space-y-1.5", wrapperClass]}>
+    {#if labelContent}
+      <label for={id} class={labelClasses[size]}>
+        {@render labelContent()}
+      </label>
+    {:else if label}
+      <label for={id} class={labelClasses[size]}>
+        {label}
+      </label>
+    {/if}
+    {@render inputControl()}
+  </div>
+{:else}
+  {@render inputControl()}
+{/if}
