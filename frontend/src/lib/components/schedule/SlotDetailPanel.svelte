@@ -15,6 +15,7 @@
     formatSlotTimeRange,
     isDifferentTimeZone,
     jobStateBadgeClass,
+    missingTargetsNotice,
     slotDisplayState,
     slotDurationSeconds as computeSlotDurationSeconds,
     type ProjectScheduleOption,
@@ -424,8 +425,10 @@
         </DataTable>
       {:else}
         <AlertBanner tone="warning">
-          No enabled {slot.kind} targets are configured for {slot.projectSlug}. Enable at least one
-          {slot.kind} target before starting this slot.
+          {missingTargetsNotice(projectOption, slot.kind, {
+            kind: "slot",
+            fallbackSlug: slot.projectSlug,
+          })}
         </AlertBanner>
       {/if}
     </div>

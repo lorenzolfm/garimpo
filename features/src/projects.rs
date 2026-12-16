@@ -1,3 +1,11 @@
+pub const CONFIG_BYTES_MAX: usize = project_config::CONFIG_BYTES_MAX;
+
+const _: () = assert!(CONFIG_BYTES_MAX == database::types::CONFIG_TOML_BYTES_MAX);
+#[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
+const _: () = assert!(
+    project_config::TARGETS_MAX == database::queries::projects::TARGETS_PER_PROJECT_MAX as usize
+);
+
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GetProjectOutcome {
@@ -60,6 +68,7 @@ pub enum SyncRepoConfigOutcome {
     InvalidConfig { reason: String, installation_updated: bool },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PreparedTarget {
     name: database::types::TargetName,
     kind: database::types::JobKind,
@@ -69,13 +78,21 @@ struct PreparedTarget {
     default_duration_seconds: database::types::PositiveInteger,
 }
 
-struct PreparedConfigSync {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedProjectConfig {
     slug: String,
     config_toml: database::types::ConfigToml,
     targets: Vec<PreparedTarget>,
 }
 
-fn prepare_config_sync(raw_toml: &str) -> Result<PreparedConfigSync, String> {
+impl PreparedProjectConfig {
+    #[must_use]
+    pub const fn config_toml(&self) -> &database::types::ConfigToml {
+        &self.config_toml
+    }
+}
+
+fn prepare_config_sync(raw_toml: &str) -> Result<PreparedProjectConfig, String> {
     let parsed = project_config::parse(raw_toml).map_err(|error| error.to_string())?;
     let config_toml = database::types::ConfigToml::try_from(raw_toml.to_owned())
         .map_err(|error| error.to_string())?;
@@ -147,18 +164,69 @@ fn prepare_config_sync(raw_toml: &str) -> Result<PreparedConfigSync, String> {
     }
 
     assert_eq!(targets.len(), total_targets);
-    Ok(PreparedConfigSync { slug: parsed.project().slug().to_owned(), config_toml, targets })
+    Ok(PreparedProjectConfig { slug: parsed.project().slug().to_owned(), config_toml, targets })
+}
+
+pub fn prepare_config_for_slug(
+    slug: &database::types::ProjectSlug,
+    raw_toml: &str,
+) -> Result<PreparedProjectConfig, String> {
+    let prepared = prepare_config_sync(raw_toml)?;
+    if prepared.slug != **slug {
+        return Err(format!(
+            "config project.slug '{}' does not match target project slug '{}'",
+            prepared.slug, &**slug,
+        ));
+    }
+    Ok(prepared)
+}
+
+pub async fn apply_prepared_config_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    project_id: database::types::ProjectId,
+    prepared: &PreparedProjectConfig,
+) -> Result<
+    (database::queries::projects::ProjectRow, Vec<database::queries::projects::TargetRow>),
+    database::Error,
+> {
+    write_synced_config(connection, project_id, prepared).await
+}
+
+pub async fn enqueue_unsynced_config_syncs(
+    pool: &database::Pool,
+) -> Result<usize, database::Error> {
+    pool.write(async move |connection| {
+        let page =
+            database::queries::projects::list_projects_needing_config_sync(connection).await?;
+        let scanned = page.rows().len();
+        if page.more_after().is_some() {
+            tracing::warn!(
+                limit = database::queries::projects::CONFIG_SYNC_SCAN_MAX.get(),
+                "more unsynced projects exist than one config sync scan batch; deferring remaining \
+                 projects"
+            );
+        }
+        let mut enqueued: usize = 0;
+        for &project_id in page.rows() {
+            if crate::github::enqueue_project_config_sync_if_absent(connection, project_id).await? {
+                enqueued += 1;
+            }
+        }
+        assert!(enqueued <= scanned);
+        Ok(enqueued)
+    })
+    .await
 }
 
 async fn write_synced_config(
     connection: &mut database::WriteConnection<'_>,
     project_id: database::types::ProjectId,
-    prepared: &PreparedConfigSync,
+    prepared: &PreparedProjectConfig,
 ) -> Result<
     (database::queries::projects::ProjectRow, Vec<database::queries::projects::TargetRow>),
     database::Error,
 > {
-    assert!(!prepared.targets.is_empty());
+    assert_ne!(prepared.targets.len(), 0);
     let project = database::queries::projects::save_synced_config(
         connection,
         project_id,
@@ -212,6 +280,13 @@ pub async fn upsert(
     pool.write(async move |connection| {
         match database::queries::projects::upsert_project(connection, &input).await? {
             database::queries::projects::UpsertProjectOutcome::Upserted(project) => {
+                if project.enabled
+                    && project.installation_id.is_some()
+                    && project.synced_config_toml.is_none()
+                {
+                    crate::github::enqueue_project_config_sync_if_absent(connection, project.id)
+                        .await?;
+                }
                 Ok(UpsertProjectOutcome::Upserted(project))
             },
             database::queries::projects::UpsertProjectOutcome::ManagedInGit => {
