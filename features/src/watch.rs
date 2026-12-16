@@ -238,21 +238,8 @@ impl<W: Watch> Hub<W> {
         let Ok(permit) = std::sync::Arc::clone(&bounds.streams).try_acquire_owned() else {
             return Opened::Refused(Refused::Full);
         };
-        let mut subscription = self.subscribe(key.clone(), permit);
-        let versioned = Versioned { version: Version::new(1), value: first };
-        let held = self.0.lock();
-        let Some(sender) = held.sender(key) else {
-            unreachable!("a key is held while it has a watcher: {key:?}");
-        };
-        offer(sender, Some(versioned));
-        drop(held);
-        let first = match &*subscription.receiver().borrow_and_update() {
-            Slot::Present(first) => first.clone(),
-            Slot::Gone => return Opened::NotFound,
-            Slot::Unread => unreachable!("an offer of a value leaves one held"),
-        };
-        let sent = Sent::after_sending::<W>(&first, self.0.bounds.idle_max);
-        Opened::Watching { first: first.value, watcher: Watcher { subscription, sent } }
+        let subscription = self.subscribe(key.clone(), permit);
+        self.open_subscription(subscription, Versioned { version: Version::new(1), value: first })
     }
 
     pub async fn open(
@@ -267,7 +254,7 @@ impl<W: Watch> Hub<W> {
         let Ok(permit) = std::sync::Arc::clone(&bounds.streams).try_acquire_owned() else {
             return Ok(Opened::Refused(Refused::Full));
         };
-        let mut subscription = self.subscribe(key.clone(), permit);
+        let subscription = self.subscribe(key.clone(), permit);
         let read_key = key.clone();
         let read = database.read(async move |connection| {
             W::read(connection, std::slice::from_ref(&read_key)).await
@@ -278,19 +265,28 @@ impl<W: Watch> Hub<W> {
             return Ok(Opened::NotFound);
         };
         assert_eq!(read_key, key, "a read of one key gave another");
+        Ok(self.open_subscription(subscription, versioned))
+    }
+
+    fn open_subscription(
+        &self,
+        mut subscription: Subscription<W>,
+        versioned: Versioned<W::Value>,
+    ) -> Opened<W> {
+        let key = &subscription.key;
         let held = self.0.lock();
-        let Some(sender) = held.sender(&key) else {
+        let Some(sender) = held.sender(key) else {
             unreachable!("a key is held while it has a watcher: {key:?}");
         };
         offer(sender, Some(versioned));
         drop(held);
         let first = match &*subscription.receiver().borrow_and_update() {
             Slot::Present(first) => first.clone(),
-            Slot::Gone => return Ok(Opened::NotFound),
+            Slot::Gone => return Opened::NotFound,
             Slot::Unread => unreachable!("an offer of a value leaves one held"),
         };
         let sent = Sent::after_sending::<W>(&first, self.0.bounds.idle_max);
-        Ok(Opened::Watching { first: first.value, watcher: Watcher { subscription, sent } })
+        Opened::Watching { first: first.value, watcher: Watcher { subscription, sent } }
     }
 
     fn subscribe(&self, key: W::Key, permit: tokio::sync::OwnedSemaphorePermit) -> Subscription<W> {
@@ -472,6 +468,14 @@ pub enum End {
 }
 
 impl<W: Watch> Watcher<W> {
+    #[must_use]
+    pub fn into_active(self) -> Option<Self> {
+        match self.sent {
+            Sent::Last => None,
+            Sent::Upto { .. } => Some(self),
+        }
+    }
+
     pub async fn next(&mut self) -> Result<W::Value, End> {
         let Sent::Upto { version: sent, idle_until } = self.sent else {
             return Err(End::Last);
@@ -674,6 +678,31 @@ mod tests {
         crate::watch::offer(&sender, None);
         assert!(receiver.has_changed().unwrap());
         assert_eq!(*receiver.borrow_and_update(), crate::watch::Slot::Gone);
+    }
+
+    #[tokio::test]
+    async fn terminal_update_releases_the_subscription_before_delivery() {
+        let mut builder = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX);
+        let hub = builder.hub::<Counted>();
+        let _watches = builder.build();
+        let streams = &hub.0.bounds.streams;
+        let permit = std::sync::Arc::clone(streams).try_acquire_owned().unwrap();
+        let subscription = hub.subscribe(1, permit);
+        let first = crate::watch::Versioned { version: crate::watch::Version::new(1), value: 0 };
+        let crate::watch::Opened::Watching { watcher, .. } =
+            hub.open_subscription(subscription, first)
+        else {
+            panic!("first value starts a watch")
+        };
+        let mut watcher = watcher.into_active().unwrap();
+        assert_eq!(streams.available_permits(), STREAMS.get() - 1);
+        let last = crate::watch::Versioned { version: crate::watch::Version::new(2), value: -1 };
+        crate::watch::offer(hub.0.lock().sender(&1).unwrap(), Some(last));
+        let value = watcher.next().await.unwrap();
+        assert!(watcher.into_active().is_none());
+        assert_eq!(streams.available_permits(), STREAMS.get());
+        assert_eq!(keys(&hub), 0);
+        assert_eq!(value, -1);
     }
 
     #[tokio::test]

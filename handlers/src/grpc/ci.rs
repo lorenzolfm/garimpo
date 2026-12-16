@@ -2750,7 +2750,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 .open(&self.state.database, run_id)
                 .await
                 .map_err(|error| crate::grpc::database_status(&error))?;
-            let (first, mut watcher) = match opened {
+            let (first, watcher) = match opened {
                 features::watch::Opened::Watching { first, watcher } => (first, watcher),
                 features::watch::Opened::NotFound => {
                     return Err(tonic::Status::not_found("run not found"));
@@ -2767,11 +2767,10 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 run: Some(proto_run(&first.run)),
                 jobs: first.jobs.iter().map(proto_job).collect(),
             };
-            let is_last = <features::ci_watch::RunWatch as features::watch::Watch>::is_last(&first);
-            if is_last {
-                drop(watcher);
-                drop(sender.send(Ok(first_response)).await);
-            } else if sender.send(Ok(first_response)).await.is_ok() {
+            let watcher = watcher.into_active();
+            if sender.send(Ok(first_response)).await.is_ok()
+                && let Some(mut watcher) = watcher
+            {
                 tokio::spawn(
                     async move {
                         loop {
@@ -2782,6 +2781,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                             };
                             match next {
                                 Ok(next) => {
+                                    let active = watcher.into_active();
                                     let response = crate::proto::WatchRunResponse {
                                         run: Some(proto_run(&next.run)),
                                         jobs: next.jobs.iter().map(proto_job).collect(),
@@ -2789,6 +2789,10 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                                     if sender.send(Ok(response)).await.is_err() {
                                         break;
                                     }
+                                    let Some(next_watcher) = active else {
+                                        break;
+                                    };
+                                    watcher = next_watcher;
                                 },
                                 Err(features::watch::End::Stopped) => {
                                     if sender
@@ -3260,14 +3264,7 @@ fn job_logs_watcher(
     opened: features::watch::Opened<features::ci_watch::JobLogsWatch>,
 ) -> Result<Option<features::watch::Watcher<features::ci_watch::JobLogsWatch>>, tonic::Status> {
     match opened {
-        features::watch::Opened::Watching { first, watcher } => {
-            if <features::ci_watch::JobLogsWatch as features::watch::Watch>::is_last(&first) {
-                drop(watcher);
-                Ok(None)
-            } else {
-                Ok(Some(watcher))
-            }
-        },
+        features::watch::Opened::Watching { watcher, .. } => Ok(watcher.into_active()),
         features::watch::Opened::NotFound => Err(tonic::Status::not_found("job not found")),
         features::watch::Opened::Refused(features::watch::Refused::Full) => {
             Err(tonic::Status::resource_exhausted("log stream limit reached"))
@@ -3279,33 +3276,26 @@ fn job_logs_watcher(
 }
 
 async fn drive_job_logs_stream<D: DrainLogs>(
-    mut watcher: Option<features::watch::Watcher<features::ci_watch::JobLogsWatch>>,
+    watcher: Option<features::watch::Watcher<features::ci_watch::JobLogsWatch>>,
     job_id: database::types::JobId,
     sender: tokio::sync::mpsc::Sender<Result<crate::proto::StreamJobLogsResponse, tonic::Status>>,
     mut log_sink: D,
 ) {
-    if !log_sink.drain().await {
-        return;
-    }
-    let Some(mut watcher) = watcher.take() else {
-        return;
-    };
-    loop {
+    let mut active = watcher;
+    while log_sink.drain().await {
+        let Some(mut watcher) = active else {
+            tracing::debug!(job_id = *job_id, "job log stream finished");
+            return;
+        };
         let next = tokio::select! {
             biased;
             () = sender.closed() => return,
             next = watcher.next() => next,
         };
         match next {
-            Ok(_) => {
-                if !log_sink.drain().await {
-                    return;
-                }
-            },
+            Ok(_) => active = watcher.into_active(),
             Err(features::watch::End::Last) => {
-                let drained = log_sink.drain().await;
-                tracing::debug!(job_id = *job_id, drained, "job log stream finished");
-                return;
+                unreachable!("terminal cursors release their watcher before draining")
             },
             Err(features::watch::End::Stopped) => {
                 if sender
@@ -3396,6 +3386,9 @@ mod tests {
             database::types::ci::JobState::Cancelled,
             database::types::ci::JobState::TimedOut,
             database::types::ci::JobState::WorkerLost,
+            database::types::ci::JobState::Crashed,
+            database::types::ci::JobState::Incomplete,
+            database::types::ci::JobState::Preempted,
         ];
 
         for state in terminal_states {
@@ -3440,6 +3433,7 @@ mod tests {
             database::types::ci::JobState::Queued,
             database::types::ci::JobState::Leased,
             database::types::ci::JobState::Running,
+            database::types::ci::JobState::Stopping,
         ];
 
         for state in active_states {
