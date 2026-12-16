@@ -131,8 +131,8 @@
                 <a
                   href={`/projects/${project.slug}/fuzzing`}
                   class="inline-flex items-center rounded border border-zinc-700 bg-zinc-900 px-2
-                         py-0.5 font-mono text-[11px] font-medium text-fg-secondary transition-colors
-                         hover:border-amber-400/50 hover:text-amber-300"
+                         py-0.5 font-mono text-[11px] font-medium text-fg-secondary
+                         transition-colors hover:border-amber-400/50 hover:text-amber-300"
                 >
                   Fuzzing
                 </a>

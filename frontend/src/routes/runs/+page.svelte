@@ -276,9 +276,12 @@
   {:else}
     {#if visibleRuns.length === 0}
       <p class="text-sm text-zinc-400">
-        {data.filters.state === null
-          ? "No runs match the current filters."
-          : `No ${runStateLabel(data.filters.state).toLowerCase()} runs among the latest ${data.runs.length}.`}
+        {#if data.filters.state === null}
+          No runs match the current filters.
+        {:else}
+          No {runStateLabel(data.filters.state).toLowerCase()} runs among the latest
+          {data.runs.length}.
+        {/if}
       </p>
     {:else}
       <DataTable caption="Runs" columns={runColumns} density="compact">
