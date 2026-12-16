@@ -43,16 +43,20 @@ fn terminal_timestamps(
     let (started_at, finished_at) = match lifecycle {
         database::queries::ci_runs::JobLifecycle::Queued { .. }
         | database::queries::ci_runs::JobLifecycle::Leased { .. }
-        | database::queries::ci_runs::JobLifecycle::Running { .. } => return None,
-        database::queries::ci_runs::JobLifecycle::Succeeded { started_at, finished_at, .. } => {
-            (Some(*started_at), *finished_at)
-        },
+        | database::queries::ci_runs::JobLifecycle::Running { .. }
+        | database::queries::ci_runs::JobLifecycle::Stopping { .. } => return None,
+        database::queries::ci_runs::JobLifecycle::Succeeded { started_at, finished_at, .. }
+        | database::queries::ci_runs::JobLifecycle::Crashed { started_at, finished_at, .. }
+        | database::queries::ci_runs::JobLifecycle::Incomplete {
+            started_at, finished_at, ..
+        } => (Some(*started_at), *finished_at),
         database::queries::ci_runs::JobLifecycle::Failed { started_at, finished_at, .. }
         | database::queries::ci_runs::JobLifecycle::WorkerLost {
             started_at, finished_at, ..
         }
         | database::queries::ci_runs::JobLifecycle::Cancelled { started_at, finished_at, .. }
-        | database::queries::ci_runs::JobLifecycle::TimedOut { started_at, finished_at, .. } => {
+        | database::queries::ci_runs::JobLifecycle::TimedOut { started_at, finished_at, .. }
+        | database::queries::ci_runs::JobLifecycle::Preempted { started_at, finished_at, .. } => {
             (*started_at, *finished_at)
         },
     };

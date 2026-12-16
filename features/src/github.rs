@@ -514,13 +514,19 @@ pub const fn conclusion_for(
     let raw = match lifecycle {
         database::queries::ci_runs::JobLifecycle::Queued { .. }
         | database::queries::ci_runs::JobLifecycle::Leased { .. }
-        | database::queries::ci_runs::JobLifecycle::Running { .. } => return None,
+        | database::queries::ci_runs::JobLifecycle::Running { .. }
+        | database::queries::ci_runs::JobLifecycle::Stopping { .. } => return None,
         database::queries::ci_runs::JobLifecycle::Succeeded { .. } => CheckRunConclusion::Success,
         database::queries::ci_runs::JobLifecycle::Failed { .. }
-        | database::queries::ci_runs::JobLifecycle::WorkerLost { .. } => {
+        | database::queries::ci_runs::JobLifecycle::WorkerLost { .. }
+        | database::queries::ci_runs::JobLifecycle::Crashed { .. }
+        | database::queries::ci_runs::JobLifecycle::Incomplete { .. } => {
             CheckRunConclusion::Failure
         },
-        database::queries::ci_runs::JobLifecycle::Cancelled { .. } => CheckRunConclusion::Cancelled,
+        database::queries::ci_runs::JobLifecycle::Cancelled { .. }
+        | database::queries::ci_runs::JobLifecycle::Preempted { .. } => {
+            CheckRunConclusion::Cancelled
+        },
         database::queries::ci_runs::JobLifecycle::TimedOut { .. } => CheckRunConclusion::TimedOut,
     };
     Some(match mode {
@@ -583,12 +589,16 @@ pub fn run_check_run_output(
         match job.lifecycle {
             database::queries::ci_runs::JobLifecycle::Succeeded { .. } => succeeded += 1,
             database::queries::ci_runs::JobLifecycle::Failed { .. }
-            | database::queries::ci_runs::JobLifecycle::WorkerLost { .. } => failed += 1,
-            database::queries::ci_runs::JobLifecycle::Cancelled { .. } => cancelled += 1,
+            | database::queries::ci_runs::JobLifecycle::WorkerLost { .. }
+            | database::queries::ci_runs::JobLifecycle::Crashed { .. }
+            | database::queries::ci_runs::JobLifecycle::Incomplete { .. } => failed += 1,
+            database::queries::ci_runs::JobLifecycle::Cancelled { .. }
+            | database::queries::ci_runs::JobLifecycle::Preempted { .. } => cancelled += 1,
             database::queries::ci_runs::JobLifecycle::TimedOut { .. } => timed_out += 1,
             database::queries::ci_runs::JobLifecycle::Queued { .. }
             | database::queries::ci_runs::JobLifecycle::Leased { .. }
-            | database::queries::ci_runs::JobLifecycle::Running { .. } => {},
+            | database::queries::ci_runs::JobLifecycle::Running { .. }
+            | database::queries::ci_runs::JobLifecycle::Stopping { .. } => {},
         }
     }
     let finished = succeeded + failed + cancelled + timed_out;
@@ -722,6 +732,7 @@ pub fn run_check_run_output(
                 database::queries::ci_runs::JobLifecycle::Queued { .. } => ("queued", ""),
                 database::queries::ci_runs::JobLifecycle::Leased { .. } => ("leased", ""),
                 database::queries::ci_runs::JobLifecycle::Running { .. } => ("running", ""),
+                database::queries::ci_runs::JobLifecycle::Stopping { .. } => ("stopping", ""),
                 database::queries::ci_runs::JobLifecycle::Succeeded {
                     summary_markdown, ..
                 } => ("succeeded", summary_markdown.as_ref().map_or("", |text| text.as_str())),
@@ -737,11 +748,22 @@ pub fn run_check_run_output(
                 database::queries::ci_runs::JobLifecycle::WorkerLost {
                     summary_markdown, ..
                 } => ("worker_lost", summary_markdown.as_ref().map_or("", |text| text.as_str())),
+                database::queries::ci_runs::JobLifecycle::Crashed { summary_markdown, .. } => {
+                    ("crashed", summary_markdown.as_ref().map_or("", |text| text.as_str()))
+                },
+                database::queries::ci_runs::JobLifecycle::Incomplete {
+                    summary_markdown, ..
+                } => ("incomplete", summary_markdown.as_ref().map_or("", |text| text.as_str())),
+                database::queries::ci_runs::JobLifecycle::Preempted {
+                    summary_markdown, ..
+                } => ("preempted", summary_markdown.as_ref().map_or("", |text| text.as_str())),
             };
             let kind_label = match job.kind {
                 database::types::ci::JobKind::NixEval => "nix_eval",
                 database::types::ci::JobKind::NixBuild => "nix_build",
                 database::types::ci::JobKind::Step => "step",
+                database::types::ci::JobKind::Fuzz => "fuzz",
+                database::types::ci::JobKind::Mutation => "mutation",
             };
             let stripped = strip_ansi(job_summary).replace(['\r', '\n'], " ").replace('|', "\\|");
             let clean_cell = truncate_prefix_utf8(&stripped, AGGREGATE_CELL_SUMMARY_BYTES_MAX);
@@ -836,7 +858,8 @@ pub fn check_run_output_header(
             return queued_check_run_output_header(mode, &context.job.name, &context.run);
         },
         database::queries::ci_runs::JobLifecycle::Leased { .. }
-        | database::queries::ci_runs::JobLifecycle::Running { .. } => match mode {
+        | database::queries::ci_runs::JobLifecycle::Running { .. }
+        | database::queries::ci_runs::JobLifecycle::Stopping { .. } => match mode {
             database::types::ProjectMode::Gate => {
                 (format!("{name}: in progress"), format!("Run #{run_id} running on `{ref_name}`."))
             },
@@ -945,6 +968,45 @@ pub fn check_run_output_header(
                 );
                 (title, summary)
             }
+        },
+        database::queries::ci_runs::JobLifecycle::Crashed { summary_markdown, .. } => {
+            let title = match mode {
+                database::types::ProjectMode::Gate => format!("{name}: crashed"),
+                database::types::ProjectMode::Shadow => format!("{name}: shadow crashed"),
+            };
+            let summary = format_terminal_summary(
+                mode,
+                summary_markdown.as_ref(),
+                || format!("Run #{run_id} found a crash on `{ref_name}`."),
+                || format!("Shadow run #{run_id} found a crash on `{ref_name}` (not gating)."),
+            );
+            (title, summary)
+        },
+        database::queries::ci_runs::JobLifecycle::Incomplete { summary_markdown, .. } => {
+            let title = match mode {
+                database::types::ProjectMode::Gate => format!("{name}: incomplete"),
+                database::types::ProjectMode::Shadow => format!("{name}: shadow incomplete"),
+            };
+            let summary = format_terminal_summary(
+                mode,
+                summary_markdown.as_ref(),
+                || format!("Run #{run_id} ended incomplete on `{ref_name}`."),
+                || format!("Shadow run #{run_id} ended incomplete on `{ref_name}` (not gating)."),
+            );
+            (title, summary)
+        },
+        database::queries::ci_runs::JobLifecycle::Preempted { summary_markdown, .. } => {
+            let title = match mode {
+                database::types::ProjectMode::Gate => format!("{name}: preempted"),
+                database::types::ProjectMode::Shadow => format!("{name}: shadow preempted"),
+            };
+            let summary = format_terminal_summary(
+                mode,
+                summary_markdown.as_ref(),
+                || format!("Run #{run_id} was preempted on `{ref_name}`."),
+                || format!("Shadow run #{run_id} was preempted on `{ref_name}` (not gating)."),
+            );
+            (title, summary)
         },
     };
     let bounded_summary = sanitize_check_run_summary(&fallback_summary);
@@ -2048,6 +2110,7 @@ mod tests {
                 };
                 let job = database::queries::ci_runs::JobRecord {
                     id: database::types::JobId::try_from(9).unwrap(),
+                    public_id: "01950000-0000-7000-8000-000000000009".parse().unwrap(),
                     run_id: run.id,
                     name: database::types::ci::JobName::parse("flake-check".to_owned()).unwrap(),
                     kind: database::types::ci::JobKind::Step,
@@ -2245,6 +2308,7 @@ mod tests {
         let run_id = run.id;
         let make_job = |id: i64, name: &str, lifecycle| database::queries::ci_runs::JobRecord {
             id: database::types::JobId::try_from(id).unwrap(),
+            public_id: "01950000-0000-7000-8000-000000000009".parse().unwrap(),
             run_id,
             name: database::types::ci::JobName::parse(name).unwrap(),
             kind: database::types::ci::JobKind::Step,

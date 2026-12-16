@@ -163,6 +163,8 @@ pub struct RunSpec {
     pub memory_mib: std::num::NonZeroU32,
     pub deadline_seconds: std::num::NonZeroU32,
     pub data_mount_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_corpus_dir: Option<String>,
 }
 
 impl RunSpec {
@@ -203,6 +205,9 @@ impl RunSpec {
         }
 
         validate_data_mount_path(&self.data_mount_path)?;
+        if let Some(seed_dir) = self.seed_corpus_dir.as_deref() {
+            validate_seed_corpus_dir(seed_dir)?;
+        }
         validate_command_and_args(&self.command, &self.args)?;
         validate_env_map(&self.env)?;
 
@@ -363,6 +368,44 @@ pub(crate) fn validate_data_mount_path(path: &str) -> Result<(), crate::error::R
     Ok(())
 }
 
+fn validate_seed_corpus_dir(path: &str) -> Result<(), crate::error::RunnerError> {
+    if !path.starts_with('/') {
+        return Err(crate::error::RunnerError::InvalidSpec {
+            field: "seed_corpus_dir",
+            reason: "must be an absolute path starting with '/'".to_owned(),
+        });
+    }
+    if path.len() > DATA_MOUNT_PATH_BYTES_MAX {
+        return Err(crate::error::RunnerError::InvalidSpec {
+            field: "seed_corpus_dir",
+            reason: format!("must be at most {DATA_MOUNT_PATH_BYTES_MAX} bytes"),
+        });
+    }
+    if path.chars().any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\') {
+        return Err(crate::error::RunnerError::InvalidSpec {
+            field: "seed_corpus_dir",
+            reason: "must not contain control characters, whitespace, or '\\'".to_owned(),
+        });
+    }
+    let remainder = path.strip_prefix('/').unwrap_or("");
+    if remainder.is_empty() {
+        return Err(crate::error::RunnerError::InvalidSpec {
+            field: "seed_corpus_dir",
+            reason: "must not be root '/'".to_owned(),
+        });
+    }
+    for segment in remainder.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(crate::error::RunnerError::InvalidSpec {
+                field: "seed_corpus_dir",
+                reason: "must be a normalized absolute path without '.', '..', or empty segments"
+                    .to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn validate_command_and_args(
     command: &[String],
     args: &[String],
@@ -502,7 +545,15 @@ pub(crate) fn build_runtime_env<V: From<String> + AsRef<std::ffi::OsStr>>(
         let previous = env_map.insert(key.to_owned(), value);
         assert!(previous.is_none());
     }
-    assert_eq!(env_map.len(), spec.env.len() + RUNTIME_ENV_KEY_COUNT);
+    let mut expected_count = spec.env.len() + RUNTIME_ENV_KEY_COUNT;
+    if let Some(seed_dir) = &spec.seed_corpus_dir {
+        assert!(is_reserved_env_key(ENV_KEY_SEED_CORPUS_DIR));
+        let previous =
+            env_map.insert(ENV_KEY_SEED_CORPUS_DIR.to_owned(), V::from(seed_dir.clone()));
+        assert!(previous.is_none());
+        expected_count += 1;
+    }
+    assert_eq!(env_map.len(), expected_count);
     env_map
 }
 
@@ -767,6 +818,7 @@ mod tests {
             memory_mib: budget.max_memory_mib,
             deadline_seconds: budget.max_deadline_seconds,
             data_mount_path: "/data".to_owned(),
+            seed_corpus_dir: None,
         };
         assert!(base.validate_for_k8s(&budget).is_ok());
         assert!(base.validate_for_local(&budget).is_ok());
@@ -899,6 +951,7 @@ mod tests {
             memory_mib: std::num::NonZeroU32::new(1_024).unwrap(),
             deadline_seconds: std::num::NonZeroU32::new(600).unwrap(),
             data_mount_path: "/data".to_owned(),
+            seed_corpus_dir: None,
         }
     }
 

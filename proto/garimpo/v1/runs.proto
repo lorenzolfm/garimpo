@@ -13,6 +13,7 @@ service RunsService {
   rpc GetRun(RunsServiceGetRunRequest) returns (RunsServiceGetRunResponse);
   rpc ListArtifacts(ListArtifactsRequest) returns (ListArtifactsResponse);
   rpc AcknowledgeCrash(AcknowledgeCrashRequest) returns (AcknowledgeCrashResponse);
+  rpc GetArtifactPayload(GetArtifactPayloadRequest) returns (stream GetArtifactPayloadResponse);
 }
 
 message RunTriggerEventChoice {
@@ -125,6 +126,17 @@ message AcknowledgeCrashRequest {
 
 message AcknowledgeCrashResponse {
   JobArtifact artifact = 1;
+}
+
+message GetArtifactPayloadRequest {
+  string artifact_public_id = 1;
+}
+
+message GetArtifactPayloadResponse {
+  oneof payload {
+    JobArtifact artifact = 1;
+    bytes chunk = 2;
+  }
 }
 
 message DomainRun {

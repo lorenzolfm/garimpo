@@ -1,4 +1,5 @@
 use runner::Runner as _;
+use sha2::Digest as _;
 use std::io::Read as _;
 
 const POLL_ITERATIONS_MAX: usize = 1_000_000;
@@ -10,6 +11,7 @@ pub const K8S_POLL_MAX_INTERVAL: std::time::Duration = ADAPTIVE_POLL_SCHEDULE.ma
 const DIR_ENTRIES_MAX: usize = 100_000;
 const LOG_READ_CHUNKS_MAX: usize = 1_024;
 const LOG_CHUNK_BYTES: usize = 65_536;
+const PARSED_LOG_BYTES_MAX: usize = 2 * 1024 * 1024;
 const SPEC_FILE_BYTES_MAX: usize = 1024 * 1024;
 const CRASH_ARTIFACT_BYTES_MAX: usize = artifacts::report::CRASH_PAYLOAD_BYTES_MAX;
 
@@ -17,6 +19,7 @@ const _: () = assert!(POLL_ITERATIONS_MAX > 0);
 const _: () = assert!(!DEFAULT_POLL_INTERVAL.is_zero());
 const _: () = assert!(DIR_ENTRIES_MAX > 0);
 const _: () = assert!(LOG_READ_CHUNKS_MAX > 0);
+const _: () = assert!(PARSED_LOG_BYTES_MAX > 0);
 const _: () = assert!(SPEC_FILE_BYTES_MAX > 0);
 const _: () = assert!(CRASH_ARTIFACT_BYTES_MAX > 0);
 
@@ -25,6 +28,88 @@ pub struct RecordedCrash {
     pub relative_path: String,
     pub size_bytes: u64,
     pub sha256_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectedCrash {
+    pub relative_path: String,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub sha256: [u8; 32],
+    pub sha256_hex: String,
+    pub kind: artifacts::libfuzzer::CrashKind,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamedBatchReport {
+    pub handle: String,
+    pub state: runner::JobState,
+    pub stopped_by: Option<crate::process::StopCause>,
+    pub logs: String,
+    pub corpus_dir: String,
+    pub corpus_files: usize,
+    pub corpus_total_bytes: u64,
+    pub crashes: Vec<CollectedCrash>,
+    pub libfuzzer_report: Option<artifacts::libfuzzer::LibFuzzerReport>,
+}
+
+pub enum BatchRunner {
+    Kubernetes(runner::K8sClient),
+    Podman(runner::PodmanRunner),
+    Local(runner::LocalRunner),
+}
+
+impl BatchRunner {
+    pub fn from_backend(
+        backend: &BatchBackend,
+        data_dir: &std::path::Path,
+        local_jobs_dir: &std::path::Path,
+    ) -> Result<Self, BatchError> {
+        match backend {
+            BatchBackend::Kubernetes { namespace, node_name, pvc_name } => {
+                let mut config = runner::K8sRunnerConfig::default();
+                config.namespace.clone_from(namespace);
+                config.node_name.clone_from(node_name);
+                config.pvc_name.clone_from(pvc_name);
+                let client = runner::K8sClient::in_cluster(config).map_err(BatchError::Runner)?;
+                Ok(Self::Kubernetes(client))
+            },
+            BatchBackend::Podman { binary } => {
+                let mut config = runner::PodmanRunnerConfig::new(data_dir.to_path_buf());
+                config.binary.clone_from(binary);
+                let podman = runner::PodmanRunner::new(config).map_err(BatchError::Runner)?;
+                Ok(Self::Podman(podman))
+            },
+            BatchBackend::Local => {
+                let mut config = runner::LocalRunnerConfig::new(local_jobs_dir.to_path_buf());
+                config.shared_data_dir = Some(data_dir.to_path_buf());
+                let local = runner::LocalRunner::new(config).map_err(BatchError::Runner)?;
+                Ok(Self::Local(local))
+            },
+        }
+    }
+
+    pub async fn execute_leased(
+        &self,
+        spec: &runner::RunSpec,
+        data_root: &std::path::Path,
+        schedule: PollSchedule,
+        logs: &crate::upload::Sender,
+        stopper: &mut crate::process::Stopper,
+    ) -> Result<StreamedBatchReport, BatchError> {
+        match self {
+            Self::Kubernetes(client) => {
+                execute_leased_batch_job(client, spec, data_root, schedule, logs, stopper).await
+            },
+            Self::Podman(podman) => {
+                execute_leased_batch_job(podman, spec, data_root, schedule, logs, stopper).await
+            },
+            Self::Local(local) => {
+                execute_leased_batch_job(local, spec, data_root, schedule, logs, stopper).await
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -228,6 +313,162 @@ pub async fn execute_batch_job_with_schedule<R: runner::Runner>(
     collect_after_submit(backend, spec, handle, data_root, schedule).await
 }
 
+fn append_bounded_log(target: &mut Vec<u8>, bytes: &[u8]) {
+    if bytes.is_empty() || target.len() >= PARSED_LOG_BYTES_MAX {
+        return;
+    }
+    let room = PARSED_LOG_BYTES_MAX - target.len();
+    let take = bytes.len().min(room);
+    target.extend_from_slice(&bytes[..take]);
+}
+
+async fn pump_available_logs<R: runner::Runner>(
+    backend: &R,
+    handle: &runner::JobHandle,
+    offset: &mut u64,
+    captured: &mut Vec<u8>,
+    logs: &crate::upload::Sender,
+    max_chunks: usize,
+) -> Result<(), BatchError> {
+    for _ in 0..max_chunks {
+        let chunk = match backend.read_logs(handle, *offset, LOG_CHUNK_BYTES).await {
+            Ok(chunk) => chunk,
+            Err(runner::RunnerError::NotFound { .. }) => break,
+            Err(error) => return Err(BatchError::Runner(error)),
+        };
+        assert!(chunk.bytes.len() <= LOG_CHUNK_BYTES);
+        if !chunk.bytes.is_empty() {
+            assert!(chunk.next_offset >= *offset);
+            append_bounded_log(captured, &chunk.bytes);
+            logs.send(crate::upload::Stream::Stdout, chunk.bytes).await;
+            *offset = chunk.next_offset;
+        }
+        if chunk.complete || chunk.next_offset == *offset {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub async fn execute_leased_batch_job<R: runner::Runner>(
+    backend: &R,
+    spec: &runner::RunSpec,
+    data_root: &std::path::Path,
+    schedule: PollSchedule,
+    logs: &crate::upload::Sender,
+    stopper: &mut crate::process::Stopper,
+) -> Result<StreamedBatchReport, BatchError> {
+    assert!(!schedule.initial.is_zero());
+    assert!(schedule.max >= schedule.initial);
+    assert!(schedule.multiplier >= 1);
+    let (corpus_rel, crashes_rel, reports_rel) = validate_spec_layout(spec)?;
+
+    for rel in [&corpus_rel, &crashes_rel, &reports_rel] {
+        verify_no_symlink_components(data_root, rel.as_str())?;
+        std::fs::create_dir_all(data_root.join(rel.as_str()))
+            .map_err(|source| BatchError::Io { context: "create batch artifact dir", source })?;
+    }
+
+    let handle = backend.submit(spec).await.map_err(BatchError::Runner)?;
+    let budget = std::time::Duration::from_secs(
+        u64::from(spec.deadline_seconds.get()).saturating_add(POLL_GRACE_SECONDS),
+    );
+    let poll_deadline = tokio::time::Instant::now() + budget;
+    let mut current_interval = schedule.initial;
+    let mut final_state = None;
+    let mut stopped_by = None;
+    let mut log_bytes = Vec::new();
+    let mut log_offset = 0_u64;
+
+    for _ in 0..POLL_ITERATIONS_MAX {
+        if let Err(error) =
+            pump_available_logs(backend, &handle, &mut log_offset, &mut log_bytes, logs, 8).await
+        {
+            tracing::warn!(%error, handle = %handle, "incremental batch log read failed");
+        }
+        let state = backend.poll(&handle).await.map_err(BatchError::Runner)?;
+        if state.is_terminal() {
+            final_state = Some(state);
+            break;
+        }
+        let now = tokio::time::Instant::now();
+        let Some(remaining) = poll_deadline.checked_duration_since(now) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let sleep_for = current_interval.min(remaining);
+        tokio::select! {
+            biased;
+            cause = stopper.wait() => {
+                stopped_by = Some(cause);
+                if let Err(cancel_error) = backend.cancel(&handle).await {
+                    tracing::warn!(%cancel_error, handle = %handle, "graceful batch cancel failed");
+                }
+                final_state = Some(match cause {
+                    crate::process::StopCause::TimedOut => runner::JobState::TimedOut,
+                    crate::process::StopCause::Cancelled
+                    | crate::process::StopCause::Shutdown
+                    | crate::process::StopCause::LeaseLost => runner::JobState::Cancelled,
+                });
+                break;
+            },
+            () = tokio::time::sleep_until(now + sleep_for) => {},
+        }
+        current_interval = schedule.next_interval(current_interval);
+    }
+
+    let Some(state) = final_state else {
+        if let Err(cancel_error) = backend.cancel(&handle).await {
+            return Err(BatchError::Runner(cancel_error));
+        }
+        return Err(BatchError::PollLimitExceeded);
+    };
+
+    if let Err(error) = pump_available_logs(
+        backend,
+        &handle,
+        &mut log_offset,
+        &mut log_bytes,
+        logs,
+        LOG_READ_CHUNKS_MAX,
+    )
+    .await
+    {
+        tracing::warn!(%error, handle = %handle, "final batch log drain failed");
+    }
+
+    let logs_text = String::from_utf8_lossy(&log_bytes).into_owned();
+    verify_no_symlink_components(data_root, corpus_rel.as_str())?;
+    verify_no_symlink_components(data_root, crashes_rel.as_str())?;
+
+    let corpus_path = data_root.join(corpus_rel.as_str());
+    let (corpus_files, corpus_total_bytes) = scan_corpus_dir(&corpus_path)?;
+    let libfuzzer_report = if spec.kind == runner::RunKind::Fuzz {
+        Some(artifacts::libfuzzer::parse_log(&logs_text))
+    } else {
+        None
+    };
+    let fallback_kind = libfuzzer_report
+        .as_ref()
+        .and_then(|report| report.crash_kind)
+        .unwrap_or(artifacts::libfuzzer::CrashKind::Crash);
+    let crashes = collect_crashes(data_root, &data_root.join(crashes_rel.as_str()), fallback_kind)?;
+
+    Ok(StreamedBatchReport {
+        handle: handle.as_str().to_owned(),
+        state,
+        stopped_by,
+        logs: logs_text,
+        corpus_dir: corpus_rel.as_str().to_owned(),
+        corpus_files,
+        corpus_total_bytes,
+        crashes,
+        libfuzzer_report,
+    })
+}
+
 async fn collect_after_submit<R: runner::Runner>(
     backend: &R,
     spec: &runner::RunSpec,
@@ -403,7 +644,7 @@ fn read_bounded_regular_file(
     Ok(bytes)
 }
 
-fn count_regular_files(dir: &std::path::Path) -> Result<usize, BatchError> {
+fn scan_corpus_dir(dir: &std::path::Path) -> Result<(usize, u64), BatchError> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -413,17 +654,18 @@ fn count_regular_files(dir: &std::path::Path) -> Result<usize, BatchError> {
                 )));
             }
         },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
         Err(source) => {
             return Err(BatchError::Io { context: "stat corpus directory", source });
         },
     }
     let mut count = 0_usize;
+    let mut total_bytes = 0_u64;
     let mut entries = std::fs::read_dir(dir)
         .map_err(|source| BatchError::Io { context: "read corpus directory", source })?;
     for _ in 0..DIR_ENTRIES_MAX {
         let Some(entry) = entries.next() else {
-            return Ok(count);
+            return Ok((count, total_bytes));
         };
         let entry =
             entry.map_err(|source| BatchError::Io { context: "read corpus entry", source })?;
@@ -431,19 +673,50 @@ fn count_regular_files(dir: &std::path::Path) -> Result<usize, BatchError> {
             .file_type()
             .map_err(|source| BatchError::Io { context: "stat corpus entry", source })?;
         if file_type.is_file() {
+            let metadata = entry
+                .metadata()
+                .map_err(|source| BatchError::Io { context: "stat corpus entry size", source })?;
             count = count.saturating_add(1);
+            total_bytes = total_bytes.saturating_add(metadata.len());
         }
     }
     if entries.next().is_some() {
         return Err(BatchError::LimitExceeded("corpus directory entry count exceeds maximum"));
     }
-    Ok(count)
+    Ok((count, total_bytes))
 }
 
-fn scan_crashes(
+fn count_regular_files(dir: &std::path::Path) -> Result<usize, BatchError> {
+    scan_corpus_dir(dir).map(|(count, _)| count)
+}
+
+fn infer_crash_kind(
+    filename: &str,
+    fallback: artifacts::libfuzzer::CrashKind,
+) -> artifacts::libfuzzer::CrashKind {
+    if let Ok(parsed) = artifacts::libfuzzer::parse_crash_name(filename) {
+        return parsed.kind();
+    }
+    if filename.starts_with("oom-") {
+        return artifacts::libfuzzer::CrashKind::Oom;
+    }
+    if filename.starts_with("timeout-") {
+        return artifacts::libfuzzer::CrashKind::Timeout;
+    }
+    if filename.starts_with("leak-") {
+        return artifacts::libfuzzer::CrashKind::Leak;
+    }
+    if filename.starts_with("slow-unit-") {
+        return artifacts::libfuzzer::CrashKind::SlowUnit;
+    }
+    fallback
+}
+
+fn collect_crashes(
     data_root: &std::path::Path,
     crashes_dir: &std::path::Path,
-) -> Result<Vec<RecordedCrash>, BatchError> {
+    fallback_kind: artifacts::libfuzzer::CrashKind,
+) -> Result<Vec<CollectedCrash>, BatchError> {
     match std::fs::symlink_metadata(crashes_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -458,7 +731,7 @@ fn scan_crashes(
             return Err(BatchError::Io { context: "stat crashes directory", source });
         },
     }
-    let mut crashes: Vec<RecordedCrash> = Vec::new();
+    let mut crashes: Vec<CollectedCrash> = Vec::new();
     let mut entries = std::fs::read_dir(crashes_dir)
         .map_err(|source| BatchError::Io { context: "read crashes directory", source })?;
     for _ in 0..DIR_ENTRIES_MAX {
@@ -481,16 +754,25 @@ fn scan_crashes(
         let Some(rel) = rel_path.to_str() else {
             return Err(BatchError::UnsafePath("crash path is not valid UTF-8".to_owned()));
         };
+        let Some(filename) = entry.file_name().to_str().map(str::to_owned) else {
+            return Err(BatchError::UnsafePath("crash filename is not valid UTF-8".to_owned()));
+        };
         let relative_path =
             artifacts::layout::RelativePath::parse(rel).map_err(BatchError::Layout)?;
-        let bytes =
+        let payload =
             read_bounded_regular_file(&path, CRASH_ARTIFACT_BYTES_MAX, "read crash artifact")?;
-        let sha256_hex = artifacts::layout::Sha256Hex::digest(&bytes).as_str().to_owned();
-        let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        crashes.push(RecordedCrash {
+        let sha256: [u8; 32] = sha2::Sha256::digest(&payload).into();
+        let sha256_hex = artifacts::layout::Sha256Hex::digest(&payload).as_str().to_owned();
+        let size_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+        let kind = infer_crash_kind(&filename, fallback_kind);
+        crashes.push(CollectedCrash {
             relative_path: relative_path.as_str().to_owned(),
+            filename,
             size_bytes,
+            sha256,
             sha256_hex,
+            kind,
+            payload,
         });
     }
     if entries.next().is_some() {
@@ -498,6 +780,22 @@ fn scan_crashes(
     }
     crashes.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     Ok(crashes)
+}
+
+fn scan_crashes(
+    data_root: &std::path::Path,
+    crashes_dir: &std::path::Path,
+) -> Result<Vec<RecordedCrash>, BatchError> {
+    let collected =
+        collect_crashes(data_root, crashes_dir, artifacts::libfuzzer::CrashKind::Crash)?;
+    Ok(collected
+        .into_iter()
+        .map(|crash| RecordedCrash {
+            relative_path: crash.relative_path,
+            size_bytes: crash.size_bytes,
+            sha256_hex: crash.sha256_hex,
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -634,6 +932,7 @@ mod tests {
             memory_mib: std::num::NonZeroU32::new(512).unwrap(),
             deadline_seconds: std::num::NonZeroU32::new(deadline_seconds).unwrap(),
             data_mount_path: "/data".to_owned(),
+            seed_corpus_dir: None,
         }
     }
 

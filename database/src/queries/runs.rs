@@ -417,6 +417,22 @@ pub async fn cancel_run(
     Ok(CancelRunResult::Cancelled { run: Box::new(updated_run), jobs, newly_cancelled })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum RecordJobArtifactOutcome {
+    Created(Box<JobArtifactRow>),
+    AlreadyPresent(Box<JobArtifactRow>),
+    StaleLease,
+    Conflict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactWithPayload {
+    pub job_public_id: crate::types::Uuidv7,
+    pub artifact: JobArtifactRow,
+    pub payload: Option<Vec<u8>>,
+}
+
 pub async fn insert_job_artifact(
     connection: &mut crate::WriteConnection<'_>,
     input: &NewJobArtifact,
@@ -438,6 +454,83 @@ pub async fn insert_job_artifact(
         .returning(JobArtifactRow::as_returning())
         .get_one(connection)
         .await
+}
+
+pub async fn record_job_artifact_for_lease(
+    connection: &mut crate::WriteConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    lease_id: crate::types::LeaseId,
+    input: &NewJobArtifact,
+    payload: Option<&[u8]>,
+) -> Result<RecordJobArtifactOutcome, crate::Error> {
+    let now = connection.now();
+    let active_states = [
+        crate::types::JobState::Leased,
+        crate::types::JobState::Running,
+        crate::types::JobState::Stopping,
+    ];
+    let fenced: Option<crate::types::JobId> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq(input.job_id))
+        .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
+        .filter(crate::schema::jobs::lease_id.eq(lease_id))
+        .filter(crate::schema::jobs::state.eq_any(active_states))
+        .filter(crate::schema::jobs::lease_expires_at.gt(now))
+        .select(crate::schema::jobs::id)
+        .for_update()
+        .load_at_most_one(connection)
+        .await?;
+    if fenced.is_none() {
+        return Ok(RecordJobArtifactOutcome::StaleLease);
+    }
+
+    let existing: Option<JobArtifactRow> = crate::schema::job_artifacts::table
+        .filter(crate::schema::job_artifacts::job_id.eq(input.job_id))
+        .filter(crate::schema::job_artifacts::relative_path.eq(&input.relative_path))
+        .select(JobArtifactRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    if let Some(existing) = existing {
+        if existing.kind == input.kind
+            && existing.size_bytes == input.size_bytes
+            && existing.sha256 == input.sha256
+        {
+            return Ok(RecordJobArtifactOutcome::AlreadyPresent(Box::new(existing)));
+        }
+        return Ok(RecordJobArtifactOutcome::Conflict);
+    }
+
+    let created = insert_job_artifact(connection, input).await?;
+    if let Some(content) = payload {
+        diesel::insert_into(crate::schema::job_artifact_payloads::table)
+            .values((
+                crate::schema::job_artifact_payloads::artifact_id.eq(created.id),
+                crate::schema::job_artifact_payloads::content.eq(content),
+            ))
+            .execute_one(connection)
+            .await?;
+    }
+    Ok(RecordJobArtifactOutcome::Created(Box::new(created)))
+}
+
+pub async fn get_artifact_with_payload(
+    connection: &mut crate::ReadConnection<'_>,
+    public_id: crate::types::Uuidv7,
+) -> Result<Option<ArtifactWithPayload>, crate::Error> {
+    let artifact: Option<JobArtifactRow> = crate::schema::job_artifacts::table
+        .filter(crate::schema::job_artifacts::public_id.eq(public_id))
+        .select(JobArtifactRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    let Some(artifact) = artifact else {
+        return Ok(None);
+    };
+    let job_public_id = get_job_public_id(connection, artifact.job_id).await?;
+    let payload: Option<Vec<u8>> = crate::schema::job_artifact_payloads::table
+        .filter(crate::schema::job_artifact_payloads::artifact_id.eq(artifact.id))
+        .select(crate::schema::job_artifact_payloads::content)
+        .load_at_most_one(connection)
+        .await?;
+    Ok(Some(ArtifactWithPayload { job_public_id, artifact, payload }))
 }
 
 pub async fn list_artifacts_for_run(

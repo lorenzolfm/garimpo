@@ -3,12 +3,15 @@ use tokio::io::AsyncSeekExt as _;
 
 const DEFAULT_LOCAL_PATH: &str = "/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin";
 const RETAINED_TERMINAL_JOBS_MAX: usize = 1_024;
+const LOCAL_TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 const _: () = assert!(RETAINED_TERMINAL_JOBS_MAX > 0);
+const _: () = assert!(!LOCAL_TERM_GRACE.is_zero());
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalRunnerConfig {
     pub base_dir: std::path::PathBuf,
+    pub shared_data_dir: Option<std::path::PathBuf>,
     pub path: Option<String>,
     pub budget: crate::spec::ResourceBudget,
 }
@@ -18,6 +21,7 @@ impl LocalRunnerConfig {
     pub fn new(base_dir: std::path::PathBuf) -> Self {
         Self {
             base_dir,
+            shared_data_dir: None,
             path: Some(DEFAULT_LOCAL_PATH.to_owned()),
             budget: crate::spec::ResourceBudget::default(),
         }
@@ -27,6 +31,14 @@ impl LocalRunnerConfig {
         if self.base_dir.as_os_str().is_empty() {
             return Err(crate::error::RunnerError::InvalidConfig {
                 field: "base_dir",
+                reason: "must not be empty".to_owned(),
+            });
+        }
+        if let Some(shared) = &self.shared_data_dir
+            && shared.as_os_str().is_empty()
+        {
+            return Err(crate::error::RunnerError::InvalidConfig {
+                field: "shared_data_dir",
                 reason: "must not be empty".to_owned(),
             });
         }
@@ -164,7 +176,7 @@ impl crate::spec::Runner for LocalRunner {
         let job_dir = self.config.base_dir.join(handle.as_str());
         let work_dir = job_dir.join("work");
         let tmp_dir = job_dir.join("tmp");
-        let data_dir = job_dir.join("data");
+        let data_dir = self.config.shared_data_dir.clone().unwrap_or_else(|| job_dir.join("data"));
         let log_path = job_dir.join("run.log");
 
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
@@ -457,6 +469,7 @@ async fn spawn_local_child(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(stdout_file))
         .stderr(std::process::Stdio::from(stderr_file))
+        .process_group(0)
         .kill_on_drop(true);
 
     if let Some(path) = &config.path {
@@ -540,13 +553,38 @@ impl Drop for SpawningGuard {
     }
 }
 
+fn signal_child_group(child: &tokio::process::Child, signal: rustix::process::Signal) {
+    let Some(pid) =
+        child.id().and_then(|id| i32::try_from(id).ok()).and_then(rustix::process::Pid::from_raw)
+    else {
+        return;
+    };
+    match rustix::process::kill_process_group(pid, signal) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => {},
+        Err(error) => {
+            tracing::warn!(%error, "failed to signal local runner process group");
+        },
+    }
+}
+
 async fn terminate_child(child: &mut tokio::process::Child) {
-    if let Err(error) = child.kill().await {
-        tracing::warn!(%error, "failed to kill local runner child process");
+    signal_child_group(child, rustix::process::Signal::TERM);
+    match tokio::time::timeout(LOCAL_TERM_GRACE, child.wait()).await {
+        Ok(Ok(_)) => {},
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "failed to wait for terminated local runner child process");
+        },
+        Err(_) => {
+            signal_child_group(child, rustix::process::Signal::KILL);
+            if let Err(error) = child.kill().await {
+                tracing::warn!(%error, "failed to kill local runner child process");
+            }
+            if let Err(error) = child.wait().await {
+                tracing::warn!(%error, "failed to reap local runner child process");
+            }
+        },
     }
-    if let Err(error) = child.wait().await {
-        tracing::warn!(%error, "failed to reap local runner child process");
-    }
+    signal_child_group(child, rustix::process::Signal::KILL);
 }
 
 fn map_exit_status(
@@ -712,5 +750,87 @@ mod tests {
 
         crate::local::terminate_child(&mut child).await;
         assert!(child.id().is_none());
+    }
+
+    #[tokio::test]
+    async fn cancel_sends_sigterm_and_shared_data_dir_persists_across_runs() {
+        let base_dir = std::env::temp_dir()
+            .join(format!("garimpo-local-graceful-{}", uuid::Uuid::new_v4().simple()));
+        let shared_data_dir = base_dir.join("shared-data");
+        std::fs::create_dir_all(&shared_data_dir).unwrap();
+
+        let mut config = crate::local::LocalRunnerConfig::new(base_dir.clone());
+        config.shared_data_dir = Some(shared_data_dir.clone());
+        let local = crate::local::LocalRunner::new(config).unwrap();
+
+        let ready_file = base_dir.join("ready");
+        let run1_id = uuid::Uuid::new_v4();
+        let spec1 = crate::spec::RunSpec {
+            run_id: run1_id,
+            project_slug: "demo".to_owned(),
+            target_name: "parser".to_owned(),
+            kind: crate::spec::RunKind::Fuzz,
+            image: String::new(),
+            command: vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                format!(
+                    "CORPUS=\"$GARIMPO_DATA_DIR/projects/$GARIMPO_PROJECT/corpus/$GARIMPO_TARGET\"\
+                     ; mkdir -p \"$CORPUS\"; \
+                     trap 'printf saved > \"$CORPUS/on-term.bin\"; exit 0' TERM; \
+                     touch '{}'; \
+                     while true; do sleep 0.05; done",
+                    ready_file.display()
+                ),
+            ],
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            commit_ref: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            cpu_millicores: std::num::NonZeroU32::new(1000).unwrap(),
+            memory_mib: std::num::NonZeroU32::new(512).unwrap(),
+            deadline_seconds: std::num::NonZeroU32::new(30).unwrap(),
+            data_mount_path: "/data".to_owned(),
+            seed_corpus_dir: None,
+        };
+        let handle1 = local.submit(&spec1).await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ready_file.exists() {
+            assert!(tokio::time::Instant::now() < deadline, "run1 did not become ready");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        local.cancel(&handle1).await.unwrap();
+        assert_eq!(local.poll(&handle1).await.unwrap(), crate::spec::JobState::Cancelled);
+
+        let saved_path = shared_data_dir.join("projects/demo/corpus/parser/on-term.bin");
+        assert_eq!(std::fs::read(&saved_path).unwrap(), b"saved");
+
+        let run2_id = uuid::Uuid::new_v4();
+        let spec2 = crate::spec::RunSpec {
+            run_id: run2_id,
+            command: vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                concat!(
+                    "test \"$(cat \"$GARIMPO_DATA_DIR/projects/$GARIMPO_PROJECT/",
+                    "corpus/$GARIMPO_TARGET/on-term.bin\")\" = saved"
+                )
+                .to_owned(),
+            ],
+            ..spec1
+        };
+        let handle2 = local.submit(&spec2).await.unwrap();
+        let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let state = local.poll(&handle2).await.unwrap();
+            if state.is_terminal() {
+                assert_eq!(state, crate::spec::JobState::Succeeded);
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline2, "run2 did not finish");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let removed = std::fs::remove_dir_all(&base_dir);
+        drop(removed);
     }
 }

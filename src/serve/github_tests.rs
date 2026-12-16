@@ -991,6 +991,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
                 podman: false,
                 docker: false,
                 attic: false,
+                fuzz: false,
             }),
             labels: vec!["homelab-2".to_owned()],
             max_concurrency: 2,
@@ -1155,6 +1156,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
                     },
                 )),
                 stats: None,
+                summary_json: None,
             },
             &bearer,
         ))
@@ -1245,6 +1247,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
                         },
                     )),
                     stats: None,
+                    summary_json: None,
                 },
                 &bearer,
             ))
@@ -1341,6 +1344,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
                 podman: false,
                 docker: false,
                 attic: false,
+                fuzz: false,
             }),
             labels: vec!["homelab-2".to_owned()],
             max_concurrency: 1,
@@ -1498,6 +1502,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
                         crate::proto::JobSucceededInput { summary_markdown: None },
                     )),
                     stats: None,
+                    summary_json: None,
                 },
                 &bearer,
             ))
@@ -1611,6 +1616,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
                         podman: false,
                         docker: false,
                         attic: false,
+                        fuzz: false,
                     }),
                     labels: vec!["homelab-2".to_owned()],
                     max_concurrency: 1,
@@ -1944,6 +1950,7 @@ installation_id = 777001
                 podman: false,
                 docker: false,
                 attic: false,
+                fuzz: false,
             }),
             labels: vec!["homelab-2".to_owned(), "nix".to_owned()],
             max_concurrency: 2,
@@ -2171,6 +2178,7 @@ github_repo_id = 620001
                 podman: false,
                 docker: false,
                 attic: false,
+                fuzz: false,
             }),
             labels: vec!["homelab-2".to_owned()],
             max_concurrency: 2,
@@ -2622,6 +2630,7 @@ repo = \"lorenzolfm/unseen\"
                 podman: false,
                 docker: false,
                 attic: false,
+                fuzz: false,
             }),
             labels: vec!["nix".to_owned()],
             max_concurrency: 1,
@@ -2668,6 +2677,7 @@ repo = \"lorenzolfm/unseen\"
                     root_flake_has_x86_64_linux_checks: Some(true),
                     ..Default::default()
                 }),
+                summary_json: None,
             },
             &paired.bearer_token,
         ))
@@ -2953,6 +2963,7 @@ github_repo_id = 810002
                 podman: false,
                 docker: false,
                 attic: false,
+                fuzz: false,
             }),
             labels: vec!["homelab-2".to_owned()],
             max_concurrency: 1,
@@ -3130,6 +3141,7 @@ github_repo_id = 810002
                         crate::proto::JobSucceededInput { summary_markdown: None },
                     )),
                     stats: None,
+                    summary_json: None,
                 },
                 &bearer,
             ))
@@ -3196,6 +3208,7 @@ github_repo_id = 810002
                         },
                     )),
                     stats: None,
+                    summary_json: None,
                 },
                 &bearer,
             ))
@@ -3270,6 +3283,7 @@ github_repo_id = 810002
                         },
                     )),
                     stats: None,
+                    summary_json: None,
                 },
                 &bearer,
             ))
@@ -3377,6 +3391,7 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
                 podman: false,
                 docker: false,
                 attic: false,
+                fuzz: false,
             }),
             labels: vec!["homelab-2".to_owned()],
             max_concurrency: 1,
@@ -3491,6 +3506,7 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
                         },
                     )),
                     stats: None,
+                    summary_json: None,
                 },
                 &bearer,
             ))
@@ -4148,6 +4164,7 @@ async fn spawn_test_worker(
         nix_binary: "nix".to_owned(),
         nix_eval_jobs_binary: nix_eval_jobs_script.display().to_string(),
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        batch: None,
     };
     let mut runtime_env = garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal();
     runtime_env.nix_remote = Some(format!("unix://{}", sock_path.display()));
@@ -4739,6 +4756,7 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
         nix_binary: "nix".to_owned(),
         nix_eval_jobs_binary: eval_script.display().to_string(),
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        batch: None,
     };
     let mut worker2_env = garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal();
     worker2_env.nix_remote = Some(format!("unix://{}", sock_path.display()));
@@ -4911,6 +4929,7 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                 podman: false,
                 docker: false,
                 attic: false,
+                fuzz: false,
             }),
             labels: vec!["homelab-2".to_owned()],
             max_concurrency: 4,
@@ -5060,6 +5079,7 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                         },
                     )),
                     stats: None,
+                    summary_json: None,
                 },
                 &bearer,
             ))
@@ -5123,6 +5143,7 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                         lease_id: child.lease_id,
                         outcome: Some(outcome),
                         stats: None,
+                        summary_json: None,
                     },
                     &bearer,
                 ))
