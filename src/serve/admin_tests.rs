@@ -462,6 +462,47 @@ async fn an_admin_turns_totp_on_then_signs_in_with_a_code_once_and_turns_it_off(
     sign_in_with(&mut client, NEW, NO_FACTOR_TO_SIGN_IN).await.unwrap();
 }
 
+#[tokio::test]
+async fn who_am_i_reports_whether_totp_is_enabled() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut client = client(&served.admin_url).await;
+    let token = changed_as(&served, &mut client, EMAIL).await;
+
+    let before = client
+        .who_am_i(with_token(crate::proto::admin::WhoAmIRequest {}, &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!before.totp_enabled);
+
+    let uri = enrol(&mut client, &token).await.unwrap();
+    let pending = client
+        .who_am_i(with_token(crate::proto::admin::WhoAmIRequest {}, &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!pending.totp_enabled);
+
+    let secret = totp::testing::secret_of_uri(&uri);
+    let codes = confirm(&mut client, &token, NEW, &totp_code(&secret, 0)).await.unwrap();
+    let enabled = client
+        .who_am_i(with_token(crate::proto::admin::WhoAmIRequest {}, &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(enabled.totp_enabled);
+
+    let recovery =
+        crate::proto::admin::password_proof::SecondFactor::RecoveryCode(codes[0].clone());
+    remove(&mut client, &token, Some(recovery)).await.unwrap();
+    let after = client
+        .who_am_i(with_token(crate::proto::admin::WhoAmIRequest {}, &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!after.totp_enabled);
+}
+
 async fn begin_adding(
     client: &mut Client,
     token: &str,
@@ -1479,6 +1520,11 @@ fn the_response_oneofs_match_the_service_descriptors() {
             (
                 "/garimpo.v1.ControlService/ListInsights".to_owned(),
                 "insights.scope.scope".to_owned(),
+            ),
+            ("/garimpo.v1.ControlService/CreateInsight".to_owned(), "insight.lifecycle".to_owned()),
+            (
+                "/garimpo.v1.ControlService/CreateInsight".to_owned(),
+                "insight.scope.scope".to_owned(),
             ),
             ("/garimpo.v1.WorkerService/UploadNar".to_owned(), "outcome".to_owned()),
             ("/garimpo.v1.WorkerService/UploadJobArtifact".to_owned(), "outcome".to_owned()),

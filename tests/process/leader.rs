@@ -621,17 +621,26 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
         .unwrap();
 
     let grpc_url = format!("http://{}", leader.grpc_address);
+    let started = temp.join("started");
+    std::fs::create_dir(&started).unwrap();
     let (worker1_shutdown, worker1_handle) = spawn_worker(
         &grpc_url,
         &state_dir,
         Some(token_file),
         &git_root,
-        vec!["sleep".to_owned(), "60".to_owned()],
+        vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            r#": > "$1/$$" && exec sleep 60"#.to_owned(),
+            "wait-for-crash".to_owned(),
+            started.to_str().unwrap().to_owned(),
+        ],
     );
 
-    until_job_states(&look, "both slots running on worker 1", |states| {
+    until_job_states(&look, "both commands started after checkout on worker 1", |states| {
         states.get("lost-requeue").is_some_and(|(state, _)| state == "running")
             && states.get("lost-terminal").is_some_and(|(state, _)| state == "running")
+            && std::fs::read_dir(&started).unwrap().count() == 2
     })
     .await;
 
@@ -658,15 +667,18 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
     assert_eq!(after_crash.get("lost-terminal"), Some(&("running".to_owned(), 1)));
     assert_eq!(after_crash.get("after-restart"), Some(&("queued".to_owned(), 0)));
 
-    let (worker2_shutdown, worker2_handle) =
+    let (worker2_shutdown, mut worker2_handle) =
         spawn_worker(&grpc_url, &state_dir, None, &git_root, vec!["true".to_owned()]);
 
-    let recovered = until_job_states(&look, "reaper frees slots and worker 2 finishes", |states| {
+    let recovery = until_job_states(&look, "reaper frees slots and worker 2 finishes", |states| {
         states.get("lost-terminal").is_some_and(|(state, _)| state == "worker_lost")
             && states.get("lost-requeue").is_some_and(|(state, _)| state == "succeeded")
             && states.get("after-restart").is_some_and(|(state, _)| state == "succeeded")
-    })
-    .await;
+    });
+    let recovered = tokio::select! {
+        states = recovery => states,
+        result = &mut worker2_handle => panic!("worker 2 exited before recovery: {result:?}"),
+    };
     assert_eq!(recovered.get("lost-terminal"), Some(&("worker_lost".to_owned(), 1)));
     assert_eq!(recovered.get("lost-requeue"), Some(&("succeeded".to_owned(), 2)));
     assert_eq!(recovered.get("after-restart"), Some(&("succeeded".to_owned(), 1)));

@@ -53,10 +53,16 @@
       ? data.runs
       : data.runs.filter((run) => run.state === data.filters.state),
   );
-  const hasActiveFilters = $derived(data.filters.projectId !== null || data.filters.state !== null);
+  const projectFilter = $derived(data.filters.projectId ?? data.unknownProjectSlug ?? null);
+  const hasActiveFilters = $derived(projectFilter !== null || data.filters.state !== null);
   const hasUnknownProjectFilter = $derived(
     data.filters.projectId !== null &&
       !data.projects.some((project) => project.id === data.filters.projectId),
+  );
+  const activeProjectSlug = $derived(
+    data.filters.projectId !== null
+      ? (data.projectSummaries[data.filters.projectId]?.slug ?? null)
+      : null,
   );
 
   function runsUrl(next: {
@@ -65,7 +71,7 @@
     show?: number;
   }): string {
     const params = new URLSearchParams();
-    const projectId = "projectId" in next ? (next.projectId ?? null) : data.filters.projectId;
+    const projectId = "projectId" in next ? (next.projectId ?? null) : projectFilter;
     const state = "state" in next ? (next.state ?? null) : data.filters.state;
     if (projectId !== null) {
       params.set("project", projectId);
@@ -92,7 +98,7 @@
       console.error("Filtering runs failed:", caught);
       filterError = "Could not apply filters. Try again.";
       if (projectSelect !== undefined) {
-        projectSelect.value = data.filters.projectId ?? "";
+        projectSelect.value = projectFilter ?? "";
       }
       if (stateSelect !== undefined) {
         stateSelect.value = data.filters.state ?? "";
@@ -185,11 +191,29 @@
     <div>
       <h1 class="text-2xl font-semibold tracking-tight">Runs</h1>
       <p class="mt-1 text-sm text-zinc-400">
-        Every run, newest first. Older runs load as you scroll.
+        {#if data.unknownProjectSlug}
+          No matching project.
+        {:else if activeProjectSlug}
+          Every run for
+          <span class="font-mono text-zinc-200">{activeProjectSlug}</span>, newest first. Older runs
+          load as you scroll.
+        {:else}
+          Every run, newest first. Older runs load as you scroll.
+        {/if}
       </p>
     </div>
     <div class="flex flex-wrap items-center gap-3">
       <LiveRefreshControl {paused} onToggle={togglePause} onRefresh={() => void refresh()} />
+      {#if activeProjectSlug}
+        <a
+          href={`/performance?project=${encodeURIComponent(activeProjectSlug)}`}
+          class="inline-flex min-h-9 items-center rounded border border-zinc-700 bg-zinc-900 px-3
+                 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-zinc-500
+                 hover:text-zinc-100"
+        >
+          Performance
+        </a>
+      {/if}
       <a
         href="/projects"
         class="inline-flex min-h-9 items-center rounded bg-amber-400 px-3.5 py-1.5 text-xs
@@ -210,7 +234,7 @@
         <select
           bind:this={projectSelect}
           aria-label="Filter by project"
-          value={data.filters.projectId ?? ""}
+          value={projectFilter ?? ""}
           onchange={(event) => {
             const raw = event.currentTarget.value;
             void applyFilters({ projectId: raw === "" ? null : raw });
@@ -219,7 +243,9 @@
                  text-xs text-zinc-100"
         >
           <option value="">All projects</option>
-          {#if hasUnknownProjectFilter && data.filters.projectId !== null}
+          {#if data.unknownProjectSlug}
+            <option value={data.unknownProjectSlug}>{data.unknownProjectSlug} (unknown)</option>
+          {:else if hasUnknownProjectFilter && data.filters.projectId !== null}
             <option value={data.filters.projectId}>project #{data.filters.projectId}</option>
           {/if}
           {#each data.projects as project (project.id)}
@@ -268,8 +294,19 @@
     <AlertBanner tone="error">{filterError}</AlertBanner>
   {/if}
 
+  {#if data.unknownProjectSlug}
+    <AlertBanner tone="warning">
+      Project '{data.unknownProjectSlug}' not found.
+      <a href="/runs" class="ml-1 underline underline-offset-4 hover:text-amber-100">
+        View all runs
+      </a>
+    </AlertBanner>
+  {/if}
+
   {#if data.problem !== null}
     <AlertBanner tone="error">Could not list runs: {data.problem}</AlertBanner>
+  {:else if data.unknownProjectSlug}
+    <p class="text-sm text-zinc-400">Select a registered project above to view its runs.</p>
   {:else if data.runs.length === 0}
     <p class="text-sm text-zinc-400">
       {data.filters.projectId === null ? "No runs yet." : "No runs for this project yet."}

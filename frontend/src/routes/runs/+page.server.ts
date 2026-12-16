@@ -15,6 +15,7 @@ import {
   type ProjectSummary,
 } from "$lib/server/ci";
 import { control, invariant, unary } from "$lib/server/grpc";
+import type { Project } from "$lib/proto/garimpo/v1/types";
 import type { PageServerLoad } from "./$types";
 
 export type ProjectOption = {
@@ -27,36 +28,65 @@ export type RunsFilters = {
   state: RunStateFilter | null;
 };
 
+function projectMetadata(listed: readonly Project[]): {
+  projects: ProjectOption[];
+  projectSummaries: Record<string, ProjectSummary>;
+} {
+  const projects: ProjectOption[] = listed
+    .map((project) => ({ id: project.id.toString(), slug: project.slug }))
+    .sort((a, b) => a.slug.localeCompare(b.slug));
+  const projectSummaries = mapProjectSummaries(listed);
+  return { projects, projectSummaries };
+}
+
 export const load: PageServerLoad = async ({ depends, url }) => {
   depends("garimpo:runs");
   const show = parseRunsShow(url.searchParams.get("show"));
-  const projectId = parseId(url.searchParams.get("project"));
-  const filters: RunsFilters = {
-    projectId: projectId === null ? null : projectId.toString(),
-    state: parseRunStateFilter(url.searchParams.get("state")),
-  };
+  const rawProject = url.searchParams.get("project")?.trim() ?? "";
+  const numericProjectId = parseId(rawProject);
+  const requestedProjectSlug =
+    rawProject.length > 0 && numericProjectId === null ? rawProject : null;
+  const state = parseRunStateFilter(url.searchParams.get("state"));
+  const filters: RunsFilters = { projectId: numericProjectId?.toString() ?? null, state };
   try {
     const client = control();
+    const listing = listProjects();
+    let projectId = numericProjectId;
+    if (requestedProjectSlug !== null) {
+      const listed = await listing;
+      const matched = listed.find((project) => project.slug === requestedProjectSlug);
+      if (matched === undefined) {
+        return {
+          runs: [],
+          ...projectMetadata(listed),
+          filters,
+          show,
+          paging: runsPaging(show, false),
+          unknownProjectSlug: requestedProjectSlug,
+          problem: null,
+        };
+      }
+      projectId = matched.id;
+      filters.projectId = projectId.toString();
+    }
     const [{ runs, hasOlder }, listed] = await Promise.all([
       collectRunsPages(show, (request, timeoutMs) =>
         unary(client, client.listRuns, projectId === null ? request : { ...request, projectId }, {
           timeoutMs,
         }),
       ),
-      listProjects(),
+      listing,
     ]);
     if (projectId !== null) {
       for (const run of runs) {
         invariant(
           run.projectId === projectId,
-          `ListRuns returned run #${run.id} for project ${run.projectId}, expected ${projectId}`,
+          `ListRuns returned run #${run.id} for project ${run.projectId}, ` +
+            `expected ${projectId}`,
         );
       }
     }
-    const projects: ProjectOption[] = listed
-      .map((project) => ({ id: project.id.toString(), slug: project.slug }))
-      .sort((a, b) => a.slug.localeCompare(b.slug));
-    const projectSummaries = mapProjectSummaries(listed);
+    const { projects, projectSummaries } = projectMetadata(listed);
     const paging: RunsPaging = runsPaging(show, hasOlder);
     return {
       runs: runs.map(runView),
@@ -65,6 +95,7 @@ export const load: PageServerLoad = async ({ depends, url }) => {
       filters,
       show,
       paging,
+      unknownProjectSlug: null as string | null,
       problem: null as null,
     };
   } catch (caught) {
@@ -78,6 +109,7 @@ export const load: PageServerLoad = async ({ depends, url }) => {
       filters,
       show,
       paging: null as null,
+      unknownProjectSlug: null as string | null,
       problem: grpcProblem(caught),
     };
   }

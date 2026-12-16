@@ -145,11 +145,17 @@ type UpsertValues = {
   mode: ProjectModeName;
 };
 
-function runFail(status: number, projectId: bigint | null, problem: string) {
+type RunValues = {
+  branch: string;
+  sha: string;
+};
+
+type RunSubmission = { projectId: string; values: RunValues };
+
+function runFail(status: number, submission: RunSubmission | null, problem: string) {
   return fail(status, {
     action: "run" as const,
-    projectId: projectId === null ? null : projectId.toString(),
-    values: null,
+    ...(submission ?? { projectId: null, values: null }),
     advancedNeeded: false,
     problem,
   });
@@ -177,22 +183,26 @@ export const actions: Actions = {
     if (projectId === null) {
       return runFail(400, null, "Choose a project before starting a run.");
     }
-    const branch = parseBranch(text(form, "branch"));
+    const submission: RunSubmission = {
+      projectId: projectId.toString(),
+      values: { branch: text(form, "branch"), sha: text(form, "sha") },
+    };
+    const branch = parseBranch(submission.values.branch);
     if (branch === null) {
       return runFail(
         400,
-        projectId,
+        submission,
         "Enter a valid branch name (letters, numbers, dots, underscores, hyphens, " +
           "or slashes, without '..' or leading/trailing slashes).",
       );
     }
-    const pasted = text(form, "sha").trim();
+    const pasted = submission.values.sha.trim();
     let projects;
     try {
       projects = await listProjects();
     } catch (caught) {
       console.error("ListProjects before TriggerRun failed:", caught);
-      return runFail(502, projectId, grpcProblem(caught));
+      return runFail(502, submission, grpcProblem(caught));
     }
     const project = projects.find((candidate) => candidate.id === projectId);
     if (project === undefined) {
@@ -201,7 +211,7 @@ export const actions: Actions = {
     if (project.installationId === undefined || project.githubRepoId === undefined) {
       return runFail(
         400,
-        projectId,
+        submission,
         `GitHub App cannot see ${project.githubOwner}/${project.githubRepo}; ` +
           "grant App access to run builds.",
       );
@@ -212,7 +222,7 @@ export const actions: Actions = {
       if (parsed === null) {
         return runFail(
           400,
-          projectId,
+          submission,
           "Enter a full 40-character hexadecimal commit SHA, " +
             "or leave the commit field blank to use the latest commit on the branch.",
         );
@@ -221,7 +231,7 @@ export const actions: Actions = {
     } else {
       const resolved = await resolveCommit(project, branch);
       if (!resolved.ok) {
-        return runFail(502, projectId, resolved.problem);
+        return runFail(502, submission, resolved.problem);
       }
       headSha = resolved.sha;
     }
@@ -250,7 +260,7 @@ export const actions: Actions = {
         console.error("TriggerRun returned no run in response");
         return runFail(
           502,
-          projectId,
+          submission,
           "The run could not be started because the control plane returned " +
             "an incomplete response. Please try again.",
         );
@@ -258,7 +268,7 @@ export const actions: Actions = {
       runId = response.run.id.toString();
     } catch (caught) {
       console.error("TriggerRun failed:", caught);
-      return runFail(502, projectId, grpcProblem(caught));
+      return runFail(502, submission, grpcProblem(caught));
     }
     redirect(303, `/runs/${runId}`);
   },

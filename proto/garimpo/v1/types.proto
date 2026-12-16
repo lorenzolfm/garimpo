@@ -290,6 +290,22 @@ message JobLogChunk {
   google.protobuf.Timestamp created_at = 6;
 }
 
+message InsightMetricInput {
+  oneof metric {
+    google.protobuf.Empty run_duration_p50 = 1;
+    google.protobuf.Empty run_duration_p95 = 2;
+    google.protobuf.Empty job_duration_p50 = 3;
+    google.protobuf.Empty job_duration_p95 = 4;
+    google.protobuf.Empty queue_wait_p50 = 5;
+    google.protobuf.Empty queue_wait_p95 = 6;
+    google.protobuf.Empty worker_utilisation = 7;
+    google.protobuf.Empty failure_rate = 8;
+    google.protobuf.Empty infra_failure_rate = 9;
+    google.protobuf.Empty code_failure_rate = 10;
+    google.protobuf.Empty flaky_rate = 11;
+  }
+}
+
 message InsightScope {
   oneof scope {
     google.protobuf.Empty project = 1;

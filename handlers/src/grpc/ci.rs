@@ -2117,6 +2117,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const GET_JOB_TEST_TIMINGS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const GET_PROJECT_PERFORMANCE_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_INSIGHTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const CREATE_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(1);
 
     type WatchRunStream = ChannelStream<crate::proto::WatchRunResponse>;
     type StreamJobLogsStream = ChannelStream<crate::proto::StreamJobLogsResponse>;
@@ -2987,6 +2988,168 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         Ok(tonic::Response::new(crate::proto::ListInsightsResponse {
             insights: insights.iter().map(proto_insight).collect(),
         }))
+    }
+
+    async fn create_insight(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::CreateInsightRequest>,
+    ) -> Result<tonic::Response<crate::proto::CreateInsightResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let project_slug = database::types::ProjectSlug::try_from(request.project_slug)
+            .map_err(|error| tonic::Status::invalid_argument(format!("project_slug: {error}")))?;
+        let metric = parse_insight_metric(&request.metric);
+        let scope = parse_insight_scope(request.scope)?;
+        let target = database::types::insights::InsightTarget::try_new(metric, scope)
+            .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
+        let title = database::types::insights::InsightTitle::parse(request.title)
+            .map_err(|error| tonic::Status::invalid_argument(format!("title: {error}")))?;
+        let action = database::types::insights::InsightAction::parse(request.action)
+            .map_err(|error| tonic::Status::invalid_argument(format!("action: {error}")))?;
+        let github_issue_number = request
+            .github_issue_number
+            .map(|raw| {
+                let parsed = i32::try_from(raw).map_err(|_| {
+                    tonic::Status::invalid_argument(
+                        "github_issue_number must be a positive integer",
+                    )
+                })?;
+                database::types::PositiveInteger::try_from(parsed).map_err(|_| {
+                    tonic::Status::invalid_argument(
+                        "github_issue_number must be a positive integer",
+                    )
+                })
+            })
+            .transpose()?;
+        let baseline_days = match request.baseline_days {
+            None => features::insights::BaselineDays::DEFAULT,
+            Some(raw) => {
+                let parsed = u16::try_from(raw).map_err(|_| {
+                    tonic::Status::invalid_argument(format!(
+                        "baseline_days must be in 1..={}",
+                        features::insights::BASELINE_DAYS_MAX
+                    ))
+                })?;
+                features::insights::BaselineDays::try_new(parsed)
+                    .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?
+            },
+        };
+        let threshold_ratio = match request.threshold_ratio {
+            None => database::types::insights::ThresholdRatio::DEFAULT,
+            Some(raw) => database::types::insights::ThresholdRatio::try_new(raw)
+                .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?,
+        };
+        let reflect_window_days = match request.reflect_window_days {
+            None => database::types::insights::ReflectWindowDays::default_days(),
+            Some(raw) => {
+                let parsed = i16::try_from(raw).map_err(|_| {
+                    tonic::Status::invalid_argument(format!(
+                        "reflect_window_days must be in 1..={}",
+                        database::types::insights::REFLECT_WINDOW_DAYS_MAX
+                    ))
+                })?;
+                database::types::insights::ReflectWindowDays::try_new(parsed)
+                    .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?
+            },
+        };
+        let reflect_min_runs = match request.reflect_min_runs {
+            None => database::types::insights::ReflectMinRuns::default_runs(),
+            Some(raw) => {
+                let parsed = i32::try_from(raw).map_err(|_| {
+                    tonic::Status::invalid_argument(format!(
+                        "reflect_min_runs must be in 1..={}",
+                        database::types::insights::REFLECT_MIN_RUNS_MAX
+                    ))
+                })?;
+                database::types::insights::ReflectMinRuns::try_new(parsed)
+                    .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?
+            },
+        };
+        let input = features::insights::CreateInsightInput {
+            project_slug,
+            target,
+            title,
+            action,
+            github_issue_number,
+            baseline_days,
+            threshold_ratio,
+            reflect_window_days,
+            reflect_min_runs,
+        };
+        match features::insights::create_insight_for_project(&self.state.database, &input)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            features::insights::CreateInsightOutcome::Created(insight) => {
+                Ok(tonic::Response::new(crate::proto::CreateInsightResponse {
+                    insight: Some(proto_insight(&insight)),
+                }))
+            },
+            features::insights::CreateInsightOutcome::ProjectNotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+        }
+    }
+}
+
+fn parse_insight_metric(
+    input: &crate::grpc::whole::public::InsightMetricInput,
+) -> database::types::insights::InsightMetric {
+    match input.metric {
+        crate::grpc::whole::public::insight_metric_input::Metric::RunDurationP50(()) => {
+            database::types::insights::InsightMetric::RunDurationP50
+        },
+        crate::grpc::whole::public::insight_metric_input::Metric::RunDurationP95(()) => {
+            database::types::insights::InsightMetric::RunDurationP95
+        },
+        crate::grpc::whole::public::insight_metric_input::Metric::JobDurationP50(()) => {
+            database::types::insights::InsightMetric::JobDurationP50
+        },
+        crate::grpc::whole::public::insight_metric_input::Metric::JobDurationP95(()) => {
+            database::types::insights::InsightMetric::JobDurationP95
+        },
+        crate::grpc::whole::public::insight_metric_input::Metric::QueueWaitP50(()) => {
+            database::types::insights::InsightMetric::QueueWaitP50
+        },
+        crate::grpc::whole::public::insight_metric_input::Metric::QueueWaitP95(()) => {
+            database::types::insights::InsightMetric::QueueWaitP95
+        },
+        crate::grpc::whole::public::insight_metric_input::Metric::WorkerUtilisation(()) => {
+            database::types::insights::InsightMetric::WorkerUtilisation
+        },
+        crate::grpc::whole::public::insight_metric_input::Metric::FailureRate(()) => {
+            database::types::insights::InsightMetric::FailureRate
+        },
+        crate::grpc::whole::public::insight_metric_input::Metric::InfraFailureRate(()) => {
+            database::types::insights::InsightMetric::InfraFailureRate
+        },
+        crate::grpc::whole::public::insight_metric_input::Metric::CodeFailureRate(()) => {
+            database::types::insights::InsightMetric::CodeFailureRate
+        },
+        crate::grpc::whole::public::insight_metric_input::Metric::FlakyRate(()) => {
+            database::types::insights::InsightMetric::FlakyRate
+        },
+    }
+}
+
+fn parse_insight_scope(
+    input: crate::grpc::whole::public::InsightScope,
+) -> Result<database::types::insights::InsightScope, tonic::Status> {
+    match input.scope {
+        crate::grpc::whole::public::insight_scope::Scope::Project(()) => {
+            Ok(database::types::insights::InsightScope::Project)
+        },
+        crate::grpc::whole::public::insight_scope::Scope::CheckName(name) => {
+            let parsed = database::types::JobName::try_from(name).map_err(|error| {
+                tonic::Status::invalid_argument(format!("scope.check_name: {error}"))
+            })?;
+            Ok(database::types::insights::InsightScope::Check(parsed))
+        },
+        crate::grpc::whole::public::insight_scope::Scope::MachineName(name) => {
+            let parsed = database::types::WorkerName::try_from(name).map_err(|error| {
+                tonic::Status::invalid_argument(format!("scope.machine_name: {error}"))
+            })?;
+            Ok(database::types::insights::InsightScope::Machine(parsed))
+        },
     }
 }
 
