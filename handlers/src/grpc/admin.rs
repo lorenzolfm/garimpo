@@ -189,49 +189,28 @@ enum Given {
     RecoveryCode(String),
 }
 
-impl From<crate::grpc::whole::admin::sign_in_request::SecondFactor> for Given {
-    fn from(given: crate::grpc::whole::admin::sign_in_request::SecondFactor) -> Self {
-        match given {
-            crate::grpc::whole::admin::sign_in_request::SecondFactor::TotpCode(code) => {
-                Self::TotpCode(code)
-            },
-            crate::grpc::whole::admin::sign_in_request::SecondFactor::RecoveryCode(code) => {
-                Self::RecoveryCode(code)
-            },
-            crate::grpc::whole::admin::sign_in_request::SecondFactor::None(()) => Self::Nothing,
-        }
-    }
+macro_rules! impl_given_from_second_factor {
+    ($($second_factor:ty),+ $(,)?) => {
+        $(
+            impl From<$second_factor> for Given {
+                fn from(given: $second_factor) -> Self {
+                    type SecondFactor = $second_factor;
+                    match given {
+                        SecondFactor::TotpCode(code) => Self::TotpCode(code),
+                        SecondFactor::RecoveryCode(code) => Self::RecoveryCode(code),
+                        SecondFactor::None(()) => Self::Nothing,
+                    }
+                }
+            }
+        )+
+    };
 }
 
-impl From<crate::grpc::whole::admin::change_password_request::SecondFactor> for Given {
-    fn from(given: crate::grpc::whole::admin::change_password_request::SecondFactor) -> Self {
-        match given {
-            crate::grpc::whole::admin::change_password_request::SecondFactor::TotpCode(code) => {
-                Self::TotpCode(code)
-            },
-            crate::grpc::whole::admin::change_password_request::SecondFactor::RecoveryCode(
-                code,
-            ) => Self::RecoveryCode(code),
-            crate::grpc::whole::admin::change_password_request::SecondFactor::None(()) => {
-                Self::Nothing
-            },
-        }
-    }
-}
-
-impl From<crate::grpc::whole::admin::password_proof::SecondFactor> for Given {
-    fn from(given: crate::grpc::whole::admin::password_proof::SecondFactor) -> Self {
-        match given {
-            crate::grpc::whole::admin::password_proof::SecondFactor::TotpCode(code) => {
-                Self::TotpCode(code)
-            },
-            crate::grpc::whole::admin::password_proof::SecondFactor::RecoveryCode(code) => {
-                Self::RecoveryCode(code)
-            },
-            crate::grpc::whole::admin::password_proof::SecondFactor::None(()) => Self::Nothing,
-        }
-    }
-}
+impl_given_from_second_factor!(
+    crate::grpc::whole::admin::sign_in_request::SecondFactor,
+    crate::grpc::whole::admin::change_password_request::SecondFactor,
+    crate::grpc::whole::admin::password_proof::SecondFactor,
+);
 
 fn offered(given: Given) -> Result<features::admin_totp::Offered, tonic::Status> {
     match given {
@@ -449,12 +428,6 @@ const NANOSECONDS_PER_MICROSECOND: u32 = 1_000;
 
 const NANOSECONDS_PER_SECOND: u32 = 1_000_000_000;
 
-fn timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
-    #[expect(clippy::expect_used, reason = "a second has fewer nanoseconds than an i32 holds")]
-    let nanoseconds = i32::try_from(at.nanosecond()).expect("below 10^9");
-    prost_types::Timestamp { seconds: at.unix_timestamp(), nanos: nanoseconds }
-}
-
 const _: () =
     assert!(database::queries::cron_runs::INTERVAL_MAX.as_secs() <= i64::MAX.unsigned_abs());
 
@@ -472,6 +445,21 @@ pub(super) fn log_error(error: features::admin_logs::Error) -> tonic::Status {
 }
 
 impl<S: features::cron::Schedule> Admin<S> {
+    fn step_up(
+        &self,
+        proof: crate::grpc::whole::admin::StepUpProof,
+        client_address: database::queries::admin_user_auth_attempts::ClientAddress,
+    ) -> Result<
+        (features::admin_step_up::Keys<'_, seal::Cipher>, features::admin_step_up::Proof),
+        tonic::Status,
+    > {
+        let AdminState { cipher, indexes, hasher, relying_party, .. } = &self.0;
+        let keys =
+            features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes, relying_party };
+        let credentials = proof_of(proof, client_address)?;
+        Ok((keys, credentials))
+    }
+
     async fn open_log<Q: kept::Kept>(
         &self,
         request: &tonic::Request<Q>,
@@ -1002,14 +990,10 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         token: features::admin_sessions::Token,
         request: tonic::Request<crate::grpc::whole::admin::RemoveTotpRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::RemoveTotpResponse>, tonic::Status> {
-        let AdminState {
-            database, cipher, indexes, hasher, trusted_proxies, relying_party, ..
-        } = &admin.0;
+        let AdminState { database, trusted_proxies, .. } = &admin.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::grpc::whole::admin::RemoveTotpRequest { proof } = request.into_inner();
-        let keys =
-            features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes, relying_party };
-        let credentials = proof_of(proof, client_address)?;
+        let (keys, credentials) = admin.step_up(proof, client_address)?;
         let outcome = features::admin_totp::remove(database, &keys, &token, credentials)
             .await
             .map_err(|error| session_status(&error))?;
@@ -1031,13 +1015,9 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         token: features::admin_sessions::Token,
         request: tonic::Request<crate::grpc::whole::admin::VerifyStepUpRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::VerifyStepUpResponse>, tonic::Status> {
-        let AdminState {
-            database, cipher, indexes, hasher, trusted_proxies, relying_party, ..
-        } = &admin.0;
+        let AdminState { database, trusted_proxies, .. } = &admin.0;
         let client_address = client_address(&request, trusted_proxies)?;
-        let proof = proof_of(request.into_inner().proof, client_address)?;
-        let keys =
-            features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes, relying_party };
+        let (keys, proof) = admin.step_up(request.into_inner().proof, client_address)?;
         match features::admin_step_up::verify(database, &keys, &token, proof)
             .await
             .map_err(|error| session_status(&error))?
@@ -1056,9 +1036,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         token: features::admin_sessions::Token,
         request: tonic::Request<crate::grpc::whole::admin::GrantPermissionRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::GrantPermissionResponse>, tonic::Status> {
-        let AdminState {
-            database, cipher, indexes, hasher, trusted_proxies, relying_party, ..
-        } = &admin.0;
+        let AdminState { database, trusted_proxies, .. } = &admin.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::grpc::whole::admin::GrantPermissionRequest { public_id, method, expiry, proof } =
             request.into_inner();
@@ -1084,9 +1062,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 database::queries::admin_user_permissions::Expiry::At(at)
             },
         };
-        let keys =
-            features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes, relying_party };
-        let credentials = proof_of(proof, client_address)?;
+        let (keys, credentials) = admin.step_up(proof, client_address)?;
         let grant = features::admin_permissions::Grant { admin: grantee, permission, expiry };
         let outcome =
             features::admin_permissions::grant(database, &keys, &token, credentials, grant)
@@ -1121,17 +1097,13 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         token: features::admin_sessions::Token,
         request: tonic::Request<crate::grpc::whole::admin::RevokePermissionRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::RevokePermissionResponse>, tonic::Status> {
-        let AdminState {
-            database, cipher, indexes, hasher, trusted_proxies, relying_party, ..
-        } = &admin.0;
+        let AdminState { database, trusted_proxies, .. } = &admin.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::grpc::whole::admin::RevokePermissionRequest { public_id, method, proof } =
             request.into_inner();
         let grantee = crate::parse::parse!(public_id)?;
         let permission = permission_of(&method)?;
-        let keys =
-            features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes, relying_party };
-        let credentials = proof_of(proof, client_address)?;
+        let (keys, credentials) = admin.step_up(proof, client_address)?;
         let revoke = features::admin_permissions::Revoke { admin: grantee, permission };
         let outcome =
             features::admin_permissions::revoke(database, &keys, &token, credentials, revoke)
@@ -1188,7 +1160,9 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                                 crate::proto::admin::granted_by::Expiry::Never(())
                             },
                             database::queries::admin_user_permissions::Expiry::At(at) => {
-                                crate::proto::admin::granted_by::Expiry::ExpiresAt(timestamp(at))
+                                crate::proto::admin::granted_by::Expiry::ExpiresAt(
+                                    crate::grpc::timestamp(at),
+                                )
                             },
                         };
                         crate::proto::admin::permission::Granter::GrantedBy(
@@ -1201,10 +1175,10 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 };
                 crate::proto::admin::Permission {
                     method: permission.path(),
-                    granted_at: Some(timestamp(granted_at)),
+                    granted_at: Some(crate::grpc::timestamp(granted_at)),
                     granter: Some(granter),
                     revocation: revocation.map(|revocation| crate::proto::admin::Revocation {
-                        at: Some(timestamp(revocation.at)),
+                        at: Some(crate::grpc::timestamp(revocation.at)),
                         by: revocation.by.to_string(),
                     }),
                 }
@@ -1287,7 +1261,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                     ) => crate::proto::admin::cron::Switch::Changed(
                         crate::proto::admin::CronChange {
                             enabled,
-                            at: Some(timestamp(at)),
+                            at: Some(crate::grpc::timestamp(at)),
                             by: by_public_id.to_string(),
                         },
                     ),
@@ -1352,9 +1326,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         token: features::admin_sessions::Token,
         request: tonic::Request<crate::grpc::whole::admin::FinishAddPasskeyRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::FinishAddPasskeyResponse>, tonic::Status> {
-        let AdminState {
-            database, cipher, indexes, hasher, trusted_proxies, relying_party, ..
-        } = &admin.0;
+        let AdminState { database, trusted_proxies, .. } = &admin.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::grpc::whole::admin::FinishAddPasskeyRequest {
             name,
@@ -1367,9 +1339,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             .map_err(|error| invalid("name", &error))?;
         let challenge = webauthn::Challenge::from_bytes(&challenge)
             .map_err(|error| invalid("challenge", &error))?;
-        let keys =
-            features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes, relying_party };
-        let credentials = proof_of(proof, client_address)?;
+        let (keys, credentials) = admin.step_up(proof, client_address)?;
         let adding = features::admin_passkeys::Adding {
             name,
             challenge,
@@ -1411,7 +1381,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 crate::proto::admin::Passkey {
                     name: name.to_string(),
                     credential_id: credential_id.expose().to_vec(),
-                    added_at: Some(timestamp(added_at)),
+                    added_at: Some(crate::grpc::timestamp(added_at)),
                 }
             })
             .collect();
@@ -1425,17 +1395,13 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         token: features::admin_sessions::Token,
         request: tonic::Request<crate::grpc::whole::admin::RemovePasskeyRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::RemovePasskeyResponse>, tonic::Status> {
-        let AdminState {
-            database, cipher, indexes, hasher, trusted_proxies, relying_party, ..
-        } = &admin.0;
+        let AdminState { database, trusted_proxies, .. } = &admin.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::grpc::whole::admin::RemovePasskeyRequest { credential_id, proof } =
             request.into_inner();
         let credential_id = webauthn::CredentialId::from_bytes(&credential_id)
             .map_err(|error| invalid("credential_id", &error))?;
-        let keys =
-            features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes, relying_party };
-        let credentials = proof_of(proof, client_address)?;
+        let (keys, credentials) = admin.step_up(proof, client_address)?;
         let outcome =
             features::admin_passkeys::remove(database, &keys, &token, credentials, credential_id)
                 .await

@@ -82,14 +82,6 @@ impl<T> tonic::codegen::tokio_stream::Stream for ChannelStream<T> {
     }
 }
 
-fn timestamp_of(at: time::OffsetDateTime) -> prost_types::Timestamp {
-    prost_types::Timestamp {
-        seconds: at.unix_timestamp(),
-        nanos: i32::try_from(at.nanosecond())
-            .unwrap_or_else(|_| unreachable!("nanosecond < 1_000_000_000 fits in i32")),
-    }
-}
-
 fn parse_duration(
     duration: prost_types::Duration,
     field: &str,
@@ -398,9 +390,12 @@ fn proto_worker(worker: &database::queries::ci_workers::Worker) -> crate::proto:
         database::queries::ci_workers::WorkerLifecycle::Draining { paused } => {
             (crate::proto::WorkerStatus::Draining, paused, false, None)
         },
-        database::queries::ci_workers::WorkerLifecycle::Revoked { paused, revoked_at } => {
-            (crate::proto::WorkerStatus::Revoked, paused, false, Some(timestamp_of(revoked_at)))
-        },
+        database::queries::ci_workers::WorkerLifecycle::Revoked { paused, revoked_at } => (
+            crate::proto::WorkerStatus::Revoked,
+            paused,
+            false,
+            Some(crate::grpc::timestamp(revoked_at)),
+        ),
     };
     let os = match worker.target.os() {
         database::types::ci::WorkerOs::Linux => crate::proto::WorkerOs::Linux,
@@ -434,8 +429,8 @@ fn proto_worker(worker: &database::queries::ci_workers::Worker) -> crate::proto:
             .unwrap_or_else(|_| unreachable!("MaxConcurrency fits in u32")),
         paused,
         accepting_work,
-        created_at: Some(timestamp_of(worker.created_at)),
-        last_heartbeat_at: Some(timestamp_of(worker.last_heartbeat_at)),
+        created_at: Some(crate::grpc::timestamp(worker.created_at)),
+        last_heartbeat_at: Some(crate::grpc::timestamp(worker.last_heartbeat_at)),
         revoked_at,
     }
 }
@@ -489,8 +484,8 @@ fn proto_project(
             .as_ref()
             .map(|toml| toml.as_str().to_owned()),
         enabled: project.enabled,
-        created_at: Some(timestamp_of(project.created_at)),
-        updated_at: Some(timestamp_of(project.updated_at)),
+        created_at: Some(crate::grpc::timestamp(project.created_at)),
+        updated_at: Some(crate::grpc::timestamp(project.updated_at)),
         managed_in_git: project.managed_in_git,
         last_run_has_x86_64_linux_checks,
         mode: mode.into(),
@@ -506,8 +501,8 @@ fn proto_secret_meta(
         project_id: *meta.project_id,
         name: meta.name.as_str().to_owned(),
         branch_pattern: meta.branch_pattern.as_str().to_owned(),
-        created_at: Some(timestamp_of(meta.created_at)),
-        updated_at: Some(timestamp_of(meta.updated_at)),
+        created_at: Some(crate::grpc::timestamp(meta.created_at)),
+        updated_at: Some(crate::grpc::timestamp(meta.updated_at)),
     }
 }
 
@@ -526,19 +521,19 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
             (crate::proto::RunState::Pending, None, None, None)
         },
         database::queries::ci_runs::RunLifecycle::Running { started_at } => {
-            (crate::proto::RunState::Running, None, Some(timestamp_of(started_at)), None)
+            (crate::proto::RunState::Running, None, Some(crate::grpc::timestamp(started_at)), None)
         },
         database::queries::ci_runs::RunLifecycle::Succeeded { started_at, finished_at } => (
             crate::proto::RunState::Succeeded,
             None,
-            Some(timestamp_of(started_at)),
-            Some(timestamp_of(finished_at)),
+            Some(crate::grpc::timestamp(started_at)),
+            Some(crate::grpc::timestamp(finished_at)),
         ),
         database::queries::ci_runs::RunLifecycle::Failed { started_at, finished_at } => (
             crate::proto::RunState::Failed,
             None,
-            Some(timestamp_of(started_at)),
-            Some(timestamp_of(finished_at)),
+            Some(crate::grpc::timestamp(started_at)),
+            Some(crate::grpc::timestamp(finished_at)),
         ),
         database::queries::ci_runs::RunLifecycle::Cancelled { started_at, finished_at, reason } => {
             let reason = match reason {
@@ -558,8 +553,8 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
             (
                 crate::proto::RunState::Cancelled,
                 Some(reason.into()),
-                started_at.map(timestamp_of),
-                Some(timestamp_of(finished_at)),
+                started_at.map(crate::grpc::timestamp),
+                Some(crate::grpc::timestamp(finished_at)),
             )
         },
     };
@@ -583,10 +578,10 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         state: state.into(),
         cancel_reason,
         version: *run.version,
-        created_at: Some(timestamp_of(run.created_at)),
+        created_at: Some(crate::grpc::timestamp(run.created_at)),
         started_at,
         finished_at,
-        updated_at: Some(timestamp_of(run.updated_at)),
+        updated_at: Some(crate::grpc::timestamp(run.updated_at)),
         root_flake_has_x86_64_linux_checks: run.root_flake_has_x86_64_linux_checks,
     }
 }
@@ -619,7 +614,7 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 crate::proto::JobState::Leased,
                 Some(**worker_id),
                 lease_id.get(),
-                Some(timestamp_of(*lease_expires_at)),
+                Some(crate::grpc::timestamp(*lease_expires_at)),
                 None,
                 None,
                 None,
@@ -634,8 +629,8 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 crate::proto::JobState::Running,
                 Some(**worker_id),
                 lease_id.get(),
-                Some(timestamp_of(*lease_expires_at)),
-                Some(timestamp_of(*started_at)),
+                Some(crate::grpc::timestamp(*lease_expires_at)),
+                Some(crate::grpc::timestamp(*started_at)),
                 None,
                 None,
                 None,
@@ -650,8 +645,8 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 crate::proto::JobState::Stopping,
                 Some(**worker_id),
                 lease_id.get(),
-                Some(timestamp_of(*lease_expires_at)),
-                Some(timestamp_of(*started_at)),
+                Some(crate::grpc::timestamp(*lease_expires_at)),
+                Some(crate::grpc::timestamp(*started_at)),
                 None,
                 None,
                 None,
@@ -667,8 +662,8 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 Some(**worker_id),
                 lease_id.get(),
                 None,
-                Some(timestamp_of(*started_at)),
-                Some(timestamp_of(*finished_at)),
+                Some(crate::grpc::timestamp(*started_at)),
+                Some(crate::grpc::timestamp(*finished_at)),
                 summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
                 Some(0),
             ),
@@ -684,8 +679,8 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 Some(**worker_id),
                 lease_id.get(),
                 None,
-                started_at.map(timestamp_of),
-                Some(timestamp_of(*finished_at)),
+                started_at.map(crate::grpc::timestamp),
+                Some(crate::grpc::timestamp(*finished_at)),
                 summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
                 exit_code.map(std::num::NonZeroI32::get),
             ),
@@ -699,8 +694,8 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 leased_by.map(|(worker_id, _)| *worker_id),
                 leased_by.map_or(0, |(_, lease_id)| lease_id.get()),
                 None,
-                started_at.map(timestamp_of),
-                Some(timestamp_of(*finished_at)),
+                started_at.map(crate::grpc::timestamp),
+                Some(crate::grpc::timestamp(*finished_at)),
                 summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
                 None,
             ),
@@ -715,8 +710,8 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 Some(**worker_id),
                 lease_id.get(),
                 None,
-                started_at.map(timestamp_of),
-                Some(timestamp_of(*finished_at)),
+                started_at.map(crate::grpc::timestamp),
+                Some(crate::grpc::timestamp(*finished_at)),
                 summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
                 None,
             ),
@@ -731,8 +726,8 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 Some(**worker_id),
                 lease_id.get(),
                 None,
-                started_at.map(timestamp_of),
-                Some(timestamp_of(*finished_at)),
+                started_at.map(crate::grpc::timestamp),
+                Some(crate::grpc::timestamp(*finished_at)),
                 summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
                 None,
             ),
@@ -748,8 +743,8 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 Some(**worker_id),
                 lease_id.get(),
                 None,
-                Some(timestamp_of(*started_at)),
-                Some(timestamp_of(*finished_at)),
+                Some(crate::grpc::timestamp(*started_at)),
+                Some(crate::grpc::timestamp(*finished_at)),
                 summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
                 *exit_code,
             ),
@@ -764,8 +759,8 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 Some(**worker_id),
                 lease_id.get(),
                 None,
-                Some(timestamp_of(*started_at)),
-                Some(timestamp_of(*finished_at)),
+                Some(crate::grpc::timestamp(*started_at)),
+                Some(crate::grpc::timestamp(*finished_at)),
                 summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
                 None,
             ),
@@ -780,8 +775,8 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 Some(**worker_id),
                 lease_id.get(),
                 None,
-                started_at.map(timestamp_of),
-                Some(timestamp_of(*finished_at)),
+                started_at.map(crate::grpc::timestamp),
+                Some(crate::grpc::timestamp(*finished_at)),
                 summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
                 None,
             ),
@@ -806,10 +801,10 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
         github_check_run_id: job.github_check_run_id.map(|id| *id),
         summary_markdown: summary,
         exit_code,
-        created_at: Some(timestamp_of(job.created_at)),
+        created_at: Some(crate::grpc::timestamp(job.created_at)),
         started_at,
         finished_at,
-        updated_at: Some(timestamp_of(job.updated_at)),
+        updated_at: Some(crate::grpc::timestamp(job.updated_at)),
         public_id: Some(job.public_id.to_string()),
     }
 }
@@ -827,7 +822,7 @@ fn proto_log_chunk(chunk: &database::queries::ci_runs::JobLogChunk) -> crate::pr
         data: chunk.data.as_bytes().to_vec(),
         byte_offset: u32::try_from(*chunk.byte_offset)
             .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32")),
-        created_at: Some(timestamp_of(chunk.created_at)),
+        created_at: Some(crate::grpc::timestamp(chunk.created_at)),
     }
 }
 
@@ -1130,7 +1125,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         job: Some(proto_job(&leased.job)),
                         run: Some(proto_run(&leased.run)),
                         lease_id: leased.lease_id.get(),
-                        lease_expires_at: Some(timestamp_of(leased.lease_expires_at)),
+                        lease_expires_at: Some(crate::grpc::timestamp(leased.lease_expires_at)),
                         secrets: secrets
                             .into_iter()
                             .map(|secret| crate::proto::ResolvedSecret {
@@ -1191,7 +1186,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 database::queries::ci_runs::RenewLeaseOutcome::Renewed {
                     lease_expires_at, ..
                 } => Ok(tonic::Response::new(crate::proto::RenewLeaseResponse {
-                    lease_expires_at: Some(timestamp_of(lease_expires_at)),
+                    lease_expires_at: Some(crate::grpc::timestamp(lease_expires_at)),
                     cancel_requested: false,
                 })),
                 database::queries::ci_runs::RenewLeaseOutcome::Cancelled => {
@@ -2158,7 +2153,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         Ok(tonic::Response::new(crate::proto::CreatePairingTokenResponse {
             token_id: *issued.id,
             token: (*issued.token).clone(),
-            expires_at: Some(timestamp_of(issued.expires_at)),
+            expires_at: Some(crate::grpc::timestamp(issued.expires_at)),
         }))
     }
 
@@ -3046,11 +3041,11 @@ fn proto_insight_evaluation(
 ) -> crate::proto::InsightEvaluation {
     crate::proto::InsightEvaluation {
         result_value: evaluation.result_value().get(),
-        window_start: Some(timestamp_of(evaluation.window_start())),
-        window_end: Some(timestamp_of(evaluation.window_end())),
+        window_start: Some(crate::grpc::timestamp(evaluation.window_start())),
+        window_end: Some(crate::grpc::timestamp(evaluation.window_end())),
         sample_count: u32::try_from(*evaluation.sample_count())
             .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32")),
-        evaluated_at: Some(timestamp_of(evaluation.evaluated_at())),
+        evaluated_at: Some(crate::grpc::timestamp(evaluation.evaluated_at())),
     }
 }
 
@@ -3070,7 +3065,7 @@ fn proto_insight(insight: &database::queries::insights::Insight) -> crate::proto
         } => crate::proto::insight::Lifecycle::Tracking(crate::proto::InsightTrackingState {
             github_issue_number: u32::try_from(**github_issue_number)
                 .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
-            tracking_started_at: Some(timestamp_of(*tracking_started_at)),
+            tracking_started_at: Some(crate::grpc::timestamp(*tracking_started_at)),
         }),
         database::types::insights::InsightLifecycle::Improved {
             github_issue_number,
@@ -3079,7 +3074,7 @@ fn proto_insight(insight: &database::queries::insights::Insight) -> crate::proto
         } => crate::proto::insight::Lifecycle::Improved(crate::proto::InsightResolvedState {
             github_issue_number: u32::try_from(**github_issue_number)
                 .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
-            tracking_started_at: Some(timestamp_of(*tracking_started_at)),
+            tracking_started_at: Some(crate::grpc::timestamp(*tracking_started_at)),
             evaluation: Some(proto_insight_evaluation(evaluation)),
         }),
         database::types::insights::InsightLifecycle::NoChange {
@@ -3089,7 +3084,7 @@ fn proto_insight(insight: &database::queries::insights::Insight) -> crate::proto
         } => crate::proto::insight::Lifecycle::NoChange(crate::proto::InsightResolvedState {
             github_issue_number: u32::try_from(**github_issue_number)
                 .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
-            tracking_started_at: Some(timestamp_of(*tracking_started_at)),
+            tracking_started_at: Some(crate::grpc::timestamp(*tracking_started_at)),
             evaluation: Some(proto_insight_evaluation(evaluation)),
         }),
         database::types::insights::InsightLifecycle::Worse {
@@ -3099,7 +3094,7 @@ fn proto_insight(insight: &database::queries::insights::Insight) -> crate::proto
         } => crate::proto::insight::Lifecycle::Worse(crate::proto::InsightResolvedState {
             github_issue_number: u32::try_from(**github_issue_number)
                 .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
-            tracking_started_at: Some(timestamp_of(*tracking_started_at)),
+            tracking_started_at: Some(crate::grpc::timestamp(*tracking_started_at)),
             evaluation: Some(proto_insight_evaluation(evaluation)),
         }),
     };
@@ -3111,8 +3106,8 @@ fn proto_insight(insight: &database::queries::insights::Insight) -> crate::proto
         title: insight.title.as_str().to_owned(),
         action: insight.action.as_str().to_owned(),
         baseline_value: insight.baseline_value.get(),
-        baseline_window_start: Some(timestamp_of(insight.baseline_window_start)),
-        baseline_window_end: Some(timestamp_of(insight.baseline_window_end)),
+        baseline_window_start: Some(crate::grpc::timestamp(insight.baseline_window_start)),
+        baseline_window_end: Some(crate::grpc::timestamp(insight.baseline_window_end)),
         baseline_sample_count: u32::try_from(*insight.baseline_sample_count)
             .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32")),
         threshold_ratio: insight.threshold_ratio.get(),
@@ -3120,8 +3115,8 @@ fn proto_insight(insight: &database::queries::insights::Insight) -> crate::proto
             .unwrap_or_else(|_| unreachable!("ReflectWindowDays fits in u32")),
         reflect_min_runs: insight.reflect_min_runs.runs(),
         lifecycle: Some(lifecycle),
-        created_at: Some(timestamp_of(insight.created_at)),
-        updated_at: Some(timestamp_of(insight.updated_at)),
+        created_at: Some(crate::grpc::timestamp(insight.created_at)),
+        updated_at: Some(crate::grpc::timestamp(insight.updated_at)),
     }
 }
 
@@ -3151,8 +3146,8 @@ fn proto_project_performance(
 ) -> crate::proto::GetProjectPerformanceResponse {
     crate::proto::GetProjectPerformanceResponse {
         project: Some(proto_project(&perf.project, None)),
-        window_start: Some(timestamp_of(perf.window_start)),
-        window_end: Some(timestamp_of(perf.window_end)),
+        window_start: Some(crate::grpc::timestamp(perf.window_start)),
+        window_end: Some(crate::grpc::timestamp(perf.window_end)),
         summary: Some(crate::proto::PerformanceSummary {
             total_runs: perf.summary.total_runs,
             run_p50_seconds: perf.summary.run_p50_seconds,
