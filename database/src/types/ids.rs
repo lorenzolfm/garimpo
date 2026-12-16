@@ -89,6 +89,8 @@ diesel_ids!(
     NixCacheId(i64) as BigInt,
     NixCacheNarId(i64) as BigInt,
     NixCacheNarinfoId(i64) as BigInt,
+    SentinelSightingId(i64) as BigInt,
+    SentinelActionId(i64) as BigInt,
 );
 
 diesel_ids!(
@@ -108,6 +110,8 @@ positive_ids!(
     NixCacheId,
     NixCacheNarId,
     NixCacheNarinfoId,
+    SentinelSightingId,
+    SentinelActionId,
     LeaseId,
 );
 

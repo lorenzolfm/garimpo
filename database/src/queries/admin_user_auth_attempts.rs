@@ -63,6 +63,7 @@ enum Kind {
     RevokePermission,
     AddPasskey,
     RemovePasskey,
+    VerifyStepUp,
 }
 
 impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthKind, diesel::pg::Pg> for Kind {
@@ -79,6 +80,7 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthKind, diesel::p
             Self::RevokePermission => "revoke_permission",
             Self::AddPasskey => "add_passkey",
             Self::RemovePasskey => "remove_passkey",
+            Self::VerifyStepUp => "verify_step_up",
         };
         out.write_all(label.as_bytes())?;
         Ok(diesel::serialize::IsNull::No)
@@ -169,6 +171,7 @@ pub enum StepUp {
     RevokePermission,
     AddPasskey,
     RemovePasskey,
+    VerifyStepUp,
 }
 
 impl StepUp {
@@ -179,6 +182,7 @@ impl StepUp {
             Self::RevokePermission => Kind::RevokePermission,
             Self::AddPasskey => Kind::AddPasskey,
             Self::RemovePasskey => Kind::RemovePasskey,
+            Self::VerifyStepUp => Kind::VerifyStepUp,
         }
     }
 }

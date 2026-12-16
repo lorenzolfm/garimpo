@@ -9,4 +9,6 @@ pub struct AppState {
     pub accessible_repo_lister: Option<std::sync::Arc<dyn features::github::AccessibleRepoLister>>,
     pub nar_writer: Option<std::sync::Arc<dyn features::nix_cache::NarWriter>>,
     pub cache_upload_limiter: std::sync::Arc<features::nix_cache::RunUploadLimiter>,
+    pub sentinel_config: Option<std::sync::Arc<sentinel::config::Config>>,
+    pub sentinel_sweeper: Option<std::sync::Arc<dyn features::sentinel::SweepRunner>>,
 }
