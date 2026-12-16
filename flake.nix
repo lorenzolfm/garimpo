@@ -119,7 +119,13 @@
             nativeCheckInputs = [ pkgs.cargo-nextest ];
           };
 
-          deps = craneLib.buildDepsOnly common;
+          deps = craneLib.buildDepsOnly (
+            common
+            // {
+              buildPhaseCargoCommand = "cargoWithProfile build --locked --workspace";
+              doCheck = false;
+            }
+          );
 
           testProfile = {
             CARGO_PROFILE = "";
@@ -131,6 +137,8 @@
             // testProfile
             // {
               pname = "garimpo-test";
+              buildPhaseCargoCommand = "cargoWithProfile test --no-run --locked ${testRun}";
+              doCheck = false;
             }
           );
 
@@ -447,20 +455,35 @@
             rm -f "$clippy_log"
           '';
 
+          eachClippyRun = command: ''
+            ${command clippyRun}
+            ${command clippyFuzzRun}
+            for crate in ${pkgs.lib.escapeShellArgs isolatedCrates}; do
+              ${command ''-p "$crate" --lib''}
+            done
+          '';
+
+          cargoCheck = run: "cargoWithProfile check --locked ${run}";
+
+          gatedClippy = run: clippyGated "cargoWithProfile clippy --locked ${run} -- -D warnings";
+
+          checkedDeps = craneLib.buildDepsOnly (
+            common
+            // {
+              pname = "garimpo-checked";
+              buildPhaseCargoCommand = eachClippyRun cargoCheck;
+              doCheck = false;
+            }
+          );
+
           clippy = craneLib.cargoClippy (
             common
             // {
               src = lintSrc;
-              cargoArtifacts = deps;
+              cargoArtifacts = checkedDeps;
               buildPhase = ''
                 runHook preBuild
-                ${clippyGated "cargoWithProfile clippy --locked ${clippyRun} -- -D warnings"}
-                ${clippyGated "cargoWithProfile clippy --locked ${clippyFuzzRun} -- -D warnings"}
-                for crate in ${pkgs.lib.escapeShellArgs isolatedCrates}; do
-                  ${clippyGated ''
-                    cargoWithProfile clippy --locked -p "$crate" --lib -- -D warnings
-                  ''}
-                done
+                ${eachClippyRun gatedClippy}
                 runHook postBuild
               '';
               doCheck = false;
@@ -472,7 +495,7 @@
             common
             // {
               pnameSuffix = "-test-only-queries";
-              cargoArtifacts = deps;
+              cargoArtifacts = checkedDeps;
               nativeBuildInputs = common.nativeBuildInputs ++ [
                 (import ./nix/test-only-queries.nix { inherit pkgs; })
               ];
