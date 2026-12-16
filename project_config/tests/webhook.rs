@@ -461,6 +461,7 @@ fn parses_pull_request_events_and_filters_actions_and_drafts() {
         ("opened", project_config::PullRequestAction::Opened),
         ("synchronize", project_config::PullRequestAction::Synchronize),
         ("reopened", project_config::PullRequestAction::Reopened),
+        ("ready_for_review", project_config::PullRequestAction::ReadyForReview),
     ] {
         let payload = pull_request_json(
             action_name,
@@ -487,7 +488,7 @@ fn parses_pull_request_events_and_filters_actions_and_drafts() {
         assert_eq!(pull_request.action(), expected_action);
     }
 
-    for action_name in ["opened", "synchronize", "reopened"] {
+    for action_name in ["opened", "synchronize", "reopened", "ready_for_review"] {
         let draft_payload = pull_request_json(
             action_name,
             7,
@@ -504,7 +505,7 @@ fn parses_pull_request_events_and_filters_actions_and_drafts() {
         );
     }
 
-    for ignored_action in ["closed", "labeled", "edited", "assigned", "ready_for_review"] {
+    for ignored_action in ["closed", "labeled", "edited", "assigned", "converted_to_draft"] {
         let payload = pull_request_json(
             ignored_action,
             9,
@@ -991,6 +992,7 @@ fn formats_webhook_enums_and_errors_for_display() {
     assert_eq!(project_config::PullRequestAction::Opened.to_string(), "opened");
     assert_eq!(project_config::PullRequestAction::Synchronize.to_string(), "synchronize");
     assert_eq!(project_config::PullRequestAction::Reopened.to_string(), "reopened");
+    assert_eq!(project_config::PullRequestAction::ReadyForReview.to_string(), "ready_for_review",);
 
     for reason in [
         project_config::IgnoreReason::Ping,

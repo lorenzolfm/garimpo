@@ -1,6 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import { CopyButton } from "$lib/components/ui";
+  import { CopyButton, FormField, SelectField, TextInput } from "$lib/components/ui";
   import type { ActionData } from "./$types";
 
   type EnrollmentData = NonNullable<NonNullable<ActionData>["enrollment"]>;
@@ -231,44 +231,28 @@
           }}
           class="space-y-4 border-t border-zinc-800 pt-4"
         >
-          <div class="space-y-1.5">
-            <label
-              for="confirmPassword"
-              class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-            >
-              Current Password
-            </label>
-            <input
+          <FormField for="confirmPassword" label="Current Password">
+            <TextInput
               id="confirmPassword"
               name="password"
               type="password"
               required
               autocomplete="current-password"
-              class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm
-                     text-zinc-100 focus:border-amber-400 focus:outline-none"
             />
-          </div>
+          </FormField>
 
-          <div class="space-y-1.5">
-            <label
-              for="totpCode"
-              class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-            >
-              6-Digit Authenticator Code
-            </label>
-            <input
+          <FormField for="totpCode" label="6-Digit Authenticator Code">
+            <TextInput
               id="totpCode"
               name="totpCode"
               type="text"
               required
+              mono
               inputmode="numeric"
               autocomplete="one-time-code"
               placeholder="123456"
-              class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-sm
-                     text-zinc-100 placeholder:text-fg-muted focus:border-amber-400
-                     focus:outline-none"
             />
-          </div>
+          </FormField>
 
           <button
             type="submit"
@@ -322,63 +306,42 @@
       }}
       class="space-y-4"
     >
-      <div class="space-y-1.5">
-        <label
-          for="removePassword"
-          class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-        >
-          Current Password
-        </label>
-        <input
+      <FormField for="removePassword" label="Current Password">
+        <TextInput
           id="removePassword"
           name="password"
           type="password"
           required
           autocomplete="current-password"
-          class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100
-                 focus:border-amber-400 focus:outline-none"
         />
-      </div>
+      </FormField>
 
       <div class="grid gap-4 sm:grid-cols-2">
-        <div class="space-y-1.5">
-          <label
-            for="removeSecondFactorKind"
-            class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-          >
-            Verification Method
-          </label>
-          <select
+        <FormField for="removeSecondFactorKind" label="Verification Method">
+          <SelectField
             id="removeSecondFactorKind"
             name="secondFactorKind"
             bind:value={removeSecondFactorKind}
-            class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm
-                   text-zinc-100 focus:border-amber-400 focus:outline-none"
           >
             <option value="totp">Authenticator code (TOTP)</option>
             <option value="recovery">One-time recovery code</option>
-          </select>
-        </div>
+          </SelectField>
+        </FormField>
 
-        <div class="space-y-1.5">
-          <label
-            for="removeSecondFactorCode"
-            class="block text-xs font-medium uppercase tracking-wider text-zinc-400"
-          >
-            {removeSecondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
-          </label>
-          <input
+        <FormField
+          for="removeSecondFactorCode"
+          label={removeSecondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
+        >
+          <TextInput
             id="removeSecondFactorCode"
             name="secondFactorCode"
             type="text"
             required
+            mono
             autocomplete={removeSecondFactorKind === "totp" ? "one-time-code" : "off"}
             placeholder={removeSecondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
-            class="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-sm
-                   text-zinc-100 placeholder:text-fg-muted focus:border-amber-400
-                   focus:outline-none"
           />
-        </div>
+        </FormField>
       </div>
 
       <button

@@ -70,10 +70,25 @@ volumes:
 
 ### Field Reference
 
+To trust a GitHub App, include its full login (for example, `github-actions[bot]`) in both
+`GITHUB_TRUSTED_SENDERS` and the project's `trusted_authors`. The login `github-actions` names a
+different account. Repository owners still use ordinary GitHub logins.
+
+Before rolling back to a version without App support, remove bot entries from
+`GITHUB_TRUSTED_SENDERS` and update all affected projects while the current version is running.
+Keep at least one approved ordinary login in each restricted list. Reconcile Git-managed projects
+and update API-managed projects. Disabling a project alone leaves its trust list in the database.
+The old constraint requires this query to return no rows, including for disabled projects.
+
+```sql
+SELECT slug FROM projects
+WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%[bot]');
+```
+
 | Section | Field | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
 | `[defaults]` | `installation_id` | No | Auto-resolved | Optional fallback GitHub App installation ID for all projects. When omitted (and not set per project), resolved via `GET /repos/{owner}/{repo}/installation`. |
-| `[defaults]` | `default_branch` | No | `"main"` | Fallback default branch. |
+| `[defaults]` | `default_branch` | No | `"main"` | Fallback default branch. Pushes to any other branch start no run, so set it to the repository's real default branch. |
 | `[defaults]` | `visibility` | No | `"private"` | `"public"` or `"private"` (fail-closed default: `"private"`). |
 | `[defaults]` | `mode` | No | `"gate"` | `"gate"` or `"shadow"` (default: `"gate"`). Shadow projects post a `neutral` Check Run immediately, still run and record jobs for comparison, and are leased after gating projects. |
 | `[defaults]` | `trusted_authors` | No | — | Non-empty list of GitHub logins trusted to trigger runs. |
@@ -88,7 +103,7 @@ volumes:
 | `[[projects]]` | `enabled` | No | `true` | Set `false` to disable without removing the block. |
 | `[[projects]]` | `visibility` | No | `[defaults]` | `"public"` or `"private"`. |
 | `[[projects]]` | `mode` | No | `[defaults]` | `"gate"` or `"shadow"`. Shadow projects never leave a Check Run pending or failing and yield worker capacity to gating projects. |
-| `[[projects]]` | `default_branch` | No | `[defaults]` | Non-empty branch name. |
+| `[[projects]]` | `default_branch` | No | `[defaults]` | Non-empty bare branch name such as `"trunk"`, without `refs/heads/`. Only pushes to this branch start runs. |
 | `[[projects]]` | `default_labels` | No | `[defaults]` | Unique worker labels (at most 32). |
 | `[[projects]]` | `allow_forks` | No | `[defaults]` | Boolean. |
 | `[[projects]]` | `cache` | No | `[defaults]` | Optional garimpo binary cache name to push trusted build outputs to (pushes to `default_branch` or PRs from `trusted_authors` with `allow_forks = false`). Set `""` to disable pushing for a project when `[defaults].cache` is set. |

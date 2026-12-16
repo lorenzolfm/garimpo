@@ -2,7 +2,7 @@
 {
   name = "publish";
   usage = "";
-  help = "push the three images of a clean HEAD to GHCR, tagged <rev>";
+  help = "push the four images of a clean HEAD to GHCR, tagged <rev>";
   tools = [
     pkgs.coreutils
     pkgs.gh
@@ -55,7 +55,11 @@
     gh auth token \
       | skopeo login --authfile "$authfile" --username "$login" --password-stdin "$host" >/dev/null
 
-    for pair in image:garimpo webImage:garimpo-web workerImage:garimpo-worker; do
+    for pair in \
+      image:garimpo \
+      webImage:garimpo-web \
+      workerImage:garimpo-worker \
+      fuzzImage:garimpo-fuzz; do
       attr="''${pair%%:*}"
       name="''${pair#*:}"
       archive="$(
@@ -73,6 +77,11 @@
         --authfile "$authfile" --digestfile "$digestfile" \
         "docker-archive:$archive" "docker://$ref"
       printf '%s@%s\n' "$ref" "$(cat "$digestfile")"
+      if [ "$name" = garimpo-fuzz ] && [ "''${GITHUB_REF:-}" = refs/heads/main ]; then
+        skopeo --policy "$local_archives_only_policy" copy --quiet \
+          --authfile "$authfile" \
+          "docker-archive:$archive" "docker://$registry/$name:main"
+      fi
     done
   '';
 }

@@ -1164,3 +1164,223 @@ async fn upload_artifact_and_complete_job_enforce_payload_idempotency_and_size_b
         .unwrap_err();
     assert_eq!(summary_err.code(), tonic::Code::InvalidArgument);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fuzz_results_group_recurring_crashes_compare_previous_run_and_acknowledge() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut projects = ProjectsClient::new(channel.clone());
+    let mut runs = RunsClient::new(channel);
+
+    let (project, target) = setup_fuzz_project(&mut projects).await;
+    let temp = TempDir::new("fuzz-results-ui");
+    let git_root = temp.path().join("git");
+    std::fs::create_dir_all(&git_root).unwrap();
+    let state_dir = temp.path().join("worker-state");
+    let data_dir = temp.path().join("worker-data");
+
+    let night_one_bytes: &[u8] = b"\xde\xadnight-one-crash";
+    let night_one_hex = artifacts::layout::Sha256Hex::digest(night_one_bytes).as_str().to_owned();
+    let night_one_file = temp.path().join("night-one.bin");
+    std::fs::write(&night_one_file, night_one_bytes).unwrap();
+
+    let night_two_bytes: &[u8] = b"\xbe\xefnight-two-crash";
+    let night_two_hex = artifacts::layout::Sha256Hex::digest(night_two_bytes).as_str().to_owned();
+    let night_two_file = temp.path().join("night-two.bin");
+    std::fs::write(&night_two_file, night_two_bytes).unwrap();
+
+    let script_one = temp.path().join("fuzz-night-1.sh");
+    write_executable(
+        &script_one,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             CORPUS=\"$GARIMPO_DATA_DIR/projects/$GARIMPO_PROJECT/corpus/$GARIMPO_TARGET\"\n\
+             CRASHES=\"$GARIMPO_DATA_DIR/projects/$GARIMPO_PROJECT/crashes/$GARIMPO_RUN_ID\"\n\
+             mkdir -p \"$CORPUS\" \"$CRASHES\"\n\
+             printf 'entry-one-17bytes' > \"$CORPUS/seed-1.bin\"\n\
+             cp '{}' \"$CRASHES/cbor_reader-01234567-panic-{night_one_hex}\"\n\
+             echo '#1000\tNEW    cov: 40 ft: 80 corp: 1/17b exec/s: 500 rss: 64Mb'\n\
+             echo \"thread '<unnamed>' panicked at src/cbor.rs:42:9:\"\n\
+             echo 'index out of bounds: the len is 4 but the index is 9'\n\
+             echo 'stack backtrace:'\n\
+             echo '   0: fuzzdemo::cbor::decode_header'\n\
+             echo '             at ./src/cbor.rs:42:9'\n\
+             echo '    #0 0x55a100001111 in fuzzdemo::cbor::decode_header src/cbor.rs:42'\n\
+             exit 77\n",
+            night_one_file.display(),
+        ),
+    );
+
+    let script_two = temp.path().join("fuzz-night-2.sh");
+    write_executable(
+        &script_two,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             CORPUS=\"$GARIMPO_DATA_DIR/projects/$GARIMPO_PROJECT/corpus/$GARIMPO_TARGET\"\n\
+             CRASHES=\"$GARIMPO_DATA_DIR/projects/$GARIMPO_PROJECT/crashes/$GARIMPO_RUN_ID\"\n\
+             mkdir -p \"$CORPUS\" \"$CRASHES\"\n\
+             printf 'entry-two-23bytes-extra' > \"$CORPUS/seed-2.bin\"\n\
+             cp '{}' \"$CRASHES/cbor_reader-01234567-panic-{night_two_hex}\"\n\
+             echo '#2500\tNEW    cov: 55 ft: 110 corp: 2/40b exec/s: 625 rss: 72Mb'\n\
+             echo \"thread '<unnamed>' panicked at src/cbor.rs:42:9:\"\n\
+             echo 'index out of bounds: the len is 4 but the index is 9'\n\
+             echo 'stack backtrace:'\n\
+             echo '   0: fuzzdemo::cbor::decode_header'\n\
+             echo '             at ./src/cbor.rs:42:9'\n\
+             echo '    #0 0x7f8800009999 in fuzzdemo::cbor::decode_header src/cbor.rs:42'\n\
+             exit 77\n",
+            night_two_file.display(),
+        ),
+    );
+
+    let (shutdown, worker_task) = start_worker(
+        &mut control,
+        &served.grpc_url,
+        "fuzz-results-worker",
+        &state_dir,
+        &git_root,
+        Some(garimpo_worker::options::BatchConfig {
+            backend: garimpo_worker::batch::BatchBackend::Local,
+            data_dir: data_dir.clone(),
+        }),
+        std::time::Duration::from_secs(30),
+    )
+    .await;
+
+    let (run_one, _) = trigger_fuzz_run(
+        &mut runs,
+        &project.public_id,
+        &target.public_id,
+        TEST_HEAD_SHA,
+        serde_json::json!({ "command": [script_one.to_string_lossy()] }),
+    )
+    .await;
+    let done_one =
+        wait_for_run_terminal(&mut runs, &run_one.public_id, std::time::Duration::from_secs(30))
+            .await;
+    assert_eq!(done_one.jobs[0].state, i32::from(crate::proto::JobState::Crashed));
+
+    let (run_two, _) = trigger_fuzz_run(
+        &mut runs,
+        &project.public_id,
+        &target.public_id,
+        TEST_HEAD_SHA,
+        serde_json::json!({ "command": [script_two.to_string_lossy()] }),
+    )
+    .await;
+    let done_two =
+        wait_for_run_terminal(&mut runs, &run_two.public_id, std::time::Duration::from_secs(30))
+            .await;
+    assert_eq!(done_two.jobs[0].state, i32::from(crate::proto::JobState::Crashed));
+
+    let summary_two = runs
+        .get_run_fuzz_summary(crate::proto::GetRunFuzzSummaryRequest { run_id: run_two.id })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(summary_two.jobs.len(), 1);
+    let job_two_summary = &summary_two.jobs[0];
+    let metrics_two = job_two_summary.metrics.as_ref().unwrap();
+    assert_eq!(metrics_two.crashes_found, 1);
+    assert_eq!(metrics_two.executions, Some(2500));
+    assert_eq!(metrics_two.coverage_edges, Some(55));
+    assert_eq!(metrics_two.features, Some(110));
+    assert_eq!(metrics_two.corpus_files, Some(2));
+    assert_eq!(metrics_two.corpus_total_bytes, Some(40));
+
+    let prev = job_two_summary.previous.as_ref().expect("previous run must be linked");
+    assert_eq!(prev.run_id, run_one.id);
+    let prev_metrics = prev.metrics.as_ref().unwrap();
+    assert_eq!(prev_metrics.crashes_found, 1);
+    assert_eq!(prev_metrics.executions, Some(1000));
+    assert_eq!(prev_metrics.coverage_edges, Some(40));
+    assert_eq!(prev_metrics.corpus_files, Some(1));
+    assert_eq!(prev_metrics.corpus_total_bytes, Some(17));
+
+    let project_fuzzing = runs
+        .get_project_fuzzing(crate::proto::GetProjectFuzzingRequest {
+            lookup: Some(crate::proto::get_project_fuzzing_request::Lookup::Slug(
+                project.slug.clone(),
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(project_fuzzing.targets.len(), 1);
+    let target_last = project_fuzzing.targets[0].last_run.as_ref().unwrap();
+    assert_eq!(target_last.run_id, run_two.id);
+    assert_eq!(target_last.previous.as_ref().unwrap().run_id, run_one.id);
+    assert_eq!(project_fuzzing.unacknowledged_crashes.len(), 1);
+    assert_eq!(project_fuzzing.acknowledged_crashes.len(), 0);
+
+    let grouped = &project_fuzzing.unacknowledged_crashes[0];
+    assert_eq!(grouped.target_name, "cbor_reader");
+    assert_eq!(grouped.kind, i32::from(crate::proto::CrashKind::Panic));
+    assert_eq!(grouped.occurrence_count, 2);
+    assert_eq!(grouped.latest_run_id, run_two.id);
+    assert!(grouped.acknowledged_at.is_none());
+
+    let report = runs
+        .get_crash_report(crate::proto::GetCrashReportRequest {
+            artifact_public_id: grouped.latest_artifact_public_id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(report.target_name, "cbor_reader");
+    assert_eq!(report.kind, i32::from(crate::proto::CrashKind::Panic));
+    assert_eq!(report.commit_sha, TEST_HEAD_SHA);
+    assert!(report.payload_preview.is_some());
+    assert!(report.group_acknowledged_at.is_none());
+    assert_eq!(report.occurrences.len(), 2);
+    assert!(report.stack_lines.iter().any(|line| line.contains("decode_header")));
+    assert!(report.reproducer_command.starts_with("cargo fuzz run 'cbor_reader' "));
+    assert!(report.reproducer_command.contains(&report.filename));
+    assert!(report.inline_reproducer_script.is_some());
+    assert!(report.regression_test.starts_with("#[test]\nfn regression_cbor_reader_panic_"));
+
+    let (_, downloaded) =
+        read_artifact_payload(&mut runs, &grouped.latest_artifact_public_id).await;
+    assert_eq!(downloaded, night_two_bytes);
+
+    runs.acknowledge_crash(crate::proto::AcknowledgeCrashRequest {
+        artifact_public_id: grouped.latest_artifact_public_id.clone(),
+        acknowledge_matching_signature: true,
+    })
+    .await
+    .unwrap();
+
+    let after_ack = runs
+        .get_project_fuzzing(crate::proto::GetProjectFuzzingRequest {
+            lookup: Some(crate::proto::get_project_fuzzing_request::Lookup::Slug(
+                project.slug.clone(),
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(after_ack.unacknowledged_crashes.len(), 0);
+    assert_eq!(after_ack.acknowledged_crashes.len(), 1);
+    assert_eq!(after_ack.acknowledged_crashes[0].occurrence_count, 2);
+    assert!(after_ack.acknowledged_crashes[0].acknowledged_at.is_some());
+
+    let report_after_ack = runs
+        .get_crash_report(crate::proto::GetCrashReportRequest {
+            artifact_public_id: grouped.latest_artifact_public_id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(report_after_ack.group_acknowledged_at.is_some());
+    assert!(report_after_ack.occurrences.iter().all(|occ| occ.acknowledged_at.is_some()));
+
+    shutdown.cancel();
+    worker_task.await.unwrap().unwrap();
+}

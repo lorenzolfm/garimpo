@@ -10,6 +10,7 @@ import {
 import { AdminServiceClient } from "$lib/proto/garimpo/admin/v1/admin.grpc-client";
 import { ControlServiceClient } from "$lib/proto/garimpo/v1/control.grpc-client";
 import { ProjectsServiceClient } from "$lib/proto/garimpo/v1/projects.grpc-client";
+import { RunsServiceClient } from "$lib/proto/garimpo/v1/runs.grpc-client";
 import { SchedulesServiceClient } from "$lib/proto/garimpo/v1/schedules.grpc-client";
 import { SentinelServiceClient } from "$lib/proto/garimpo/v1/sentinel.grpc-client";
 import { GarimpoServiceClient } from "$lib/proto/garimpo/v1/garimpo.grpc-client";
@@ -75,6 +76,7 @@ let ciClient: GarimpoServiceClient | undefined;
 let sentinelClient: SentinelServiceClient | undefined;
 let controlClient: ControlServiceClient | undefined;
 let projectsClient: ProjectsServiceClient | undefined;
+let runsClient: RunsServiceClient | undefined;
 let schedulesClient: SchedulesServiceClient | undefined;
 let adminClient: AdminServiceClient | undefined;
 
@@ -143,6 +145,14 @@ export function sentinel(): SentinelServiceClient {
 
 export function projects(): ProjectsServiceClient {
   return (projectsClient ??= new ProjectsServiceClient(
+    parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
+    credentials.createInsecure(),
+    CHANNEL_OPTIONS,
+  ));
+}
+
+export function runs(): RunsServiceClient {
+  return (runsClient ??= new RunsServiceClient(
     parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
     credentials.createInsecure(),
     CHANNEL_OPTIONS,

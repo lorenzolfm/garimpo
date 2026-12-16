@@ -176,12 +176,30 @@ const _: () = {
 };
 
 sql_enum! {
+    pub RunPriority as crate::schema::sql_types::RunPriority, "run_priority" {
+        High => "high",
+        Normal => "normal",
+        Low => "low",
+    }
+}
+
+sql_enum! {
     pub RunState as crate::schema::sql_types::RunState, "run_state" {
         Pending => "pending",
         Running => "running",
         Succeeded => "succeeded",
         Failed => "failed",
         Cancelled => "cancelled",
+    }
+}
+
+impl RunState {
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        match self {
+            Self::Pending | Self::Running => false,
+            Self::Succeeded | Self::Failed | Self::Cancelled => true,
+        }
     }
 }
 
@@ -1079,7 +1097,7 @@ impl Labels {
 text_array_sql!(Labels, "labels", Labels::parse);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrustedAuthors(Vec<GithubLogin>);
+pub struct TrustedAuthors(Vec<GithubActor>);
 
 impl TrustedAuthors {
     pub fn parse(items: Vec<String>) -> Result<Self, InvalidValue> {
@@ -1091,13 +1109,13 @@ impl TrustedAuthors {
             TRUSTED_AUTHORS_COUNT_MAX,
             "at most 64 trusted authors are allowed",
             "duplicate trusted author",
-            GithubLogin::parse,
+            GithubActor::parse,
         )
         .map(Self)
     }
 
     #[must_use]
-    pub fn as_slice(&self) -> &[GithubLogin] {
+    pub fn as_slice(&self) -> &[GithubActor] {
         &self.0
     }
 

@@ -60,7 +60,6 @@ export const load: PageServerLoad = async ({ locals }) => {
   ]);
 
   return {
-    pageTitle: "Admin",
     publicId,
     passkeys,
     permissions,

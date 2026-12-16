@@ -29,17 +29,18 @@ Adding a repository to `garimpo` takes two steps — and configuration always st
    - copy the exact ready-to-paste `[[projects]]` block for any repository visible to the App that is not yet declared, and
    - verify per project whether its root flake exposed `checks.x86_64-linux` on the last run.
 
-Pull requests report the aggregate check `garimpo / all`. Pushes report `garimpo (push) / all`.
-Use the PR check for pull request rules. For branch-specific automation, match the push check
-and verify the ref on the linked Garimpo run. Two branches can report the same check name and
-commit with different comparison bases. If two PRs share a head commit, the linked run shows
-the PR ref, and its `GetRun` response includes the base SHA. History steps receive the PR target
-SHA or the push's previous tip in `GARIMPO_BASE_SHA`. A new branch has no previous tip.
+Garimpo runs CI for every project on two kinds of event only: pushes to the project's default
+branch, and non-draft PRs when they open, reopen, receive a new head commit, or are marked ready
+for review. A push to any other branch starts no run, whether or not the branch has a PR. After
+changing a PR's target branch, reopen the PR or push a new commit to get a check against the
+current target. This also refreshes an open PR whose last check came from a push before the naming
+change.
 
-Garimpo evaluates non-draft PRs when they open, reopen, or receive a new head commit. After
-marking a draft ready or changing its target branch, reopen the PR or push a new commit to get
-a check against the current target. This also refreshes an open PR whose last check came from
-a push before the naming change.
+Pull requests report the aggregate check `garimpo / all`. Pushes to the default branch report
+`garimpo (push) / all`. Use the PR check for pull request rules. If two PRs share a head commit,
+the linked run shows the PR ref, and its `GetRun` response includes the base SHA. History steps
+receive the PR target SHA or the push's previous tip in `GARIMPO_BASE_SHA`. The first push of a
+branch has no previous tip.
 
 See the [GitOps Runbook](docs/gitops-runbook.md) for the full `projects.toml` reference and machine enrollment commands.
 

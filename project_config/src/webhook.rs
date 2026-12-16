@@ -415,6 +415,7 @@ pub enum PullRequestAction {
     Opened,
     Synchronize,
     Reopened,
+    ReadyForReview,
 }
 
 impl std::fmt::Display for PullRequestAction {
@@ -423,6 +424,7 @@ impl std::fmt::Display for PullRequestAction {
             Self::Opened => formatter.write_str("opened"),
             Self::Synchronize => formatter.write_str("synchronize"),
             Self::Reopened => formatter.write_str("reopened"),
+            Self::ReadyForReview => formatter.write_str("ready_for_review"),
         }
     }
 }
@@ -893,6 +895,7 @@ fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, Webh
         "opened" => PullRequestAction::Opened,
         "synchronize" => PullRequestAction::Synchronize,
         "reopened" => PullRequestAction::Reopened,
+        "ready_for_review" => PullRequestAction::ReadyForReview,
         _ => return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::PullRequestActionIgnored)),
     };
     let pull_request = raw.pull_request.ok_or(WebhookParseError::MissingPullRequest)?;

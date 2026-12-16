@@ -10,6 +10,8 @@ pub use crate::github::client::CreatedCheckRun;
 pub use crate::github::client::DEFAULT_API_BASE_URL;
 pub use crate::github::client::DetailsBaseUrl;
 pub use crate::github::client::GithubError;
+pub use crate::github::client::RepoFileFetch;
+pub use crate::github::client::RepoFileLookup;
 pub use crate::github::client::RepoIdLookup;
 pub use crate::github::client::RepoInstallation;
 pub use crate::github::client::UpdateCheckRunRequest;
@@ -193,6 +195,304 @@ impl crate::outbox::Outside for features::github::ReportCheckRun {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoConfigSyncOutcome {
+    Synced { targets: usize },
+    NotFound,
+    ProjectNotFound,
+    ProjectDisabled,
+    InvalidConfig(String),
+}
+
+pub async fn fetch_project_repo_config(
+    github: &crate::github::client::Client,
+    project: &database::queries::ci_projects::Project,
+) -> Result<crate::github::client::RepoFileFetch, crate::github::client::GithubError> {
+    github
+        .fetch_repo_file(
+            &project.github_owner,
+            &project.github_repo,
+            project.installation_id,
+            features::github::REPO_CONFIG_PATH,
+            &project.default_branch,
+            features::github::REPO_CONFIG_BYTES_MAX,
+        )
+        .await
+}
+
+pub async fn clear_uninstalled_installation_id(
+    pool: &database::Pool,
+    project_id: database::types::ProjectId,
+    expected_id: database::types::PositiveBigint,
+) {
+    let cleared = pool
+        .write(async move |connection| {
+            database::queries::ci_projects::update_project_installation_id(
+                connection,
+                project_id,
+                Some(expected_id),
+                None,
+            )
+            .await
+        })
+        .await;
+    match cleared {
+        Ok(database::queries::ci_projects::UpdateInstallationIdOutcome::Updated) => {
+            tracing::info!(
+                project_id = *project_id,
+                "cleared installation ID for uninstalled GitHub App"
+            );
+        },
+        Ok(database::queries::ci_projects::UpdateInstallationIdOutcome::Unchanged) => {
+            tracing::debug!(
+                project_id = *project_id,
+                "skipped clearing installation ID because project changed concurrently"
+            );
+        },
+        Err(error) => {
+            tracing::warn!(
+                project_id = *project_id,
+                %error,
+                "failed to clear installation ID for uninstalled GitHub App"
+            );
+        },
+    }
+}
+
+pub async fn apply_fetched_project_repo_config(
+    pool: &database::Pool,
+    project: &database::queries::ci_projects::Project,
+    fetched: crate::github::client::RepoFileFetch,
+) -> Result<RepoConfigSyncOutcome, database::Error> {
+    let raw_toml = match &fetched.file {
+        crate::github::client::RepoFileLookup::Found(contents) => Some(contents.as_str()),
+        crate::github::client::RepoFileLookup::NotFound => None,
+    };
+    let synced = features::projects::sync_repo_config_by_id(
+        pool,
+        project.id,
+        project.installation_id,
+        fetched.refreshed_installation_id,
+        raw_toml,
+    )
+    .await?;
+    let (outcome, installation_updated) = match synced {
+        features::projects::SyncRepoConfigOutcome::Synced { targets, installation_updated } => {
+            (RepoConfigSyncOutcome::Synced { targets }, installation_updated)
+        },
+        features::projects::SyncRepoConfigOutcome::NotFound { installation_updated } => {
+            (RepoConfigSyncOutcome::NotFound, installation_updated)
+        },
+        features::projects::SyncRepoConfigOutcome::ProjectNotFound => {
+            (RepoConfigSyncOutcome::ProjectNotFound, false)
+        },
+        features::projects::SyncRepoConfigOutcome::ProjectDisabled { installation_updated } => {
+            (RepoConfigSyncOutcome::ProjectDisabled, installation_updated)
+        },
+        features::projects::SyncRepoConfigOutcome::InvalidConfig {
+            reason,
+            installation_updated,
+        } => (RepoConfigSyncOutcome::InvalidConfig(reason), installation_updated),
+    };
+    if installation_updated {
+        let Some(fresh_installation_id) = fetched.refreshed_installation_id else {
+            unreachable!("installation_updated requires a refreshed installation_id");
+        };
+        tracing::info!(
+            project_id = *project.id,
+            slug = project.slug.as_str(),
+            installation_id = *fresh_installation_id,
+            "updated refreshed GitHub App installation ID after fetching garimpo.toml"
+        );
+    }
+    Ok(outcome)
+}
+
+impl crate::outbox::Outside for features::github::SyncProjectConfig {
+    const TRANSACTIONS: database::Budget = database::Budget::of(2);
+
+    async fn handle(
+        context: crate::outbox::Context,
+        id: database::queries::outbox::MessageId,
+        message: Self,
+    ) -> Result<(), crate::outbox::Error> {
+        let project_id = message.project_id();
+        let Some(github) = context.github else {
+            tracing::warn!(
+                outbox_id = *id,
+                project_id = *project_id,
+                "skipping garimpo.toml sync because GitHub App is not configured"
+            );
+            return Ok(());
+        };
+        let pool = context.database.pool();
+        let Some(project) = pool
+            .read(async move |connection| {
+                database::queries::ci_projects::find_project_by_id(connection, project_id).await
+            })
+            .await?
+        else {
+            tracing::debug!(
+                outbox_id = *id,
+                project_id = *project_id,
+                "skipping garimpo.toml sync for deleted project"
+            );
+            return Ok(());
+        };
+        assert_eq!(project.id, project_id);
+        if !project.enabled {
+            tracing::debug!(
+                outbox_id = *id,
+                project_id = *project.id,
+                slug = project.slug.as_str(),
+                "skipping garimpo.toml sync for disabled project"
+            );
+            return Ok(());
+        }
+        let fetched = match fetch_project_repo_config(&github, &project).await {
+            Ok(fetched) => fetched,
+            Err(crate::github::client::GithubError::AppNotInstalled { owner, repo }) => {
+                tracing::warn!(
+                    outbox_id = *id,
+                    project_id = *project.id,
+                    slug = project.slug.as_str(),
+                    owner = owner.as_str(),
+                    repo = repo.as_str(),
+                    "skipping garimpo.toml sync because GitHub App is not installed"
+                );
+                if let Some(expected_id) = project.installation_id {
+                    clear_uninstalled_installation_id(&pool, project.id, expected_id).await;
+                }
+                return Ok(());
+            },
+            Err(crate::github::client::GithubError::InvalidResponse(reason)) => {
+                tracing::warn!(
+                    outbox_id = *id,
+                    project_id = *project.id,
+                    slug = project.slug.as_str(),
+                    %reason,
+                    "ignoring unreadable garimpo.toml response from GitHub"
+                );
+                return Ok(());
+            },
+            Err(error) => return Err(error.into()),
+        };
+        match apply_fetched_project_repo_config(&pool, &project, fetched).await? {
+            RepoConfigSyncOutcome::Synced { targets } => {
+                tracing::info!(
+                    outbox_id = *id,
+                    project_id = *project.id,
+                    slug = project.slug.as_str(),
+                    branch = &*project.default_branch,
+                    targets,
+                    "synced garimpo.toml from GitHub"
+                );
+            },
+            RepoConfigSyncOutcome::NotFound => {
+                tracing::debug!(
+                    outbox_id = *id,
+                    project_id = *project.id,
+                    slug = project.slug.as_str(),
+                    branch = &*project.default_branch,
+                    "no garimpo.toml found on default branch"
+                );
+            },
+            RepoConfigSyncOutcome::ProjectNotFound => {
+                tracing::debug!(
+                    outbox_id = *id,
+                    project_id = *project.id,
+                    slug = project.slug.as_str(),
+                    "project disappeared before garimpo.toml sync completed"
+                );
+            },
+            RepoConfigSyncOutcome::ProjectDisabled => {
+                tracing::debug!(
+                    outbox_id = *id,
+                    project_id = *project.id,
+                    slug = project.slug.as_str(),
+                    "project was disabled before garimpo.toml sync completed"
+                );
+            },
+            RepoConfigSyncOutcome::InvalidConfig(reason) => {
+                tracing::warn!(
+                    outbox_id = *id,
+                    project_id = *project.id,
+                    slug = project.slug.as_str(),
+                    branch = &*project.default_branch,
+                    %reason,
+                    "ignored invalid garimpo.toml from GitHub"
+                );
+            },
+        }
+        Ok(())
+    }
+}
+
+async fn earlier_stage_in_flight(
+    connection: &mut database::ReadConnection<'_>,
+    target: features::github::CheckRunTarget,
+    stage: features::github::CheckRunStage,
+) -> Result<bool, database::Error> {
+    let earlier: &[&str] = match stage {
+        features::github::CheckRunStage::Queued => return Ok(false),
+        features::github::CheckRunStage::InProgress => {
+            &[features::github::CheckRunStage::Queued.as_str()]
+        },
+        features::github::CheckRunStage::Completed => &[
+            features::github::CheckRunStage::Queued.as_str(),
+            features::github::CheckRunStage::InProgress.as_str(),
+        ],
+    };
+    has_check_run_report(
+        connection,
+        target,
+        database::queries::outbox::LiveMessages::Claimed,
+        earlier,
+    )
+    .await
+}
+
+async fn has_check_run_report(
+    connection: &mut database::ReadConnection<'_>,
+    target: features::github::CheckRunTarget,
+    messages: database::queries::outbox::LiveMessages,
+    stages: &[&str],
+) -> Result<bool, database::Error> {
+    let (field, value) = match target {
+        features::github::CheckRunTarget::Job(id) => ("job_id", *id),
+        features::github::CheckRunTarget::Run(id) => ("run_id", *id),
+    };
+    database::queries::outbox::has_live_matching(
+        connection,
+        <features::github::ReportCheckRun as features::outbox::Message>::ADDRESS,
+        messages,
+        field,
+        &[value.to_string()],
+        "stage",
+        stages,
+    )
+    .await
+}
+
+async fn completion_pending(
+    connection: &mut database::ReadConnection<'_>,
+    target: features::github::CheckRunTarget,
+) -> Result<bool, database::Error> {
+    has_check_run_report(
+        connection,
+        target,
+        database::queries::outbox::LiveMessages::All,
+        &[features::github::CheckRunStage::Completed.as_str()],
+    )
+    .await
+}
+
+enum CheckRunLoad<T> {
+    Missing,
+    Deferred(&'static str),
+    Ready(T),
+}
+
 async fn handle_job_check_run(
     pool: &database::Pool,
     github: &crate::github::Client,
@@ -206,8 +506,17 @@ async fn handle_job_check_run(
             let Some(check_context) =
                 database::queries::ci_runs::get_job_check_context(connection, job_id).await?
             else {
-                return Ok(None);
+                return Ok(CheckRunLoad::Missing);
             };
+            if earlier_stage_in_flight(
+                connection,
+                features::github::CheckRunTarget::Job(job_id),
+                stage,
+            )
+            .await?
+            {
+                return Ok(CheckRunLoad::Deferred("waiting for an earlier job check run update"));
+            }
             let log_tail = if need_logs {
                 Some(
                     database::queries::ci_runs::read_log_tail(
@@ -220,7 +529,7 @@ async fn handle_job_check_run(
             } else {
                 None
             };
-            Ok(Some((check_context, log_tail)))
+            Ok(CheckRunLoad::Ready((check_context, log_tail)))
         })
         .await
     {
@@ -230,9 +539,17 @@ async fn handle_job_check_run(
             return Err(error.into());
         },
     };
-    let Some((check_context, log_tail)) = loaded else {
-        tracing::warn!(outbox_id = *id, job_id = *job_id, "job vanished before check run report");
-        return Ok(());
+    let (check_context, log_tail) = match loaded {
+        CheckRunLoad::Missing => {
+            tracing::warn!(
+                outbox_id = *id,
+                job_id = *job_id,
+                "job vanished before check run report"
+            );
+            return Ok(());
+        },
+        CheckRunLoad::Deferred(reason) => return Err(reason.into()),
+        CheckRunLoad::Ready(ready) => ready,
     };
     let span = tracing::Span::current();
     span.record("run_id", *check_context.run.id);
@@ -266,25 +583,42 @@ async fn handle_run_check_run(
             let Some(check_context) =
                 database::queries::ci_runs::get_run_check_context(connection, run_id).await?
             else {
-                return Ok(None);
+                return Ok(CheckRunLoad::Missing);
             };
-            let has_pending_job_completions =
-                if wait_for_jobs && terminal_run_info(&check_context.run.lifecycle).is_some() {
-                    let job_ids: Vec<String> =
-                        check_context.jobs.iter().map(|job| (*job.id).to_string()).collect();
-                    database::queries::outbox::has_live_matching(
-                        connection,
-                        <features::github::ReportCheckRun as features::outbox::Message>::ADDRESS,
-                        "job_id",
-                        &job_ids,
-                        "stage",
-                        features::github::CheckRunStage::Completed.as_str(),
-                    )
-                    .await?
-                } else {
-                    false
-                };
-            Ok(Some((check_context, has_pending_job_completions)))
+            if earlier_stage_in_flight(
+                connection,
+                features::github::CheckRunTarget::Run(run_id),
+                stage,
+            )
+            .await?
+            {
+                return Ok(CheckRunLoad::Deferred(
+                    "waiting for an earlier aggregate check run update",
+                ));
+            }
+            if wait_for_jobs && check_context.run.lifecycle.is_terminal() {
+                let job_ids: Vec<String> =
+                    check_context.jobs.iter().map(|job| (*job.id).to_string()).collect();
+                if database::queries::outbox::has_live_matching(
+                    connection,
+                    <features::github::ReportCheckRun as features::outbox::Message>::ADDRESS,
+                    database::queries::outbox::LiveMessages::All,
+                    "job_id",
+                    &job_ids,
+                    "stage",
+                    &[features::github::CheckRunStage::Completed.as_str()],
+                )
+                .await?
+                {
+                    tracing::debug!(
+                        outbox_id = *id,
+                        run_id = *run_id,
+                        "deferring aggregate completed check run until per-job check runs finish"
+                    );
+                    return Ok(CheckRunLoad::Deferred("waiting for per-job check runs to finish"));
+                }
+            }
+            Ok(CheckRunLoad::Ready(check_context))
         })
         .await
     {
@@ -294,22 +628,18 @@ async fn handle_run_check_run(
             return Err(error.into());
         },
     };
-    let Some((check_context, has_pending_job_completions)) = loaded else {
-        tracing::warn!(
-            outbox_id = *id,
-            run_id = *run_id,
-            "run vanished before aggregate check run report"
-        );
-        return Ok(());
+    let check_context = match loaded {
+        CheckRunLoad::Missing => {
+            tracing::warn!(
+                outbox_id = *id,
+                run_id = *run_id,
+                "run vanished before aggregate check run report"
+            );
+            return Ok(());
+        },
+        CheckRunLoad::Deferred(reason) => return Err(reason.into()),
+        CheckRunLoad::Ready(ready) => ready,
     };
-    if has_pending_job_completions {
-        tracing::debug!(
-            outbox_id = *id,
-            run_id = *run_id,
-            "deferring aggregate completed check run until per-job check runs finish"
-        );
-        return Err("waiting for per-job check runs to finish".into());
-    }
 
     tracing::Span::current().record("project", check_context.project.slug.as_str());
 
@@ -350,40 +680,7 @@ async fn handle_app_not_installed(
         stage,
     );
     if let Some(expected_id) = project.installation_id {
-        let cleared = pool
-            .write(async move |connection| {
-                database::queries::ci_projects::update_project_installation_id(
-                    connection,
-                    project_id,
-                    Some(expected_id),
-                    None,
-                )
-                .await
-            })
-            .await;
-        match cleared {
-            Ok(database::queries::ci_projects::UpdateInstallationIdOutcome::Updated) => {
-                tracing::info!(
-                    outbox_id = *id,
-                    project_id = *project_id,
-                    "cleared installation ID for uninstalled GitHub App"
-                );
-            },
-            Ok(database::queries::ci_projects::UpdateInstallationIdOutcome::Unchanged) => {
-                tracing::debug!(
-                    outbox_id = *id,
-                    project_id = *project_id,
-                    "skipped clearing installation ID because project changed concurrently"
-                );
-            },
-            Err(error) => {
-                tracing::warn!(
-                    project_id = *project_id,
-                    %error,
-                    "failed to clear installation ID for uninstalled GitHub App"
-                );
-            },
-        }
+        clear_uninstalled_installation_id(pool, project_id, expected_id).await;
     }
 }
 
@@ -411,7 +708,11 @@ async fn report_job_check_run_inner(
     let (check_state, output) = match stage {
         features::github::CheckRunStage::Queued => {
             if check_context.job.github_check_run_id.is_some()
-                || check_context.job.lifecycle.is_terminal()
+                || !matches!(
+                    check_context.job.lifecycle,
+                    database::queries::ci_runs::JobLifecycle::Queued { .. }
+                        | database::queries::ci_runs::JobLifecycle::Leased { .. }
+                )
             {
                 return Ok(());
             }
@@ -540,6 +841,18 @@ async fn report_job_check_run_inner(
                     ),
                     None => None,
                 };
+                if stage != features::github::CheckRunStage::Completed
+                    && check_outcome
+                        == Some(database::queries::ci_runs::SetCheckRunIdOutcome::Updated)
+                    && database::queries::ci_runs::is_job_terminal(connection, job_id).await?
+                    && !completion_pending(
+                        connection,
+                        features::github::CheckRunTarget::Job(job_id),
+                    )
+                    .await?
+                {
+                    features::github::enqueue_job_check_run_completed(connection, job_id).await?;
+                }
                 let install_outcome = match refreshed_installation_id {
                     Some(fresh_id) => Some(
                         database::queries::ci_projects::update_project_installation_id(
@@ -600,7 +913,7 @@ async fn report_run_check_run_inner(
     let outcome = match stage {
         features::github::CheckRunStage::Queued => {
             if check_context.run.github_check_run_id.is_some()
-                || terminal_run_info(&check_context.run.lifecycle).is_some()
+                || check_context.run.lifecycle != database::queries::ci_runs::RunLifecycle::Pending
             {
                 return Ok(());
             }
@@ -748,6 +1061,18 @@ async fn report_run_check_run_inner(
                     ),
                     None => None,
                 };
+                if stage != features::github::CheckRunStage::Completed
+                    && check_outcome
+                        == Some(database::queries::ci_runs::SetCheckRunIdOutcome::Updated)
+                    && database::queries::ci_runs::is_run_terminal(connection, run_id).await?
+                    && !completion_pending(
+                        connection,
+                        features::github::CheckRunTarget::Run(run_id),
+                    )
+                    .await?
+                {
+                    features::github::enqueue_run_check_run_completed(connection, run_id).await?;
+                }
                 let install_outcome = match refreshed_installation_id {
                     Some(fresh_id) => Some(
                         database::queries::ci_projects::update_project_installation_id(

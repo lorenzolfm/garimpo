@@ -15,6 +15,8 @@ pub static AGGREGATE_JOB_NAME: std::sync::LazyLock<database::types::ci::JobName>
 pub const WEBHOOK_PAYLOAD_BYTES_MAX: usize = project_config::WEBHOOK_PAYLOAD_BYTES_MAX;
 pub const WEBHOOK_SECRET_BYTES_MAX: usize = 4_096;
 pub const TRUSTED_SENDERS_MAX: usize = 64;
+pub const REPO_CONFIG_PATH: &str = "garimpo.toml";
+pub const REPO_CONFIG_BYTES_MAX: usize = project_config::CONFIG_BYTES_MAX;
 
 const TRUNCATION_NOTICE: &str = "… (showing tail of output)\n\n";
 const NEWLINE_SNAP_WINDOW_BYTES: usize = 256;
@@ -24,6 +26,9 @@ const _: () = assert!(CHECK_RUN_LOG_TAIL_READ_BYTES >= CHECK_RUN_OUTPUT_BYTES_MA
 const _: () = assert!(TRUNCATION_NOTICE.len() < CHECK_RUN_OUTPUT_BYTES_MAX);
 const _: () = assert!(WEBHOOK_SECRET_BYTES_MAX > 0);
 const _: () = assert!(TRUSTED_SENDERS_MAX <= database::types::ci::TRUSTED_AUTHORS_COUNT_MAX);
+const _: () = assert!(matches!(REPO_CONFIG_PATH.as_bytes().first(), Some(&b) if b != b'/'));
+const _: () = assert!(REPO_CONFIG_BYTES_MAX > 0);
+const _: () = assert!(REPO_CONFIG_BYTES_MAX <= database::types::CONFIG_TOML_BYTES_MAX);
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct WebhookSecret(zeroize::Zeroizing<Vec<u8>>);
@@ -85,7 +90,7 @@ impl std::fmt::Debug for WebhookSecret {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrustedSenders(Vec<database::types::ci::GithubLogin>);
+pub struct TrustedSenders(Vec<database::types::ci::GithubActor>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustedSendersError {
@@ -113,13 +118,13 @@ impl std::error::Error for TrustedSendersError {}
 impl TrustedSenders {
     #[must_use]
     pub fn default_owner() -> Self {
-        let owner = database::types::ci::GithubLogin::parse("lorenzolfm".to_owned())
+        let owner = database::types::ci::GithubActor::parse("lorenzolfm".to_owned())
             .unwrap_or_else(|_| unreachable!("lorenzolfm is a valid GitHub login"));
         Self(vec![owner])
     }
 
     pub fn try_new(
-        logins: Vec<database::types::ci::GithubLogin>,
+        logins: Vec<database::types::ci::GithubActor>,
     ) -> Result<Self, TrustedSendersError> {
         if logins.is_empty() {
             return Err(TrustedSendersError::Empty);
@@ -134,7 +139,7 @@ impl TrustedSenders {
     }
 
     #[must_use]
-    pub fn as_slice(&self) -> &[database::types::ci::GithubLogin] {
+    pub fn as_slice(&self) -> &[database::types::ci::GithubActor] {
         &self.0
     }
 
@@ -160,9 +165,9 @@ impl std::str::FromStr for TrustedSenders {
             if trimmed.is_empty() {
                 return Err(TrustedSendersError::Empty);
             }
-            let login = database::types::ci::GithubLogin::parse(trimmed.to_owned())
+            let login = database::types::ci::GithubActor::parse(trimmed.to_owned())
                 .map_err(|error| TrustedSendersError::InvalidLogin(error.to_string()))?;
-            if !logins.iter().any(|existing: &database::types::ci::GithubLogin| {
+            if !logins.iter().any(|existing: &database::types::ci::GithubActor| {
                 existing.as_str().eq_ignore_ascii_case(login.as_str())
             }) {
                 logins.push(login);
@@ -402,12 +407,102 @@ impl<'de> serde::Deserialize<'de> for ReportCheckRun {
 impl crate::outbox::Message for ReportCheckRun {
     const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("github-check-run");
     const KIND: crate::outbox::Kind = crate::outbox::Kind::Lasting;
-    const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::concurrent(4);
+    const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::concurrent(3);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncProjectConfig {
+    project_id: database::types::ProjectId,
+}
+
+impl SyncProjectConfig {
+    #[must_use]
+    pub const fn new(project_id: database::types::ProjectId) -> Self {
+        Self { project_id }
+    }
+
+    #[must_use]
+    pub const fn project_id(self) -> database::types::ProjectId {
+        self.project_id
+    }
+}
+
+impl serde::Serialize for SyncProjectConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        struct Wire {
+            project_id: i64,
+        }
+        Wire { project_id: *self.project_id }.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SyncProjectConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            project_id: i64,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let project_id =
+            database::types::ProjectId::try_from(wire.project_id).map_err(|error| {
+                <D::Error as serde::de::Error>::custom(format!(
+                    "invalid project_id {}: {error}",
+                    wire.project_id
+                ))
+            })?;
+        Ok(Self { project_id })
+    }
+}
+
+impl crate::outbox::Message for SyncProjectConfig {
+    const ADDRESS: crate::outbox::Address =
+        crate::outbox::Address::new("github-sync-project-config");
+    const KIND: crate::outbox::Kind = crate::outbox::Kind::Lasting;
+    const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::Serial;
+}
+
+pub(crate) async fn enqueue_project_config_sync(
+    connection: &mut database::WriteConnection<'_>,
+    project_id: database::types::ProjectId,
+) -> Result<(), database::Error> {
+    let message = SyncProjectConfig::new(project_id);
+    let outgoing = crate::outbox::Outgoing::new(&message)
+        .unwrap_or_else(|error| unreachable!("SyncProjectConfig is a tiny JSON payload: {error}"));
+    let message_id = crate::outbox::send(connection, &outgoing).await?;
+    tracing::debug!(
+        project_id = *project_id,
+        outbox_id = *message_id,
+        "enqueued project config sync"
+    );
+    Ok(())
+}
+
+fn is_default_branch_push(event: &project_config::WebhookEvent, default_branch: &str) -> bool {
+    matches!(
+        event,
+        project_config::WebhookEvent::Push(push) if push.branch() == default_branch
+    )
 }
 
 #[must_use]
 pub const fn is_github_triggered(event: database::types::ci::RunTriggerEvent) -> bool {
     event.is_github_webhook()
+}
+
+pub async fn enqueue_job_check_run_completed(
+    connection: &mut database::WriteConnection<'_>,
+    job_id: database::types::JobId,
+) -> Result<(), database::Error> {
+    enqueue_check_run_report(connection, job_id, CheckRunStage::Completed).await
+}
+
+pub async fn enqueue_run_check_run_completed(
+    connection: &mut database::WriteConnection<'_>,
+    run_id: database::types::RunId,
+) -> Result<(), database::Error> {
+    enqueue_run_check_run_report(connection, run_id, CheckRunStage::Completed).await
 }
 
 pub(crate) async fn enqueue_check_run_report(
@@ -1532,11 +1627,33 @@ async fn ingest_github_webhook_inner(
                 ));
             }
 
+            if let project_config::WebhookEvent::Push(push) = event
+                && push.branch() != &*project.default_branch
+            {
+                tracing::info!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    event = event_name_ref.as_str(),
+                    project = project.slug.as_str(),
+                    project_id = *project.id,
+                    branch = push.branch(),
+                    default_branch = &*project.default_branch,
+                    "ignored push webhook to a branch other than the default branch"
+                );
+                return Ok((
+                    IngestWebhookOutcome::Ignored {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason: "push to a branch other than the default branch".to_owned(),
+                    },
+                    project_slug,
+                    Vec::new(),
+                ));
+            }
+
             let effective_trusted: Vec<&str> = match &project.trust_policy {
                 database::types::ci::TrustPolicy::TrustedAuthorsOnly { authors, .. } => authors
                     .as_slice()
                     .iter()
-                    .map(database::types::ci::GithubLogin::as_str)
+                    .map(database::types::ci::GithubActor::as_str)
                     .filter(|login| trusted_senders.contains_login(login))
                     .collect(),
                 database::types::ci::TrustPolicy::AnyAuthor => Vec::new(),
@@ -1617,6 +1734,9 @@ async fn ingest_github_webhook_inner(
                     "deduplicated GitHub webhook with matching trigger, ref, head and base"
                 );
                 requeue_superseded_run(connection, existing_run_id).await?;
+                if is_default_branch_push(event, &project.default_branch) {
+                    enqueue_project_config_sync(connection, project.id).await?;
+                }
                 let superseded_events =
                     observe_webhook_ref(connection, existing_run_id, event, &create_input.ref_name)
                         .await?;
@@ -1657,6 +1777,9 @@ async fn ingest_github_webhook_inner(
             enqueue_run_check_run_report(connection, run_with_jobs.run.id, CheckRunStage::Queued)
                 .await?;
             enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
+            if is_default_branch_push(event, &project.default_branch) {
+                enqueue_project_config_sync(connection, project.id).await?;
+            }
             let superseded_events = observe_webhook_ref(
                 connection,
                 run_with_jobs.run.id,
@@ -2100,6 +2223,7 @@ mod tests {
                     ref_name: database::types::ci::GitRefName::parse("refs/heads/main".to_owned())
                         .unwrap(),
                     head_sha: database::types::ci::GitCommit::parse("a".repeat(40)).unwrap(),
+                    priority: database::types::ci::RunPriority::High,
                     actor: database::types::ci::GithubActor::parse("lorenzolfm".to_owned())
                         .unwrap(),
                     lifecycle: database::queries::ci_runs::RunLifecycle::Running {
@@ -2297,6 +2421,7 @@ mod tests {
             trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
             ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
             head_sha: database::types::ci::GitCommit::parse("a".repeat(40)).unwrap(),
+            priority: database::types::ci::RunPriority::High,
             actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
             lifecycle: database::queries::ci_runs::RunLifecycle::Failed {
                 started_at: now,
@@ -2370,5 +2495,28 @@ mod tests {
         assert!(table.len() <= crate::github::CHECK_RUN_OUTPUT_BYTES_MAX);
         assert!(table.contains("`slow-step`"));
         assert!(table.contains("`fast-step`"));
+    }
+
+    #[test]
+    fn sync_project_config_round_trips_and_rejects_invalid_wire_values() {
+        let project_id = database::types::ProjectId::try_from(42).unwrap();
+        let message = crate::github::SyncProjectConfig::new(project_id);
+        let serialized = serde_json::to_string(&message).unwrap();
+        assert_eq!(serialized, r#"{"project_id":42}"#);
+        let decoded: crate::github::SyncProjectConfig = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(decoded, message);
+        assert_eq!(decoded.project_id(), project_id);
+
+        for bad in [
+            r#"{"project_id":0}"#,
+            r#"{"project_id":-1}"#,
+            r#"{"project_id":42,"extra":true}"#,
+            "{}",
+        ] {
+            assert!(
+                serde_json::from_str::<crate::github::SyncProjectConfig>(bad).is_err(),
+                "expected invalid payload to fail: {bad}"
+            );
+        }
     }
 }

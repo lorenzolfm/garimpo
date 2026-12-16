@@ -2,8 +2,11 @@
   import { enhance } from "$app/forms";
   import { invalidateAll } from "$app/navigation";
   import { onDestroy, tick } from "svelte";
+  import { CargoLog, type CargoTiming } from "$lib/cargo-log";
+  import CargoTimings from "$lib/components/CargoTimings.svelte";
   import TestTimings from "$lib/components/TestTimings.svelte";
   import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";
+  import FuzzJobSummaryCard from "$lib/components/FuzzJobSummaryCard.svelte";
   import JobLogViewer from "$lib/components/JobLogViewer.svelte";
   import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
   import { AlertBanner, LiveRefreshControl } from "$lib/components/ui";
@@ -51,9 +54,10 @@
   const run = $derived<RunView>(live?.run ?? data.run);
   const jobs = $derived<JobView[]>(live?.jobs ?? data.jobs);
   let timings = $state<Record<string, JobTestTimings>>({});
-  let logs = $state<Record<string, JobLog>>({});
+  type LiveLog = JobLog & { cargo: CargoLog; commands: CargoTiming[] };
+  let logs = $state<Record<string, LiveLog>>({});
   let connection = $state<StreamConnection>("connecting");
-  let problems = $state<string[]>([]);
+  let streamProblem = $state<string | null>(null);
   let now = $state(new Date());
   let paused = $state(false);
   let refreshing = false;
@@ -71,6 +75,7 @@
   let keepRunningButton = $state<HTMLButtonElement | undefined>(undefined);
 
   const decoder = new LogChunkDecoder();
+  const lastSeq = new Map<string, bigint>();
   let pending: LogChunkView[] = [];
   let frame: number | undefined;
 
@@ -111,10 +116,11 @@
     pending = [];
     for (const [jobId, delta] of groupByJob(batch.map((chunk) => decoder.decode(chunk)))) {
       if (logs[jobId] === undefined) {
-        logs[jobId] = { segments: [], bytes: 0 };
+        logs[jobId] = { segments: [], bytes: 0, cargo: new CargoLog(), commands: [] };
       }
       const log = logs[jobId];
       for (const segment of delta.segments) {
+        log.commands.push(...log.cargo.append(segment));
         appendSegment(log.segments, segment.stream, segment.text);
       }
       log.bytes += delta.bytes;
@@ -123,6 +129,12 @@
   }
 
   function enqueue(chunk: LogChunkView) {
+    const seq = BigInt(chunk.seq);
+    const previous = lastSeq.get(chunk.jobId);
+    if (previous !== undefined && seq <= previous) {
+      return;
+    }
+    lastSeq.set(chunk.jobId, seq);
     pending.push(chunk);
     if (pending.length < PENDING_CHUNKS_MAX) {
       frame ??= requestAnimationFrame(flush);
@@ -144,8 +156,9 @@
       logs = {};
       timings = {};
       unfollowed = {};
-      problems = [];
+      streamProblem = null;
       decoder.clear();
+      lastSeq.clear();
       discardPending();
       paused = false;
       connection = "connecting";
@@ -186,13 +199,15 @@
       timings = {};
       unfollowed = {};
       decoder.clear();
-      problems = [];
+      lastSeq.clear();
+      streamProblem = null;
     });
     source.addEventListener("run", (event) => {
       if (!active) {
         return;
       }
       const snapshot = JSON.parse((event as MessageEvent<string>).data) as RunSnapshot;
+      streamProblem = null;
       live = snapshot;
       liveVersion += 1;
     });
@@ -216,7 +231,7 @@
         return;
       }
       const { message } = JSON.parse((event as MessageEvent<string>).data) as { message: string };
-      problems = [...problems, message];
+      streamProblem = message;
     });
     source.addEventListener("end", () => {
       if (!active) {
@@ -231,6 +246,9 @@
       statusAnnouncement = "Stream ended.";
       source.close();
       clearInterval(timer);
+      if (jobs.some((job) => job.kind === "fuzz")) {
+        void invalidateAll();
+      }
     });
     source.addEventListener("error", () => {
       if (!active) {
@@ -386,7 +404,15 @@
         </span>
       </h1>
       <p class="font-mono text-xs text-fg-secondary">
-        {data.project?.slug ?? `project ${run.projectId}`} ·
+        {#if data.project}
+          <a
+            href={`/projects/${data.project.slug}`}
+            class="underline-offset-2 hover:text-fg-primary hover:underline">{data.project.slug}</a
+          >
+        {:else}
+          project {run.projectId}
+        {/if}
+        ·
         {run.refName.replace(/^refs\/heads\//, "")} ·
         {#if data.project}
           <a
@@ -398,7 +424,8 @@
         {:else}
           {shortSha(run.headSha)}
         {/if}
-        · {run.trigger} by {run.actor}
+        · {run.trigger} by {run.actor}{#if run.priority}
+          · {run.priority} priority{/if}
       </p>
       <p class="text-xs text-fg-muted">
         created {formatTime(run.createdAt)} · took {formatDuration(
@@ -488,13 +515,14 @@
   {#if form?.problem}
     <AlertBanner tone="error">{form.problem}</AlertBanner>
   {/if}
-  {#each problems as message, index (index)}
-    <AlertBanner tone="error">{message}</AlertBanner>
-  {/each}
+  {#if streamProblem}
+    <AlertBanner tone="error">{streamProblem}</AlertBanner>
+  {/if}
 
   {#each jobs as job (job.id)}
     {@const log = logs[job.id]}
     {@const report = timings[job.id]}
+    {@const fuzzSummary = data.fuzzSummaries?.[job.id]}
     {@const hasOutput = hasJobLogOutput(log)}
     {@const workerLabel = formatWorkerLabel(job.workerId, data.workerNames)}
     <article
@@ -597,8 +625,14 @@
       {#if job.summary}
         <MarkdownSummary content={job.summary} />
       {/if}
+      {#if fuzzSummary}
+        <FuzzJobSummaryCard summary={fuzzSummary} projectSlug={data.project?.slug ?? null} />
+      {/if}
       {#if job.finishedAt && report?.attempt === job.attempt}
         <TestTimings suites={report.suites} />
+      {/if}
+      {#if log?.commands.length}
+        <CargoTimings timings={log.commands} />
       {/if}
       <JobLogViewer
         runId={run.id}

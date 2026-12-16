@@ -14,6 +14,9 @@ service RunsService {
   rpc ListArtifacts(ListArtifactsRequest) returns (ListArtifactsResponse);
   rpc AcknowledgeCrash(AcknowledgeCrashRequest) returns (AcknowledgeCrashResponse);
   rpc GetArtifactPayload(GetArtifactPayloadRequest) returns (stream GetArtifactPayloadResponse);
+  rpc GetRunFuzzSummary(GetRunFuzzSummaryRequest) returns (GetRunFuzzSummaryResponse);
+  rpc GetProjectFuzzing(GetProjectFuzzingRequest) returns (GetProjectFuzzingResponse);
+  rpc GetCrashReport(GetCrashReportRequest) returns (GetCrashReportResponse);
 }
 
 message RunTriggerEventChoice {
@@ -122,6 +125,7 @@ message ListArtifactsResponse {
 
 message AcknowledgeCrashRequest {
   string artifact_public_id = 1;
+  bool acknowledge_matching_signature = 2;
 }
 
 message AcknowledgeCrashResponse {
@@ -190,4 +194,159 @@ message JobArtifact {
   string metadata_json = 7;
   optional google.protobuf.Timestamp acknowledged_at = 8;
   google.protobuf.Timestamp created_at = 9;
+}
+
+enum CrashKind {
+  CRASH_KIND_UNSPECIFIED = 0;
+  CRASH_KIND_PANIC = 1;
+  CRASH_KIND_ASAN = 2;
+  CRASH_KIND_OOM = 3;
+  CRASH_KIND_TIMEOUT = 4;
+  CRASH_KIND_LEAK = 5;
+  CRASH_KIND_SLOW_UNIT = 6;
+  CRASH_KIND_CRASH = 7;
+}
+
+message FuzzMetrics {
+  uint32 crashes_found = 1;
+  optional uint64 executions = 2;
+  optional uint64 execs_per_sec = 3;
+  optional uint64 coverage_edges = 4;
+  optional uint64 features = 5;
+  optional uint64 corpus_files = 6;
+  optional uint64 corpus_total_bytes = 7;
+  optional uint64 peak_rss_mb = 8;
+}
+
+message PreviousFuzzRun {
+  int64 run_id = 1;
+  int64 job_id = 2;
+  JobState state = 3;
+  optional google.protobuf.Timestamp finished_at = 4;
+  FuzzMetrics metrics = 5;
+}
+
+message FuzzJobCrashRef {
+  string artifact_public_id = 1;
+  string signature = 2;
+  CrashKind kind = 3;
+  string filename = 4;
+  int64 size_bytes = 5;
+  string sha256_hex = 6;
+  optional string error_summary = 7;
+  optional google.protobuf.Timestamp acknowledged_at = 8;
+  google.protobuf.Timestamp created_at = 9;
+}
+
+message FuzzJobSummary {
+  int64 job_id = 1;
+  string job_public_id = 2;
+  string job_name = 3;
+  string target_name = 4;
+  JobState state = 5;
+  FuzzMetrics metrics = 6;
+  optional PreviousFuzzRun previous = 7;
+  repeated FuzzJobCrashRef crashes = 8;
+}
+
+message GetRunFuzzSummaryRequest {
+  int64 run_id = 1;
+}
+
+message GetRunFuzzSummaryResponse {
+  repeated FuzzJobSummary jobs = 1;
+}
+
+message TargetLastRun {
+  int64 run_id = 1;
+  string run_public_id = 2;
+  int64 job_id = 3;
+  string job_public_id = 4;
+  string head_sha = 5;
+  JobState state = 6;
+  google.protobuf.Timestamp created_at = 7;
+  optional google.protobuf.Timestamp started_at = 8;
+  optional google.protobuf.Timestamp finished_at = 9;
+  FuzzMetrics metrics = 10;
+  optional PreviousFuzzRun previous = 11;
+}
+
+message FuzzTargetSummary {
+  Target target = 1;
+  optional TargetLastRun last_run = 2;
+}
+
+message CrashGroup {
+  string signature = 1;
+  string target_name = 2;
+  CrashKind kind = 3;
+  string latest_artifact_public_id = 4;
+  int64 latest_run_id = 5;
+  int64 latest_job_id = 6;
+  string latest_commit_sha = 7;
+  string filename = 8;
+  int64 size_bytes = 9;
+  string sha256_hex = 10;
+  optional string error_summary = 11;
+  uint32 occurrence_count = 12;
+  google.protobuf.Timestamp first_seen_at = 13;
+  google.protobuf.Timestamp last_seen_at = 14;
+  optional google.protobuf.Timestamp acknowledged_at = 15;
+}
+
+message GetProjectFuzzingRequest {
+  oneof lookup {
+    string public_id = 1;
+    string slug = 2;
+  }
+}
+
+message GetProjectFuzzingResponse {
+  DomainProject project = 1;
+  repeated FuzzTargetSummary targets = 2;
+  repeated CrashGroup unacknowledged_crashes = 3;
+  repeated CrashGroup acknowledged_crashes = 4;
+}
+
+message CrashOccurrence {
+  string artifact_public_id = 1;
+  int64 run_id = 2;
+  int64 job_id = 3;
+  string commit_sha = 4;
+  optional google.protobuf.Timestamp acknowledged_at = 5;
+  google.protobuf.Timestamp created_at = 6;
+}
+
+message GetCrashReportRequest {
+  string artifact_public_id = 1;
+}
+
+message CrashPayloadPreview {
+  string hex_dump = 1;
+  string base64 = 2;
+  uint64 shown_bytes = 3;
+}
+
+message GetCrashReportResponse {
+  DomainProject project = 1;
+  JobArtifact artifact = 2;
+  int64 run_id = 3;
+  string run_public_id = 4;
+  int64 job_id = 5;
+  string job_public_id = 6;
+  string target_name = 7;
+  string commit_sha = 8;
+  string commit_url = 9;
+  CrashKind kind = 10;
+  string filename = 11;
+  string sha256_hex = 12;
+  string signature = 13;
+  optional string error_summary = 14;
+  repeated string stack_lines = 15;
+  string reproducer_command = 16;
+  optional string inline_reproducer_script = 17;
+  string regression_test = 18;
+  optional CrashPayloadPreview payload_preview = 19;
+  optional google.protobuf.Timestamp group_acknowledged_at = 20;
+  repeated CrashOccurrence occurrences = 21;
 }

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { afterNavigate } from "$app/navigation";
   import { page } from "$app/state";
-  import { formatErrorPageTitle, formatPageTitle } from "$lib/page-title";
+  import { formatErrorPageTitle, resolvePageTitle } from "$lib/page-title";
   import "../app.css";
   import type { LayoutProps } from "./$types";
 
@@ -54,7 +54,7 @@
       href: "/projects",
       label: "Projects",
       icon: "projects",
-      owns: (id: string) => id === "/projects",
+      owns: (id: string) => id === "/projects" || id.startsWith("/projects/"),
     },
     {
       href: "/machines",
@@ -95,7 +95,7 @@
   ];
   const routeId = $derived(page.route.id);
   const resolvedTitle = $derived(
-    page.error ? formatErrorPageTitle(page.status) : formatPageTitle(page.data.pageTitle),
+    page.error ? formatErrorPageTitle(page.status) : resolvePageTitle(routeId, page.data.pageTitle),
   );
   const isAuthenticated = $derived(data.admin?.status === "authenticated");
 

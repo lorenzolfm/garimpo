@@ -310,7 +310,7 @@
           <select
             aria-label="Project"
             class="rounded-control border border-border-default bg-surface px-3 py-1.5 font-mono
-                   text-xs text-fg-primary focus:border-accent focus:outline-none"
+                   text-xs text-fg-primary transition-[border-color] focus:border-accent"
             value={projectControls.selectedSlug}
             onchange={(event) => selectProject(event.currentTarget.value)}
           >
