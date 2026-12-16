@@ -12,6 +12,10 @@ impl std::fmt::Display for UnknownEnumValue {
 
 impl std::error::Error for UnknownEnumValue {}
 
+pub(crate) fn unknown_enum_value(enum_name: &'static str, value: &str) -> UnknownEnumValue {
+    UnknownEnumValue { enum_name, value: value.to_owned() }
+}
+
 macro_rules! impl_pg_enum {
     ($name:ident as $pg_name:literal over $sql:ident) => {
         impl std::fmt::Display for $name {

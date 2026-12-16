@@ -7,6 +7,7 @@ macro_rules! shapes_of_one_value {
 shapes_of_one_value!(
     crate::schema::sql_types::AdminEmailLowerBlindIndex,
     crate::schema::sql_types::AdminRecoveryCodeBlindIndex,
+    crate::schema::sql_types::GitCommit,
     crate::schema::sql_types::InsightMetric,
     crate::schema::sql_types::InsightScopeKind,
     crate::schema::sql_types::InsightState,
@@ -24,5 +25,6 @@ shapes_of_one_value!(
     crate::schema::sql_types::SealedSensitive,
     crate::schema::sql_types::Tautology,
     crate::schema::sql_types::Uuidv7,
+    crate::schema::sql_types::WorkerArch,
     crate::schema::sql_types::WorkerStatus,
 );

@@ -497,7 +497,10 @@
     {@const report = timings[job.id]}
     {@const hasOutput = hasJobLogOutput(log)}
     {@const workerLabel = formatWorkerLabel(job.workerId, data.workerNames)}
-    <article class="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900/40">
+    <article
+      id={`job-${job.id}`}
+      class="scroll-mt-20 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900/40"
+    >
       <header
         class="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 px-4 py-3"
       >

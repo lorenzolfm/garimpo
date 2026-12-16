@@ -1,0 +1,30 @@
+[nix]
+systems = ["x86_64-linux"]
+extra_outputs = [
+  "packages.{system}.default",
+  "packages.{system}.image",
+  "packages.{system}.workerImage",
+  "packages.{system}.webImage",
+]
+
+[[steps]]
+name = "deny"
+command = ["nix", "run", "--no-update-lock-file", ".#dev", "--", "deny"]
+
+[[steps]]
+name = "lint"
+when.event = ["pull_request"]
+command = ["nix", "develop", "--no-update-lock-file", ".", "--command", "bash", "-euc", '''
+base="$(git merge-base HEAD "${GARIMPO_BASE_SHA:?missing pull request target}")"
+exec dev lint --against "$base"
+''']
+
+[[steps]]
+name = "lint-branch"
+when.event = ["push", "tag", "workflow_dispatch", "schedule"]
+command = ["nix", "develop", "--no-update-lock-file", ".", "--command", "bash", "-euc", '''
+if [[ -v GARIMPO_BASE_SHA ]]; then
+  exec dev lint --against "${GARIMPO_BASE_SHA:?empty comparison base}"
+fi
+exec dev lint --without-base
+''']

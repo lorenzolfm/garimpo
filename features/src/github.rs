@@ -85,7 +85,7 @@ impl std::fmt::Debug for WebhookSecret {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrustedSenders(Vec<database::types::GithubLogin>);
+pub struct TrustedSenders(Vec<database::types::GithubActor>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustedSendersError {
@@ -113,12 +113,12 @@ impl std::error::Error for TrustedSendersError {}
 impl TrustedSenders {
     #[must_use]
     pub fn default_owner() -> Self {
-        let owner = database::types::GithubLogin::try_from("lorenzolfm".to_owned())
+        let owner = database::types::GithubActor::try_from("lorenzolfm".to_owned())
             .unwrap_or_else(|_| unreachable!("lorenzolfm is a valid GitHub login"));
         Self(vec![owner])
     }
 
-    pub fn try_new(logins: Vec<database::types::GithubLogin>) -> Result<Self, TrustedSendersError> {
+    pub fn try_new(logins: Vec<database::types::GithubActor>) -> Result<Self, TrustedSendersError> {
         if logins.is_empty() {
             return Err(TrustedSendersError::Empty);
         }
@@ -132,7 +132,7 @@ impl TrustedSenders {
     }
 
     #[must_use]
-    pub fn as_slice(&self) -> &[database::types::GithubLogin] {
+    pub fn as_slice(&self) -> &[database::types::GithubActor] {
         &self.0
     }
 
@@ -158,9 +158,9 @@ impl std::str::FromStr for TrustedSenders {
             if trimmed.is_empty() {
                 return Err(TrustedSendersError::Empty);
             }
-            let login = database::types::GithubLogin::try_from(trimmed.to_owned())
+            let login = database::types::GithubActor::try_from(trimmed.to_owned())
                 .map_err(|error| TrustedSendersError::InvalidLogin(error.to_string()))?;
-            if !logins.iter().any(|existing: &database::types::GithubLogin| {
+            if !logins.iter().any(|existing: &database::types::GithubActor| {
                 existing.as_str().eq_ignore_ascii_case(login.as_str())
             }) {
                 logins.push(login);
@@ -1534,7 +1534,7 @@ async fn ingest_github_webhook_inner(
                 database::types::ci::TrustPolicy::TrustedAuthorsOnly { authors, .. } => authors
                     .as_slice()
                     .iter()
-                    .map(database::types::GithubLogin::as_str)
+                    .map(database::types::GithubActor::as_str)
                     .filter(|login| trusted_senders.contains_login(login))
                     .collect(),
                 database::types::ci::TrustPolicy::AnyAuthor => Vec::new(),

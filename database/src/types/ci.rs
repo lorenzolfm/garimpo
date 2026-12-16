@@ -722,7 +722,7 @@ impl Labels {
 text_array_sql!(Labels, "labels", Labels::parse);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrustedAuthors(Vec<crate::types::GithubLogin>);
+pub struct TrustedAuthors(Vec<crate::types::GithubActor>);
 
 impl TrustedAuthors {
     pub fn parse(items: Vec<String>) -> Result<Self, InvalidValue> {
@@ -735,7 +735,7 @@ impl TrustedAuthors {
             "at most 64 trusted authors are allowed",
             "duplicate trusted author",
             |item| {
-                crate::types::GithubLogin::try_from(item)
+                crate::types::GithubActor::try_from(item)
                     .map_err(|error| InvalidValue(error.reason()))
             },
         )
@@ -743,7 +743,7 @@ impl TrustedAuthors {
     }
 
     #[must_use]
-    pub fn as_slice(&self) -> &[crate::types::GithubLogin] {
+    pub fn as_slice(&self) -> &[crate::types::GithubActor] {
         &self.0
     }
 

@@ -251,9 +251,10 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
                 installation_id: database::types::PositiveBigint::try_from(202).unwrap(),
                 default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
                 visibility: database::types::ProjectVisibility::Private,
-                trusted_authors_only: true,
-                trusted_authors: vec!["lorenzolfm".to_owned()],
-                allow_forks: false,
+                trust_policy: database::types::ci::TrustPolicy::trusted_only(
+                    database::types::ci::TrustedAuthors::parse(vec!["lorenzolfm".to_owned()])
+                        .unwrap(),
+                ),
                 default_labels: vec!["homelab".to_owned()],
                 config_override_toml: None,
                 enabled: true,
@@ -277,9 +278,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
                 installation_id: database::types::PositiveBigint::try_from(202).unwrap(),
                 default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
                 visibility: database::types::ProjectVisibility::Public,
-                trusted_authors_only: false,
-                trusted_authors: Vec::new(),
-                allow_forks: false,
+                trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
                 default_labels: Vec::new(),
                 config_override_toml: None,
                 enabled: false,
@@ -757,9 +756,10 @@ async fn job_log_tail_handles_more_than_1024_small_chunks_and_rejects_contradict
                 installation_id: database::types::PositiveBigint::try_from(902).unwrap(),
                 default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
                 visibility: database::types::ProjectVisibility::Private,
-                trusted_authors_only: true,
-                trusted_authors: vec!["lorenzolfm".to_owned()],
-                allow_forks: false,
+                trust_policy: database::types::ci::TrustPolicy::trusted_only(
+                    database::types::ci::TrustedAuthors::parse(vec!["lorenzolfm".to_owned()])
+                        .unwrap(),
+                ),
                 default_labels: Vec::new(),
                 config_override_toml: None,
                 enabled: true,

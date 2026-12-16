@@ -19,9 +19,9 @@ async fn server_syncs_elo_config_triggers_fuzz_run_records_artifacts_and_preserv
         installation_id: database::types::PositiveBigint::try_from(42).unwrap(),
         default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
         visibility: database::types::ProjectVisibility::Private,
-        trusted_authors_only: true,
-        trusted_authors: vec!["lorenzolfm".to_owned()],
-        allow_forks: false,
+        trust_policy: database::types::ci::TrustPolicy::trusted_only(
+            database::types::ci::TrustedAuthors::parse(vec!["lorenzolfm".to_owned()]).unwrap(),
+        ),
         default_labels: vec!["homelab".to_owned()],
         config_override_toml: None,
         enabled: true,

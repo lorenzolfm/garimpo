@@ -8,13 +8,12 @@ pub(crate) struct Runs {
     pub(crate) state: crate::state::AppState,
 }
 
-const TRUSTED_AUTHORS_MAX: usize = 64;
 const LABELS_MAX: usize = 32;
 const LABEL_BYTES_MAX: usize = 64;
 const DEPENDS_ON_MAX: usize = 64;
 const JOB_MAX_ATTEMPTS_LIMIT: i16 = 100;
 
-fn proto_timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
+pub(super) fn proto_timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
     let nanos = i32::try_from(at.nanosecond())
         .unwrap_or_else(|_| unreachable!("nanosecond is strictly below 1_000_000_000"));
     prost_types::Timestamp { seconds: at.unix_timestamp(), nanos }
@@ -70,7 +69,7 @@ fn proto_trigger_event(value: database::types::RunTriggerEvent) -> i32 {
     }
 }
 
-fn proto_run_state(value: database::types::RunState) -> i32 {
+pub(super) fn proto_run_state(value: database::types::RunState) -> i32 {
     match value {
         database::types::RunState::Pending => crate::proto::RunState::Pending.into(),
         database::types::RunState::Running => crate::proto::RunState::Running.into(),
@@ -168,7 +167,7 @@ fn proto_target(
     }
 }
 
-fn proto_run(
+pub(super) fn proto_run(
     project_public_id: database::types::Uuidv7,
     row: &database::queries::runs::RunRow,
 ) -> crate::proto::DomainRun {
@@ -191,10 +190,11 @@ fn proto_run(
         started_at: row.started_at.map(proto_timestamp),
         finished_at: row.finished_at.map(proto_timestamp),
         updated_at: Some(proto_timestamp(row.updated_at)),
+        id: *row.id,
     }
 }
 
-fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::DomainJob {
+pub(super) fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::DomainJob {
     crate::proto::DomainJob {
         public_id: row.public_id.to_string(),
         name: row.name.clone().into_string(),
@@ -216,6 +216,7 @@ fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::DomainJob {
         stopping_at: row.stopping_at.map(proto_timestamp),
         finished_at: row.finished_at.map(proto_timestamp),
         updated_at: Some(proto_timestamp(row.updated_at)),
+        id: *row.id,
     }
 }
 
@@ -236,12 +237,18 @@ fn proto_artifact(
     }
 }
 
-fn parse_uuid(field: &'static str, raw: &str) -> Result<database::types::Uuidv7, tonic::Status> {
+pub(super) fn parse_uuid(
+    field: &'static str,
+    raw: &str,
+) -> Result<database::types::Uuidv7, tonic::Status> {
     raw.parse::<database::types::Uuidv7>()
         .map_err(|error| tonic::Status::invalid_argument(format!("{field}: {error}")))
 }
 
-fn parse_limit(raw: Option<u32>, max: u16) -> Result<std::num::NonZeroU16, tonic::Status> {
+pub(super) fn parse_limit(
+    raw: Option<u32>,
+    max: u16,
+) -> Result<std::num::NonZeroU16, tonic::Status> {
     let value = match raw {
         None => max,
         Some(0) => return Err(tonic::Status::invalid_argument("limit must be at least 1")),
@@ -306,24 +313,6 @@ fn validate_labels(field: &'static str, labels: &[String]) -> Result<(), tonic::
     Ok(())
 }
 
-fn validate_trusted_authors(authors: &[String]) -> Result<(), tonic::Status> {
-    if authors.len() > TRUSTED_AUTHORS_MAX {
-        return Err(tonic::Status::invalid_argument(format!(
-            "trusted_authors: at most {TRUSTED_AUTHORS_MAX} entries allowed"
-        )));
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    for author in authors {
-        author.parse::<database::types::GithubLogin>().map_err(|error| {
-            tonic::Status::invalid_argument(format!("trusted_authors: {error}"))
-        })?;
-        if !seen.insert(author.as_str()) {
-            return Err(tonic::Status::invalid_argument("trusted_authors: duplicate login"));
-        }
-    }
-    Ok(())
-}
-
 #[tonic::async_trait]
 impl crate::grpc::whole::public::ProjectsService for Projects {
     const UPSERT_DOMAIN_PROJECT_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -366,18 +355,19 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
                 database::types::ProjectVisibility::Private
             },
         };
-        let (trusted_authors_only, trusted_authors, allow_forks) = match req.trust_policy.policy {
+        let trust_policy = match req.trust_policy.policy {
             crate::grpc::whole::public::trust_policy_choice::Policy::TrustedAuthorsOnly(policy) => {
-                if policy.trusted_authors.is_empty() {
-                    return Err(tonic::Status::invalid_argument(
-                        "trusted_authors_only requires at least one trusted author",
-                    ));
+                let authors = database::types::ci::TrustedAuthors::parse(policy.trusted_authors)
+                    .map_err(|error| {
+                        tonic::Status::invalid_argument(format!("trusted_authors: {error}"))
+                    })?;
+                database::types::ci::TrustPolicy::TrustedAuthorsOnly {
+                    authors,
+                    allow_forks: policy.allow_forks,
                 }
-                validate_trusted_authors(&policy.trusted_authors)?;
-                (true, policy.trusted_authors, policy.allow_forks)
             },
             crate::grpc::whole::public::trust_policy_choice::Policy::AnyAuthor(()) => {
-                (false, Vec::new(), false)
+                database::types::ci::TrustPolicy::AnyAuthor
             },
         };
         validate_labels("default_labels", &req.default_labels)?;
@@ -398,9 +388,7 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
             installation_id,
             default_branch,
             visibility,
-            trusted_authors_only,
-            trusted_authors,
-            allow_forks,
+            trust_policy,
             default_labels: req.default_labels,
             config_override_toml,
             enabled: req.enabled,

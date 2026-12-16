@@ -155,6 +155,7 @@ message DomainRun {
   optional google.protobuf.Timestamp started_at = 13;
   optional google.protobuf.Timestamp finished_at = 14;
   google.protobuf.Timestamp updated_at = 15;
+  int64 id = 16;
 }
 
 message DomainJob {
@@ -176,6 +177,7 @@ message DomainJob {
   optional google.protobuf.Timestamp stopping_at = 16;
   optional google.protobuf.Timestamp finished_at = 17;
   google.protobuf.Timestamp updated_at = 18;
+  int64 id = 19;
 }
 
 message JobArtifact {
