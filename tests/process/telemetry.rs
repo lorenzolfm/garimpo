@@ -7,6 +7,8 @@ const CRON_SLOT: &str = "cron slot";
 
 const OUTBOX_CLAIM: &str = "outbox claim";
 
+const CI_LEASE_REAP: &str = "ci lease reap";
+
 fn traces_of(
     spans: &[(
         opentelemetry_proto::tonic::resource::v1::Resource,
@@ -26,6 +28,7 @@ fn background_traces(
 ) -> std::collections::BTreeSet<Vec<u8>> {
     let mut traces = traces_of(spans, CRON_SLOT);
     traces.extend(traces_of(spans, OUTBOX_CLAIM));
+    traces.extend(traces_of(spans, CI_LEASE_REAP));
     traces
 }
 
@@ -523,7 +526,6 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "expire-passkey-challenges",
         "expire-totp-enrolments",
         "prune-cron-runs",
-        "reap-ci-leases",
         "reflect-insights",
     ];
     switcher.on(&keys).await.unwrap();
@@ -600,6 +602,19 @@ async fn otlp_logs_off_leaves_the_rest() {
 const ADMIN_EMAIL: &str = "the-admin@example.com";
 const WRONG_PASSWORD: &str = "the-wrong-password-of-the-admin";
 const NEW_PASSWORD: &str = "the-new-password-of-the-admin";
+
+fn contains_totp_code(text: &str, codes: [&str; 2]) -> bool {
+    text.split(|c: char| !c.is_alphanumeric()).any(|word| codes.contains(&word))
+}
+
+#[test]
+fn totp_codes_are_detected_as_values_in_telemetry() {
+    let codes = ["578908", "012345"];
+    let metadata = "20:21:04.578908Z trace_id=4bf92f3577b34da6a3ce929d0e012345";
+    assert!(!contains_totp_code(metadata, codes));
+    assert!(contains_totp_code("totp_code=\"578908\"", codes));
+    assert!(contains_totp_code("received code 012345", codes));
+}
 
 #[tokio::test]
 async fn no_admin_password_token_or_email_is_exported_or_written() {
@@ -687,11 +702,16 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
     ended.well();
     let mut secrets =
         vec![ADMIN_EMAIL, "someone-else", password, WRONG_PASSWORD, NEW_PASSWORD, &token];
-    secrets.extend([uri.as_str(), &base32, &confirming, &signing_in, &totp_token]);
+    secrets.extend([uri.as_str(), &base32, &totp_token]);
     secrets.extend(codes.recovery_codes.iter().map(String::as_str));
-    for secret in &secrets {
-        assert!(!ended.stdout.contains(secret), "{secret} on stdout");
-    }
+    let totp_codes = [confirming.as_str(), signing_in.as_str()];
+    let assert_redacted = |text: &str, output: &str| {
+        for secret in &secrets {
+            assert!(!text.contains(secret), "admin secret in {output}");
+        }
+        assert!(!contains_totp_code(text, totp_codes), "TOTP code in {output}");
+    };
+    assert_redacted(&ended.stdout, "stdout");
     let requests = collector.spans();
     let methods: std::collections::BTreeSet<_> = requests
         .iter()
@@ -701,8 +721,13 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
     assert_eq!(methods.len(), 7, "{methods:?}");
     for export in collector.exports() {
         let bytes = String::from_utf8_lossy(&export.bytes);
-        for secret in &secrets {
-            assert!(!bytes.contains(secret), "{secret} in {}", export.path);
+        assert_redacted(&bytes, &export.path);
+        if totp_codes.iter().any(|code| bytes.contains(code)) {
+            assert!(
+                !contains_totp_code(&export.decoded_fields(), totp_codes),
+                "TOTP code in {}",
+                export.path
+            );
         }
     }
 }

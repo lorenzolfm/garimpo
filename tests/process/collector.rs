@@ -1,10 +1,29 @@
 use std::io::Read as _;
 
+type Logs = opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+type Metrics = opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+type Traces = opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+
 #[derive(Clone)]
 pub struct Export {
     pub path: String,
     pub headers: axum::http::HeaderMap,
     pub bytes: Vec<u8>,
+}
+
+impl Export {
+    fn decode<T: prost::Message + Default>(&self) -> T {
+        T::decode(self.bytes.as_slice()).unwrap()
+    }
+
+    pub fn decoded_fields(&self) -> String {
+        match self.path.as_str() {
+            "/v1/logs" => format!("{:?}", self.decode::<Logs>()),
+            "/v1/metrics" => format!("{:?}", self.decode::<Metrics>()),
+            "/v1/traces" => format!("{:?}", self.decode::<Traces>()),
+            path => panic!("unknown export path {path}"),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -55,7 +74,7 @@ impl Collector {
 
     fn decoded<T: prost::Message + Default>(&self, path: &str) -> Vec<T> {
         let exports = self.exports().into_iter().filter(|export| export.path == path);
-        exports.map(|export| T::decode(export.bytes.as_slice()).unwrap()).collect()
+        exports.map(|export| export.decode()).collect()
     }
 
     pub fn spans(
@@ -64,10 +83,7 @@ impl Collector {
         opentelemetry_proto::tonic::resource::v1::Resource,
         opentelemetry_proto::tonic::trace::v1::Span,
     )> {
-        let requests = self
-            .decoded::<opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest>(
-            "/v1/traces",
-        );
+        let requests = self.decoded::<Traces>("/v1/traces");
         let mut spans = Vec::new();
         for resource_spans in requests.into_iter().flat_map(|request| request.resource_spans) {
             let resource = resource_spans.resource.unwrap_or_default();
@@ -84,10 +100,7 @@ impl Collector {
         opentelemetry_proto::tonic::resource::v1::Resource,
         opentelemetry_proto::tonic::logs::v1::LogRecord,
     )> {
-        let requests = self
-            .decoded::<opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest>(
-            "/v1/logs",
-        );
+        let requests = self.decoded::<Logs>("/v1/logs");
         let mut records = Vec::new();
         for resource_logs in requests.into_iter().flat_map(|request| request.resource_logs) {
             let resource = resource_logs.resource.unwrap_or_default();
@@ -105,9 +118,7 @@ impl Collector {
         opentelemetry_proto::tonic::resource::v1::Resource,
         opentelemetry_proto::tonic::metrics::v1::Metric,
     )> {
-        let requests: Vec<
-            opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest,
-        > = self.decoded("/v1/metrics");
+        let requests = self.decoded::<Metrics>("/v1/metrics");
         let mut metrics = Vec::new();
         for resource_metrics in requests.into_iter().flat_map(|request| request.resource_metrics) {
             let resource = resource_metrics.resource.unwrap_or_default();

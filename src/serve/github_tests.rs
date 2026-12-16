@@ -4651,6 +4651,186 @@ async fn failing_derivation_still_reports_failure_on_first_attempt() {
     drop(std::fs::remove_dir_all(&temp));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_check_result() {
+    let harness = WalkingHarness::start(false).await;
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel);
+    assert!(harness.register_garimpo_project(&mut control).await > 0);
+
+    let temp = temp_e2e_dir("restart");
+    let git_root = temp.join("git");
+    let state_dir = temp.join("worker-state");
+    let sock_path = temp.join("s");
+    let marker = temp.join("started-once");
+    std::fs::create_dir_all(&git_root).unwrap();
+
+    let author = git_root.join("author");
+    std::fs::create_dir_all(&author).unwrap();
+    run_git_test_cmd(&author, &["init", "--quiet", "--initial-branch=main"]);
+    let step_script = format!(
+        "if [ ! -f '{marker}' ]; then touch '{marker}'; exec sleep 60; fi; \
+         echo passed-after-restart",
+        marker = marker.display()
+    );
+    let ci_toml = format!("[[steps]]\nname = \"check\"\ncommand = {step_script:?}\n");
+    std::fs::write(author.join("ci.toml"), ci_toml).unwrap();
+    run_git_test_cmd(&author, &["add", "ci.toml"]);
+    run_git_test_cmd(&author, &["commit", "--quiet", "-m", "add check step"]);
+    let head_sha = run_git_test_cmd(&author, &["rev-parse", "HEAD"]);
+    let owner_dir = git_root.join("lorenzolfm");
+    std::fs::create_dir_all(&owner_dir).unwrap();
+    let bare = owner_dir.join("garimpo.git");
+    run_git_test_cmd(
+        &git_root,
+        &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
+    );
+
+    let (daemon_stop, daemon_task) = spawn_fake_nix_daemon(&sock_path);
+    let eval_script = temp.join("eval-empty.sh");
+    write_nix_eval_jobs_script(&eval_script, "exit 0\n");
+
+    let body = push_payload(REPO_ID, "lorenzolfm", "feat/worker-restart", &head_sha);
+    let (status, resp) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-worker-restart-1"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &body)),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let json: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    let run_id = json["run_id"].as_i64().unwrap();
+
+    let (worker1_stop, worker1_task) = spawn_test_worker(
+        &harness.grpc_url,
+        &mut control,
+        "homelab-restart",
+        &state_dir,
+        &git_root,
+        &eval_script,
+        &sock_path,
+    )
+    .await;
+
+    let running_deadline = tokio::time::Instant::now() + WAIT_MAX;
+    loop {
+        let current =
+            control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+        let check_running = current.jobs.iter().any(|job| {
+            job.name == "check"
+                && job.state == i32::from(crate::proto::JobState::Running)
+                && job.attempt == 1
+                && job.max_attempts == 1
+        });
+        if check_running && marker.exists() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < running_deadline,
+            "timed out waiting for final-attempt check job to start: {:?}",
+            current.jobs
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    worker1_stop.cancel();
+    worker1_task.await.unwrap().unwrap();
+
+    let after_stop =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(
+        after_stop.run.as_ref().unwrap().state,
+        i32::from(crate::proto::RunState::Running),
+        "run must stay running after graceful worker stop"
+    );
+    let check_after_stop = after_stop.jobs.iter().find(|job| job.name == "check").unwrap();
+    assert_eq!(check_after_stop.state, i32::from(crate::proto::JobState::Queued));
+    assert_eq!(check_after_stop.attempt, 1);
+    assert_eq!(check_after_stop.max_attempts, 2);
+
+    let any_failure_during_stop = harness.mock_state.recorded().await.into_iter().any(|req| {
+        req.body.get("conclusion").and_then(serde_json::Value::as_str) == Some("failure")
+    });
+    assert!(!any_failure_during_stop, "worker stop must never report a failed GitHub check");
+
+    let worker2_options = garimpo_worker::options::RunOptions {
+        server: harness.grpc_url.clone(),
+        name: "homelab-restart".to_owned(),
+        state_dir: state_dir.clone(),
+        token_file: None,
+        github_token_file: None,
+        max_concurrency: std::num::NonZeroU16::MIN,
+        labels: vec!["homelab-2".to_owned()],
+        command: vec!["true".to_owned()],
+        git_base_url: format!("file://{}", git_root.display()),
+        lease_ttl: std::time::Duration::from_secs(10),
+        job_timeout: std::time::Duration::from_mins(1),
+        nix_binary: "nix".to_owned(),
+        nix_eval_jobs_binary: eval_script.display().to_string(),
+        memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+    };
+    let mut worker2_env = garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal();
+    worker2_env.nix_remote = Some(format!("unix://{}", sock_path.display()));
+    let worker2_stop = tokio_util::sync::CancellationToken::new();
+    let worker2_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
+        worker2_options,
+        worker2_env,
+        std::time::Duration::from_millis(50),
+        worker2_stop.clone(),
+    ));
+
+    let finish_deadline = tokio::time::Instant::now() + WAIT_MAX;
+    loop {
+        let recorded = harness.mock_state.recorded().await;
+        let check_completed = recorded.iter().any(|req| {
+            req.body.get("status").and_then(serde_json::Value::as_str) == Some("completed")
+                && req.body.get("conclusion").and_then(serde_json::Value::as_str) == Some("success")
+                && req.body["output"]["title"].as_str() == Some("garimpo / check: passed")
+        });
+        let run_completed = recorded.iter().any(|req| {
+            req.body.get("status").and_then(serde_json::Value::as_str) == Some("completed")
+                && req.body.get("conclusion").and_then(serde_json::Value::as_str) == Some("success")
+                && req.body["output"]["title"].as_str() == Some("garimpo / all: passed (2/2)")
+        });
+        if check_completed && run_completed {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < finish_deadline,
+            "timed out waiting for restarted check to finish with success: {recorded:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let any_failure_ever = harness.mock_state.recorded().await.into_iter().any(|req| {
+        req.body.get("conclusion").and_then(serde_json::Value::as_str) == Some("failure")
+    });
+    assert!(!any_failure_ever, "restarted check must never post a failure Check Run");
+
+    let final_run =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(final_run.run.as_ref().unwrap().state, i32::from(crate::proto::RunState::Succeeded));
+    let final_check = final_run.jobs.iter().find(|job| job.name == "check").unwrap();
+    assert_eq!(final_check.state, i32::from(crate::proto::JobState::Succeeded));
+    assert_eq!(final_check.attempt, 2);
+
+    worker2_stop.cancel();
+    worker2_task.await.unwrap().unwrap();
+    daemon_stop.cancel();
+    daemon_task.await.unwrap();
+    drop(std::fs::remove_dir_all(&temp));
+}
+
 #[tokio::test]
 async fn projects_file_sync_boot_resolves_installations_concurrently() {
     let test_database = database::testing::test_database().await;

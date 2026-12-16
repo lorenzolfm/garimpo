@@ -16,6 +16,9 @@ commands:
   admin pairing-token create --machine <name> [--ttl <duration>] [--label <label>...]
                           create a one-time worker pairing token (prints token on stdout)
   admin worker list       list paired workers
+  admin worker update --machine <name> [--pause | --resume] [--drain]
+                          [--max-concurrency <n>] [--label <label>...]
+                          update worker pause, drain, concurrency, or labels
   admin worker revoke --machine <name>
                           revoke an active worker so it cannot lease jobs \
                           (frees name for re-pairing)
@@ -64,9 +67,16 @@ pub(crate) enum PairingTokenCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkerUpdateArgs {
+    pub(crate) machine: database::types::ci::WorkerName,
+    pub(crate) patch: database::queries::ci_workers::WorkerUpdate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WorkerCommand {
     List,
     Revoke { machine: database::types::ci::WorkerName },
+    Update(WorkerUpdateArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -494,6 +504,105 @@ fn parse_worker_revoke(args: &[&str]) -> Result<database::types::ci::WorkerName,
     })
 }
 
+fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
+    let mut machine: Option<&str> = None;
+    let mut paused: Option<bool> = None;
+    let mut drain: Option<bool> = None;
+    let mut max_concurrency: Option<database::types::ci::MaxConcurrency> = None;
+    let mut labels_raw: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index];
+        if arg == "--machine" || arg.starts_with("--machine=") {
+            if machine.is_some() {
+                return Err(UsageError::InvalidWorkerArgs("--machine specified twice"));
+            }
+            let value = next_flag_value(arg, args, &mut index)
+                .ok_or(UsageError::InvalidWorkerArgs("--machine requires a value"))?;
+            machine = Some(value);
+        } else if arg == "--pause" {
+            if paused == Some(true) {
+                return Err(UsageError::InvalidWorkerArgs("--pause specified twice"));
+            }
+            if paused == Some(false) {
+                return Err(UsageError::InvalidWorkerArgs(
+                    "--pause and --resume cannot be combined",
+                ));
+            }
+            paused = Some(true);
+        } else if arg == "--resume" {
+            if paused == Some(false) {
+                return Err(UsageError::InvalidWorkerArgs("--resume specified twice"));
+            }
+            if paused == Some(true) {
+                return Err(UsageError::InvalidWorkerArgs(
+                    "--pause and --resume cannot be combined",
+                ));
+            }
+            paused = Some(false);
+        } else if arg == "--drain" {
+            if drain.is_some() {
+                return Err(UsageError::InvalidWorkerArgs("--drain specified twice"));
+            }
+            drain = Some(true);
+        } else if arg == "--max-concurrency" || arg.starts_with("--max-concurrency=") {
+            if max_concurrency.is_some() {
+                return Err(UsageError::InvalidWorkerArgs("--max-concurrency specified twice"));
+            }
+            let value = next_flag_value(arg, args, &mut index)
+                .ok_or(UsageError::InvalidWorkerArgs("--max-concurrency requires a value"))?;
+            let slots = value
+                .parse::<i16>()
+                .ok()
+                .and_then(|n| database::types::ci::MaxConcurrency::try_new(n).ok())
+                .ok_or(UsageError::InvalidWorkerArgs(
+                    "--max-concurrency must be an integer in 1..=256",
+                ))?;
+            max_concurrency = Some(slots);
+        } else if arg == "--label" || arg.starts_with("--label=") {
+            if labels_raw.len() >= database::types::ci::LABELS_COUNT_MAX {
+                return Err(UsageError::InvalidWorkerArgs(
+                    "--label must be valid unique labels, at most 32 entries",
+                ));
+            }
+            let value = next_flag_value(arg, args, &mut index)
+                .ok_or(UsageError::InvalidWorkerArgs("--label requires a value"))?;
+            labels_raw.push(value.to_owned());
+        } else {
+            return Err(UsageError::InvalidWorkerArgs("unknown flag or positional argument"));
+        }
+        index += 1;
+    }
+    let machine_raw =
+        machine.ok_or(UsageError::InvalidWorkerArgs("--machine <name> is required"))?;
+    let machine = database::types::ci::WorkerName::parse(machine_raw.to_owned()).map_err(|_| {
+        UsageError::InvalidWorkerArgs(
+            "--machine must be lowercase alphanumeric words joined by '-', at most 64 bytes",
+        )
+    })?;
+    let labels = if labels_raw.is_empty() {
+        None
+    } else {
+        Some(database::types::ci::Labels::parse(labels_raw).map_err(|_| {
+            UsageError::InvalidWorkerArgs("--label must be valid unique labels, at most 32 entries")
+        })?)
+    };
+    if paused.is_none() && drain.is_none() && max_concurrency.is_none() && labels.is_none() {
+        return Err(UsageError::InvalidWorkerArgs(
+            "at least one of --pause, --resume, --drain, --max-concurrency, or --label is required",
+        ));
+    }
+    Ok(WorkerUpdateArgs {
+        machine,
+        patch: database::queries::ci_workers::WorkerUpdate {
+            paused,
+            max_concurrency,
+            labels,
+            drain,
+        },
+    })
+}
+
 fn parse_insight_create(args: &[&str]) -> Result<InsightCreateArgs, UsageError> {
     let mut project_raw: Option<&str> = None;
     let mut metric_raw: Option<&str> = None;
@@ -767,6 +876,10 @@ impl Command {
             ["admin", "worker", "revoke", rest @ ..] => {
                 let machine = parse_worker_revoke(rest)?;
                 Ok(Self::Admin(AdminCommand::Worker(WorkerCommand::Revoke { machine })))
+            },
+            ["admin", "worker", "update", rest @ ..] => {
+                let args = parse_worker_update(rest)?;
+                Ok(Self::Admin(AdminCommand::Worker(WorkerCommand::Update(args))))
             },
             ["admin", "worker", _, ..] => Err(UsageError::UnknownWorkerSubcommand),
             ["admin", "insight", rest @ ..] => {
@@ -1330,6 +1443,68 @@ async fn worker_revoke(
     }
 }
 
+pub(crate) async fn admin_worker_update(
+    settings: crate::environment::Settings,
+    args: WorkerUpdateArgs,
+) -> Result<(), String> {
+    let crate::environment::Settings { database_url, .. } = settings;
+    let (database, close_pool) =
+        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
+    drop(database_url);
+    let mut out = std::io::stdout().lock();
+    let updated = worker_update(&database, &sessions, &args, &mut out).await;
+    close_pool.close();
+    close_sessions.close();
+    updated
+}
+
+async fn worker_update(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    args: &WorkerUpdateArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    let pool = database.pool();
+    let outcome = database::within(
+        database::Budget::of(1),
+        features::ci_workers::update_worker_by_name(&pool, &args.machine, &args.patch),
+    )
+    .await
+    .map_err(|error| format!("admin worker update: {error}"))?;
+    match outcome {
+        database::queries::ci_workers::UpdateWorkerOutcome::Updated(worker) => {
+            let labels: Vec<&str> =
+                worker.labels.as_slice().iter().map(database::types::ci::Label::as_str).collect();
+            writeln!(
+                out,
+                "updated worker {} (id {}, status={}, paused={}, max_concurrency={}, labels={})",
+                worker.name.as_str(),
+                *worker.id,
+                worker.lifecycle.status().label(),
+                worker.lifecycle.paused(),
+                worker.max_concurrency.get(),
+                labels.join(","),
+            )
+            .and_then(|()| out.flush())
+            .map_err(|error| format!("the worker was updated, and it wasn't shown: {error}"))
+        },
+        database::queries::ci_workers::UpdateWorkerOutcome::Revoked => {
+            Err("admin worker update: cannot update a revoked worker".to_owned())
+        },
+        database::queries::ci_workers::UpdateWorkerOutcome::NotFound => {
+            Err("admin worker update: no worker has that machine name".to_owned())
+        },
+    }
+}
+
 pub(crate) async fn admin_insight(
     settings: crate::environment::Settings,
     command: InsightCommand,
@@ -1473,7 +1648,6 @@ async fn insight_list(
     }
     out.flush().map_err(|error| format!("admin insight list: {error}"))
 }
-
 const NO_EMAIL: &str = "read no email from stdin";
 
 fn read_email(input: impl std::io::BufRead) -> Result<features::admins::Email, String> {
@@ -2351,6 +2525,55 @@ mod tests {
                 }
             )))
         );
+        assert_eq!(
+            parse(&[
+                "admin",
+                "worker",
+                "update",
+                "--machine",
+                "nixos",
+                "--pause",
+                "--drain",
+                "--max-concurrency",
+                "4",
+                "--label",
+                "workstation",
+                "--label=nix",
+            ]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
+                crate::commands::WorkerCommand::Update(crate::commands::WorkerUpdateArgs {
+                    machine: database::types::ci::WorkerName::parse("nixos").unwrap(),
+                    patch: database::queries::ci_workers::WorkerUpdate {
+                        paused: Some(true),
+                        max_concurrency: Some(
+                            database::types::ci::MaxConcurrency::try_new(4).unwrap(),
+                        ),
+                        labels: Some(
+                            database::types::ci::Labels::parse(vec![
+                                "workstation".to_owned(),
+                                "nix".to_owned(),
+                            ])
+                            .unwrap(),
+                        ),
+                        drain: Some(true),
+                    },
+                }),
+            )))
+        );
+        assert_eq!(
+            parse(&["admin", "worker", "update", "--machine=nixos", "--resume"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
+                crate::commands::WorkerCommand::Update(crate::commands::WorkerUpdateArgs {
+                    machine: database::types::ci::WorkerName::parse("nixos").unwrap(),
+                    patch: database::queries::ci_workers::WorkerUpdate {
+                        paused: Some(false),
+                        max_concurrency: None,
+                        labels: None,
+                        drain: None,
+                    },
+                }),
+            )))
+        );
 
         for bad in [
             &["admin", "pairing-token"][..],
@@ -2373,6 +2596,28 @@ mod tests {
             &["admin", "worker", "list", "extra"][..],
             &["admin", "worker", "revoke"][..],
             &["admin", "worker", "revoke", "--machine", "BAD_NAME"][..],
+            &["admin", "worker", "update"][..],
+            &["admin", "worker", "update", "--machine", "nixos"][..],
+            &["admin", "worker", "update", "--machine", "BAD_NAME", "--pause"][..],
+            &["admin", "worker", "update", "--machine", "nixos", "--pause", "--resume"][..],
+            &["admin", "worker", "update", "--machine", "nixos", "--pause", "--pause"][..],
+            &["admin", "worker", "update", "--machine", "nixos", "--drain", "--drain"][..],
+            &["admin", "worker", "update", "--machine", "nixos", "--max-concurrency", "0"][..],
+            &["admin", "worker", "update", "--machine", "nixos", "--max-concurrency", "257"][..],
+            &["admin", "worker", "update", "--machine", "nixos", "--max-concurrency", "abc"][..],
+            &["admin", "worker", "update", "--machine", "nixos", "--label", "BAD LABEL"][..],
+            &[
+                "admin",
+                "worker",
+                "update",
+                "--machine",
+                "nixos",
+                "--label",
+                "nix",
+                "--label",
+                "nix",
+            ][..],
+            &["admin", "worker", "update", "--machine", "nixos", "--unknown"][..],
         ] {
             let error = parse(bad).unwrap_err();
             assert!(error.to_string().ends_with(crate::commands::USAGE), "{bad:?}: {error}");
@@ -2507,6 +2752,133 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(repaired, features::ci_workers::PairOutcome::Paired { .. }));
+    }
+
+    #[tokio::test]
+    async fn worker_update_updates_active_worker_and_rejects_unknown_or_revoked() {
+        let (_test_database, database, sessions, _client) = setup().await;
+        let machine = database::types::ci::WorkerName::parse("nixos").unwrap();
+        let unknown = database::types::ci::WorkerName::parse("missing-box").unwrap();
+
+        let unknown_err = crate::commands::worker_update(
+            &database,
+            &sessions,
+            &crate::commands::WorkerUpdateArgs {
+                machine: unknown,
+                patch: database::queries::ci_workers::WorkerUpdate {
+                    paused: Some(true),
+                    max_concurrency: None,
+                    labels: None,
+                    drain: None,
+                },
+            },
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(unknown_err.contains("no worker has that machine name"), "{unknown_err}");
+
+        let token_args = crate::commands::PairingTokenCreateArgs {
+            machine: machine.clone(),
+            ttl: database::queries::ci_workers::PairingTokenTtl::try_new(
+                std::time::Duration::from_hours(1),
+            )
+            .unwrap(),
+            labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+        };
+        let mut token_out = Vec::new();
+        crate::commands::pairing_token_create(
+            &database,
+            &sessions,
+            &token_args,
+            &mut token_out,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        let token = String::from_utf8(token_out).unwrap().trim().to_owned();
+
+        let pool = database.pool();
+        let hardware = database::queries::ci_workers::WorkerHardware {
+            cpu_cores: database::types::PositiveInteger::try_from(12).unwrap(),
+            memory_mib: database::types::PositiveInteger::try_from(32768).unwrap(),
+            disk_free_mib: database::types::NonNegativeBigint::try_from(10000).unwrap(),
+        };
+        let capabilities = database::types::ci::WorkerCapabilities::new(
+            database::types::ci::NixCapability::Available { eval_jobs: false },
+            false,
+            false,
+            false,
+        );
+        let paired = database::within(
+            database::Budget::of(1),
+            features::ci_workers::pair_worker(
+                &pool,
+                &token,
+                machine.clone(),
+                database::types::ci::WorkerTarget::X86_64Linux,
+                hardware,
+                capabilities,
+                database::types::ci::Labels::empty(),
+                database::types::ci::MaxConcurrency::try_new(2).unwrap(),
+                true,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(paired, features::ci_workers::PairOutcome::Paired { .. }));
+
+        let mut update_out = Vec::new();
+        crate::commands::worker_update(
+            &database,
+            &sessions,
+            &crate::commands::WorkerUpdateArgs {
+                machine: machine.clone(),
+                patch: database::queries::ci_workers::WorkerUpdate {
+                    paused: Some(true),
+                    max_concurrency: Some(database::types::ci::MaxConcurrency::try_new(4).unwrap()),
+                    labels: Some(
+                        database::types::ci::Labels::parse(vec![
+                            "workstation".to_owned(),
+                            "nix".to_owned(),
+                        ])
+                        .unwrap(),
+                    ),
+                    drain: Some(true),
+                },
+            },
+            &mut update_out,
+        )
+        .await
+        .unwrap();
+        let updated_text = String::from_utf8(update_out).unwrap();
+        assert!(
+            updated_text.contains(
+                "status=draining, paused=true, max_concurrency=4, labels=workstation,nix"
+            ),
+            "{updated_text}"
+        );
+
+        crate::commands::worker_revoke(&database, &sessions, &machine, &mut Vec::new())
+            .await
+            .unwrap();
+        let revoked_err = crate::commands::worker_update(
+            &database,
+            &sessions,
+            &crate::commands::WorkerUpdateArgs {
+                machine,
+                patch: database::queries::ci_workers::WorkerUpdate {
+                    paused: Some(false),
+                    max_concurrency: None,
+                    labels: None,
+                    drain: None,
+                },
+            },
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(revoked_err.contains("cannot update a revoked worker"), "{revoked_err}");
     }
 
     #[test]
