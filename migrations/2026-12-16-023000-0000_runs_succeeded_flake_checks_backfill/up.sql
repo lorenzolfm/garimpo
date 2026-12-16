@@ -1,6 +1,7 @@
 CREATE OR REPLACE FUNCTION runs_state_transition() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
-  IF NEW.project_id <> OLD.project_id
+  IF NEW.id <> OLD.id
+     OR NEW.project_id <> OLD.project_id
      OR NEW.public_id <> OLD.public_id
      OR NEW.trigger_event <> OLD.trigger_event
      OR NEW.ref_name <> OLD.ref_name
@@ -32,13 +33,16 @@ BEGIN
       END IF;
       IF OLD.root_flake_has_x86_64_linux_checks IS NULL
          AND NEW.root_flake_has_x86_64_linux_checks IS NOT NULL
-         AND NEW.version >= OLD.version
+         AND NEW.version - 1 = OLD.version
          AND NEW.github_check_run_id IS NOT DISTINCT FROM OLD.github_check_run_id THEN
         RETURN NEW;
       END IF;
     END IF;
     RAISE EXCEPTION 'a succeeded run is terminal and cannot be changed'
       USING ERRCODE = 'check_violation', CONSTRAINT = 'runs_state_transition';
+  END IF;
+  IF OLD.root_flake_has_x86_64_linux_checks IS NOT NULL THEN
+    NEW.root_flake_has_x86_64_linux_checks := OLD.root_flake_has_x86_64_linux_checks;
   END IF;
   IF NEW.version < OLD.version THEN
     RAISE EXCEPTION 'a run version never decreases'

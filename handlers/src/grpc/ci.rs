@@ -1416,14 +1416,21 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::ReportRunFlakeChecksRequest>,
     ) -> Result<tonic::Response<crate::proto::ReportRunFlakeChecksResponse>, tonic::Status> {
-        let _worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
         let request = request.into_inner();
-        let run_id = database::types::RunId::try_from(request.run_id)
-            .map_err(|_| tonic::Status::invalid_argument("run_id must be positive"))?;
+        let job_id = database::types::JobId::try_from(request.job_id)
+            .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
+        let lease_id = database::types::LeaseId::try_from(request.lease_id)
+            .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
+        let observed = request.root_flake_has_x86_64_linux_checks.ok_or_else(|| {
+            tonic::Status::invalid_argument("root_flake_has_x86_64_linux_checks is required")
+        })?;
         let outcome = features::ci_runs::report_run_flake_checks(
             &self.state.database,
-            run_id,
-            request.root_flake_has_x86_64_linux_checks,
+            worker.id,
+            job_id,
+            lease_id,
+            observed,
         )
         .await
         .map_err(|error| crate::grpc::database_status(&error))?;

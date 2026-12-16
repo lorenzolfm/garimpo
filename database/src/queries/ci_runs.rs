@@ -2301,12 +2301,26 @@ pub enum ReportRunFlakeChecksOutcome {
 
 pub async fn report_run_flake_checks(
     connection: &mut crate::WriteConnection<'_>,
-    run_id: crate::types::RunId,
+    worker_id: crate::types::WorkerId,
+    job_id: crate::types::JobId,
+    lease_id: crate::types::LeaseId,
     root_flake_has_x86_64_linux_checks: bool,
 ) -> Result<ReportRunFlakeChecksOutcome, crate::Error> {
     let now = connection.now();
+    let completed =
+        crate::schema::jobs::table
+            .filter(crate::schema::jobs::id.eq(job_id))
+            .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
+            .filter(crate::schema::jobs::lease_id.eq(lease_id))
+            .filter(crate::schema::jobs::state.eq_any([
+                crate::types::ci::JobState::Succeeded,
+                crate::types::ci::JobState::Failed,
+            ]))
+            .select(crate::schema::jobs::run_id);
     let run_row: Option<RunRow> = crate::schema::runs::table
-        .filter(crate::schema::runs::id.eq(run_id))
+        .filter(crate::schema::runs::id.eq_any(completed))
+        .filter(crate::schema::runs::root_flake_has_x86_64_linux_checks.is_null())
+        .filter(crate::schema::runs::started_at.is_not_null())
         .select(RunRow::as_select())
         .for_update()
         .load_at_most_one(connection)
@@ -2314,11 +2328,9 @@ pub async fn report_run_flake_checks(
     let Some(run_row) = run_row else {
         return Ok(ReportRunFlakeChecksOutcome::Unchanged);
     };
-    if run_row.root_flake_has_x86_64_linux_checks.is_some() || run_row.started_at.is_none() {
-        return Ok(ReportRunFlakeChecksOutcome::Unchanged);
-    }
+    let run_id = run_row.id;
     let next_version = next_run_version(run_row.version)?;
-    let updated: Option<RunRow> = diesel::update(
+    let updated: RunRow = diesel::update(
         crate::schema::runs::table
             .filter(crate::schema::runs::id.eq(run_id))
             .filter(crate::schema::runs::version.eq(run_row.version))
@@ -2332,11 +2344,8 @@ pub async fn report_run_flake_checks(
         crate::schema::runs::updated_at.eq(now),
     ))
     .returning(RunRow::as_select())
-    .get_at_most_one(connection)
+    .get_one(connection)
     .await?;
-    let Some(updated) = updated else {
-        return Ok(ReportRunFlakeChecksOutcome::Unchanged);
-    };
     assert_eq!(updated.id, run_id);
     assert_eq!(updated.version, next_version);
     assert_eq!(
@@ -3038,7 +3047,7 @@ async fn reconcile_run_state_locked(
     let run_id = run_row.id;
     let trigger_event = run_row.trigger_event;
     let next_version = next_run_version(run_row.version)?;
-    let next_flake_checks = observed_flake_checks.or(run_row.root_flake_has_x86_64_linux_checks);
+    let next_flake_checks = run_row.root_flake_has_x86_64_linux_checks.or(observed_flake_checks);
     if run_row.state != crate::types::ci::RunState::Running {
         assert_ne!(
             run_row.state,

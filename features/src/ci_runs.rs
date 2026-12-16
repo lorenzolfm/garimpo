@@ -725,13 +725,17 @@ pub async fn complete_job(
 
 pub async fn report_run_flake_checks(
     pool: &database::Pool,
-    run_id: database::types::RunId,
+    worker_id: database::types::WorkerId,
+    job_id: database::types::JobId,
+    lease_id: database::types::LeaseId,
     root_flake_has_x86_64_linux_checks: bool,
 ) -> Result<database::queries::ci_runs::ReportRunFlakeChecksOutcome, database::Error> {
     pool.write(async move |connection| {
         database::queries::ci_runs::report_run_flake_checks(
             connection,
-            run_id,
+            worker_id,
+            job_id,
+            lease_id,
             root_flake_has_x86_64_linux_checks,
         )
         .await

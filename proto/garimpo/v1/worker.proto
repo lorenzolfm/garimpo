@@ -181,8 +181,11 @@ message CompleteJobResponse {
 }
 
 message ReportRunFlakeChecksRequest {
-  int64 run_id = 1;
-  bool root_flake_has_x86_64_linux_checks = 2;
+  reserved 1;
+  reserved "run_id";
+  optional bool root_flake_has_x86_64_linux_checks = 2;
+  int64 job_id = 3;
+  int64 lease_id = 4;
 }
 
 message ReportRunFlakeChecksResponse {

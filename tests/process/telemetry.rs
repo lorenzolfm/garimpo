@@ -1254,19 +1254,6 @@ async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects
         .into_inner();
     let run_id = triggered.run.unwrap().id;
 
-    let before_start = worker_client
-        .report_run_flake_checks(bearer_rpc(
-            crate::proto::ReportRunFlakeChecksRequest {
-                run_id,
-                root_flake_has_x86_64_linux_checks: true,
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(!before_start.updated);
-
     let leased = worker_client
         .lease_job(bearer_rpc(
             crate::proto::LeaseJobRequest {
@@ -1292,7 +1279,7 @@ async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects
         ))
         .await
         .unwrap();
-    worker_client
+    let completed = worker_client
         .complete_job(bearer_rpc(
             crate::proto::CompleteJobRequest {
                 job_id,
@@ -1305,13 +1292,30 @@ async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects
             &bearer,
         ))
         .await
+        .unwrap()
+        .into_inner()
+        .run
         .unwrap();
+
+    let missing = worker_client
+        .report_run_flake_checks(bearer_rpc(
+            crate::proto::ReportRunFlakeChecksRequest {
+                job_id,
+                lease_id: leased.lease_id,
+                root_flake_has_x86_64_linux_checks: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), tonic::Code::InvalidArgument);
 
     let first_report = worker_client
         .report_run_flake_checks(bearer_rpc(
             crate::proto::ReportRunFlakeChecksRequest {
-                run_id,
-                root_flake_has_x86_64_linux_checks: true,
+                job_id,
+                lease_id: leased.lease_id,
+                root_flake_has_x86_64_linux_checks: Some(false),
             },
             &bearer,
         ))
@@ -1323,8 +1327,9 @@ async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects
     let duplicate_report = worker_client
         .report_run_flake_checks(bearer_rpc(
             crate::proto::ReportRunFlakeChecksRequest {
-                run_id,
-                root_flake_has_x86_64_linux_checks: false,
+                job_id,
+                lease_id: leased.lease_id,
+                root_flake_has_x86_64_linux_checks: Some(true),
             },
             &bearer,
         ))
@@ -1339,7 +1344,7 @@ async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects
         .unwrap()
         .into_inner();
     let found = listed.projects.into_iter().find(|item| item.id == project.id).unwrap();
-    assert_eq!(found.last_run_has_x86_64_linux_checks, Some(true));
+    assert_eq!(found.last_run_has_x86_64_linux_checks, Some(false));
 
     let fetched = control
         .get_run(crate::proto::GetRunRequest { run_id })
@@ -1348,7 +1353,8 @@ async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects
         .into_inner()
         .run
         .unwrap();
-    assert_eq!(fetched.root_flake_has_x86_64_linux_checks, Some(true));
+    assert_eq!(fetched.version, completed.version + 1);
+    assert_eq!(fetched.root_flake_has_x86_64_linux_checks, Some(false));
 
     booted.terminate().await.well();
 }
