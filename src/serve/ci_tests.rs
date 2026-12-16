@@ -405,6 +405,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                 outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
                     crate::proto::JobSucceededInput { summary_markdown: None },
                 )),
+                summary_json: None,
             },
             &bearer,
         ))

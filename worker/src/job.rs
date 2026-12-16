@@ -6125,6 +6125,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             updated_at: None,
+            public_id: None,
         };
         let assignment = crate::proto::LeasedJobAssignment {
             job: Some(job.clone()),

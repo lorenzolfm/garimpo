@@ -567,7 +567,8 @@ pub fn check_run_name(
         database::types::ci::RunTriggerEvent::Push => "garimpo (push)",
         database::types::ci::RunTriggerEvent::PullRequest
         | database::types::ci::RunTriggerEvent::Manual
-        | database::types::ci::RunTriggerEvent::Schedule => "garimpo",
+        | database::types::ci::RunTriggerEvent::Schedule
+        | database::types::ci::RunTriggerEvent::Idle => "garimpo",
     };
     let name = match job_name.as_str() {
         "nix-flake-check" | "flake-check" => "nix flake check",
@@ -1951,6 +1952,7 @@ mod tests {
     fn check_run_name_and_details_url_match_walking_skeleton() {
         let pr = database::types::ci::RunTriggerEvent::PullRequest;
         let push = database::types::ci::RunTriggerEvent::Push;
+        let idle = database::types::ci::RunTriggerEvent::Idle;
         let job = |name: &str| database::types::ci::JobName::parse(name).unwrap();
         assert_eq!(crate::github::check_run_name(pr, &job("nix-eval")), "garimpo / nix-eval");
         assert_eq!(
@@ -1958,6 +1960,7 @@ mod tests {
             "garimpo / nix flake check"
         );
         assert_eq!(crate::github::check_run_name(push, &job("clippy")), "garimpo (push) / clippy");
+        assert_eq!(crate::github::check_run_name(idle, &job("fuzz")), "garimpo / fuzz");
         let run_id = database::types::RunId::try_from(42).unwrap();
         assert_eq!(
             crate::github::details_url("https://garimpo.tail174781.ts.net/", run_id),
