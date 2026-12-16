@@ -74,8 +74,8 @@ describe("projects page", () => {
           projects: [
             {
               id: "1",
-              slug: "ci",
-              repository: "lorenzolfm/ci",
+              slug: "garimpo",
+              repository: "lorenzolfm/garimpo",
               githubRepoId: "1001",
               visibility: "public",
               mode: "gate",
