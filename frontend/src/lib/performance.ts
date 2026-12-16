@@ -1,17 +1,4 @@
-import type { WorkerStatusName } from "$lib/machines";
-
-export type InsightMetricName =
-  | "run_duration_p50"
-  | "run_duration_p95"
-  | "job_duration_p50"
-  | "job_duration_p95"
-  | "queue_wait_p50"
-  | "queue_wait_p95"
-  | "worker_utilisation"
-  | "failure_rate"
-  | "infra_failure_rate"
-  | "code_failure_rate"
-  | "flaky_rate";
+import { parseMachineName, type WorkerStatusName } from "./machines.ts";
 
 export const INSIGHT_STATES = Object.freeze([
   "open",
@@ -28,19 +15,33 @@ export type InsightScopeKind = "project" | "check" | "machine";
 export type InsightScopeView =
   { kind: "project" } | { kind: "check"; name: string } | { kind: "machine"; name: string };
 
-export const ALL_INSIGHT_METRICS: readonly InsightMetricName[] = [
-  "job_duration_p95",
-  "job_duration_p50",
-  "run_duration_p95",
-  "run_duration_p50",
-  "queue_wait_p95",
-  "queue_wait_p50",
-  "worker_utilisation",
-  "failure_rate",
-  "infra_failure_rate",
-  "code_failure_rate",
-  "flaky_rate",
-];
+const ALL_SCOPE_KINDS = ["project", "check", "machine"] as const;
+const METRIC_SCOPES = {
+  job_duration_p95: ALL_SCOPE_KINDS,
+  job_duration_p50: ALL_SCOPE_KINDS,
+  run_duration_p95: ["project"],
+  run_duration_p50: ["project"],
+  queue_wait_p95: ALL_SCOPE_KINDS,
+  queue_wait_p50: ALL_SCOPE_KINDS,
+  worker_utilisation: ["machine"],
+  failure_rate: ALL_SCOPE_KINDS,
+  infra_failure_rate: ALL_SCOPE_KINDS,
+  code_failure_rate: ALL_SCOPE_KINDS,
+  flaky_rate: ALL_SCOPE_KINDS,
+} as const satisfies Record<string, readonly InsightScopeKind[]>;
+
+export type InsightMetricName = keyof typeof METRIC_SCOPES;
+
+export type InsightTarget = {
+  [M in InsightMetricName]: {
+    metric: M;
+    scope: Extract<InsightScopeView, { kind: (typeof METRIC_SCOPES)[M][number] }>;
+  };
+}[InsightMetricName];
+
+export const ALL_INSIGHT_METRICS = Object.freeze(
+  Object.keys(METRIC_SCOPES).filter(isInsightMetricName),
+);
 
 export type ScopeOption = {
   value: string;
@@ -49,17 +50,18 @@ export type ScopeOption = {
 };
 
 export function isInsightMetricName(raw: string): raw is InsightMetricName {
-  return (ALL_INSIGHT_METRICS as readonly string[]).includes(raw);
+  return Object.hasOwn(METRIC_SCOPES, raw);
 }
 
 export function allowedScopeKindsForMetric(metric: InsightMetricName): readonly InsightScopeKind[] {
-  if (metric === "worker_utilisation") {
-    return ["machine"];
-  }
-  if (metric === "run_duration_p50" || metric === "run_duration_p95") {
-    return ["project"];
-  }
-  return ["project", "check", "machine"];
+  return METRIC_SCOPES[metric];
+}
+
+export function isInsightTarget(target: {
+  metric: InsightMetricName;
+  scope: InsightScopeView;
+}): target is InsightTarget {
+  return metricAllowsScopeKind(target.metric, target.scope.kind);
 }
 
 export function metricAllowsScopeKind(metric: InsightMetricName, kind: InsightScopeKind): boolean {
@@ -72,12 +74,12 @@ export function parseInsightScope(raw: string): InsightScopeView | null {
     return { kind: "project" };
   }
   if (trimmed.startsWith("check:")) {
-    const name = trimmed.slice("check:".length).trim();
-    return name.length > 0 ? { kind: "check", name } : null;
+    const name = parseCheckName(trimmed.slice("check:".length));
+    return name === null ? null : { kind: "check", name };
   }
   if (trimmed.startsWith("machine:")) {
-    const name = trimmed.slice("machine:".length).trim();
-    return name.length > 0 ? { kind: "machine", name } : null;
+    const name = parseMachineName(trimmed.slice("machine:".length));
+    return name.ok ? { kind: "machine", name: name.value } : null;
   }
   return null;
 }

@@ -1,6 +1,6 @@
 import {
   isInsightMetricName,
-  metricAllowsScopeKind,
+  isInsightTarget,
   parseCheckName,
   parseInsightScope,
   parseWindowDays,
@@ -20,19 +20,14 @@ import { status as GrpcStatus } from "@grpc/grpc-js";
 import { fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
-export type CreateInsightFieldErrors = {
-  metric?: string;
-  scope?: string;
-  title?: string;
-  action?: string;
-  githubIssueNumber?: string;
-  baselineDays?: string;
-  thresholdPercent?: string;
-  reflectWindowDays?: string;
-  reflectMinRuns?: string;
+export type CreateInsightFailure = {
+  fieldErrors: CreateInsightFieldErrors;
+  problem: string;
 };
 
-export type CreateInsightFormValues = {
+type CreateInsightFieldErrors = Partial<Record<keyof CreateInsightFormValues, string>>;
+
+type CreateInsightFormValues = {
   metric: string;
   scope: string;
   title: string;
@@ -146,7 +141,7 @@ export const actions: Actions = {
       metric: fieldText(form, "metric").trim(),
       scope: fieldText(form, "scope").trim(),
       title: fieldText(form, "title").trim(),
-      action: fieldText(form, "action").trim(),
+      action: fieldText(form, "action").replace(/\r\n/g, "\n").trim(),
       githubIssueNumber: fieldText(form, "githubIssueNumber").trim(),
       baselineDays: fieldText(form, "baselineDays").trim() || "30",
       thresholdPercent: fieldText(form, "thresholdPercent").trim() || "10",
@@ -156,16 +151,16 @@ export const actions: Actions = {
 
     const fieldErrors: CreateInsightFieldErrors = {};
 
-    if (!isInsightMetricName(values.metric)) {
+    const metric = isInsightMetricName(values.metric) ? values.metric : null;
+    if (metric === null) {
       fieldErrors.metric = "Select a valid metric.";
     }
     const parsedScope = parseInsightScope(values.scope);
+    const candidate = metric && parsedScope ? { metric, scope: parsedScope } : null;
+    const target = candidate && isInsightTarget(candidate) ? candidate : null;
     if (parsedScope === null) {
       fieldErrors.scope = "Select a valid scope.";
-    } else if (
-      isInsightMetricName(values.metric) &&
-      !metricAllowsScopeKind(values.metric, parsedScope.kind)
-    ) {
+    } else if (metric !== null && target === null) {
       fieldErrors.scope = "Selected scope is not compatible with this metric.";
     }
 
@@ -199,7 +194,9 @@ export const actions: Actions = {
 
     const parsedThresholdPct = Number(values.thresholdPercent);
     const thresholdRatio =
-      Number.isFinite(parsedThresholdPct) && parsedThresholdPct > 0 && parsedThresholdPct <= 100
+      /^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/.test(values.thresholdPercent) &&
+      parsedThresholdPct >= 0.1 &&
+      parsedThresholdPct <= 100
         ? parsedThresholdPct / 100
         : null;
     if (thresholdRatio === null) {
@@ -219,8 +216,7 @@ export const actions: Actions = {
     if (
       projectSlug.length === 0 ||
       Object.keys(fieldErrors).length > 0 ||
-      !isInsightMetricName(values.metric) ||
-      parsedScope === null ||
+      target === null ||
       baselineDays === null ||
       thresholdRatio === null ||
       reflectWindowDays === null ||
@@ -229,7 +225,6 @@ export const actions: Actions = {
       return fail(400, {
         action: "createInsight" as const,
         fieldErrors,
-        values,
         problem:
           projectSlug.length === 0
             ? "Select a project before creating an insight."
@@ -240,8 +235,7 @@ export const actions: Actions = {
     try {
       const created = await createInsight({
         projectSlug,
-        metric: values.metric,
-        scope: parsedScope,
+        ...target,
         title: values.title,
         action: values.action,
         githubIssueNumber,
@@ -259,7 +253,6 @@ export const actions: Actions = {
       return fail(status, {
         action: "createInsight" as const,
         fieldErrors: {} as CreateInsightFieldErrors,
-        values,
         problem: grpcProblem(caught),
       });
     }

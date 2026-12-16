@@ -1,201 +1,166 @@
 <script lang="ts">
-  import { enhance } from "$app/forms";
+  import { enhance, type SubmitFunction } from "$app/forms";
   import {
     ALL_INSIGHT_METRICS,
     buildScopeOptions,
-    isInsightMetricName,
     metricLabel,
     type InsightMetricName,
   } from "$lib/performance";
-  import type {
-    CreateInsightFieldErrors,
-    CreateInsightFormValues,
-  } from "../../../routes/performance/+page.server";
-  import { tick } from "svelte";
+  import { flushSync, onMount, tick, untrack } from "svelte";
+  import type { CreateInsightFailure } from "../../../routes/performance/+page.server";
 
   type Props = {
-    open: boolean;
     projectSlug: string;
     checkNames: readonly string[];
     machineNames: readonly string[];
     initialMetric: InsightMetricName;
     initialScope: string;
-    initialValues?: CreateInsightFormValues | null;
-    fieldErrors?: CreateInsightFieldErrors;
-    problem?: string | null;
     onclose: () => void;
-    oncreated: () => void;
   };
 
-  let {
-    open,
-    projectSlug,
-    checkNames,
-    machineNames,
-    initialMetric,
-    initialScope,
-    initialValues = null,
-    fieldErrors = {},
-    problem = null,
-    onclose,
-    oncreated,
-  }: Props = $props();
+  let { projectSlug, checkNames, machineNames, initialMetric, initialScope, onclose }: Props =
+    $props();
 
-  let metric = $state<InsightMetricName>("job_duration_p95");
-  let scope = $state("project");
-  let title = $state("");
-  let action = $state("");
-  let githubIssueNumber = $state("");
-  let baselineDays = $state("30");
-  let thresholdPercent = $state("10");
-  let reflectWindowDays = $state("7");
-  let reflectMinRuns = $state("50");
+  let dialog: HTMLDialogElement;
+  let metricSelectEl: HTMLSelectElement;
+  let problemEl: HTMLParagraphElement | undefined = $state();
+  let metric = $state(untrack(() => initialMetric));
+  let scope = $state(untrack(() => initialScope));
+  let baselineDays = $state<number | undefined>(30);
+  let thresholdPercent = $state<number | undefined>(10);
+  let reflectWindowDays = $state<number | undefined>(7);
+  let reflectMinRuns = $state<number | undefined>(50);
   let showAdvanced = $state(false);
   let submitting = $state(false);
-
-  let metricSelectEl = $state<HTMLSelectElement | null>(null);
-  let wasOpen = false;
-
+  let failure = $state<CreateInsightFailure>();
+  const fieldErrors = $derived(failure?.fieldErrors ?? {});
   const scopeOptions = $derived(buildScopeOptions(metric, projectSlug, checkNames, machineNames));
 
-  const hasAdvancedErrors = $derived(
-    Boolean(
-      fieldErrors.baselineDays ||
-      fieldErrors.thresholdPercent ||
-      fieldErrors.reflectWindowDays ||
-      fieldErrors.reflectMinRuns,
-    ),
-  );
+  type FieldName = keyof CreateInsightFailure["fieldErrors"];
 
-  $effect(() => {
-    if (open && !wasOpen) {
-      wasOpen = true;
-      if (initialValues) {
-        metric = isInsightMetricName(initialValues.metric) ? initialValues.metric : initialMetric;
-        scope = initialValues.scope || initialScope;
-        title = initialValues.title;
-        action = initialValues.action;
-        githubIssueNumber = initialValues.githubIssueNumber;
-        baselineDays = initialValues.baselineDays || "30";
-        thresholdPercent = initialValues.thresholdPercent || "10";
-        reflectWindowDays = initialValues.reflectWindowDays || "7";
-        reflectMinRuns = initialValues.reflectMinRuns || "50";
-        showAdvanced = hasAdvancedErrors;
-      } else {
-        metric = initialMetric;
-        scope = initialScope;
-        title = "";
-        action = "";
-        githubIssueNumber = "";
-        baselineDays = "30";
-        thresholdPercent = "10";
-        reflectWindowDays = "7";
-        reflectMinRuns = "50";
-        showAdvanced = false;
-      }
-      void tick().then(() => {
-        metricSelectEl?.focus();
-      });
-    } else if (!open && wasOpen) {
-      wasOpen = false;
-    }
-  });
-
-  $effect(() => {
-    if (hasAdvancedErrors) {
-      showAdvanced = true;
-    }
-  });
-
-  $effect(() => {
-    const options = scopeOptions;
-    if (options.length === 0) {
-      scope = "";
-    } else if (!options.some((opt) => opt.value === scope)) {
-      scope = options[0].value;
-    }
-  });
-
-  function handleWindowKeydown(event: KeyboardEvent): void {
-    if (open && event.key === "Escape") {
-      event.preventDefault();
-      onclose();
-    }
+  function fieldAttributes(name: FieldName) {
+    return {
+      name,
+      "aria-invalid": Boolean(fieldErrors[name]),
+      "aria-describedby": fieldErrors[name] ? `error-${name}` : undefined,
+    };
   }
+
+  onMount(() => {
+    const element = dialog;
+    element.showModal();
+    metricSelectEl.focus();
+    return () => element.close();
+  });
+
+  $effect(() => {
+    if (!scopeOptions.some((option) => option.value === scope)) {
+      scope = scopeOptions[0]?.value ?? "";
+    }
+  });
+
+  const submit: SubmitFunction<{ created: unknown }, CreateInsightFailure> = ({ cancel }) => {
+    if (submitting || scopeOptions.length === 0) {
+      cancel();
+      return;
+    }
+    submitting = true;
+    failure = undefined;
+    return async ({ result, update, formElement }) => {
+      if (!formElement.isConnected) return;
+      try {
+        if (result.type === "failure") {
+          failure = result.data ?? { fieldErrors: {}, problem: "Unable to create insight." };
+          const errors = failure.fieldErrors;
+          if (
+            errors.baselineDays ||
+            errors.thresholdPercent ||
+            errors.reflectWindowDays ||
+            errors.reflectMinRuns
+          ) {
+            showAdvanced = true;
+          }
+          await tick();
+          problemEl?.focus();
+          return;
+        }
+        await update({ reset: false, navigate: false });
+        if (result.type === "success" && formElement.isConnected) dialog.close();
+      } finally {
+        submitting = false;
+      }
+    };
+  };
 </script>
 
-<svelte:window onkeydown={handleWindowKeydown} />
+{#snippet fieldError(name: FieldName)}
+  {#if fieldErrors[name]}
+    <p id={`error-${name}`} class="text-xs text-rose-300">{fieldErrors[name]}</p>
+  {/if}
+{/snippet}
 
-{#if open}
-  <div
-    class="fixed inset-0 top-16 z-30 bg-canvas/60 backdrop-blur-[1px]"
-    aria-hidden="true"
-    onclick={onclose}
-  ></div>
-
-  <div
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="create-insight-drawer-title"
-    class="fixed top-16 right-0 bottom-0 z-40 flex w-[420px] max-w-full flex-col border-l
-           border-border-default bg-surface shadow-2xl"
-  >
-    <div class="flex items-start justify-between gap-4 border-b border-border-subtle px-6 py-5">
-      <div class="space-y-1">
-        <h2 id="create-insight-drawer-title" class="text-lg font-semibold text-fg-primary">
-          New tracked insight
-        </h2>
-        <p class="text-xs text-fg-secondary">
-          Baseline is measured automatically from the past {baselineDays || "30"} days.
-        </p>
-      </div>
-      <button
-        type="button"
-        aria-label="Close drawer"
-        onclick={onclose}
-        class="rounded-control p-1.5 text-fg-secondary transition-colors hover:bg-surface-elevated
-               hover:text-fg-primary"
-      >
-        <svg
-          class="h-4 w-4"
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.8"
-        >
-          <path d="M3.5 3.5l9 9M12.5 3.5l-9 9" stroke-linecap="round" />
-        </svg>
-      </button>
+<dialog
+  bind:this={dialog}
+  closedby={submitting ? "none" : "any"}
+  oncancel={(event) => {
+    if (submitting) event.preventDefault();
+  }}
+  {onclose}
+  aria-labelledby="create-insight-drawer-title"
+  class="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-full w-[420px] max-w-full flex-col
+         border-l border-border-default bg-surface shadow-2xl open:flex backdrop:bg-canvas/60
+         backdrop:backdrop-blur-[1px]"
+>
+  <div class="flex items-start justify-between gap-4 border-b border-border-subtle px-6 py-5">
+    <div class="space-y-1">
+      <h2 id="create-insight-drawer-title" class="text-lg font-semibold text-fg-primary">
+        New tracked insight
+      </h2>
+      <p class="text-xs text-fg-secondary">
+        Baseline is measured automatically from the past {baselineDays ?? 30} days.
+      </p>
     </div>
-
-    <form
-      id="create-insight-form"
-      method="POST"
-      action="?/createInsight"
-      use:enhance={() => {
-        submitting = true;
-        return async ({ result, update }) => {
-          submitting = false;
-          await update({ reset: false });
-          if (result.type === "success") {
-            oncreated();
-          }
-        };
-      }}
-      class="flex-1 space-y-4 overflow-y-auto px-6 py-5"
+    <button
+      type="button"
+      aria-label="Close drawer"
+      disabled={submitting}
+      onclick={() => dialog.close()}
+      class="rounded-control p-1.5 text-fg-secondary transition-colors hover:bg-surface-elevated
+               hover:text-fg-primary"
     >
-      <input type="hidden" name="projectSlug" value={projectSlug} />
+      <svg class="h-4 w-4" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8">
+        <path d="M3.5 3.5l9 9M12.5 3.5l-9 9" stroke-linecap="round" />
+      </svg>
+    </button>
+  </div>
 
-      {#if problem}
-        <p
-          role="alert"
-          class="rounded-control border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs
+  <form
+    id="create-insight-form"
+    method="POST"
+    action="?/createInsight"
+    use:enhance={submit}
+    oninvalidcapture={(event) => {
+      if (event.target instanceof HTMLInputElement && event.target.type === "number") {
+        flushSync(() => (showAdvanced = true));
+      }
+    }}
+    class="flex-1 space-y-4 overflow-y-auto px-6 py-5"
+  >
+    <input type="hidden" name="projectSlug" value={projectSlug} />
+
+    {#if failure}
+      <p
+        bind:this={problemEl}
+        tabindex="-1"
+        role="alert"
+        class="rounded-control border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs
                  text-rose-300"
-        >
-          {problem}
-        </p>
-      {/if}
+      >
+        {failure.problem}
+      </p>
+    {/if}
 
+    <fieldset disabled={submitting} class="min-w-0 space-y-4">
       <div class="space-y-1.5">
         <label
           for="insight-metric"
@@ -206,18 +171,16 @@
         <select
           bind:this={metricSelectEl}
           id="insight-metric"
-          name="metric"
+          {...fieldAttributes("metric")}
           bind:value={metric}
           class="w-full rounded-control border border-border-default bg-canvas px-3 py-2 text-sm
-                 text-fg-primary focus:border-accent focus:outline-none"
+                 text-fg-primary focus:border-accent"
         >
           {#each ALL_INSIGHT_METRICS as m (m)}
             <option value={m}>{metricLabel(m)}</option>
           {/each}
         </select>
-        {#if fieldErrors.metric}
-          <p class="text-xs text-rose-300">{fieldErrors.metric}</p>
-        {/if}
+        {@render fieldError("metric")}
       </div>
 
       <div class="space-y-1.5">
@@ -229,11 +192,11 @@
         </label>
         <select
           id="insight-scope"
-          name="scope"
+          {...fieldAttributes("scope")}
           bind:value={scope}
           disabled={scopeOptions.length === 0}
           class="w-full rounded-control border border-border-default bg-canvas px-3 py-2 font-mono
-                 text-xs text-fg-primary focus:border-accent focus:outline-none disabled:opacity-50"
+                 text-xs text-fg-primary focus:border-accent disabled:opacity-50"
         >
           {#if scopeOptions.length === 0}
             <option value="">No compatible targets available</option>
@@ -248,9 +211,7 @@
             This metric requires an enrolled machine. Enroll a worker on /machines first.
           </p>
         {/if}
-        {#if fieldErrors.scope}
-          <p class="text-xs text-rose-300">{fieldErrors.scope}</p>
-        {/if}
+        {@render fieldError("scope")}
       </div>
 
       <div class="space-y-1.5">
@@ -262,18 +223,15 @@
         </label>
         <input
           id="insight-title"
-          name="title"
+          {...fieldAttributes("title")}
           type="text"
           required
           maxlength={200}
-          bind:value={title}
           placeholder="Reduce workerImage build time"
           class="w-full rounded-control border border-border-default bg-canvas px-3 py-2 text-sm
-                 text-fg-primary placeholder:text-fg-muted focus:border-accent focus:outline-none"
+                 text-fg-primary placeholder:text-fg-muted focus:border-accent"
         />
-        {#if fieldErrors.title}
-          <p class="text-xs text-rose-300">{fieldErrors.title}</p>
-        {/if}
+        {@render fieldError("title")}
       </div>
 
       <div class="space-y-1.5">
@@ -285,19 +243,15 @@
         </label>
         <textarea
           id="insight-action"
-          name="action"
+          {...fieldAttributes("action")}
           rows={3}
           required
           maxlength={1024}
-          bind:value={action}
           placeholder="Enable Nix store layer caching for workerImage derivation"
           class="w-full resize-none rounded-control border border-border-default bg-canvas px-3
-                 py-2 text-sm text-fg-primary placeholder:text-fg-muted focus:border-accent
-                 focus:outline-none"
+                 py-2 text-sm text-fg-primary placeholder:text-fg-muted focus:border-accent"
         ></textarea>
-        {#if fieldErrors.action}
-          <p class="text-xs text-rose-300">{fieldErrors.action}</p>
-        {/if}
+        {@render fieldError("action")}
       </div>
 
       <div class="space-y-1.5">
@@ -312,18 +266,14 @@
         </div>
         <input
           id="insight-issue"
-          name="githubIssueNumber"
+          {...fieldAttributes("githubIssueNumber")}
           type="text"
           inputmode="numeric"
-          bind:value={githubIssueNumber}
           placeholder="#142"
           class="w-full rounded-control border border-border-default bg-canvas px-3 py-2 font-mono
-                 text-xs text-fg-primary placeholder:text-fg-muted focus:border-accent
-                 focus:outline-none"
+                 text-xs text-fg-primary placeholder:text-fg-muted focus:border-accent"
         />
-        {#if fieldErrors.githubIssueNumber}
-          <p class="text-xs text-rose-300">{fieldErrors.githubIssueNumber}</p>
-        {/if}
+        {@render fieldError("githubIssueNumber")}
       </div>
 
       <div class="pt-1">
@@ -339,8 +289,8 @@
                  hover:text-fg-primary"
         >
           <span>
-            Evaluation settings ({baselineDays || "30"}d baseline, {thresholdPercent || "10"}%
-            threshold, {reflectWindowDays || "7"}d / {reflectMinRuns || "50"} runs)
+            Evaluation settings ({baselineDays ?? 30}d baseline, {thresholdPercent ?? 10}%
+            threshold, {reflectWindowDays ?? 7}d / {reflectMinRuns ?? 50} runs)
           </span>
           <svg
             class={`h-4 w-4 shrink-0 transition-transform ${showAdvanced ? "rotate-90" : ""}`}
@@ -367,17 +317,15 @@
             </label>
             <input
               id="insight-baseline-days"
-              name="baselineDays"
+              {...fieldAttributes("baselineDays")}
               type="number"
               min={1}
               max={365}
               bind:value={baselineDays}
               class="w-full rounded-control border border-border-default bg-canvas px-2.5 py-1.5
-                     font-mono text-xs text-fg-primary focus:border-accent focus:outline-none"
+                     font-mono text-xs text-fg-primary focus:border-accent"
             />
-            {#if fieldErrors.baselineDays}
-              <p class="text-[11px] text-rose-300">{fieldErrors.baselineDays}</p>
-            {/if}
+            {@render fieldError("baselineDays")}
           </div>
 
           <div class="space-y-1">
@@ -389,18 +337,16 @@
             </label>
             <input
               id="insight-threshold-pct"
-              name="thresholdPercent"
+              {...fieldAttributes("thresholdPercent")}
               type="number"
               min={0.1}
               max={100}
               step="any"
               bind:value={thresholdPercent}
               class="w-full rounded-control border border-border-default bg-canvas px-2.5 py-1.5
-                     font-mono text-xs text-fg-primary focus:border-accent focus:outline-none"
+                     font-mono text-xs text-fg-primary focus:border-accent"
             />
-            {#if fieldErrors.thresholdPercent}
-              <p class="text-[11px] text-rose-300">{fieldErrors.thresholdPercent}</p>
-            {/if}
+            {@render fieldError("thresholdPercent")}
           </div>
 
           <div class="space-y-1">
@@ -412,17 +358,15 @@
             </label>
             <input
               id="insight-reflect-days"
-              name="reflectWindowDays"
+              {...fieldAttributes("reflectWindowDays")}
               type="number"
               min={1}
               max={365}
               bind:value={reflectWindowDays}
               class="w-full rounded-control border border-border-default bg-canvas px-2.5 py-1.5
-                     font-mono text-xs text-fg-primary focus:border-accent focus:outline-none"
+                     font-mono text-xs text-fg-primary focus:border-accent"
             />
-            {#if fieldErrors.reflectWindowDays}
-              <p class="text-[11px] text-rose-300">{fieldErrors.reflectWindowDays}</p>
-            {/if}
+            {@render fieldError("reflectWindowDays")}
           </div>
 
           <div class="space-y-1">
@@ -434,44 +378,43 @@
             </label>
             <input
               id="insight-reflect-runs"
-              name="reflectMinRuns"
+              {...fieldAttributes("reflectMinRuns")}
               type="number"
               min={1}
               max={100000}
               bind:value={reflectMinRuns}
               class="w-full rounded-control border border-border-default bg-canvas px-2.5 py-1.5
-                     font-mono text-xs text-fg-primary focus:border-accent focus:outline-none"
+                     font-mono text-xs text-fg-primary focus:border-accent"
             />
-            {#if fieldErrors.reflectMinRuns}
-              <p class="text-[11px] text-rose-300">{fieldErrors.reflectMinRuns}</p>
-            {/if}
+            {@render fieldError("reflectMinRuns")}
           </div>
         </div>
       </div>
-    </form>
+    </fieldset>
+  </form>
 
-    <div
-      class="flex items-center justify-end gap-3 border-t border-border-subtle bg-surface px-6
+  <div
+    class="flex items-center justify-end gap-3 border-t border-border-subtle bg-surface px-6
              py-4"
-    >
-      <button
-        type="button"
-        onclick={onclose}
-        class="rounded-control border border-border-default bg-surface-elevated px-4 py-2 text-xs
+  >
+    <button
+      type="button"
+      disabled={submitting}
+      onclick={() => dialog.close()}
+      class="rounded-control border border-border-default bg-surface-elevated px-4 py-2 text-xs
                font-medium text-fg-primary transition-colors hover:border-border-strong"
-      >
-        Cancel
-      </button>
-      <button
-        type="submit"
-        form="create-insight-form"
-        disabled={submitting || scopeOptions.length === 0}
-        class="rounded-control bg-accent px-4 py-2 text-xs font-semibold text-canvas
+    >
+      Cancel
+    </button>
+    <button
+      type="submit"
+      form="create-insight-form"
+      disabled={submitting || scopeOptions.length === 0}
+      class="rounded-control bg-accent px-4 py-2 text-xs font-semibold text-canvas
                transition-colors hover:bg-accent-hover disabled:cursor-not-allowed
                disabled:opacity-50"
-      >
-        {submitting ? "Creating..." : "Create insight"}
-      </button>
-    </div>
+    >
+      {submitting ? "Creating..." : "Create insight"}
+    </button>
   </div>
-{/if}
+</dialog>

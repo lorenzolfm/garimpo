@@ -23,9 +23,9 @@
   } from "$lib/performance";
   import { workerStatusTone } from "$lib/machines";
   import { formatTime } from "$lib/runs";
-  import type { ActionData, PageData } from "./$types";
+  import type { PageData } from "./$types";
 
-  let { data, form = null }: { data: PageData; form?: ActionData } = $props();
+  let { data }: { data: PageData } = $props();
 
   const projectControls = $derived(
     data.state.kind === "ready" || data.state.kind === "performance_error" ? data.state : null,
@@ -39,6 +39,7 @@
   afterNavigate(() => {
     localCheckSelection = null;
     retryFailure = null;
+    drawer = null;
   });
 
   const serverSelectedCheck = $derived(projectControls?.selectedCheck ?? null);
@@ -56,44 +57,20 @@
   const checkNames = $derived(readyPerformance?.checkDurationSeries.map((c) => c.checkName) ?? []);
   const machineNames = $derived(readyPerformance?.workerUtilisation.map((w) => w.workerName) ?? []);
 
-  let drawerOpen = $state(false);
-  let drawerMetric = $state<InsightMetricName>("job_duration_p95");
-  let drawerScope = $state("project");
-  let drawerTriggerEl = $state<HTMLElement | null>(null);
-  let showFormFeedback = $state(true);
-
-  const formFailure = $derived(
-    showFormFeedback && form && "problem" in form && form.action === "createInsight" ? form : null,
+  const selectedProject = $derived(
+    projectControls?.projects.find((project) => project.slug === projectControls?.selectedSlug),
   );
 
-  $effect(() => {
-    if (form && "problem" in form && form.action === "createInsight") {
-      showFormFeedback = true;
-      drawerOpen = true;
+  let drawer = $state.raw<{
+    projectId: string;
+    metric: InsightMetricName;
+    scope: string;
+  } | null>(null);
+
+  function openDrawer(metric: InsightMetricName, scope: string): void {
+    if (readyPerformance) {
+      drawer = { projectId: readyPerformance.project.id, metric, scope };
     }
-  });
-
-  function openDrawer(
-    metric: InsightMetricName,
-    scope: string,
-    trigger: HTMLElement | null = null,
-  ): void {
-    showFormFeedback = false;
-    drawerMetric = metric;
-    drawerScope = scope;
-    drawerTriggerEl = trigger;
-    drawerOpen = true;
-  }
-
-  function closeDrawer(): void {
-    drawerOpen = false;
-    const trigger = drawerTriggerEl;
-    drawerTriggerEl = null;
-    trigger?.focus();
-  }
-
-  function handleInsightCreated(): void {
-    closeDrawer();
   }
 
   let retrying = $state(false);
@@ -385,15 +362,18 @@
             </button>
           {/each}
         </div>
-        <a
-          href={`/runs?project=${encodeURIComponent(projectControls.selectedSlug)}`}
-          class="inline-flex items-center gap-1.5 rounded-control border border-border-default
+        {#if selectedProject}
+          {@const { slug, id } = selectedProject}
+          <a
+            href={`/runs?project=${encodeURIComponent(/^\d+$/.test(slug) ? id : slug)}`}
+            class="inline-flex items-center gap-1.5 rounded-control border border-border-default
                  bg-surface px-3 py-1.5 text-xs font-medium text-fg-primary transition-colors
                  hover:border-border-strong hover:text-accent"
-        >
-          <span>View runs</span>
-          <span aria-hidden="true">→</span>
-        </a>
+          >
+            <span>View runs</span>
+            <span aria-hidden="true">→</span>
+          </a>
+        {/if}
 
         <a
           href="/projects"
@@ -699,11 +679,7 @@
                         onclick={(event) => {
                           event.stopPropagation();
                           selectCheck(check.checkName);
-                          openDrawer(
-                            "job_duration_p95",
-                            `check:${check.checkName}`,
-                            event.currentTarget,
-                          );
+                          openDrawer("job_duration_p95", `check:${check.checkName}`);
                         }}
                         class={`rounded-control border px-2.5 py-1 text-xs font-medium
                                 transition-colors ${
@@ -804,12 +780,8 @@
                     <td class="px-4 py-2.5 text-right">
                       <button
                         type="button"
-                        onclick={(event) => {
-                          openDrawer(
-                            "worker_utilisation",
-                            `machine:${worker.workerName}`,
-                            event.currentTarget,
-                          );
+                        onclick={() => {
+                          openDrawer("worker_utilisation", `machine:${worker.workerName}`);
                         }}
                         class="rounded-control border border-border-default bg-surface px-2.5 py-1
                                text-xs font-medium text-fg-secondary transition-colors
@@ -836,12 +808,12 @@
           </div>
           <button
             type="button"
-            onclick={(event) => {
+            onclick={() => {
               const defaultScope = activeCheck ? `check:${activeCheck.checkName}` : "project";
               const defaultMetric: InsightMetricName = activeCheck
                 ? "job_duration_p95"
                 : "run_duration_p95";
-              openDrawer(defaultMetric, defaultScope, event.currentTarget);
+              openDrawer(defaultMetric, defaultScope);
             }}
             class="rounded-control bg-accent px-3.5 py-1.5 text-xs font-semibold text-canvas
                    transition-colors hover:bg-accent-hover"
@@ -951,18 +923,15 @@
       </div>
     </div>
 
-    <CreateInsightDrawer
-      open={drawerOpen}
-      projectSlug={perf.project.slug}
-      {checkNames}
-      {machineNames}
-      initialMetric={drawerMetric}
-      initialScope={drawerScope}
-      initialValues={formFailure?.values ?? null}
-      fieldErrors={formFailure?.fieldErrors ?? {}}
-      problem={formFailure?.problem ?? null}
-      onclose={closeDrawer}
-      oncreated={handleInsightCreated}
-    />
+    {#if drawer && drawer.projectId === perf.project.id}
+      <CreateInsightDrawer
+        projectSlug={perf.project.slug}
+        {checkNames}
+        {machineNames}
+        initialMetric={drawer.metric}
+        initialScope={drawer.scope}
+        onclose={() => (drawer = null)}
+      />
+    {/if}
   {/if}
 </section>

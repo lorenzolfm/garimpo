@@ -50,14 +50,14 @@
       ? data.runs
       : data.runs.filter((run) => run.state === data.filters.state),
   );
-  const hasActiveFilters = $derived(data.filters.projectId !== null || data.filters.state !== null);
+  const projectFilter = $derived(data.filters.projectId ?? data.unknownProjectSlug ?? null);
+  const hasActiveFilters = $derived(projectFilter !== null || data.filters.state !== null);
   const hasUnknownProjectFilter = $derived(
     data.filters.projectId !== null &&
       !data.projects.some((project) => project.id === data.filters.projectId),
   );
   const activeProjectSlug = $derived(
-    data.activeProjectSlug ??
-      (data.filters.projectId !== null ? (data.slugs[data.filters.projectId] ?? null) : null),
+    data.filters.projectId !== null ? (data.slugs[data.filters.projectId] ?? null) : null,
   );
 
   function runsUrl(next: {
@@ -66,7 +66,7 @@
     show?: number;
   }): string {
     const params = new URLSearchParams();
-    const projectId = "projectId" in next ? (next.projectId ?? null) : data.filters.projectId;
+    const projectId = "projectId" in next ? (next.projectId ?? null) : projectFilter;
     const state = "state" in next ? (next.state ?? null) : data.filters.state;
     if (projectId !== null) {
       params.set("project", projectId);
@@ -93,7 +93,7 @@
       console.error("Filtering runs failed:", caught);
       filterError = "Could not apply filters. Try again.";
       if (projectSelect !== undefined) {
-        projectSelect.value = data.filters.projectId ?? "";
+        projectSelect.value = projectFilter ?? "";
       }
       if (stateSelect !== undefined) {
         stateSelect.value = data.filters.state ?? "";
@@ -186,7 +186,9 @@
     <div>
       <h1 class="text-2xl font-semibold tracking-tight">Runs</h1>
       <p class="mt-1 text-sm text-zinc-400">
-        {#if activeProjectSlug}
+        {#if data.unknownProjectSlug}
+          No matching project.
+        {:else if activeProjectSlug}
           Every run for
           <span class="font-mono text-zinc-200">{activeProjectSlug}</span>, newest first. Older runs
           load as you scroll.
@@ -227,7 +229,7 @@
         <select
           bind:this={projectSelect}
           aria-label="Filter by project"
-          value={data.filters.projectId ?? ""}
+          value={projectFilter ?? ""}
           onchange={(event) => {
             const raw = event.currentTarget.value;
             void applyFilters({ projectId: raw === "" ? null : raw });
@@ -236,7 +238,9 @@
                  text-xs text-zinc-100"
         >
           <option value="">All projects</option>
-          {#if hasUnknownProjectFilter && data.filters.projectId !== null}
+          {#if data.unknownProjectSlug}
+            <option value={data.unknownProjectSlug}>{data.unknownProjectSlug} (unknown)</option>
+          {:else if hasUnknownProjectFilter && data.filters.projectId !== null}
             <option value={data.filters.projectId}>project #{data.filters.projectId}</option>
           {/if}
           {#each data.projects as project (project.id)}

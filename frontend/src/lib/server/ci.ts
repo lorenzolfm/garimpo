@@ -4,6 +4,7 @@ import type {
   InsightLifecycleView,
   InsightMetricName,
   InsightScopeView,
+  InsightTarget,
   InsightView,
   ProjectPerformanceView,
 } from "$lib/performance";
@@ -804,10 +805,8 @@ function insightScopeInput(scope: InsightScopeView): InsightScope {
   }
 }
 
-export type CreateInsightParams = {
+export type CreateInsightParams = InsightTarget & {
   projectSlug: string;
-  metric: InsightMetricName;
-  scope: InsightScopeView;
   title: string;
   action: string;
   githubIssueNumber?: number;

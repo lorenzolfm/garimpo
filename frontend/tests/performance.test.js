@@ -372,6 +372,84 @@ describe("performance helpers", () => {
   });
 });
 
+describe("insight creation", () => {
+  it("rejects invalid fields before writing and normalizes multiline actions", async (t) => {
+    const { actions } = await vite.ssrLoadModule("/src/routes/performance/+page.server.ts");
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { Insight, InsightMetric } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/types.ts",
+    );
+    const fields = new URLSearchParams({
+      projectSlug: "garimpo",
+      metric: "job_duration_p95",
+      scope: "check:bad name",
+      title: "Track build",
+      action: "Split build\r\nRun tests",
+      thresholdPercent: "0.01",
+      githubIssueNumber: "#142",
+    });
+    const submit = () =>
+      actions.createInsight({
+        request: new Request("http://localhost/performance?/createInsight", {
+          method: "POST",
+          body: fields,
+        }),
+      });
+    /** @import * as Control from "../src/lib/proto/garimpo/v1/control" */
+    /**
+     * @param {Control.CreateInsightRequest} request
+     * @param {unknown} _metadata
+     * @param {unknown} _options
+     * @param {import("@grpc/grpc-js").requestCallback<Control.CreateInsightResponse>} reply
+     */
+    function create(request, _metadata, _options, reply) {
+      reply(null, {
+        insight: Insight.create({
+          id: 7n,
+          projectId: 1n,
+          title: request.title,
+          action: request.action,
+          metric: InsightMetric.JOB_DURATION_P95,
+          scope: request.scope,
+          lifecycle: { oneofKind: "open", open: { githubIssueNumber: request.githubIssueNumber } },
+        }),
+      });
+    }
+    const rpc = t.mock.method(control(), "createInsight", create);
+    const invalid = await submit();
+    assert.equal(invalid.status, 400);
+    assert.ok(invalid.data.fieldErrors.scope);
+    assert.ok(invalid.data.fieldErrors.thresholdPercent);
+    fields.set("scope", "machine:bad_name");
+    fields.set("thresholdPercent", "0x10");
+    const malformed = await submit();
+    assert.ok(malformed.data.fieldErrors.scope);
+    assert.ok(malformed.data.fieldErrors.thresholdPercent);
+    assert.equal(rpc.mock.callCount(), 0);
+
+    fields.set("metric", "worker_utilisation");
+    fields.set("scope", "check:build");
+    fields.set("thresholdPercent", "100");
+    const incompatible = await submit();
+    assert.match(incompatible.data.fieldErrors.scope, /not compatible/);
+    assert.equal(incompatible.data.fieldErrors.thresholdPercent, undefined);
+    assert.equal(rpc.mock.callCount(), 0);
+
+    fields.set("metric", "job_duration_p95");
+    fields.set("thresholdPercent", "0.1");
+    const result = await submit();
+    assert.equal(result.created.id, "7");
+    assert.equal(result.created.state, "open");
+    assert.equal(rpc.mock.callCount(), 1);
+    const [request] = rpc.mock.calls[0].arguments;
+    assert.equal(request.action, "Split build\nRun tests");
+    assert.equal(request.thresholdRatio, 0.001);
+    assert.equal(request.githubIssueNumber, 142);
+    assert.equal(request.metric?.metric.oneofKind, "jobDurationP95");
+    assert.deepEqual(request.scope?.scope, { oneofKind: "checkName", checkName: "build" });
+  });
+});
+
 describe("performance page", () => {
   it("renders all CI signals, homelab-2 utilisation, and before/after tracked insights", () => {
     const { body } = render(performancePage, {
@@ -768,10 +846,10 @@ describe("performance page", () => {
           windowDays: 14,
           state: {
             kind: "performance_error",
-            selectedSlug: "garimpo",
+            selectedSlug: "42",
             selectedCheck: "clippy",
             projects: [
-              { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" },
+              { id: "1", slug: "42", repository: "lorenzolfm/garimpo" },
               { id: "2", slug: "lune", repository: "lorenzolfm/lune" },
             ],
             problem: "garimpo is unreachable",
@@ -780,6 +858,7 @@ describe("performance page", () => {
       },
     });
 
+    assert.match(body, /href="\/runs\?project=1"/);
     assert.match(body, /aria-label="Project"/);
     assert.match(body, /aria-label="Time window"/);
     assert.match(body, /role="alert"/);

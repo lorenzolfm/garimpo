@@ -41,86 +41,54 @@ export const load: PageServerLoad = async ({ depends, url }) => {
   const requestedProjectSlug =
     rawProject.length > 0 && numericProjectId === null ? rawProject : null;
   const state = parseRunStateFilter(url.searchParams.get("state"));
-  const baseFilters: RunsFilters = {
-    projectId: numericProjectId === null ? null : numericProjectId.toString(),
-    state,
-  };
+  const filters: RunsFilters = { projectId: numericProjectId?.toString() ?? null, state };
   try {
+    const client = control();
+    const listing = listProjects();
+    let projectId = numericProjectId;
     if (requestedProjectSlug !== null) {
-      const listed = await listProjects();
-      const { projects, slugs } = projectMetadata(listed);
+      const listed = await listing;
       const matched = listed.find((project) => project.slug === requestedProjectSlug);
       if (matched === undefined) {
         return {
-          pageTitle: "Runs",
           runs: [],
-          slugs,
-          projects,
-          filters: { projectId: null, state },
+          ...projectMetadata(listed),
+          filters,
           show,
           paging: runsPaging(show, false),
-          activeProjectSlug: null as string | null,
           unknownProjectSlug: requestedProjectSlug,
-          problem: null as null,
+          problem: null,
         };
       }
-      const client = control();
-      const { runs, hasOlder } = await collectRunsPages(show, (request, timeoutMs) =>
-        unary(client, client.listRuns, { ...request, projectId: matched.id }, { timeoutMs }),
-      );
-      for (const run of runs) {
-        invariant(
-          run.projectId === matched.id,
-          `ListRuns returned run #${run.id} for project ${run.projectId}, expected ${matched.id}`,
-        );
-      }
-      const paging: RunsPaging = runsPaging(show, hasOlder);
-      return {
-        pageTitle: "Runs",
-        runs: runs.map(runView),
-        slugs,
-        projects,
-        filters: { projectId: matched.id.toString(), state },
-        show,
-        paging,
-        activeProjectSlug: matched.slug,
-        unknownProjectSlug: null as string | null,
-        problem: null as null,
-      };
+      projectId = matched.id;
+      filters.projectId = projectId.toString();
     }
-    const client = control();
     const [{ runs, hasOlder }, listed] = await Promise.all([
       collectRunsPages(show, (request, timeoutMs) =>
-        unary(
-          client,
-          client.listRuns,
-          numericProjectId === null ? request : { ...request, projectId: numericProjectId },
-          { timeoutMs },
-        ),
+        unary(client, client.listRuns, projectId === null ? request : { ...request, projectId }, {
+          timeoutMs,
+        }),
       ),
-      listProjects(),
+      listing,
     ]);
-    if (numericProjectId !== null) {
+    if (projectId !== null) {
       for (const run of runs) {
         invariant(
-          run.projectId === numericProjectId,
+          run.projectId === projectId,
           `ListRuns returned run #${run.id} for project ${run.projectId}, ` +
-            `expected ${numericProjectId}`,
+            `expected ${projectId}`,
         );
       }
     }
     const { projects, slugs } = projectMetadata(listed);
-    const activeProjectSlug =
-      numericProjectId === null ? null : (slugs[numericProjectId.toString()] ?? null);
     const paging: RunsPaging = runsPaging(show, hasOlder);
     return {
       runs: runs.map(runView),
       slugs,
       projects,
-      filters: baseFilters,
+      filters,
       show,
       paging,
-      activeProjectSlug,
       unknownProjectSlug: null as string | null,
       problem: null as null,
     };
@@ -132,10 +100,9 @@ export const load: PageServerLoad = async ({ depends, url }) => {
       runs: [],
       slugs,
       projects,
-      filters: baseFilters,
+      filters,
       show,
       paging: null as null,
-      activeProjectSlug: null as string | null,
       unknownProjectSlug: null as string | null,
       problem: grpcProblem(caught),
     };
