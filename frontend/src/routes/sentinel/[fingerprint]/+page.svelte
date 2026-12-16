@@ -10,8 +10,13 @@
 
   let { data, form }: PageProps = $props();
   const finding = $derived(data.finding);
-  const pending = $derived(data.filing?.status === "enqueued");
-  const issueUrl = $derived(data.filing?.issueUrl ?? finding.issueUrl);
+  const pendingId = $derived(data.filing?.status === "enqueued" ? data.filing.id : null);
+  const POLL_INTERVAL_MS = 3000;
+  const POLL_ATTEMPTS_MAX = 40;
+  const issue = $derived(
+    (data.filing?.status === "succeeded" && data.filing.issue) || finding.issue,
+  );
+  let pollingPaused = $state(false);
   let busy = $state(false);
   let passkeySupported = $state(false);
   let passkeyError = $state("");
@@ -48,17 +53,24 @@
   });
 
   $effect(() => {
-    if (!pending) return;
+    pollingPaused = false;
+    if (pendingId === null) return;
+    let remaining = POLL_ATTEMPTS_MAX;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     async function refresh() {
+      remaining--;
       try {
         await invalidate("garimpo:sentinel-finding");
-      } finally {
-        if (active) timer = setTimeout(refresh, 3000);
+      } catch {
+        if (active) pollingPaused = true;
+        return;
       }
+      if (!active) return;
+      if (remaining > 0) timer = setTimeout(refresh, POLL_INTERVAL_MS);
+      else pollingPaused = true;
     }
-    timer = setTimeout(refresh, 3000);
+    timer = setTimeout(refresh, POLL_INTERVAL_MS);
     return () => {
       active = false;
       clearTimeout(timer);
@@ -75,17 +87,17 @@
     <AlertBanner>{passkeyError || form?.problem}</AlertBanner>
   {/if}
 
-  {#if pending}
+  {#if pendingId !== null}
     <AlertBanner tone="status">
-      Queued for GitHub. The issue link will appear here when filing completes.
-      <a href={`?action=${data.filing?.id}`} class={link} data-sveltekit-reload>Check status</a>
+      Queued for GitHub. {#if pollingPaused}Automatic updates paused.{/if}
+      <a href={`?action=${pendingId}`} class={link} data-sveltekit-reload>Check status</a>
     </AlertBanner>
   {:else if data.filing?.status === "failed"}
     <AlertBanner>GitHub issue filing failed.</AlertBanner>
   {/if}
-  {#if issueUrl}
+  {#if issue}
     <AlertBanner tone="ok">
-      GitHub issue <a class={link} href={issueUrl}>{finding.issueLabel}</a>
+      GitHub issue <a class={link} href={issue.href}>{issue.label}</a>
     </AlertBanner>
   {/if}
 
@@ -102,7 +114,7 @@
     {#if finding.muteReason}<p>Muted because {finding.muteReason}</p>{/if}
   </SurfaceCard>
 
-  {#if finding.state === "held" && !pending}
+  {#if finding.state === "held" && pendingId === null}
     <SurfaceCard as="section" ariaLabelledby="file-issue" class="space-y-4">
       <h2 id="file-issue" class="scroll-mt-20 text-lg font-semibold">File issue</h2>
       <p class="text-sm text-fg-secondary">

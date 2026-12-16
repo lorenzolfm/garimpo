@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { Server, ServerCredentials, status } from "@grpc/grpc-js";
+import { UnknownFieldHandler, WireType } from "@protobuf-ts/runtime";
 import { createServer } from "vite";
 
 const fingerprint = "1234567890abcdef";
@@ -24,6 +25,8 @@ let finding;
 let action;
 /** @type {import("../src/lib/proto/garimpo/v1/sentinel").ListFindingsRequest | undefined} */
 let listed;
+const pageToken = "1700000000000000:1234567890abcdef";
+let moreFindings = false;
 let verified = 0;
 let filed = 0;
 
@@ -99,11 +102,22 @@ before(async () => {
   register(SentinelService, {
     ListFindings: ({ request }) => {
       listed = request;
-      return { findings: [finding] };
+      if (request.pageToken) {
+        assert.equal(request.pageToken, pageToken);
+        return { findings: [{ ...finding, title: "Older incident" }] };
+      }
+      return { findings: [finding], nextPageToken: moreFindings ? pageToken : undefined };
     },
-    GetFinding: ({ request }) => {
+    GetFilingStatus: ({ request }) => {
       assert.equal(request.fingerprint, fingerprint);
-      return { finding, actions: filed ? [action] : [], sightings: [] };
+      if (request.actionId !== undefined) assert.equal(request.actionId, action.id);
+      if (!filed) return { finding, filing: { oneofKind: "idle", idle: {} } };
+      if (action.status === 2) {
+        return { finding, filing: { oneofKind: "queuedActionId", queuedActionId: action.id } };
+      }
+      if (action.status === 4) return { finding, filing: { oneofKind: "failed", failed: {} } };
+      const filedIssue = { label: "acme/ops#42", url: action.issueUrl };
+      return { finding, filing: { oneofKind: "filedIssue", filedIssue } };
     },
     FileIssue: ({ request, metadata }) => {
       assert.equal(request.fingerprint, fingerprint);
@@ -116,12 +130,22 @@ before(async () => {
       finding = { ...finding, state: 6, muteReason: request.reason };
       return { finding };
     },
-    SweepNow: () => ({
-      findingsObserved: 2,
-      probeFailures: 1,
-      tally: { held: 1, kept: 1, opened: 0, commented: 0, reopened: 0, quieted: 0 },
-      actions: [{ ...action, kind: 6, status: 1, reason: "Daily budget reached" }],
-    }),
+    SweepNow: () => {
+      const tally = { held: 1, kept: 1, opened: 0, commented: 0, reopened: 0, quieted: 0 };
+      UnknownFieldHandler.onRead(
+        "garimpo.v1.SentinelTally",
+        tally,
+        7,
+        WireType.Varint,
+        Uint8Array.of(1),
+      );
+      return {
+        findingsObserved: 2,
+        probeFailures: 1,
+        tally,
+        actions: [{ ...action, kind: 6, status: 1, reason: "Daily budget reached" }],
+      };
+    },
   });
   http = createHttpServer(vite.middlewares);
   http.listen(0, "127.0.0.1");
@@ -131,6 +155,7 @@ before(async () => {
 });
 
 beforeEach(() => {
+  moreFindings = false;
   verified = filed = 0;
   finding = {
     fingerprint,
@@ -184,6 +209,41 @@ describe("Sentinel inbox", () => {
     assert.deepEqual(listed?.minSeverity?.severity, { oneofKind: "warning", warning: {} });
   });
 
+  it("keeps raw log examples out of inbox and detail page data", async () => {
+    const evidence = {
+      kind: "logs",
+      templates: [
+        { template: "masked request failed", count: 7, example: "request 123456 failed" },
+      ],
+    };
+    finding = { ...finding, kind: 2, evidenceJson: JSON.stringify(evidence) };
+    for (const path of ["/sentinel", findingPath]) {
+      const response = await visit(path);
+      assert.equal(response.status, 200);
+      const html = await response.text();
+      assert.match(html, /masked request failed/);
+      assert.doesNotMatch(html, /123456 failed/);
+    }
+  });
+
+  it("paginates matching findings while preserving filters in links and actions", async () => {
+    moreFindings = true;
+    const filters = "state=held&severity=warning";
+    const first = await (await visit(`/sentinel?${filters}`)).text();
+    const older = first.match(/href="([^"]+)">Older findings/);
+    assert.ok(older);
+    const next = older[1].replaceAll("&amp;", "&");
+    assert.equal(next, `/sentinel?${filters}&after=${encodeURIComponent(pageToken)}`);
+    const second = await (await visit(next)).text();
+    assert.match(second, /Older incident/);
+    assert.doesNotMatch(second, />Older findings<|Missed jobs/);
+    assert.ok(
+      second.includes(`action="?/mute&amp;${next.split("?")[1].replaceAll("&", "&amp;")}"`),
+    );
+    assert.deepEqual(listed?.state?.state, { oneofKind: "held", held: {} });
+    assert.deepEqual(listed?.minSeverity?.severity, { oneofKind: "warning", warning: {} });
+  });
+
   it("requires a signed-in admin and fresh proof before dispatching FileIssue", async () => {
     const anonymous = await fetch(origin + findingPath, {
       method: "POST",
@@ -220,12 +280,37 @@ describe("Sentinel inbox", () => {
     assert.doesNotMatch(inbox, /#file-issue/);
   });
 
+  it("shows a queued sweep filing and offers a verified retry after failure", async () => {
+    filed = 1;
+    action = { ...action, kind: 1 };
+    const queued = await (await visit(findingPath)).text();
+    assert.match(queued, /Queued for GitHub/);
+    assert.doesNotMatch(queued, /name="password"/);
+    action = { ...action, status: 4 };
+    const failed = await (await visit(findingPath)).text();
+    assert.match(failed, /GitHub issue filing failed/);
+    assert.match(failed, /name="password"/);
+    assert.doesNotMatch(failed, /Queued for GitHub/);
+  });
+
   it("requires a mute reason and shows the updated finding", async () => {
     assert.equal((await visit("/sentinel?/mute", { fingerprint, reason: "  " })).status, 400);
     const muted = await visit("/sentinel?/mute", { fingerprint, reason: "  Planned maintenance " });
     assert.equal(muted.status, 200);
     assert.equal(finding.muteReason, "Planned maintenance");
     assert.match(await muted.text(), /Planned maintenance/);
+  });
+
+  it("accepts 256 Unicode characters in a mute reason", async () => {
+    const reason = "🛠".repeat(256);
+    const inbox = await (await visit("/sentinel")).text();
+    assert.match(inbox, /name="reason"[^>]*maxlength="512"/);
+    assert.equal(
+      (await visit("/sentinel?/mute", { fingerprint, reason: reason + "x" })).status,
+      400,
+    );
+    assert.equal((await visit("/sentinel?/mute", { fingerprint, reason })).status, 200);
+    assert.equal(finding.muteReason, reason);
   });
 
   it("shows the sweep tally, probe failures and individual plan actions", async () => {

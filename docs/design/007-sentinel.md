@@ -199,6 +199,9 @@ the full homelab and routes each service to its repository (`garimpo`, `elo`, `s
   asks the signed-in admin to verify with a passkey or their password and configured second factor.
   The finding shows the queued write, then links to the GitHub issue when the outbox delivers it.
   **Mute** records a reason. **Sweep now** runs a sweep and displays its tally and actions.
+  When rolling back the application after step-up verification has been used, keep the expanded
+  `admin_auth_kind` enum. Earlier binaries can run with it, and the append-only audit log retains
+  the verification attempts and any recovery-code references to them.
 - **Grafana webhook push.** A Grafana contact point posting to `garimpo` (HMAC-verified, like
   GitHub webhooks in `project_config`) so alerts become findings within seconds, not at the next
   sweep.

@@ -2,13 +2,16 @@ import {
   SentinelActionKind,
   SentinelActionStatus,
   SentinelFindingState,
+  SentinelProbeKind,
   SentinelSeverity,
+  type GetFilingStatusResponse,
   type SentinelAction,
   type SentinelFinding,
   type SentinelFindingStateChoice,
   type SentinelSeverityChoice,
 } from "$lib/proto/garimpo/v1/sentinel";
 import type { StepUpProof } from "$lib/proto/garimpo/admin/v1/admin";
+import { parseId } from "$lib/server/ci";
 import { timestampToIso, verifyStepUp } from "$lib/server/auth";
 import {
   describeGrpcError,
@@ -19,7 +22,7 @@ import {
   unary,
 } from "$lib/server/grpc";
 
-const FINDINGS_LIMIT = 256;
+const FINDINGS_PAGE_SIZE = 16;
 
 const STATES = {
   held: { oneofKind: "held", held: {} },
@@ -51,6 +54,26 @@ function label(name?: string) {
   return name?.toLowerCase().replaceAll("_", " ") ?? "unknown";
 }
 
+function issueLink(source: Pick<SentinelFinding, "issueUrl" | "issueRepo" | "issueNumber">) {
+  const href = httpUrl(source.issueUrl);
+  if (!href) return null;
+  const label =
+    source.issueNumber && source.issueRepo
+      ? `${source.issueRepo}#${source.issueNumber}`
+      : "View issue";
+  return { href, label };
+}
+
+function inboxEvidence(finding: SentinelFinding) {
+  if (finding.kind !== SentinelProbeKind.LOGS) return finding.evidenceJson;
+  try {
+    const evidence: unknown = JSON.parse(finding.evidenceJson);
+    return JSON.stringify(evidence, (key, value) => (key === "example" ? undefined : value));
+  } catch {
+    return "Log evidence unavailable.";
+  }
+}
+
 function findingView(finding: SentinelFinding) {
   return {
     fingerprint: finding.fingerprint,
@@ -63,15 +86,12 @@ function findingView(finding: SentinelFinding) {
     holdReason: finding.holdReason,
     muteReason: finding.muteReason,
     runbook: finding.runbook,
-    evidence: finding.evidenceJson,
+    evidence: inboxEvidence(finding),
     links: finding.links.flatMap(({ label, url }) => {
       const href = httpUrl(url);
       return href ? [{ label, href }] : [];
     }),
-    issueUrl: httpUrl(finding.issueUrl),
-    issueLabel: finding.issueNumber
-      ? `${finding.issueRepo ?? ""}#${finding.issueNumber}`
-      : "View issue",
+    issue: issueLink(finding),
   };
 }
 
@@ -82,7 +102,6 @@ function actionView(action: SentinelAction) {
     kind: label(SentinelActionKind[action.kind]),
     status: label(SentinelActionStatus[action.status]),
     reason: action.reason,
-    issueUrl: httpUrl(action.issueUrl),
   };
 }
 
@@ -93,28 +112,55 @@ export async function listFindings(params: URLSearchParams) {
   const result = await unary(client, client.listFindings, {
     state: state && { state },
     minSeverity: severity && { severity },
-    limit: FINDINGS_LIMIT,
+    limit: FINDINGS_PAGE_SIZE,
+    pageToken: params.get("after") ?? undefined,
   });
   return {
     state: state?.oneofKind ?? "",
     severity: severity?.oneofKind ?? "",
     findings: result.findings.map(findingView),
-    atLimit: result.findings.length === FINDINGS_LIMIT,
+    after: params.get("after"),
+    next: result.nextPageToken,
   };
 }
 
-export async function getFinding(fingerprint: string) {
+function filingView(filing: GetFilingStatusResponse["filing"]) {
+  switch (filing.oneofKind) {
+    case "idle":
+      return null;
+    case "queuedActionId":
+      return { status: "enqueued", id: String(filing.queuedActionId) } as const;
+    case "filedIssue": {
+      const href = httpUrl(filing.filedIssue.url);
+      const issue = href ? { href, label: filing.filedIssue.label } : null;
+      return { status: "succeeded", issue } as const;
+    }
+    case "failed":
+      return { status: "failed" } as const;
+    default:
+      throw new InvalidResponseError("Missing GitHub filing status");
+  }
+}
+
+export async function getFilingStatus(fingerprint: string, actionId: string | null) {
   const client = sentinel();
-  const { finding, actions } = await unary(client, client.getFinding, { fingerprint });
-  if (!finding) throw new InvalidResponseError("GetFinding returned no finding");
-  return { finding: findingView(finding), actions: actions.map(actionView) };
+  const { finding, filing } = await unary(client, client.getFilingStatus, {
+    fingerprint,
+    actionId: parseId(actionId) ?? undefined,
+  });
+  if (!finding || finding.fingerprint !== fingerprint) {
+    throw new InvalidResponseError("GetFilingStatus returned the wrong finding");
+  }
+  return { finding: findingView(finding), filing: filingView(filing) };
 }
 
 export async function fileIssue(token: string, proof: StepUpProof, fingerprint: string) {
   await verifyStepUp(token, proof);
   const client = sentinel();
   const { action } = await unary(client, client.fileIssue, { fingerprint });
-  if (!action) throw new InvalidResponseError("FileIssue returned no action");
+  if (!action || action.id <= 0n || action.fingerprint !== fingerprint) {
+    throw new InvalidResponseError("FileIssue returned no matching action");
+  }
   return String(action.id);
 }
 
@@ -126,10 +172,18 @@ export async function muteFinding(fingerprint: string, reason: string) {
 export async function sweepNow() {
   const client = sentinel();
   const result = await unary(client, client.sweepNow, {}, { timeoutMs: SWEEP_TIMEOUT_MS });
+  const tally = result.tally;
   return {
     observed: result.findingsObserved,
     failures: result.probeFailures,
-    tally: result.tally,
+    tally: tally && {
+      opened: tally.opened,
+      commented: tally.commented,
+      reopened: tally.reopened,
+      quieted: tally.quieted,
+      kept: tally.kept,
+      held: tally.held,
+    },
     actions: result.actions.map(actionView),
   };
 }

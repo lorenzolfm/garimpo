@@ -1,5 +1,5 @@
 import { parseStepUpProof, readFormString, requireAuthenticatedSession } from "$lib/server/auth";
-import { fileIssue, getFinding, sentinelProblem } from "$lib/server/sentinel";
+import { fileIssue, getFilingStatus, sentinelProblem } from "$lib/server/sentinel";
 import { error, fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
@@ -13,11 +13,7 @@ export const load: PageServerLoad = async ({ params, url, locals, depends }) => 
   const fingerprint = validFingerprint(params.fingerprint);
   depends("garimpo:sentinel-finding");
   try {
-    const { finding, actions } = await getFinding(fingerprint);
-    const actionId = url.searchParams.get("action");
-    const filing = actionId
-      ? actions.find((action) => action.id === actionId)
-      : actions.find((action) => action.kind === "file issue" && action.status === "enqueued");
+    const { finding, filing } = await getFilingStatus(fingerprint, url.searchParams.get("action"));
     return { pageTitle: finding.title, finding, filing };
   } catch (caught) {
     const { status, message } = sentinelProblem(caught);

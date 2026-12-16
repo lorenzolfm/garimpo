@@ -1451,7 +1451,7 @@ fn oneofs_of_each_method(descriptors: &[u8]) -> (Oneofs, Oneofs) {
 }
 
 #[test]
-fn the_oneofs_of_a_response_are_a_permission_s_and_a_cron_s() {
+fn the_response_oneofs_match_the_service_descriptors() {
     let (_, answered) = oneofs_of_each_method(handlers::proto::admin::FILE_DESCRIPTOR_SET);
     let (_, public) = oneofs_of_each_method(handlers::proto::FILE_DESCRIPTOR_SET);
 
@@ -1481,6 +1481,7 @@ fn the_oneofs_of_a_response_are_a_permission_s_and_a_cron_s() {
                 "insights.scope.scope".to_owned(),
             ),
             ("/garimpo.v1.WorkerService/UploadNar".to_owned(), "outcome".to_owned()),
+            ("/garimpo.v1.SentinelService/GetFilingStatus".to_owned(), "filing".to_owned()),
         ]
     );
 }

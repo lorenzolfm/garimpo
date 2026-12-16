@@ -334,6 +334,23 @@ impl SentinelHarness {
         }
     }
 
+    async fn filing(
+        &mut self,
+        fingerprint: &str,
+        action_id: Option<i64>,
+    ) -> crate::proto::get_filing_status_response::Filing {
+        self.client
+            .get_filing_status(crate::proto::GetFilingStatusRequest {
+                fingerprint: fingerprint.to_owned(),
+                action_id,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .filing
+            .unwrap()
+    }
+
     async fn wait_for_state(
         &mut self,
         fingerprint: &str,
@@ -395,6 +412,61 @@ fn alerts_json(items: &[(&str, &str, &str)]) -> String {
     serde_json::Value::Array(array).to_string()
 }
 
+async fn assert_pages_for_tied_findings(harness: &mut SentinelHarness, mut expected: [&str; 2]) {
+    let first_page = harness
+        .client
+        .list_findings(crate::proto::ListFindingsRequest { limit: Some(1), ..Default::default() })
+        .await
+        .unwrap()
+        .into_inner();
+    let second_page = harness
+        .client
+        .list_findings(crate::proto::ListFindingsRequest {
+            limit: Some(1),
+            page_token: Some(first_page.next_page_token.unwrap()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(first_page.findings.len(), 1);
+    assert_eq!(second_page.findings.len(), 1);
+    assert_eq!(second_page.next_page_token, None);
+    expected.sort_unstable();
+    assert_eq!(first_page.findings[0].fingerprint, expected[0]);
+    assert_eq!(second_page.findings[0].fingerprint, expected[1]);
+    let invalid_page = harness
+        .client
+        .list_findings(crate::proto::ListFindingsRequest {
+            page_token: Some("invalid".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(invalid_page.code(), tonic::Code::InvalidArgument);
+}
+
+async fn insert_abandoned_filing_before_history(harness: &SentinelHarness, fingerprint: &str) {
+    let (sql, connection) =
+        tokio_postgres::connect(harness.test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    sql.execute(
+        "INSERT INTO sentinel_actions (fingerprint, kind, status, payload_json, created_at) \
+         VALUES ($1::text, 'open', 'enqueued', '{}', NOW())",
+        &[&fingerprint],
+    )
+    .await
+    .unwrap();
+    let history_limit = i32::from(database::queries::sentinel::ACTIONS_PER_FINDING_MAX);
+    sql.execute(
+        "INSERT INTO sentinel_actions (fingerprint, kind, status, created_at, completed_at) \
+         SELECT $1::text, 'keep', 'recorded', NOW(), NOW() FROM generate_series(1, $2::integer)",
+        &[&fingerprint, &history_limit],
+    )
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn sweep_now_uses_outbox_for_opens_and_file_issue_spends_budget() {
     let config = r#"
@@ -446,6 +518,8 @@ min_active_minutes = 0
         opened_finding.links.iter().any(|link| link.url == "https://grafana.test/alerting/rule/1")
     );
 
+    assert_pages_for_tied_findings(&mut harness, [&held_fp, &open_fp]).await;
+
     let held_list = harness
         .client
         .list_findings(crate::proto::ListFindingsRequest {
@@ -454,6 +528,7 @@ min_active_minutes = 0
             }),
             min_severity: None,
             limit: None,
+            page_token: None,
         })
         .await
         .unwrap()
@@ -470,12 +545,19 @@ min_active_minutes = 0
                 severity: Some(crate::proto::sentinel_severity_choice::Severity::Critical(())),
             }),
             limit: None,
+            page_token: None,
         })
         .await
         .unwrap()
         .into_inner();
     assert_eq!(critical_list.findings.len(), 1);
     assert_eq!(critical_list.findings[0].fingerprint, open_fp);
+
+    insert_abandoned_filing_before_history(&harness, &held_fp).await;
+    assert_eq!(
+        harness.filing(&held_fp, None).await,
+        crate::proto::get_filing_status_response::Filing::Failed(())
+    );
 
     let filed = harness
         .client
@@ -490,6 +572,18 @@ min_active_minutes = 0
     let filed_detail =
         harness.wait_for_state(&held_fp, crate::proto::SentinelFindingState::Open).await;
     assert_eq!(filed_detail.finding.unwrap().issue_number, Some(2));
+
+    let crate::proto::get_filing_status_response::Filing::FiledIssue(link) =
+        harness.filing(&held_fp, Some(file_action.id)).await
+    else {
+        panic!("expected the delivered filing");
+    };
+    assert_eq!(link.label, "acme/ops#2");
+    assert_eq!(link.url, "https://github.com/acme/ops/issues/2");
+    let idle = crate::proto::get_filing_status_response::Filing::Idle(());
+    assert_eq!(harness.filing(&open_fp, Some(file_action.id)).await, idle);
+    let held_action = sweep.actions.iter().find(|action| action.fingerprint == held_fp).unwrap();
+    assert_eq!(harness.filing(&held_fp, Some(held_action.id)).await, idle);
 
     let duplicate = harness
         .client

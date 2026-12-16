@@ -15,9 +15,14 @@
     ["closedNotPlanned", "Closed as not planned"],
     ["muted", "Muted"],
   ];
-  const filterQuery = $derived(
-    new URLSearchParams({ state: data.state, severity: data.severity }).toString(),
-  );
+  function pageQuery(after?: string | null) {
+    const params = new URLSearchParams();
+    if (data.state) params.set("state", data.state);
+    if (data.severity) params.set("severity", data.severity);
+    if (after) params.set("after", after);
+    return params.toString();
+  }
+  const filterQuery = $derived(pageQuery(data.after));
   const control =
     "rounded-control border border-border-strong bg-surface-elevated px-3 py-2 text-sm";
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
@@ -159,8 +164,8 @@
             </td>
             <td class="px-4 py-3 text-fg-secondary">{formatTimestamp(finding.lastSeen)}</td>
             <td class="px-4 py-3">
-              {#if finding.issueUrl}
-                <a class={link} href={finding.issueUrl}>{finding.issueLabel}</a>
+              {#if finding.issue}
+                <a class={link} href={finding.issue.href}>{finding.issue.label}</a>
               {:else}
                 —
               {/if}
@@ -186,7 +191,7 @@
                     <input type="hidden" name="fingerprint" value={finding.fingerprint} />
                     <label class="grid gap-1 text-xs">
                       Mute reason
-                      <input name="reason" required maxlength="256" class={control} />
+                      <input name="reason" required maxlength="512" class={control} />
                     </label>
                     <button class={control}>Mute finding</button>
                   </form>
@@ -196,15 +201,16 @@
           </tr>
         {/each}
       </DataTable>
-      {#if data.atLimit}
-        <p class="text-sm text-fg-secondary">
-          Showing the {data.findings.length} most recently seen matching findings.
-        </p>
+      {#if data.next}
+        <a class={link} href={`/sentinel?${pageQuery(data.next)}`}>Older findings</a>
       {/if}
     {:else}
       <p class="rounded-card border border-border-subtle p-6 text-fg-secondary">
         {data.state || data.severity ? "No findings match these filters." : "No findings yet."}
       </p>
+    {/if}
+    {#if data.after}
+      <a class={link} href={`/sentinel?${pageQuery()}`}>Most recent findings</a>
     {/if}
   </section>
 </div>
