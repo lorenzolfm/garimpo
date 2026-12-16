@@ -6,7 +6,8 @@ import {
   whoAmI,
 } from "$lib/server/auth";
 import { describeGrpcError } from "$lib/server/grpc";
-import { error, json, redirect, type Handle, type HandleServerError } from "@sveltejs/kit";
+import { error, json, redirect } from "@sveltejs/kit";
+import type { Handle, HandleServerError } from "@sveltejs/kit/hooks";
 import { randomBytes } from "node:crypto";
 
 // Every check below reads the route that SvelteKit's router matched, not the raw pathname.
@@ -164,16 +165,20 @@ function safeClientMessage(message: string): string {
   return trimmed.length > 0 ? trimmed : "Request failed";
 }
 
-export const handleError: HandleServerError = ({ error, event, status, message }) => {
-  if (status === 404) {
-    return {
-      message: "Page not found",
-    };
-  }
-  if (status >= 400 && status < 500) {
-    return {
-      message: safeClientMessage(message),
-    };
+export const handleError: HandleServerError = ({ kind, error, event }) => {
+  let status = 500;
+  if (kind !== "unknown") {
+    status = error.status;
+    if (status === 404) {
+      return {
+        message: "Page not found",
+      };
+    }
+    if (status >= 400 && status < 500) {
+      return {
+        message: safeClientMessage(error.message),
+      };
+    }
   }
 
   const errorId = generateErrorId();

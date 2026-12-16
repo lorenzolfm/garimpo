@@ -82,8 +82,7 @@
     const keepShow = !("projectId" in next) && data.show !== RUNS_SHOW_STEP;
     try {
       await goto(runsUrl({ ...next, show: keepShow ? data.show : undefined }), {
-        keepFocus: true,
-        noScroll: true,
+        reset: false,
       });
     } catch (caught) {
       console.error("Filtering runs failed:", caught);
@@ -107,9 +106,8 @@
     filterError = null;
     try {
       await goto(runsUrl({ show: nextShow }), {
-        noScroll: true,
-        keepFocus: true,
-        replaceState: true,
+        reset: false,
+        replace: true,
       });
     } catch (caught) {
       console.error("Loading older runs failed:", caught);

@@ -13,6 +13,10 @@ name = "deny"
 command = ["nix", "run", "--no-update-lock-file", ".#dev", "--", "deny"]
 
 [[steps]]
+name = "npm-audit"
+command = ["nix", "run", "--no-update-lock-file", ".#dev", "--", "npm-audit"]
+
+[[steps]]
 name = "lint"
 when.event = ["pull_request"]
 command = ["nix", "develop", "--no-update-lock-file", ".", "--command", "bash", "-euc", '''
