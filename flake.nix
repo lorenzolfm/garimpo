@@ -471,7 +471,10 @@
             common
             // {
               pname = "garimpo-checked";
-              buildPhaseCargoCommand = eachClippyRun cargoCheck;
+              buildPhaseCargoCommand = ''
+                ${eachClippyRun cargoCheck}
+                ${cargoCheck "--workspace --lib --bins"}
+              '';
               doCheck = false;
             }
           );
