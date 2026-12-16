@@ -129,7 +129,6 @@ export const load: PageServerLoad = async ({ url }) => {
   }
 
   return {
-    pageTitle: "Projects",
     projects,
     problem,
     undeclaredState:

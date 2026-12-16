@@ -11,7 +11,6 @@ import type { Actions, PageServerLoad } from "./$types";
 
 export const load: PageServerLoad = async ({ url }) => {
   return {
-    pageTitle: "Sign in",
     next: safeRedirectTarget(url.searchParams.get("next")),
   };
 };

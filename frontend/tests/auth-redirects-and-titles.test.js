@@ -356,6 +356,7 @@ describe("admin page titles", () => {
     ["/admin/password", "Change Password | garimpo"],
     ["/admin/totp", "TOTP 2FA | garimpo"],
     ["/admin/passkeys", "Passkeys | garimpo"],
+    ["/admin/permissions", "Admin Permissions | garimpo"],
   ]) {
     it(`renders ${expectedTitle} on ${path}`, async () => {
       listPasskeysShouldFail = false;

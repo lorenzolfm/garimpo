@@ -89,3 +89,28 @@ fn each_target_has_a_corpus_and_a_libfuzzer_binary_and_nothing_else_does() {
         .collect();
     assert_eq!(listed, names);
 }
+
+#[test]
+fn garimpo_manifest_lists_every_fuzz_target_and_matches_image_layout() {
+    let manifest_path = fuzz_directory().join("..").join("garimpo.toml");
+    let raw = std::fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|error| panic!("{}: {error}", manifest_path.display()));
+    let config = project_config::parse(&raw)
+        .unwrap_or_else(|error| panic!("{}: {error}", manifest_path.display()));
+
+    assert_eq!(config.project().slug(), "garimpo");
+    assert_eq!(config.project().repo_url(), "https://github.com/lorenzolfm/garimpo");
+    assert_eq!(config.project().default_branch(), "main");
+
+    let expected_names = targets();
+    let configured_names: std::collections::BTreeSet<String> =
+        config.fuzz_targets().iter().map(|target| target.name().to_owned()).collect();
+    assert_eq!(configured_names, expected_names);
+
+    for target in config.fuzz_targets() {
+        assert_eq!(target.image(), "ghcr.io/lorenzolfm/garimpo-fuzz:main");
+        assert_eq!(target.binary(), format!("/targets/{}", target.name()));
+        assert_eq!(target.nix_flake_attr(), Some("fuzzImage"));
+        assert_eq!(target.seed_corpus_dir(), Some(format!("/corpus/{}", target.name())).as_deref());
+    }
+}

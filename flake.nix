@@ -62,6 +62,7 @@
             fileset = pkgs.lib.fileset.unions [
               cargoFiles
               ./examples
+              ./garimpo.toml
               (pkgs.lib.fileset.fileFilter (file: file.name == "clippy.toml") ./.)
             ];
           };
@@ -74,6 +75,7 @@
               ./.config/nextest.toml
               ./examples
               ./fuzz/corpus
+              ./garimpo.toml
             ];
           };
 
@@ -1332,6 +1334,19 @@
             inherit pkgs systems;
           };
 
+          fuzzImageBundle = import ./nix/fuzz-image.nix {
+            inherit
+              pkgs
+              craneLib
+              version
+              revision
+              ;
+            src = testSrc;
+            garimpoToml = ./garimpo.toml;
+            inherit (ciServer.meta) homepage;
+            runnerEntrypoint = runnerEntrypointBundle.package;
+          };
+
           dev = import ./nix/dev {
             inherit
               pkgs
@@ -1483,6 +1498,7 @@
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             inherit image webImage;
             workerImage = workerImageBundle.image;
+            fuzzImage = fuzzImageBundle.image;
           };
 
           checks =
@@ -1513,6 +1529,7 @@
             // sharedCiChecks
             // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
               workerImage = workerImageBundle.check;
+              fuzzImage = fuzzImageBundle.check;
             };
 
           inherit formatter shell;

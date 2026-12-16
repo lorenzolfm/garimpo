@@ -29,14 +29,13 @@ export const load: PageServerLoad = async ({ depends, url }) => {
   try {
     const workers = await listWorkers();
     return {
-      pageTitle: "Machines",
       controls,
       workers: workers.map(workerView),
       problem: null,
     };
   } catch (caught) {
     console.error("ListWorkers failed:", caught);
-    return { pageTitle: "Machines", controls, workers: [], problem: grpcProblem(caught) };
+    return { controls, workers: [], problem: grpcProblem(caught) };
   }
 };
 

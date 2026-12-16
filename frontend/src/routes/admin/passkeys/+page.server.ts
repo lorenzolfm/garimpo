@@ -18,13 +18,11 @@ export const load: PageServerLoad = async ({ locals }) => {
   try {
     const passkeys = await listPasskeys(token);
     return {
-      pageTitle: "Passkeys",
       passkeys: { ok: true as const, items: passkeys },
     };
   } catch (caught) {
     const info = describeGrpcError(caught);
     return {
-      pageTitle: "Passkeys",
       passkeys: { ok: false as const, message: info.message },
     };
   }
