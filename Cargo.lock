@@ -948,6 +948,7 @@ dependencies = [
  "opentelemetry_sdk",
  "p256",
  "password",
+ "project_config",
  "seal",
  "serde_json",
  "sha2",

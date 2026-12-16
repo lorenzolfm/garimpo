@@ -13,7 +13,6 @@ import type { Actions, PageServerLoad } from "./$types";
 export const load: PageServerLoad = async ({ locals }) => {
   const session = requireAnySession(locals);
   return {
-    pageTitle: "Change Password",
     mustChangePassword: session.status === "must_change_password",
   };
 };

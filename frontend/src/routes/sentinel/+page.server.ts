@@ -6,7 +6,7 @@ import type { Actions, PageServerLoad } from "./$types";
 export const load: PageServerLoad = async ({ url, locals }) => {
   requireAuthenticatedSession(locals);
   try {
-    return { pageTitle: "Sentinel", ...(await listFindings(url.searchParams)) };
+    return await listFindings(url.searchParams);
   } catch (caught) {
     const { status, message } = sentinelProblem(caught);
     error(status, message);

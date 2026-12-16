@@ -399,6 +399,7 @@ async fn the_gauges_come_from_the_leader_alone() {
     let each = [
         ("unhandled", "a-removed-message", 1),
         ("waiting", "github-check-run", 0),
+        ("waiting", "github-sync-project-config", 0),
         ("waiting", "sentinel-github-write", 0),
         ("waiting", "sentinel-webhook-triage", 0),
     ]

@@ -77,7 +77,6 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   if (parsedTarget === null) {
     const hasPasskeys = await checkHasPasskeys(token);
     return {
-      pageTitle: "Admin Permissions",
       selfPublicId,
       targetPublicId: rawTarget,
       targetValid: false,
@@ -98,7 +97,6 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   ]);
 
   return {
-    pageTitle: "Admin Permissions",
     selfPublicId,
     targetPublicId: parsedTarget,
     targetValid: true,
