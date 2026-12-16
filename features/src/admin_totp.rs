@@ -1222,6 +1222,45 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_proved_password_cannot_remove_a_totp_that_has_since_been_removed_or_replaced() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let token = full(&setup).await;
+        let (secret, codes) = turned_on(&setup, &token).await;
+        let keys = crate::admin_step_up::Keys {
+            hasher: &setup.hasher,
+            cipher: &seal::testing::cipher(),
+            indexes: &blind_index::testing::indexes(),
+            relying_party: &crate::admin_step_up::tests::relying_party(),
+        };
+        let password = crate::admin_sessions::tests::NEW;
+        let credentials =
+            crate::admin_passkeys::tests::credentials(password, code(&setup, &secret));
+        let proof = crate::admin_step_up::Proof::Password(credentials);
+        let proved = crate::admin_step_up::prove_with_totp(&setup.database, &keys, &token, proof);
+        let std::ops::ControlFlow::Continue(fresh) = proved.await.unwrap() else {
+            panic!("expected a password proof for the active TOTP");
+        };
+        let digest = token.digest();
+        let assert_stale = async || {
+            let rechecked = setup.database.write(async |connection| {
+                crate::admin_step_up::fresh_admin_with_totp(connection, &digest, &fresh).await
+            });
+            assert!(matches!(
+                rechecked.await.unwrap(),
+                std::ops::ControlFlow::Break(crate::admin_step_up::TotpStopped::Refused(
+                    crate::admin_step_up::Refused::ChangedMeanwhile
+                ))
+            ));
+        };
+
+        let removed = remove(&setup, &token, password, recovery(&codes[0])).await;
+        assert!(matches!(removed, crate::admin_totp::RemoveOutcome::Removed));
+        assert_stale().await;
+        turned_on(&setup, &token).await;
+        assert_stale().await;
+    }
+
+    #[tokio::test]
     async fn a_passkey_steps_up_to_remove_totp_and_one_where_totp_is_off_is_refused_as_off() {
         let setup = crate::admin_sessions::tests::setup().await;
         let token = full(&setup).await;
@@ -1234,10 +1273,13 @@ pub(crate) mod tests {
 
         assert!(matches!(removed, crate::admin_totp::RemoveOutcome::Removed));
         assert_eq!(last_attempt(&setup).await, "remove_totp passkey succeeded");
-        let proof = crate::admin_passkeys::tests::by_passkey(&setup, &token, &mut laptop);
-        let off = removed_by(&setup, &token, proof.await).await;
+        let proof = crate::admin_passkeys::tests::by_passkey(&setup, &token, &mut laptop).await;
+        let before = attempts(&setup).await;
+        assert_eq!(crate::admin_passkeys::tests::challenges(&setup).await, 1);
+        let off = removed_by(&setup, &token, proof).await;
         assert!(matches!(off, crate::admin_totp::RemoveOutcome::TotpOff));
-        assert_eq!(last_attempt(&setup).await, "remove_totp passkey succeeded");
+        assert_eq!(attempts(&setup).await, before);
+        assert_eq!(crate::admin_passkeys::tests::challenges(&setup).await, 1);
     }
 
     #[tokio::test]

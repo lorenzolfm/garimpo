@@ -17,7 +17,9 @@
     ++ testTools
     ++ [
       localTestPostgres
+      pkgs.bash
       pkgs.git
+      pkgs.gnugrep
       pkgs.nix
     ];
   text = ''

@@ -240,11 +240,20 @@
   </section>
 
   <section class="space-y-4">
-    <div>
-      <SectionHeading title="Granted Permissions" />
-      <p class="mt-1 text-xs text-fg-secondary">
-        RPC grants currently recorded for your admin identity.
-      </p>
+    <div class="flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <SectionHeading title="Granted Permissions" />
+        <p class="mt-1 text-xs text-fg-secondary">
+          RPC grants currently recorded for your admin identity.
+        </p>
+      </div>
+      <a
+        href="/admin/permissions"
+        class="inline-flex min-h-9 items-center text-xs font-medium text-accent transition-colors
+               hover:text-accent-hover"
+      >
+        Manage permissions &rarr;
+      </a>
     </div>
 
     {#if data.permissions.status === "forbidden"}

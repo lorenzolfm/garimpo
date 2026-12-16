@@ -43,7 +43,7 @@ describe("stateTone", () => {
 });
 
 describe("AdminSubNav", () => {
-  it("renders all four admin links and marks the active section with aria-current", () => {
+  it("renders all five admin links and marks the active section with aria-current", () => {
     const { body } = render(AdminSubNav, { props: { current: "/admin/totp" } });
     assert.match(body, /aria-label="Admin sections"/);
     assert.match(body, /<a[^>]*href="\/admin\/totp"[^>]*aria-current="page"/);
@@ -52,6 +52,7 @@ describe("AdminSubNav", () => {
     assert.match(body, /Password/);
     assert.match(body, /TOTP 2FA/);
     assert.match(body, /Passkeys/);
+    assert.match(body, /Permissions/);
   });
 
   it("hides AdminSubNav on /admin/password when mustChangePassword is true", () => {

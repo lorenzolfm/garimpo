@@ -12,6 +12,7 @@
     { href: "/admin/password", label: "Password" },
     { href: "/admin/totp", label: "TOTP 2FA" },
     { href: "/admin/passkeys", label: "Passkeys" },
+    { href: "/admin/permissions", label: "Permissions" },
   ] as const;
 
   const activeRoute = $derived.by((): string | null => {

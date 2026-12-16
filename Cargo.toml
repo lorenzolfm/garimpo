@@ -85,7 +85,7 @@ uuid = { workspace = true }
 webauthn = { workspace = true, features = ["testing"] }
 
 [build-dependencies]
-tonic-prost-build = { workspace = true }
+proto_build = { workspace = true }
 
 [lints]
 workspace = true
@@ -103,6 +103,7 @@ members = [
   "keytext",
   "password",
   "project_config",
+  "proto_build",
   "runner",
   "scheduler",
   "seal",
@@ -206,6 +207,7 @@ project_config = { path = "project_config" }
 prost = { version = "0.14.4", features = ["derive"], default-features = false }
 prost-types = { version = "0.14.4", default-features = false }
 proptest = { version = "1.12.0", features = ["std"], default-features = false }
+proto_build = { path = "proto_build" }
 ring = { version = "0.17.14", features = ["alloc", "std"], default-features = false }
 runner = { path = "runner" }
 rustix = { version = "1.1.6", features = ["std"], default-features = false }
