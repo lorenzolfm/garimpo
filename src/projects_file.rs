@@ -1017,8 +1017,8 @@ installation_id = 42
 trusted_authors = [\"lorenzolfm\"]
 
 [[projects]]
-slug = \"ci\"
-repo = \"lorenzolfm/ci\"
+slug = \"garimpo\"
+repo = \"lorenzolfm/garimpo\"
 github_repo_id = 1001
 visibility = \"public\"
 default_labels = [\"nix\"]
@@ -1041,10 +1041,13 @@ mode = \"shadow\"
         .unwrap();
         assert_eq!(projects.len(), 2);
         assert!(projects.iter().all(|entry| entry.project.managed_in_git && entry.project.enabled));
-        let ci =
-            &projects.iter().find(|entry| entry.project.slug.as_str() == "ci").unwrap().project;
-        assert_eq!(ci.default_labels.to_strings(), ["nix"]);
-        assert_eq!(ci.mode, database::types::ProjectMode::Gate);
+        let garimpo = &projects
+            .iter()
+            .find(|entry| entry.project.slug.as_str() == "garimpo")
+            .unwrap()
+            .project;
+        assert_eq!(garimpo.default_labels.to_strings(), ["nix"]);
+        assert_eq!(garimpo.mode, database::types::ProjectMode::Gate);
         let elo =
             &projects.iter().find(|entry| entry.project.slug.as_str() == "elo").unwrap().project;
         assert_eq!(elo.visibility, database::types::ProjectVisibility::Private);
@@ -1096,8 +1099,8 @@ installation_id = 42
 trusted_authors = [\"lorenzolfm\"]
 
 [[projects]]
-slug = \"ci\"
-repo = \"lorenzolfm/ci\"
+slug = \"garimpo\"
+repo = \"lorenzolfm/garimpo\"
 github_repo_id = 1001
 visibility = \"public\"
 mode = \"shadow\"
@@ -1114,12 +1117,15 @@ default_labels = [\"nix\", \"homelab-2\"]
         .await
         .unwrap();
         assert_eq!(after_remove.len(), 2);
-        let ci_after =
-            &after_remove.iter().find(|entry| entry.project.slug.as_str() == "ci").unwrap().project;
-        assert!(ci_after.enabled);
-        assert!(ci_after.managed_in_git);
-        assert_eq!(ci_after.mode, database::types::ProjectMode::Shadow);
-        assert_eq!(ci_after.default_labels.to_strings(), ["nix", "homelab-2"]);
+        let garimpo_after = &after_remove
+            .iter()
+            .find(|entry| entry.project.slug.as_str() == "garimpo")
+            .unwrap()
+            .project;
+        assert!(garimpo_after.enabled);
+        assert!(garimpo_after.managed_in_git);
+        assert_eq!(garimpo_after.mode, database::types::ProjectMode::Shadow);
+        assert_eq!(garimpo_after.default_labels.to_strings(), ["nix", "homelab-2"]);
         let elo_after = &after_remove
             .iter()
             .find(|entry| entry.project.slug.as_str() == "elo")
