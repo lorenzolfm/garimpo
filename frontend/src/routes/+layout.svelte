@@ -8,7 +8,14 @@
   let { data, children }: LayoutProps = $props();
 
   type SectionIcon =
-    "overview" | "projects" | "machines" | "runs" | "performance" | "sentinel" | "admin";
+    | "overview"
+    | "projects"
+    | "machines"
+    | "runs"
+    | "schedule"
+    | "performance"
+    | "sentinel"
+    | "admin";
   type SignOutVariant = "desktop" | "top-bar" | "mobile-drawer";
 
   interface Section {
@@ -60,6 +67,12 @@
       label: "Runs",
       icon: "runs",
       owns: (id: string) => id === "/runs" || id.startsWith("/runs/"),
+    },
+    {
+      href: "/schedule",
+      label: "Schedule",
+      icon: "schedule",
+      owns: (id: string) => id === "/schedule" || id.startsWith("/schedule/"),
     },
     {
       href: "/performance",
@@ -180,6 +193,11 @@
     {:else if icon === "runs"}
       <circle cx="12" cy="12" r="10" />
       <polygon points="10 8 16 12 10 16 10 8" />
+    {:else if icon === "schedule"}
+      <rect width="18" height="18" x="3" y="4" rx="2" />
+      <line x1="16" x2="16" y1="2" y2="6" />
+      <line x1="8" x2="8" y1="2" y2="6" />
+      <line x1="3" x2="21" y1="10" y2="10" />
     {:else if icon === "performance"}
       <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
     {:else if icon === "sentinel"}
@@ -231,8 +249,8 @@
       </div>
 
       {#if data.admin?.status === "authenticated"}
-        <div class="hidden items-center gap-6 md:flex">
-          <nav aria-label="Primary" class="flex items-center gap-6 text-sm font-medium">
+        <div class="hidden items-center gap-4 md:flex lg:gap-6">
+          <nav aria-label="Primary" class="flex items-center gap-4 text-sm font-medium lg:gap-6">
             {#each sections as section (section.href)}
               <a
                 href={section.href}

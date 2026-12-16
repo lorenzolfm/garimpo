@@ -78,6 +78,7 @@ fn proto_slot(view: &features::schedules::SlotView) -> crate::proto::Slot {
         has_crashed_job: view.has_crashed_job,
         created_at: Some(crate::grpc::domain::proto_timestamp(view.slot.created_at)),
         updated_at: Some(crate::grpc::domain::proto_timestamp(view.slot.updated_at)),
+        run_id: view.slot.run_id.map(|id| *id),
     }
 }
 

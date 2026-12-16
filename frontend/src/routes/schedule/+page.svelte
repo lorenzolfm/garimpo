@@ -1,0 +1,721 @@
+<script lang="ts">
+  import { enhance } from "$app/forms";
+  import { goto, invalidate } from "$app/navigation";
+  import { onMount, untrack } from "svelte";
+  import SlotBookingForm, {
+    type BookingFormMode,
+    type BookingFormValues,
+    type BookingSuccessInfo,
+  } from "$lib/components/schedule/SlotBookingForm.svelte";
+  import SlotDetailPanel from "$lib/components/schedule/SlotDetailPanel.svelte";
+  import WeekCalendar from "$lib/components/schedule/WeekCalendar.svelte";
+  import {
+    AlertBanner,
+    DataTable,
+    LiveRefreshControl,
+    PageHeader,
+    SectionHeading,
+    StatusBadge,
+    SurfaceCard,
+    type DataTableColumns,
+  } from "$lib/components/ui";
+  import {
+    SLOT_STATE_VISUALS,
+    addDaysToDateKey,
+    batchKindLabel,
+    formatCountdown,
+    formatDateTimeInZone,
+    formatDaysOfWeekSummary,
+    formatMinuteOfDay,
+    formatSliceDuration,
+    formatSlotTimeRange,
+    formatWeekRangeLabel,
+    isDifferentTimeZone,
+    localDateKey,
+    localDateTimeToUtcMs,
+    resolveNextUp,
+    startOfWeekDateKey,
+    type ScheduleView,
+    type SlotDisplayState,
+    type SlotView,
+  } from "$lib/schedule";
+  import type { ActionData, PageData } from "./$types";
+
+  const REFRESH_MS = 5_000;
+  const CLOCK_TICK_MS = 1_000;
+  const LEGEND_STATES: readonly SlotDisplayState[] = [
+    "booked",
+    "running",
+    "done",
+    "crashed",
+    "missed",
+    "cancelled",
+  ];
+
+  const scheduleColumns: DataTableColumns = [
+    { label: "Project" },
+    { label: "Kind" },
+    { label: "Cadence" },
+    { label: "Start" },
+    { label: "Duration" },
+    { label: "Machine" },
+    { label: "Status" },
+    { label: "Actions", align: "right" },
+  ];
+
+  let { data, form = null }: { data: PageData; form?: ActionData } = $props();
+
+  let browserTimeZone = $state("UTC");
+  let now = $state(untrack(() => new Date(data.loadedAt)));
+  let paused = $state(false);
+  let refreshing = false;
+  let togglingScheduleId = $state<string | null>(null);
+  let dismissedFeedback = $state(false);
+  let bookingNotice = $state<string | null>(null);
+
+  function initialBookingMode(): BookingFormMode | null {
+    if (!form || "ok" in form) {
+      return null;
+    }
+    if (form.action === "book") {
+      return { kind: "new" };
+    }
+    if (form.action === "updateSchedule" && "values" in form && form.values) {
+      const target = data.schedules.find((item) => item.publicId === form.values?.schedulePublicId);
+      if (target) {
+        return { kind: "edit-schedule", schedule: target };
+      }
+    }
+    if (form.action === "updateSlot" && "values" in form && form.values) {
+      const target = data.slots.find((item) => item.publicId === form.values?.slotPublicId);
+      if (target) {
+        return { kind: "edit-slot", slot: target };
+      }
+    }
+    return null;
+  }
+
+  let bookingMode = $state<BookingFormMode | null>(untrack(initialBookingMode));
+
+  onMount(() => {
+    try {
+      const detected = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (detected && detected.trim().length > 0) {
+        browserTimeZone = detected;
+      }
+    } catch {
+      browserTimeZone = "UTC";
+    }
+    now = new Date();
+  });
+
+  $effect(() => {
+    if (form !== null) {
+      dismissedFeedback = false;
+      bookingNotice = null;
+    }
+  });
+
+  async function refreshNow() {
+    if (refreshing) {
+      return;
+    }
+    refreshing = true;
+    try {
+      await invalidate("app:schedule");
+      now = new Date();
+    } catch (caught) {
+      console.error("Schedule refresh failed:", caught);
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  $effect(() => {
+    if (paused) {
+      return;
+    }
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void refreshNow();
+      }
+    }, REFRESH_MS);
+    return () => clearInterval(timer);
+  });
+
+  const selectedSlotDetail = $derived(
+    data.selectedSlotState.kind === "loaded" ? data.selectedSlotState.detail : null,
+  );
+
+  const hasActiveSlot = $derived(
+    selectedSlotDetail?.slot.status === "active" ||
+      data.slots.some((slot) => slot.status === "active"),
+  );
+
+  $effect(() => {
+    const intervalMs = hasActiveSlot ? CLOCK_TICK_MS : 30_000;
+    const timer = setInterval(() => {
+      now = new Date();
+    }, intervalMs);
+    return () => clearInterval(timer);
+  });
+
+  const machineNames = $derived.by(() => {
+    const names = new Set<string>();
+    for (const worker of data.workers) {
+      names.add(worker.name);
+    }
+    for (const slot of data.slots) {
+      names.add(slot.capacityUnit);
+    }
+    for (const schedule of data.schedules) {
+      names.add(schedule.capacityUnit);
+    }
+    if (data.machineFilter) {
+      names.add(data.machineFilter);
+    }
+    return [...names].sort((a, b) => a.localeCompare(b));
+  });
+
+  const filteredSlots = $derived(
+    data.machineFilter
+      ? data.slots.filter((slot) => slot.capacityUnit === data.machineFilter)
+      : data.slots,
+  );
+
+  const nextUp = $derived(resolveNextUp(filteredSlots, now.getTime()));
+  const todayWeekStart = $derived(startOfWeekDateKey(localDateKey(now, browserTimeZone)));
+
+  function buildScheduleUrl(next: {
+    week?: string;
+    slot?: string | null;
+    machine?: string | null;
+  }): string {
+    const params = new URLSearchParams();
+    const week = next.week ?? data.weekStart;
+    const slot = "slot" in next ? next.slot : data.selectedSlotId;
+    const machine = "machine" in next ? next.machine : data.machineFilter;
+    if (week) {
+      params.set("week", week);
+    }
+    if (slot) {
+      params.set("slot", slot);
+    }
+    if (machine) {
+      params.set("machine", machine);
+    }
+    const query = params.toString();
+    return query.length > 0 ? `/schedule?${query}` : "/schedule";
+  }
+
+  function slotHref(slotPublicId: string): string {
+    return buildScheduleUrl({ slot: slotPublicId });
+  }
+
+  function jumpToSlotHref(slot: SlotView): string {
+    const slotWeek = startOfWeekDateKey(localDateKey(new Date(slot.startsAt), browserTimeZone));
+    return buildScheduleUrl({ week: slotWeek, slot: slot.publicId });
+  }
+
+  function formatScheduleStartInBrowser(schedule: ScheduleView): string | null {
+    if (!isDifferentTimeZone(schedule.timeZone, browserTimeZone)) {
+      return null;
+    }
+    const todayInScheduleTz = localDateKey(now, schedule.timeZone);
+    const utcMs = localDateTimeToUtcMs(
+      todayInScheduleTz,
+      schedule.startMinuteOfDay,
+      schedule.timeZone,
+    );
+    if (utcMs === null) {
+      return null;
+    }
+    return formatSlotTimeRange(
+      new Date(utcMs).toISOString(),
+      new Date(utcMs + schedule.durationSeconds * 1000).toISOString(),
+      browserTimeZone,
+    );
+  }
+
+  const formProblem = $derived.by(() => {
+    if (!form || "ok" in form || dismissedFeedback) {
+      return null;
+    }
+    if (
+      form.action === "book" ||
+      form.action === "updateSchedule" ||
+      form.action === "updateSlot"
+    ) {
+      return form.problem;
+    }
+    return null;
+  });
+
+  const formInitialValues = $derived.by((): Partial<BookingFormValues> | null => {
+    if (
+      dismissedFeedback ||
+      bookingMode === null ||
+      !form ||
+      "ok" in form ||
+      !("values" in form) ||
+      !form.values
+    ) {
+      return null;
+    }
+    if (bookingMode.kind === "new" && form.action === "book") {
+      return form.values;
+    }
+    if (
+      bookingMode.kind === "edit-schedule" &&
+      form.action === "updateSchedule" &&
+      form.values.schedulePublicId === bookingMode.schedule.publicId
+    ) {
+      return form.values;
+    }
+    if (
+      bookingMode.kind === "edit-slot" &&
+      form.action === "updateSlot" &&
+      form.values.slotPublicId === bookingMode.slot.publicId
+    ) {
+      return form.values;
+    }
+    return null;
+  });
+
+  const pageActionProblem = $derived.by(() => {
+    if (!form || "ok" in form || dismissedFeedback) {
+      return null;
+    }
+    if (
+      form.action === "book" ||
+      form.action === "updateSchedule" ||
+      form.action === "updateSlot"
+    ) {
+      return null;
+    }
+    return form.problem;
+  });
+
+  const pageActionNotice = $derived.by(() => {
+    if (dismissedFeedback) {
+      return null;
+    }
+    if (form && "ok" in form && form.ok) {
+      return form.summary;
+    }
+    return bookingNotice;
+  });
+
+  function openNewBooking() {
+    dismissedFeedback = true;
+    bookingNotice = null;
+    bookingMode = { kind: "new" };
+  }
+
+  function openEditSchedule(schedule: ScheduleView) {
+    dismissedFeedback = true;
+    bookingNotice = null;
+    bookingMode = { kind: "edit-schedule", schedule };
+  }
+
+  function openEditSlot(slot: SlotView) {
+    dismissedFeedback = true;
+    bookingNotice = null;
+    bookingMode = { kind: "edit-slot", slot };
+  }
+
+  async function handleBookingSuccess(info: BookingSuccessInfo) {
+    bookingMode = null;
+    dismissedFeedback = false;
+    bookingNotice = info.summary;
+    const nextMachine =
+      data.machineFilter && info.slotCapacityUnit && info.slotCapacityUnit !== data.machineFilter
+        ? null
+        : data.machineFilter;
+    if (info.slotPublicId) {
+      const targetWeek = info.slotStartsAt
+        ? startOfWeekDateKey(localDateKey(new Date(info.slotStartsAt), browserTimeZone))
+        : data.weekStart;
+      await goto(
+        buildScheduleUrl({ week: targetWeek, slot: info.slotPublicId, machine: nextMachine }),
+        {
+          noScroll: true,
+          keepFocus: true,
+        },
+      );
+    } else if (nextMachine !== data.machineFilter) {
+      await goto(buildScheduleUrl({ machine: nextMachine }), {
+        noScroll: true,
+        keepFocus: true,
+      });
+    } else {
+      await invalidate("app:schedule");
+    }
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (event.key === "Escape" && bookingMode !== null && !event.defaultPrevented) {
+      bookingMode = null;
+    }
+  }
+</script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
+
+<div class="space-y-6">
+  <PageHeader title="Schedule">
+    Book, start, and follow fuzzing and mutation windows across your machines.
+    {#snippet status()}
+      <div class="flex flex-wrap items-center gap-3">
+        <LiveRefreshControl
+          {paused}
+          onToggle={() => (paused = !paused)}
+          onRefresh={() => void refreshNow()}
+        />
+        <button
+          type="button"
+          aria-expanded={bookingMode?.kind === "new"}
+          onclick={() => (bookingMode?.kind === "new" ? (bookingMode = null) : openNewBooking())}
+          class="inline-flex min-h-10 items-center rounded-control bg-accent px-4 text-xs
+                 font-semibold text-canvas transition-colors hover:bg-accent-hover"
+        >
+          {bookingMode?.kind === "new" ? "Close form" : "New slot"}
+        </button>
+      </div>
+    {/snippet}
+  </PageHeader>
+
+  {#if data.problem}
+    <AlertBanner tone="error">{data.problem}</AlertBanner>
+  {/if}
+  {#if data.selectedSlotState.kind === "missing"}
+    <AlertBanner tone="warning">
+      The requested slot was not found. It may have been removed or rescheduled.
+    </AlertBanner>
+  {:else if data.selectedSlotState.kind === "error"}
+    <AlertBanner tone="error">
+      Could not load the requested slot: {data.selectedSlotState.message}
+    </AlertBanner>
+  {/if}
+  {#if pageActionProblem}
+    <AlertBanner tone="error">{pageActionProblem}</AlertBanner>
+  {:else if pageActionNotice}
+    <AlertBanner tone="ok">{pageActionNotice}</AlertBanner>
+  {/if}
+
+  <SurfaceCard as="section" ariaLabelledby="next-up-heading" class="space-y-3">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <h2
+        id="next-up-heading"
+        class="font-mono text-xs font-semibold uppercase tracking-wider text-fg-secondary"
+      >
+        Next up
+      </h2>
+      <span class="font-mono text-xs text-fg-muted">Times shown in {browserTimeZone}</span>
+    </div>
+
+    {#if nextUp.running.length === 0 && nextUp.next === null}
+      <p class="text-sm text-fg-secondary">
+        No active or upcoming slots booked. Use <span class="font-medium text-fg-primary"
+          >New slot</span
+        > to schedule a fuzzing or mutation window.
+      </p>
+    {:else}
+      <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+        {#each nextUp.running as activeSlot (activeSlot.publicId)}
+          {@const diffTz = isDifferentTimeZone(activeSlot.scheduleTimeZone, browserTimeZone)}
+          <a
+            href={jumpToSlotHref(activeSlot)}
+            data-sveltekit-noscroll
+            class="flex min-h-11 flex-col justify-between gap-2 rounded-lg border
+                   border-sky-400/50 bg-sky-500/12 p-3.5 transition-colors
+                   hover:border-sky-300/75 hover:bg-sky-500/18"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span
+                class="inline-flex items-center gap-2 font-mono text-xs font-semibold text-sky-200"
+              >
+                <span
+                  aria-hidden="true"
+                  class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-sky-400"
+                ></span>
+                Running now
+              </span>
+              <span class="font-mono text-xs text-fg-secondary">on {activeSlot.capacityUnit}</span>
+            </div>
+            <p class="text-sm font-semibold text-fg-primary">
+              {activeSlot.projectSlug} · {batchKindLabel(activeSlot.kind)}
+            </p>
+            <p class="font-mono text-xs text-fg-secondary">
+              {formatDateTimeInZone(activeSlot.startsAt, browserTimeZone)} ({formatSlotTimeRange(
+                activeSlot.startsAt,
+                activeSlot.endsAt,
+                browserTimeZone,
+              )})
+              {#if diffTz && activeSlot.scheduleTimeZone}
+                · {formatSlotTimeRange(
+                  activeSlot.startsAt,
+                  activeSlot.endsAt,
+                  activeSlot.scheduleTimeZone,
+                )}
+                {activeSlot.scheduleTimeZone}
+              {/if}
+            </p>
+          </a>
+        {/each}
+
+        {#if nextUp.next}
+          {@const upcoming = nextUp.next}
+          {@const diffTz = isDifferentTimeZone(upcoming.scheduleTimeZone, browserTimeZone)}
+          <a
+            href={jumpToSlotHref(upcoming)}
+            data-sveltekit-noscroll
+            class="flex min-h-11 flex-col justify-between gap-2 rounded-lg border
+                   border-amber-400/40 bg-amber-500/10 p-3.5 transition-colors
+                   hover:border-amber-300/70 hover:bg-amber-500/15"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-mono text-xs font-semibold text-accent-hover">
+                Next up · {formatCountdown(upcoming.startsAt, now.getTime())}
+              </span>
+              <span class="font-mono text-xs text-fg-secondary">on {upcoming.capacityUnit}</span>
+            </div>
+            <p class="text-sm font-semibold text-fg-primary">
+              {upcoming.projectSlug} · {batchKindLabel(upcoming.kind)}
+            </p>
+            <p class="font-mono text-xs text-fg-secondary">
+              {formatDateTimeInZone(upcoming.startsAt, browserTimeZone)} ({formatSlotTimeRange(
+                upcoming.startsAt,
+                upcoming.endsAt,
+                browserTimeZone,
+              )})
+              {#if diffTz && upcoming.scheduleTimeZone}
+                · {formatSlotTimeRange(
+                  upcoming.startsAt,
+                  upcoming.endsAt,
+                  upcoming.scheduleTimeZone,
+                )}
+                {upcoming.scheduleTimeZone}
+              {/if}
+            </p>
+          </a>
+        {/if}
+      </div>
+    {/if}
+  </SurfaceCard>
+
+  {#if bookingMode !== null}
+    <SlotBookingForm
+      mode={bookingMode}
+      projects={data.projects}
+      workers={data.workers}
+      existingSlots={data.slots}
+      {browserTimeZone}
+      {now}
+      serverProblem={formProblem}
+      initialValues={formInitialValues}
+      onClose={() => (bookingMode = null)}
+      onSuccess={(info) => void handleBookingSuccess(info)}
+    />
+  {/if}
+
+  {#if selectedSlotDetail}
+    <SlotDetailPanel
+      detail={selectedSlotDetail}
+      projects={data.projects}
+      {browserTimeZone}
+      {now}
+      closeHref={buildScheduleUrl({ slot: null })}
+      onEditSchedule={openEditSchedule}
+      onEditSlot={openEditSlot}
+      onActionCompleted={() => void invalidate("app:schedule")}
+    />
+  {/if}
+
+  <section aria-labelledby="week-view-heading" class="space-y-4">
+    <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <div class="space-y-1">
+        <h2 id="week-view-heading" class="text-lg font-semibold tracking-tight text-fg-primary">
+          {formatWeekRangeLabel(data.weekStart)}
+        </h2>
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+          {#each LEGEND_STATES as state (state)}
+            {@const visual = SLOT_STATE_VISUALS[state]}
+            <span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-fg-secondary">
+              <span aria-hidden="true" class={["h-2 w-2 rounded-full", visual.dotClass]}></span>
+              {visual.label}
+            </span>
+          {/each}
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        {#if machineNames.length > 1 || data.machineFilter !== null}
+          <label class="inline-flex items-center gap-2 text-xs text-fg-secondary">
+            <span class="sr-only">Filter by machine</span>
+            <select
+              aria-label="Filter by machine"
+              value={data.machineFilter ?? ""}
+              onchange={(event) => {
+                const value = event.currentTarget.value;
+                void goto(buildScheduleUrl({ machine: value || null }), {
+                  noScroll: true,
+                  keepFocus: true,
+                });
+              }}
+              class="min-h-9 rounded-control border border-border-default bg-surface-elevated
+                     px-2.5 text-xs text-fg-primary"
+            >
+              <option value="">All machines</option>
+              {#each machineNames as machine (machine)}
+                <option value={machine}>{machine}</option>
+              {/each}
+            </select>
+          </label>
+        {/if}
+
+        <nav aria-label="Week navigation" class="inline-flex items-center gap-1.5">
+          <a
+            href={buildScheduleUrl({ week: addDaysToDateKey(data.weekStart, -7) })}
+            data-sveltekit-noscroll
+            aria-label="Previous week"
+            class="inline-flex min-h-9 items-center rounded-control border border-border-default
+                   bg-surface-elevated px-3 text-xs font-medium text-fg-primary transition-colors
+                   hover:border-border-strong"
+          >
+            ← Prev
+          </a>
+          <a
+            href={buildScheduleUrl({ week: todayWeekStart })}
+            data-sveltekit-noscroll
+            class="inline-flex min-h-9 items-center rounded-control border border-border-default
+                   bg-surface-elevated px-3 text-xs font-medium text-fg-primary transition-colors
+                   hover:border-border-strong"
+          >
+            This week
+          </a>
+          <a
+            href={buildScheduleUrl({ week: addDaysToDateKey(data.weekStart, 7) })}
+            data-sveltekit-noscroll
+            aria-label="Next week"
+            class="inline-flex min-h-9 items-center rounded-control border border-border-default
+                   bg-surface-elevated px-3 text-xs font-medium text-fg-primary transition-colors
+                   hover:border-border-strong"
+          >
+            Next →
+          </a>
+        </nav>
+      </div>
+    </div>
+
+    <WeekCalendar
+      slots={filteredSlots}
+      weekStart={data.weekStart}
+      {browserTimeZone}
+      {now}
+      selectedSlotId={data.selectedSlotId}
+      {slotHref}
+    />
+  </section>
+
+  <section aria-labelledby="recurring-schedules-heading" class="space-y-3">
+    <div id="recurring-schedules-heading">
+      <SectionHeading title="Recurring schedules" />
+    </div>
+
+    {#if data.schedules.length === 0}
+      <SurfaceCard as="div">
+        <p class="text-sm text-fg-secondary">
+          No recurring schedules yet. Click <span class="font-medium text-fg-primary">New slot</span
+          > to book a nightly or weekly fuzzing or mutation schedule.
+        </p>
+      </SurfaceCard>
+    {:else}
+      <DataTable caption="Recurring fuzzing and mutation schedules" columns={scheduleColumns}>
+        {#each data.schedules as schedule (schedule.publicId)}
+          {@const browserWindow = formatScheduleStartInBrowser(schedule)}
+          {@const busy = togglingScheduleId === schedule.publicId}
+          <tr>
+            <td class="px-4 py-3 font-medium text-fg-primary">{schedule.projectSlug}</td>
+            <td class="px-4 py-3 font-mono text-xs uppercase text-fg-secondary">
+              {schedule.kind}
+            </td>
+            <td class="px-4 py-3 text-xs text-fg-primary">
+              {formatDaysOfWeekSummary(schedule.daysOfWeek)}
+            </td>
+            <td class="px-4 py-3 font-mono text-xs text-fg-primary">
+              <div>{formatMinuteOfDay(schedule.startMinuteOfDay)} {schedule.timeZone}</div>
+              {#if browserWindow}
+                <div class="text-[11px] text-fg-secondary">
+                  {browserWindow} ({browserTimeZone})
+                </div>
+              {/if}
+            </td>
+            <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
+              {formatSliceDuration(schedule.durationSeconds)}
+            </td>
+            <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
+              {schedule.capacityUnit}
+            </td>
+            <td class="px-4 py-3">
+              <StatusBadge
+                tone={schedule.enabled ? "ok" : "neutral"}
+                label={schedule.enabled ? "Active" : "Paused"}
+                live={false}
+                size="sm"
+              />
+            </td>
+            <td class="px-4 py-3 text-right">
+              <div class="inline-flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onclick={() => openEditSchedule(schedule)}
+                  aria-label={`Edit schedule for ${schedule.projectSlug} ${schedule.kind}`}
+                  class="inline-flex min-h-9 items-center rounded-control border
+                         border-border-default bg-surface-elevated px-2.5 text-xs font-medium
+                         text-fg-primary transition-colors hover:border-border-strong"
+                >
+                  Edit
+                </button>
+                <form
+                  method="POST"
+                  action="?/setScheduleEnabled"
+                  use:enhance={() => {
+                    togglingScheduleId = schedule.publicId;
+                    return async ({ update }) => {
+                      try {
+                        await update();
+                      } finally {
+                        togglingScheduleId = null;
+                      }
+                    };
+                  }}
+                >
+                  <input type="hidden" name="schedulePublicId" value={schedule.publicId} />
+                  <input type="hidden" name="enabled" value={schedule.enabled ? "false" : "true"} />
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    aria-label={schedule.enabled
+                      ? `Pause schedule for ${schedule.projectSlug} ${schedule.kind}`
+                      : `Resume schedule for ${schedule.projectSlug} ${schedule.kind}`}
+                    class="inline-flex min-h-9 items-center rounded-control border
+                           border-border-default bg-surface-elevated px-2.5 text-xs font-medium
+                           text-fg-primary transition-colors hover:border-border-strong
+                           disabled:opacity-60"
+                  >
+                    {#if busy}
+                      {schedule.enabled ? "Pausing…" : "Resuming…"}
+                    {:else}
+                      {schedule.enabled ? "Pause" : "Resume"}
+                    {/if}
+                  </button>
+                </form>
+              </div>
+            </td>
+          </tr>
+        {/each}
+      </DataTable>
+    {/if}
+  </section>
+</div>
