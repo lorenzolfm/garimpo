@@ -386,8 +386,10 @@ mod tests {
             std::sync::Arc::new(seal::testing::cipher()),
             std::sync::Arc::new(blind_index::testing::indexes()),
         );
+        let database = database.unwrap();
         let state = crate::state::AppState {
-            database: database.unwrap(),
+            test_timings: features::nextest::Reports::new(database.clone()),
+            database,
             cipher,
             indexes,
             run_watch: features::watch::Hub::stopped(),

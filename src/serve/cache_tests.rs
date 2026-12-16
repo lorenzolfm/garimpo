@@ -441,6 +441,7 @@ impl CacheGrpcHarness {
             schedule,
         };
         let state = handlers::state::AppState {
+            test_timings: features::nextest::Reports::new(pool.clone()),
             database: pool,
             cipher,
             indexes,

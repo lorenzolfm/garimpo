@@ -292,6 +292,7 @@ impl SentinelHarness {
             indexes: std::sync::Arc::new(blind_index::testing::indexes()),
             run_watch: features::watch::Hub::stopped(),
             job_logs_watch: features::watch::Hub::stopped(),
+            test_timings: features::nextest::Reports::new(public_db.pool()),
             clone_token_minter: None,
             accessible_repo_lister: None,
             nar_writer: None,

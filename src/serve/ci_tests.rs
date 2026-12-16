@@ -266,21 +266,12 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
     assert_eq!(assignment.secrets[0].name, "ATTIC_TOKEN");
     assert_eq!(assignment.secrets[0].value, b"secret-attic-value");
 
-    let renewed = worker_client
-        .renew_lease(bearer_request(
-            crate::proto::RenewLeaseRequest {
-                job_id: eval_job.id,
-                lease_id: assignment.lease_id,
-                lease_ttl: None,
-                mark_running: true,
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(!renewed.cancel_requested);
-
+    let mut baseline = String::from("PASS [0.005s] (1/12) lib slow_on_pr\n");
+    for index in 2..12 {
+        use std::fmt::Write as _;
+        writeln!(baseline, "PASS [2.000s] ({index}/12) lib case_{index}").unwrap();
+    }
+    baseline.push_str("PASS [1.000s] (12/12) lib other\n");
     let log_chunks = tokio_stream::iter(vec![
         crate::proto::StreamLogsRequest {
             job_id: eval_job.id,
@@ -296,7 +287,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
             stream: Some(crate::proto::JobLogStreamInput {
                 stream: Some(crate::proto::job_log_stream_input::Stream::Stderr(())),
             }),
-            data: b"warning\n".to_vec(),
+            data: baseline.as_bytes().to_vec(),
         },
         crate::proto::StreamLogsRequest {
             job_id: eval_job.id,
@@ -312,6 +303,21 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
     assert_eq!(streamed.chunks_accepted, 3);
     assert_eq!(streamed.last_seq, Some(2));
     assert!(!streamed.truncated);
+
+    let renewed = worker_client
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id: eval_job.id,
+                lease_id: assignment.lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!renewed.cancel_requested);
 
     let eval_completed = worker_client
         .complete_job(bearer_request(
@@ -350,7 +356,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
     }
     assert_eq!(
         received,
-        [b"evaluating flake\n".to_vec(), b"warning\n".to_vec(), b"done\n".to_vec()]
+        [b"evaluating flake\n".to_vec(), baseline.into_bytes(), b"done\n".to_vec()]
     );
 
     control
@@ -367,9 +373,9 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                 head_sha: "c".repeat(40),
                 actor: "lorenzolfm".to_owned(),
                 jobs: vec![crate::proto::NewJobInput {
-                    name: "pr-check".to_owned(),
+                    name: "nix-eval".to_owned(),
                     kind: Some(crate::proto::JobKindInput {
-                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                        kind: Some(crate::proto::job_kind_input::Kind::NixEval(())),
                     }),
                     depends_on: Vec::new(),
                     required_arch: Some(crate::proto::WorkerArchInput {
@@ -393,6 +399,87 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
         .assignment
         .unwrap();
     assert!(pr_assignment.secrets.is_empty(), "PR runs must never receive project secrets");
+
+    let job_id = pr_assignment.job.unwrap().id;
+    let lease_id = pr_assignment.lease_id;
+    let timings = crate::proto::GetJobTestTimingsRequest { job_id, attempt: 1 };
+    let running = worker_client
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id,
+                lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!running.cancel_requested);
+    assert!(
+        control
+            .get_job_test_timings(bearer_request(timings, &admin_token))
+            .await
+            .unwrap()
+            .into_inner()
+            .report
+            .is_none()
+    );
+    let output = concat!(
+        "PASS [4.321s] (1/2) lib slow_on_pr\n",
+        "PASS [0.010s] (2/2) lib other\n",
+        "Summary [4.325s] 2 tests run: 2 passed, 0 skipped\n",
+    );
+    let logged = worker_client
+        .stream_logs(bearer_request(
+            tokio_stream::iter([crate::proto::StreamLogsRequest {
+                job_id,
+                lease_id,
+                stream: Some(crate::proto::JobLogStreamInput {
+                    stream: Some(crate::proto::job_log_stream_input::Stream::Stderr(())),
+                }),
+                data: output.as_bytes().to_vec(),
+            }]),
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(logged.chunks_accepted, 1);
+    let finished = worker_client
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id,
+                stats: None,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(finished.job.unwrap().state, i32::from(crate::proto::JobState::Succeeded));
+    let report = control
+        .get_job_test_timings(bearer_request(timings, &admin_token))
+        .await
+        .unwrap()
+        .into_inner()
+        .report
+        .unwrap();
+    assert_eq!(report.attempt, 1);
+    assert_eq!(report.suites.len(), 1);
+    let suite = &report.suites[0];
+    assert_eq!(suite.total_ms, Some(4325));
+    assert_eq!(suite.slowest[0].name, "lib slow_on_pr");
+    assert_eq!(suite.slowest[0].ms, 4321);
+    assert_eq!(suite.slowest[0].main_ms, Some(5));
+    assert_eq!(suite.slowest[1].main_ms, Some(1000));
+    assert_eq!(suite.last.as_ref().unwrap().name, "lib other");
+    assert_eq!(suite.last.as_ref().unwrap().alone_ms, None);
 
     control
         .revoke_worker(bearer_request(

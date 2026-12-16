@@ -512,6 +512,7 @@ impl WalkingHarness {
             indexes,
             run_watch,
             job_logs_watch,
+            test_timings: features::nextest::Reports::new(public_db.pool()),
             clone_token_minter: Some(minter),
             accessible_repo_lister: Some(lister),
             nar_writer: None,

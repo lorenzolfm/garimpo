@@ -231,6 +231,7 @@ async fn serve(
         indexes,
         run_watch,
         job_logs_watch,
+        test_timings: features::nextest::Reports::new(databases.public.pool()),
         clone_token_minter,
         accessible_repo_lister,
         nar_writer,

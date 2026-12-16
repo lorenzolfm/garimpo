@@ -35,6 +35,7 @@ ALTER DOMAIN admin_permission_method
       '/garimpo.v1.ControlService/CancelRun',
       '/garimpo.v1.ControlService/RerunJob',
       '/garimpo.v1.ControlService/WatchRun',
+      '/garimpo.v1.ControlService/GetJobTestTimings',
       '/garimpo.v1.ControlService/StreamJobLogs',
       '/garimpo.v1.ControlService/GetProjectPerformance',
       '/garimpo.v1.ControlService/ListInsights',

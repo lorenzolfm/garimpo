@@ -52,6 +52,7 @@ pub enum PermissionMethod {
     ControlCancelRun,
     ControlRerunJob,
     ControlWatchRun,
+    ControlGetJobTestTimings,
     ControlStreamJobLogs,
     ControlGetProjectPerformance,
     ControlListInsights,
@@ -70,7 +71,7 @@ pub enum PermissionMethod {
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -90,6 +91,7 @@ impl PermissionMethod {
         Self::ControlCancelRun,
         Self::ControlRerunJob,
         Self::ControlWatchRun,
+        Self::ControlGetJobTestTimings,
         Self::ControlStreamJobLogs,
         Self::ControlGetProjectPerformance,
         Self::ControlListInsights,
@@ -129,6 +131,7 @@ impl PermissionMethod {
             Self::ControlCancelRun => "ControlService/CancelRun",
             Self::ControlRerunJob => "ControlService/RerunJob",
             Self::ControlWatchRun => "ControlService/WatchRun",
+            Self::ControlGetJobTestTimings => "ControlService/GetJobTestTimings",
             Self::ControlStreamJobLogs => "ControlService/StreamJobLogs",
             Self::ControlGetProjectPerformance => "ControlService/GetProjectPerformance",
             Self::ControlListInsights => "ControlService/ListInsights",
@@ -169,6 +172,7 @@ impl PermissionMethod {
             Self::ControlCancelRun => "/garimpo.v1.ControlService/CancelRun",
             Self::ControlRerunJob => "/garimpo.v1.ControlService/RerunJob",
             Self::ControlWatchRun => "/garimpo.v1.ControlService/WatchRun",
+            Self::ControlGetJobTestTimings => "/garimpo.v1.ControlService/GetJobTestTimings",
             Self::ControlStreamJobLogs => "/garimpo.v1.ControlService/StreamJobLogs",
             Self::ControlGetProjectPerformance => {
                 "/garimpo.v1.ControlService/GetProjectPerformance"

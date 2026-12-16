@@ -1614,7 +1614,8 @@ pub fn routes<S: features::cron::Schedule + 'static>(
     let logged = Logged::<S, Handlers>::new(Admin(state), calls.clone());
     let admin = crate::proto::admin::admin_service_server::AdminServiceServer::new(logged)
         .max_decoding_message_size(features::admin_logs::BODY_BYTES_MAX);
-    let control = crate::grpc::ci::ControlGrpc::new(app_state.clone());
+    let control =
+        crate::grpc::ci::ControlGrpc::new(app_state.clone(), app_state.test_timings.clone());
     let projects = crate::grpc::domain::Projects { state: app_state.clone() };
     let runs = crate::grpc::domain::Runs { state: app_state };
     let routes = crate::grpc::whole::public::add_control_routes(

@@ -189,6 +189,9 @@ impl Permission {
     pub const CONTROL_WATCH_RUN: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ControlWatchRun);
 
+    pub const CONTROL_GET_JOB_TEST_TIMINGS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlGetJobTestTimings);
+
     pub const CONTROL_STREAM_JOB_LOGS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ControlStreamJobLogs);
 
@@ -239,7 +242,7 @@ impl Permission {
     pub const RUNS_ACKNOWLEDGE_CRASH: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::RunsAcknowledgeCrash);
 
-    pub const CONTROL_PLANE: [Self; 29] = [
+    pub const CONTROL_PLANE: [Self; 30] = [
         Self::CONTROL_CREATE_PAIRING_TOKEN,
         Self::CONTROL_LIST_WORKERS,
         Self::CONTROL_UPDATE_WORKER,
@@ -254,6 +257,7 @@ impl Permission {
         Self::CONTROL_CANCEL_RUN,
         Self::CONTROL_RERUN_JOB,
         Self::CONTROL_WATCH_RUN,
+        Self::CONTROL_GET_JOB_TEST_TIMINGS,
         Self::CONTROL_STREAM_JOB_LOGS,
         Self::CONTROL_GET_PROJECT_PERFORMANCE,
         Self::CONTROL_LIST_INSIGHTS,

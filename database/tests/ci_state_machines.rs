@@ -763,6 +763,29 @@ async fn cancel_worker_lost_and_rerun_preserve_monotonic_lease_ids() {
     };
     assert_eq!(first_lease.lease_id.get(), 1);
 
+    let append = async |lease, data: &[u8]| {
+        let chunk = database::queries::ci_runs::LogChunkInput {
+            stream: database::types::ci::JobLogStream::Stderr,
+            data: database::types::ci::JobLogChunkData::try_new(data.to_vec()).unwrap(),
+        };
+        let outcome = setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::append_log_chunks(
+                    connection,
+                    worker.id,
+                    job_id,
+                    lease,
+                    std::slice::from_ref(&chunk),
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(outcome, database::queries::ci_runs::AppendLogChunksOutcome::Appended(_)));
+    };
+    append(first_lease.lease_id, b"old attempt").await;
+
     setup.advance(std::time::Duration::from_secs(15));
     let expired = setup
         .database
@@ -802,6 +825,8 @@ async fn cancel_worker_lost_and_rerun_preserve_monotonic_lease_ids() {
     };
     assert_eq!(second_lease.lease_id.get(), 2);
 
+    append(second_lease.lease_id, b"current attempt").await;
+
     let cancelled = setup
         .database
         .write(async |connection| {
@@ -815,6 +840,37 @@ async fn cancel_worker_lost_and_rerun_preserve_monotonic_lease_ids() {
         .await
         .unwrap();
     assert!(matches!(cancelled, database::queries::ci_runs::CancelRunOutcome::Cancelled(_)));
+
+    setup
+        .database
+        .read(async |connection| {
+            let previous = database::queries::ci_runs::finished_test_job(
+                connection,
+                job_id,
+                first_lease.job.attempt,
+            )
+            .await?;
+            assert!(previous.is_none());
+            let job = database::queries::ci_runs::finished_test_job(
+                connection,
+                job_id,
+                second_lease.job.attempt,
+            )
+            .await?
+            .unwrap();
+            let page = database::queries::ci_runs::read_attempt_log_chunks(
+                connection,
+                &job,
+                None,
+                std::num::NonZeroU16::MAX,
+            )
+            .await?;
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].data.as_bytes(), b"current attempt");
+            Ok(())
+        })
+        .await
+        .unwrap();
 
     let renew_after_cancel = setup
         .database
