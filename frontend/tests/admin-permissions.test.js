@@ -6,6 +6,8 @@ import { createServer } from "vite";
 let vite;
 /** @type {typeof import("../src/lib/permissions")} */
 let permissions;
+/** @type {typeof import("../src/lib/server/grpc")} */
+let grpc;
 /** @type {typeof import("../src/lib/server/auth")} */
 let auth;
 /** @type {typeof import("../src/hooks.server")} */
@@ -47,6 +49,7 @@ before(async () => {
   permissions = /** @type {typeof permissions} */ (
     await vite.ssrLoadModule("/src/lib/permissions.ts")
   );
+  grpc = /** @type {typeof grpc} */ (await vite.ssrLoadModule("/src/lib/server/grpc.ts"));
   auth = /** @type {typeof auth} */ (await vite.ssrLoadModule("/src/lib/server/auth.ts"));
   hooks = /** @type {typeof hooks} */ (await vite.ssrLoadModule("/src/hooks.server.ts"));
   grantRoute = /** @type {typeof grantRoute} */ (
@@ -214,20 +217,50 @@ describe("validatePermissionExpiry", () => {
   });
 });
 
+describe("permission page errors", () => {
+  it("preserves missing-grant and forced password change decisions", async (t) => {
+    const { load } = await vite.ssrLoadModule("/src/routes/admin/permissions/+page.server.ts");
+    const client = grpc.admin();
+    let details = permissions.ADMIN_ERROR_FORBIDDEN;
+    /** @param {unknown[]} args */
+    function denied(...args) {
+      const reply = args.at(-1);
+      assert.ok(typeof reply === "function");
+      reply({ code: grpc.GrpcStatus.PERMISSION_DENIED, details });
+    }
+    t.mock.method(client, "listPermissions", denied);
+    t.mock.method(client, "listPasskeys", denied);
+    const visit = () =>
+      load({
+        locals: { session: { status: "authenticated", token: "token", publicId: SELF_ID } },
+        url: new URL("https://garimpo.local/admin/permissions"),
+      });
+    const result = await visit();
+    assert.equal(result.permissions.status, "forbidden");
+    assert.equal(result.permissions.requiredPermission, permissions.LIST_PERMISSIONS_METHOD);
+    details = auth.MUST_CHANGE_PASSWORD_MESSAGE;
+    await assert.rejects(visit(), { status: 303, location: "/admin/password" });
+  });
+});
+
 describe("formatPermissionActionError", () => {
   it("maps missing RBAC grant PERMISSION_DENIED to missing-grant copy", () => {
     const denied = permissions.formatPermissionActionError(
       "grant",
-      permissions.ADMIN_ERROR_FORBIDDEN,
-      true,
+      grpc.describeGrpcError({
+        code: grpc.GrpcStatus.PERMISSION_DENIED,
+        details: permissions.ADMIN_ERROR_FORBIDDEN,
+      }),
     );
     assert.equal(denied.requiredPermission, auth.GRANT_PERMISSION_METHOD);
     assert.match(denied.message, /do not have permission/i);
 
     const revokeDenied = permissions.formatPermissionActionError(
       "revoke",
-      permissions.ADMIN_ERROR_FORBIDDEN,
-      true,
+      grpc.describeGrpcError({
+        code: grpc.GrpcStatus.PERMISSION_DENIED,
+        details: permissions.ADMIN_ERROR_FORBIDDEN,
+      }),
     );
     assert.equal(revokeDenied.requiredPermission, auth.REVOKE_PERMISSION_METHOD);
     assert.match(revokeDenied.message, /do not have permission/i);
@@ -236,55 +269,76 @@ describe("formatPermissionActionError", () => {
   it("preserves step-up PERMISSION_DENIED errors without claiming missing RBAC grant", () => {
     const wrongCreds = permissions.formatPermissionActionError(
       "grant",
-      "the password or the second factor is wrong",
-      true,
+      grpc.describeGrpcError({
+        code: grpc.GrpcStatus.PERMISSION_DENIED,
+        details: "the password or the second factor is wrong",
+      }),
     );
     assert.equal(wrongCreds.requiredPermission, undefined);
-    assert.equal(wrongCreds.message, "the password or the second factor is wrong");
+    assert.equal(wrongCreds.message, "The password or the second factor is wrong.");
 
     const lockedOut = permissions.formatPermissionActionError(
       "revoke",
-      "the admin is locked out after failed sign-ins: try again later",
-      true,
+      grpc.describeGrpcError({
+        code: grpc.GrpcStatus.PERMISSION_DENIED,
+        details: "the admin is locked out after failed sign-ins: try again later",
+      }),
     );
     assert.equal(lockedOut.requiredPermission, undefined);
     assert.match(lockedOut.message, /locked out/);
 
     const wrongPasskey = permissions.formatPermissionActionError(
       "grant",
-      "passkey: the assertion isn't of a live passkey of the admin",
-      true,
+      grpc.describeGrpcError({
+        code: grpc.GrpcStatus.PERMISSION_DENIED,
+        details: "passkey: the assertion isn't of a live passkey of the admin",
+      }),
     );
     assert.equal(wrongPasskey.requiredPermission, undefined);
     assert.match(wrongPasskey.message, /passkey/);
   });
 
+  it("uses the sanitized fallback for unexpected failures", () => {
+    const info = grpc.describeGrpcError(new Error("internal database details"));
+    const result = permissions.formatPermissionActionError("grant", info);
+    assert.equal(result.message, "An unexpected error occurred. Please try again.");
+    assert.equal(result.requiredPermission, undefined);
+  });
+
   it("maps backend RBAC error codes to plain-language recovery copy", () => {
     const noAdmin = permissions.formatPermissionActionError(
       "grant",
-      permissions.ADMIN_ERROR_NO_ACTIVE_ADMIN,
-      false,
+      grpc.describeGrpcError({
+        code: grpc.GrpcStatus.NOT_FOUND,
+        details: permissions.ADMIN_ERROR_NO_ACTIVE_ADMIN,
+      }),
     );
     assert.match(noAdmin.message, /No active admin/);
 
     const selfGrant = permissions.formatPermissionActionError(
       "grant",
-      permissions.ADMIN_ERROR_TO_ONESELF,
-      false,
+      grpc.describeGrpcError({
+        code: grpc.GrpcStatus.INVALID_ARGUMENT,
+        details: permissions.ADMIN_ERROR_TO_ONESELF,
+      }),
     );
     assert.match(selfGrant.message, /cannot grant permissions to themselves/);
 
     const already = permissions.formatPermissionActionError(
       "grant",
-      permissions.ADMIN_ERROR_ALREADY_GRANTED,
-      false,
+      grpc.describeGrpcError({
+        code: grpc.GrpcStatus.ALREADY_EXISTS,
+        details: permissions.ADMIN_ERROR_ALREADY_GRANTED,
+      }),
     );
     assert.match(already.message, /already holds an active grant/);
 
     const noLive = permissions.formatPermissionActionError(
       "revoke",
-      permissions.ADMIN_ERROR_NO_LIVE_GRANT,
-      false,
+      grpc.describeGrpcError({
+        code: grpc.GrpcStatus.NOT_FOUND,
+        details: permissions.ADMIN_ERROR_NO_LIVE_GRANT,
+      }),
     );
     assert.match(noLive.message, /does not hold an active grant/);
   });

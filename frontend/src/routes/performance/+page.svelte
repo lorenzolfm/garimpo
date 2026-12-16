@@ -238,7 +238,7 @@
     if (!readyPerformance.checkDurationSeries.some((item) => item.checkName === checkName)) return;
     if (selectedCheckName === checkName) return;
     localCheckSelection = { data, checkName };
-    const nextUrl = new URL(page.url);
+    const nextUrl = new URL(page.url.href);
     nextUrl.searchParams.set("check", checkName);
     try {
       replaceState(nextUrl, page.state);

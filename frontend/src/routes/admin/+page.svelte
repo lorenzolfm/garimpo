@@ -13,6 +13,7 @@
     type StatusTone,
   } from "$lib/components/ui";
   import { formatDuration, formatTimestamp, shortId } from "$lib/format";
+  import { permissionLabel } from "$lib/labels";
   import type { ActionData, PageData } from "./$types";
 
   type CronState = Extract<PageData["crons"], { status: "ok" }>["items"][number]["state"];
@@ -30,7 +31,7 @@
   ];
 
   const permissionColumns: DataTableColumns = [
-    { label: "RPC Method" },
+    { label: "Permission" },
     { label: "State" },
     { label: "Granted" },
     { label: "Origin / Expiry" },
@@ -132,13 +133,10 @@
       <AlertBanner tone="error" title={form.cronPermissionDenied ? "Permission denied" : undefined}>
         {form.cronError}
         {#if form.cronPermissionDenied && form.requiredPermission}
-          — missing grant for
-          <code
-            class="rounded-control border border-status-error-border bg-canvas/40 px-1.5 py-0.5
-                   font-mono text-xs"
-          >
-            {form.requiredPermission}
-          </code>.
+          Missing permission:
+          <span class="font-medium text-fg-primary">
+            {permissionLabel(form.requiredPermission)}
+          </span>.
         {/if}
       </AlertBanner>
     {/if}
@@ -157,17 +155,15 @@
     {/if}
 
     {#if data.crons.status === "forbidden"}
-      <SurfaceCard padding="sm">
-        <p class="text-sm font-medium text-status-warning-text">
-          Permission required to view crons
-        </p>
-        <p class="mt-1 text-xs text-fg-secondary">
-          {data.crons.message}
-          {#if data.crons.requiredPermission}
-            (<code class="font-mono text-fg-primary">{data.crons.requiredPermission}</code>)
-          {/if}
-        </p>
-      </SurfaceCard>
+      <AlertBanner tone="warning" title="Permission required to view crons">
+        {data.crons.message}
+        {#if data.crons.requiredPermission}
+          Requires
+          <span class="font-medium text-fg-primary">
+            {permissionLabel(data.crons.requiredPermission)}
+          </span>.
+        {/if}
+      </AlertBanner>
     {:else if data.crons.status === "error"}
       <AlertBanner tone="error">{data.crons.message}</AlertBanner>
     {:else if data.crons.items.length === 0}
@@ -244,7 +240,7 @@
       <div>
         <SectionHeading title="Granted Permissions" />
         <p class="mt-1 text-xs text-fg-secondary">
-          RPC grants currently recorded for your admin identity.
+          Capabilities currently granted to your admin identity.
         </p>
       </div>
       <a
@@ -257,22 +253,20 @@
     </div>
 
     {#if data.permissions.status === "forbidden"}
-      <SurfaceCard padding="sm">
-        <p class="text-sm font-medium text-status-warning-text">
-          Permission required to list grants
-        </p>
-        <p class="mt-1 text-xs text-fg-secondary">
-          {data.permissions.message}
-          {#if data.permissions.requiredPermission}
-            (<code class="font-mono text-fg-primary">{data.permissions.requiredPermission}</code>)
-          {/if}
-        </p>
-      </SurfaceCard>
+      <AlertBanner tone="warning" title="Permission required to list grants">
+        {data.permissions.message}
+        {#if data.permissions.requiredPermission}
+          Requires
+          <span class="font-medium text-fg-primary">
+            {permissionLabel(data.permissions.requiredPermission)}
+          </span>.
+        {/if}
+      </AlertBanner>
     {:else if data.permissions.status === "error"}
       <AlertBanner tone="error">{data.permissions.message}</AlertBanner>
     {:else if data.permissions.items.length === 0}
       <SurfaceCard padding="sm">
-        <p class="text-sm text-fg-secondary">No explicit RPC permissions granted.</p>
+        <p class="text-sm text-fg-secondary">No explicit permissions granted.</p>
       </SurfaceCard>
     {:else}
       {#if data.permissions.truncated}
@@ -283,7 +277,9 @@
       <DataTable caption="Granted Permissions" columns={permissionColumns}>
         {#each data.permissions.items as perm, idx (`${idx}:${perm.method}`)}
           <tr class="transition-colors hover:bg-surface-subtle">
-            <td class="px-4 py-3 font-mono text-xs text-fg-primary">{perm.method}</td>
+            <td class="px-4 py-3 text-xs font-medium text-fg-primary">
+              {permissionLabel(perm.method)}
+            </td>
             <td class="px-4 py-3">
               {#if perm.status.kind === "active"}
                 <StatusBadge tone="ok" label="Active" size="sm" live={false} />

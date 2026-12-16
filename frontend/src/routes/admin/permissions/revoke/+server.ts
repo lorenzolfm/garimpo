@@ -46,7 +46,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     return json({ ok: true });
   } catch (caught) {
     const info = describeGrpcError(caught);
-    const formatted = formatPermissionActionError("revoke", info.message, info.isPermissionDenied);
+    const formatted = formatPermissionActionError("revoke", info);
     return json(
       {
         error: formatted.message,

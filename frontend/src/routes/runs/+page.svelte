@@ -10,6 +10,7 @@
     SurfaceCard,
     type DataTableColumns,
   } from "$lib/components/ui";
+  import { runStateLabel, runTriggerLabel } from "$lib/labels";
   import {
     RUNS_SHOW_STEP,
     RUN_STATES,
@@ -86,8 +87,7 @@
     const keepShow = !("projectId" in next) && data.show !== RUNS_SHOW_STEP;
     try {
       await goto(runsUrl({ ...next, show: keepShow ? data.show : undefined }), {
-        keepFocus: true,
-        noScroll: true,
+        reset: false,
       });
     } catch (caught) {
       console.error("Filtering runs failed:", caught);
@@ -111,9 +111,8 @@
     filterError = null;
     try {
       await goto(runsUrl({ show: nextShow }), {
-        noScroll: true,
-        keepFocus: true,
-        replaceState: true,
+        reset: false,
+        replace: true,
       });
     } catch (caught) {
       console.error("Loading older runs failed:", caught);
@@ -233,7 +232,7 @@
         >
           <option value="">All states</option>
           {#each RUN_STATES as state (state)}
-            <option value={state}>{state}</option>
+            <option value={state}>{runStateLabel(state)}</option>
           {/each}
         </select>
       </label>
@@ -273,7 +272,12 @@
     {#if visibleRuns.length === 0}
       <SurfaceCard>
         <p class="text-sm text-fg-secondary">
-          No {data.filters.state} runs among the latest {data.runs.length}.
+          {#if data.filters.state === null}
+            No runs match the current filters.
+          {:else}
+            No {runStateLabel(data.filters.state).toLowerCase()} runs among the latest
+            {data.runs.length}.
+          {/if}
         </p>
       </SurfaceCard>
     {:else}
@@ -290,7 +294,12 @@
               </a>
             </td>
             <td class="px-4 py-2.5">
-              <StatusBadge tone={stateTone(run.state)} label={run.state} size="sm" live={false} />
+              <StatusBadge
+                tone={stateTone(run.state)}
+                label={runStateLabel(run.state)}
+                size="sm"
+                live={false}
+              />
             </td>
             <td class="px-4 py-2.5 font-mono text-xs text-fg-primary">
               {data.slugs[run.projectId] ?? run.projectId}
@@ -301,7 +310,9 @@
             <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
               {shortSha(run.headSha)}
             </td>
-            <td class="px-4 py-2.5 text-xs text-fg-secondary">{run.trigger} · {run.actor}</td>
+            <td class="px-4 py-2.5 text-xs text-fg-secondary">
+              {runTriggerLabel(run.trigger)} · {run.actor}
+            </td>
             <td class="px-4 py-2.5 text-xs text-fg-secondary">{formatTime(run.createdAt)}</td>
             <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
               {formatDuration(run.startedAt, run.finishedAt, now)}

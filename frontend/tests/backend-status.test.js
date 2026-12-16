@@ -35,13 +35,14 @@ after(async () => {
 });
 
 describe("classifyBackendError", () => {
-  it("names an invalid GARIMPO_GRPC_URL as a configuration error", () => {
+  it("names an invalid endpoint as a configuration error without exposing env var names", () => {
     const status = grpc.classifyBackendError(
       new grpc.EndpointConfigError("GARIMPO_GRPC_URL must not be empty"),
     );
     assert.equal(status.reasonCode, "configuration");
     assert.equal(status.label, "Backend configuration error");
-    assert.match(status.guidance, /GARIMPO_GRPC_URL/);
+    assert.doesNotMatch(status.guidance, /GARIMPO_GRPC_URL|NODE_ENV/);
+    assert.match(status.guidance, /server configuration/i);
     assert.match(status.checkedAt, ISO_UTC_PATTERN);
   });
 

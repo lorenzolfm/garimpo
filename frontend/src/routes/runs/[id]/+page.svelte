@@ -17,6 +17,7 @@
     StatusBadge,
     SurfaceCard,
   } from "$lib/components/ui";
+  import { jobStateLabel, runCancelReasonLabel, runStateLabel, runTriggerLabel } from "$lib/labels";
   import {
     formatDuration,
     formatTime,
@@ -429,7 +430,7 @@
       {:else}
         {shortSha(run.headSha)}
       {/if}
-      · {run.trigger} by {run.actor}{#if run.priority}
+      · {runTriggerLabel(run.trigger)} by {run.actor}{#if run.priority}
         · {run.priority} priority{/if}
     </span>
     <span class="mt-1 block text-xs text-fg-muted">
@@ -438,12 +439,12 @@
         run.finishedAt,
         now,
       )}
-      {#if run.cancelReason}· cancel reason: {run.cancelReason}{/if}
+      {#if run.cancelReason}· cancel reason: {runCancelReasonLabel(run.cancelReason)}{/if}
     </span>
 
     {#snippet status()}
       <div class="flex flex-wrap items-center gap-3">
-        <StatusBadge tone={stateTone(run.state)} label={run.state} />
+        <StatusBadge tone={stateTone(run.state)} label={runStateLabel(run.state)} />
         {#if connection === "ended"}
           <span class="font-mono text-xs text-fg-muted">stream ended</span>
         {:else}
@@ -540,7 +541,12 @@
       >
         <div class="flex flex-wrap items-center gap-3">
           <SectionHeading title={job.name} />
-          <StatusBadge tone={stateTone(job.state)} label={job.state} size="sm" live={false} />
+          <StatusBadge
+            tone={stateTone(job.state)}
+            label={jobStateLabel(job.state)}
+            size="sm"
+            live={false}
+          />
           {#if job.exitCode !== null}
             <span class="font-mono text-xs text-fg-secondary">exit {job.exitCode}</span>
           {/if}

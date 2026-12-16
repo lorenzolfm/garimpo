@@ -16,6 +16,7 @@
     getTimeZoneDateParts,
     isEveryNight,
     localDateKey,
+    missingTargetsNotice,
     slotDurationSeconds,
     type BatchKindName,
     type DaysOfWeekValue,
@@ -727,10 +728,7 @@
           </DataTable>
         {:else}
           <AlertBanner tone="warning">
-            {selectedProject
-              ? `${selectedProject.slug} has no enabled ${batchKind} targets. ` +
-                `You can save the schedule, but starting it requires at least one enabled target.`
-              : "Choose a project to preview its targets."}
+            {missingTargetsNotice(selectedProject, batchKind, { kind: "booking" })}
           </AlertBanner>
         {/if}
       </div>

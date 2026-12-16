@@ -14,6 +14,7 @@
     TextInput,
     type DataTableColumns,
   } from "$lib/components/ui";
+  import { workerArchLabel, workerOsLabel } from "$lib/labels";
   import {
     PAIRING_TTL_DEFAULT,
     LABELS_INPUT_MAX,
@@ -481,7 +482,7 @@
               {worker.name}
             </div>
             <div class="font-mono text-[11px] text-fg-muted">
-              {worker.os}/{worker.arch}
+              {workerOsLabel(worker.os)} / {workerArchLabel(worker.arch)}
             </div>
           </td>
 
@@ -498,7 +499,6 @@
               {/if}
             </div>
           </td>
-
           <td class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary">
             <div>
               {worker.cpuCores}c · {formatMib(worker.memoryMib)} ·

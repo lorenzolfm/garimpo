@@ -12,11 +12,17 @@ issue #3, implemented in issue #10).
 - **Source of truth in git (`garimpo.toml`):** Each onboarded repository keeps a declarative
   `garimpo.toml` manifest at its root, version-controlled alongside the code and reviewed in the
   same pull requests that add or modify fuzz and mutation targets.
-- **Explicit sync into Postgres:** Operators (or a repository's CI workflow) register or sync
-  `garimpo.toml` into `garimpo` through the UI or `garimpo.v1.ProjectsService.ImportProjectConfig`.
-  The backend parses and strictly validates the manifest using the `project_config` crate and
-  atomically upserts the project and its targets inside one `SERIALIZABLE` Postgres transaction,
-  storing the validated snapshot alongside the relational target rows.
+- **Automatic and explicit sync into Postgres:** `garimpo` automatically fetches and syncs
+  `garimpo.toml` from each project's `default_branch` through the GitHub App (`contents: read`,
+  repo-scoped) whenever a trusted push lands on `default_branch` via `/webhooks/github`, on initial
+  startup for existing unsynced projects, or when a new unsynced project is added. Syncs run through
+  a serial `Prepared` outbox handler that fetches the live `default_branch` tip and checks its
+  outbox lease atomically before writing, so out-of-order webhook deliveries cannot store an older
+  file. Operators (or a repository's CI workflow) can also sync `garimpo.toml` explicitly via
+  `garimpo.v1.ProjectsService.SyncProjectConfig`. In both paths, the backend parses and strictly
+  validates the manifest using the `project_config` crate and atomically upserts the project's
+  `synced_config_toml` and target rows inside one `SERIALIZABLE` Postgres transaction. Invalid or
+  missing manifests keep any previously synced configuration intact.
 - **History preservation on removal:** Targets removed from `garimpo.toml` are marked disabled on
   sync rather than hard-deleted so historical runs, crashes, and audit logs keep their foreign
   keys intact.
@@ -74,7 +80,8 @@ CI pipeline (for example, `lorenzolfm/elo` builds `.#elo-fuzz-image` via `nix bu
 3. **Optional webhook / push trigger opt-in (`[triggers]`):** Projects may optionally include a
    `[triggers]` table (`on_push`, `on_pull_request`, `branches`) that defaults to disabled
    (`on_push = false`, `on_pull_request = false`). Automated push or PR triggers are strictly
-   opt-in so homelab capacity stays predictable.
+   opt-in so homelab capacity stays predictable. These flags control starting runs only; pushing
+   to `default_branch` still syncs `garimpo.toml` even when `on_push = false`.
 
 ## 5. `garimpo.toml` Schema Reference
 

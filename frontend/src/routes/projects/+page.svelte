@@ -65,6 +65,15 @@
   function copySnippet(repository: string, snippet: string) {
     void copyController.copy(repository, snippet);
   }
+  const upsertValues = $derived(form?.action === "upsert" ? form.values : null);
+  const showAdvanced = $derived(
+    form?.action === "upsert" &&
+      Boolean(
+        form.advancedNeeded ||
+        (form.values?.repoId && form.values.repoId.length > 0) ||
+        (form.values?.installationId && form.values.installationId.length > 0),
+      ),
+  );
 </script>
 
 <div class="space-y-6">
@@ -127,130 +136,132 @@
       <ul class="divide-y divide-border-subtle">
         {#each data.projects as project (project.id)}
           {@const status = projectStatus(project)}
-          <li class="flex flex-wrap items-center justify-between gap-4 px-6 py-5">
-            <div class="min-w-0 space-y-1.5">
-              <div class="flex flex-wrap items-center gap-2">
-                <a
-                  href={`/projects/${project.slug}`}
-                  class="font-mono text-sm font-semibold text-fg-primary underline-offset-2
+          <li class="space-y-3 px-6 py-5">
+            <div class="flex flex-wrap items-center justify-between gap-4">
+              <div class="min-w-0 space-y-1.5">
+                <div class="flex flex-wrap items-center gap-2">
+                  <a
+                    href={`/projects/${project.slug}`}
+                    class="font-mono text-sm font-semibold text-fg-primary underline-offset-2
                          transition-colors hover:text-accent hover:underline"
-                >
-                  {project.slug}
-                </a>
-                <StatusBadge
-                  tone={projectStatusTones[status.kind]}
-                  label={status.label}
-                  size="sm"
-                  live={false}
-                />
-                {#if project.mode === "shadow"}
-                  <StatusBadge tone="info" label="Shadow" size="sm" live={false} />
-                {/if}
-                <a
-                  href={`/projects/${project.slug}/fuzzing`}
-                  class="inline-flex items-center rounded-control border border-border-default
+                  >
+                    {project.slug}
+                  </a>
+                  <StatusBadge
+                    tone={projectStatusTones[status.kind]}
+                    label={status.label}
+                    size="sm"
+                    live={false}
+                  />
+                  {#if project.mode === "shadow"}
+                    <StatusBadge tone="info" label="Shadow" size="sm" live={false} />
+                  {/if}
+                  <a
+                    href={`/projects/${project.slug}/fuzzing`}
+                    class="inline-flex items-center rounded-control border border-border-default
                          bg-surface-subtle px-2 py-0.5 font-mono text-[11px] font-medium
                          text-fg-secondary transition-colors hover:border-accent/50
                          hover:text-accent"
-                >
-                  Fuzzing
-                </a>
-              </div>
-              <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-secondary">
-                <a
-                  href={`https://github.com/${project.repository}`}
-                  class="inline-flex min-h-7 items-center py-1 font-mono text-fg-secondary
+                  >
+                    Fuzzing
+                  </a>
+                </div>
+                <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-secondary">
+                  <a
+                    href={`https://github.com/${project.repository}`}
+                    class="inline-flex min-h-7 items-center py-1 font-mono text-fg-secondary
                          transition-colors hover:text-fg-primary"
-                  rel="noreferrer"
-                  target="_blank">{project.repository}</a
-                >
-                <span aria-hidden="true" class="text-fg-muted">·</span>
-                <span>{project.visibility}</span>
-                {#if project.managedInGit}
+                    rel="noreferrer"
+                    target="_blank">{project.repository}</a
+                  >
                   <span aria-hidden="true" class="text-fg-muted">·</span>
-                  <span>managed in git</span>
-                {/if}
-                {#if project.trustedAuthors.length > 0}
-                  <span aria-hidden="true" class="text-fg-muted">·</span>
-                  <span class="font-mono text-fg-muted">
-                    trusted: {project.trustedAuthors.join(", ")}
-                  </span>
-                {/if}
-                {#if project.labels.length > 0}
-                  <span aria-hidden="true" class="text-fg-muted">·</span>
-                  <span class="font-mono text-fg-muted">
-                    labels: {project.labels.join(", ")}
-                  </span>
+                  <span>{project.visibility}</span>
+                  {#if project.managedInGit}
+                    <span aria-hidden="true" class="text-fg-muted">·</span>
+                    <span>managed in git</span>
+                  {/if}
+                  {#if project.trustedAuthors.length > 0}
+                    <span aria-hidden="true" class="text-fg-muted">·</span>
+                    <span class="font-mono text-fg-muted">
+                      trusted: {project.trustedAuthors.join(", ")}
+                    </span>
+                  {/if}
+                  {#if project.labels.length > 0}
+                    <span aria-hidden="true" class="text-fg-muted">·</span>
+                    <span class="font-mono text-fg-muted">
+                      labels: {project.labels.join(", ")}
+                    </span>
+                  {/if}
+                </div>
+                {#if status.kind === "app_access_needed"}
+                  <p class="text-xs text-status-error-text">
+                    Install the GitHub App on
+                    <code class="font-mono text-fg-primary">{project.repository}</code>
+                    {#if project.githubRepoId === null}
+                      (repository ID unresolved)
+                    {/if}
+                    to run builds.
+                  </p>
+                {:else if status.kind === "no_linux_checks"}
+                  <p class="text-xs text-status-warning-text">
+                    Last run found no
+                    <code class="font-mono text-fg-primary">checks.x86_64-linux</code>
+                    in the root flake.
+                  </p>
                 {/if}
               </div>
-              {#if status.kind === "app_access_needed"}
-                <p class="text-xs text-status-error-text">
-                  Install the GitHub App on
-                  <code class="font-mono text-fg-primary">{project.repository}</code>
-                  {#if project.githubRepoId === null}
-                    (repository ID unresolved)
-                  {/if}
-                  to run builds.
-                </p>
-              {:else if status.kind === "no_linux_checks"}
-                <p class="text-xs text-status-warning-text">
-                  Last run found no
-                  <code class="font-mono text-fg-primary">checks.x86_64-linux</code>
-                  in the root flake.
-                </p>
-              {/if}
-              {#if form?.action === "run" && form.projectId === project.id && form.problem}
-                <AlertBanner tone="error" class="mt-2 py-2 text-xs">{form.problem}</AlertBanner>
-              {/if}
-            </div>
 
-            <form
-              method="POST"
-              action="?/run"
-              use:enhance={() => {
-                pending = project.id;
-                return async ({ update }) => {
-                  await update();
-                  pending = null;
-                };
-              }}
-            >
-              <input type="hidden" name="projectId" value={project.id} />
-              <fieldset class="flex min-w-0 flex-wrap items-end gap-2 border-0 p-0">
-                <legend class="sr-only">Run {project.slug}</legend>
-                <TextInput
-                  id={`run-branch-${project.id}`}
-                  name="branch"
-                  label="branch"
-                  value="main"
-                  required
-                  size="sm"
-                  mono
-                  class="w-32"
-                />
-                <TextInput
-                  id={`run-sha-${project.id}`}
-                  name="sha"
-                  label="commit (optional)"
-                  placeholder="branch head"
-                  pattern={"[0-9a-fA-F]{40}"}
-                  size="sm"
-                  mono
-                  class="w-44"
-                />
-                <Button
-                  type="submit"
-                  variant="primary"
-                  size="sm"
-                  disabled={pending !== null || !project.enabled || !project.appVisible}
-                  aria-label={pending === project.id
-                    ? `Queuing… ${project.slug}`
-                    : `Run now for ${project.slug}`}
-                >
-                  {pending === project.id ? "Queuing…" : "Run now"}
-                </Button>
-              </fieldset>
-            </form>
+              <form
+                method="POST"
+                action="?/run"
+                use:enhance={() => {
+                  pending = project.id;
+                  return async ({ update }) => {
+                    await update();
+                    pending = null;
+                  };
+                }}
+              >
+                <input type="hidden" name="projectId" value={project.id} />
+                <fieldset class="flex min-w-0 flex-wrap items-end gap-2 border-0 p-0">
+                  <legend class="sr-only">Run {project.slug}</legend>
+                  <TextInput
+                    id={`run-branch-${project.id}`}
+                    name="branch"
+                    label="Branch"
+                    value="main"
+                    required
+                    size="sm"
+                    mono
+                    class="w-32"
+                  />
+                  <TextInput
+                    id={`run-sha-${project.id}`}
+                    name="sha"
+                    label="Commit (optional)"
+                    placeholder="Latest on branch"
+                    pattern={"[0-9a-fA-F]{40}"}
+                    size="sm"
+                    mono
+                    class="w-44"
+                  />
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    disabled={pending !== null || !project.enabled || !project.appVisible}
+                    aria-label={pending === project.id
+                      ? `Queuing… ${project.slug}`
+                      : `Run now for ${project.slug}`}
+                  >
+                    {pending === project.id ? "Queuing…" : "Run now"}
+                  </Button>
+                </fieldset>
+              </form>
+            </div>
+            {#if form?.action === "run" && form.projectId === project.id && form.problem}
+              <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">{form.problem}</AlertBanner>
+            {/if}
           </li>
         {/each}
       </ul>
@@ -335,7 +346,7 @@
   </div>
 
   <SurfaceCard as="section" padding="sm">
-    <details>
+    <details open={form?.action === "upsert"}>
       <summary class="cursor-pointer text-sm font-medium text-fg-primary">
         Add or update a local project
       </summary>
@@ -343,74 +354,91 @@
         Projects marked
         <span class="font-mono text-status-info-text">managed in git</span> are read-only.
       </p>
-      <form method="POST" action="?/upsert" class="mt-4 grid gap-3 sm:grid-cols-2">
-        <TextInput
-          id="project-slug"
-          name="slug"
-          label="slug"
-          required
-          placeholder="garimpo"
-          value={form?.action === "upsert" ? (form.values?.slug ?? "") : ""}
-          size="sm"
-          mono
-        />
-        <TextInput
-          id="project-owner"
-          name="owner"
-          label="GitHub owner"
-          required
-          placeholder="lorenzolfm"
-          value={form?.action === "upsert" ? (form.values?.owner ?? "") : ""}
-          size="sm"
-          mono
-        />
-        <TextInput
-          id="project-repo"
-          name="repo"
-          label="GitHub repository"
-          required
-          placeholder="ci"
-          value={form?.action === "upsert" ? (form.values?.repo ?? "") : ""}
-          size="sm"
-          mono
-        />
-        <TextInput
-          id="project-repo-id"
-          name="repoId"
-          required
-          inputmode="numeric"
-          value={form?.action === "upsert" ? (form.values?.repoId ?? "") : ""}
-          size="sm"
-          mono
-        >
-          {#snippet labelContent()}
-            repository id (<code class="font-mono">gh api repos/OWNER/REPO -q .id</code>)
-          {/snippet}
-        </TextInput>
-        <TextInput
-          id="project-installation-id"
-          name="installationId"
-          label="GitHub App installation id"
-          required
-          inputmode="numeric"
-          value={form?.action === "upsert" ? (form.values?.installationId ?? "") : ""}
-          size="sm"
-          mono
-        />
-        <label class="flex items-center gap-2 self-end pb-1.5 text-xs text-fg-secondary">
-          <input type="checkbox" name="private" class="accent-accent" />
-          private repository
-        </label>
-        <p class="text-xs text-fg-muted sm:col-span-2">
-          Saved with the trust policy "trusted authors only: the owner, no forks".
+      <form method="POST" action="?/upsert" class="mt-4 space-y-4">
+        <div class="grid gap-3 sm:grid-cols-2">
+          <TextInput
+            id="project-slug"
+            name="slug"
+            label="Project slug"
+            required
+            placeholder="my-service"
+            value={upsertValues?.slug ?? ""}
+            size="sm"
+            mono
+          />
+          <TextInput
+            id="project-owner"
+            name="owner"
+            label="GitHub owner"
+            required
+            placeholder="lorenzolfm"
+            value={upsertValues?.owner ?? ""}
+            size="sm"
+            mono
+          />
+          <TextInput
+            id="project-repo"
+            name="repo"
+            label="Repository name"
+            required
+            placeholder="garimpo-docs"
+            value={upsertValues?.repo ?? ""}
+            size="sm"
+            mono
+          />
+          <label class="flex items-center gap-2 self-end pb-1.5 text-xs text-fg-secondary">
+            <input
+              type="checkbox"
+              name="private"
+              checked={upsertValues?.isPrivate ?? false}
+              class="accent-accent"
+            />
+            Private repository
+          </label>
+        </div>
+
+        <p class="text-xs text-fg-muted">
+          For new projects, enter the GitHub App installation ID under Advanced. Public repository
+          IDs are looked up automatically. Enter private repository IDs manually. Saved with the
+          trust policy "trusted authors only: the owner, no forks".
         </p>
-        {#if form?.action === "upsert" && form.problem}
-          <div class="sm:col-span-2">
-            <AlertBanner tone="error" class="py-2 text-xs">{form.problem}</AlertBanner>
+
+        <details class="border-t border-border-subtle pt-3" open={showAdvanced}>
+          <summary
+            class="cursor-pointer text-xs font-medium text-fg-secondary hover:text-fg-primary"
+          >
+            Advanced: enter repository and installation IDs manually
+          </summary>
+          <div class="mt-3 grid gap-3 sm:grid-cols-2">
+            <TextInput
+              id="project-repo-id"
+              name="repoId"
+              label="Repository ID"
+              inputmode="numeric"
+              placeholder="e.g. 849201924"
+              value={upsertValues?.repoId ?? ""}
+              size="sm"
+              mono
+            />
+            <TextInput
+              id="project-installation-id"
+              name="installationId"
+              label="Installation ID"
+              inputmode="numeric"
+              placeholder="e.g. 51209481"
+              value={upsertValues?.installationId ?? ""}
+              size="sm"
+              mono
+            />
           </div>
+        </details>
+
+        {#if form?.action === "upsert" && form.problem}
+          <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">{form.problem}</AlertBanner>
         {/if}
-        <div class="sm:col-span-2">
-          <Button type="submit" variant="secondary" size="sm">Save project</Button>
+
+        <div>
+          <Button type="submit" variant="primary" size="sm">Save project</Button>
         </div>
       </form>
     </details>

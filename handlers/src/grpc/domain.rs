@@ -13,12 +13,6 @@ const LABEL_BYTES_MAX: usize = 64;
 const DEPENDS_ON_MAX: usize = 64;
 const JOB_MAX_ATTEMPTS_LIMIT: i16 = 100;
 
-pub(super) fn proto_timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
-    let nanos = i32::try_from(at.nanosecond())
-        .unwrap_or_else(|_| unreachable!("nanosecond is strictly below 1_000_000_000"));
-    prost_types::Timestamp { seconds: at.unix_timestamp(), nanos }
-}
-
 fn proto_visibility(value: database::types::ProjectVisibility) -> i32 {
     match value {
         database::types::ProjectVisibility::Public => {
@@ -141,8 +135,8 @@ fn proto_project(row: &database::queries::projects::ProjectRow) -> crate::proto:
         synced_config_toml: row.synced_config_toml.as_ref().map(|v| v.clone().into_string()),
         config_override_toml: row.config_override_toml.as_ref().map(|v| v.clone().into_string()),
         enabled: row.enabled,
-        created_at: Some(proto_timestamp(row.created_at)),
-        updated_at: Some(proto_timestamp(row.updated_at)),
+        created_at: Some(crate::grpc::timestamp(row.created_at)),
+        updated_at: Some(crate::grpc::timestamp(row.updated_at)),
         managed_in_git: row.managed_in_git.is_some(),
         mode: proto_mode(row.effective_mode()),
     }
@@ -162,8 +156,8 @@ fn proto_target(
         memory_mib: *row.memory_mib,
         default_duration_seconds: *row.default_duration_seconds,
         enabled: row.enabled,
-        created_at: Some(proto_timestamp(row.created_at)),
-        updated_at: Some(proto_timestamp(row.updated_at)),
+        created_at: Some(crate::grpc::timestamp(row.created_at)),
+        updated_at: Some(crate::grpc::timestamp(row.updated_at)),
     }
 }
 
@@ -186,10 +180,10 @@ pub(super) fn proto_run(
         state: proto_run_state(row.state),
         cancel_reason: row.cancel_reason.map(proto_cancel_reason),
         version: *row.version,
-        created_at: Some(proto_timestamp(row.created_at)),
-        started_at: row.started_at.map(proto_timestamp),
-        finished_at: row.finished_at.map(proto_timestamp),
-        updated_at: Some(proto_timestamp(row.updated_at)),
+        created_at: Some(crate::grpc::timestamp(row.created_at)),
+        started_at: row.started_at.map(crate::grpc::timestamp),
+        finished_at: row.finished_at.map(crate::grpc::timestamp),
+        updated_at: Some(crate::grpc::timestamp(row.updated_at)),
         id: *row.id,
     }
 }
@@ -211,11 +205,11 @@ pub(super) fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::
         lease_id: *row.lease_id,
         summary_json: row.summary_json.to_string(),
         exit_code: row.exit_code,
-        created_at: Some(proto_timestamp(row.created_at)),
-        started_at: row.started_at.map(proto_timestamp),
-        stopping_at: row.stopping_at.map(proto_timestamp),
-        finished_at: row.finished_at.map(proto_timestamp),
-        updated_at: Some(proto_timestamp(row.updated_at)),
+        created_at: Some(crate::grpc::timestamp(row.created_at)),
+        started_at: row.started_at.map(crate::grpc::timestamp),
+        stopping_at: row.stopping_at.map(crate::grpc::timestamp),
+        finished_at: row.finished_at.map(crate::grpc::timestamp),
+        updated_at: Some(crate::grpc::timestamp(row.updated_at)),
         id: *row.id,
     }
 }
@@ -232,8 +226,8 @@ fn proto_artifact(
         size_bytes: *row.size_bytes,
         sha256: row.sha256.as_bytes().to_vec(),
         metadata_json: row.metadata_json.to_string(),
-        acknowledged_at: row.acknowledged_at.map(proto_timestamp),
-        created_at: Some(proto_timestamp(row.created_at)),
+        acknowledged_at: row.acknowledged_at.map(crate::grpc::timestamp),
+        created_at: Some(crate::grpc::timestamp(row.created_at)),
     }
 }
 
@@ -624,7 +618,7 @@ fn proto_previous_fuzz_run(
         run_id: *previous.run_id,
         job_id: *previous.job_id,
         state: proto_job_state(previous.state),
-        finished_at: previous.finished_at.map(proto_timestamp),
+        finished_at: previous.finished_at.map(crate::grpc::timestamp),
         metrics: Some(proto_fuzz_metrics(&previous.metrics)),
     }
 }
@@ -652,8 +646,8 @@ fn proto_fuzz_job_crash_ref(
         size_bytes: item.size_bytes,
         sha256_hex: item.sha256_hex.clone(),
         error_summary: item.error_summary.clone(),
-        acknowledged_at: item.acknowledged_at.map(proto_timestamp),
-        created_at: Some(proto_timestamp(item.created_at)),
+        acknowledged_at: item.acknowledged_at.map(crate::grpc::timestamp),
+        created_at: Some(crate::grpc::timestamp(item.created_at)),
     }
 }
 
@@ -671,9 +665,9 @@ fn proto_crash_group(group: &features::fuzz::CrashGroup) -> crate::proto::CrashG
         sha256_hex: group.sha256_hex.clone(),
         error_summary: group.error_summary.clone(),
         occurrence_count: group.occurrence_count,
-        first_seen_at: Some(proto_timestamp(group.first_seen_at)),
-        last_seen_at: Some(proto_timestamp(group.last_seen_at)),
-        acknowledged_at: group.acknowledged_at.map(proto_timestamp),
+        first_seen_at: Some(crate::grpc::timestamp(group.first_seen_at)),
+        last_seen_at: Some(crate::grpc::timestamp(group.last_seen_at)),
+        acknowledged_at: group.acknowledged_at.map(crate::grpc::timestamp),
     }
 }
 
@@ -683,8 +677,8 @@ fn proto_crash_occurrence(item: &features::fuzz::CrashOccurrence) -> crate::prot
         run_id: *item.run_id,
         job_id: *item.job_id,
         commit_sha: item.commit_sha.clone(),
-        acknowledged_at: item.acknowledged_at.map(proto_timestamp),
-        created_at: Some(proto_timestamp(item.created_at)),
+        acknowledged_at: item.acknowledged_at.map(crate::grpc::timestamp),
+        created_at: Some(crate::grpc::timestamp(item.created_at)),
     }
 }
 
@@ -1242,9 +1236,9 @@ impl crate::grpc::whole::public::RunsService for Runs {
                                     job_public_id: last.job_public_id.to_string(),
                                     head_sha: last.head_sha.clone(),
                                     state: proto_job_state(last.state),
-                                    created_at: Some(proto_timestamp(last.created_at)),
-                                    started_at: last.started_at.map(proto_timestamp),
-                                    finished_at: last.finished_at.map(proto_timestamp),
+                                    created_at: Some(crate::grpc::timestamp(last.created_at)),
+                                    started_at: last.started_at.map(crate::grpc::timestamp),
+                                    finished_at: last.finished_at.map(crate::grpc::timestamp),
                                     metrics: Some(proto_fuzz_metrics(&last.metrics)),
                                     previous: last.previous.as_ref().map(proto_previous_fuzz_run),
                                 }
@@ -1306,7 +1300,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
                     inline_reproducer_script: report.inline_reproducer_script,
                     regression_test: report.regression_test,
                     payload_preview,
-                    group_acknowledged_at: report.group_acknowledged_at.map(proto_timestamp),
+                    group_acknowledged_at: report.group_acknowledged_at.map(crate::grpc::timestamp),
                     occurrences: report.occurrences.iter().map(proto_crash_occurrence).collect(),
                 }))
             },
