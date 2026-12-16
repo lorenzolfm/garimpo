@@ -73,6 +73,13 @@
       >
         Passkeys
       </a>
+      <a
+        href="/admin/permissions"
+        class="rounded border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-300
+               transition-colors hover:border-zinc-700 hover:text-zinc-100"
+      >
+        Permissions
+      </a>
     </nav>
   </div>
 
