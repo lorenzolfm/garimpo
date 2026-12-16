@@ -8,6 +8,7 @@
     type StatusTone,
   } from "$lib/components/ui";
   import { formatDuration, formatTimestamp, shortId } from "$lib/format";
+  import { permissionLabel } from "$lib/labels";
   import type { ActionData, PageData } from "./$types";
 
   type CronState = Extract<PageData["crons"], { status: "ok" }>["items"][number]["state"];
@@ -25,7 +26,7 @@
   ];
 
   const permissionColumns: DataTableColumns = [
-    { label: "RPC Method" },
+    { label: "Permission" },
     { label: "State" },
     { label: "Granted" },
     { label: "Origin / Expiry" },
@@ -163,25 +164,22 @@
     </div>
 
     {#if form?.cronError}
-      <div
-        role="alert"
-        class="rounded-lg border border-rose-500/40 bg-rose-950/50 px-4 py-3 text-sm text-rose-200"
-      >
+      <AlertBanner tone="error">
         {#if form.cronPermissionDenied}
-          <p class="font-semibold text-rose-100">Permission denied</p>
-          <p class="mt-1">
+          <p class="font-medium text-rose-100">Permission denied</p>
+          <p class="mt-0.5">
             {form.cronError}
             {#if form.requiredPermission}
-              — missing grant for
-              <code class="rounded bg-rose-900/60 px-1.5 py-0.5 font-mono text-xs">
-                {form.requiredPermission}
-              </code>.
+              Missing permission:
+              <span class="font-medium text-rose-100"
+                >{permissionLabel(form.requiredPermission)}</span
+              >.
             {/if}
           </p>
         {:else}
-          <p>{form.cronError}</p>
+          {form.cronError}
         {/if}
-      </div>
+      </AlertBanner>
     {/if}
 
     {#if form?.cronSuccess}
@@ -199,15 +197,17 @@
     {/if}
 
     {#if data.crons.status === "forbidden"}
-      <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-zinc-300">
-        <p class="font-medium text-amber-300">Permission required to view crons</p>
-        <p class="mt-1 text-xs text-zinc-400">
+      <AlertBanner tone="warning">
+        <p class="font-medium text-amber-100">Permission required to view crons</p>
+        <p class="mt-0.5">
           {data.crons.message}
           {#if data.crons.requiredPermission}
-            (<code class="font-mono text-zinc-300">{data.crons.requiredPermission}</code>)
+            Requires <span class="font-medium text-amber-100"
+              >{permissionLabel(data.crons.requiredPermission)}</span
+            >.
           {/if}
         </p>
-      </div>
+      </AlertBanner>
     {:else if data.crons.status === "error"}
       <AlertBanner tone="error">{data.crons.message}</AlertBanner>
     {:else if data.crons.items.length === 0}
@@ -288,7 +288,7 @@
     <div class="flex flex-wrap items-center justify-between gap-4">
       <div>
         <h2 class="text-lg font-semibold tracking-tight">Granted Permissions</h2>
-        <p class="text-xs text-zinc-400">RPC grants currently recorded for your admin identity.</p>
+        <p class="text-xs text-zinc-400">Capabilities currently granted to your admin identity.</p>
       </div>
       <a
         href="/admin/permissions"
@@ -299,20 +299,22 @@
     </div>
 
     {#if data.permissions.status === "forbidden"}
-      <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-zinc-300">
-        <p class="font-medium text-amber-300">Permission required to list grants</p>
-        <p class="mt-1 text-xs text-zinc-400">
+      <AlertBanner tone="warning">
+        <p class="font-medium text-amber-100">Permission required to list grants</p>
+        <p class="mt-0.5">
           {data.permissions.message}
           {#if data.permissions.requiredPermission}
-            (<code class="font-mono text-zinc-300">{data.permissions.requiredPermission}</code>)
+            Requires <span class="font-medium text-amber-100"
+              >{permissionLabel(data.permissions.requiredPermission)}</span
+            >.
           {/if}
         </p>
-      </div>
+      </AlertBanner>
     {:else if data.permissions.status === "error"}
       <AlertBanner tone="error">{data.permissions.message}</AlertBanner>
     {:else if data.permissions.items.length === 0}
       <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-zinc-400">
-        No explicit RPC permissions granted.
+        No explicit permissions granted.
       </div>
     {:else}
       {#if data.permissions.truncated}
@@ -327,7 +329,9 @@
       <DataTable caption="Granted Permissions" columns={permissionColumns}>
         {#each data.permissions.items as perm, idx (`${idx}:${perm.method}`)}
           <tr class="hover:bg-zinc-900/50">
-            <td class="px-4 py-3 font-mono text-xs text-zinc-100">{perm.method}</td>
+            <td class="px-4 py-3 text-xs font-medium text-zinc-100">
+              {permissionLabel(perm.method)}
+            </td>
             <td class="px-4 py-3">
               {#if perm.status.kind === "active"}
                 <span

@@ -275,78 +275,42 @@ impl std::fmt::Display for TrustCheck {
     }
 }
 
-struct PullRequestTrustFields<'a> {
-    sender_login: Option<&'a str>,
-    author_login: Option<&'a str>,
-    repository_id: Option<std::num::NonZeroU64>,
-    head_repo_id: Option<std::num::NonZeroU64>,
-    head_repo_owner: Option<&'a str>,
-}
-
-fn evaluate_pull_request_trust(
-    fields: &PullRequestTrustFields<'_>,
-    trusted_senders: &[&str],
-    allow_forks: bool,
-) -> TrustCheck {
-    assert!(trusted_senders.len() <= TRUSTED_SENDERS_MAX);
-    let Some(sender) = fields.sender_login else {
-        return TrustCheck::MissingSender;
-    };
-    if !trusted_senders.iter().any(|allowed| allowed.eq_ignore_ascii_case(sender)) {
-        return TrustCheck::UntrustedSender { sender: sender.to_owned() };
-    }
-    let Some(author) = fields.author_login else {
-        return TrustCheck::MissingAuthor;
-    };
-    if !trusted_senders.iter().any(|allowed| allowed.eq_ignore_ascii_case(author)) {
-        return TrustCheck::UntrustedAuthor { author: author.to_owned() };
-    }
-    if !allow_forks {
-        let Some(base_repo_id) = fields.repository_id else {
-            return TrustCheck::MissingRepositoryId;
-        };
-        let Some(head_repo_id) = fields.head_repo_id else {
-            return TrustCheck::MissingHeadRepositoryId;
-        };
-        if head_repo_id != base_repo_id {
-            return TrustCheck::ForkPullRequest { base_repo_id, head_repo_id };
-        }
-    } else if let Some(head_owner) = fields.head_repo_owner
-        && !trusted_senders.iter().any(|allowed| allowed.eq_ignore_ascii_case(head_owner))
-    {
-        return TrustCheck::UntrustedHeadOwner { owner: head_owner.to_owned() };
-    }
-    TrustCheck::Trusted
-}
-
 pub fn evaluate_webhook_trust(
     event: &WebhookEvent,
     trusted_senders: &[&str],
     allow_forks: bool,
 ) -> TrustCheck {
     assert!(trusted_senders.len() <= TRUSTED_SENDERS_MAX);
-    match event {
-        WebhookEvent::Push(push) => {
-            let Some(sender) = push.sender_login() else {
-                return TrustCheck::MissingSender;
-            };
-            if !trusted_senders.iter().any(|allowed| allowed.eq_ignore_ascii_case(sender)) {
-                return TrustCheck::UntrustedSender { sender: sender.to_owned() };
-            }
-            TrustCheck::Trusted
-        },
-        WebhookEvent::PullRequest(pull_request) => evaluate_pull_request_trust(
-            &PullRequestTrustFields {
-                sender_login: pull_request.sender_login(),
-                author_login: pull_request.author_login(),
-                repository_id: pull_request.repository_id(),
-                head_repo_id: pull_request.head_repo_id(),
-                head_repo_owner: pull_request.head_repo_owner(),
-            },
-            trusted_senders,
-            allow_forks,
-        ),
+    let Some(sender) = event.sender_login() else {
+        return TrustCheck::MissingSender;
+    };
+    if !trusted_senders.iter().any(|allowed| allowed.eq_ignore_ascii_case(sender)) {
+        return TrustCheck::UntrustedSender { sender: sender.to_owned() };
     }
+    if let WebhookEvent::PullRequest(pull_request) = event {
+        let Some(author) = pull_request.author_login() else {
+            return TrustCheck::MissingAuthor;
+        };
+        if !trusted_senders.iter().any(|allowed| allowed.eq_ignore_ascii_case(author)) {
+            return TrustCheck::UntrustedAuthor { author: author.to_owned() };
+        }
+        if !allow_forks {
+            let Some(base_repo_id) = pull_request.repository_id() else {
+                return TrustCheck::MissingRepositoryId;
+            };
+            let Some(head_repo_id) = pull_request.head_repo_id() else {
+                return TrustCheck::MissingHeadRepositoryId;
+            };
+            if head_repo_id != base_repo_id {
+                return TrustCheck::ForkPullRequest { base_repo_id, head_repo_id };
+            }
+        } else if let Some(head_owner) = pull_request.head_repo_owner()
+            && !trusted_senders.iter().any(|allowed| allowed.eq_ignore_ascii_case(head_owner))
+        {
+            return TrustCheck::UntrustedHeadOwner { owner: head_owner.to_owned() };
+        }
+    }
+    TrustCheck::Trusted
 }
 
 #[must_use]
@@ -451,6 +415,7 @@ pub enum PullRequestAction {
     Opened,
     Synchronize,
     Reopened,
+    ReadyForReview,
 }
 
 impl std::fmt::Display for PullRequestAction {
@@ -459,79 +424,9 @@ impl std::fmt::Display for PullRequestAction {
             Self::Opened => formatter.write_str("opened"),
             Self::Synchronize => formatter.write_str("synchronize"),
             Self::Reopened => formatter.write_str("reopened"),
+            Self::ReadyForReview => formatter.write_str("ready_for_review"),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReadyForReviewPullRequest {
-    repository_id: std::num::NonZeroU64,
-    repo_url: String,
-    pr_number: std::num::NonZeroU64,
-    head_repo_id: Option<std::num::NonZeroU64>,
-    head_repo_owner: Option<String>,
-    head_branch: Option<String>,
-    sender_login: Option<String>,
-    author_login: Option<String>,
-}
-
-impl ReadyForReviewPullRequest {
-    #[must_use]
-    pub const fn repository_id(&self) -> std::num::NonZeroU64 {
-        self.repository_id
-    }
-
-    #[must_use]
-    pub fn repo_url(&self) -> &str {
-        &self.repo_url
-    }
-
-    #[must_use]
-    pub const fn number(&self) -> std::num::NonZeroU64 {
-        self.pr_number
-    }
-
-    #[must_use]
-    pub fn head_branch(&self) -> Option<&str> {
-        self.head_branch.as_deref()
-    }
-
-    #[must_use]
-    pub const fn is_same_repository(&self) -> bool {
-        match self.head_repo_id {
-            Some(head_id) => head_id.get() == self.repository_id.get(),
-            None => false,
-        }
-    }
-
-    pub fn evaluate_trust(&self, trusted_senders: &[&str], allow_forks: bool) -> TrustCheck {
-        evaluate_pull_request_trust(
-            &PullRequestTrustFields {
-                sender_login: self.sender_login.as_deref(),
-                author_login: self.author_login.as_deref(),
-                repository_id: Some(self.repository_id),
-                head_repo_id: self.head_repo_id,
-                head_repo_owner: self.head_repo_owner.as_deref(),
-            },
-            trusted_senders,
-            allow_forks,
-        )
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PullRequestStateChange {
-    ClosedOrDraft {
-        repository_id: std::num::NonZeroU64,
-        repo_url: String,
-        pr_number: std::num::NonZeroU64,
-    },
-    ReadyForReview(Box<ReadyForReviewPullRequest>),
-    BranchDeleted {
-        repository_id: std::num::NonZeroU64,
-        repo_url: String,
-        branch: String,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -755,21 +650,6 @@ pub fn parse_github_webhook(
         "push" => parse_push_payload(payload),
         "pull_request" => parse_pull_request_payload(payload),
         _ => Ok(ParsedWebhookEvent::Ignored(IgnoreReason::UnsupportedEvent)),
-    }
-}
-
-#[must_use]
-pub fn parse_github_webhook_state_change(
-    event_name: &str,
-    payload: &[u8],
-) -> Option<PullRequestStateChange> {
-    if payload.len() > WEBHOOK_PAYLOAD_BYTES_MAX {
-        return None;
-    }
-    match event_name {
-        "push" => parse_push_branch_deleted(payload),
-        "pull_request" => parse_pull_request_state_change(payload),
-        _ => None,
     }
 }
 
@@ -1007,108 +887,35 @@ fn parse_push_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParse
     })))
 }
 
-fn parse_push_branch_deleted(payload: &[u8]) -> Option<PullRequestStateChange> {
+fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParseError> {
     assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
-    let raw: RawPushPayload = serde_json::from_slice(payload).ok()?;
-    let branch = raw.git_ref.strip_prefix(HEADS_REF_PREFIX)?;
-    if !(raw.deleted || raw.after.as_deref() == Some(ZERO_COMMIT_SHA)) {
-        return None;
+    let raw: RawPullRequestPayload = serde_json::from_slice(payload)
+        .map_err(|error| WebhookParseError::InvalidJson { message: error.to_string() })?;
+    let action = match raw.action.as_str() {
+        "opened" => PullRequestAction::Opened,
+        "synchronize" => PullRequestAction::Synchronize,
+        "reopened" => PullRequestAction::Reopened,
+        "ready_for_review" => PullRequestAction::ReadyForReview,
+        _ => return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::PullRequestActionIgnored)),
+    };
+    let pull_request = raw.pull_request.ok_or(WebhookParseError::MissingPullRequest)?;
+    if pull_request.draft {
+        return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::PullRequestDraft));
     }
-    if !crate::validate::is_valid_branch(branch) {
-        return None;
-    }
-    let repo_url = extract_repo_url(raw.repository.as_ref()).ok()?;
-    let repository_id = extract_optional_repo_id(
-        raw.repository.as_ref().and_then(|repo| repo.id),
-        WebhookParseError::InvalidRepositoryId,
-    )
-    .ok()??;
-    Some(PullRequestStateChange::BranchDeleted {
-        repository_id,
-        repo_url,
-        branch: branch.to_owned(),
-    })
-}
-
-fn parse_pull_request_state_change(payload: &[u8]) -> Option<PullRequestStateChange> {
-    assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
-    let raw: RawPullRequestPayload = serde_json::from_slice(payload).ok()?;
-    let pull_request = raw.pull_request?;
-    let pr_number = extract_pull_request_number(raw.number, pull_request.number).ok()?;
-    let repo_url = extract_repo_url(raw.repository.as_ref()).ok()?;
-    let repository_id = extract_optional_repo_id(
-        raw.repository.as_ref().and_then(|repo| repo.id),
-        WebhookParseError::InvalidRepositoryId,
-    )
-    .ok()??;
-    match (raw.action.as_str(), pull_request.draft) {
-        ("closed" | "converted_to_draft", _) | ("opened" | "synchronize" | "reopened", true) => {
-            Some(PullRequestStateChange::ClosedOrDraft { repository_id, repo_url, pr_number })
-        },
-        ("ready_for_review", false) => {
-            let sender_login = extract_optional_sender_login(raw.sender.as_ref()).ok()?;
-            let author_login = extract_optional_sender_login(pull_request.user.as_ref()).ok()?;
-            let head = pull_request.head?;
-            let head_repo_id = extract_optional_repo_id(
-                head.repo.as_ref().and_then(|repo| repo.id),
-                WebhookParseError::InvalidHeadRepoId,
-            )
-            .ok()?;
-            let head_repo_owner = extract_optional_sender_login(
-                head.repo.as_ref().and_then(|repo| repo.owner.as_ref()),
-            )
-            .ok()?;
-            if let Some(base) = pull_request.base
-                && let Some(base_repo_id) = extract_optional_repo_id(
-                    base.repo.as_ref().and_then(|repo| repo.id),
-                    WebhookParseError::InvalidRepositoryId,
-                )
-                .ok()?
-                && base_repo_id != repository_id
-            {
-                return None;
-            }
-            let head_branch =
-                head.git_ref.filter(|branch| crate::validate::is_valid_branch(branch));
-            assert!(repo_url.starts_with(HTTPS_SCHEME));
-            Some(PullRequestStateChange::ReadyForReview(Box::new(ReadyForReviewPullRequest {
-                repository_id,
-                repo_url,
-                pr_number,
-                head_repo_id,
-                head_repo_owner,
-                head_branch,
-                sender_login,
-                author_login,
-            })))
-        },
-        _ => None,
-    }
-}
-
-fn extract_pull_request_number(
-    top_level: Option<u64>,
-    nested: Option<u64>,
-) -> Result<std::num::NonZeroU64, WebhookParseError> {
-    match (top_level, nested) {
-        (Some(top), Some(inner)) if top != inner => {
-            Err(WebhookParseError::MismatchedPullRequestNumber { top_level: top, nested: inner })
+    let number = match (raw.number, pull_request.number) {
+        (Some(top_level), Some(nested)) if top_level != nested => {
+            return Err(WebhookParseError::MismatchedPullRequestNumber { top_level, nested });
         },
         (Some(value), _) | (_, Some(value)) => std::num::NonZeroU64::new(value)
-            .ok_or(WebhookParseError::InvalidPullRequestNumber { value }),
-        (None, None) => Err(WebhookParseError::MissingPullRequestNumber),
-    }
-}
-
-fn build_pull_request_event(
-    action: PullRequestAction,
-    number: std::num::NonZeroU64,
-    repo_url: String,
-    repository_id: Option<std::num::NonZeroU64>,
-    sender: Option<&RawSender>,
-    pull_request: RawPullRequest,
-) -> Result<PullRequestEvent, WebhookParseError> {
-    let sender_login = extract_optional_sender_login(sender)?;
+            .ok_or(WebhookParseError::InvalidPullRequestNumber { value })?,
+        (None, None) => return Err(WebhookParseError::MissingPullRequestNumber),
+    };
+    let repo_url = extract_repo_url(raw.repository.as_ref())?;
+    let repository_id = extract_optional_repo_id(
+        raw.repository.as_ref().and_then(|repo| repo.id),
+        WebhookParseError::InvalidRepositoryId,
+    )?;
+    let sender_login = extract_optional_sender_login(raw.sender.as_ref())?;
     let author_login = extract_optional_sender_login(pull_request.user.as_ref())?;
     let head = pull_request.head.ok_or(WebhookParseError::MissingPullRequestHead)?;
     let head_repo_id = extract_optional_repo_id(
@@ -1147,7 +954,7 @@ fn build_pull_request_event(
     assert!(base.git_ref.len() <= crate::validate::BRANCH_MAX_LEN);
     assert_eq!(head.sha.len(), COMMIT_SHA_HEX_LEN);
     assert_ne!(head.sha, ZERO_COMMIT_SHA);
-    Ok(PullRequestEvent {
+    Ok(ParsedWebhookEvent::Event(WebhookEvent::PullRequest(Box::new(PullRequestEvent {
         repo_url,
         repository_id,
         head_repo_id,
@@ -1160,38 +967,7 @@ fn build_pull_request_event(
         action,
         sender_login,
         author_login,
-    })
-}
-
-fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParseError> {
-    assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
-    let raw: RawPullRequestPayload = serde_json::from_slice(payload)
-        .map_err(|error| WebhookParseError::InvalidJson { message: error.to_string() })?;
-    let action = match raw.action.as_str() {
-        "opened" => PullRequestAction::Opened,
-        "synchronize" => PullRequestAction::Synchronize,
-        "reopened" => PullRequestAction::Reopened,
-        _ => return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::PullRequestActionIgnored)),
-    };
-    let pull_request = raw.pull_request.ok_or(WebhookParseError::MissingPullRequest)?;
-    if pull_request.draft {
-        return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::PullRequestDraft));
-    }
-    let number = extract_pull_request_number(raw.number, pull_request.number)?;
-    let repo_url = extract_repo_url(raw.repository.as_ref())?;
-    let repository_id = extract_optional_repo_id(
-        raw.repository.as_ref().and_then(|repo| repo.id),
-        WebhookParseError::InvalidRepositoryId,
-    )?;
-    let event = build_pull_request_event(
-        action,
-        number,
-        repo_url,
-        repository_id,
-        raw.sender.as_ref(),
-        pull_request,
-    )?;
-    Ok(ParsedWebhookEvent::Event(WebhookEvent::PullRequest(Box::new(event))))
+    }))))
 }
 
 fn extract_repo_url(repository: Option<&RawRepository>) -> Result<String, WebhookParseError> {

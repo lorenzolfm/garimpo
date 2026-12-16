@@ -151,8 +151,15 @@ export interface FormattedPermissionError {
 
 export function formatPermissionActionError(
   action: "grant" | "revoke",
-  rawMessage: string,
-  isPermissionDenied: boolean,
+  {
+    rawMessage,
+    message,
+    isPermissionDenied,
+  }: {
+    rawMessage: string;
+    message: string;
+    isPermissionDenied: boolean;
+  },
 ): FormattedPermissionError {
   if (isPermissionDenied && rawMessage === ADMIN_ERROR_FORBIDDEN) {
     const requiredPermission =
@@ -188,6 +195,5 @@ export function formatPermissionActionError(
         "It may have already expired or been revoked.",
     };
   }
-  const trimmed = rawMessage.trim();
-  return { message: trimmed.length > 0 ? trimmed : "Permission request failed. Please try again." };
+  return { message };
 }

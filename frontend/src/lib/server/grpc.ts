@@ -1,4 +1,4 @@
-import { env } from "$env/dynamic/private";
+import * as env from "$app/env/private";
 import {
   type BackendConnectedStatus,
   type BackendErrorReason,
@@ -40,12 +40,32 @@ const DEV_GARIMPO_ADMIN_GRPC_TARGET = "127.0.0.1:50052";
 
 export type { BackendConnectedStatus, BackendErrorReason, BackendErrorStatus, BackendStatus };
 
-export class EndpointConfigError extends Error {
-  constructor(message: string) {
+const DEFAULT_SERVER_CONFIG_USER_MESSAGE =
+  "The server is not configured to complete this request. " +
+  "Ask an administrator to check the server configuration, then try again.";
+
+export class ServerConfigError extends Error {
+  constructor(
+    message: string,
+    readonly userMessage = DEFAULT_SERVER_CONFIG_USER_MESSAGE,
+  ) {
     super(message);
+    this.name = "ServerConfigError";
+  }
+}
+
+export class EndpointConfigError extends ServerConfigError {
+  constructor(message: string) {
+    super(
+      message,
+      "The server cannot connect to the control plane due to a configuration issue. " +
+        "Check the server configuration, then try again.",
+    );
     this.name = "EndpointConfigError";
   }
 }
+
+const INTERNAL_ENV_VAR_PATTERN = /\b(?:GARIMPO_[A-Z0-9_]+|NODE_ENV)\b/;
 
 export class InvalidResponseError extends Error {
   constructor(message: string) {
@@ -192,15 +212,20 @@ export function authMetadata(token: string): Metadata {
   return metadata;
 }
 
-export function isServiceError(error: unknown): error is ServiceError {
+export function isServiceError(error: unknown): error is { code: grpcStatus; details?: string } {
   return (
-    error instanceof Error && "code" in error && typeof (error as ServiceError).code === "number"
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    typeof error.code === "number" &&
+    ("details" in error ? typeof error.details === "string" : error instanceof Error)
   );
 }
 
 export interface GrpcErrorInfo {
   code: grpcStatus;
   message: string;
+  rawMessage: string;
   isUnauthenticated: boolean;
   isPermissionDenied: boolean;
   isUnavailable: boolean;
@@ -210,33 +235,72 @@ export interface GrpcErrorInfo {
   isNotFound: boolean;
 }
 
-function sanitizeGrpcMessage(code: grpcStatus, rawMessage: string): string {
-  if (CLIENT_SAFE_STATUS_CODES.has(code) && rawMessage.length > 0) {
-    return rawMessage;
+export type GrpcServiceKind = "admin" | "control";
+
+export function normalizeUserMessage(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || INTERNAL_ENV_VAR_PATTERN.test(trimmed)) {
+    return "An unexpected error occurred. Please try again.";
+  }
+  const capitalized = trimmed[0].toUpperCase() + trimmed.slice(1);
+  return /[.!?]$/.test(capitalized) ? capitalized : `${capitalized}.`;
+}
+
+function sanitizeGrpcMessage(
+  code: grpcStatus,
+  rawMessage: string,
+  service: GrpcServiceKind,
+): string {
+  const serviceLabel = service === "control" ? "Control plane" : "Admin service";
+  if (CLIENT_SAFE_STATUS_CODES.has(code) && rawMessage.trim().length > 0) {
+    return normalizeUserMessage(rawMessage);
   }
   if (code === grpcStatus.UNAVAILABLE) {
     if (SAFE_UNAVAILABLE_MESSAGES.has(rawMessage)) {
-      return rawMessage;
+      return normalizeUserMessage(rawMessage);
     }
-    return "Admin service is temporarily unavailable. Please try again.";
+    return `${serviceLabel} is temporarily unavailable. Please try again.`;
   }
   if (code === grpcStatus.DEADLINE_EXCEEDED) {
-    return "Admin service request timed out. Please try again.";
+    return `${serviceLabel} request timed out. Please try again.`;
   }
   return "An unexpected error occurred. Please try again.";
 }
 
-export function describeGrpcError(error: unknown): GrpcErrorInfo {
+export function describeGrpcError(
+  error: unknown,
+  options: { service?: GrpcServiceKind } = {},
+): GrpcErrorInfo {
+  const service = options.service ?? "admin";
+  if (error instanceof ServerConfigError) {
+    console.error(`${error.name}:`, error);
+    return {
+      code: grpcStatus.FAILED_PRECONDITION,
+      message: error.userMessage,
+      rawMessage: error.message,
+      isUnauthenticated: false,
+      isPermissionDenied: false,
+      isUnavailable: false,
+      isFailedPrecondition: true,
+      isInvalidArgument: false,
+      isAlreadyExists: false,
+      isNotFound: false,
+    };
+  }
   if (isServiceError(error)) {
     const code = error.code;
-    const rawMessage = error.details || error.message || "";
-    const message = sanitizeGrpcMessage(code, rawMessage);
-    if (!CLIENT_SAFE_STATUS_CODES.has(code) && !SAFE_UNAVAILABLE_MESSAGES.has(rawMessage)) {
-      console.error(`gRPC error [${grpcStatus[code] ?? code}]: ${rawMessage}`);
+    const rawMessage = error.details ?? "";
+    const message = sanitizeGrpcMessage(code, rawMessage, service);
+    if (
+      (!CLIENT_SAFE_STATUS_CODES.has(code) && !SAFE_UNAVAILABLE_MESSAGES.has(rawMessage)) ||
+      INTERNAL_ENV_VAR_PATTERN.test(rawMessage)
+    ) {
+      console.error(`gRPC error [${grpcStatus[code] ?? code}]: ${rawMessage}`, error);
     }
     return {
       code,
       message,
+      rawMessage,
       isUnauthenticated: code === grpcStatus.UNAUTHENTICATED,
       isPermissionDenied: code === grpcStatus.PERMISSION_DENIED,
       isUnavailable: code === grpcStatus.UNAVAILABLE || code === grpcStatus.DEADLINE_EXCEEDED,
@@ -250,6 +314,7 @@ export function describeGrpcError(error: unknown): GrpcErrorInfo {
   return {
     code: grpcStatus.UNKNOWN,
     message: "An unexpected error occurred. Please try again.",
+    rawMessage: error instanceof Error ? error.message : "",
     isUnauthenticated: false,
     isPermissionDenied: false,
     isUnavailable: false,

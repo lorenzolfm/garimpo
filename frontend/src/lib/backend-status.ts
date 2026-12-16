@@ -10,7 +10,9 @@ export interface BackendErrorDetail {
 export const BACKEND_ERROR_DETAILS: Readonly<Record<BackendErrorReason, BackendErrorDetail>> = {
   configuration: {
     label: "Backend configuration error",
-    guidance: "Check the GARIMPO_GRPC_URL configuration on the server, then try again.",
+    guidance:
+      "The server cannot connect to the control plane due to a configuration issue. " +
+      "Check the server configuration, then try again.",
   },
   timeout: {
     label: "Connection timed out",

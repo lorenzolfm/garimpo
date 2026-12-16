@@ -10,6 +10,7 @@
   import JobLogViewer from "$lib/components/JobLogViewer.svelte";
   import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
   import { AlertBanner, LiveRefreshControl } from "$lib/components/ui";
+  import { jobStateLabel, runCancelReasonLabel, runStateLabel, runTriggerLabel } from "$lib/labels";
   import {
     formatDuration,
     formatTime,
@@ -400,7 +401,7 @@
       <h1 class="flex flex-wrap items-center gap-3 text-2xl font-semibold tracking-tight">
         Run #{run.id}
         <span class={`rounded border px-2 py-0.5 font-mono text-sm ${stateTone(run.state)}`}>
-          {run.state}
+          {runStateLabel(run.state)}
         </span>
         {#if data.project?.mode === "shadow"}
           <span
@@ -432,7 +433,7 @@
         {:else}
           {shortSha(run.headSha)}
         {/if}
-        · {run.trigger} by {run.actor}{#if run.priority}
+        · {runTriggerLabel(run.trigger)} by {run.actor}{#if run.priority}
           · {run.priority} priority{/if}
       </p>
       <p class="text-xs text-fg-muted">
@@ -441,7 +442,7 @@
           run.finishedAt,
           now,
         )}
-        {#if run.cancelReason}· cancel reason: {run.cancelReason}{/if}
+        {#if run.cancelReason}· cancel reason: {runCancelReasonLabel(run.cancelReason)}{/if}
       </p>
       {#if data.project?.mode === "shadow"}
         <p
@@ -552,7 +553,7 @@
         <div class="flex flex-wrap items-center gap-2.5">
           <span class="font-mono text-sm font-semibold">{job.name}</span>
           <span class={`rounded border px-2 py-0.5 font-mono text-xs ${stateTone(job.state)}`}>
-            {job.state}
+            {jobStateLabel(job.state)}
           </span>
           {#if job.exitCode !== null}
             <span class="font-mono text-xs text-fg-secondary">exit {job.exitCode}</span>

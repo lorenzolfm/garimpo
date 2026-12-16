@@ -27,7 +27,7 @@ export const actions: Actions = {
       const info = describeGrpcError(caught);
       return fail(grpcStatusToHttp(info.code), {
         enrolError: info.message,
-        alreadyEnabled: info.isFailedPrecondition && info.message === TOTP_ON_MESSAGE,
+        alreadyEnabled: info.isFailedPrecondition && info.rawMessage === TOTP_ON_MESSAGE,
       });
     }
   },
