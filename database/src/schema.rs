@@ -763,6 +763,7 @@ diesel::table! {
         stopping_at -> Nullable<Timestamptz>,
         finished_at -> Nullable<Timestamptz>,
         updated_at -> Timestamptz,
+        first_log_seq -> Nullable<NonNegativeBigint>,
     }
 }
 
