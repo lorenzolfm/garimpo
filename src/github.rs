@@ -561,6 +561,13 @@ async fn report_job_check_run_inner(
                     ),
                     None => None,
                 };
+                if stage != features::github::CheckRunStage::Completed
+                    && check_outcome
+                        == Some(database::queries::ci_runs::SetCheckRunIdOutcome::Updated)
+                    && database::queries::ci_runs::is_job_terminal(connection, job_id).await?
+                {
+                    features::github::enqueue_job_check_run_completed(connection, job_id).await?;
+                }
                 let install_outcome = match refreshed_installation_id {
                     Some(fresh_id) => Some(
                         database::queries::ci_projects::update_project_installation_id(
@@ -787,6 +794,13 @@ async fn report_run_check_run_inner(
                     ),
                     None => None,
                 };
+                if stage != features::github::CheckRunStage::Completed
+                    && check_outcome
+                        == Some(database::queries::ci_runs::SetCheckRunIdOutcome::Updated)
+                    && database::queries::ci_runs::is_run_terminal(connection, run_id).await?
+                {
+                    features::github::enqueue_run_check_run_completed(connection, run_id).await?;
+                }
                 let install_outcome = match refreshed_installation_id {
                     Some(fresh_id) => Some(
                         database::queries::ci_projects::update_project_installation_id(

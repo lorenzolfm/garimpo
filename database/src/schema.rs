@@ -642,6 +642,13 @@ diesel::table! {
 }
 
 diesel::table! {
+    github_covered_push_runs (push_run_id) {
+        push_run_id -> Int8,
+        pr_run_id -> Int8,
+    }
+}
+
+diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::PositiveInteger;
 

@@ -3797,6 +3797,11 @@ async fn open_pr_tracks_branch_cancels_same_commit_push_queued_jobs_and_suppress
         matches!(fanout, database::queries::ci_runs::ReportEvalJobsOutcome::Superseded { .. }),
         "expected Superseded fanout, got {fanout:?}"
     );
+    pool.write(async |connection| {
+        database::queries::ci_runs::close_open_pull_request(connection, project.id, pr_13).await
+    })
+    .await
+    .unwrap();
     let eval_done = pool
         .write(async |connection| {
             database::queries::ci_runs::complete_job(
@@ -3824,6 +3829,68 @@ async fn open_pr_tracks_branch_cancels_same_commit_push_queued_jobs_and_suppress
             ..
         }
     ));
+    let eval_ctx = pool
+        .read(async |connection| {
+            database::queries::ci_runs::get_run_check_context(connection, eval_push.run.id).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(eval_ctx.covered_by_pull_request);
+
+    let uncovered_push =
+        create_triggered_run(pool, project.id, push_trigger(), "refs/heads/main", 104)
+            .await
+            .unwrap();
+    let mut uncovered_lease = None;
+    for _ in 0..8 {
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = pool
+            .write(async |connection| {
+                database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Leased");
+        };
+        if leased.run.id == uncovered_push.run.id {
+            uncovered_lease = Some(leased);
+            break;
+        }
+        let cancelled = pool
+            .write(async |connection| {
+                database::queries::ci_runs::cancel_run(
+                    connection,
+                    leased.run.id,
+                    database::types::ci::RunCancelReason::UserRequested,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(cancelled, database::queries::ci_runs::CancelRunOutcome::Cancelled(_)));
+    }
+    let uncovered_leased = uncovered_lease.expect("leased uncovered push job");
+    let uncovered_done = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                uncovered_leased.job.id,
+                uncovered_leased.lease_id,
+                &database::queries::ci_runs::JobCompletion::Cancelled { summary_markdown: None },
+                None,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_runs::CompleteJobOutcome::Completed { run: uncovered_run, .. } =
+        uncovered_done
+    else {
+        panic!("expected Completed");
+    };
+    assert_eq!(uncovered_run.lifecycle.state(), database::types::ci::RunState::Failed);
 }
 
 #[tokio::test]

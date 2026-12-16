@@ -410,6 +410,20 @@ pub const fn is_github_triggered(event: database::types::ci::RunTriggerEvent) ->
     event.is_github_webhook()
 }
 
+pub async fn enqueue_job_check_run_completed(
+    connection: &mut database::WriteConnection<'_>,
+    job_id: database::types::JobId,
+) -> Result<(), database::Error> {
+    enqueue_check_run_report(connection, job_id, CheckRunStage::Completed).await
+}
+
+pub async fn enqueue_run_check_run_completed(
+    connection: &mut database::WriteConnection<'_>,
+    run_id: database::types::RunId,
+) -> Result<(), database::Error> {
+    enqueue_run_check_run_report(connection, run_id, CheckRunStage::Completed).await
+}
+
 pub(crate) async fn enqueue_check_run_report(
     connection: &mut database::WriteConnection<'_>,
     job_id: database::types::JobId,
@@ -1551,15 +1565,7 @@ async fn ingest_github_webhook_inner(
                 ));
             }
 
-            let effective_trusted: Vec<&str> = match &project.trust_policy {
-                database::types::ci::TrustPolicy::TrustedAuthorsOnly { authors, .. } => authors
-                    .as_slice()
-                    .iter()
-                    .map(database::types::ci::GithubActor::as_str)
-                    .filter(|login| trusted_senders.contains_login(login))
-                    .collect(),
-                database::types::ci::TrustPolicy::AnyAuthor => Vec::new(),
-            };
+            let effective_trusted = effective_trusted_senders(&project, trusted_senders);
             if effective_trusted.is_empty() {
                 let reason = "project has no sender in the trusted allowlist".to_owned();
                 tracing::warn!(
@@ -1753,6 +1759,21 @@ async fn ingest_github_webhook_inner(
     Ok((outcome, project_slug, superseded_events))
 }
 
+fn effective_trusted_senders<'a>(
+    project: &'a database::queries::ci_projects::Project,
+    trusted_senders: &TrustedSenders,
+) -> Vec<&'a str> {
+    match &project.trust_policy {
+        database::types::ci::TrustPolicy::TrustedAuthorsOnly { authors, .. } => authors
+            .as_slice()
+            .iter()
+            .map(database::types::ci::GithubActor::as_str)
+            .filter(|login| trusted_senders.contains_login(login))
+            .collect(),
+        database::types::ci::TrustPolicy::AnyAuthor => Vec::new(),
+    }
+}
+
 async fn find_matching_enabled_project(
     connection: &mut database::ReadConnection<'_>,
     raw_repo_id: std::num::NonZeroU64,
@@ -1789,7 +1810,11 @@ async fn apply_pr_state_change(
     change: &project_config::PullRequestStateChange,
 ) -> Result<Option<database::types::ci::CiSlug>, database::Error> {
     match change {
-        project_config::PullRequestStateChange::Closed { repository_id, repo_url, pr_number } => {
+        project_config::PullRequestStateChange::ClosedOrDraft {
+            repository_id,
+            repo_url,
+            pr_number,
+        } => {
             let Some(project) =
                 find_matching_enabled_project(connection, *repository_id, repo_url).await?
             else {
@@ -1824,33 +1849,20 @@ async fn apply_pr_state_change(
             Ok(Some(project.slug))
         },
         project_config::PullRequestStateChange::ReadyForReview(pr) => {
-            let Some(repository_id) = pr.repository_id() else {
-                return Ok(None);
-            };
             let Some(project) =
-                find_matching_enabled_project(connection, repository_id, pr.repo_url()).await?
+                find_matching_enabled_project(connection, pr.repository_id(), pr.repo_url())
+                    .await?
             else {
                 return Ok(None);
             };
             if project.installation_id.is_none() || !pr.is_same_repository() {
                 return Ok(Some(project.slug));
             }
-            let effective_trusted: Vec<&str> = match &project.trust_policy {
-                database::types::ci::TrustPolicy::TrustedAuthorsOnly { authors, .. } => authors
-                    .as_slice()
-                    .iter()
-                    .map(database::types::ci::GithubActor::as_str)
-                    .filter(|login| trusted_senders.contains_login(login))
-                    .collect(),
-                database::types::ci::TrustPolicy::AnyAuthor => Vec::new(),
-            };
+            let effective_trusted = effective_trusted_senders(&project, trusted_senders);
             if effective_trusted.is_empty() {
                 return Ok(Some(project.slug));
             }
-            let webhook_event = project_config::WebhookEvent::PullRequest(pr.clone());
-            if project_config::evaluate_webhook_trust(&webhook_event, &effective_trusted, false)
-                != project_config::TrustCheck::Trusted
-            {
+            if pr.evaluate_trust(&effective_trusted, false) != project_config::TrustCheck::Trusted {
                 return Ok(Some(project.slug));
             }
             if let Some(pr_num) = i32::try_from(pr.number().get())
@@ -1906,6 +1918,14 @@ async fn observe_webhook_ref(
             )
             .await?,
         );
+        if !cancelled.jobs_to_neutralize.is_empty() {
+            let neutralize: Vec<(database::types::JobId, CheckRunStage)> = cancelled
+                .jobs_to_neutralize
+                .iter()
+                .map(|&job_id| (job_id, CheckRunStage::Completed))
+                .collect();
+            enqueue_check_run_reports(connection, &neutralize).await?;
+        }
     }
     Ok(events)
 }
@@ -1925,6 +1945,9 @@ async fn requeue_superseded_run(
         }
     ) {
         return Ok(());
+    }
+    if existing.run.trigger.event() == database::types::ci::RunTriggerEvent::Push {
+        database::queries::ci_runs::uncover_push_run(connection, run_id).await?;
     }
     let mut requeued_any = false;
     for job in &existing.jobs {

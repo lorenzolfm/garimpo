@@ -533,25 +533,27 @@ pub async fn report_eval_jobs(
                     jobs.iter().map(|job| (job.id, crate::github::CheckRunStage::Queued)).collect();
                 crate::github::enqueue_check_run_reports(connection, &reports).await?;
             }
-            let project_slug = if let Some((_, run)) = inserted {
-                Some(
+            let project_slug = match &outcome {
+                database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { run, .. }
+                | database::queries::ci_runs::ReportEvalJobsOutcome::Superseded { run } => Some(
                     database::queries::metrics::get_project_slug(connection, run.project_id)
                         .await?,
-                )
-            } else {
-                None
+                ),
+                _ => None,
             };
             Ok((outcome, project_slug))
         })
         .await?;
-    if let database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { ref jobs, .. } = outcome
-        && let Some(first) = jobs.first()
-    {
-        let span = tracing::Span::current();
-        span.record("run_id", *first.run_id);
-        if let Some(slug) = project_slug {
-            span.record("project", &*slug);
-        }
+    match outcome {
+        database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { ref run, .. }
+        | database::queries::ci_runs::ReportEvalJobsOutcome::Superseded { ref run } => {
+            let span = tracing::Span::current();
+            span.record("run_id", *run.id);
+            if let Some(slug) = project_slug {
+                span.record("project", &*slug);
+            }
+        },
+        _ => {},
     }
     Ok(outcome)
 }

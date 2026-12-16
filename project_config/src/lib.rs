@@ -49,6 +49,7 @@ pub use crate::webhook::PullRequestAction;
 pub use crate::webhook::PullRequestEvent;
 pub use crate::webhook::PullRequestStateChange;
 pub use crate::webhook::PushEvent;
+pub use crate::webhook::ReadyForReviewPullRequest;
 pub use crate::webhook::SignatureCheck;
 pub use crate::webhook::SkipReason;
 pub use crate::webhook::TriggerDecision;

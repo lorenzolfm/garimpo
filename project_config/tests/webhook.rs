@@ -1323,8 +1323,6 @@ fn parses_push_before_sha_and_treats_zero_before_as_none() {
 
 #[test]
 fn parses_pull_request_lifecycle_and_branch_delete_state_changes() {
-    assert_eq!(project_config::PullRequestAction::ReadyForReview.to_string(), "ready_for_review");
-
     for (action, draft) in [
         ("closed", false),
         ("closed", true),
@@ -1351,7 +1349,7 @@ fn parses_pull_request_lifecycle_and_branch_delete_state_changes() {
         .to_string();
         assert_eq!(
             project_config::parse_github_webhook_state_change("pull_request", payload.as_bytes()),
-            Some(project_config::PullRequestStateChange::Closed {
+            Some(project_config::PullRequestStateChange::ClosedOrDraft {
                 repository_id: nonzero(99),
                 repo_url: "https://github.com/lorenzolfm/garimpo".to_owned(),
                 pr_number: nonzero(42),
@@ -1390,9 +1388,18 @@ fn parses_pull_request_lifecycle_and_branch_delete_state_changes() {
     else {
         panic!("expected ReadyForReview state change");
     };
-    assert_eq!(ready_pr.action(), project_config::PullRequestAction::ReadyForReview);
+    assert_eq!(ready_pr.repository_id(), nonzero(99));
+    assert_eq!(ready_pr.number(), nonzero(43));
     assert_eq!(ready_pr.head_branch(), Some("feat/ready"));
     assert!(ready_pr.is_same_repository());
+    assert_eq!(
+        ready_pr.evaluate_trust(&["lorenzolfm"], false),
+        project_config::TrustCheck::Trusted
+    );
+    assert_eq!(
+        ready_pr.evaluate_trust(&["other"], false),
+        project_config::TrustCheck::UntrustedSender { sender: "lorenzolfm".to_owned() }
+    );
 
     let labeled = serde_json::json!({
         "action": "labeled",
