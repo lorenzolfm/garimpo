@@ -94,10 +94,14 @@ pub(crate) async fn conclude_cancelled_run(
     run: &database::queries::ci_runs::RunWithJobs,
     newly_cancelled: &[database::queries::ci_runs::JobRecord],
 ) -> Result<Vec<crate::metrics::TerminalJobEvent>, database::Error> {
+    assert!(
+        run.run.lifecycle.is_terminal(),
+        "cancelled run {} must be terminal before its checks conclude",
+        *run.run.id,
+    );
     let github_triggered = crate::github::is_github_triggered(run.run.trigger.event());
-    let run_terminal = run.run.lifecycle.is_terminal();
-    let jobs_to_report = if run_terminal { run.jobs.as_slice() } else { newly_cancelled };
-    let reports: Vec<(database::types::JobId, crate::github::CheckRunStage)> = jobs_to_report
+    let reports: Vec<(database::types::JobId, crate::github::CheckRunStage)> = run
+        .jobs
         .iter()
         .filter(|job| {
             matches!(job.lifecycle, database::queries::ci_runs::JobLifecycle::Cancelled { .. })
@@ -106,7 +110,7 @@ pub(crate) async fn conclude_cancelled_run(
         .map(|job| (job.id, crate::github::CheckRunStage::Completed))
         .collect();
     crate::github::enqueue_check_run_reports(connection, &reports).await?;
-    if run_terminal && (github_triggered || run.run.github_check_run_id.is_some()) {
+    if github_triggered || run.run.github_check_run_id.is_some() {
         crate::github::enqueue_run_check_run_report(
             connection,
             run.run.id,
@@ -544,11 +548,9 @@ pub async fn report_eval_jobs(
             Ok((outcome, project_slug))
         })
         .await?;
-    if let database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { ref jobs, .. } = outcome
-        && let Some(first) = jobs.first()
-    {
+    if let database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { ref run, .. } = outcome {
         let span = tracing::Span::current();
-        span.record("run_id", *first.run_id);
+        span.record("run_id", *run.id);
         if let Some(slug) = project_slug {
             span.record("project", &*slug);
         }
