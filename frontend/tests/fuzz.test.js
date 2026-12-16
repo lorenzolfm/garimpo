@@ -1,0 +1,619 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer as createHttpServer } from "node:http";
+import { after, before, beforeEach, describe, it } from "node:test";
+import { Server, ServerCredentials, status } from "@grpc/grpc-js";
+import { createServer } from "vite";
+
+const token = "test-admin-token";
+const slug = "fuzzdemo";
+const artifactId = "019c1234-5678-7abc-8def-0123456789ab";
+const artifactIdOlder = "019c1234-5678-7abc-8def-0123456789aa";
+const projectPublicId = "019c1234-5678-7abc-8def-aaaaaaaaaaaa";
+const targetPublicId = "019c1234-5678-7abc-8def-bbbbbbbbbbbb";
+const runPublicId = "019c1234-5678-7abc-8def-cccccccccccc";
+const jobPublicId = "019c1234-5678-7abc-8def-dddddddddddd";
+const commitSha = "0123456789abcdef0123456789abcdef01234567";
+const crashFilename =
+  "cbor_reader-01234567-panic-deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+const crashBytes = Buffer.from([0xde, 0xad, 0xbe, 0xef, 0x00, 0x42]);
+const crashSignature = "cbor_reader-panic-a1b2c3d4e5f60718";
+
+const rpc = new Server();
+/** @type {import("vite").ViteDevServer} */
+let vite;
+/** @type {import("node:http").Server} */
+let http;
+/** @type {string} */
+let origin;
+/** @type {Record<string, any>} */
+let fuzzLib;
+
+let acknowledged = false;
+/** @type {{ artifactPublicId: string; acknowledgeMatchingSignature: boolean }[]} */
+let acknowledgeCalls = [];
+
+/**
+ * @param {import("@protobuf-ts/runtime-rpc").ServiceType} service
+ * @param {Record<string, (call: any, reply?: any) => any>} handlers
+ */
+function register(service, handlers) {
+  /** @type {import("@grpc/grpc-js").ServiceDefinition} */
+  const definition = {};
+  /** @type {import("@grpc/grpc-js").UntypedServiceImplementation} */
+  const implementation = {};
+  for (const method of service.methods) {
+    const handle = handlers[method.name];
+    if (!handle) continue;
+    const responseStream = method.serverStreaming === true;
+    Object.assign(definition, {
+      [method.name]: {
+        path: `/${service.typeName}/${method.name}`,
+        requestStream: false,
+        responseStream,
+        requestDeserialize: (/** @type {Buffer} */ data) => method.I.fromBinary(data),
+        responseSerialize: (/** @type {object} */ data) => Buffer.from(method.O.toBinary(data)),
+      },
+    });
+    if (responseStream) {
+      Object.assign(implementation, {
+        [method.name]: (/** @type {any} */ call) => {
+          try {
+            handle(call);
+          } catch (error) {
+            call.emit("error", error);
+          }
+        },
+      });
+    } else {
+      Object.assign(implementation, {
+        [method.name]: (/** @type {any} */ call, /** @type {any} */ reply) => {
+          try {
+            reply(null, handle(call));
+          } catch (error) {
+            reply(/** @type {Error} */ (error));
+          }
+        },
+      });
+    }
+  }
+  rpc.addService(definition, implementation);
+}
+
+function sampleProject() {
+  return {
+    id: 7n,
+    publicId: projectPublicId,
+    slug,
+    githubOwner: "lorenzolfm",
+    githubRepo: "fuzzdemo",
+    githubRepoId: 90256n,
+    installationId: 42n,
+    defaultBranch: "main",
+    visibility: 2,
+    trustedAuthorsOnly: false,
+    trustedAuthors: [],
+    allowForks: false,
+    defaultLabels: ["homelab"],
+    enabled: true,
+    createdAt: { seconds: 1_700_000_000n, nanos: 0 },
+    updatedAt: { seconds: 1_700_000_000n, nanos: 0 },
+    managedInGit: true,
+    mode: 1,
+  };
+}
+
+function sampleCrashGroup() {
+  return {
+    signature: crashSignature,
+    targetName: "cbor_reader",
+    kind: "panic",
+    latestArtifactPublicId: artifactId,
+    latestRunId: 42n,
+    latestJobId: 102n,
+    latestCommitSha: commitSha,
+    filename: crashFilename,
+    sizeBytes: BigInt(crashBytes.byteLength),
+    sha256Hex: "deadbeef".repeat(8),
+    errorSummary: "thread '<unnamed>' panicked at src/cbor.rs:42:9: index out of bounds",
+    occurrenceCount: 2,
+    firstSeenAt: { seconds: 1_700_000_000n, nanos: 0 },
+    lastSeenAt: { seconds: 1_700_086_400n, nanos: 0 },
+    acknowledgedAt: acknowledged ? { seconds: 1_700_090_000n, nanos: 0 } : undefined,
+  };
+}
+
+before(async () => {
+  const port = await new Promise((resolve, reject) => {
+    rpc.bindAsync("127.0.0.1:0", ServerCredentials.createInsecure(), (error, bound) => {
+      if (error) reject(error);
+      else resolve(bound);
+    });
+  });
+  process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
+  vite = await createServer({
+    logLevel: "error",
+    server: { middlewareMode: true, hmr: false, ws: false },
+  });
+  fuzzLib = await vite.ssrLoadModule("/src/lib/fuzz.ts");
+  const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
+  const { ControlService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts");
+  const { RunsService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/runs.ts");
+
+  register(AdminService, {
+    WhoAmI: ({ metadata }) => {
+      assert.deepEqual(metadata.get("authorization"), [`Bearer ${token}`]);
+      return { publicId: "admin" };
+    },
+  });
+
+  register(ControlService, {
+    ListProjects: () => ({
+      projects: [
+        {
+          id: 7n,
+          slug,
+          githubOwner: "lorenzolfm",
+          githubRepo: "fuzzdemo",
+          githubRepoId: 90256n,
+          installationId: 42n,
+          visibility: 2,
+          trustPolicy: { trustedAuthorsOnly: false, trustedAuthors: [], allowForks: false },
+          defaultLabels: ["homelab"],
+          enabled: true,
+          createdAt: { seconds: 1_700_000_000n, nanos: 0 },
+          updatedAt: { seconds: 1_700_000_000n, nanos: 0 },
+          managedInGit: true,
+          mode: 1,
+        },
+      ],
+    }),
+    ListWorkers: () => ({ workers: [] }),
+    ListRuns: () => ({ runs: [] }),
+    GetRun: ({ request }) => {
+      if (request.runId !== 42n) {
+        throw Object.assign(new Error("run not found"), { code: status.NOT_FOUND });
+      }
+      return {
+        run: {
+          id: 42n,
+          projectId: 7n,
+          triggerEvent: 4,
+          refName: "refs/heads/main",
+          headSha: commitSha,
+          actor: "garimpo",
+          state: 4,
+          version: 2n,
+          createdAt: { seconds: 1_700_086_000n, nanos: 0 },
+          startedAt: { seconds: 1_700_086_010n, nanos: 0 },
+          finishedAt: { seconds: 1_700_086_400n, nanos: 0 },
+          updatedAt: { seconds: 1_700_086_400n, nanos: 0 },
+        },
+        jobs: [
+          {
+            id: 102n,
+            runId: 42n,
+            name: "fuzz:cbor_reader",
+            kind: 4,
+            dependsOn: [],
+            requiredArch: 1,
+            requiredLabels: ["homelab"],
+            specJson: "{}",
+            state: 10,
+            attempt: 1,
+            maxAttempts: 1,
+            leaseId: 1n,
+            exitCode: 77,
+            createdAt: { seconds: 1_700_086_000n, nanos: 0 },
+            startedAt: { seconds: 1_700_086_010n, nanos: 0 },
+            finishedAt: { seconds: 1_700_086_400n, nanos: 0 },
+            updatedAt: { seconds: 1_700_086_400n, nanos: 0 },
+            publicId: jobPublicId,
+          },
+        ],
+      };
+    },
+  });
+
+  register(RunsService, {
+    GetRunFuzzSummary: ({ request }) => {
+      if (request.runId !== 42n) {
+        return { jobs: [] };
+      }
+      return {
+        jobs: [
+          {
+            jobId: 102n,
+            jobPublicId,
+            jobName: "fuzz:cbor_reader",
+            targetName: "cbor_reader",
+            state: 10,
+            metrics: {
+              crashesFound: 1,
+              executions: 2500n,
+              execsPerSec: 625n,
+              coverageEdges: 55n,
+              features: 110n,
+              corpusFiles: 12n,
+              corpusTotalBytes: 2048n,
+              peakRssMb: 72n,
+            },
+            previous: {
+              runId: 41n,
+              jobId: 101n,
+              state: 4,
+              finishedAt: { seconds: 1_700_000_400n, nanos: 0 },
+              metrics: {
+                crashesFound: 0,
+                executions: 1000n,
+                execsPerSec: 500n,
+                coverageEdges: 40n,
+                features: 80n,
+                corpusFiles: 10n,
+                corpusTotalBytes: 1024n,
+                peakRssMb: 64n,
+              },
+            },
+            crashes: [
+              {
+                artifactPublicId: artifactId,
+                signature: crashSignature,
+                kind: "panic",
+                filename: crashFilename,
+                sizeBytes: BigInt(crashBytes.byteLength),
+                sha256Hex: "deadbeef".repeat(8),
+                errorSummary: "panicked at src/cbor.rs:42:9",
+                acknowledgedAt: acknowledged ? { seconds: 1_700_090_000n, nanos: 0 } : undefined,
+                createdAt: { seconds: 1_700_086_400n, nanos: 0 },
+              },
+            ],
+          },
+        ],
+      };
+    },
+
+    GetProjectFuzzing: ({ request }) => {
+      if (request.lookup.oneofKind !== "slug" || request.lookup.slug !== slug) {
+        throw Object.assign(new Error("project not found"), { code: status.NOT_FOUND });
+      }
+      const group = sampleCrashGroup();
+      return {
+        project: sampleProject(),
+        targets: [
+          {
+            target: {
+              publicId: targetPublicId,
+              projectPublicId,
+              name: "cbor_reader",
+              kind: 4,
+              cpuMillicores: 1500,
+              memoryMib: 2048,
+              defaultDurationSeconds: 1800,
+              enabled: true,
+              createdAt: { seconds: 1_700_000_000n, nanos: 0 },
+              updatedAt: { seconds: 1_700_000_000n, nanos: 0 },
+            },
+            lastRun: {
+              runId: 42n,
+              runPublicId,
+              jobId: 102n,
+              jobPublicId,
+              headSha: commitSha,
+              state: 10,
+              createdAt: { seconds: 1_700_086_000n, nanos: 0 },
+              startedAt: { seconds: 1_700_086_010n, nanos: 0 },
+              finishedAt: { seconds: 1_700_086_400n, nanos: 0 },
+              metrics: {
+                crashesFound: 1,
+                executions: 2500n,
+                execsPerSec: 625n,
+                coverageEdges: 55n,
+                features: 110n,
+                corpusFiles: 12n,
+                corpusTotalBytes: 2048n,
+                peakRssMb: 72n,
+              },
+              previous: {
+                runId: 41n,
+                jobId: 101n,
+                state: 4,
+                finishedAt: { seconds: 1_700_000_400n, nanos: 0 },
+                metrics: {
+                  crashesFound: 0,
+                  executions: 1000n,
+                  execsPerSec: 500n,
+                  coverageEdges: 40n,
+                  features: 80n,
+                  corpusFiles: 10n,
+                  corpusTotalBytes: 1024n,
+                  peakRssMb: 64n,
+                },
+              },
+            },
+          },
+        ],
+        unacknowledgedCrashes: acknowledged ? [] : [group],
+        acknowledgedCrashes: acknowledged ? [group] : [],
+      };
+    },
+
+    GetCrashReport: ({ request }) => {
+      if (request.artifactPublicId !== artifactId) {
+        throw Object.assign(new Error("crash not found"), { code: status.NOT_FOUND });
+      }
+      return {
+        project: sampleProject(),
+        artifact: {
+          publicId: artifactId,
+          jobPublicId,
+          kind: 1,
+          relativePath: `projects/fuzzdemo/crashes/r2/${crashFilename}`,
+          sizeBytes: BigInt(crashBytes.byteLength),
+          sha256: new Uint8Array(32).fill(0xaa),
+          metadataJson: JSON.stringify({ filename: crashFilename }),
+          acknowledgedAt: acknowledged ? { seconds: 1_700_090_000n, nanos: 0 } : undefined,
+          createdAt: { seconds: 1_700_086_400n, nanos: 0 },
+        },
+        runId: 42n,
+        runPublicId,
+        jobId: 102n,
+        jobPublicId,
+        targetName: "cbor_reader",
+        commitSha,
+        commitUrl: `https://github.com/lorenzolfm/fuzzdemo/commit/${commitSha}`,
+        kind: "panic",
+        filename: crashFilename,
+        sha256Hex: "deadbeef".repeat(8),
+        signature: crashSignature,
+        errorSummary: "thread '<unnamed>' panicked at src/cbor.rs:42:9: index out of bounds",
+        stackLines: [
+          "thread '<unnamed>' panicked at src/cbor.rs:42:9: index out of bounds",
+          "0: fuzzdemo::cbor::decode_header (at ./src/cbor.rs:42:9)",
+        ],
+        hasPayload: true,
+        reproducerCommand: `cargo fuzz run 'cbor_reader' '${crashFilename}'`,
+        inlineReproducerScript:
+          `printf '%s' '3q2+7wBC' | base64 -d > '${crashFilename}' && ` +
+          `cargo fuzz run 'cbor_reader' '${crashFilename}'`,
+        regressionTest:
+          "#[test]\nfn regression_cbor_reader_panic_deadbeefdead() {\n" +
+          '    let input: &[u8] = b"\\xde\\xad\\xbe\\xef\\x00B";\n' +
+          "    cbor_reader(input);\n}\n",
+        payloadHexDump: "00000000: de ad be ef 00 42  |.....B|",
+        payloadBase64: "3q2+7wBC",
+        payloadShownBytes: 6n,
+        groupAcknowledged: acknowledged,
+        groupAcknowledgedAt: acknowledged ? { seconds: 1_700_090_000n, nanos: 0 } : undefined,
+        occurrences: [
+          {
+            artifactPublicId: artifactId,
+            runId: 42n,
+            jobId: 102n,
+            commitSha,
+            acknowledgedAt: acknowledged ? { seconds: 1_700_090_000n, nanos: 0 } : undefined,
+            createdAt: { seconds: 1_700_086_400n, nanos: 0 },
+          },
+          {
+            artifactPublicId: artifactIdOlder,
+            runId: 41n,
+            jobId: 101n,
+            commitSha,
+            acknowledgedAt: acknowledged ? { seconds: 1_700_090_000n, nanos: 0 } : undefined,
+            createdAt: { seconds: 1_700_000_000n, nanos: 0 },
+          },
+        ],
+      };
+    },
+
+    AcknowledgeCrash: ({ request }) => {
+      acknowledgeCalls.push({
+        artifactPublicId: request.artifactPublicId,
+        acknowledgeMatchingSignature: request.acknowledgeMatchingSignature,
+      });
+      acknowledged = true;
+      return {
+        artifact: {
+          publicId: request.artifactPublicId,
+          jobPublicId,
+          kind: 1,
+          relativePath: `projects/fuzzdemo/crashes/r2/${crashFilename}`,
+          sizeBytes: BigInt(crashBytes.byteLength),
+          sha256: new Uint8Array(32).fill(0xaa),
+          metadataJson: "{}",
+          acknowledgedAt: { seconds: 1_700_090_000n, nanos: 0 },
+          createdAt: { seconds: 1_700_086_400n, nanos: 0 },
+        },
+      };
+    },
+
+    GetArtifactPayload: (call) => {
+      if (call.request.artifactPublicId !== artifactId) {
+        call.emit("error", Object.assign(new Error("not found"), { code: status.NOT_FOUND }));
+        return;
+      }
+      call.write({
+        payload: {
+          oneofKind: "artifact",
+          artifact: {
+            publicId: artifactId,
+            jobPublicId,
+            kind: 1,
+            relativePath: `projects/fuzzdemo/crashes/r2/${crashFilename}`,
+            sizeBytes: BigInt(crashBytes.byteLength),
+            sha256: new Uint8Array(32).fill(0xaa),
+            metadataJson: JSON.stringify({ filename: crashFilename }),
+            createdAt: { seconds: 1_700_086_400n, nanos: 0 },
+          },
+        },
+      });
+      call.write({
+        payload: {
+          oneofKind: "chunk",
+          chunk: crashBytes.subarray(0, 3),
+        },
+      });
+      call.write({
+        payload: {
+          oneofKind: "chunk",
+          chunk: crashBytes.subarray(3),
+        },
+      });
+      call.end();
+    },
+  });
+
+  http = createHttpServer(vite.middlewares);
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  const address = /** @type {import("node:net").AddressInfo} */ (http.address());
+  origin = `http://127.0.0.1:${address.port}`;
+});
+
+beforeEach(() => {
+  acknowledged = false;
+  acknowledgeCalls = [];
+});
+
+after(async () => {
+  http?.closeAllConnections();
+  http?.close();
+  await vite?.close();
+  rpc.forceShutdown();
+});
+
+/** @param {string} path @param {Record<string, string>} [form] */
+function visit(path, form) {
+  return fetch(origin + path, {
+    method: form ? "POST" : "GET",
+    body: form && new URLSearchParams(form),
+    redirect: "manual",
+    headers: { origin, accept: "text/html", cookie: `garimpo_session=${token}` },
+  });
+}
+
+describe("fuzzing pure helpers", () => {
+  it("formats byte sizes, counts, deltas, and download filenames safely", () => {
+    assert.equal(fuzzLib.parseCrashFilterTab(null), "unacknowledged");
+    assert.equal(fuzzLib.parseCrashFilterTab("acknowledged"), "acknowledged");
+    assert.equal(fuzzLib.parseCrashFilterTab("other"), "unacknowledged");
+
+    assert.equal(fuzzLib.formatBytes(0), "0 B");
+    assert.equal(fuzzLib.formatBytes(2048), "2.0 KiB");
+    assert.equal(fuzzLib.formatCompactCount(2500), "2,500");
+    assert.equal(fuzzLib.formatCompactCount(2_500_000), "2.50M");
+
+    assert.deepEqual(fuzzLib.formatMetricDelta(55, 40, "count"), {
+      text: "+15",
+      tone: "positive",
+    });
+    assert.deepEqual(fuzzLib.formatMetricDelta(1, 0, "crashes"), {
+      text: "+1",
+      tone: "negative",
+    });
+    assert.deepEqual(fuzzLib.formatMetricDelta(0, 2, "crashes"), {
+      text: "−2",
+      tone: "positive",
+    });
+    assert.deepEqual(fuzzLib.formatMetricDelta(10, 10, "count"), {
+      text: "no change",
+      tone: "neutral",
+    });
+
+    assert.equal(fuzzLib.sanitizeDownloadFilename(crashFilename), crashFilename);
+    assert.equal(fuzzLib.sanitizeDownloadFilename('../bad";name\r\n.bin'), "bad__name__.bin");
+    assert.equal(fuzzLib.sanitizeDownloadFilename(".."), "crash-input.bin");
+  });
+});
+
+describe("fuzzing results UI", () => {
+  it("shows fuzz metrics and comparison against previous run on a fuzz job", async () => {
+    const response = await visit("/runs/42");
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(html, /Fuzzing target: cbor_reader/);
+    assert.match(html, /last run #41/);
+    assert.match(html, /2,500/);
+    assert.match(html, /\+1,500/);
+    assert.match(html, /55/);
+    assert.match(html, /\+15/);
+    assert.match(html, /2\.0 KiB/);
+    assert.match(html, /\+1\.0 KiB/);
+    assert.match(html, new RegExp(`/projects/${slug}/crashes/${artifactId}`));
+  });
+
+  it("shows project fuzzing targets, grouped crash once, and moves crash on ack", async () => {
+    const initial = await visit(`/projects/${slug}/fuzzing`);
+    const initialHtml = await initial.text();
+    assert.equal(initial.status, 200);
+    assert.match(initialHtml, /Fuzz targets/);
+    assert.match(initialHtml, /cbor_reader/);
+    assert.match(initialHtml, /Run #42/);
+    assert.match(initialHtml, /Seen 2×/);
+    assert.match(initialHtml, new RegExp(crashSignature));
+
+    const ackResponse = await visit(`/projects/${slug}/fuzzing?/acknowledge`, {
+      artifactPublicId: artifactId,
+    });
+    assert.equal(ackResponse.status, 200);
+    assert.deepEqual(acknowledgeCalls, [
+      { artifactPublicId: artifactId, acknowledgeMatchingSignature: true },
+    ]);
+
+    const afterUnacked = await visit(`/projects/${slug}/fuzzing`);
+    const afterUnackedHtml = await afterUnacked.text();
+    assert.equal(afterUnacked.status, 200);
+    assert.match(afterUnackedHtml, /No unacknowledged crashes/);
+
+    const afterAcked = await visit(`/projects/${slug}/fuzzing?crashes=acknowledged`);
+    const afterAckedHtml = await afterAcked.text();
+    assert.equal(afterAcked.status, 200);
+    assert.match(afterAckedHtml, new RegExp(crashSignature));
+    assert.match(afterAckedHtml, /Seen 2×/);
+  });
+
+  it("renders crash detail with stack, reproducer, Rust test, download, and ack", async () => {
+    const response = await visit(`/projects/${slug}/crashes/${artifactId}`);
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(html, /cbor_reader/);
+    assert.match(html, new RegExp(`https://github\\.com/lorenzolfm/fuzzdemo/commit/${commitSha}`));
+    assert.match(html, /decode_header/);
+    assert.match(html, /cargo fuzz run/);
+    assert.match(html, /regression_cbor_reader_panic_deadbeefdead/);
+    assert.match(html, new RegExp(`/projects/${slug}/crashes/${artifactId}/download`));
+    assert.match(html, /Unacknowledged/);
+    assert.match(html, /2\s+occurrences with this signature/);
+
+    const ackResponse = await visit(`/projects/${slug}/crashes/${artifactId}?/acknowledge`, {});
+    assert.equal(ackResponse.status, 200);
+    assert.equal(acknowledgeCalls.length, 1);
+
+    const afterAck = await visit(`/projects/${slug}/crashes/${artifactId}`);
+    const afterAckHtml = await afterAck.text();
+    assert.equal(afterAck.status, 200);
+    assert.match(afterAckHtml, /Acknowledged/);
+  });
+
+  it("streams crash bytes with matching filename and blocks cross-project access", async () => {
+    const download = await visit(`/projects/${slug}/crashes/${artifactId}/download`);
+    assert.equal(download.status, 200);
+    assert.equal(download.headers.get("content-type"), "application/octet-stream");
+    assert.equal(
+      download.headers.get("content-disposition"),
+      `attachment; filename="${crashFilename}"`,
+    );
+    assert.equal(download.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(download.headers.get("cache-control"), "no-store");
+    const downloadedBytes = Buffer.from(await download.arrayBuffer());
+    assert.deepEqual(downloadedBytes, crashBytes);
+
+    const wrongProject = await visit(`/projects/other-project/crashes/${artifactId}/download`);
+    assert.equal(wrongProject.status, 404);
+
+    const unauth = await fetch(origin + `/projects/${slug}/crashes/${artifactId}/download`, {
+      redirect: "manual",
+    });
+    assert.equal(unauth.status, 303);
+    assert.match(unauth.headers.get("location") ?? "", /^\/login/);
+  });
+});

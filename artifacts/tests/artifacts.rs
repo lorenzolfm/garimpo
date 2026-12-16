@@ -1539,3 +1539,96 @@ fn retention_budget_prunes_logs_then_unprotected_reports_and_stops_at_budget() {
     assert_eq!(zero_plan.reclaimed_bytes, 1_600);
     assert_eq!(zero_plan.kept_bytes, 400);
 }
+
+#[test]
+fn libfuzzer_extracts_stack_frames_and_groups_identical_crashes_across_runs() {
+    let night_one_log = "\
+thread '<unnamed>' panicked at src/cbor.rs:42:9:
+index out of bounds: the len is 4 but the index is 9
+stack backtrace:
+   0: rust_begin_unwind
+             at /rustc/abc/library/std/src/panicking.rs:645:5
+   1: core::panicking::panic_bounds_check
+             at /rustc/abc/library/core/src/panicking.rs:230:5
+   2: fuzzdemo::cbor::decode_header
+             at ./src/cbor.rs:42:9
+   3: fuzz_cbor_reader::run
+             at ./fuzz/fuzz_targets/cbor_reader.rs:14:5
+==1001== ERROR: libFuzzer: deadly signal
+    #0 0x55a100001234 in __sanitizer_print_stack_trace
+    #1 0x55a10000abcd in fuzzdemo::cbor::decode_header src/cbor.rs:42
+Test unit written to /work/crashes/crash-aaa11111
+";
+    let night_two_log = "\
+thread '<unnamed>' panicked at src/cbor.rs:42:9:
+index out of bounds: the len is 4 but the index is 9
+stack backtrace:
+   0: rust_begin_unwind
+             at /rustc/abc/library/std/src/panicking.rs:645:5
+   1: core::panicking::panic_bounds_check
+             at /rustc/abc/library/core/src/panicking.rs:230:5
+   2: fuzzdemo::cbor::decode_header
+             at ./src/cbor.rs:42:9
+   3: fuzz_cbor_reader::run
+             at ./fuzz/fuzz_targets/cbor_reader.rs:14:5
+==9876== ERROR: libFuzzer: deadly signal
+    #0 0x7f9900005678 in __sanitizer_print_stack_trace
+    #1 0x7f990000ef01 in fuzzdemo::cbor::decode_header src/cbor.rs:42
+Test unit written to /work/crashes/crash-bbb22222
+";
+
+    let report_one = artifacts::libfuzzer::parse_log(night_one_log);
+    let report_two = artifacts::libfuzzer::parse_log(night_two_log);
+    assert_eq!(report_one.crash_kind, Some(artifacts::libfuzzer::CrashKind::Panic));
+    assert!(report_one.stack_frames.iter().any(|line| line.contains("decode_header")));
+
+    let sig_one = artifacts::libfuzzer::crash_signature(
+        "cbor_reader",
+        artifacts::libfuzzer::CrashKind::Panic,
+        report_one.error_summary.as_deref(),
+        &report_one.stack_frames,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
+    let sig_two = artifacts::libfuzzer::crash_signature(
+        "cbor_reader",
+        artifacts::libfuzzer::CrashKind::Panic,
+        report_two.error_summary.as_deref(),
+        &report_two.stack_frames,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    );
+    assert_eq!(sig_one, sig_two);
+    assert!(sig_one.starts_with("cbor_reader-panic-"));
+
+    let different_target = artifacts::libfuzzer::crash_signature(
+        "json_reader",
+        artifacts::libfuzzer::CrashKind::Panic,
+        report_one.error_summary.as_deref(),
+        &report_one.stack_frames,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
+    assert_ne!(sig_one, different_target);
+
+    let fallback_one = artifacts::libfuzzer::crash_signature(
+        "cbor_reader",
+        artifacts::libfuzzer::CrashKind::Crash,
+        None,
+        &[],
+        "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+    );
+    let fallback_two = artifacts::libfuzzer::crash_signature(
+        "cbor_reader",
+        artifacts::libfuzzer::CrashKind::Crash,
+        None,
+        &[],
+        "DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF",
+    );
+    assert_eq!(fallback_one, fallback_two);
+
+    let display = artifacts::libfuzzer::format_stack_lines(
+        report_one.error_summary.as_deref(),
+        &report_one.error_lines,
+        &report_one.stack_frames,
+    );
+    assert_ne!(display, Vec::<String>::new());
+    assert!(display[0].contains("panicked at src/cbor.rs:42:9"));
+}

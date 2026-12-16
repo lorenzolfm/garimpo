@@ -529,8 +529,69 @@ pub async fn acknowledge_crash(
     pool: &database::Pool,
     artifact_public_id: database::types::Uuidv7,
 ) -> Result<AcknowledgeCrashOutcome, database::Error> {
+    acknowledge_crash_with_group(pool, artifact_public_id, false).await
+}
+
+pub async fn acknowledge_crash_with_group(
+    pool: &database::Pool,
+    artifact_public_id: database::types::Uuidv7,
+    acknowledge_matching_signature: bool,
+) -> Result<AcknowledgeCrashOutcome, database::Error> {
     let outcome = pool
         .write(async move |connection| {
+            if acknowledge_matching_signature {
+                let Some((target_artifact, target_job, project_id)) =
+                    database::queries::fuzz::get_artifact_project_and_job(
+                        connection,
+                        artifact_public_id,
+                    )
+                    .await?
+                else {
+                    return Ok(AcknowledgeCrashOutcome::NotFound);
+                };
+                let targets =
+                    database::queries::projects::list_targets_for_project(connection, project_id)
+                        .await?;
+                let targets_by_id: std::collections::BTreeMap<database::types::TargetId, String> =
+                    targets
+                        .iter()
+                        .map(|target| (target.id, target.name.clone().into_string()))
+                        .collect();
+                let target_signature = crate::fuzz::resolve_crash_signature(
+                    &target_artifact,
+                    &target_job,
+                    &targets_by_id,
+                );
+                let unacked = database::queries::fuzz::list_unacknowledged_project_crash_artifacts(
+                    connection, project_id,
+                )
+                .await?;
+                let mut job_ids: Vec<database::types::JobId> =
+                    unacked.iter().map(|item| item.job_id).collect();
+                job_ids.sort_unstable();
+                job_ids.dedup();
+                let jobs: std::collections::BTreeMap<
+                    database::types::JobId,
+                    database::queries::runs::JobRow,
+                > = database::queries::fuzz::list_jobs_by_ids(connection, &job_ids)
+                    .await?
+                    .into_iter()
+                    .map(|row| (row.id, row))
+                    .collect();
+                let matching_ids: Vec<database::types::JobArtifactId> = unacked
+                    .iter()
+                    .filter(|item| {
+                        item.id == target_artifact.id
+                            || jobs.get(&item.job_id).is_some_and(|job| {
+                                crate::fuzz::resolve_crash_signature(item, job, &targets_by_id)
+                                    == target_signature
+                            })
+                    })
+                    .map(|item| item.id)
+                    .collect();
+                database::queries::fuzz::acknowledge_crashes_by_ids(connection, &matching_ids)
+                    .await?;
+            }
             let Some(artifact) =
                 database::queries::runs::acknowledge_crash(connection, artifact_public_id).await?
             else {

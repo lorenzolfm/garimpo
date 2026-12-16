@@ -604,6 +604,78 @@ impl tonic::codegen::tokio_stream::Stream for ArtifactPayloadStream {
     }
 }
 
+fn proto_fuzz_metrics(metrics: &features::fuzz::FuzzMetrics) -> crate::proto::FuzzMetrics {
+    crate::proto::FuzzMetrics {
+        crashes_found: metrics.crashes_found,
+        executions: metrics.executions,
+        execs_per_sec: metrics.execs_per_sec,
+        coverage_edges: metrics.coverage_edges,
+        features: metrics.features,
+        corpus_files: metrics.corpus_files,
+        corpus_total_bytes: metrics.corpus_total_bytes,
+        peak_rss_mb: metrics.peak_rss_mb,
+    }
+}
+
+fn proto_previous_fuzz_run(
+    previous: &features::fuzz::PreviousFuzzRun,
+) -> crate::proto::PreviousFuzzRun {
+    crate::proto::PreviousFuzzRun {
+        run_id: *previous.run_id,
+        job_id: *previous.job_id,
+        state: proto_job_state(previous.state),
+        finished_at: previous.finished_at.map(proto_timestamp),
+        metrics: Some(proto_fuzz_metrics(&previous.metrics)),
+    }
+}
+
+fn proto_fuzz_job_crash_ref(
+    item: &features::fuzz::FuzzJobCrashRef,
+) -> crate::proto::FuzzJobCrashRef {
+    crate::proto::FuzzJobCrashRef {
+        artifact_public_id: item.artifact_public_id.to_string(),
+        signature: item.signature.clone(),
+        kind: item.kind.as_str().to_owned(),
+        filename: item.filename.clone(),
+        size_bytes: item.size_bytes,
+        sha256_hex: item.sha256_hex.clone(),
+        error_summary: item.error_summary.clone(),
+        acknowledged_at: item.acknowledged_at.map(proto_timestamp),
+        created_at: Some(proto_timestamp(item.created_at)),
+    }
+}
+
+fn proto_crash_group(group: &features::fuzz::CrashGroup) -> crate::proto::CrashGroup {
+    crate::proto::CrashGroup {
+        signature: group.signature.clone(),
+        target_name: group.target_name.clone(),
+        kind: group.kind.as_str().to_owned(),
+        latest_artifact_public_id: group.latest_artifact_public_id.to_string(),
+        latest_run_id: *group.latest_run_id,
+        latest_job_id: *group.latest_job_id,
+        latest_commit_sha: group.latest_commit_sha.clone(),
+        filename: group.filename.clone(),
+        size_bytes: group.size_bytes,
+        sha256_hex: group.sha256_hex.clone(),
+        error_summary: group.error_summary.clone(),
+        occurrence_count: group.occurrence_count,
+        first_seen_at: Some(proto_timestamp(group.first_seen_at)),
+        last_seen_at: Some(proto_timestamp(group.last_seen_at)),
+        acknowledged_at: group.acknowledged_at.map(proto_timestamp),
+    }
+}
+
+fn proto_crash_occurrence(item: &features::fuzz::CrashOccurrence) -> crate::proto::CrashOccurrence {
+    crate::proto::CrashOccurrence {
+        artifact_public_id: item.artifact_public_id.to_string(),
+        run_id: *item.run_id,
+        job_id: *item.job_id,
+        commit_sha: item.commit_sha.clone(),
+        acknowledged_at: item.acknowledged_at.map(proto_timestamp),
+        created_at: Some(proto_timestamp(item.created_at)),
+    }
+}
+
 #[tonic::async_trait]
 impl crate::grpc::whole::public::RunsService for Runs {
     const TRIGGER_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -613,6 +685,9 @@ impl crate::grpc::whole::public::RunsService for Runs {
     const LIST_ARTIFACTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const ACKNOWLEDGE_CRASH_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_ARTIFACT_PAYLOAD_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const GET_RUN_FUZZ_SUMMARY_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const GET_PROJECT_FUZZING_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const GET_CRASH_REPORT_TRANSACTIONS: database::Budget = database::Budget::of(1);
 
     type GetArtifactPayloadStream = ArtifactPayloadStream;
 
@@ -1029,10 +1104,14 @@ impl crate::grpc::whole::public::RunsService for Runs {
         let req = request.into_inner();
         let artifact_public_id = parse_uuid("artifact_public_id", &req.artifact_public_id)?;
         let span = tracing::info_span!("acknowledge_crash", job_id = tracing::field::Empty);
-        let outcome = features::runs::acknowledge_crash(&self.state.database, artifact_public_id)
-            .instrument(span)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
+        let outcome = features::runs::acknowledge_crash_with_group(
+            &self.state.database,
+            artifact_public_id,
+            req.acknowledge_matching_signature,
+        )
+        .instrument(span)
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {
             features::runs::AcknowledgeCrashOutcome::Acknowledged { job_public_id, artifact } => {
                 Ok(tonic::Response::new(crate::proto::AcknowledgeCrashResponse {
@@ -1072,6 +1151,161 @@ impl crate::grpc::whole::public::RunsService for Runs {
             },
             features::runs::GetArtifactPayloadOutcome::NotFound => {
                 Err(tonic::Status::not_found("artifact not found"))
+            },
+        }
+    }
+
+    async fn get_run_fuzz_summary(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetRunFuzzSummaryRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetRunFuzzSummaryResponse>, tonic::Status> {
+        let req = request.into_inner();
+        let run_id = database::types::RunId::try_from(req.run_id)
+            .map_err(|_| tonic::Status::invalid_argument("run_id must be positive"))?;
+        let outcome = features::fuzz::get_run_fuzz_summary(&self.state.database, run_id)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::fuzz::GetRunFuzzSummaryOutcome::Found(jobs) => {
+                Ok(tonic::Response::new(crate::proto::GetRunFuzzSummaryResponse {
+                    jobs: jobs
+                        .iter()
+                        .map(|job| crate::proto::FuzzJobSummary {
+                            job_id: *job.job_id,
+                            job_public_id: job.job_public_id.to_string(),
+                            job_name: job.job_name.clone(),
+                            target_name: job.target_name.clone(),
+                            state: proto_job_state(job.state),
+                            metrics: Some(proto_fuzz_metrics(&job.metrics)),
+                            previous: job.previous.as_ref().map(proto_previous_fuzz_run),
+                            crashes: job.crashes.iter().map(proto_fuzz_job_crash_ref).collect(),
+                        })
+                        .collect(),
+                }))
+            },
+            features::fuzz::GetRunFuzzSummaryOutcome::NotFound => {
+                Err(tonic::Status::not_found("run not found"))
+            },
+        }
+    }
+
+    async fn get_project_fuzzing(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetProjectFuzzingRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetProjectFuzzingResponse>, tonic::Status> {
+        let req = request.into_inner();
+        let lookup = match req.lookup {
+            crate::grpc::whole::public::get_project_fuzzing_request::Lookup::PublicId(raw) => {
+                features::fuzz::ProjectLookup::PublicId(parse_uuid("public_id", &raw)?)
+            },
+            crate::grpc::whole::public::get_project_fuzzing_request::Lookup::Slug(raw) => {
+                let slug = raw
+                    .parse::<database::types::ProjectSlug>()
+                    .map_err(|error| tonic::Status::invalid_argument(format!("slug: {error}")))?;
+                features::fuzz::ProjectLookup::Slug(slug)
+            },
+        };
+        let outcome = features::fuzz::get_project_fuzzing(&self.state.database, lookup)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::fuzz::GetProjectFuzzingOutcome::Found {
+                project,
+                targets,
+                unacknowledged_crashes,
+                acknowledged_crashes,
+            } => {
+                let project_public_id = project.public_id;
+                Ok(tonic::Response::new(crate::proto::GetProjectFuzzingResponse {
+                    project: Some(proto_project(&project)),
+                    targets: targets
+                        .iter()
+                        .map(|summary| crate::proto::FuzzTargetSummary {
+                            target: Some(proto_target(project_public_id, &summary.target)),
+                            last_run: summary.last_run.as_ref().map(|last| {
+                                crate::proto::TargetLastRun {
+                                    run_id: *last.run_id,
+                                    run_public_id: last.run_public_id.to_string(),
+                                    job_id: *last.job_id,
+                                    job_public_id: last.job_public_id.to_string(),
+                                    head_sha: last.head_sha.clone(),
+                                    state: proto_job_state(last.state),
+                                    created_at: Some(proto_timestamp(last.created_at)),
+                                    started_at: last.started_at.map(proto_timestamp),
+                                    finished_at: last.finished_at.map(proto_timestamp),
+                                    metrics: Some(proto_fuzz_metrics(&last.metrics)),
+                                    previous: last.previous.as_ref().map(proto_previous_fuzz_run),
+                                }
+                            }),
+                        })
+                        .collect(),
+                    unacknowledged_crashes: unacknowledged_crashes
+                        .iter()
+                        .map(proto_crash_group)
+                        .collect(),
+                    acknowledged_crashes: acknowledged_crashes
+                        .iter()
+                        .map(proto_crash_group)
+                        .collect(),
+                }))
+            },
+            features::fuzz::GetProjectFuzzingOutcome::NotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+        }
+    }
+
+    async fn get_crash_report(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetCrashReportRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetCrashReportResponse>, tonic::Status> {
+        let req = request.into_inner();
+        let artifact_public_id = parse_uuid("artifact_public_id", &req.artifact_public_id)?;
+        let outcome = features::fuzz::get_crash_report(&self.state.database, artifact_public_id)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::fuzz::GetCrashReportOutcome::Found(report) => {
+                let job_public_id = report.job_public_id.to_string();
+                let (payload_hex_dump, payload_base64, payload_shown_bytes) =
+                    match report.payload_preview.as_ref() {
+                        Some(preview) => (
+                            Some(preview.hex_dump().to_owned()),
+                            Some(preview.base64().to_owned()),
+                            Some(preview.shown_bytes()),
+                        ),
+                        None => (None, None, None),
+                    };
+                Ok(tonic::Response::new(crate::proto::GetCrashReportResponse {
+                    project: Some(proto_project(&report.project)),
+                    artifact: Some(proto_artifact(&job_public_id, &report.artifact)),
+                    run_id: *report.run_id,
+                    run_public_id: report.run_public_id.to_string(),
+                    job_id: *report.job_id,
+                    job_public_id,
+                    target_name: report.target_name,
+                    commit_sha: report.commit_sha,
+                    commit_url: report.commit_url,
+                    kind: report.kind.as_str().to_owned(),
+                    filename: report.filename,
+                    sha256_hex: report.sha256_hex,
+                    signature: report.signature,
+                    error_summary: report.error_summary,
+                    stack_lines: report.stack_lines,
+                    has_payload: report.has_payload,
+                    reproducer_command: report.reproducer_command,
+                    inline_reproducer_script: report.inline_reproducer_script,
+                    regression_test: report.regression_test,
+                    payload_hex_dump,
+                    payload_base64,
+                    payload_shown_bytes,
+                    group_acknowledged: report.group_acknowledged,
+                    group_acknowledged_at: report.group_acknowledged_at.map(proto_timestamp),
+                    occurrences: report.occurrences.iter().map(proto_crash_occurrence).collect(),
+                }))
+            },
+            features::fuzz::GetCrashReportOutcome::NotFound => {
+                Err(tonic::Status::not_found("crash artifact not found"))
             },
         }
     }

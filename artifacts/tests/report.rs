@@ -1069,3 +1069,25 @@ fn property_github_issue_and_posix_quoting_handle_hostile_inputs_safely() {
         })
         .unwrap();
 }
+
+#[test]
+fn path_only_helpers_match_crash_report_input_formatting() {
+    let bytes = vec![b'x'; artifacts::report::DEFAULT_INLINE_TEST_BYTES_MAX + 1];
+    let sha256 = artifacts::layout::Sha256Hex::digest(&bytes);
+    let path =
+        sample_crash_path("parse_pgn", artifacts::libfuzzer::CrashKind::Panic, &sha256).unwrap();
+    let input =
+        build_input("parse_pgn", artifacts::libfuzzer::CrashKind::Panic, None, &bytes).unwrap();
+
+    let cmd = artifacts::report::format_run_command_for_path("parse_pgn", &path).unwrap();
+    assert_eq!(cmd, artifacts::report::format_reproducer_command(&input).run_command());
+
+    let test = artifacts::report::render_regression_test_for_path(
+        "parse_pgn",
+        artifacts::libfuzzer::CrashKind::Panic,
+        &sha256,
+        &path,
+    )
+    .unwrap();
+    assert_eq!(test, artifacts::report::render_regression_test(&input));
+}

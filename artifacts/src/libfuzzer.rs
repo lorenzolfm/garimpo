@@ -6,8 +6,13 @@ pub const STAT_LINE_TOKENS_MAX: usize = 64;
 pub const LOG_LINES_MAX: usize = 100_000;
 pub const ERROR_LINE_BYTES_MAX: usize = 4_096;
 pub const ARTIFACT_PATH_BYTES_MAX: usize = 4_096;
+pub const STACK_FRAMES_MAX: usize = 64;
+pub const STACK_FRAME_BYTES_MAX: usize = 512;
+pub const SIGNATURE_FRAMES_MAX: usize = 5;
+pub const CRASH_SIGNATURE_HASH_LEN: usize = 16;
 
 const ASCII_U64_DIGITS_MAX: usize = 20;
+const ERROR_DISPLAY_LINES_MAX: usize = 8;
 
 const _: () = assert!(CRASH_HASH_MIN_HEX_LEN <= CRASH_HASH_MAX_HEX_LEN);
 const _: () = assert!(CRASH_HASH_MAX_HEX_LEN == crate::layout::SHA256_HEX_LEN);
@@ -17,6 +22,11 @@ const _: () = assert!(STAT_LINE_TOKENS_MAX >= 16);
 const _: () = assert!(LOG_LINES_MAX > 0);
 const _: () = assert!(ERROR_LINE_BYTES_MAX > 0);
 const _: () = assert!(ARTIFACT_PATH_BYTES_MAX > 0);
+const _: () = assert!(STACK_FRAMES_MAX > 0);
+const _: () = assert!(STACK_FRAME_BYTES_MAX > 0);
+const _: () = assert!(SIGNATURE_FRAMES_MAX > 0);
+const _: () = assert!(CRASH_SIGNATURE_HASH_LEN > 0);
+const _: () = assert!(CRASH_SIGNATURE_HASH_LEN <= crate::layout::SHA256_HEX_LEN);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -294,6 +304,8 @@ pub struct LibFuzzerReport {
     pub error_summary: Option<String>,
     pub error_lines: Vec<String>,
     pub artifact_paths: Vec<String>,
+    #[serde(default)]
+    pub stack_frames: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -474,6 +486,8 @@ pub fn parse_log(log: &str) -> LibFuzzerReport {
     let mut summary_line: Option<(CrashKind, String)> = None;
     let mut error_lines = Vec::new();
     let mut artifact_paths = Vec::new();
+    let mut stack_frames = Vec::new();
+    let mut in_rust_backtrace = false;
     let mut scanned_lines = 0_usize;
 
     while scanned_lines < LOG_LINES_MAX
@@ -482,6 +496,7 @@ pub fn parse_log(log: &str) -> LibFuzzerReport {
         scanned_lines = scanned_lines.saturating_add(1);
         let trimmed = raw_line.trim();
         if let Some((parsed, is_done)) = parse_stat_line_with_event(trimmed) {
+            in_rust_backtrace = false;
             stats = Some(parsed);
             if is_done {
                 completed = true;
@@ -489,6 +504,7 @@ pub fn parse_log(log: &str) -> LibFuzzerReport {
         }
 
         if let Some((_, path)) = trimmed.split_once("Test unit written to ") {
+            in_rust_backtrace = false;
             let candidate = truncate_utf8(path.trim(), ARTIFACT_PATH_BYTES_MAX);
             if !candidate.is_empty() {
                 if let Some(inferred) = infer_kind_from_artifact_path(candidate) {
@@ -498,6 +514,46 @@ pub fn parse_log(log: &str) -> LibFuzzerReport {
                     artifact_paths.push(candidate.to_owned());
                 }
             }
+        }
+
+        if trimmed == "stack backtrace:" {
+            in_rust_backtrace = true;
+            continue;
+        }
+
+        if in_rust_backtrace {
+            if is_rust_backtrace_frame(trimmed) {
+                let mut frame = truncate_utf8(trimmed, STACK_FRAME_BYTES_MAX).to_owned();
+                if scanned_lines < LOG_LINES_MAX
+                    && let Some(&next_line) = lines.peek()
+                {
+                    let next_trimmed = next_line.trim();
+                    if next_trimmed.starts_with("at ") {
+                        let consumed = lines.next();
+                        assert!(consumed.is_some());
+                        scanned_lines = scanned_lines.saturating_add(1);
+                        let suffix = format!(" ({next_trimmed})");
+                        if frame.len() < STACK_FRAME_BYTES_MAX {
+                            let remaining = STACK_FRAME_BYTES_MAX.saturating_sub(frame.len());
+                            frame.push_str(truncate_utf8(&suffix, remaining));
+                        }
+                    }
+                }
+                push_bounded(&mut stack_frames, frame, STACK_FRAMES_MAX);
+                continue;
+            }
+            if trimmed.is_empty()
+                || trimmed.starts_with("note:")
+                || trimmed.starts_with("==")
+                || classify_error_line(trimmed).is_some()
+            {
+                in_rust_backtrace = false;
+            }
+        }
+
+        if is_sanitizer_frame(trimmed) {
+            let bounded_frame = truncate_utf8(trimmed, STACK_FRAME_BYTES_MAX);
+            push_bounded(&mut stack_frames, bounded_frame.to_owned(), STACK_FRAMES_MAX);
         }
 
         if let Some((kind, role)) = classify_error_line(trimmed) {
@@ -556,11 +612,228 @@ pub fn parse_log(log: &str) -> LibFuzzerReport {
 
     assert!(error_lines.len() <= ERROR_LINES_MAX);
     assert!(artifact_paths.len() <= ARTIFACT_PATHS_MAX);
+    assert!(stack_frames.len() <= STACK_FRAMES_MAX);
     if error_summary.is_some() {
         assert!(crash_kind.is_some());
     }
 
-    LibFuzzerReport { stats, completed, crash_kind, error_summary, error_lines, artifact_paths }
+    LibFuzzerReport {
+        stats,
+        completed,
+        crash_kind,
+        error_summary,
+        error_lines,
+        artifact_paths,
+        stack_frames,
+    }
+}
+
+#[must_use]
+pub fn format_stack_lines(
+    error_summary: Option<&str>,
+    error_lines: &[String],
+    stack_frames: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(summary) = error_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        push_bounded(
+            &mut out,
+            truncate_utf8(summary, STACK_FRAME_BYTES_MAX).to_owned(),
+            STACK_FRAMES_MAX,
+        );
+    }
+    let mut added_error_lines = 0_usize;
+    for line in error_lines {
+        if added_error_lines >= ERROR_DISPLAY_LINES_MAX || out.len() >= STACK_FRAMES_MAX {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let bounded = truncate_utf8(trimmed, STACK_FRAME_BYTES_MAX);
+        if out.iter().any(|existing| existing == bounded || existing.contains(bounded)) {
+            continue;
+        }
+        out.push(bounded.to_owned());
+        added_error_lines = added_error_lines.saturating_add(1);
+    }
+    for frame in stack_frames {
+        if out.len() >= STACK_FRAMES_MAX {
+            break;
+        }
+        let trimmed = frame.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push(truncate_utf8(trimmed, STACK_FRAME_BYTES_MAX).to_owned());
+    }
+    assert!(out.len() <= STACK_FRAMES_MAX);
+    out
+}
+
+#[must_use]
+pub fn crash_signature(
+    target: &str,
+    kind: CrashKind,
+    error_summary: Option<&str>,
+    stack_frames: &[String],
+    sha256_hex: &str,
+) -> String {
+    let normalized_frames: Vec<String> = stack_frames
+        .iter()
+        .filter(|frame| !is_boilerplate_frame(frame))
+        .map(|frame| normalize_signature_line(frame))
+        .filter(|frame| !frame.is_empty())
+        .take(SIGNATURE_FRAMES_MAX)
+        .collect();
+
+    let mut material = String::new();
+    material.push_str(target);
+    material.push('\n');
+    material.push_str(kind.as_str());
+    material.push('\n');
+
+    if !normalized_frames.is_empty() {
+        material.push_str("frames\n");
+        for frame in &normalized_frames {
+            material.push_str(frame);
+            material.push('\n');
+        }
+    } else if let Some(summary) =
+        error_summary.map(normalize_signature_line).filter(|line| !line.is_empty())
+    {
+        material.push_str("error\n");
+        material.push_str(&summary);
+        material.push('\n');
+    } else {
+        material.push_str("input\n");
+        material.push_str(&sha256_hex.to_ascii_lowercase());
+        material.push('\n');
+    }
+
+    let digest = crate::layout::Sha256Hex::digest(material.as_bytes());
+    let prefix = &digest.as_str()[..CRASH_SIGNATURE_HASH_LEN];
+    let sig = format!("{target}-{}-{prefix}", kind.as_str());
+    assert_ne!(sig, "");
+    sig
+}
+
+fn is_sanitizer_frame(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix('#') else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || digits > 4 {
+        return false;
+    }
+    let after_digits = &rest[digits..];
+    after_digits.starts_with(' ') && !after_digits.trim().is_empty()
+}
+
+fn is_rust_backtrace_frame(line: &str) -> bool {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || digits > 4 {
+        return false;
+    }
+    let Some(rest) = line[digits..].strip_prefix(':') else {
+        return false;
+    };
+    rest.starts_with(' ') && !rest.trim().is_empty()
+}
+
+fn is_boilerplate_frame(frame: &str) -> bool {
+    const SKIP: &[&str] = &[
+        "__asan_",
+        "__lsan_",
+        "__ubsan_",
+        "__sanitizer_",
+        "fuzzer::",
+        "libfuzzer",
+        "llvmfuzzertestoneinput",
+        "rust_begin_unwind",
+        "core::panicking::",
+        "std::panicking::",
+        "std::sys::backtrace::",
+        "std::backtrace::",
+        "__rust_start_panic",
+        "__libc_start_main",
+        " _start",
+    ];
+    let lower = frame.to_ascii_lowercase();
+    SKIP.iter().any(|needle| lower.contains(needle))
+}
+
+fn strip_frame_index_prefix(line: &str) -> &str {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix('#') {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && rest[digits..].starts_with(' ') {
+            return rest[digits..].trim_start();
+        }
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0
+        && let Some(rest) = trimmed[digits..].strip_prefix(':')
+        && rest.starts_with(' ')
+    {
+        return rest.trim_start();
+    }
+    trimmed
+}
+
+fn strip_pid_marker(line: &str) -> &str {
+    let Some(rest) = line.strip_prefix("==") else {
+        return line;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0
+        && let Some(after) = rest[digits..].strip_prefix("==")
+    {
+        return after.trim_start();
+    }
+    line
+}
+
+fn normalize_signature_line(raw: &str) -> String {
+    let without_pid = strip_pid_marker(raw.trim());
+    let without_index = strip_frame_index_prefix(without_pid);
+    let mut tokens = Vec::new();
+    for token in without_index.split_whitespace() {
+        let normalized = replace_hex_addresses(token);
+        if normalized == "0xADDR" {
+            continue;
+        }
+        tokens.push(normalized);
+    }
+    tokens.join(" ")
+}
+
+fn replace_hex_addresses(token: &str) -> String {
+    let bytes = token.as_bytes();
+    let mut out = String::with_capacity(token.len());
+    let mut idx = 0_usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'0'
+            && idx + 2 < bytes.len()
+            && (bytes[idx + 1] == b'x' || bytes[idx + 1] == b'X')
+            && bytes[idx + 2].is_ascii_hexdigit()
+        {
+            let mut end = idx + 2;
+            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            out.push_str("0xADDR");
+            idx = end;
+        } else {
+            let Some(ch) = token[idx..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            idx = idx.saturating_add(ch.len_utf8());
+        }
+    }
+    out
 }
 
 fn push_bounded(target: &mut Vec<String>, value: String, max_len: usize) {
