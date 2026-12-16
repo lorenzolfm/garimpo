@@ -44,7 +44,6 @@ data:
     [[projects]]
     slug = "garimpo"
     repo = "lorenzolfm/garimpo"
-    visibility = "public"
     default_labels = ["nix"]
 
     [[projects]]
