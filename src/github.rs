@@ -410,7 +410,8 @@ async fn report_job_check_run_inner(
     let mode = check_context.project.mode;
     let (check_state, output) = match stage {
         features::github::CheckRunStage::Queued => {
-            if check_context.job.github_check_run_id.is_some()
+            if check_context.covered_by_pull_request
+                || check_context.job.github_check_run_id.is_some()
                 || check_context.job.lifecycle.is_terminal()
             {
                 return Ok(());
@@ -427,6 +428,11 @@ async fn report_job_check_run_inner(
             (check_state, crate::github::client::CheckRunOutput { title, summary, text: None })
         },
         features::github::CheckRunStage::InProgress => {
+            if check_context.covered_by_pull_request
+                && check_context.job.github_check_run_id.is_none()
+            {
+                return Ok(());
+            }
             let database::queries::ci_runs::JobLifecycle::Running { started_at, .. } =
                 &check_context.job.lifecycle
             else {
@@ -445,6 +451,11 @@ async fn report_job_check_run_inner(
             (check_state, crate::github::client::CheckRunOutput { title, summary, text: None })
         },
         features::github::CheckRunStage::Completed => {
+            if check_context.covered_by_pull_request
+                && check_context.job.github_check_run_id.is_none()
+            {
+                return Ok(());
+            }
             let Some((started_at, finished_at)) = terminal_timestamps(&check_context.job.lifecycle)
             else {
                 tracing::info!(
@@ -454,8 +465,18 @@ async fn report_job_check_run_inner(
                 );
                 return Ok(());
             };
-            let conclusion = features::github::conclusion_for(mode, &check_context.job.lifecycle)
-                .unwrap_or_else(|| unreachable!("terminal job lifecycle always has a conclusion"));
+            let raw_conclusion =
+                features::github::conclusion_for(mode, &check_context.job.lifecycle)
+                    .unwrap_or_else(|| {
+                        unreachable!("terminal job lifecycle always has a conclusion")
+                    });
+            let conclusion = if check_context.covered_by_pull_request
+                && raw_conclusion != features::github::CheckRunConclusion::Success
+            {
+                features::github::CheckRunConclusion::Neutral
+            } else {
+                raw_conclusion
+            };
             let raw_state = RawCheckRunState::Completed { started_at, finished_at, conclusion };
             let (title, summary) = features::github::check_run_output_header(check_context);
             let tail = log_tail.unwrap_or(database::queries::ci_runs::LogTail {
@@ -540,6 +561,13 @@ async fn report_job_check_run_inner(
                     ),
                     None => None,
                 };
+                if stage != features::github::CheckRunStage::Completed
+                    && check_outcome
+                        == Some(database::queries::ci_runs::SetCheckRunIdOutcome::Updated)
+                    && database::queries::ci_runs::is_job_terminal(connection, job_id).await?
+                {
+                    features::github::enqueue_job_check_run_completed(connection, job_id).await?;
+                }
                 let install_outcome = match refreshed_installation_id {
                     Some(fresh_id) => Some(
                         database::queries::ci_projects::update_project_installation_id(
@@ -599,7 +627,8 @@ async fn report_run_check_run_inner(
 
     let outcome = match stage {
         features::github::CheckRunStage::Queued => {
-            if check_context.run.github_check_run_id.is_some()
+            if check_context.covered_by_pull_request
+                || check_context.run.github_check_run_id.is_some()
                 || terminal_run_info(&check_context.run.lifecycle).is_some()
             {
                 return Ok(());
@@ -628,6 +657,11 @@ async fn report_run_check_run_inner(
                 .map(|created| (Some(created.check_run_id), created.refreshed_installation_id))
         },
         features::github::CheckRunStage::InProgress => {
+            if check_context.covered_by_pull_request
+                && check_context.run.github_check_run_id.is_none()
+            {
+                return Ok(());
+            }
             let database::queries::ci_runs::RunLifecycle::Running { started_at } =
                 check_context.run.lifecycle
             else {
@@ -669,7 +703,12 @@ async fn report_run_check_run_inner(
             }
         },
         features::github::CheckRunStage::Completed => {
-            let Some((conclusion, started_at, finished_at)) =
+            if check_context.covered_by_pull_request
+                && check_context.run.github_check_run_id.is_none()
+            {
+                return Ok(());
+            }
+            let Some((raw_conclusion, started_at, finished_at)) =
                 terminal_run_info(&check_context.run.lifecycle)
             else {
                 tracing::info!(
@@ -678,6 +717,13 @@ async fn report_run_check_run_inner(
                     "run is not terminal when aggregate completed check run report ran; skipping"
                 );
                 return Ok(());
+            };
+            let conclusion = if check_context.covered_by_pull_request
+                && raw_conclusion != features::github::CheckRunConclusion::Success
+            {
+                features::github::CheckRunConclusion::Neutral
+            } else {
+                raw_conclusion
             };
             let (title, summary, text) = features::github::run_check_run_output(check_context);
             let check_state = check_run_state_for_mode(
@@ -748,6 +794,13 @@ async fn report_run_check_run_inner(
                     ),
                     None => None,
                 };
+                if stage != features::github::CheckRunStage::Completed
+                    && check_outcome
+                        == Some(database::queries::ci_runs::SetCheckRunIdOutcome::Updated)
+                    && database::queries::ci_runs::is_run_terminal(connection, run_id).await?
+                {
+                    features::github::enqueue_run_check_run_completed(connection, run_id).await?;
+                }
                 let install_outcome = match refreshed_installation_id {
                     Some(fresh_id) => Some(
                         database::queries::ci_projects::update_project_installation_id(

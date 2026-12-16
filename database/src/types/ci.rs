@@ -185,6 +185,16 @@ sql_enum! {
     }
 }
 
+impl RunState {
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        match self {
+            Self::Pending | Self::Running => false,
+            Self::Succeeded | Self::Failed | Self::Cancelled => true,
+        }
+    }
+}
+
 sql_enum! {
     pub RunCancelReason as crate::schema::sql_types::RunCancelReason, "run_cancel_reason" {
         UserRequested => "user_requested",
