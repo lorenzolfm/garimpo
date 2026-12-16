@@ -1,0 +1,95 @@
+import assert from "node:assert/strict";
+import { it } from "node:test";
+import { CargoLog } from "../src/lib/cargo-log.ts";
+
+const restore =
+  "garimpo-clippy> decompressing cargo artifacts from /nix/store/" +
+  "gzkf48f5f0h283hbf47jmlllhr765ias-garimpo-deps-0.1.0/target.tar.zst to target\n";
+const workspace = "cargo clippy --release --locked --all-targets --workspace -- -D warnings";
+const fuzz =
+  "cargo clippy --release --locked -p fuzz --features libfuzzer --lib --bins -- -D warnings";
+const finished = "    Finished `release` profile [optimized] target(s) in ";
+
+it("reads successive Garimpo clippy commands across chunks before #258", () => {
+  const text =
+    restore +
+    `garimpo-clippy> +++ command ${workspace}
+garimpo-clippy>     Checking keytext v0.1.0 (/build/source/keytext)
+garimpo-clippy>    Compiling database_runtime v0.1.0 (/build/source/database_runtime)
+garimpo-clippy> ${finished}21.13s
+garimpo-clippy> +++ command ${fuzz}
+garimpo-clippy>     Checking zeroize v1.9.1
+garimpo-clippy>    Compiling serde_json v1.0.157
+garimpo-clippy>     Checking fuzz v0.1.0 (/build/source/fuzz)
+garimpo-clippy> ${finished}19.74s
+`;
+  const parser = new CargoLog();
+  const timings = [...text].flatMap((char) => parser.append({ stream: "stderr", text: char }));
+  assert.deepEqual(timings, [
+    {
+      derivation: "garimpo-clippy",
+      command: workspace,
+      seconds: 21.13,
+      external: 0,
+      rebuilt: false,
+    },
+    { derivation: "garimpo-clippy", command: fuzz, seconds: 19.74, external: 2, rebuilt: true },
+  ]);
+});
+
+it("counts Git and registry dependencies in Lune output without assuming a cache", () => {
+  const text =
+    "   Compiling libghostty-vt-sys v0.2.1 (https://github.com/uzaaft/libghostty-rs?" +
+    "rev=cd4d497e8c698b27054a677ce19d1bd1a1a4d8bf#cd4d497e)\n" +
+    `   Compiling alsa-sys v0.4.0
+   Compiling luned v0.3.0 (/home/lorenzo/Projects/misc/lune/issue-1348/crates/luned)
+    Checking lune-domain v0.3.0 (/home/lorenzo/Projects/misc/lune/issue-1348/crates/domain)
+    Checking alsa v0.11.0
+    Finished ` +
+    "`dev` profile [unoptimized + debuginfo] target(s) in 1m 01s\n";
+  assert.deepEqual(new CargoLog().append({ stream: "stderr", text }), [
+    { derivation: "", command: "cargo", seconds: 61, external: 3, rebuilt: false },
+  ]);
+});
+
+it("separates interleaved dependencies from cache consumers, including split ANSI codes", () => {
+  const parser = new CargoLog();
+  parser.append({ stream: "stderr", text: restore + "garimpo-clippy> \x1b[3" });
+  parser.append({ stream: "stdout", text: "unrelated\n" });
+  const text = `2mChecking\x1b[0m zeroize v1.9.1
+garimpo-deps> +++ command cargo check --release --locked --workspace --all-targets
+garimpo-deps>     Checking cfg-if v1.0.5
+garimpo-deps> ${finished}18.10s
+garimpo-clippy> ${finished}1.34s\r
+`;
+  const [deps, check] = parser.append({ stream: "stderr", text });
+  assert.equal(deps.external, 1);
+  assert.equal(deps.rebuilt, false);
+  assert.equal(check.external, 1);
+  assert.equal(check.rebuilt, true);
+});
+
+it("ignores malformed and oversized lines, incomplete builds and output past the budget", () => {
+  const parser = new CargoLog();
+  const text = `cargo check
+Checking zeroize v1.9.1
+${finished}NaNs
+cargo test
+${" ".repeat(5000)}Checking zeroize v1.9.1
+${finished}1s
+Checking cfg-if v1.0.5
+`;
+  const timings = parser.append({ stream: "stdout", text });
+  assert.deepEqual(timings, [
+    { derivation: "", command: "cargo test", seconds: 1, external: 0, rebuilt: false },
+  ]);
+  parser.append({ stream: "stderr", text: "x".repeat(2 ** 21) });
+  assert.deepEqual(parser.append({ stream: "stdout", text: finished + "1s\n" }), []);
+});
+
+it("limits the number of rendered commands per job", () => {
+  const parser = new CargoLog();
+  const text = (finished + "0.01s\n").repeat(300);
+  assert.equal(parser.append({ stream: "stdout", text }).length, 256);
+  assert.deepEqual(parser.append({ stream: "stdout", text }), []);
+});
