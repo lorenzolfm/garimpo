@@ -252,13 +252,13 @@ async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_ol
         features::ci_projects::upsert_project(
             &pool,
             &database::queries::ci_projects::UpsertProjectInput {
-                slug: database::types::ci::CiSlug::parse("elo").unwrap(),
-                github_owner: database::types::ci::GithubLogin::parse("lorenzolfm").unwrap(),
-                github_repo: database::types::ci::GithubRepoName::parse("elo").unwrap(),
+                slug: database::types::ProjectSlug::try_from("elo").unwrap(),
+                github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
+                github_repo: database::types::GithubRepoName::try_from("elo").unwrap(),
                 github_repo_id: database::types::PositiveBigint::try_from(9107).unwrap(),
                 installation_id: database::types::PositiveBigint::try_from(42).unwrap(),
                 default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
-                visibility: database::types::ci::ProjectVisibility::Private,
+                visibility: database::types::ProjectVisibility::Private,
                 mode: database::types::ProjectMode::Gate,
                 trust_policy: database::types::ci::TrustPolicy::TrustedAuthorsOnly {
                     authors: database::types::ci::TrustedAuthors::parse(vec![
@@ -297,7 +297,7 @@ async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_ol
                 features::ci_workers::pair_worker(
                     &pool,
                     issued.token.as_str(),
-                    database::types::ci::WorkerName::parse(name).unwrap(),
+                    database::types::WorkerName::try_from(name).unwrap(),
                     database::types::ci::WorkerTarget::X86_64Linux,
                     database::queries::ci_workers::WorkerHardware {
                         cpu_cores: database::types::PositiveInteger::try_from(8).unwrap(),
@@ -327,12 +327,12 @@ async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_ol
     let old_worker = pair_worker("old-macbook").await;
 
     let make_job = |name: &str| {
-        let job_name = database::types::ci::JobName::parse(name).unwrap();
+        let job_name = database::types::JobName::try_from(name).unwrap();
         database::queries::ci_runs::NewJobSpec {
             name: job_name.clone(),
-            kind: database::types::ci::JobKind::Step,
+            kind: database::types::JobKind::Step,
             depends_on: database::types::ci::JobDependencies::parse(Vec::new(), &job_name).unwrap(),
-            required_arch: database::types::ci::WorkerArch::X86_64,
+            required_arch: database::types::WorkerArch::X86_64,
             required_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
             spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
             max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
@@ -343,12 +343,10 @@ async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_ol
         &database::queries::ci_runs::CreateRunInput {
             project_id: project.id,
             trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
-            ref_name: database::types::ci::GitRefName::parse("refs/heads/main").unwrap(),
-            head_sha: database::types::ci::GitCommit::parse(
-                "0123456789abcdef0123456789abcdef01234567",
-            )
-            .unwrap(),
-            actor: database::types::ci::GithubActor::parse("lorenzolfm").unwrap(),
+            ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+            head_sha: database::types::Commit::try_from("0123456789abcdef0123456789abcdef01234567")
+                .unwrap(),
+            actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
             jobs: vec![make_job("nix-check"), make_job("legacy-check")],
         },
     )

@@ -276,7 +276,7 @@ pub struct DailyWorkerUtilisation {
 pub struct WorkerUtilisationSeries {
     pub worker_id: database::types::WorkerId,
     pub worker_name: String,
-    pub status: database::types::ci::WorkerStatus,
+    pub status: database::types::WorkerStatus,
     pub max_concurrency: u32,
     pub total_busy_seconds: f64,
     pub overall_utilisation: f64,
@@ -1119,7 +1119,7 @@ pub async fn get_project_performance(
         let relevant_workers: Vec<database::queries::performance::PerformanceWorker> = all_workers
             .into_iter()
             .filter(|worker| {
-                worker.status != database::types::ci::WorkerStatus::Revoked
+                worker.status != database::types::WorkerStatus::Revoked
                     || project_worker_ids.contains(&worker.id)
             })
             .collect();
@@ -1168,14 +1168,14 @@ mod tests {
         database::queries::performance::PerformanceJob {
             id: database::types::JobId::try_from(id).unwrap(),
             run_id: database::types::RunId::try_from(run_id).unwrap(),
-            head_sha: database::types::ci::GitCommit::parse(head_sha.to_owned()).unwrap(),
-            name: database::types::ci::JobName::parse(name.to_owned()).unwrap(),
+            head_sha: head_sha.parse().unwrap(),
+            name: database::types::JobName::try_from(name).unwrap(),
             depends_on: database::types::ci::JobDependencies::empty(),
             state,
             attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
             worker_id: Some(database::types::WorkerId::try_from(1).unwrap()),
             summary_markdown: summary
-                .map(|text| database::types::ci::SummaryMarkdown::parse(text.to_owned()).unwrap()),
+                .map(|text| database::types::SummaryMarkdown::try_from(text).unwrap()),
             created_at,
             started_at,
             finished_at,
@@ -1391,14 +1391,14 @@ mod tests {
         let t_repair = t0 + time::Duration::hours(2);
         let t_end = t0 + time::Duration::hours(4);
 
-        let machine_name = database::types::ci::WorkerName::parse("homelab-2".to_owned()).unwrap();
+        let machine_name = database::types::WorkerName::try_from("homelab-2").unwrap();
         let old_id = database::types::WorkerId::try_from(1).unwrap();
         let new_id = database::types::WorkerId::try_from(5).unwrap();
         let workers = vec![
             database::queries::performance::PerformanceWorker {
                 id: old_id,
                 name: machine_name.clone(),
-                status: database::types::ci::WorkerStatus::Revoked,
+                status: database::types::WorkerStatus::Revoked,
                 max_concurrency: database::types::ci::MaxConcurrency::try_new(1).unwrap(),
                 created_at: t0 - time::Duration::days(1),
                 revoked_at: Some(t_revoke),
@@ -1406,7 +1406,7 @@ mod tests {
             database::queries::performance::PerformanceWorker {
                 id: new_id,
                 name: machine_name.clone(),
-                status: database::types::ci::WorkerStatus::Online,
+                status: database::types::WorkerStatus::Online,
                 max_concurrency: database::types::ci::MaxConcurrency::try_new(1).unwrap(),
                 created_at: t_repair,
                 revoked_at: None,
@@ -1506,16 +1506,16 @@ mod tests {
         let workers = vec![
             database::queries::performance::PerformanceWorker {
                 id: active_id,
-                name: database::types::ci::WorkerName::parse("homelab-1".to_owned()).unwrap(),
-                status: database::types::ci::WorkerStatus::Online,
+                name: database::types::WorkerName::try_from("homelab-1").unwrap(),
+                status: database::types::WorkerStatus::Online,
                 max_concurrency: database::types::ci::MaxConcurrency::try_new(2).unwrap(),
                 created_at: window_start - time::Duration::days(10),
                 revoked_at: None,
             },
             database::queries::performance::PerformanceWorker {
                 id: revoked_id,
-                name: database::types::ci::WorkerName::parse("homelab-old".to_owned()).unwrap(),
-                status: database::types::ci::WorkerStatus::Revoked,
+                name: database::types::WorkerName::try_from("homelab-old").unwrap(),
+                status: database::types::WorkerStatus::Revoked,
                 max_concurrency: database::types::ci::MaxConcurrency::try_new(1).unwrap(),
                 created_at: window_start - time::Duration::days(10),
                 revoked_at: Some(revoked_at),

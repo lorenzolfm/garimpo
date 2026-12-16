@@ -16,8 +16,8 @@ fn database_at(
     )
 }
 
-fn fixed_sha(seed: u32) -> database::types::ci::GitCommit {
-    database::types::ci::GitCommit::parse(format!("{seed:040x}")).unwrap()
+fn fixed_sha(seed: u32) -> database::types::Commit {
+    format!("{seed:040x}").parse().unwrap()
 }
 
 struct FakeIssueFetcher {
@@ -27,8 +27,8 @@ struct FakeIssueFetcher {
 impl features::insights::IssueStatusFetcher for FakeIssueFetcher {
     fn fetch_issue_state<'a>(
         &'a self,
-        _owner: &'a database::types::ci::GithubLogin,
-        _repo: &'a database::types::ci::GithubRepoName,
+        _owner: &'a database::types::GithubLogin,
+        _repo: &'a database::types::GithubRepoName,
         _installation_id: Option<database::types::PositiveBigint>,
         issue_number: database::types::PositiveInteger,
     ) -> std::pin::Pin<
@@ -59,15 +59,13 @@ async fn seed_project_and_worker(
         features::ci_projects::upsert_project(
             pool,
             &database::queries::ci_projects::UpsertProjectInput {
-                slug: database::types::ci::CiSlug::parse("garimpo".to_owned()).unwrap(),
-                github_owner: database::types::ci::GithubLogin::parse("lorenzolfm".to_owned())
-                    .unwrap(),
-                github_repo: database::types::ci::GithubRepoName::parse("garimpo".to_owned())
-                    .unwrap(),
+                slug: database::types::ProjectSlug::try_from("garimpo").unwrap(),
+                github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
+                github_repo: database::types::GithubRepoName::try_from("garimpo").unwrap(),
                 github_repo_id: database::types::PositiveBigint::try_from(42_001).unwrap(),
                 installation_id: database::types::PositiveBigint::try_from(7_001).unwrap(),
                 default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
-                visibility: database::types::ci::ProjectVisibility::Public,
+                visibility: database::types::ProjectVisibility::Public,
                 mode: database::types::ProjectMode::Gate,
                 trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
                 default_labels: database::types::ci::Labels::empty(),
@@ -84,7 +82,7 @@ async fn seed_project_and_worker(
         other => panic!("expected upserted project, got {other:?}"),
     };
 
-    let worker_name = database::types::ci::WorkerName::parse("homelab-2".to_owned()).unwrap();
+    let worker_name = database::types::WorkerName::try_from("homelab-2").unwrap();
     let ttl =
         database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_mins(15))
             .unwrap();
@@ -142,8 +140,8 @@ async fn performance_signals_for_garimpo_on_homelab_2() {
     let (project_id, worker_id) = seed_project_and_worker(&pool).await;
     *clock.lock().unwrap() = base_now;
 
-    let check_main = database::types::ci::JobName::parse("nix-flake-check".to_owned()).unwrap();
-    let check_clippy = database::types::ci::JobName::parse("clippy".to_owned()).unwrap();
+    let check_main = database::types::JobName::try_from("nix-flake-check").unwrap();
+    let check_clippy = database::types::JobName::try_from("clippy").unwrap();
 
     let day1 = base_now - time::Duration::days(2);
     let day2 = base_now - time::Duration::days(1);
@@ -194,8 +192,8 @@ async fn performance_signals_for_garimpo_on_homelab_2() {
             job_state: database::types::JobState::Failed,
             exit_code: Some(1),
             summary_markdown: Some(
-                database::types::ci::SummaryMarkdown::parse(
-                    "Attic push failed: HTTP 503 Service Unavailable".to_owned(),
+                database::types::SummaryMarkdown::try_from(
+                    "Attic push failed: HTTP 503 Service Unavailable",
                 )
                 .unwrap(),
             ),
@@ -206,15 +204,13 @@ async fn performance_signals_for_garimpo_on_homelab_2() {
         database::queries::performance::SeedCompletedRun {
             project_id,
             worker_id,
-            head_sha: flaky_sha.clone(),
+            head_sha: flaky_sha,
             check_name: check_clippy.clone(),
             job_state: database::types::JobState::Failed,
             exit_code: Some(101),
             summary_markdown: Some(
-                database::types::ci::SummaryMarkdown::parse(
-                    "test timing_sensitive ... FAILED".to_owned(),
-                )
-                .unwrap(),
+                database::types::SummaryMarkdown::try_from("test timing_sensitive ... FAILED")
+                    .unwrap(),
             ),
             created_at: day2 + time::Duration::hours(1),
             started_at: day2 + time::Duration::hours(1) + time::Duration::seconds(2),
@@ -297,11 +293,11 @@ async fn hand_made_insights_reach_improved_no_change_worse_and_weekly_regression
     let pool = db.pool();
 
     let (project_id, worker_id) = seed_project_and_worker(&pool).await;
-    let project_slug = database::types::ci::CiSlug::parse("garimpo".to_owned()).unwrap();
+    let project_slug = database::types::ProjectSlug::try_from("garimpo").unwrap();
 
-    let check_improve = database::types::ci::JobName::parse("check-improve".to_owned()).unwrap();
-    let check_steady = database::types::ci::JobName::parse("check-steady".to_owned()).unwrap();
-    let check_slower = database::types::ci::JobName::parse("check-slower".to_owned()).unwrap();
+    let check_improve = database::types::JobName::try_from("check-improve").unwrap();
+    let check_steady = database::types::JobName::try_from("check-steady").unwrap();
+    let check_slower = database::types::JobName::try_from("check-slower").unwrap();
 
     let t_baseline_end = t_setup + time::Duration::days(10);
     let mut baseline_seeds = Vec::new();
@@ -339,7 +335,7 @@ async fn hand_made_insights_reach_improved_no_change_worse_and_weekly_regression
 
     *clock.lock().unwrap() = t_baseline_end;
 
-    let make_input = |check: &database::types::ci::JobName, issue: i32, title: &str| {
+    let make_input = |check: &database::types::JobName, issue: i32, title: &str| {
         features::insights::CreateInsightInput {
             project_slug: project_slug.clone(),
             target: database::types::insights::InsightTarget::try_new(
@@ -565,9 +561,9 @@ async fn reflect_does_not_mark_zero_sample_tracking_insight_as_improved() {
     let pool = db.pool();
 
     let (project_id, worker_id) = seed_project_and_worker(&pool).await;
-    let project_slug = database::types::ci::CiSlug::parse("garimpo".to_owned()).unwrap();
-    let check_tracked = database::types::ci::JobName::parse("check-tracked".to_owned()).unwrap();
-    let check_other = database::types::ci::JobName::parse("check-other".to_owned()).unwrap();
+    let project_slug = database::types::ProjectSlug::try_from("garimpo").unwrap();
+    let check_tracked = database::types::JobName::try_from("check-tracked").unwrap();
+    let check_other = database::types::JobName::try_from("check-other").unwrap();
 
     let baseline_at = t0 + time::Duration::days(1);
     let baseline_seed = database::queries::performance::SeedCompletedRun {
@@ -845,8 +841,8 @@ struct ConcurrencyTrackingFetcher {
 impl features::insights::IssueStatusFetcher for ConcurrencyTrackingFetcher {
     fn fetch_issue_state<'a>(
         &'a self,
-        _owner: &'a database::types::ci::GithubLogin,
-        _repo: &'a database::types::ci::GithubRepoName,
+        _owner: &'a database::types::GithubLogin,
+        _repo: &'a database::types::GithubRepoName,
         _installation_id: Option<database::types::PositiveBigint>,
         issue_number: database::types::PositiveInteger,
     ) -> std::pin::Pin<
@@ -882,10 +878,10 @@ impl features::insights::IssueStatusFetcher for ConcurrencyTrackingFetcher {
 }
 
 async fn seed_open_insights(pool: &database::Pool, issue_numbers: std::ops::RangeInclusive<i32>) {
-    let check = database::types::ci::JobName::parse("clippy".to_owned()).unwrap();
+    let check = database::types::JobName::try_from("clippy").unwrap();
     for issue in issue_numbers {
         let input = features::insights::CreateInsightInput {
-            project_slug: database::types::ci::CiSlug::parse("garimpo".to_owned()).unwrap(),
+            project_slug: database::types::ProjectSlug::try_from("garimpo").unwrap(),
             target: database::types::insights::InsightTarget::try_new(
                 database::types::insights::InsightMetric::JobDurationP95,
                 database::types::insights::InsightScope::Check(check.clone()),
@@ -1062,7 +1058,7 @@ async fn worker_jobs_window_query_handles_history_overlap_inflight_and_multiday(
     let (project_id, worker_id) = seed_project_and_worker(&pool).await;
     *clock.lock().unwrap() = window_end;
 
-    let check_name = database::types::ci::JobName::parse("clippy".to_owned()).unwrap();
+    let check_name = database::types::JobName::try_from("clippy").unwrap();
     let old_start = window_start - time::Duration::days(15);
     let old_end = window_start - time::Duration::days(15) + time::Duration::hours(2);
     let overlap_start = window_start - time::Duration::hours(3);
@@ -1242,7 +1238,7 @@ async fn worker_jobs_window_cap_keeps_the_most_recent_starts() {
         project_id,
         worker_id,
         head_sha: fixed_sha(507),
-        check_name: database::types::ci::JobName::parse("long".to_owned()).unwrap(),
+        check_name: database::types::JobName::try_from("long").unwrap(),
         job_state: database::types::JobState::Succeeded,
         exit_code: Some(0),
         summary_markdown: None,

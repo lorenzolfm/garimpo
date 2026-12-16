@@ -137,7 +137,7 @@ pub(crate) async fn conclude_cancelled_run(
                 assert!(worker.is_some(), "started job must have a worker_id");
             }
             crate::metrics::TerminalJobLookup {
-                check_name: crate::metrics::job_name_from_ci(&job.name),
+                check_name: job.name.clone(),
                 state: database::types::TerminalJobState::Cancelled,
                 worker,
                 finished_at,
@@ -150,7 +150,7 @@ pub(crate) async fn conclude_cancelled_run(
 pub async fn cancel_run(
     pool: &database::Pool,
     run_id: database::types::RunId,
-    reason: database::types::ci::RunCancelReason,
+    reason: database::types::RunCancelReason,
 ) -> Result<database::queries::ci_runs::CancelRunOutcome, database::Error> {
     let (outcome, project_slug, events) = pool
         .write(async move |connection| {
@@ -747,14 +747,14 @@ pub async fn complete_job_with_summary(
                 };
                 let mut lookups = Vec::with_capacity(1 + cascaded.len());
                 lookups.push(crate::metrics::TerminalJobLookup {
-                    check_name: crate::metrics::job_name_from_ci(&job.name),
+                    check_name: job.name.clone(),
                     state,
                     worker,
                     finished_at,
                 });
                 for cancelled in cascaded {
                     lookups.push(crate::metrics::TerminalJobLookup {
-                        check_name: crate::metrics::job_name_from_ci(&cancelled.job_name),
+                        check_name: cancelled.job_name.clone(),
                         state: cancelled.state,
                         worker: cancelled.worker,
                         finished_at: cancelled.finished_at,
@@ -867,7 +867,7 @@ pub async fn release_lease(
                     };
                     let mut lookups = Vec::with_capacity(1 + cascaded.len());
                     lookups.push(crate::metrics::TerminalJobLookup {
-                        check_name: crate::metrics::job_name_from_ci(&job.name),
+                        check_name: job.name.clone(),
                         state: database::types::TerminalJobState::WorkerLost,
                         worker: Some(database::queries::ci_runs::TerminatedJobWorker {
                             worker_id: lost_worker_id,
@@ -877,7 +877,7 @@ pub async fn release_lease(
                     });
                     for cancelled in cascaded {
                         lookups.push(crate::metrics::TerminalJobLookup {
-                            check_name: crate::metrics::job_name_from_ci(&cancelled.job_name),
+                            check_name: cancelled.job_name.clone(),
                             state: cancelled.state,
                             worker: cancelled.worker,
                             finished_at: cancelled.finished_at,

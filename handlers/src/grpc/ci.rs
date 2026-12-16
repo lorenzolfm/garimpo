@@ -289,48 +289,46 @@ fn parse_target(
     }
 }
 
-fn parse_arch(
-    arch: &crate::grpc::whole::public::WorkerArchInput,
-) -> database::types::ci::WorkerArch {
+fn parse_arch(arch: &crate::grpc::whole::public::WorkerArchInput) -> database::types::WorkerArch {
     match arch.arch {
         crate::grpc::whole::public::worker_arch_input::Arch::X8664(()) => {
-            database::types::ci::WorkerArch::X86_64
+            database::types::WorkerArch::X86_64
         },
         crate::grpc::whole::public::worker_arch_input::Arch::Aarch64(()) => {
-            database::types::ci::WorkerArch::Aarch64
+            database::types::WorkerArch::Aarch64
         },
         crate::grpc::whole::public::worker_arch_input::Arch::I686(()) => {
-            database::types::ci::WorkerArch::I686
+            database::types::WorkerArch::I686
         },
     }
 }
 
-fn parse_job_kind(kind: &crate::grpc::whole::public::JobKindInput) -> database::types::ci::JobKind {
+fn parse_job_kind(kind: &crate::grpc::whole::public::JobKindInput) -> database::types::JobKind {
     match kind.kind {
         crate::grpc::whole::public::job_kind_input::Kind::NixEval(()) => {
-            database::types::ci::JobKind::NixEval
+            database::types::JobKind::NixEval
         },
         crate::grpc::whole::public::job_kind_input::Kind::NixBuild(()) => {
-            database::types::ci::JobKind::NixBuild
+            database::types::JobKind::NixBuild
         },
         crate::grpc::whole::public::job_kind_input::Kind::Step(()) => {
-            database::types::ci::JobKind::Step
+            database::types::JobKind::Step
         },
     }
 }
 
 fn parse_log_stream(
     stream: &crate::grpc::whole::public::JobLogStreamInput,
-) -> database::types::ci::JobLogStream {
+) -> database::types::JobLogStream {
     match stream.stream {
         crate::grpc::whole::public::job_log_stream_input::Stream::Stdout(()) => {
-            database::types::ci::JobLogStream::Stdout
+            database::types::JobLogStream::Stdout
         },
         crate::grpc::whole::public::job_log_stream_input::Stream::Stderr(()) => {
-            database::types::ci::JobLogStream::Stderr
+            database::types::JobLogStream::Stderr
         },
         crate::grpc::whole::public::job_log_stream_input::Stream::System(()) => {
-            database::types::ci::JobLogStream::System
+            database::types::JobLogStream::System
         },
     }
 }
@@ -346,7 +344,7 @@ fn parse_new_jobs(
     }
     let mut parsed = Vec::with_capacity(jobs.len());
     for job in jobs {
-        let name = database::types::ci::JobName::parse(job.name)
+        let name = database::types::JobName::try_from(job.name)
             .map_err(|error| tonic::Status::invalid_argument(format!("jobs.name: {error}")))?;
         let depends_on = database::types::ci::JobDependencies::parse(job.depends_on, &name)
             .map_err(|error| {
@@ -399,8 +397,8 @@ fn proto_worker(worker: &database::queries::ci_workers::Worker) -> crate::proto:
         ),
     };
     let os = match worker.target.os() {
-        database::types::ci::WorkerOs::Linux => crate::proto::WorkerOs::Linux,
-        database::types::ci::WorkerOs::Darwin => crate::proto::WorkerOs::Darwin,
+        database::types::WorkerOs::Linux => crate::proto::WorkerOs::Linux,
+        database::types::WorkerOs::Darwin => crate::proto::WorkerOs::Darwin,
     };
     let arch = proto_arch(worker.target.arch());
     crate::proto::Worker {
@@ -436,11 +434,11 @@ fn proto_worker(worker: &database::queries::ci_workers::Worker) -> crate::proto:
     }
 }
 
-fn proto_arch(arch: database::types::ci::WorkerArch) -> crate::proto::WorkerArch {
+fn proto_arch(arch: database::types::WorkerArch) -> crate::proto::WorkerArch {
     match arch {
-        database::types::ci::WorkerArch::X86_64 => crate::proto::WorkerArch::X8664,
-        database::types::ci::WorkerArch::Aarch64 => crate::proto::WorkerArch::Aarch64,
-        database::types::ci::WorkerArch::I686 => crate::proto::WorkerArch::I686,
+        database::types::WorkerArch::X86_64 => crate::proto::WorkerArch::X8664,
+        database::types::WorkerArch::Aarch64 => crate::proto::WorkerArch::Aarch64,
+        database::types::WorkerArch::I686 => crate::proto::WorkerArch::I686,
     }
 }
 
@@ -449,8 +447,8 @@ fn proto_project(
     last_run_has_x86_64_linux_checks: Option<bool>,
 ) -> crate::proto::Project {
     let visibility = match project.visibility {
-        database::types::ci::ProjectVisibility::Public => crate::proto::ProjectVisibility::Public,
-        database::types::ci::ProjectVisibility::Private => crate::proto::ProjectVisibility::Private,
+        database::types::ProjectVisibility::Public => crate::proto::ProjectVisibility::Public,
+        database::types::ProjectVisibility::Private => crate::proto::ProjectVisibility::Private,
     };
     let mode = match project.mode {
         database::types::ProjectMode::Gate => crate::proto::ProjectMode::Gate,
@@ -510,13 +508,11 @@ fn proto_secret_meta(
 
 fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
     let trigger_event = match run.trigger.event() {
-        database::types::ci::RunTriggerEvent::Push => crate::proto::RunTriggerEvent::Push,
-        database::types::ci::RunTriggerEvent::PullRequest => {
-            crate::proto::RunTriggerEvent::PullRequest
-        },
-        database::types::ci::RunTriggerEvent::Manual => crate::proto::RunTriggerEvent::Manual,
-        database::types::ci::RunTriggerEvent::Schedule => crate::proto::RunTriggerEvent::Schedule,
-        database::types::ci::RunTriggerEvent::Idle => crate::proto::RunTriggerEvent::Idle,
+        database::types::RunTriggerEvent::Push => crate::proto::RunTriggerEvent::Push,
+        database::types::RunTriggerEvent::PullRequest => crate::proto::RunTriggerEvent::PullRequest,
+        database::types::RunTriggerEvent::Manual => crate::proto::RunTriggerEvent::Manual,
+        database::types::RunTriggerEvent::Schedule => crate::proto::RunTriggerEvent::Schedule,
+        database::types::RunTriggerEvent::Idle => crate::proto::RunTriggerEvent::Idle,
     };
     let (state, cancel_reason, started_at, finished_at) = match run.lifecycle {
         database::queries::ci_runs::RunLifecycle::Pending => {
@@ -539,16 +535,14 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         ),
         database::queries::ci_runs::RunLifecycle::Cancelled { started_at, finished_at, reason } => {
             let reason = match reason {
-                database::types::ci::RunCancelReason::UserRequested => {
+                database::types::RunCancelReason::UserRequested => {
                     crate::proto::RunCancelReason::UserRequested
                 },
-                database::types::ci::RunCancelReason::Superseded => {
+                database::types::RunCancelReason::Superseded => {
                     crate::proto::RunCancelReason::Superseded
                 },
-                database::types::ci::RunCancelReason::Timeout => {
-                    crate::proto::RunCancelReason::Timeout
-                },
-                database::types::ci::RunCancelReason::Untrusted => {
+                database::types::RunCancelReason::Timeout => crate::proto::RunCancelReason::Timeout,
+                database::types::RunCancelReason::Untrusted => {
                     crate::proto::RunCancelReason::Untrusted
                 },
             };
@@ -590,11 +584,11 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
 
 fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
     let kind = match job.kind {
-        database::types::ci::JobKind::NixEval => crate::proto::JobKind::NixEval,
-        database::types::ci::JobKind::NixBuild => crate::proto::JobKind::NixBuild,
-        database::types::ci::JobKind::Step => crate::proto::JobKind::Step,
-        database::types::ci::JobKind::Fuzz => crate::proto::JobKind::Fuzz,
-        database::types::ci::JobKind::Mutation => crate::proto::JobKind::Mutation,
+        database::types::JobKind::NixEval => crate::proto::JobKind::NixEval,
+        database::types::JobKind::NixBuild => crate::proto::JobKind::NixBuild,
+        database::types::JobKind::Step => crate::proto::JobKind::Step,
+        database::types::JobKind::Fuzz => crate::proto::JobKind::Fuzz,
+        database::types::JobKind::Mutation => crate::proto::JobKind::Mutation,
     };
     let (state, worker_id, lease_id, expires_at, started_at, finished_at, summary, exit_code) =
         match &job.lifecycle {
@@ -813,9 +807,9 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
 
 fn proto_log_chunk(chunk: &database::queries::ci_runs::JobLogChunk) -> crate::proto::JobLogChunk {
     let stream = match chunk.stream {
-        database::types::ci::JobLogStream::Stdout => crate::proto::JobLogStream::Stdout,
-        database::types::ci::JobLogStream::Stderr => crate::proto::JobLogStream::Stderr,
-        database::types::ci::JobLogStream::System => crate::proto::JobLogStream::System,
+        database::types::JobLogStream::Stdout => crate::proto::JobLogStream::Stdout,
+        database::types::JobLogStream::Stderr => crate::proto::JobLogStream::Stderr,
+        database::types::JobLogStream::System => crate::proto::JobLogStream::System,
     };
     crate::proto::JobLogChunk {
         job_id: *chunk.job_id,
@@ -899,7 +893,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         {
             return Err(tonic::Status::invalid_argument("pairing_token must be 1..=256 bytes"));
         }
-        let name = database::types::ci::WorkerName::parse(request.name)
+        let name = database::types::WorkerName::try_from(request.name)
             .map_err(|error| tonic::Status::invalid_argument(format!("name: {error}")))?;
         let target = parse_target(&request.target);
         let hardware = parse_hardware(&request.hardware)?;
@@ -1434,7 +1428,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             let lease_id = database::types::LeaseId::try_from(request.lease_id)
                 .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
             let parse_summary = |summary: Option<String>| -> Result<_, tonic::Status> {
-                summary.map(database::types::ci::SummaryMarkdown::parse).transpose().map_err(
+                summary.map(database::types::SummaryMarkdown::try_from).transpose().map_err(
                     |error| tonic::Status::invalid_argument(format!("summary_markdown: {error}")),
                 )
             };
@@ -2135,7 +2129,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         let labels = database::types::ci::Labels::parse(request.labels)
             .map_err(|error| tonic::Status::invalid_argument(format!("labels: {error}")))?;
         let machine_name =
-            request.machine_name.map(database::types::ci::WorkerName::parse).transpose().map_err(
+            request.machine_name.map(database::types::WorkerName::try_from).transpose().map_err(
                 |error| tonic::Status::invalid_argument(format!("machine_name: {error}")),
             )?;
         let duration = match request.ttl {
@@ -2322,10 +2316,10 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 continue;
             }
             let visibility = match repo.visibility {
-                database::types::ci::ProjectVisibility::Public => {
+                database::types::ProjectVisibility::Public => {
                     crate::proto::ProjectVisibility::Public
                 },
-                database::types::ci::ProjectVisibility::Private => {
+                database::types::ProjectVisibility::Private => {
                     crate::proto::ProjectVisibility::Private
                 },
             };
@@ -2356,11 +2350,11 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         request: tonic::Request<crate::grpc::whole::public::UpsertProjectRequest>,
     ) -> Result<tonic::Response<crate::proto::UpsertProjectResponse>, tonic::Status> {
         let request = request.into_inner();
-        let slug = database::types::ci::CiSlug::parse(request.slug)
+        let slug = database::types::ProjectSlug::try_from(request.slug)
             .map_err(|error| tonic::Status::invalid_argument(format!("slug: {error}")))?;
-        let github_owner = database::types::ci::GithubLogin::parse(request.github_owner)
+        let github_owner = database::types::GithubLogin::try_from(request.github_owner)
             .map_err(|error| tonic::Status::invalid_argument(format!("github_owner: {error}")))?;
-        let github_repo = database::types::ci::GithubRepoName::parse(request.github_repo)
+        let github_repo = database::types::GithubRepoName::try_from(request.github_repo)
             .map_err(|error| tonic::Status::invalid_argument(format!("github_repo: {error}")))?;
         let github_repo_id = database::types::PositiveBigint::try_from(request.github_repo_id)
             .map_err(|_| tonic::Status::invalid_argument("github_repo_id must be positive"))?;
@@ -2368,10 +2362,10 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             .map_err(|_| tonic::Status::invalid_argument("installation_id must be positive"))?;
         let visibility = match request.visibility {
             crate::grpc::whole::public::upsert_project_request::Visibility::Public(()) => {
-                database::types::ci::ProjectVisibility::Public
+                database::types::ProjectVisibility::Public
             },
             crate::grpc::whole::public::upsert_project_request::Visibility::Private(()) => {
-                database::types::ci::ProjectVisibility::Private
+                database::types::ProjectVisibility::Private
             },
         };
         let trust_policy = match request.trust_policy {
@@ -2395,7 +2389,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             .map_err(|error| tonic::Status::invalid_argument(format!("default_labels: {error}")))?;
         let config_override_toml = request
             .config_override_toml
-            .map(database::types::ci::ConfigToml::parse)
+            .map(database::types::ConfigToml::try_from)
             .transpose()
             .map_err(|error| {
                 tonic::Status::invalid_argument(format!("config_override_toml: {error}"))
@@ -2578,7 +2572,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             let project_id = database::types::ProjectId::try_from(request.project_id)
                 .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
             let parse_opt_sha = |sha: Option<String>| -> Result<_, tonic::Status> {
-                sha.map(database::types::ci::GitCommit::parse)
+                sha.map(database::types::Commit::try_from)
                     .transpose()
                     .map_err(|error| tonic::Status::invalid_argument(format!("base_sha: {error}")))
             };
@@ -2601,7 +2595,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                             tonic::Status::invalid_argument("pr_number must be positive")
                         })?;
                     let base_sha =
-                        database::types::ci::GitCommit::parse(pr.base_sha).map_err(|error| {
+                        database::types::Commit::try_from(pr.base_sha).map_err(|error| {
                             tonic::Status::invalid_argument(format!("base_sha: {error}"))
                         })?;
                     database::queries::ci_runs::RunTrigger::PullRequest { pr_number, base_sha }
@@ -2612,11 +2606,11 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                     }
                 },
             };
-            let ref_name = database::types::ci::GitRefName::parse(request.ref_name)
+            let ref_name = database::types::GitRefName::try_from(request.ref_name)
                 .map_err(|error| tonic::Status::invalid_argument(format!("ref_name: {error}")))?;
-            let head_sha = database::types::ci::GitCommit::parse(request.head_sha)
+            let head_sha = database::types::Commit::try_from(request.head_sha)
                 .map_err(|error| tonic::Status::invalid_argument(format!("head_sha: {error}")))?;
-            let actor = database::types::ci::GithubActor::parse(request.actor)
+            let actor = database::types::GithubActor::try_from(request.actor)
                 .map_err(|error| tonic::Status::invalid_argument(format!("actor: {error}")))?;
             let jobs = parse_new_jobs(request.jobs)?;
             let input = database::queries::ci_runs::CreateRunInput {
@@ -2672,16 +2666,16 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         async move {
             let reason = match request.reason {
                 crate::grpc::whole::public::cancel_run_request::Reason::UserRequested(()) => {
-                    database::types::ci::RunCancelReason::UserRequested
+                    database::types::RunCancelReason::UserRequested
                 },
                 crate::grpc::whole::public::cancel_run_request::Reason::Superseded(()) => {
-                    database::types::ci::RunCancelReason::Superseded
+                    database::types::RunCancelReason::Superseded
                 },
                 crate::grpc::whole::public::cancel_run_request::Reason::Timeout(()) => {
-                    database::types::ci::RunCancelReason::Timeout
+                    database::types::RunCancelReason::Timeout
                 },
                 crate::grpc::whole::public::cancel_run_request::Reason::Untrusted(()) => {
-                    database::types::ci::RunCancelReason::Untrusted
+                    database::types::RunCancelReason::Untrusted
                 },
             };
             match features::ci_runs::cancel_run(&self.state.database, run_id, reason)
@@ -3151,12 +3145,12 @@ fn proto_daily_duration(
     }
 }
 
-fn proto_worker_status(status: database::types::ci::WorkerStatus) -> i32 {
+fn proto_worker_status(status: database::types::WorkerStatus) -> i32 {
     let value = match status {
-        database::types::ci::WorkerStatus::Online => crate::proto::WorkerStatus::Online,
-        database::types::ci::WorkerStatus::Offline => crate::proto::WorkerStatus::Offline,
-        database::types::ci::WorkerStatus::Draining => crate::proto::WorkerStatus::Draining,
-        database::types::ci::WorkerStatus::Revoked => crate::proto::WorkerStatus::Revoked,
+        database::types::WorkerStatus::Online => crate::proto::WorkerStatus::Online,
+        database::types::WorkerStatus::Offline => crate::proto::WorkerStatus::Offline,
+        database::types::WorkerStatus::Draining => crate::proto::WorkerStatus::Draining,
+        database::types::WorkerStatus::Revoked => crate::proto::WorkerStatus::Revoked,
     };
     value.into()
 }
@@ -3385,7 +3379,7 @@ mod tests {
     }
 
     fn cursor_for(
-        job_state: database::types::ci::JobState,
+        job_state: database::types::JobState,
     ) -> database::queries::ci_runs::JobLogCursor {
         database::queries::ci_runs::JobLogCursor {
             job_state,
@@ -3397,14 +3391,14 @@ mod tests {
     #[tokio::test]
     async fn stream_job_logs_releases_permit_before_draining_terminal_job() {
         let terminal_states = [
-            database::types::ci::JobState::Succeeded,
-            database::types::ci::JobState::Failed,
-            database::types::ci::JobState::Cancelled,
-            database::types::ci::JobState::TimedOut,
-            database::types::ci::JobState::WorkerLost,
-            database::types::ci::JobState::Crashed,
-            database::types::ci::JobState::Incomplete,
-            database::types::ci::JobState::Preempted,
+            database::types::JobState::Succeeded,
+            database::types::JobState::Failed,
+            database::types::JobState::Cancelled,
+            database::types::JobState::TimedOut,
+            database::types::JobState::WorkerLost,
+            database::types::JobState::Crashed,
+            database::types::JobState::Incomplete,
+            database::types::JobState::Preempted,
         ];
 
         for state in terminal_states {
@@ -3446,10 +3440,10 @@ mod tests {
     #[tokio::test]
     async fn stream_job_logs_keeps_permit_for_active_job_until_watcher_dropped() {
         let active_states = [
-            database::types::ci::JobState::Queued,
-            database::types::ci::JobState::Leased,
-            database::types::ci::JobState::Running,
-            database::types::ci::JobState::Stopping,
+            database::types::JobState::Queued,
+            database::types::JobState::Leased,
+            database::types::JobState::Running,
+            database::types::JobState::Stopping,
         ];
 
         for state in active_states {

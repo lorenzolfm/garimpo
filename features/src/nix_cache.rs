@@ -1245,14 +1245,14 @@ mod tests {
         let now = time::OffsetDateTime::UNIX_EPOCH;
         database::queries::ci_projects::Project {
             id: database::types::ProjectId::try_from(1).unwrap(),
-            slug: database::types::ci::CiSlug::parse("garimpo").unwrap(),
-            github_owner: database::types::ci::GithubLogin::parse("lorenzolfm").unwrap(),
-            github_repo: database::types::ci::GithubRepoName::parse("garimpo").unwrap(),
+            slug: database::types::ProjectSlug::try_from("garimpo").unwrap(),
+            github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
+            github_repo: database::types::GithubRepoName::try_from("garimpo").unwrap(),
             github_repo_id: Some(database::types::PositiveBigint::try_from(100).unwrap()),
             installation_id: Some(database::types::PositiveBigint::try_from(200).unwrap()),
             default_branch: database::types::NonEmptyText::try_from(default_branch.to_owned())
                 .unwrap(),
-            visibility: database::types::ci::ProjectVisibility::Private,
+            visibility: database::types::ProjectVisibility::Private,
             mode: database::types::ProjectMode::Gate,
             trust_policy,
             default_labels: database::types::ci::Labels::empty(),
@@ -1277,10 +1277,10 @@ mod tests {
             id: database::types::RunId::try_from(10).unwrap(),
             project_id: database::types::ProjectId::try_from(1).unwrap(),
             trigger,
-            ref_name: database::types::ci::GitRefName::parse(ref_name).unwrap(),
-            head_sha: database::types::ci::GitCommit::parse("a".repeat(40)).unwrap(),
+            ref_name: database::types::GitRefName::try_from(ref_name).unwrap(),
+            head_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
             priority: database::types::ci::RunPriority::High,
-            actor: database::types::ci::GithubActor::parse(actor).unwrap(),
+            actor: database::types::GithubActor::try_from(actor).unwrap(),
             lifecycle: database::queries::ci_runs::RunLifecycle::Running { started_at: now },
             version: database::types::PositiveBigint::try_from(1).unwrap(),
             root_flake_has_x86_64_linux_checks: None,
@@ -1301,7 +1301,7 @@ mod tests {
             authors: trusted_authors,
             allow_forks: true,
         };
-        let base_sha = database::types::ci::GitCommit::parse("b".repeat(40)).unwrap();
+        let base_sha = database::types::Commit::try_from("b".repeat(40)).unwrap();
         let pr_trigger = database::queries::ci_runs::RunTrigger::PullRequest {
             pr_number: database::types::PositiveInteger::try_from(42).unwrap(),
             base_sha,

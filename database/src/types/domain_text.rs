@@ -13,6 +13,13 @@ pub struct DomainTextError {
     reason: &'static str,
 }
 
+impl DomainTextError {
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        self.reason
+    }
+}
+
 impl std::fmt::Display for DomainTextError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "{}: {}", self.domain, self.reason)
@@ -39,6 +46,11 @@ macro_rules! validated_text_domain {
 
         impl $name {
             #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+
+            #[must_use]
             pub fn into_string(self) -> String {
                 self.0
             }
@@ -49,6 +61,14 @@ macro_rules! validated_text_domain {
 
             fn deref(&self) -> &Self::Target {
                 &self.0
+            }
+        }
+
+        impl TryFrom<&str> for $name {
+            type Error = DomainTextError;
+
+            fn try_from(text: &str) -> Result<Self, Self::Error> {
+                Self::try_from(text.to_owned())
             }
         }
 
@@ -198,3 +218,26 @@ validated_text_domain!(
     SummaryMarkdown as "summary_markdown" over CiSummaryMarkdown,
     check: check_summary_markdown
 );
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn config_toml_accepts_up_to_262144_bytes_without_nul() {
+        let one: crate::types::domain_text::ConfigToml = "a".parse().unwrap();
+        assert_eq!(one.as_str(), "a");
+
+        let above_legacy_limit = "x".repeat(100_000);
+        let parsed_large =
+            crate::types::domain_text::ConfigToml::try_from(above_legacy_limit.clone()).unwrap();
+        assert_eq!(parsed_large.as_str(), above_legacy_limit.as_str());
+
+        let exact_max = "b".repeat(crate::types::domain_text::CONFIG_TOML_BYTES_MAX);
+        let parsed_max = crate::types::domain_text::ConfigToml::try_from(exact_max).unwrap();
+        assert_eq!(parsed_max.as_str().len(), 262_144);
+
+        let too_large = "c".repeat(crate::types::domain_text::CONFIG_TOML_BYTES_MAX + 1);
+        assert!(crate::types::domain_text::ConfigToml::try_from(too_large).is_err());
+        assert!(crate::types::domain_text::ConfigToml::try_from(String::new()).is_err());
+        assert!(crate::types::domain_text::ConfigToml::try_from("a\0b".to_owned()).is_err());
+    }
+}
