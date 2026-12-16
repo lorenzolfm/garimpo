@@ -117,6 +117,7 @@ struct MockGithubRepo {
 }
 
 struct MockGithubState {
+    in_progress_response: tokio::sync::Mutex<()>,
     requests: tokio::sync::Mutex<Vec<RecordedRequest>>,
     installations: tokio::sync::Mutex<std::collections::BTreeMap<String, i64>>,
     repos: tokio::sync::Mutex<std::collections::BTreeMap<String, MockGithubRepo>>,
@@ -142,6 +143,7 @@ impl MockGithubState {
             pub_der,
         );
         std::sync::Arc::new(Self {
+            in_progress_response: tokio::sync::Mutex::new(()),
             requests: tokio::sync::Mutex::new(Vec::new()),
             installations: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             repos: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -433,6 +435,9 @@ async fn mock_github_handler(
         } else {
             assert_eq!(auth, "Bearer ghs_installation_checks_write_token");
         }
+        if parsed["status"] == "in_progress" && parsed["name"] == "garimpo (push) / nix-eval" {
+            drop(state.in_progress_response.lock().await);
+        }
         if parsed.get("status").and_then(serde_json::Value::as_str) == Some("in_progress")
             && state.fail_first_in_progress.swap(false, std::sync::atomic::Ordering::SeqCst)
         {
@@ -454,10 +459,24 @@ async fn mock_github_handler(
         .into_response()
 }
 
+fn mock_client(mock_addr: std::net::SocketAddr) -> std::sync::Arc<garimpo::github::Client> {
+    std::sync::Arc::new(
+        garimpo::github::Client::new(
+            database::types::PositiveBigint::try_from(APP_ID).unwrap(),
+            test_private_key(),
+            format!("http://{mock_addr}").parse().unwrap(),
+            DETAILS_BASE.parse().unwrap(),
+            None,
+        )
+        .unwrap(),
+    )
+}
+
 struct WalkingHarness {
     _test_database: database::testing::TestDatabase,
     public_db: database_runtime::Database,
     github_client: std::sync::Arc<garimpo::github::Client>,
+    mock_addr: std::net::SocketAddr,
     webhook_addr: std::net::SocketAddr,
     grpc_url: String,
     mock_state: std::sync::Arc<MockGithubState>,
@@ -503,16 +522,7 @@ impl WalkingHarness {
         let mock_state = MockGithubState::new(fail_first_check_create);
         let (mock_addr, mock_handle) = start_mock_github(std::sync::Arc::clone(&mock_state)).await;
 
-        let github_client = std::sync::Arc::new(
-            garimpo::github::Client::new(
-                database::types::PositiveBigint::try_from(APP_ID).unwrap(),
-                test_private_key(),
-                format!("http://{mock_addr}").parse().unwrap(),
-                DETAILS_BASE.parse().unwrap(),
-                None,
-            )
-            .unwrap(),
-        );
+        let github_client = mock_client(mock_addr);
 
         let cipher = std::sync::Arc::new(seal::testing::cipher());
         let indexes = std::sync::Arc::new(blind_index::testing::indexes());
@@ -577,6 +587,7 @@ impl WalkingHarness {
             _test_database: test_database,
             public_db,
             github_client,
+            mock_addr,
             webhook_addr,
             grpc_url: format!("http://{grpc_addr}"),
             mock_state,
@@ -986,24 +997,22 @@ async fn wait_for_check_event(
     })
 }
 
-async fn wait_for_job_check_run_id(control: &mut ControlClient, run_id: i64) {
+async fn wait_for_job_check_run_id(control: &mut ControlClient, run_id: i64) -> i64 {
     tokio::time::timeout(WAIT_MAX, async {
         loop {
             let run =
                 control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
-            if run.jobs.first().is_some_and(|job| job.github_check_run_id.is_some()) {
-                break;
+            if let Some(id) = run.jobs.first().and_then(|job| job.github_check_run_id) {
+                break id;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("timed out waiting for run {run_id} to store github_check_run_id"));
+    .unwrap_or_else(|_| panic!("timed out waiting for run {run_id} to store github_check_run_id"))
 }
 
-#[tokio::test]
-async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_ansi_tail() {
-    let harness = WalkingHarness::start(true).await;
+async fn setup_push_worker(harness: &WalkingHarness) -> (ControlClient, WorkerClient, String) {
     let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
         .unwrap()
         .connect()
@@ -1050,7 +1059,124 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
         .await
         .unwrap()
         .into_inner();
-    let bearer = paired.bearer_token;
+    (control, worker, paired.bearer_token)
+}
+
+async fn lease_push_job(
+    worker: &mut WorkerClient,
+    bearer: &str,
+) -> crate::proto::LeasedJobAssignment {
+    worker
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            },
+            bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("leased job assignment")
+}
+
+async fn start_push_job(worker: &mut WorkerClient, bearer: &str, job_id: i64, lease_id: i64) {
+    let renewed = worker
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id,
+                lease_id,
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                mark_running: true,
+            },
+            bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!renewed.cancel_requested);
+}
+
+async fn succeed_push_job(
+    worker: &mut WorkerClient,
+    bearer: &str,
+    job_id: i64,
+    lease_id: i64,
+    summary_markdown: Option<String>,
+) {
+    let completed_rpc = worker
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown },
+                )),
+                stats: None,
+                summary_json: None,
+            },
+            bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(completed_rpc.run.unwrap().state, i32::from(crate::proto::RunState::Succeeded));
+}
+
+#[tokio::test]
+async fn fast_job_completion_waits_for_an_in_progress_patch_from_another_reporter() {
+    use garimpo::outbox::Outside as _;
+
+    let harness = WalkingHarness::start(false).await;
+    let (mut control, mut worker, bearer) = setup_push_worker(&harness).await;
+    let accepted = push_commit(&harness, "main", &"a".repeat(40)).await;
+    let run_id = accepted_run_id(&accepted);
+    let job_id = accepted["job_id"].as_i64().unwrap();
+    let check_id = wait_for_job_check_run_id(&mut control, run_id).await;
+    let path = format!("/repos/lorenzolfm/garimpo/check-runs/{check_id}");
+    let leased = lease_push_job(&mut worker, &bearer).await;
+    let blocked = harness.mock_state.in_progress_response.lock().await;
+    start_push_job(&mut worker, &bearer, job_id, leased.lease_id).await;
+
+    wait_for_check_event(&harness.mock_state, "PATCH", "in_progress", &path).await;
+    succeed_push_job(&mut worker, &bearer, job_id, leased.lease_id, None).await;
+
+    let other = garimpo::outbox::Context {
+        database: harness.public_db.clone(),
+        github: Some(mock_client(harness.mock_addr)),
+        sentinel: None,
+    };
+    let job = database::types::JobId::try_from(job_id).unwrap();
+    let id = garimpo::outbox::MessageId::try_from(1).unwrap();
+    let deliver = async |message| {
+        Box::pin(database::within(
+            features::github::ReportCheckRun::TRANSACTIONS,
+            features::github::ReportCheckRun::handle(other.clone(), id, message),
+        ))
+        .await
+    };
+    let deferred = deliver(features::github::ReportCheckRun::completed(job)).await.unwrap_err();
+    assert_eq!(deferred.to_string(), "waiting for an earlier job check run update");
+    drop(blocked);
+
+    let completed = wait_for_check_event(&harness.mock_state, "PATCH", "completed", &path).await;
+    assert_eq!(completed.body["conclusion"], "success");
+    deliver(features::github::ReportCheckRun::in_progress(job)).await.unwrap();
+    let statuses: Vec<_> = harness
+        .mock_state
+        .recorded()
+        .await
+        .into_iter()
+        .filter(|req| req.path == path)
+        .map(|req| req.body["status"].clone())
+        .collect();
+    assert_eq!(statuses, ["in_progress", "completed"]);
+}
+
+#[tokio::test]
+async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_ansi_tail() {
+    let harness = WalkingHarness::start(true).await;
+    let (mut control, mut worker, bearer) = setup_push_worker(&harness).await;
 
     let head_sha = "abcdef0123456789abcdef0123456789abcdef01";
     let body = push_payload(REPO_ID, "lorenzolfm", "main", head_sha);
@@ -1113,18 +1239,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
         assert_eq!(req.body["details_url"], expected_details_url);
     }
 
-    let leased = worker
-        .lease_job(bearer_request(
-            crate::proto::LeaseJobRequest {
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("leased job assignment");
+    let leased = lease_push_job(&mut worker, &bearer).await;
     assert_eq!(leased.job.as_ref().unwrap().id, job_id);
     assert_eq!(leased.run.as_ref().unwrap().head_sha, head_sha);
     assert_eq!(leased.project.as_ref().unwrap().github_owner, "lorenzolfm");
@@ -1144,20 +1259,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
     assert_eq!(clone_token_request.body["repositories"], serde_json::json!(["garimpo"]));
     assert_eq!(clone_token_request.body["permissions"], serde_json::json!({ "contents": "read" }));
 
-    let renewed = worker
-        .renew_lease(bearer_request(
-            crate::proto::RenewLeaseRequest {
-                job_id,
-                lease_id: leased.lease_id,
-                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
-                mark_running: true,
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(!renewed.cancel_requested);
+    start_push_job(&mut worker, &bearer, job_id, leased.lease_id).await;
 
     let in_progress =
         wait_for_check_event(&harness.mock_state, "PATCH", "in_progress", &job_check_path).await;
@@ -1195,25 +1297,14 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
     assert_eq!(streamed.chunks_accepted, 3);
     assert!(streamed.total_bytes > 65_535);
 
-    let completed_rpc = worker
-        .complete_job(bearer_request(
-            crate::proto::CompleteJobRequest {
-                job_id,
-                lease_id: leased.lease_id,
-                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
-                    crate::proto::JobSucceededInput {
-                        summary_markdown: Some("`nix flake check -L` passed in 12.3s.".to_owned()),
-                    },
-                )),
-                stats: None,
-                summary_json: None,
-            },
-            &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(completed_rpc.run.unwrap().state, i32::from(crate::proto::RunState::Succeeded));
+    succeed_push_job(
+        &mut worker,
+        &bearer,
+        job_id,
+        leased.lease_id,
+        Some("`nix flake check -L` passed in 12.3s.".to_owned()),
+    )
+    .await;
 
     let completed_check =
         wait_for_check_event(&harness.mock_state, "PATCH", "completed", &job_check_path).await;

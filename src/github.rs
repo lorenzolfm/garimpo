@@ -428,6 +428,37 @@ impl crate::outbox::Outside for features::github::SyncProjectConfig {
     }
 }
 
+async fn earlier_stage_in_flight(
+    connection: &mut database::ReadConnection<'_>,
+    target: features::github::CheckRunTarget,
+    stage: features::github::CheckRunStage,
+) -> Result<bool, database::Error> {
+    let earlier: &[&str] = match stage {
+        features::github::CheckRunStage::Queued => return Ok(false),
+        features::github::CheckRunStage::InProgress => {
+            &[features::github::CheckRunStage::Queued.as_str()]
+        },
+        features::github::CheckRunStage::Completed => &[
+            features::github::CheckRunStage::Queued.as_str(),
+            features::github::CheckRunStage::InProgress.as_str(),
+        ],
+    };
+    let (field, value) = match target {
+        features::github::CheckRunTarget::Job(id) => ("job_id", *id),
+        features::github::CheckRunTarget::Run(id) => ("run_id", *id),
+    };
+    database::queries::outbox::has_live_matching(
+        connection,
+        <features::github::ReportCheckRun as features::outbox::Message>::ADDRESS,
+        database::queries::outbox::LiveMessages::Claimed,
+        field,
+        &[value.to_string()],
+        "stage",
+        earlier,
+    )
+    .await
+}
+
 async fn handle_job_check_run(
     pool: &database::Pool,
     github: &crate::github::Client,
@@ -443,7 +474,13 @@ async fn handle_job_check_run(
             else {
                 return Ok(None);
             };
-            let log_tail = if need_logs {
+            let pending = earlier_stage_in_flight(
+                connection,
+                features::github::CheckRunTarget::Job(job_id),
+                stage,
+            )
+            .await?;
+            let log_tail = if need_logs && !pending {
                 Some(
                     database::queries::ci_runs::read_log_tail(
                         connection,
@@ -455,7 +492,7 @@ async fn handle_job_check_run(
             } else {
                 None
             };
-            Ok(Some((check_context, log_tail)))
+            Ok(Some((check_context, log_tail, pending)))
         })
         .await
     {
@@ -465,10 +502,13 @@ async fn handle_job_check_run(
             return Err(error.into());
         },
     };
-    let Some((check_context, log_tail)) = loaded else {
+    let Some((check_context, log_tail, pending)) = loaded else {
         tracing::warn!(outbox_id = *id, job_id = *job_id, "job vanished before check run report");
         return Ok(());
     };
+    if pending {
+        return Err("waiting for an earlier job check run update".into());
+    }
     let span = tracing::Span::current();
     span.record("run_id", *check_context.run.id);
     span.record("project", check_context.project.slug.as_str());
@@ -503,6 +543,12 @@ async fn handle_run_check_run(
             else {
                 return Ok(None);
             };
+            let pending = earlier_stage_in_flight(
+                connection,
+                features::github::CheckRunTarget::Run(run_id),
+                stage,
+            )
+            .await?;
             let has_pending_job_completions =
                 if wait_for_jobs && terminal_run_info(&check_context.run.lifecycle).is_some() {
                     let job_ids: Vec<String> =
@@ -510,16 +556,17 @@ async fn handle_run_check_run(
                     database::queries::outbox::has_live_matching(
                         connection,
                         <features::github::ReportCheckRun as features::outbox::Message>::ADDRESS,
+                        database::queries::outbox::LiveMessages::All,
                         "job_id",
                         &job_ids,
                         "stage",
-                        features::github::CheckRunStage::Completed.as_str(),
+                        &[features::github::CheckRunStage::Completed.as_str()],
                     )
                     .await?
                 } else {
                     false
                 };
-            Ok(Some((check_context, has_pending_job_completions)))
+            Ok(Some((check_context, pending, has_pending_job_completions)))
         })
         .await
     {
@@ -529,7 +576,7 @@ async fn handle_run_check_run(
             return Err(error.into());
         },
     };
-    let Some((check_context, has_pending_job_completions)) = loaded else {
+    let Some((check_context, pending, has_pending_job_completions)) = loaded else {
         tracing::warn!(
             outbox_id = *id,
             run_id = *run_id,
@@ -537,6 +584,9 @@ async fn handle_run_check_run(
         );
         return Ok(());
     };
+    if pending {
+        return Err("waiting for an earlier aggregate check run update".into());
+    }
     if has_pending_job_completions {
         tracing::debug!(
             outbox_id = *id,
