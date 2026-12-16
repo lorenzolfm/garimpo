@@ -7,9 +7,11 @@ const _: () = assert!(AGGREGATE_CELL_SUMMARY_BYTES_MAX > 0);
 const _: () = assert!(AGGREGATE_CELL_SUMMARY_BYTES_MAX < CHECK_RUN_OUTPUT_BYTES_MAX);
 const _: () = assert!(AGGREGATE_TABLE_TRUNCATION_NOTE.len() < CHECK_RUN_OUTPUT_BYTES_MAX);
 pub const DEFAULT_JOB_NAME: &str = "nix-eval";
-pub const DEFAULT_CHECK_RUN_NAME: &str = "garimpo / nix-eval";
-pub const AGGREGATE_CHECK_RUN_NAME: &str = "garimpo / all";
-pub const AGGREGATE_METRIC_JOB_NAME: &str = "all";
+pub static AGGREGATE_JOB_NAME: std::sync::LazyLock<database::types::JobName> =
+    std::sync::LazyLock::new(|| {
+        database::types::JobName::try_from("all")
+            .unwrap_or_else(|_| unreachable!("all is a valid aggregate job name"))
+    });
 pub const WEBHOOK_PAYLOAD_BYTES_MAX: usize = project_config::WEBHOOK_PAYLOAD_BYTES_MAX;
 pub const WEBHOOK_SECRET_BYTES_MAX: usize = 4_096;
 pub const TRUSTED_SENDERS_MAX: usize = 64;
@@ -555,41 +557,22 @@ pub const fn run_conclusion_for(
 }
 
 #[must_use]
-pub fn check_run_name(job_name: &database::types::JobName) -> String {
-    match job_name.as_str() {
-        "nix-flake-check" | "flake-check" => "garimpo / nix flake check".to_owned(),
-        other => format!("garimpo / {other}"),
-    }
-}
-
-#[must_use]
-pub fn aggregate_metric_job_name() -> database::types::JobName {
-    database::types::JobName::try_from(AGGREGATE_METRIC_JOB_NAME.to_owned())
-        .unwrap_or_else(|_| unreachable!("AGGREGATE_METRIC_JOB_NAME is a valid JobName"))
-}
-
-#[must_use]
-pub fn queued_run_check_run_output_header(
-    mode: database::types::ProjectMode,
-    run_id: database::types::RunId,
-    ref_name: &database::types::GitRefName,
-) -> (String, String) {
-    let run_id = *run_id;
-    let ref_name = ref_name.as_str();
-    let (title, raw_summary) = match mode {
-        database::types::ProjectMode::Gate => (
-            format!("{AGGREGATE_CHECK_RUN_NAME}: queued"),
-            format!("Run #{run_id} queued for `{ref_name}`."),
-        ),
-        database::types::ProjectMode::Shadow => (
-            format!("{AGGREGATE_CHECK_RUN_NAME}: shadow (queued)"),
-            format!("Shadow run #{run_id} queued, not gating (`{ref_name}`)."),
-        ),
+pub fn check_run_name(
+    event: database::types::RunTriggerEvent,
+    job_name: &database::types::JobName,
+) -> String {
+    let prefix = match event {
+        database::types::RunTriggerEvent::Push => "garimpo (push)",
+        database::types::RunTriggerEvent::PullRequest
+        | database::types::RunTriggerEvent::Manual
+        | database::types::RunTriggerEvent::Schedule
+        | database::types::RunTriggerEvent::Idle => "garimpo",
     };
-    let summary = sanitize_check_run_summary(&raw_summary);
-    assert_ne!(title, "");
-    assert_ne!(summary, "");
-    (title, summary)
+    let name = match job_name.as_str() {
+        "nix-flake-check" | "flake-check" => "nix flake check",
+        other => other,
+    };
+    format!("{prefix} / {name}")
 }
 
 #[must_use]
@@ -620,25 +603,26 @@ pub fn run_check_run_output(
     let finished = succeeded + failed + cancelled + timed_out;
     assert!(finished <= total, "finished job count {finished} exceeds total {total}");
 
+    let name = check_run_name(context.run.trigger.event(), &AGGREGATE_JOB_NAME);
     let mode = context.project.mode;
     let run_id = *context.run.id;
     let ref_name = context.run.ref_name.as_str();
     let (title, summary, include_table) = match context.run.lifecycle {
         database::queries::ci_runs::RunLifecycle::Pending => {
             let (title, summary) =
-                queued_run_check_run_output_header(mode, context.run.id, &context.run.ref_name);
+                queued_check_run_output_header(mode, &AGGREGATE_JOB_NAME, &context.run);
             (title, summary, false)
         },
         database::queries::ci_runs::RunLifecycle::Running { .. } => match mode {
             database::types::ProjectMode::Gate => (
-                format!("{AGGREGATE_CHECK_RUN_NAME}: in progress"),
+                format!("{name}: in progress"),
                 format!(
                     "Run #{run_id} running on `{ref_name}` ({finished}/{total} jobs complete)."
                 ),
                 false,
             ),
             database::types::ProjectMode::Shadow => (
-                format!("{AGGREGATE_CHECK_RUN_NAME}: shadow (in progress)"),
+                format!("{name}: shadow (in progress)"),
                 format!(
                     "Shadow run #{run_id} running, not gating (`{ref_name}`, {finished}/{total} \
                      jobs complete)."
@@ -648,12 +632,12 @@ pub fn run_check_run_output(
         },
         database::queries::ci_runs::RunLifecycle::Succeeded { .. } => match mode {
             database::types::ProjectMode::Gate => (
-                format!("{AGGREGATE_CHECK_RUN_NAME}: passed ({succeeded}/{total})"),
+                format!("{name}: passed ({succeeded}/{total})"),
                 format!("Run #{run_id} passed on `{ref_name}`: all {succeeded} job(s) succeeded."),
                 true,
             ),
             database::types::ProjectMode::Shadow => (
-                format!("{AGGREGATE_CHECK_RUN_NAME}: shadow passed ({succeeded}/{total})"),
+                format!("{name}: shadow passed ({succeeded}/{total})"),
                 format!(
                     "Shadow run #{run_id} passed on `{ref_name}` (not gating): all {succeeded} \
                      job(s) succeeded."
@@ -672,7 +656,7 @@ pub fn run_check_run_output(
             match mode {
                 database::types::ProjectMode::Gate => (
                     format!(
-                        "{AGGREGATE_CHECK_RUN_NAME}: failed ({reason_label}, {succeeded}/{total} \
+                        "{name}: failed ({reason_label}, {succeeded}/{total} \
                          passed)"
                     ),
                     format!(
@@ -683,7 +667,7 @@ pub fn run_check_run_output(
                 ),
                 database::types::ProjectMode::Shadow => (
                     format!(
-                        "{AGGREGATE_CHECK_RUN_NAME}: shadow failed ({reason_label}, \
+                        "{name}: shadow failed ({reason_label}, \
                          {succeeded}/{total} passed)"
                     ),
                     format!(
@@ -699,7 +683,7 @@ pub fn run_check_run_output(
             ..
         } => match mode {
             database::types::ProjectMode::Gate => (
-                format!("{AGGREGATE_CHECK_RUN_NAME}: timed out"),
+                format!("{name}: timed out"),
                 format!(
                     "Run #{run_id} timed out on `{ref_name}`: {succeeded} passed, {failed} \
                      failed, {timed_out} timed out, {cancelled} cancelled."
@@ -707,7 +691,7 @@ pub fn run_check_run_output(
                 true,
             ),
             database::types::ProjectMode::Shadow => (
-                format!("{AGGREGATE_CHECK_RUN_NAME}: shadow timed out"),
+                format!("{name}: shadow timed out"),
                 format!(
                     "Shadow run #{run_id} timed out on `{ref_name}` (not gating): {succeeded} \
                      passed, {failed} failed, {timed_out} timed out, {cancelled} cancelled."
@@ -717,7 +701,7 @@ pub fn run_check_run_output(
         },
         database::queries::ci_runs::RunLifecycle::Cancelled { .. } => match mode {
             database::types::ProjectMode::Gate => (
-                format!("{AGGREGATE_CHECK_RUN_NAME}: cancelled"),
+                format!("{name}: cancelled"),
                 format!(
                     "Run #{run_id} was cancelled on `{ref_name}`: {succeeded} passed, {failed} \
                      failed, {timed_out} timed out, {cancelled} cancelled."
@@ -725,7 +709,7 @@ pub fn run_check_run_output(
                 true,
             ),
             database::types::ProjectMode::Shadow => (
-                format!("{AGGREGATE_CHECK_RUN_NAME}: shadow cancelled"),
+                format!("{name}: shadow cancelled"),
                 format!(
                     "Shadow run #{run_id} was cancelled on `{ref_name}` (not gating): \
                      {succeeded} passed, {failed} failed, {timed_out} timed out, {cancelled} \
@@ -840,12 +824,11 @@ fn sanitize_check_run_summary(raw: &str) -> String {
 pub fn queued_check_run_output_header(
     mode: database::types::ProjectMode,
     job_name: &database::types::JobName,
-    run_id: database::types::RunId,
-    ref_name: &database::types::GitRefName,
+    run: &database::queries::ci_runs::RunRecord,
 ) -> (String, String) {
-    let name = check_run_name(job_name);
-    let run_id = *run_id;
-    let ref_name = ref_name.as_str();
+    let name = check_run_name(run.trigger.event(), job_name);
+    let run_id = *run.id;
+    let ref_name = run.ref_name.as_str();
     let (title, raw_summary) = match mode {
         database::types::ProjectMode::Gate => {
             (format!("{name}: queued"), format!("Run #{run_id} queued for `{ref_name}`."))
@@ -865,18 +848,13 @@ pub fn queued_check_run_output_header(
 pub fn check_run_output_header(
     context: &database::queries::ci_runs::JobCheckContext,
 ) -> (String, String) {
-    let name = check_run_name(&context.job.name);
+    let name = check_run_name(context.run.trigger.event(), &context.job.name);
     let mode = context.project.mode;
     let run_id = *context.run.id;
     let ref_name = context.run.ref_name.as_str();
     let (title, fallback_summary) = match &context.job.lifecycle {
         database::queries::ci_runs::JobLifecycle::Queued { .. } => {
-            return queued_check_run_output_header(
-                mode,
-                &context.job.name,
-                context.run.id,
-                &context.run.ref_name,
-            );
+            return queued_check_run_output_header(mode, &context.job.name, &context.run);
         },
         database::queries::ci_runs::JobLifecycle::Leased { .. }
         | database::queries::ci_runs::JobLifecycle::Running { .. }
@@ -1624,12 +1602,8 @@ async fn ingest_github_webhook_inner(
             assert!(is_github_triggered(create_input.trigger.event()));
 
             if let Some(existing_run_id) =
-                database::queries::ci_runs::find_github_webhook_run_for_commit(
-                    connection,
-                    project.id,
-                    &create_input.head_sha,
-                )
-                .await?
+                database::queries::ci_runs::find_matching_webhook_run(connection, &create_input)
+                    .await?
             {
                 tracing::info!(
                     delivery_id = delivery_id_ref.as_str(),
@@ -1638,7 +1612,7 @@ async fn ingest_github_webhook_inner(
                     project_id = *project.id,
                     run_id = *existing_run_id,
                     head_sha = create_input.head_sha.as_str(),
-                    "deduplicated GitHub webhook against existing run for commit"
+                    "deduplicated GitHub webhook with matching trigger, ref, head and base"
                 );
                 requeue_superseded_run(connection, existing_run_id).await?;
                 let superseded_events =
@@ -1974,13 +1948,15 @@ mod tests {
 
     #[test]
     fn check_run_name_and_details_url_match_walking_skeleton() {
-        let default_name =
-            database::types::JobName::try_from(crate::github::DEFAULT_JOB_NAME.to_owned()).unwrap();
-        assert_eq!(crate::github::check_run_name(&default_name), "garimpo / nix-eval");
-        let legacy = database::types::JobName::try_from("nix-flake-check").unwrap();
-        assert_eq!(crate::github::check_run_name(&legacy), "garimpo / nix flake check");
-        let custom = database::types::JobName::try_from("clippy").unwrap();
-        assert_eq!(crate::github::check_run_name(&custom), "garimpo / clippy");
+        let pr = database::types::RunTriggerEvent::PullRequest;
+        let push = database::types::RunTriggerEvent::Push;
+        let job = |name: &str| database::types::JobName::try_from(name).unwrap();
+        assert_eq!(crate::github::check_run_name(pr, &job("nix-eval")), "garimpo / nix-eval");
+        assert_eq!(
+            crate::github::check_run_name(pr, &job("nix-flake-check")),
+            "garimpo / nix flake check"
+        );
+        assert_eq!(crate::github::check_run_name(push, &job("clippy")), "garimpo (push) / clippy");
         let run_id = database::types::RunId::try_from(42).unwrap();
         assert_eq!(
             crate::github::details_url("https://garimpo.tail174781.ts.net/", run_id),
@@ -2381,7 +2357,7 @@ mod tests {
             ],
         };
         let (title, summary, text) = crate::github::run_check_run_output(&context);
-        assert_eq!(title, "garimpo / all: failed (1 timed out, 1/2 passed)");
+        assert_eq!(title, "garimpo (push) / all: failed (1 timed out, 1/2 passed)");
         assert!(summary.contains("1 timed out"));
         let table = text.expect("terminal run includes table");
         assert!(table.len() <= crate::github::CHECK_RUN_OUTPUT_BYTES_MAX);

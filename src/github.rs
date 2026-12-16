@@ -313,15 +313,13 @@ async fn handle_run_check_run(
 
     tracing::Span::current().record("project", check_context.project.slug.as_str());
 
-    let metric_name = features::github::aggregate_metric_job_name();
     let reported =
-        report_run_check_run_inner(pool, github, id, run_id, stage, &check_context, &metric_name)
-            .await;
+        report_run_check_run_inner(pool, github, id, run_id, stage, &check_context).await;
     if let Err(error) = reported {
         features::metrics::record_check_run_failure(
             Some(features::metrics::CheckRunTarget {
                 project_slug: &check_context.project.slug,
-                check_name: &metric_name,
+                check_name: &features::github::AGGREGATE_JOB_NAME,
             }),
             stage,
         );
@@ -401,7 +399,10 @@ async fn report_job_check_run_inner(
     let owner = &check_context.project.github_owner;
     let repo = &check_context.project.github_repo;
     let installation_id = check_context.project.installation_id;
-    let check_name = features::github::check_run_name(&check_context.job.name);
+    let check_name = features::github::check_run_name(
+        check_context.run.trigger.event(),
+        &check_context.job.name,
+    );
     let details_url =
         features::github::details_url(github.details_base_url().as_str(), check_context.run.id);
     let external_id = (*check_context.job.id).to_string();
@@ -417,8 +418,7 @@ async fn report_job_check_run_inner(
             let (title, summary) = features::github::queued_check_run_output_header(
                 mode,
                 &check_context.job.name,
-                check_context.run.id,
-                &check_context.run.ref_name,
+                &check_context.run,
             );
             let check_state = check_run_state_for_mode(
                 mode,
@@ -481,6 +481,7 @@ async fn report_job_check_run_inner(
     assert_shadow_check_state(mode, &check_state);
     let outcome = if let Some(check_run_id) = check_context.job.github_check_run_id {
         let request = crate::github::client::UpdateCheckRunRequest {
+            name: check_name,
             details_url,
             state: check_state,
             output,
@@ -583,12 +584,14 @@ async fn report_run_check_run_inner(
     run_id: database::types::RunId,
     stage: features::github::CheckRunStage,
     check_context: &database::queries::ci_runs::RunCheckContext,
-    metric_name: &database::types::JobName,
 ) -> Result<(), crate::outbox::Error> {
     let owner = &check_context.project.github_owner;
     let repo = &check_context.project.github_repo;
     let installation_id = check_context.project.installation_id;
-    let check_name = features::github::AGGREGATE_CHECK_RUN_NAME.to_owned();
+    let check_name = features::github::check_run_name(
+        check_context.run.trigger.event(),
+        &features::github::AGGREGATE_JOB_NAME,
+    );
     let details_url =
         features::github::details_url(github.details_base_url().as_str(), check_context.run.id);
     let external_id = format!("run-{}", *check_context.run.id);
@@ -601,10 +604,10 @@ async fn report_run_check_run_inner(
             {
                 return Ok(());
             }
-            let (title, summary) = features::github::queued_run_check_run_output_header(
+            let (title, summary) = features::github::queued_check_run_output_header(
                 mode,
-                check_context.run.id,
-                &check_context.run.ref_name,
+                &features::github::AGGREGATE_JOB_NAME,
+                &check_context.run,
             );
             let check_state = check_run_state_for_mode(
                 mode,
@@ -641,6 +644,7 @@ async fn report_run_check_run_inner(
             assert_shadow_check_state(mode, &check_state);
             if let Some(check_run_id) = check_context.run.github_check_run_id {
                 let request = crate::github::client::UpdateCheckRunRequest {
+                    name: check_name,
                     details_url,
                     state: check_state,
                     output: crate::github::client::CheckRunOutput { title, summary, text },
@@ -683,6 +687,7 @@ async fn report_run_check_run_inner(
             assert_shadow_check_state(mode, &check_state);
             if let Some(check_run_id) = check_context.run.github_check_run_id {
                 let request = crate::github::client::UpdateCheckRunRequest {
+                    name: check_name,
                     details_url,
                     state: check_state,
                     output: crate::github::client::CheckRunOutput { title, summary, text },
@@ -715,7 +720,7 @@ async fn report_run_check_run_inner(
                 pool,
                 id,
                 &check_context.project,
-                metric_name,
+                &features::github::AGGREGATE_JOB_NAME,
                 stage,
                 &owner,
                 &repo,

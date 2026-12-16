@@ -1,6 +1,6 @@
 import type { RunSnapshot } from "$lib/runs";
 import { grpcCode, grpcProblem, jobView, logChunkView, parseId, runView } from "$lib/server/ci";
-import { control } from "$lib/server/grpc";
+import { control, unary } from "$lib/server/grpc";
 import type { StreamJobLogsResponse, WatchRunResponse } from "$lib/proto/garimpo/v1/control";
 import { status as GrpcStatus, type ClientReadableStream } from "@grpc/grpc-js";
 import { error } from "@sveltejs/kit";
@@ -21,6 +21,8 @@ export const GET: RequestHandler = ({ params, request }) => {
   let open = true;
   let runEnded = false;
   let logsOpen = 0;
+  const requestedTimings = new Map<bigint, number>();
+  let timingsQueue = Promise.resolve();
   let ping: ReturnType<typeof setInterval> | undefined;
   let controllerRef: ReadableStreamDefaultController<Uint8Array> | undefined;
 
@@ -58,6 +60,25 @@ export const GET: RequestHandler = ({ params, request }) => {
     }
     console.error(`${what} failed:`, caught);
     send("problem", { message: `${what}: ${grpcProblem(caught)}` });
+  };
+
+  const readTimings = (jobId: bigint, attempt: number) => {
+    if (requestedTimings.get(jobId) === attempt) {
+      return;
+    }
+    requestedTimings.set(jobId, attempt);
+    timingsQueue = timingsQueue.then(async () => {
+      try {
+        if (open && requestedTimings.get(jobId) === attempt) {
+          const { report } = await unary(client, client.getJobTestTimings, { jobId, attempt });
+          if (report !== undefined) {
+            send("test-timings", { jobId: jobId.toString(), report });
+          }
+        }
+      } catch (caught) {
+        console.error(`Reading test timings for job ${jobId} failed`, caught);
+      }
+    });
   };
 
   const followLogs = (jobId: bigint) => {
@@ -112,11 +133,16 @@ export const GET: RequestHandler = ({ params, request }) => {
         send("run", snapshot);
         for (const job of response.jobs) {
           followLogs(job.id);
+          if (job.finishedAt !== undefined && job.attempt > 0) {
+            readTimings(job.id, job.attempt);
+          }
         }
       });
       const watchEnded = () => {
-        runEnded = true;
-        endIfDone();
+        void timingsQueue.then(() => {
+          runEnded = true;
+          endIfDone();
+        });
       };
       watch.on("error", (caught: unknown) => {
         problem("watching the run", caught);
