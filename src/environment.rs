@@ -47,6 +47,8 @@ pub(crate) struct Settings {
     pub(crate) database_url: Secret<database_runtime::Url>,
     pub(crate) cipher: seal::Cipher,
     pub(crate) indexes: blind_index::Indexes,
+    #[cfg(feature = "testing")]
+    pub(crate) fast_enrolments: bool,
     pub(crate) drain_window: crate::shutdown::DrainWindow,
     pub(crate) migrate_wait: crate::migrate::MigrateWait,
     pub(crate) telemetry: telemetry::Settings,
@@ -82,6 +84,8 @@ impl Settings {
             return Err("GRAFANA_WEBHOOK_SECRET requires SENTINEL_CONFIG".to_owned());
         }
         let settings = Self {
+            #[cfg(feature = "testing")]
+            fast_enrolments: sources.maybe_parse("GARIMPO_TEST_FAST_ENROLMENTS")?.unwrap_or(false),
             grafana_webhook_secret,
             grpc_socket,
             rest_socket,
@@ -333,6 +337,8 @@ struct Entry {
 
 trait Public: std::str::FromStr<Err: std::fmt::Display> {}
 
+#[cfg(feature = "testing")]
+impl Public for bool {}
 impl Public for std::net::SocketAddr {}
 impl Public for std::num::NonZeroU8 {}
 impl Public for features::forwarded::TrustedProxies {}
@@ -372,6 +378,8 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
             database_url,
             cipher,
             indexes,
+            #[cfg(feature = "testing")]
+                fast_enrolments: _,
             drain_window: _,
             migrate_wait: _,
             telemetry:
@@ -883,6 +891,8 @@ mod tests {
         assert_eq!(settings.trusted_proxies, features::forwarded::TrustedProxies::none());
         assert_eq!(settings.relying_party.id(), "localhost");
         assert_eq!(settings.relying_party.origin(), "http://localhost");
+        #[cfg(feature = "testing")]
+        assert!(!settings.fast_enrolments);
     }
 
     #[test]
