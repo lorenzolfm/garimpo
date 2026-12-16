@@ -34,8 +34,15 @@ import {
   WorkerStatus,
 } from "$lib/proto/garimpo/v1/types";
 import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
-import { control, invariant, unary } from "$lib/server/grpc";
-import { status as GrpcStatus, type ServiceError } from "@grpc/grpc-js";
+import {
+  ServerConfigError,
+  control,
+  describeGrpcError,
+  invariant,
+  isServiceError,
+  unary,
+} from "$lib/server/grpc";
+import { status as GrpcStatus } from "@grpc/grpc-js";
 
 export const MANUAL_JOB_NAME = "nix-eval";
 export const PROJECTS_LIMIT = 200;
@@ -139,41 +146,34 @@ export function parseId(raw: string | null | undefined): bigint | null {
   return value <= INT64_MAX ? value : null;
 }
 
-export function isGrpcError(caught: unknown): caught is ServiceError {
-  return (
-    typeof caught === "object" &&
-    caught !== null &&
-    "code" in caught &&
-    typeof (caught as { code: unknown }).code === "number" &&
-    "details" in caught
-  );
-}
+export { isServiceError as isGrpcError };
 
 export function grpcCode(caught: unknown): GrpcStatus | null {
-  return isGrpcError(caught) ? caught.code : null;
+  return isServiceError(caught) ? caught.code : null;
 }
 
 export function grpcProblem(caught: unknown): string {
-  if (!isGrpcError(caught)) {
-    return caught instanceof Error ? caught.message : "unexpected error";
-  }
-  if (caught.code === GrpcStatus.UNAVAILABLE) {
-    return "garimpo is unreachable";
-  }
-  return caught.details.length > 0 ? caught.details : GrpcStatus[caught.code];
+  return describeGrpcError(caught, { service: "control" }).message;
 }
+
+const RUN_ACTOR_USER_MESSAGE =
+  "Manual runs are not configured on this server. " +
+  "Ask an administrator to check the server configuration, then try again.";
 
 export function runActor(): string {
   const raw = env.GARIMPO_RUN_ACTOR;
   if (raw === undefined) {
     if (env.NODE_ENV === "production") {
-      throw new Error("GARIMPO_RUN_ACTOR is required when NODE_ENV=production");
+      throw new ServerConfigError(
+        "GARIMPO_RUN_ACTOR is required when NODE_ENV=production",
+        RUN_ACTOR_USER_MESSAGE,
+      );
     }
     return DEV_RUN_ACTOR;
   }
   const actor = raw.trim();
   if (!ACTOR_PATTERN.test(actor) || actor.includes("--")) {
-    throw new Error("GARIMPO_RUN_ACTOR must be a GitHub login");
+    throw new ServerConfigError("GARIMPO_RUN_ACTOR must be a GitHub login", RUN_ACTOR_USER_MESSAGE);
   }
   return actor;
 }
@@ -198,44 +198,143 @@ export function parseCommit(raw: string): string | null {
 }
 
 export type ResolvedCommit = { ok: true; sha: string } | { ok: false; problem: string };
+export type ResolvedRepoId = { ok: true; repoId: bigint } | { ok: false; problem: string };
 
-export async function resolveCommit(project: Project, branch: string): Promise<ResolvedCommit> {
-  const url =
-    `${GITHUB_API}/repos/${encodeURIComponent(project.githubOwner)}/` +
-    `${encodeURIComponent(project.githubRepo)}/commits/${encodeURIComponent(branch)}`;
-  const headers: Record<string, string> = {
-    accept: "application/vnd.github.sha",
+function githubHeaders(accept: string): Record<string, string> {
+  return {
+    accept,
     "x-github-api-version": "2022-11-28",
     "user-agent": "garimpo-web",
   };
+}
+
+export async function resolveCommit(project: Project, branch: string): Promise<ResolvedCommit> {
+  const headers = githubHeaders("application/vnd.github.sha");
   const token = env.GARIMPO_GITHUB_TOKEN?.trim();
-  if (token !== undefined && token.length > 0) {
+  const hasToken = token !== undefined && token.length > 0;
+  if (hasToken) {
     headers.authorization = `Bearer ${token}`;
   }
+
+  const url =
+    `${GITHUB_API}/repos/${encodeURIComponent(project.githubOwner)}/` +
+    `${encodeURIComponent(project.githubRepo)}/commits/${encodeURIComponent(branch)}`;
   let response: Response;
   try {
     response = await fetch(url, { headers, signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) });
   } catch (caught) {
-    console.error("resolving a branch on GitHub failed:", caught);
-    return { ok: false, problem: "GitHub is unreachable; paste a commit SHA instead." };
-  }
-  if (!response.ok) {
-    const hint =
-      response.status === 404 && token === undefined
-        ? " If the repository is private, set GARIMPO_GITHUB_TOKEN or paste a commit SHA."
-        : "";
+    console.error("Resolving a branch on GitHub failed:", caught);
     return {
       ok: false,
       problem:
-        `GitHub answered ${response.status} for ` +
-        `${project.githubOwner}/${project.githubRepo}@${branch}.${hint}`,
+        "Could not reach GitHub to look up that branch. " +
+        "Try again or paste a 40-character commit SHA.",
     };
   }
-  const sha = parseCommit(await response.text());
+  if (!response.ok) {
+    const repoSlug = `${project.githubOwner}/${project.githubRepo}`;
+    console.error(
+      `GitHub answered ${response.status} for ${repoSlug}@${branch} ` +
+        `(GARIMPO_GITHUB_TOKEN ${hasToken ? "configured" : "not configured"})`,
+    );
+    if (response.status === 404) {
+      return {
+        ok: false,
+        problem: hasToken
+          ? `Could not find branch '${branch}' on GitHub. ` +
+            "Check the branch name or paste a 40-character commit SHA to run manually."
+          : `Could not find branch '${branch}' on GitHub. ` +
+            "If this repository is private, paste a 40-character commit SHA to run manually.",
+      };
+    }
+    if (response.status === 401 || response.status === 403) {
+      return {
+        ok: false,
+        problem:
+          `GitHub denied access to ${repoSlug}. ` +
+          "Paste a 40-character commit SHA to run manually, or try again later.",
+      };
+    }
+    return {
+      ok: false,
+      problem:
+        `GitHub could not resolve branch '${branch}' right now. ` +
+        "Try again or paste a 40-character commit SHA.",
+    };
+  }
+  let sha: string | null;
+  try {
+    sha = parseCommit(await response.text());
+  } catch (caught) {
+    console.error("Reading the GitHub commit SHA failed:", caught);
+    sha = null;
+  }
   if (sha === null) {
-    return { ok: false, problem: "GitHub did not answer with a commit SHA." };
+    return {
+      ok: false,
+      problem:
+        `GitHub returned an unexpected response for branch '${branch}'. ` +
+        "Try again or paste a 40-character commit SHA.",
+    };
   }
   return { ok: true, sha };
+}
+
+export async function resolveGitHubRepoId(owner: string, repo: string): Promise<ResolvedRepoId> {
+  const url = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const headers = githubHeaders("application/vnd.github+json");
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+    });
+  } catch (caught) {
+    console.error(`Looking up GitHub repository ${owner}/${repo} failed:`, caught);
+    return {
+      ok: false,
+      problem:
+        `Could not reach GitHub to look up ${owner}/${repo}. ` +
+        "Expand Advanced and enter the repository ID manually, or try again later.",
+    };
+  }
+  if (!response.ok) {
+    console.error(`GitHub repo lookup answered ${response.status} for ${owner}/${repo}`);
+    return {
+      ok: false,
+      problem:
+        `Could not look up ${owner}/${repo} on GitHub. ` +
+        "If this repository is private, expand Advanced and enter the repository ID manually.",
+    };
+  }
+  try {
+    const body: unknown = await response.json();
+    if (
+      typeof body !== "object" ||
+      body === null ||
+      !("id" in body) ||
+      typeof body.id !== "number" ||
+      !Number.isSafeInteger(body.id) ||
+      body.id <= 0
+    ) {
+      return {
+        ok: false,
+        problem:
+          `GitHub returned an unexpected response for ${owner}/${repo}. ` +
+          "Expand Advanced and enter the repository ID manually.",
+      };
+    }
+    return { ok: true, repoId: BigInt(body.id) };
+  } catch (caught) {
+    console.error(`Parsing GitHub repository metadata for ${owner}/${repo} failed:`, caught);
+    return {
+      ok: false,
+      problem:
+        `GitHub returned an unexpected response for ${owner}/${repo}. ` +
+        "Expand Advanced and enter the repository ID manually.",
+    };
+  }
 }
 
 export async function listProjects(): Promise<Project[]> {

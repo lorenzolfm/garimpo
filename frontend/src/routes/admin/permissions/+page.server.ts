@@ -29,10 +29,10 @@ async function loadTargetPermissions(
     if (info.isUnauthenticated) {
       redirect(303, "/login");
     }
-    if (info.isPermissionDenied && info.message === MUST_CHANGE_PASSWORD_MESSAGE) {
+    if (info.isPermissionDenied && info.rawMessage === MUST_CHANGE_PASSWORD_MESSAGE) {
       redirect(303, "/admin/password");
     }
-    if (info.isPermissionDenied && info.message === ADMIN_ERROR_FORBIDDEN) {
+    if (info.isPermissionDenied && info.rawMessage === ADMIN_ERROR_FORBIDDEN) {
       return {
         status: "forbidden",
         requiredPermission: LIST_PERMISSIONS_METHOD,
@@ -61,7 +61,7 @@ async function checkHasPasskeys(token: string): Promise<boolean | null> {
     if (info.isUnauthenticated) {
       redirect(303, "/login");
     }
-    if (info.isPermissionDenied && info.message === MUST_CHANGE_PASSWORD_MESSAGE) {
+    if (info.isPermissionDenied && info.rawMessage === MUST_CHANGE_PASSWORD_MESSAGE) {
       redirect(303, "/admin/password");
     }
     return null;
