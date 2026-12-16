@@ -260,17 +260,22 @@ describe("performance helpers", () => {
   });
 
   it("assigns distinct non-color encodings to every insight state", () => {
-    /** @type {import("../src/lib/performance").InsightStateName[]} */
-    const states = ["open", "tracking", "improved", "no_change", "worse"];
+    const states = perfLib.INSIGHT_STATES;
+    assert.equal(states.length, 5);
     const encodings = states.map((state) => perfLib.annotationEncoding(state));
-    const dashPatterns = new Set(encodings.map((enc) => enc.dashArray));
-    const prefixes = new Set(encodings.map((enc) => enc.prefix));
+    const dashPatterns = new Set(encodings.map((encoding) => encoding.dashArray));
+    const prefixes = new Set(encodings.map((encoding) => encoding.prefix));
     assert.equal(dashPatterns.size, states.length);
     assert.equal(prefixes.size, states.length);
     for (let i = 0; i < states.length; i += 1) {
       assert.equal(perfLib.annotationStroke(states[i]), encodings[i].stroke);
       assert.equal(encodings[i].label, perfLib.insightStateLabel(states[i]));
+      assert.ok(Object.isFrozen(encodings[i]));
     }
+    assert.throws(
+      () => perfLib.annotationEncoding(/** @type {any} */ ("unexpected")),
+      /unexpected insight state/,
+    );
   });
 
   it("rejects malformed insight responses at the gRPC boundary", () => {
@@ -565,6 +570,8 @@ describe("performance page", () => {
 
     assert.match(body, /IMP #10/);
     assert.match(body, /TRK #11/);
+    assert.match(body, /<span class="sr-only">\(improved\)<\/span>/);
+    assert.match(body, /<span class="sr-only">\(tracking\)<\/span>/);
     assert.match(body, /IMP improved/);
     assert.match(body, /TRK tracking/);
     assert.match(body, /stroke-dasharray="6 2"/);

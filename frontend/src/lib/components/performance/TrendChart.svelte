@@ -1,5 +1,6 @@
 <script lang="ts">
   import {
+    INSIGHT_STATES,
     annotationEncoding,
     buildLinePath,
     formatPercent,
@@ -136,6 +137,9 @@
       if (!seen.has(ann.state)) {
         seen.add(ann.state);
         list.push(ann.state);
+        if (seen.size === INSIGHT_STATES.length) {
+          break;
+        }
       }
     }
     return list;
@@ -391,27 +395,27 @@
       {/each}
 
       {#each annotationStates as state (state)}
-        {@const enc = annotationEncoding(state)}
+        {@const encoding = annotationEncoding(state)}
         <span class="inline-flex items-center gap-1.5 text-fg-muted">
           <svg
             aria-hidden="true"
             focusable="false"
-            width="16"
+            width="22"
             height="10"
-            viewBox="0 0 16 10"
+            viewBox="0 0 22 10"
             class="shrink-0"
           >
             <line
               x1="1"
               y1="5"
-              x2="15"
+              x2="21"
               y2="5"
-              stroke={enc.stroke}
+              stroke={encoding.stroke}
               stroke-width="1.5"
-              stroke-dasharray={enc.dashArray}
+              stroke-dasharray={encoding.dashArray}
             />
           </svg>
-          <span>{enc.prefix} {enc.label}</span>
+          <span>{encoding.prefix} {encoding.label}</span>
         </span>
       {/each}
 
@@ -474,11 +478,11 @@
                 {:else}
                   <div class="flex flex-wrap gap-1.5">
                     {#each row.annotations as ann (ann.insightId)}
-                      {@const enc = annotationEncoding(ann.state)}
-                      <span style={`color:${enc.stroke}`}>
-                        {enc.prefix}
+                      {@const encoding = annotationEncoding(ann.state)}
+                      <span style={`color:${encoding.stroke}`}>
+                        {encoding.prefix}
                         {ann.label}
-                        {insightStateLabel(ann.state)}
+                        {encoding.label}
                       </span>
                     {/each}
                   </div>
@@ -515,12 +519,12 @@
         </span>
       {/each}
       {#each readoutAnnotations as ann (ann.insightId)}
-        {@const enc = annotationEncoding(ann.state)}
+        {@const encoding = annotationEncoding(ann.state)}
         <span class="text-fg-muted" aria-hidden="true">·</span>
-        <span style={`color:${enc.stroke}`}>
-          {enc.prefix}
+        <span style={`color:${encoding.stroke}`}>
+          {encoding.prefix}
           {ann.label}
-          {insightStateLabel(ann.state)}
+          {encoding.label}
         </span>
       {/each}
     </div>
@@ -534,7 +538,7 @@
         >
           {#each annotationLayout.items as item (item.annotations[0].insightId)}
             {@const anchor = item.annotations[0]}
-            {@const enc = annotationEncoding(anchor.state)}
+            {@const encoding = annotationEncoding(anchor.state)}
             {@const extra = item.annotations.length - 1}
             {@const isOpen = item === openAnnotation}
             <div
@@ -555,15 +559,16 @@
                 aria-expanded={isOpen}
                 aria-controls={isOpen ? popoverId : undefined}
                 onclick={() => toggleAnnotation(item)}
-                style:border-color={enc.stroke}
-                style:color={enc.stroke}
+                style:border-color={encoding.stroke}
+                style:color={encoding.stroke}
                 class={`flex max-w-full min-h-6 min-w-6 items-center gap-1 rounded border
                         bg-surface-elevated px-2 py-0.5 font-mono text-[11px] font-medium
                         leading-none whitespace-nowrap ${
                           isOpen ? "ring-2 ring-accent ring-offset-1 ring-offset-surface" : ""
                         }`}
               >
-                <span class="truncate">{enc.prefix} {anchor.label}</span>
+                <span class="truncate">{encoding.prefix} {anchor.label}</span>
+                <span class="sr-only">({encoding.label})</span>
                 {#if extra > 0}<span>+{extra}</span>{/if}
               </button>
             </div>
@@ -667,16 +672,16 @@
 
             {#each annotations as ann (ann.insightId)}
               {@const x = ann.xRatio * PLOT_W}
-              {@const enc = annotationEncoding(ann.state)}
+              {@const encoding = annotationEncoding(ann.state)}
               <line
                 data-annotation={ann.insightId}
                 x1={x}
                 x2={x}
                 y1="0"
                 y2={PLOT_H}
-                stroke={enc.stroke}
+                stroke={encoding.stroke}
                 stroke-width="1.5"
-                stroke-dasharray={enc.dashArray}
+                stroke-dasharray={encoding.dashArray}
                 opacity="0.65"
                 vector-effect="non-scaling-stroke"
               />

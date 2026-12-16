@@ -13,7 +13,15 @@ export type InsightMetricName =
   | "code_failure_rate"
   | "flaky_rate";
 
-export type InsightStateName = "open" | "tracking" | "improved" | "no_change" | "worse";
+export const INSIGHT_STATES = Object.freeze([
+  "open",
+  "tracking",
+  "improved",
+  "no_change",
+  "worse",
+] as const);
+
+export type InsightStateName = (typeof INSIGHT_STATES)[number];
 
 export type InsightScopeView =
   { kind: "project" } | { kind: "check"; name: string } | { kind: "machine"; name: string };
@@ -187,10 +195,10 @@ export type ChartAnnotation = {
 );
 
 export type AnnotationEncoding = {
-  stroke: string;
-  dashArray: string;
-  prefix: string;
-  label: string;
+  readonly stroke: string;
+  readonly dashArray: string;
+  readonly prefix: string;
+  readonly label: string;
 };
 
 export type SeriesMarkerShape = "circle" | "diamond" | "square" | "triangle";
@@ -245,6 +253,7 @@ export function workerSeriesStyle(index: number): WorkerSeriesStyle {
     markerShape: WORKER_MARKER_SHAPES[safeIndex % WORKER_MARKER_SHAPES.length],
   };
 }
+
 export type WindowDays = 7 | 14 | 30 | 90;
 
 const WINDOW_OPTIONS: readonly WindowDays[] = [7, 14, 30, 90];
@@ -426,43 +435,55 @@ export function insightStateTone(state: InsightStateName): string {
   }
 }
 
+const ANNOTATION_ENCODINGS: Readonly<Record<InsightStateName, AnnotationEncoding>> = Object.freeze({
+  improved: Object.freeze({
+    stroke: "#34d399",
+    dashArray: "6 2",
+    prefix: "IMP",
+    label: insightStateLabel("improved"),
+  }),
+  worse: Object.freeze({
+    stroke: "#fb7185",
+    dashArray: "2 2",
+    prefix: "WRS",
+    label: insightStateLabel("worse"),
+  }),
+  tracking: Object.freeze({
+    stroke: "#38bdf8",
+    dashArray: "6 2 2 2",
+    prefix: "TRK",
+    label: insightStateLabel("tracking"),
+  }),
+  no_change: Object.freeze({
+    stroke: "#a1a1aa",
+    dashArray: "4 4",
+    prefix: "EQ",
+    label: insightStateLabel("no_change"),
+  }),
+  open: Object.freeze({
+    stroke: "#fbbf24",
+    dashArray: "1 3",
+    prefix: "OPN",
+    label: insightStateLabel("open"),
+  }),
+});
+
 export function annotationEncoding(state: InsightStateName): AnnotationEncoding {
   switch (state) {
     case "improved":
-      return {
-        stroke: "#34d399",
-        dashArray: "6 2",
-        prefix: "IMP",
-        label: insightStateLabel(state),
-      };
+      return ANNOTATION_ENCODINGS.improved;
     case "worse":
-      return {
-        stroke: "#fb7185",
-        dashArray: "2 2",
-        prefix: "WRS",
-        label: insightStateLabel(state),
-      };
+      return ANNOTATION_ENCODINGS.worse;
     case "tracking":
-      return {
-        stroke: "#38bdf8",
-        dashArray: "6 2 2 2",
-        prefix: "TRK",
-        label: insightStateLabel(state),
-      };
+      return ANNOTATION_ENCODINGS.tracking;
     case "no_change":
-      return {
-        stroke: "#a1a1aa",
-        dashArray: "4 4",
-        prefix: "EQ",
-        label: insightStateLabel(state),
-      };
+      return ANNOTATION_ENCODINGS.no_change;
     case "open":
-      return {
-        stroke: "#fbbf24",
-        dashArray: "1 3",
-        prefix: "OPN",
-        label: insightStateLabel(state),
-      };
+      return ANNOTATION_ENCODINGS.open;
+    default: {
+      const unexpected: never = state;
+      throw new Error(`unexpected insight state: ${String(unexpected)}`);
+    }
   }
 }
 
